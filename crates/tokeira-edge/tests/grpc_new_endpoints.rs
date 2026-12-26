@@ -2355,6 +2355,8 @@ async fn pause_idempotency_and_conflict_via_grpc() {
         .await
         .expect_err("different request id pause should conflict");
     assert_eq!(err.code(), Code::FailedPrecondition);
+    // service/history/api/pauseworkflow/api.go:69 @ v1.32.0
+    assert_eq!(err.message(), "workflow is already paused.");
 }
 
 /// Unpausing a workflow that is not paused is rejected as
@@ -2396,6 +2398,8 @@ async fn unpause_non_paused_returns_failed_precondition() {
         .await
         .expect_err("unpause of running workflow should fail");
     assert_eq!(err.code(), Code::FailedPrecondition);
+    // service/history/api/unpauseworkflow/api.go:58-61 @ v1.32.0
+    assert_eq!(err.message(), "workflow is not paused.");
 }
 
 /// Pause and unpause with no workflow id fail as `1.32.0`'s workflow lease

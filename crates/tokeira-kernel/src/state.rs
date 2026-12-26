@@ -966,6 +966,7 @@ impl WorkflowState {
     pub fn set_versioning_override(&mut self, override_: Option<VersioningOverride>) -> bool {
         let previous = self.effective_deployment().cloned();
         let behavior = self.effective_behavior();
+        let replaced = self.versioning_override() != override_.as_ref();
         match override_ {
             Some(override_) => {
                 // Only a routing target updates the name immediately
@@ -998,7 +999,12 @@ impl WorkflowState {
         // start route. Otherwise that route bypasses live routing even after
         // the move clears (service/history/workflow/workflow_task_state_machine.go:1382-1390
         // and service/history/workflow/util.go:180-206 @ v1.32.0).
-        self.release_start_route();
+        //
+        // An event that changes only the priority names the override again. Then nothing
+        // was replaced and the pin still holds, so its start route stays.
+        if replaced {
+            self.release_start_route();
+        }
         if self.effective_behavior() == behavior && self.effective_deployment() == previous.as_ref()
         {
             return false;

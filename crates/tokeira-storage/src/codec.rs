@@ -1772,11 +1772,11 @@ mod tests {
     use time::{Duration, OffsetDateTime};
     use tokeira_kernel::{
         ActivityPauseInfo, ActivityState, BasicKernel, Command, CompletionWorkflowTaskStart,
-        ContinueAsNewAdvicePolicy, EventGroupMarker, HistoryEventKind, Kernel, LoadedRun,
-        PendingWorkflowTask, Priority, SignalRequest, StartWorkflowTaskRequest, TimerState,
-        Transition, UserMetadata, VersionTarget, VersioningBehavior, WorkerDeploymentVersionRef,
-        WorkflowTaskFailedCause, WorkflowTaskFailedRequest, WorkflowTaskProblem, WorkflowTaskType,
-        WorkflowVersioningInfo,
+        ContinueAsNewAdvicePolicy, EventGroupMarker, FieldChange, HistoryEventKind, Kernel,
+        LoadedRun, PendingWorkflowTask, Priority, SignalRequest, StartWorkflowTaskRequest,
+        TimerState, Transition, UserMetadata, VersionTarget, VersioningBehavior,
+        WorkerDeploymentVersionRef, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
+        WorkflowTaskProblem, WorkflowTaskType, WorkflowVersioningInfo,
     };
     use tokeira_types::{
         BuildId, DeploymentId, ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId,
@@ -2091,6 +2091,104 @@ mod tests {
         ];
         assert_eq!(encode_history_events(&batch).unwrap(), frozen);
         assert_eq!(decode_history_events(run_key(), &frozen).unwrap(), batch);
+    }
+
+    /// Tokeira 0.9.1 reads an options event that names both options, for the two kinds of
+    /// override that it has. The structs below are its layout of that event
+    /// (crates/tokeira-kernel/src/event.rs and state.rs @ v0.9.1).
+    #[test]
+    fn release_0_9_1_reads_an_options_event_that_names_both_options() {
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum Change<T> {
+            Unchanged,
+            Set(T),
+            Clear,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        enum Override {
+            Pinned {
+                deployment_name: String,
+                build_id: String,
+            },
+            AutoUpgrade,
+        }
+        #[derive(Debug, PartialEq, serde::Deserialize)]
+        struct OptionsEvent {
+            event_id: i64,
+            happened_at: OffsetDateTime,
+            // The variant's place in the enum is the first thing that postcard writes of it.
+            kind: u32,
+            identity: String,
+            versioning_override: Change<Override>,
+            completion_callbacks: Change<Vec<()>>,
+            attached_completion_callbacks: Vec<()>,
+            attached_links: Vec<()>,
+            attached_request_id: Option<String>,
+            priority: Change<(i32, String, f32)>,
+        }
+
+        let priority = || Priority {
+            priority_key: 2,
+            fairness_key: "tenant".into(),
+            fairness_weight: 1.5,
+        };
+        let pinned = tokeira_kernel::VersioningOverride::Pinned {
+            version: WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: "b1".into(),
+            },
+        };
+        for (written, read) in [
+            (
+                FieldChange::Set(pinned),
+                Change::Set(Override::Pinned {
+                    deployment_name: "d".into(),
+                    build_id: "b1".into(),
+                }),
+            ),
+            (
+                FieldChange::Set(tokeira_kernel::VersioningOverride::AutoUpgrade),
+                Change::Set(Override::AutoUpgrade),
+            ),
+            (FieldChange::Clear, Change::Clear),
+            (FieldChange::Unchanged, Change::Unchanged),
+        ] {
+            let batch = [HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
+                event_id: 5,
+                happened_at: OffsetDateTime::UNIX_EPOCH,
+                kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
+                    identity: "client".into(),
+                    versioning_override: written,
+                    completion_callbacks: FieldChange::Unchanged,
+                    attached_completion_callbacks: Vec::new(),
+                    attached_links: Vec::new(),
+                    attached_request_id: None,
+                    priority: FieldChange::Set(priority()),
+                },
+            }];
+            let bytes = encode_history_events(&batch).unwrap();
+            let ((envelope, events), rest) =
+                postcard::take_from_bytes::<(u32, Vec<OptionsEvent>)>(&bytes).unwrap();
+            assert_eq!(envelope, 0x544B_4832, "the envelope that 0.9.1 knows");
+            assert!(rest.is_empty());
+            assert_eq!(
+                events,
+                [OptionsEvent {
+                    event_id: 5,
+                    happened_at: OffsetDateTime::UNIX_EPOCH,
+                    kind: 49,
+                    identity: "client".into(),
+                    versioning_override: read,
+                    completion_callbacks: Change::Unchanged,
+                    attached_completion_callbacks: Vec::new(),
+                    attached_links: Vec::new(),
+                    attached_request_id: None,
+                    priority: Change::Set((2, "tenant".into(), 1.5)),
+                }]
+            );
+        }
     }
 
     #[test]

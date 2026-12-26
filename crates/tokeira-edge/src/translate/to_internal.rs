@@ -7,7 +7,7 @@ use anyhow::Result;
 use time::OffsetDateTime;
 use tokeira_kernel::{
     FieldChange, PriorityPatch, ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest,
-    WorkflowTaskCompletedRequest,
+    VersioningOverrideChange as KernelVersioningOverrideChange, WorkflowTaskCompletedRequest,
     state::{VersioningOverride as KernelVersioningOverride, WorkerDeploymentVersionRef},
 };
 use tokeira_types::{
@@ -24,6 +24,7 @@ use crate::{
         Priority as EdgePriority, PriorityChange, ResetWorkflowExecutionRequest,
         RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
         StartWorkflowExecutionRequest, UserMetadata as EdgeUserMetadata, VersioningOverride,
+        VersioningOverrideChange,
     },
 };
 
@@ -262,6 +263,27 @@ pub(crate) fn versioning_override_to_kernel(
             }
         }
         VersioningOverride::AutoUpgrade => KernelVersioningOverride::AutoUpgrade,
+    }
+}
+
+pub(crate) fn versioning_override_change_to_kernel(
+    change: &VersioningOverrideChange,
+) -> KernelVersioningOverrideChange {
+    match change {
+        VersioningOverrideChange::Unchanged => KernelVersioningOverrideChange::Unchanged,
+        VersioningOverrideChange::Set(value) => {
+            KernelVersioningOverrideChange::Set(versioning_override_to_kernel(value))
+        }
+        VersioningOverrideChange::SetImpliedPinned => {
+            KernelVersioningOverrideChange::SetImpliedPinned
+        }
+        VersioningOverrideChange::Clear => KernelVersioningOverrideChange::Clear,
+        VersioningOverrideChange::SetAndRecord(value) => {
+            KernelVersioningOverrideChange::SetAndRecord(versioning_override_to_kernel(value))
+        }
+        VersioningOverrideChange::SetImpliedPinnedAndRecord => {
+            KernelVersioningOverrideChange::SetImpliedPinnedAndRecord
+        }
     }
 }
 
@@ -693,23 +715,10 @@ pub(crate) fn reset_request_with_identities(
         reapply_exclude_update: req.reapply_exclusions.update,
         reapply_exclude_nexus: req.reapply_exclusions.nexus,
         reapply_exclude_all: req.reapply_exclusions.all,
-        post_reset_versioning_overrides: req
-            .post_reset_versioning_overrides
+        post_reset_options: req
+            .post_reset_updates
             .into_iter()
-            .filter_map(|change| match change {
-                crate::translate::VersioningOverrideChange::Unchanged => None,
-                crate::translate::VersioningOverrideChange::Set(override_) => {
-                    Some(tokeira_kernel::VersioningOverrideChange::Set(
-                        versioning_override_to_kernel(&override_),
-                    ))
-                }
-                crate::translate::VersioningOverrideChange::SetImpliedPinned => {
-                    Some(tokeira_kernel::VersioningOverrideChange::SetImpliedPinned)
-                }
-                crate::translate::VersioningOverrideChange::Clear => {
-                    Some(tokeira_kernel::VersioningOverrideChange::Clear)
-                }
-            })
+            .map(|update| update.options)
             .collect(),
         // The runtime reads the current pointer when it admits the reset.
         expected_current_run_key: None,

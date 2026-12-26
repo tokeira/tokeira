@@ -182,8 +182,8 @@ Expected mappings:
 
 | Kernel/runtime error | gRPC status |
 |---|---|
-| `Reject::AlreadyPaused` | `FAILED_PRECONDITION` |
-| `Reject::NotPaused` | `FAILED_PRECONDITION` |
+| `Reject::AlreadyPaused` | `FAILED_PRECONDITION`, `workflow is already paused.` |
+| `Reject::NotPaused` | `FAILED_PRECONDITION`, `workflow is not paused.` |
 | closed workflow | existing closed-workflow mapping |
 | missing namespace/workflow ID | `INVALID_ARGUMENT` |
 | missing execution | `NOT_FOUND` |

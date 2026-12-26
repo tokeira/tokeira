@@ -122,7 +122,7 @@ fn classify_follows_the_batcher() {
         identity: "op".to_owned(),
         target: BatchResetTarget::LastWorkflowTask,
         reason: "r".to_owned(),
-        post_reset_overrides: Ok(Vec::new()),
+        post_reset_updates: Ok(Vec::new()),
         reapply_exclusions: Ok(Default::default()),
     };
     let no_task = Err(EdgeError::BadRequest(NO_WORKFLOW_TASK_FOUND.to_owned()));

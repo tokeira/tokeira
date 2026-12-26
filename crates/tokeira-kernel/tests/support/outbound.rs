@@ -26,7 +26,8 @@ proptest! {
             base_run_id: RunId::new(), request: ResetRequest {
                 fork_event_id: state.last_event_id + 1, new_run_id: state.run_id,
                 reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false,
-                post_reset_versioning_overrides: vec![VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade), VersioningOverrideChange::Clear],
+                post_reset_options: [VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade), VersioningOverrideChange::Clear]
+                    .map(|versioning_override| tokeira_kernel::PostResetOptions { versioning_override, ..Default::default() }).into(),
                 expected_current_run_key: None, reason: "reason".into(), request: context.clone(), now: reset_at,
             }, reapply, workflow_task_failure: Payload::new("fork"),
             activity_failures: [("running".into(), Payload::new("activity"))].into_iter().collect(),

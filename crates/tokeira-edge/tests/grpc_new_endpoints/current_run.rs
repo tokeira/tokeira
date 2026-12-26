@@ -1662,6 +1662,91 @@ async fn a_batch_resets_and_deletes_a_closed_workflow() {
     .await;
 }
 
+/// The reset of each workflow applies the options that the batch brings, the priority too
+/// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_of_resets_applies_the_priority_that_it_brings() {
+    in_task(TaskKey::root("worker"), async {
+        let f = Fixture::start().await;
+        f.complete(Vec::new(), true).await;
+        let change = options("priority", 2, "tenant");
+        let mut operation = reset_operation(Target::FirstWorkflowTask(()));
+        let BatchOperation::ResetOperation(reset) = &mut operation else {
+            unreachable!()
+        };
+        reset.post_reset_operations = vec![PostResetOperation {
+            variant: Some(post_reset_operation::Variant::UpdateWorkflowOptions(
+                post_reset_operation::UpdateWorkflowOptions {
+                    workflow_execution_options: change.workflow_execution_options,
+                    update_mask: change.update_mask,
+                },
+            )),
+        }];
+        assert!(f.batch(operation).await);
+        let current = f.current().await;
+        assert_ne!(current.run_key, f.first);
+        let priority = current.priority.expect("the priority of the batch");
+        assert_eq!(
+            (priority.priority_key, &*priority.fairness_key),
+            (2, "tenant")
+        );
+        assert!(f.state(f.first).await.priority.is_none());
+    })
+    .await;
+}
+
+/// A batch sends the override of its options as the client gave it, so the older fields
+/// write an event for each workflow there too
+/// (`service/worker/batcher/activities.go:780-791`,
+/// `service/history/api/updateworkflowoptions/api.go:158 @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn a_batch_records_an_equal_override_only_in_the_older_fields() {
+    in_task(TaskKey::root("worker"), async {
+        for older_fields in [false, true] {
+            let f = Fixture::start().await;
+            let mut change = options("versioning_override", 0, "");
+            let changed = change.workflow_execution_options.as_mut().unwrap();
+            changed.priority = None;
+            changed.versioning_override = Some(RouteOverride {
+                r#override: Some(Route::AutoUpgrade(true)),
+                ..Default::default()
+            });
+            f.grpc
+                .update_workflow_execution_options(Request::new(change.clone()))
+                .await
+                .unwrap();
+            let route = change
+                .workflow_execution_options
+                .as_mut()
+                .and_then(|options| options.versioning_override.as_mut())
+                .unwrap();
+            if older_fields {
+                route.behavior = enums::VersioningBehavior::AutoUpgrade as i32;
+            }
+            let operation = BatchOperation::UpdateWorkflowOptionsOperation(
+                proto_batch::BatchOperationUpdateWorkflowExecutionOptions {
+                    identity: change.identity,
+                    workflow_execution_options: change.workflow_execution_options,
+                    update_mask: change.update_mask,
+                },
+            );
+            assert!(f.batch(operation).await);
+            let history = f.store.read_history_to_end(f.first, 0).await.unwrap();
+            let recorded = history
+                .iter()
+                .filter(|event| {
+                    matches!(
+                        event.kind,
+                        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+                    )
+                })
+                .count();
+            assert_eq!(recorded, 1 + usize::from(older_fields));
+        }
+    })
+    .await;
+}
+
 /// The mask selects fields of the priority that the workflow has when it is changed
 /// (`MergeAndApply`, `service/history/api/updateworkflowoptions/api.go @ v1.32.0`).
 #[tokio::test(start_paused = true)]

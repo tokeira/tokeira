@@ -141,7 +141,7 @@ use crate::{
         UserMetadata, VersioningOverride, VersioningOverrideChange, WorkerVersioningMetadata,
         WorkflowExecutionDescription, WorkflowExecutionSummary,
         history_serializer::search_attributes_patch_to_proto,
-        to_internal::versioning_override_to_kernel,
+        to_internal::{self, versioning_override_to_kernel},
     },
 };
 use tokeira_kernel::state::ParentClosePolicy;
@@ -1414,6 +1414,13 @@ fn versioning_override_from_wire(
             Ok(())
         }
     };
+    let check_stored_version_string = |version: &str| {
+        if check_stored_text {
+            check_text("DeploymentVersion", version).map_err(ProtoConversionError::InvalidArgument)
+        } else {
+            Ok(())
+        }
+    };
     let Some(override_) = override_ else {
         return Ok(None);
     };
@@ -1481,10 +1488,24 @@ fn versioning_override_from_wire(
                 if deployment.build_id.is_empty() {
                     return Err(invalid_argument("deployment build ID cannot be empty"));
                 }
-                check_stored_version(&deployment.series_name, &deployment.build_id)?;
+                // The deployment decides what is validated, but a pinned version beside it
+                // is what gets stored (`ConvertOverrideToV32`, worker_versioning.go:1170-1176
+                // @ v1.32.0). One that names no version is passed over, because v1.32.0
+                // would store a pin without a version for it.
+                let (deployment_series, build_id) =
+                    match deprecated_version_string(&override_.pinned_version) {
+                        Some(version) => {
+                            check_stored_version_string(&override_.pinned_version)?;
+                            version
+                        }
+                        None => {
+                            check_stored_version(&deployment.series_name, &deployment.build_id)?;
+                            (deployment.series_name, deployment.build_id)
+                        }
+                    };
                 Ok(Some(VersioningOverride::PinnedDeployment {
-                    deployment_series: deployment.series_name,
-                    build_id: deployment.build_id,
+                    deployment_series,
+                    build_id,
                 }))
             } else if !override_.pinned_version.is_empty() {
                 let (deployment_series, build_id) =
@@ -1497,10 +1518,7 @@ fn versioning_override_from_wire(
                             go_quote(&override_.pinned_version)
                         ))
                     })?;
-                if check_stored_text {
-                    check_text("DeploymentVersion", &override_.pinned_version)
-                        .map_err(ProtoConversionError::InvalidArgument)?;
-                }
+                check_stored_version_string(&override_.pinned_version)?;
                 Ok(Some(VersioningOverride::Pinned {
                     deployment_series,
                     build_id,
@@ -1699,6 +1717,20 @@ pub(crate) struct WorkflowExecutionOptionsChange {
     pub(crate) priority: PriorityChange,
 }
 
+/// Whether an update mask takes the versioning override of the request. The two older
+/// fields take the whole override together, and a mask with only one of them is refused
+/// (service/history/api/updateworkflowoptions/api.go:207-235 @ v1.32.0).
+fn selects_versioning_override(paths: &[String]) -> bool {
+    paths.iter().any(|path| {
+        matches!(
+            path.as_str(),
+            "versioning_override"
+                | "versioning_override.behavior"
+                | "versioning_override.deployment"
+        )
+    })
+}
+
 /// Keep the requested value independent of the masked change so a path
 /// that changes nothing cannot suppress a refusal
 /// (service/history/api/updateworkflowoptions/api.go:66-89,202-235 @ v1.32.0).
@@ -1711,10 +1743,19 @@ pub(crate) fn workflow_execution_options_change(
     let mask_fault = workflow_execution_options_mask_fault(&paths);
     let named = |path: &str| paths.iter().any(|named| named == path);
 
-    let (priority_value, priority_fault) = match priority_to_edge(options.priority.as_ref()) {
-        Ok(priority) => (priority, None),
-        Err(error) => (None, Some(error)),
-    };
+    // The change has the priority even if it is unsound: only a reset uses it then, and
+    // v1.32.0 doesn't check a reset's (service/history/ndc/workflow_resetter.go:1393-1406
+    // @ v1.32.0).
+    let priority_fault = priority_to_edge(options.priority.as_ref()).err();
+    let priority_value = options.priority.map(|priority| EdgePriority {
+        priority_key: priority.priority_key,
+        fairness_key: priority.fairness_key,
+        fairness_weight: priority.fairness_weight,
+    });
+    // See `VersioningOverrideChange::SetAndRecord`.
+    let in_older_fields = options.versioning_override.as_ref().is_some_and(|value| {
+        value.behavior != 0 || value.deployment.is_some() || !value.pinned_version.is_empty()
+    });
 
     let implied_pinned = match options
         .versioning_override
@@ -1772,14 +1813,19 @@ pub(crate) fn workflow_execution_options_change(
     } else {
         None
     };
-    let versioning_named = named("versioning_override") || behavior_named || deployment_named;
+    let versioning_named = selects_versioning_override(&paths);
     let sound = mask_fault.is_none() && override_fault.is_none() && merge_fault.is_none();
     let versioning_override = if !versioning_named || !sound {
         VersioningOverrideChange::Unchanged
     } else if implied_pinned.is_some() {
-        VersioningOverrideChange::SetImpliedPinned
+        if in_older_fields {
+            VersioningOverrideChange::SetImpliedPinnedAndRecord
+        } else {
+            VersioningOverrideChange::SetImpliedPinned
+        }
     } else {
         match checked_override.clone() {
+            Some(override_) if in_older_fields => VersioningOverrideChange::SetAndRecord(override_),
             Some(override_) => VersioningOverrideChange::Set(override_),
             None => VersioningOverrideChange::Clear,
         }
@@ -1790,7 +1836,7 @@ pub(crate) fn workflow_execution_options_change(
         named("priority.fairness_key"),
         named("priority.fairness_weight"),
     );
-    let priority = if mask_fault.is_some() || priority_fault.is_some() {
+    let priority = if mask_fault.is_some() {
         PriorityChange::Unchanged
     } else if named("priority") {
         PriorityChange::Replace(priority_value)
@@ -1871,16 +1917,48 @@ pub fn update_workflow_execution_options_request_to_edge(
     })
 }
 
+/// The override that an options update asks for, if its mask selects it. The call answers
+/// with it.
+pub(crate) fn requested_versioning_override(
+    req: &workflowservice::UpdateWorkflowExecutionOptionsRequest,
+) -> Option<workflow::VersioningOverride> {
+    let mask = req.update_mask.as_ref()?;
+    let options = req.workflow_execution_options.as_ref()?;
+    selects_versioning_override(&mask.paths)
+        .then(|| options.versioning_override.clone())
+        .flatten()
+}
+
 /// Project the post-update execution options back onto the wire response.
+///
+/// v1.32.0 answers with the merged options, so an override that the update asked for comes
+/// back as it was `requested`, with the older fields if it had them. A pin that named no
+/// version has the one it was given (service/history/api/updateworkflowoptions/api.go:64-94,
+/// 207-235 @ v1.32.0). The history event and Describe have the stored form instead.
 pub fn update_workflow_execution_options_response_to_proto(
     resp: EdgeUpdateWorkflowExecutionOptionsResponse,
+    requested: Option<workflow::VersioningOverride>,
 ) -> workflowservice::UpdateWorkflowExecutionOptionsResponse {
+    use workflow::versioning_override::Override::Pinned;
+    let stored = resp
+        .versioning_override
+        .map(|override_| versioning_override_from_edge(&versioning_override_to_kernel(&override_)));
+    let versioning_override = match requested {
+        Some(mut requested) => {
+            if let Some(Pinned(pin)) = &mut requested.r#override
+                && pin.version.is_none()
+                && let Some(Pinned(kept)) = stored.and_then(|stored| stored.r#override)
+            {
+                pin.version = kept.version;
+            }
+            Some(requested)
+        }
+        None => stored,
+    };
     workflowservice::UpdateWorkflowExecutionOptionsResponse {
         update_time: None,
         workflow_execution_options: Some(workflow::WorkflowExecutionOptions {
-            versioning_override: resp.versioning_override.map(|override_| {
-                versioning_override_from_edge(&versioning_override_to_kernel(&override_))
-            }),
+            versioning_override,
             priority: resp.priority.map(|priority| proto_common::Priority {
                 priority_key: priority.priority_key,
                 fairness_key: priority.fairness_key,
@@ -6878,8 +6956,7 @@ pub fn reset_request_to_edge(
     // All post-reset configs are checked before history considers even
     // the first override or mask (service/frontend/workflow_handler.go:2409-2425 @ v1.32.0).
     refuse_time_skipping(post_reset_time_skipping(&req.post_reset_operations))?;
-    let post_reset_versioning_overrides =
-        post_reset_versioning_overrides(req.post_reset_operations)?;
+    let post_reset_updates = post_reset_updates(req.post_reset_operations)?;
 
     Ok(EdgeResetWorkflowExecutionRequest {
         namespace: req.namespace,
@@ -6889,7 +6966,7 @@ pub fn reset_request_to_edge(
         workflow_task_finish_event_id: req.workflow_task_finish_event_id,
         request_id: non_empty(req.request_id),
         reapply_exclusions,
-        post_reset_versioning_overrides,
+        post_reset_updates,
     })
 }
 
@@ -6953,15 +7030,15 @@ pub(crate) fn post_reset_time_skipping(
     })
 }
 
-/// Translate a reset's `post_reset_operations` into the override changes the
+/// Translate a reset's `post_reset_operations` into the options updates the
 /// reset applies to its new run, in request order. `ResetWorkflowExecution`
 /// and a batch reset share it: the batcher sends the batch's operations with
 /// each workflow's reset (`service/worker/batcher/activities.go:739-750
 /// @ v1.32.0`).
-pub(crate) fn post_reset_versioning_overrides(
+pub(crate) fn post_reset_updates(
     operations: Vec<workflow::PostResetOperation>,
-) -> Result<Vec<VersioningOverrideChange>, ProtoConversionError> {
-    let mut post_reset_versioning_overrides = Vec::new();
+) -> Result<Vec<tokeira_runtime::PostResetUpdate>, ProtoConversionError> {
+    let mut updates = Vec::new();
     for operation in operations {
         let Some(variant) = operation.variant else {
             return Err(ProtoConversionError::InvalidArgument(
@@ -6994,7 +7071,17 @@ pub(crate) fn post_reset_versioning_overrides(
                 if let Some(fault) = translated.merge_fault {
                     return Err(ProtoConversionError::InvalidArgument(fault));
                 }
-                post_reset_versioning_overrides.push(translated.versioning_override);
+                let requested = translated.checked_override.as_ref();
+                updates.push(tokeira_runtime::PostResetUpdate {
+                    options: tokeira_kernel::PostResetOptions {
+                        versioning_override: to_internal::versioning_override_change_to_kernel(
+                            &translated.versioning_override,
+                        ),
+                        priority: to_internal::priority_change_to_kernel(translated.priority),
+                    },
+                    requested_override: requested.map(versioning_override_to_kernel),
+                    checks_membership: requested.is_some_and(VersioningOverride::checks_membership),
+                });
             }
             _ => {
                 return Err(ProtoConversionError::InvalidArgument(
@@ -7004,7 +7091,7 @@ pub(crate) fn post_reset_versioning_overrides(
         }
     }
 
-    Ok(post_reset_versioning_overrides)
+    Ok(updates)
 }
 
 pub fn reset_response_to_proto(
@@ -12157,7 +12244,7 @@ mod tests {
         .expect("valid Pinned set");
         assert_eq!(
             edge.versioning_override,
-            VersioningOverrideChange::Set(VersioningOverride::PinnedDeployment {
+            VersioningOverrideChange::SetAndRecord(VersioningOverride::PinnedDeployment {
                 deployment_series: "series".to_string(),
                 build_id: "build".to_string(),
             })
@@ -12176,6 +12263,7 @@ mod tests {
                 versioning_override: Some(VersioningOverride::AutoUpgrade),
                 priority: None,
             },
+            None,
         );
         assert!(
             proto

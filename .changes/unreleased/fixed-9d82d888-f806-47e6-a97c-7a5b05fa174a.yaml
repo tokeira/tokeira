@@ -1,0 +1,5 @@
+kind: fixed
+body: Pausing a workflow that is already paused, or unpausing one that is not, is now refused with the error text of v1.32.0.
+time: 2026-12-26T09:00:00+00:00
+custom:
+    Slice: 9d82d888-f806-47e6-a97c-7a5b05fa174a

@@ -401,7 +401,7 @@ async fn dsql_inputs_from_a_reset_successors_copied_batches() -> Result<()> {
                 reapply_exclude_update: false,
                 reapply_exclude_nexus: false,
                 reapply_exclude_all: false,
-                post_reset_versioning_overrides: Vec::new(),
+                post_reset_options: Vec::new(),
                 expected_current_run_key: None,
                 reason: "deliver from the copied history".to_string(),
                 request: context("reset"),

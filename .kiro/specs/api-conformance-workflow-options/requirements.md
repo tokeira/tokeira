@@ -18,7 +18,7 @@ mutable workflow execution options, including `versioning_override`.
 
 `Implemented`. Workflow option changes commit as per-run transitions, update
 deterministic run state, and emit `WorkflowExecutionOptionsUpdated` history
-events with the authored changed fields.
+events that name the versioning override and the Priority the run has afterwards.
 
 ## Evidence From Current Code
 
@@ -30,7 +30,11 @@ events with the authored changed fields.
   mutation (`service/history/api/updateworkflowoptions/api.go @ v1.31.0`).
 - `mergeWorkflowExecutionOptions` treats an empty field mask as a successful no-op;
   `MergeAndApply` emits no event when the merged options equal current state
-  (`service/history/api/updateworkflowoptions/api.go @ v1.31.0`).
+  (`service/history/api/updateworkflowoptions/api.go @ v1.31.0`). It compares the
+  request's override as it was sent with the stored one, which never has the older fields
+  `behavior`, `deployment` and `pinned_version`, so an override that has one of them always
+  writes an event (`service/history/api/updateworkflowoptions/api.go:158`,
+  `service/history/workflow/mutable_state_impl.go:5969-6035 @ v1.32.0`).
 
 ## Option Field Policy
 
@@ -38,7 +42,8 @@ events with the authored changed fields.
 |---|---|---|---|---|
 | Execution reference | Implemented | Validate and resolve | `INVALID_ARGUMENT` / `NOT_FOUND` | n/a |
 | Request identity/id fields | Implemented | Preserve identity when present; this RPC has no request id | field-specific validation | event identity |
-| `versioning_override` | Implemented | Persist concrete Set/Clear changes and apply them to workflow-task routing | `INVALID_ARGUMENT` for malformed values; `FAILED_PRECONDITION` for an implied pin on a non-pinned run or explicit pin outside the task queue | `WorkflowExecutionOptionsUpdated` only when state changes |
+| `versioning_override` | Implemented | Persist concrete Set/Clear changes and apply them to workflow-task routing | `INVALID_ARGUMENT` for malformed values; `FAILED_PRECONDITION` for an implied pin on a non-pinned run or explicit pin outside the task queue | `WorkflowExecutionOptionsUpdated` when state changes, and always for an override in the older fields |
+| `priority` | Implemented | Persist the masked fields and apply them to waiting tasks | `INVALID_ARGUMENT` for malformed values, except in a reset | `WorkflowExecutionOptionsUpdated` only when state changes |
 | Other supported options | Tracked separately | Account for each field before accepting it | field-specific | `WorkflowExecutionOptionsUpdated` when supported and changed |
 | Empty update mask | Implemented | Successful no-op returning current options | none | none |
 
@@ -66,10 +71,51 @@ events with the authored changed fields.
    v1.31.0 reason naming the workflow id and effective behavior.
 7. WHEN an implied pinned override succeeds, THE response, committed state, and history
    event SHALL contain the concrete resolved pinned version, not the unresolved marker.
+   WHEN the mask selects the override, THE response SHALL carry it as the request sent it,
+   with the older fields if it had them and with the resolved version filled in. Otherwise
+   THE response SHALL carry the run's own override. For example, a client that sends
+   `behavior = PINNED` and `pinned_version = "d.b1"` gets these two fields back, while the
+   event and `DescribeWorkflowExecution` carry `pinned`
+   (`service/history/api/updateworkflowoptions/api.go:64-94, 207-235 @ v1.32.0`).
 8. WHEN the requested concrete option state equals the current option state, THE RPC
-   SHALL return current options as a successful no-op and SHALL NOT append history.
+   SHALL return current options as a successful no-op and SHALL NOT append history, except
+   that a selected override with one of the older fields (`behavior`, `deployment` or
+   `pinned_version`) SHALL append its event each time. Such an event SHALL leave a waiting
+   workflow task where it is and SHALL dispatch the waiting activities again. A batch's
+   options operation and a reset's post-reset options SHALL do the same. For example, a
+   client that sends `behavior = AUTO_UPGRADE` twice finds two events, and one that sends
+   `auto_upgrade` twice finds one (`service/history/api/updateworkflowoptions/api.go:158`,
+   `service/history/workflow/mutable_state_impl.go:5969-6086 @ v1.32.0`).
 9. State-dependent implied-pin resolution SHALL occur inside the serialized per-run
    transition. The Edge SHALL NOT resolve it from a separately loaded snapshot.
+10. WHEN a reset carries post-reset options, alone or in a batch, THE new run SHALL take
+    the override and the Priority fields that each mask selects, in request order and
+    merged as an update merges them, before its first workflow task is scheduled. THE
+    override of the request SHALL be checked against the task queue even when the mask
+    leaves it out. For example, a reset whose options are `priority = {priority_key: 2}`
+    with the mask `priority.priority_key` gives the new run priority key 2 and keeps the
+    fairness key that the base run had at the reset point
+    (`service/history/ndc/workflow_resetter.go:1393-1406`,
+    `service/history/api/resetworkflow/api.go:79-84, 272-301 @ v1.32.0`).
+11. WHEN the mask names `priority` and the request has no value for it, THE update or reset
+    SHALL remove the run's Priority and append one event, and doing it again SHALL append
+    none. For example, a run started with priority key 2 then runs with the default key 3,
+    and `DescribeWorkflowExecution` shows no Priority. This is a deliberate difference.
+    v1.32.0 answers that the run has no Priority but goes on dispatching with the old one,
+    and appends an event each time
+    (`service/history/api/updateworkflowoptions/api.go:94, 158, 239-241`,
+    `service/history/workflow/mutable_state_impl.go:5939 @ v1.32.0`). The cost is that the
+    event can't say that the Priority was removed, because the API has a reader ignore an
+    absent one (`temporal/api/history/v1/message.proto`). A reader of the history alone
+    therefore sees no change of the Priority.
+12. WHEN a request sends override fields that contradict each other, THE run SHALL take the
+    new field before the older ones, and `pinned_version` before `deployment`
+    (`common/worker_versioning/worker_versioning.go:1150-1183 @ v1.32.0`). For example,
+    `deployment = {d, b1}` with `pinned_version = "d.b2"` pins the run to `b2`. A
+    `deployment` SHALL still be the only older field that is validated when it is present,
+    and SHALL still skip the check against the task queue (`:779-801, 829-835`). IF the
+    `pinned_version` beside it names no version, THEN THE run SHALL take the `deployment`,
+    where v1.32.0 stores a pin without a version. The same holds for a start.
 
 ### Requirement 2: Validation and Error Behavior
 
@@ -152,10 +198,17 @@ events with the authored changed fields.
 
 #### Acceptance Criteria
 
-1. Every successful update that changes option state SHALL append
-   `WorkflowExecutionOptionsUpdated`; successful no-ops SHALL append no event.
-2. The event SHALL include all supported changed options.
-3. Default fields SHALL not be serialized as fake authored values.
+1. Every successful update that changes option state, or that criterion 1.8 records,
+   SHALL append `WorkflowExecutionOptionsUpdated`; successful no-ops SHALL append no event.
+2. The event SHALL name both options as they are after the update: the versioning override,
+   or `unset_versioning_override` when the run has none, and the Priority when the run has
+   one. For example, a change of the priority alone on a pinned run names the pin too, and
+   on a run without an override sets `unset_versioning_override`
+   (`service/history/api/updateworkflowoptions/api.go:163-167`,
+   `service/history/historybuilder/event_factory.go:401-429 @ v1.32.0`).
+3. Default fields SHALL not be serialized as fake authored values. The event of a start that
+   attaches to the running workflow SHALL name neither option
+   (`service/history/api/startworkflow/api.go:731-741 @ v1.32.0`).
 4. Updated option state SHALL survive process restart and affect subsequent workflow task dispatch.
 5. `WorkflowExecutionOptionsUpdated.identity` SHALL carry the initiating identity for
    direct and batch updates; reset-authored operations use the identity supplied by the

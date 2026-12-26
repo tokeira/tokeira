@@ -566,7 +566,7 @@ async fn apply_operation(
         BatchOperationParams::Reset {
             target,
             reason,
-            post_reset_overrides,
+            post_reset_updates,
             reapply_exclusions,
             identity: _,
         } => {
@@ -588,7 +588,7 @@ async fn apply_operation(
                         fork_event_id,
                         reason: reason.clone(),
                         reapply_exclusions: *reapply_exclusions,
-                        post_reset_overrides: post_reset_overrides
+                        post_reset_updates: post_reset_updates
                             .as_deref()
                             .map_err(|message| EdgeError::BadRequest(message.clone()))?,
                     },

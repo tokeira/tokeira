@@ -49,6 +49,7 @@ pub enum VersioningOverride {
     },
     /// The deprecated deployment form checks names and bypasses membership
     /// (common/worker_versioning/worker_versioning.go:779-801,821-839 @ v1.32.0).
+    /// The version is that of a pinned version beside the deployment, if there is one.
     PinnedDeployment {
         deployment_series: String,
         build_id: String,
@@ -93,6 +94,12 @@ pub enum VersioningOverrideChange {
     SetImpliedPinned,
     /// An absent value on a selected path removes the override.
     Clear,
+    /// A concrete value that came with one of the older fields. The run records it
+    /// even if it has this value already, see
+    /// [`tokeira_kernel::VersioningOverrideChange::SetAndRecord`].
+    SetAndRecord(VersioningOverride),
+    /// As [`Self::SetImpliedPinned`], with one of the older fields beside it.
+    SetImpliedPinnedAndRecord,
 }
 
 /// Priority mutation selected by an execution-options field mask.
@@ -1488,7 +1495,7 @@ pub struct ResetWorkflowExecutionRequest {
     /// (service/history/api/resetworkflow/api.go:233-259 @ v1.32.0).
     pub reapply_exclusions: tokeira_runtime::ResetReapplyExclusions,
     /// Ordered options updates applied to the forked run before its first new WFT.
-    pub post_reset_versioning_overrides: Vec<VersioningOverrideChange>,
+    pub post_reset_updates: Vec<tokeira_runtime::PostResetUpdate>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

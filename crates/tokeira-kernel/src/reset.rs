@@ -144,13 +144,7 @@ impl BasicKernel {
             Some(&fork),
             false,
         )?;
-        for (index, versioning_override) in fork
-            .request
-            .post_reset_versioning_overrides
-            .iter()
-            .cloned()
-            .enumerate()
-        {
+        for (index, options) in fork.request.post_reset_options.iter().enumerate() {
             let mut request = fork.request.request.clone();
             request.request_id = tokeira_types::RequestId(format!(
                 "post-reset-options:{}:{index}",
@@ -160,9 +154,9 @@ impl BasicKernel {
             let options = self.apply_update_execution_options(
                 LoadedRun::Existing(transition.next_state.clone()),
                 UpdateExecutionOptionsRequest {
-                    versioning_override,
+                    versioning_override: options.versioning_override.clone(),
                     completion_callbacks: FieldChange::Unchanged,
-                    priority: FieldChange::Unchanged,
+                    priority: options.priority.clone(),
                     attached_completion_callbacks: Vec::new(),
                     attached_links: Vec::new(),
                     attached_request_id: None,

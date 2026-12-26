@@ -553,7 +553,7 @@ mod tests {
             state.reset_run_id = match redirect { 1 => Some(state.run_id), 2 => Some(RunId::new()), _ => None };
             let reset = ResetRequest {
                 fork_event_id: 3, new_run_id: RunId::new(), reapply_exclude_signal: false,
-                reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false, post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false, post_reset_options:Vec::new(),
                 expected_current_run_key: Some(state.run_key), reason: "reset".into(),
                 request: RequestContext::unattributed(start.now), now: start.now,
             };

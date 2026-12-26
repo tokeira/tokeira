@@ -858,7 +858,7 @@ fn arb_reset_request(
             reapply_exclude_update: false,
             reapply_exclude_nexus: false,
             reapply_exclude_all: false,
-            post_reset_versioning_overrides: Vec::new(),
+            post_reset_options: Vec::new(),
             expected_current_run_key: None,
             reason,
             request: request_context(&request_id, now),
@@ -1087,13 +1087,23 @@ fn arb_update_execution_options_request(
                 VersioningOverride::AutoUpgrade
             )),
             Just(VersioningOverrideChange::Clear),
+            Just(VersioningOverrideChange::SetAndRecord(
+                VersioningOverride::AutoUpgrade
+            )),
         ],
         arb_field_change(prop::collection::vec(Just(completion_callback()), 0..3)),
         arb_small_string().prop_map(Some),
         arb_small_string(),
+        arb_field_change(arb_priority_patch()),
     )
         .prop_map(
-            move |(versioning_override, completion_callbacks, attached_request_id, request_id)| {
+            move |(
+                versioning_override,
+                completion_callbacks,
+                attached_request_id,
+                request_id,
+                priority,
+            )| {
                 UpdateExecutionOptionsRequest {
                     versioning_override,
                     completion_callbacks,
@@ -1102,11 +1112,106 @@ fn arb_update_execution_options_request(
                     attached_request_id,
                     request: request_context(&request_id, now),
                     now,
-                    priority: FieldChange::Unchanged,
+                    priority,
                     completion_callback_limit: None,
                 }
             },
         )
+}
+
+fn arb_priority_patch() -> impl Strategy<Value = PriorityPatch> {
+    (
+        prop::option::of(0i32..3),
+        prop::option::of(arb_small_string()),
+        prop::option::of(0.1f32..10.0),
+    )
+        .prop_map(
+            |(priority_key, fairness_key, fairness_weight)| PriorityPatch {
+                priority_key,
+                fairness_key,
+                fairness_weight,
+            },
+        )
+}
+
+/// The options that an update meets: an override, or none, and a priority, or none.
+fn arb_options() -> impl Strategy<Value = Options> {
+    (
+        prop::option::of(Just(VersioningOverride::AutoUpgrade)),
+        arb_priority(),
+    )
+}
+
+type Options = (Option<VersioningOverride>, Option<Priority>);
+
+fn with_options(mut state: WorkflowState, (override_, priority): Options) -> WorkflowState {
+    state.set_versioning_override(override_);
+    state.priority = priority;
+    state
+}
+
+/// The options that an update leaves, and what its event names: both options once one of
+/// them changes or came in the older fields, and neither for an update that only attaches
+/// (`MergeAndApply`, service/history/api/updateworkflowoptions/api.go:142-167 @ v1.32.0).
+fn model_options_update(
+    before: &Options,
+    req: &UpdateExecutionOptionsRequest,
+) -> (
+    Options,
+    FieldChange<VersioningOverride>,
+    FieldChange<Priority>,
+) {
+    let mut recorded = false;
+    let override_ = match &req.versioning_override {
+        VersioningOverrideChange::Unchanged => before.0.clone(),
+        VersioningOverrideChange::Set(value) => Some(value.clone()),
+        VersioningOverrideChange::SetAndRecord(value) => {
+            recorded = true;
+            Some(value.clone())
+        }
+        VersioningOverrideChange::Clear => None,
+        VersioningOverrideChange::SetImpliedPinned
+        | VersioningOverrideChange::SetImpliedPinnedAndRecord => {
+            unreachable!("generator excludes state-dependent implied pins")
+        }
+    };
+    let priority = match &req.priority {
+        FieldChange::Unchanged => before.1.clone(),
+        FieldChange::Set(patch) => {
+            let mut merged = before.1.clone().unwrap_or(Priority {
+                priority_key: 0,
+                fairness_key: String::new(),
+                fairness_weight: 0.0,
+            });
+            if let Some(value) = patch.priority_key {
+                merged.priority_key = value;
+            }
+            if let Some(value) = &patch.fairness_key {
+                merged.fairness_key.clone_from(value);
+            }
+            if let Some(value) = patch.fairness_weight {
+                merged.fairness_weight = value;
+            }
+            Some(merged)
+        }
+        FieldChange::Clear => None,
+    };
+    let after = (override_, priority);
+    if after == *before && !recorded {
+        return (after, FieldChange::Unchanged, FieldChange::Unchanged);
+    }
+    let named_override = match &after.0 {
+        Some(value) => FieldChange::Set(value.clone()),
+        None => FieldChange::Clear,
+    };
+    let named_priority = match &after.1 {
+        Some(value) => FieldChange::Set(value.clone()),
+        // Only a client that removes the priority has it cleared. The wire event has no
+        // field for that.
+        None if before.1.is_some() => FieldChange::Clear,
+        None => FieldChange::Unchanged,
+    };
+    (after, named_override, named_priority)
 }
 
 fn arb_retry_policy() -> impl Strategy<Value = RetryPolicy> {
@@ -6826,10 +6931,14 @@ proptest! {
     }
 
     #[test]
-    fn property_60_update_execution_options_event_and_dedup(req in arb_update_execution_options_request(fixed_now())) {
+    fn property_60_update_execution_options_event_and_dedup(
+        before in arb_options(),
+        req in arb_update_execution_options_request(fixed_now()),
+    ) {
         let now = fixed_now();
+        let (_, named_override, named_priority) = model_options_update(&before, &req);
         let transition = kernel().apply(
-            LoadedRun::Existing(make_open_state(now)),
+            LoadedRun::Existing(with_options(make_open_state(now), before)),
             Command::UpdateExecutionOptions(req.clone()),
         ).unwrap();
 
@@ -6846,13 +6955,7 @@ proptest! {
                 priority,
             } => {
                 prop_assert_eq!(identity, req.request.caller_identity.as_deref().unwrap_or_default());
-                let expected_versioning_override = match &req.versioning_override {
-                    VersioningOverrideChange::Unchanged => FieldChange::Unchanged,
-                    VersioningOverrideChange::Set(value) => FieldChange::Set(value.clone()),
-                    VersioningOverrideChange::Clear => FieldChange::Unchanged,
-                    VersioningOverrideChange::SetImpliedPinned => unreachable!("generator excludes state-dependent implied pins"),
-                };
-                prop_assert_eq!(versioning_override, &expected_versioning_override);
+                prop_assert_eq!(versioning_override, &named_override);
                 prop_assert_eq!(
                     completion_callbacks,
                     &stamp_callback_field_change(&req.completion_callbacks, req.now)
@@ -6863,7 +6966,7 @@ proptest! {
                 );
                 prop_assert_eq!(attached_links, &req.attached_links);
                 prop_assert_eq!(attached_request_id, &req.attached_request_id);
-                prop_assert_eq!(priority, &FieldChange::Unchanged);
+                prop_assert_eq!(priority, &named_priority);
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -6929,20 +7032,22 @@ proptest! {
     }
 
     #[test]
-    fn property_61_update_execution_options_state_mutation(req in arb_update_execution_options_request(fixed_now()), callback_count in 0usize..3usize) {
+    fn property_61_update_execution_options_state_mutation(
+        before in arb_options(),
+        req in arb_update_execution_options_request(fixed_now()),
+        callback_count in 0usize..3usize,
+    ) {
         let now = fixed_now();
-        let base = with_execution_options(make_open_state(now), callback_count);
+        let base = with_options(
+            with_execution_options(make_open_state(now), callback_count),
+            before.clone(),
+        );
         let transition = kernel().apply(
             LoadedRun::Existing(base.clone()),
             Command::UpdateExecutionOptions(req.clone()),
         ).unwrap();
 
-        let expected_versioning_override = match req.versioning_override {
-            VersioningOverrideChange::Unchanged => base.versioning_override().cloned(),
-            VersioningOverrideChange::Set(versioning_override) => Some(versioning_override),
-            VersioningOverrideChange::Clear => None,
-            VersioningOverrideChange::SetImpliedPinned => unreachable!("generator excludes state-dependent implied pins"),
-        };
+        let ((expected_override, expected_priority), ..) = model_options_update(&before, &req);
         let expected_completion_callbacks = match req.completion_callbacks {
             FieldChange::Unchanged => base.completion_callbacks,
             FieldChange::Set(completion_callbacks) => stamp_callbacks(completion_callbacks, req.now),
@@ -6953,20 +7058,27 @@ proptest! {
             .chain(stamp_callbacks(req.attached_completion_callbacks, req.now))
             .collect::<Vec<_>>();
 
-        prop_assert_eq!(transition.next_state.versioning_override().cloned(), expected_versioning_override);
+        prop_assert_eq!(transition.next_state.versioning_override().cloned(), expected_override);
+        prop_assert_eq!(&transition.next_state.priority, &expected_priority);
         prop_assert_eq!(transition.next_state.completion_callbacks, expected_completion_callbacks);
     }
 
     #[test]
     fn property_62_update_execution_options_does_not_schedule_wft_or_close(
+        before in arb_options(),
         req in arb_update_execution_options_request(fixed_now()),
         with_pending in any::<bool>(),
     ) {
         let now = fixed_now();
+        // Naming both options in the event moves the waiting task only when one of them
+        // changes: v1.32.0 leaves the task of an equal override in place
+        // (service/history/workflow/mutable_state_impl.go:6038-6075 @ v1.32.0).
+        let options_changed = model_options_update(&before, &req).0 != before;
+        let state = with_options(make_open_state(now), before);
         let state = if with_pending {
-            with_pending_wft(make_open_state(now), 82, None, 0)
+            with_pending_wft(state, 82, None, 0)
         } else {
-            make_open_state(now)
+            state
         };
         let pending = state.pending_workflow_task.clone();
         let transition = kernel().apply(
@@ -6979,7 +7091,7 @@ proptest! {
             _ => None,
         }).collect::<Vec<_>>();
         let mut expected = pending;
-        if let Some(task) = &mut expected && transition.next_state.versioning_override().is_some() {
+        if let Some(task) = &mut expected && options_changed {
             prop_assert_eq!(deliveries.len(), 1);
             prop_assert_ne!(task.logical_seq, deliveries[0]);
             task.logical_seq = deliveries[0];
@@ -7036,6 +7148,8 @@ proptest! {
         deployment_name in arb_small_string(),
         build_id in arb_small_string(),
         pinned_before_update in any::<bool>(),
+        older_fields in any::<bool>(),
+        already_overridden in any::<bool>(),
     ) {
         let now = fixed_now();
         let version = WorkerDeploymentVersionRef { deployment_name, build_id };
@@ -7049,8 +7163,20 @@ proptest! {
             deployment_version: Some(version.clone()),
             ..WorkflowVersioningInfo::default()
         });
+        // The pin that the update asks for is already in place, so only the older
+        // fields write an event for it.
+        let equal = pinned_before_update && already_overridden;
+        if equal {
+            state.set_versioning_override(Some(VersioningOverride::Pinned {
+                version: version.clone(),
+            }));
+        }
         let command = Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
-            versioning_override: VersioningOverrideChange::SetImpliedPinned,
+            versioning_override: if older_fields {
+                VersioningOverrideChange::SetImpliedPinnedAndRecord
+            } else {
+                VersioningOverrideChange::SetImpliedPinned
+            },
             completion_callbacks: FieldChange::Unchanged,
             attached_completion_callbacks: Vec::new(),
             attached_links: Vec::new(),
@@ -7067,6 +7193,10 @@ proptest! {
                 .unwrap();
             let expected = VersioningOverride::Pinned { version };
             prop_assert_eq!(transition.next_state.versioning_override(), Some(&expected));
+            if equal && !older_fields {
+                prop_assert!(transition.is_noop());
+                return Ok(());
+            }
             let event_records_concrete_pin = matches!(
                 &transition.history_events[0].kind,
                 HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -7087,21 +7217,30 @@ proptest! {
 
     // Feature: api-conformance-workflow-options, Property 5
     #[test]
-    fn property_64_equal_execution_options_produce_no_write_set(
-        existing in prop::option::of(Just(VersioningOverride::AutoUpgrade)),
-        use_unchanged in any::<bool>(),
+    fn property_64_equal_execution_options_write_only_for_the_older_fields(
+        options in arb_options(),
+        names_override in any::<bool>(),
+        names_priority in any::<bool>(),
+        older_fields in any::<bool>(),
     ) {
         let now = fixed_now();
-        let mut state = make_open_state(now);
-        state.set_versioning_override(existing.clone());
-        let change = if use_unchanged {
-            VersioningOverrideChange::Unchanged
-        } else {
-            match existing {
-                Some(value) => VersioningOverrideChange::Set(value),
-                None => VersioningOverrideChange::Clear,
-            }
+        let recorded = names_override && older_fields && options.0.is_some();
+        let change = match &options.0 {
+            _ if !names_override => VersioningOverrideChange::Unchanged,
+            Some(value) if older_fields => VersioningOverrideChange::SetAndRecord(value.clone()),
+            Some(value) => VersioningOverrideChange::Set(value.clone()),
+            None => VersioningOverrideChange::Clear,
         };
+        let priority = match &options.1 {
+            _ if !names_priority => FieldChange::Unchanged,
+            Some(value) => FieldChange::Set(PriorityPatch {
+                priority_key: Some(value.priority_key),
+                fairness_key: Some(value.fairness_key.clone()),
+                fairness_weight: Some(value.fairness_weight),
+            }),
+            None => FieldChange::Clear,
+        };
+        let state = with_options(make_open_state(now), options);
         let before = state.clone();
         let transition = kernel()
             .apply(
@@ -7114,14 +7253,22 @@ proptest! {
                     attached_request_id: None,
                     request: request_context("noop", now),
                     now,
-                    priority: FieldChange::Unchanged,
+                    priority,
                     completion_callback_limit: None,
                 }),
             )
             .unwrap();
 
-        prop_assert!(transition.is_noop());
-        prop_assert_eq!(transition.next_state, before);
+        prop_assert_eq!(transition.is_noop(), !recorded);
+        prop_assert_eq!(transition.history_events.len(), usize::from(recorded));
+        prop_assert_eq!(
+            transition.next_state.versioning_override(),
+            before.versioning_override()
+        );
+        prop_assert_eq!(&transition.next_state.priority, &before.priority);
+        if !recorded {
+            prop_assert_eq!(transition.next_state, before);
+        }
     }
 }
 
@@ -10742,7 +10889,7 @@ fn reset_reapplies_the_pending_one_time_override() {
             reapply_exclude_update: false,
             reapply_exclude_nexus: false,
             reapply_exclude_all: false,
-            post_reset_versioning_overrides: vec![],
+            post_reset_options: vec![],
             expected_current_run_key: None,
             reason: "reset".into(),
             request: request_context("reset", now),

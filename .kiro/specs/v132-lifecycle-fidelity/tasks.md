@@ -355,9 +355,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       run was already tolerated. No kernel or storage change. Covered by Property 19.
   - [x] 4.3 Batch reset carries post-reset operations
     - _Requirements: 16.4_
-    - DONE: `BatchOperationParams::Reset.post_reset_overrides`, translated by the shared
-      `post_reset_versioning_overrides` and checked per workflow by the shared
-      `resolve_post_reset_overrides`. Tests: `batch_reset_carries_post_reset_operations`
+    - DONE: `BatchOperationParams::Reset.post_reset_updates`, translated by the shared
+      `post_reset_updates` and checked per workflow by the shared
+      `reset_run`. Tests: `batch_reset_carries_post_reset_operations`
       (`crates/tokeira-edge/src/translate/batch.rs`) and
       `run_batch_operation_dispatches_delete_and_reset`
       (`crates/tokeira-edge/tests/batch_operations.rs`).
@@ -365,7 +365,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     `versioning_info.version`
     - _Requirements: 16.4, 16.5, 16.6, 16.7_
     - DONE: a refused post-reset operation is kept as `Err(message)` in
-      `post_reset_overrides` and fails each workflow's reset; the batch carries
+      `post_reset_updates` and fails each workflow's reset; the batch carries
       `reapply_exclude_signal` and `reapply_exclude_update` through the shared
       `reset_reapply_exclusions`; each reset runs with `deterministic_request_id`'s id;
       describe backfills `versioning_info.version` from `deployment_version`. Tests:

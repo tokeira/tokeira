@@ -6,8 +6,8 @@
 
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    ActivityControlTarget, ActivityRetryPolicyPatch, FieldChange, PriorityPatch,
-    VersioningOverrideChange,
+    ActivityControlTarget, ActivityRetryPolicyPatch, FieldChange, PostResetOptions, PriorityPatch,
+    VersioningOverride, VersioningOverrideChange,
 };
 pub use tokeira_storage::{BatchOperationState, BatchOperationType};
 use tokeira_types::{NamespaceId, Payloads, TaskQueueName};
@@ -37,13 +37,13 @@ pub enum BatchOperationParams {
         identity: String,
         target: BatchResetTarget,
         reason: String,
-        /// Overrides applied to each reset run, in request order, as a direct
+        /// Options updates applied to each reset run, in request order, as a direct
         /// reset with the same `post_reset_operations` applies them. An
         /// operation any reset would refuse is kept as its refusal message:
         /// the batch still starts and each workflow's reset fails with it, as
         /// each reset the batcher sends fails
         /// (`service/worker/batcher/activities.go:739-750 @ v1.32.0`).
-        post_reset_overrides: Result<Vec<BatchPostResetOverride>, String>,
+        post_reset_updates: Result<Vec<PostResetUpdate>, String>,
         /// What each reset leaves out of its reapply, or its INTERNAL refusal.
         /// The batcher forwards the selected reapply type to each reset, so an
         /// unknown value fails the item after target resolution
@@ -123,12 +123,17 @@ pub struct ResetReapplyExclusions {
     pub all: bool,
 }
 
-/// One post-reset override a batch reset applies to each reset run.
+/// One options update that a reset applies to its new run. A client's reset carries it,
+/// and so does each reset of a batch, for which it is translated once.
 #[derive(Clone, Debug, PartialEq)]
-pub struct BatchPostResetOverride {
-    /// The override change, translated once when the batch starts.
-    pub change: VersioningOverrideChange,
-    /// Whether a pinned version must be present in the base run's task queue.
+pub struct PostResetUpdate {
+    /// What the update mask selects.
+    pub options: PostResetOptions,
+    /// The override of the request, even if the mask leaves it out. A reset checks and
+    /// reactivates its version all the same
+    /// (service/history/api/resetworkflow/api.go:79-84, 206-212, 272-301 @ v1.32.0).
+    pub requested_override: Option<VersioningOverride>,
+    /// Whether that version must be present in the base run's task queue.
     /// The kernel override cannot tell a pin from one asked for with the
     /// deprecated deployment form, which the membership check skips, so the
     /// edge records the answer when it translates the request.

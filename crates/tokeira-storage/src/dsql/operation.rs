@@ -180,9 +180,10 @@ fn mark_all(checkouts: &Checkouts, mark: fn(&ConnectionFlags)) {
 /// connection the operation checked out, and any other failure, or the
 /// future being dropped before it finishes, has them settled.
 ///
-/// `span` must be named `dsql.<operation>`; see
-/// [`statement_accounting::in_operation`], which boxes `future` so the
-/// operation's state lives on the heap, not in each caller's future.
+/// `span` must be named `dsql.<operation>`, or none, when the method's own span
+/// already names the operation; see [`statement_accounting::in_operation`],
+/// which boxes `future` so the operation's state lives on the heap, not in each
+/// caller's future.
 pub fn in_operation<F>(span: Span, future: F) -> impl Future<Output = F::Output> + Send
 where
     F: Future + Send,

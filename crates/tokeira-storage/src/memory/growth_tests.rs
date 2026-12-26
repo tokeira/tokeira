@@ -1,4 +1,5 @@
-//! Which maps of the store move their entries when they grow.
+//! Which maps of the store move their entries when they grow, and what a
+//! deleted run leaves in them.
 //!
 //! A full `HashMap` moves all its entries to a bigger table within one insert,
 //! here under the store's lock, so every request waits for it. Of the maps that
@@ -12,40 +13,54 @@ use super::{
     *,
 };
 
-/// How many entries the next insert into a map may have to move.
-pub(super) trait MovedAtOnce {
+pub(super) trait Entries {
+    fn entries(&self) -> usize;
+
+    /// How many entries the next insert may have to move.
     fn moved_at_once(&self) -> usize;
 }
 
-impl<K, V> MovedAtOnce for HashMap<K, V> {
+impl<K, V> Entries for HashMap<K, V> {
+    fn entries(&self) -> usize {
+        self.len()
+    }
+
     fn moved_at_once(&self) -> usize {
         self.len()
     }
 }
 
-impl<K, V> MovedAtOnce for BTreeMap<K, V> {
+impl<K, V> Entries for BTreeMap<K, V> {
+    fn entries(&self) -> usize {
+        self.len()
+    }
+
     /// None beyond a few nodes of 11, however many entries there are.
     fn moved_at_once(&self) -> usize {
         0
     }
 }
 
-/// The maps whose next insert may move entries, with their number. It names
+/// Each map with a number of its entries, where that is not zero. It names
 /// every field of the store, so that a new map can't be forgotten.
-macro_rules! maps_that_move {
-    ($state:expr, maps: [$($map:ident)+], others: [$($other:ident)+]) => {{
+macro_rules! maps_with {
+    ($state:expr, $number:ident, maps: [$($map:ident)+], others: [$($other:ident)+]) => {{
         let StoreState { $($map,)+ $($other: _,)+ } = $state;
-        [$((stringify!($map), $map.moved_at_once())),+]
+        [$((stringify!($map), $number($map))),+]
             .into_iter()
             .filter(|(_, entries)| *entries > 0)
             .collect::<Vec<_>>()
     }};
 }
 
-async fn maps_that_move(store: &InMemoryStore) -> Vec<(&'static str, usize)> {
+async fn maps_with(
+    store: &InMemoryStore,
+    number: fn(&dyn Entries) -> usize,
+) -> Vec<(&'static str, usize)> {
     let store = store.inner.lock().await;
-    maps_that_move!(
+    maps_with!(
         &*store,
+        number,
         maps: [
             current_open current_execution execution_index runs retained_runs
             workflow_dispatch outbound_operations outbound_intents preparations
@@ -64,6 +79,10 @@ async fn maps_that_move(store: &InMemoryStore) -> Vec<(&'static str, usize)> {
             modeled_outbound_transactions
         ]
     )
+}
+
+async fn maps_that_move(store: &InMemoryStore) -> Vec<(&'static str, usize)> {
+    maps_with(store, |map| map.moved_at_once()).await
 }
 
 #[tokio::test]
@@ -106,6 +125,14 @@ async fn a_run_adds_to_no_hash_map_but_the_two_that_a_purge_walks() {
     assert!(matches!(deleted, DeleteRunResult::Deleted { .. }));
     // The deleted run's state waits for its purge, in a sorted map.
     assert_eq!(maps_that_move(&store).await, [("request_dedupe", 1)]);
+
+    store.purge_run(closed.run_key).await.unwrap();
+    // The projector has not taken the run's records yet: a start, a close and
+    // a deletion.
+    assert_eq!(
+        maps_with(&store, |map| map.entries()).await,
+        [("projection_log", 3), ("latest_projection_keys", 1)]
+    );
 }
 
 /// A growing map moves its entries, so a run's entry must hold a pointer to

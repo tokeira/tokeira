@@ -25,7 +25,7 @@ use tokeira_types::{NamespaceId, RunKey, ShardId};
 use uuid::Uuid;
 
 #[cfg(test)]
-use super::growth_tests::MovedAtOnce;
+use super::growth_tests::Entries;
 use crate::{
     STICKY_WORKFLOW_PAGE_LIMIT, StickyWorkflowDispatchPage, WorkflowDiscoveryRange,
     WorkflowDispatchPage, WorkflowDispatchPosition, WorkflowDispatchRouting, WorkflowDispatchRow,
@@ -261,7 +261,11 @@ fn of_home(
 }
 
 #[cfg(test)]
-impl MovedAtOnce for WorkflowDispatchRows {
+impl Entries for WorkflowDispatchRows {
+    fn entries(&self) -> usize {
+        self.rows.len() + self.queues.len() + self.homes.len() + self.sticky_homes.len()
+    }
+
     fn moved_at_once(&self) -> usize {
         self.rows.moved_at_once()
     }

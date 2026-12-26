@@ -170,12 +170,14 @@ type BundleLeaseRow = (Option<String>, ShardEpoch, Option<String>);
 ///
 /// A map that gets an entry for every run is a `BTreeMap`, which grows a small
 /// node at a time. A `HashMap` that is full moves all its entries to a bigger
-/// table at once, and every request waits for that, for longer the more runs
-/// are stored.
+/// table at once, and every request waits for that, for longer the more
+/// entries it holds.
 ///
 /// `runs` and `request_dedupe` are hash maps nevertheless. Each deleted run's
 /// purge walks all of both, and a walk over a sorted map takes two to three
-/// times as long.
+/// times as long. So requests still wait when one of the two grows. The second
+/// grows with the requests and not only with the runs: a start, a signal or an
+/// update, for example, each leaves a record until its run is purged.
 #[derive(Default)]
 struct StoreState {
     /// Current open run per workflow.
@@ -3268,7 +3270,9 @@ impl RunRepository for InMemoryStore {
             let rows: Vec<(RunKey, WorkflowState)> = match phase {
                 RecoveryPhase::Legacy => Vec::new(),
                 // The placements are in the page's order, so the walk ends with
-                // the page and copies no other state.
+                // the page and copies no other state. It passes over the runs
+                // that need no recovery, all of them if they are too few to
+                // fill the page.
                 RecoveryPhase::Flagged => store
                     .run_shard_map
                     .range((

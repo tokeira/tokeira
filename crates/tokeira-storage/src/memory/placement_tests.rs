@@ -127,7 +127,7 @@ proptest! {
             assert_eq!(store.snapshot().await.unwrap(), before, "completed marker reads do not scan or write");
             for (key, home) in expected {
                 store.reconcile_workflow_dispatch_run(home, key, WriteFence::Unfenced).await.unwrap();
-                assert_eq!(store.inner.lock().await.workflow_dispatch[&key].execution_home, home);
+                assert_eq!(store.inner.lock().await.workflow_dispatch.get(&key).unwrap().execution_home, home);
             }
         });
     }
@@ -297,8 +297,9 @@ async fn exact_stopped_reset_recovers_placement_before_dispatch_repair() {
         .reconcile_workflow_dispatch_run(home, key, WriteFence::Unfenced)
         .await
         .unwrap();
+    let repaired = restored.inner.lock().await;
     assert_eq!(
-        restored.inner.lock().await.workflow_dispatch[&key].execution_home,
+        repaired.workflow_dispatch.get(&key).unwrap().execution_home,
         home
     );
 }

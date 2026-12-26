@@ -238,7 +238,7 @@ async fn memory_legacy_step(store: &InMemoryStore, key: RunKey, observation: &Ob
         transition_seq: state.transition_seq,
         context,
     });
-    durable.runs.insert(key, state);
+    durable.runs.insert(key, Box::new(state));
 }
 
 async fn prune_fixture_images(store: &InMemoryStore) {
@@ -368,7 +368,7 @@ proptest! {
             }
             {
                 let mut durable = store.inner.lock().await;
-                durable.runs.insert(key, state.clone());
+                durable.runs.insert(key, Box::new(state.clone()));
                 durable.history_size.insert(key, 99);
                 if image_case != 0 {
                     durable.append_projection_record(record.clone());
@@ -389,12 +389,12 @@ proptest! {
                 assert_eq!(loaded.used_worker_deployment_versions, Some(expected));
             }
             let stored = store.inner.lock().await;
-            assert_eq!(stored.runs[&key], state);
+            assert_eq!(*stored.runs[&key], state);
             assert_eq!(stored.projection_image_lookups.load(Ordering::Relaxed), usize::from(!ready));
             drop(stored);
             let snapshot = store.snapshot().await.unwrap();
             let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
-            assert_eq!(restored.inner.lock().await.runs[&key], state);
+            assert_eq!(*restored.inner.lock().await.runs[&key], state);
         });
     }
 
@@ -423,7 +423,7 @@ proptest! {
                     assert_eq!(new_state.used_worker_deployment_versions, carried);
                     assert_eq!(store.load_run(key).await.unwrap(), LoadedRun::Existing(new_state.clone()));
                     let durable = store.inner.lock().await;
-                    assert_eq!(durable.runs[&key], new_state);
+                    assert_eq!(*durable.runs[&key], new_state);
                     assert_eq!(durable.latest_image(key).unwrap().context, expected);
                     assert_eq!(durable.projection_image_lookups.load(Ordering::Relaxed), 0);
                     drop(durable);
@@ -445,7 +445,7 @@ proptest! {
                     let mut state = fresh_transition(key).next_state;
                     state.transition_seq = TransitionSeq(sequence);
                     state.used_worker_deployment_versions = None;
-                    store.inner.lock().await.runs.insert(key, state.clone());
+                    store.inner.lock().await.runs.insert(key, Box::new(state.clone()));
                     let before = store.snapshot().await.unwrap();
                     let mut transition = following(&state);
                     transition.next_state.search_attributes.0.insert("TemporalUsedWorkerDeploymentVersions".into(), SearchAttrValue::KeywordList(values.clone()));
@@ -674,7 +674,7 @@ proptest! {
                         let carried = transition.next_state.used_worker_deployment_versions.clone();
                         let applied = applied(commit(&store, transition, bundle, WriteFence::Unfenced).await.unwrap());
                         assert_eq!(applied.used_worker_deployment_versions, carried);
-                        assert_eq!(store.inner.lock().await.runs[&key], applied);
+                        assert_eq!(*store.inner.lock().await.runs[&key], applied);
                         (expected, carried.expect("a ready list"))
                     };
                     assert_eq!(store.inner.lock().await.latest_image(key).unwrap().context, expected);
@@ -705,7 +705,8 @@ proptest! {
 
                 let unseeded = InMemoryStore::from_snapshot(&persisted).unwrap();
                 let legacy_blob = legacy_codec::encode_workflow_state(&ready).unwrap();
-                unseeded.inner.lock().await.runs.insert(key, crate::codec::decode_workflow_state(key, &legacy_blob).unwrap());
+                let legacy = crate::codec::decode_workflow_state(key, &legacy_blob).unwrap();
+                unseeded.inner.lock().await.runs.insert(key, Box::new(legacy));
                 prune_fixture_images(&unseeded).await;
                 let LoadedRun::Existing(lost) = unseeded.load_run(key).await.unwrap() else { panic!("negative control") };
                 assert_eq!(lost.used_worker_deployment_versions, Some(Vec::new()));

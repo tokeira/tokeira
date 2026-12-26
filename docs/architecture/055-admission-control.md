@@ -217,7 +217,7 @@ A runtime node should admit ingress based on:
 
 Runtime ingress is where the platform decides whether work can be handled **now**, should be **queued locally**, or should be **deflected/retried**.
 
-Under load, the first work refused is a new start: a call about to create a run. Work for runs already admitted keeps flowing: polls, completions, signals and updates. The limit on new starts follows the engine's own signals, such as how late its tasks run and how long its commits take. It disappears once the engine is healthy again.
+Under an overload that lasts, the first work refused is a new start: a call about to create a run. The limit on new starts never refuses work for runs already admitted: polls, completions, signals and updates. It follows the engine's own signals, such as how long its runs wait to be worked on and how long its commits take. It never goes below ten starts a second, and it disappears once the engine is healthy again.
 
 A runtime node should not accept unbounded ingress merely because Edge accepted it.
 
@@ -225,18 +225,26 @@ A runtime node should not accept unbounded ingress merely because Edge accepted 
 
 The engine builds this part today. It refuses only a client's start that is about to create a run: `StartWorkflowExecution`, `SignalWithStartWorkflowExecution`, the start leg of `ExecuteMultiOperation`, and `StartActivityExecution`. A start that returns or reaches a run already there is answered as before. The engine's own starts are never refused: a child, a continue-as-new run, a retry, a cron run, a scheduled run, or the run a reset creates.
 
+What it does for an overloaded server was measured once on DSQL, on one server with 50 connections. It keeps up with 100 workflows a second and was offered 250 for four minutes. Of the workflows begun in the last of those minutes, 10,874 of 15,000 finished with the limit and 3,329 without it. The price: a start over the limit is refused, and its client tries again. Half of the workflows that finished took more than 6 seconds, and in each minute 23 to 40% got no place within 30. It was one run with the limit and one without, with one kind of workflow. It says nothing about several servers together, other mixes of work, or a larger overload.
+
+For a server that is short of CPU no gain was seen. With the in-memory store on two cores, offered three times what it finishes, an optimised build stopped finishing workflows with the limit and without it. On a debug build offered far more than it finishes, fewer finished with the limit than without it, in three pairs of runs.
+
 Once a second the engine reads four signals of its own load:
 
 | Signal | What it measures | Target |
 | --- | --- | --- |
-| `scheduling_delay` | How long a woken task waits for a worker thread, from a probe that yields every 5 ms. | Twice its lowest value in the last ten minutes, at most 50 ms. |
-| `commit_time` | How long one DSQL commit takes. | Twice its lowest value in the last ten minutes, at most 250 ms. |
-| `permit_wait` | How long a call waits for a DSQL connection permit. | Twice its lowest value in the last ten minutes, at most 100 ms. |
+| `activation_wait` | How long a run with work waits for an activation slot. A node works on as many runs at once as it has slots. | Between 500 ms and 1 s. |
+| `commit_time` | How long one DSQL commit of a run or a standalone activity takes, its wait for a connection included. | Between 750 ms and 1.5 s. |
+| `permit_wait` | How long a commit or a read waits for a DSQL connection. Other work, such as the visibility records, waits in the same line and is not counted. | Between 300 and 400 ms. |
 | `commit_failures` | The share of DSQL commits that fail. | 1%. |
 
-A latency signal's value is the p99 of its last three seconds of samples, and never less than 1 ms. A signal with fewer than 100 samples in that window has no value and counts as within target. The in-memory store has no DSQL, so an in-memory engine reads its scheduling delay alone.
+A latency signal's target is twice its lowest value in the last ten minutes, kept between the two numbers above. The lower one is where a delay starts to say something: while connections are free, a commit gets one in under a millisecond, and twice that is no overload. The upper one is what no engine should get used to.
 
-While every signal is within target, the limit stays open and admits every start. When one goes over, the limit is set a little below the rate the engine has been admitting. While the overload lasts it is cut again, by at most half and no more than once every six seconds. Once the signals recover it rises step by step while starts are still being refused, and opens again after a minute in which none are.
+A latency signal's value is the p99 of its last three seconds. Work still waiting or still running counts with its time so far, and so does work that was given up, so an engine that finishes nothing is seen. With fewer than 100 samples the value is the second-longest time among the work under way, and with fewer than two of those there is no value, which counts as within target: one stuck call says nothing about the engine. The in-memory store has no DSQL, so an in-memory engine judges its load by the wait for a slot alone. That wait misses some overloads: at one and a half times what the engine can finish, runs still get their slots in time, and then wait to be handed to a worker, which no signal measures.
+
+Beside them it measures the **scheduling delay**: how long a woken task waits behind the others on its worker thread, from a probe that asks for a turn every 5 ms. It is reported as the signal `scheduling_delay`, has no target, and limits no start. No number would do for one. On a single core it read 12 to 115 ms while the engine finished everything it was offered, and from 22 ms on when it was offered more than it could finish. The price: a program that embeds the engine and blocks its threads shows in this signal, and limits no start.
+
+While every signal is within target, the limit stays open and admits every start. One slow moment changes nothing: the engine counts as overloaded only after five seconds in a row with a signal over its target. If it has been admitting ten starts a second or more by then, the limit is set to nine tenths of the busiest recent rate. Below that rate the starts are not what overloads it, and no limit is set. While the overload lasts the limit is cut again, by at most half and no more than once every six seconds, and never below ten starts a second. Once the signals recover it rises step by step while starts are still being refused, and opens again after a minute in which none are. Nothing tells the engine how much it can finish, so under an overload that goes on the limit keeps swinging: it rises until a signal is over its target, and falls until the signal is back. In the run on DSQL it went from about 210 a second to about 120 and back once a minute.
 
 A refused start gets `RESOURCE_EXHAUSTED` with a `ResourceExhaustedFailure` of cause `SYSTEM_OVERLOADED` and scope `SYSTEM`, and the message *The server is at capacity; retry the start after a backoff.* That is the shape the targeted Temporal release gives an overloaded system, so SDK clients back off and retry it. Nothing is written for a refused start.
 
@@ -247,13 +255,25 @@ The engine reports each step:
 | Metric | Labels | Meaning |
 | --- | --- | --- |
 | `tokeira_runtime_admission_signal_value` | `signal` | Each signal's value: seconds, or a ratio for `commit_failures`. NaN while it has too few samples. |
-| `tokeira_runtime_admission_signal_target` | `signal` | Each signal's target, in the same unit. |
+| `tokeira_runtime_admission_signal_target` | `signal` | Each signal's target, in the same unit. None for `scheduling_delay`. |
 | `tokeira_runtime_admission_start_limit` | — | The limit in starts a second; 0 while it is open. |
-| `tokeira_runtime_admission_decisions_total` | `decision` | One per tick: `open`, `set`, `cut`, `hold`, `raise` or `reopen`. |
+| `tokeira_runtime_admission_engine_overloaded` | — | 1 from the fifth overloaded second in a row until the limit is open and a minute was healthy; 0 otherwise. |
+| `tokeira_runtime_admission_decisions_total` | `decision` | One per tick: `open`, `confirm`, `few_starts`, `set`, `cut`, `hold`, `raise` or `reopen`. |
 | `tokeira_runtime_admission_starts_refused_total` | `call` | Starts refused for load. |
 | `tokeira_runtime_admission_starts_would_refuse_total` | `call` | Starts a `shadow` limit would have refused. |
 
-A set or a cut also logs a warning that names the signals over target, and a reopen logs at info level.
+`confirm` counts the first four overloaded seconds in a row, in which the engine waits to see whether the overload lasts. `few_starts` counts the seconds in which it is overloaded and starts are not the cause.
+
+A set or a cut also logs a warning that names the signals over target, and a reopen logs at info level. An overload without a limit logs a warning when it begins and an info line when it ends.
+
+What an operator reads from them:
+
+- **Is the engine refusing, and why?** The start limit is above 0, and the signal whose value is above its target is the reason.
+- **Is something other than starts overloading it?** `tokeira_runtime_admission_engine_overloaded` is 1 while the start limit is 0, and the decision counter moves under `few_starts`.
+- **Was that a stall?** The decision counter moved under `confirm` a few times and the overloaded gauge stayed 0. Nothing was refused.
+- **Is the node out of slots or out of connections?** `activation_wait` is above its target when more runs have work than the node can work on at once, and `permit_wait` when its connections are spent.
+- **Is other database work waiting?** `tokeira_dsql_class_permit_wait_duration_seconds` and `tokeira_dsql_pool_class_waiters` show it under `projection`, `maintenance` or `control`. `permit_wait` stays low, and no start is refused for it.
+- **Is something blocking the engine's threads?** `scheduling_delay` reads several hundred milliseconds or more while `activation_wait` is within its target. Below that it says little: an engine on one core that finished everything read up to 115 ms. No start is refused for it.
 
 ## Lane and actor admission
 

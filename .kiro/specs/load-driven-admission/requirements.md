@@ -42,8 +42,8 @@ It builds on these specs and changes them only where it says so:
   `emergency.start_admission`, and `emergency.cap_poll_admission` takes the meaning Requirement 6 gives it.
 - [lane-run-concurrency](../lane-run-concurrency/requirements.md): unchanged. Its lane budget and run share
   stay. Its *overloaded refusal* is the refusal used here. Its open decision is still open: which callers a lane
-  refuses first as it nears its budget. Start admission acts before a start reaches a lane, so under load a
-  lane's room goes to work for runs already admitted.
+  refuses first as it nears its budget. Start admission acts before a start reaches a lane, so a refused start
+  takes no room in one.
 - [api-conformance-multi-operation](../api-conformance-multi-operation/requirements.md): unchanged. A refused
   start leg is reported the way that spec reports any failed start leg.
 - [dsql-healthy-connections](../dsql-healthy-connections/design.md): a node's DSQL connections are one pool, and
@@ -77,9 +77,12 @@ cross-node exchange.
 - **Tick**: one reading of the load signals. The engine takes one a second. When the CPU is busy a tick can come
   late, and then it covers all the time since the tick before it.
 - **Window**: the latest three ticks.
-- **Load signal**: a measurement inside the engine's own process that shows how far behind it is falling. For
-  example: how long a task at the back of the runtime's queue waits for its turn, or how long a durable
-  transition takes to commit.
+- **Load signal**: a measurement inside the engine's own process that shows how far behind it is falling, and has a
+  target. For example: how long a ready run waits for an activation slot, or how long a durable transition takes to
+  commit.
+- **Scheduling delay**: how long a task at the back of the runtime's queue waits for its turn. It is measured and
+  reported beside the load signals, with a value like a latency signal's. It is not a load signal: it has no target
+  and no part in any decision.
 - **Activation slot**: permission to work on one run's commands. The lanes of a node share a fixed number of them
   ([lane-run-concurrency](../lane-run-concurrency/requirements.md)).
 - **Ready run**: a run that has commands to work on and waits for an activation slot. A run whose commands are
@@ -124,7 +127,7 @@ cross-node exchange.
   load. In `shadow` it works out the limit and reports it but refuses nothing. In `off` it neither measures nor
   refuses.
 - While the start limit is open, every new-run start is admitted. It stays open, at any rate of starts, as long
-  as 99 in 100 of the commits, waits and wake-ups in each window stay within their targets. It also stays open
+  as 99 in 100 of the commits and waits in each window stay within their targets. It also stays open
   on an overloaded engine with too few starts to be the cause, and through one short stall. How short depends on
   how busy the node is. With half its connections in use, a database that stops answering for 0.5 s costs no
   start. With 90% in use, the work that piled up keeps the node behind for seconds, and a limit can follow.
@@ -139,6 +142,9 @@ cross-node exchange.
 - An engine that is stuck reads as overloaded once two pieces of work of the same kind hang: two commits, two waits
   for a connection, or two waits for a slot. Work that has not ended counts with the time it has taken so far, so a
   signal does not fall silent when nothing finishes or the CPU is spent.
+- The scheduling delay is reported and limits no start, because no number tells the delay of an engine that keeps up
+  from that of one that is overloaded (see *Evidence*). The price: when a host program that embeds the engine blocks
+  its threads, an operator sees it in the scheduling delay, and the engine goes on admitting every start.
 - Every latency target is, in practice, a fixed number: its minimum. It is higher only where the lowest value of
   the last ten minutes was more than half the minimum, for example a commit p99 above 375 ms, and it never
   passes its ceiling. Every constant (window, ticks before a first limit, cut, cooldown, probe, reopen, burst,
@@ -146,7 +152,7 @@ cross-node exchange.
   it. No configuration sets a rate, a limit or a target.
 - Task polls are never refused because of how many are open, unless the operator sets the emergency poll
   cap. No task poll waits for admission.
-- Every decision is visible: each signal's value and target, the limit, whether the engine is overloaded, the
+- Every decision is visible: each load signal's value and target, the limit, whether the engine is overloaded, the
   reason for each tick's decision, and the refused starts, as metrics, with a log line whenever the limit is
   set, cut or opened and whenever an overload without a limit begins or ends.
 - The engine's own background work can ask whether the engine is overloaded, and gets the same answer whether
@@ -269,12 +275,38 @@ scheduling delay counts once, however late it was, and waited behind at most 61 
   - The starts were not waiting for connections. The engine warns when a wait reaches 5 s, and it did so only at
     1,000 a second, with 22,514 reads waiting. At 250 and 500 it is likely, from the code, that they waited for
     activation slots: that build had 32 for its 50 connections, and nothing measured the wait.
-- **Not measured.** No run has recorded these:
-  - the scheduling delay of an engine that is out of CPU;
-  - the wait for an activation slot, on an engine that keeps up or on one that does not;
-  - the wait of commits and reads apart from the other classes under overload.
-
-  The plan's offline test supplies the second, and its validation runs all three.
+- **The wait for an activation slot, in memory.** The offline test put loads on 32 and on 50 slots, with commits of
+  60 and of 180 ms ([design](design.md), *The wait for an activation slot*).
+  - At 50, 80 and 90% of what the slots can finish, it was at most 229.4 ms.
+  - At 120% and more it grew by the second, and was at least 2.6 s from the tenth second on.
+- **An in-memory engine out of CPU.** An optimised build had one or two cores to itself, and was offered 50 to 300% of
+  what it finishes ([design](design.md), *What the in-memory run found*).
+  - On one core the scheduling delay was 13.3 to 49.2 ms while the engine finished everything, and 22.5 to 106.5 ms
+    at 150 and 200%. On two cores it was at most 4.6 and at most 18.4 ms.
+  - The wait for a slot was at most 147.5 ms while the engine finished everything. At 150% it was at most 491.5 ms in
+    90 seconds, below its target. At 200% it passed 524.3 ms after 13 seconds on one core and 25 on two, and at 300%
+    within 10.
+  - With the optimised build on two cores at 300%, the limit neither helped nor harmed: the engine stopped finishing
+    workflows in mode `on` and in mode `shadow`.
+- **An in-memory engine far beyond what it finishes.** On a debug build offered far more than it finishes, fewer
+  workflows finished with the limit than without it, in three pairs of runs ([design](design.md), *What the in-memory
+  run found*).
+- **An overload on DSQL, with the rule and the signals of this spec.** One engine with 50 connections and 50 activation
+  slots was offered 100 workflows a second, then 250, then 50, once with the limit and once without it
+  ([design](design.md), *What the DSQL run found*). Work in progress counts in these values, and the wait for a
+  connection is that of commits and reads alone.
+  - At 100 a second every workflow finished. The wait for a slot was under 0.1 ms, and the wait for a connection at
+    most 6.7 ms. A commit took at most 245.8 ms.
+  - At 250 a second the wait for a slot passed its target after 5 seconds with the limit and after 7 without it. It
+    reached 4.2 s with the limit and 10.5 s without it.
+  - No other signal passed its target at 250. A commit took at most 90.1 ms and none failed. A commit or a read waited
+    at most 294.9 ms for a connection with the limit, and 180.2 ms without it.
+  - Of the 15,000 workflows begun in the last minute at 250 a second, 10,874 finished with the limit and 3,329 without
+    it.
+- **Not measured.** No run has recorded what this limit does for:
+  - a fleet of several engines;
+  - another mix of work than workflows with one activity each;
+  - more than two and a half times a load the engine keeps up with, on DSQL.
 
 ## Contract Policy
 
@@ -348,7 +380,6 @@ tune a rate or a limit by hand.
 #### Acceptance Criteria
 
 1. THE Engine SHALL include among its load signals:
-   - how long a task at the back of the runtime's queue waits for its turn, the scheduling delay;
    - how long a ready run waits for an activation slot;
    - how long a durable transition takes to commit;
    - how long a commit or a read waits for a DSQL connection;
@@ -375,8 +406,9 @@ tune a rate or a limit by hand.
     A client's start looks up its search attributes and its workflow id as reads, and then commits, so it never
     stands in their lines. For example, visibility writes that wait 5 s each, while commits and reads get
     connections at once, set no limit.
-13. WHILE a commit, a wait or a late wake-up that a latency signal measures is still in progress at a tick, THE
-    Engine SHALL count the time it has taken so far as a sample of that tick's window.
+13. WHILE a commit or a wait that a latency signal measures, or a late wake-up of the scheduling-delay probe, is
+    still in progress at a tick, THE Engine SHALL count the time it has taken so far as a sample of that tick's
+    window.
 14. WHEN the runtime wakes the scheduling-delay probe late, THE Engine SHALL count one sample for each 5 ms, whole
     or begun, from when the probe was due until it ran, each as long as the time left from there. For example, a
     probe that runs 22 ms late counts as 22, 17, 12, 7 and 2 ms. A probe that runs on time counts once, as zero.
@@ -389,6 +421,12 @@ tune a rate or a limit by hand.
     of a standalone activity.
 18. THE scheduling-delay probe SHALL wait behind every task that was ready on its worker before it. For example,
     behind 200 ready tasks that each run for 1 ms on one worker, it reads at least 200 ms.
+19. THE Engine SHALL measure how long a task at the back of the runtime's queue waits for its turn, the scheduling
+    delay, once a tick, and SHALL take its value the way criteria 4 and 8 take a latency signal's.
+20. THE Engine SHALL set no target for the scheduling delay, and SHALL NOT let it decide whether a tick is
+    overloaded, what the start limit is, or whether the engine is overloaded. For example, an engine whose host
+    program blocks all its worker threads for 200 ms at a time reports a scheduling delay of about 200 ms, admits
+    every start, and is not overloaded by it.
 
 ### Requirement 4: The start limit
 
@@ -420,7 +458,7 @@ an overload costs some clients a retry instead of costing every workflow its lat
     of up to a tenth of a second's worth, or of 10 starts if that is more.
 11. WHEN a tick is overloaded while the start limit is open and there are too few starts, THE Engine SHALL keep
     the start limit open. For example, a test engine that starts four runs a second refuses none of them, however
-    late its tasks run.
+    long its commits take.
 12. THE Engine SHALL set or cut the start limit only in an overloaded tick.
 13. WHEN an admitted call loses a start race or its commit fails, and the call then decides again to create a run,
     THE Engine SHALL let it use the place it holds.
@@ -475,10 +513,10 @@ the engine is automatic without being mysterious.
 
 #### Acceptance Criteria
 
-1. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL export each load signal's value as a gauge
-   labelled by signal, every tick.
+1. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL export the value of each load signal and of the
+   scheduling delay as a gauge labelled by signal, every tick.
 2. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL export each load signal's target as a gauge
-   labelled by signal, every tick.
+   labelled by signal, every tick. The scheduling delay has no target to export.
 3. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL export the start limit as a gauge whose value
    is 0 while the limit is open.
 4. WHILE `start_admission` is `on` or `shadow`, THE Engine SHALL count each tick's decision by reason: `open`,

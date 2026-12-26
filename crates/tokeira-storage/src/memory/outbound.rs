@@ -171,6 +171,13 @@ impl InMemoryStore {
                 reason: "read-baseline injected OCC conflict".into(),
             });
         }
+        // A stalled commit waits before it reaches the store, so nothing of it
+        // shows until it goes on.
+        self.commit_stall
+            .subscribe()
+            .wait_for(|stalled| !*stalled)
+            .await
+            .expect("the handle keeps its commit stall's sender");
         let started = Instant::now();
         if transition.history_events.len() != transition.event_principals.len() {
             anyhow::bail!(

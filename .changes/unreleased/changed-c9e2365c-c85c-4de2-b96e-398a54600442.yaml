@@ -1,0 +1,5 @@
+kind: changed
+body: New workflow starts are refused only under an overload that lasts five seconds or more, and never below ten starts a second on each server.
+time: 2026-12-23T00:00:00+00:00
+custom:
+    Slice: c9e2365c-c85c-4de2-b96e-398a54600442

@@ -3659,7 +3659,8 @@ async fn build_in_memory_stack_with_construction(
                 // The in-memory store holds no connections.
                 Arc::new(NoConnectionHeadroom),
                 // It records no commit or permit measurements either: its
-                // engine judges load from its scheduling delay alone.
+                // engine judges load from how long its runs wait for an
+                // activation slot.
                 None,
                 extensions,
                 peer,
@@ -4373,6 +4374,7 @@ where
         if let Some(limit) = &start_limit {
             let ticks = tokeira_runtime::admission::spawn(
                 limit.clone(),
+                runtime.activation_waits().clone(),
                 storage_signals.clone(),
                 background_cancel.clone(),
             );

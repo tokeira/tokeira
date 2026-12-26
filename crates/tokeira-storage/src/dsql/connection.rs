@@ -26,7 +26,7 @@ use std::{
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use sqlx::{Connection, PgConnection, Postgres, Transaction};
-use tokeira_observability::DbClassLabel;
+use tokeira_observability::{DbClassLabel, WorkTimer};
 use tokio::{
     sync::{Mutex as AsyncMutex, Notify, oneshot},
     task::JoinHandle,
@@ -62,6 +62,8 @@ mod admission_tests;
 mod test_support;
 #[cfg(test)]
 mod transaction_tests;
+#[cfg(test)]
+mod wait_tests;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use test_support::TestConnections;
@@ -130,10 +132,19 @@ struct ClassWaiter {
     pressure: Arc<Mutex<ClassPressure>>,
     started: Instant,
     label: DbClassLabel,
+    /// When the wait began on Tokio's clock, for the class's histogram.
+    arrived: TokioInstant,
+    /// Times this wait for the engine's start admission, if its class counts.
+    _timer: Option<WorkTimer>,
 }
 
 impl ClassWaiter {
-    fn new(pressure: Arc<Mutex<ClassPressure>>, label: DbClassLabel) -> Self {
+    fn new(
+        pressure: Arc<Mutex<ClassPressure>>,
+        label: DbClassLabel,
+        arrived: TokioInstant,
+        timer: Option<WorkTimer>,
+    ) -> Self {
         let started = Instant::now();
         pressure
             .lock()
@@ -144,12 +155,17 @@ impl ClassWaiter {
             pressure,
             started,
             label,
+            arrived,
+            _timer: timer,
         }
     }
 }
 
 impl Drop for ClassWaiter {
     fn drop(&mut self) {
+        // Here, and not where a connection is granted: a wait that is given up
+        // is a wait too, and under overload the longest ones end that way.
+        metrics::record_dsql_class_permit_wait_duration(self.label, self.arrived.elapsed());
         // Acquisition futures can be cancelled without returning through
         // `acquire`; stale registrations would manufacture permanent pressure.
         self.pressure
@@ -222,6 +238,13 @@ const fn class_index(class: DbClass) -> usize {
         DbClass::Projection => 3,
         DbClass::Maintenance => 4,
     }
+}
+
+/// Whether a client's start would wait in the line of `class`. A start reads
+/// its workflow id and then commits, so its two lines are the ones the start
+/// limit looks at.
+const fn a_start_waits_in_line_of(class: DbClass) -> bool {
+    matches!(class, DbClass::Commit | DbClass::Read)
 }
 
 /// Whose turn it is among the classes that wait.
@@ -366,7 +389,8 @@ pub struct ClassAdmission {
     /// ledger read: a caller waiting for admission waits for a connection.
     demand: Arc<Demand>,
     pressure: HashMap<DbClass, Arc<Mutex<ClassPressure>>>,
-    /// Where every admission's wait is kept for the engine's start admission.
+    /// Where commits' and reads' waits are kept for the engine's start
+    /// admission.
     signals: Arc<StorageSignals>,
 }
 
@@ -428,7 +452,8 @@ impl ClassAdmission {
         class: DbClass,
         deadline: Option<TokioInstant>,
     ) -> Result<ClassPermit> {
-        let started = Instant::now();
+        // Tokio's clock, which paused-time tests can move.
+        let arrived = TokioInstant::now();
         let (earlier, queued) = {
             let mut state = self.lock();
             if state.closed {
@@ -448,29 +473,34 @@ impl ClassAdmission {
             (earlier, queued)
         };
         self.send(earlier);
-        let permit = match queued {
-            None => self.permit(class),
-            Some((ticket, granted)) => {
-                let _waiter =
-                    ClassWaiter::new(Arc::clone(&self.pressure[&class]), db_class_label(class));
-                let _waiting = self.demand.wait();
-                InLine {
-                    admission: self,
-                    class,
-                    ticket,
-                    granted,
-                }
-                .admitted(deadline)
-                .await?
+        let Some((ticket, granted)) = queued else {
+            // The near-zero wait counts too. A baseline learned only from the
+            // operations that queued would be high, and the start limit's
+            // target would excuse real queueing.
+            let waited = arrived.elapsed();
+            metrics::record_dsql_class_permit_wait_duration(db_class_label(class), waited);
+            if a_start_waits_in_line_of(class) {
+                self.signals.permit_wait.record(waited);
             }
+            return Ok(self.permit(class));
         };
-        let waited = started.elapsed();
-        metrics::record_dsql_class_permit_wait_duration(db_class_label(class), waited);
-        // The fast path records its near-zero wait too. A baseline learned
-        // only from slow acquisitions would be high, and the permit-wait
-        // target would excuse real queueing (`load-driven-admission`).
-        self.signals.permit_wait.record(waited);
-        Ok(permit)
+        // These two end with the wait, however it ends: with a connection,
+        // with an error, or because the caller dropped this future.
+        let _waiter = ClassWaiter::new(
+            Arc::clone(&self.pressure[&class]),
+            db_class_label(class),
+            arrived,
+            a_start_waits_in_line_of(class).then(|| self.signals.permit_wait.begin()),
+        );
+        let _waiting = self.demand.wait();
+        InLine {
+            admission: self,
+            class,
+            ticket,
+            granted,
+        }
+        .admitted(deadline)
+        .await
     }
 
     /// The permit for an operation counted in `in_use`; dropping it takes the

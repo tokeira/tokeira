@@ -10,6 +10,7 @@ use prost::Message as _;
 use temporalio_client::{
     Client, ClientOptions, Connection, ConnectionOptions, UntypedWorkflow, WorkflowStartOptions,
 };
+use tokeira_observability::LatencyHistogram;
 use tokeira_proto::{
     common,
     enums::{CommandType, WorkflowIdConflictPolicy},
@@ -25,15 +26,19 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    StartLimit,
-    admission::{Decision, SignalReading, StartCall},
+    RuntimeConfig, StartLimit,
+    admission::{ACTIVATION_WAIT, Decision, SignalReading, StartCall},
+    metrics::ADMISSION_SIGNAL_VALUE,
     test_clock::TestClock,
 };
+use tokeira_storage::InMemoryStore;
 use tokeira_types::SeededIdentities;
+use tokio::task::JoinSet;
 use tonic::{Code, Request};
 
 use crate::{
-    Engine, InProcessGrpcRequest, StartAdmission, TemporalEndpoint, TokeiraConfig,
+    ChasmExtensions, Engine, InProcessGrpcRequest, StartAdmission, TemporalEndpoint, TokeiraConfig,
+    build_embedded,
     manual::{ManualOptions, ManualStack, build_manual_stack_with_options},
 };
 
@@ -45,9 +50,9 @@ const REFUSAL: &str = "The server is at capacity; retry the start after a backof
 /// overloaded.
 fn overloaded() -> [SignalReading; 1] {
     [SignalReading {
-        signal: "scheduling_delay",
+        signal: ACTIVATION_WAIT.name,
         value: Some(1.0),
-        target: 0.5,
+        target: Some(0.5),
     }]
 }
 
@@ -764,19 +769,30 @@ async fn describe_code(endpoint: &TemporalEndpoint, workflow_id: &str) -> Result
         .map_err(|status| status.code())
 }
 
-/// Drive `limit` to one start a second, as a tick that sees overload with no
-/// starts behind it sets it.
-fn drive_to_one_a_second(limit: &StartLimit) {
-    let decision = limit.tick_at(limit.now(), &overloaded());
-    // The engine's own tick loop may have set the limit first; with no
-    // starts behind it, it set the same value.
-    assert!(
-        matches!(decision, Decision::Set | Decision::Hold),
-        "{decision:?}"
-    );
-    assert_eq!(limit.limit(), Some(1.0));
+/// Set `limit` as an overload that lasts sets it, to its lowest, ten starts a
+/// second, with `places` of its burst left. It earns the next one in a second
+/// from now, so a test has that long to meet an empty bucket.
+fn leave_places(limit: &StartLimit, places: usize) {
+    const BURST: usize = 10;
+    let call = StartCall::StartWorkflowExecution;
+    let soon = limit.now() + Duration::from_secs(1);
+    // The engine's own ticks may have seen a slow moment already, so the limit
+    // may take fewer than five ticks to set.
+    let set = (0..5).any(|_| {
+        for _ in 0..BURST {
+            limit.admit_at(soon, call).expect("an open limit admits");
+        }
+        limit.tick_at(soon, &overloaded()) == Decision::Set
+    });
+    assert!(set, "five overloaded ticks in a row set the limit");
+    assert_eq!(limit.limit(), Some(10.0));
+    for _ in places..BURST {
+        limit.admit_at(soon, call).expect("a set limit's burst");
+    }
 }
 
+/// The engine's own background work is handed this same limit. With none, it
+/// has nothing to slow down for.
 #[tokio::test]
 async fn mode_off_builds_no_limit() {
     let mut config = TokeiraConfig::default();
@@ -789,7 +805,7 @@ async fn mode_off_builds_no_limit() {
 }
 
 #[tokio::test]
-async fn the_second_of_two_immediate_starts_is_refused_and_adds_no_run() {
+async fn a_start_past_a_set_limit_is_refused_and_adds_no_run() {
     let engine = Engine::start_with_config(TokeiraConfig::default())
         .await
         .expect("engine starts");
@@ -797,12 +813,12 @@ async fn the_second_of_two_immediate_starts_is_refused_and_adds_no_run() {
         .start_limit()
         .expect("mode on, the default, builds a limit");
     assert!(limit.refuses());
-    drive_to_one_a_second(limit);
+    leave_places(limit, 1);
     let endpoint = engine.endpoint();
 
     try_start(&endpoint, "first")
         .await
-        .expect("the bucket's one token admits the first start");
+        .expect("the last place admits the first start");
     let refusal = try_start(&endpoint, "second")
         .await
         .expect_err("the second start finds the bucket empty");
@@ -815,6 +831,89 @@ async fn the_second_of_two_immediate_starts_is_refused_and_adds_no_run() {
         "a refused start adds no run"
     );
     engine.shutdown().await.expect("engine shuts down");
+}
+
+fn signal_gauge(recorder: &DebuggingRecorder, name: &str, signal: &str) -> f64 {
+    recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .find_map(|(key, _, _, value)| {
+            let key = key.key();
+            let labelled = key.labels().any(|label| label.value() == signal);
+            match value {
+                DebugValue::Gauge(value) if key.name() == name && labelled => {
+                    Some(value.into_inner())
+                }
+                _ => None,
+            }
+        })
+        .unwrap_or_else(|| panic!("no gauge {name} for {signal}"))
+}
+
+/// A database that stops answering holds every slot, and the runs behind them
+/// wait. The engine must take that wait as load.
+#[test]
+fn an_engine_with_every_slot_taken_is_overloaded() {
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("test runtime")
+            .block_on(starve_every_slot_of_an_engine(&recorder));
+    });
+}
+
+async fn starve_every_slot_of_an_engine(recorder: &DebuggingRecorder) {
+    let store = InMemoryStore::default();
+    let stack = build_embedded(
+        Arc::new(TokeiraConfig::default()),
+        store.clone(),
+        false,
+        ChasmExtensions::default(),
+    )
+    .await
+    .expect("engine starts");
+    let endpoint = TemporalEndpoint {
+        service: stack.service.clone(),
+        shutdown: stack.background_cancel.clone(),
+    };
+    let limit = stack.start_limit.clone().expect("mode on builds a limit");
+    assert!(!limit.is_overloaded());
+
+    // The in-memory store names no number of commits, so the engine has one
+    // slot for each lane.
+    let runs = RuntimeConfig::default().lane_count + 2;
+    store.stall_commits();
+    let mut starts = JoinSet::new();
+    for run in 0..runs {
+        let endpoint = endpoint.clone();
+        starts.spawn(async move { try_start(&endpoint, &format!("held-{run}")).await });
+    }
+    // The clock moves only when every task waits, so this takes no time. Seven
+    // seconds hold the five overloaded ticks in a row, the first of them a
+    // second after the starts at the earliest.
+    tokio::time::sleep(Duration::from_secs(7)).await;
+
+    let waited = signal_gauge(recorder, ADMISSION_SIGNAL_VALUE, ACTIVATION_WAIT.name);
+    let highest_target = LatencyHistogram::bucket_end(ACTIVATION_WAIT.ceiling).as_secs_f64();
+    assert!(waited > highest_target, "{waited} > {highest_target}");
+    assert!(limit.is_overloaded());
+
+    store.resume_commits();
+    while let Some(started) = starts.join_next().await {
+        started
+            .expect("a start's task")
+            .expect("a held start goes on");
+    }
+    stack.background_cancel.cancel();
+    stack.engine_tasks.begin_shutdown();
+    stack.runtime_tasks.begin_shutdown();
+    stack.engine_tasks.join().await;
+    stack.runtime_tasks.join().await;
 }
 
 fn starts_refused(recorder: &DebuggingRecorder) -> BTreeMap<String, u64> {
@@ -859,12 +958,7 @@ fn an_sdk_client_retries_the_refusal_and_starts_the_workflow() {
                     .await
                     .expect("engine starts");
                 let limit = engine.start_limit().expect("mode on builds a limit");
-                drive_to_one_a_second(limit);
                 let endpoint = engine.endpoint();
-                try_start(&endpoint, "token")
-                    .await
-                    .expect("the bucket's one token admits a start");
-
                 let connection = Connection::connect(
                     ConnectionOptions::new(
                         url::Url::parse("http://tokeira-engine.invalid:7233").expect("url"),
@@ -877,6 +971,7 @@ fn an_sdk_client_retries_the_refusal_and_starts_the_workflow() {
                 .expect("the SDK connects");
                 let client = Client::new(connection, ClientOptions::new(NAMESPACE).build())
                     .expect("SDK client");
+                leave_places(limit, 0);
                 client
                     .start_workflow(
                         UntypedWorkflow::new("admission"),

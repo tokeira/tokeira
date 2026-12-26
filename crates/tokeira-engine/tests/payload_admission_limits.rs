@@ -11,9 +11,6 @@
 //! 1603-1640, 1705-1735, 1804-1838, 1927-1962, 2012-2040, 2112-2145 @
 //! v1.31.0`). Within the limit, nothing changes.
 
-#[path = "support/limits_engine.rs"]
-mod limits_engine;
-
 use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result};
@@ -590,7 +587,7 @@ proptest! {
             .build()
             .expect("test runtime");
         runtime.block_on(async {
-            let engine = limits_engine::start().await.expect("engine");
+            let engine = Engine::start().await.expect("engine");
             for response in RESPONSES {
                 for by_id in [false, true] {
                     for over in [false, true] {
@@ -611,7 +608,7 @@ proptest! {
 /// or by id.
 #[tokio::test]
 async fn oversized_cancellation_details_fail_the_activity() -> Result<()> {
-    let engine = limits_engine::start().await?;
+    let engine = Engine::start().await?;
     let endpoint = engine.endpoint();
     for by_id in [false, true] {
         let name = format!("payload-limits-cancel-{by_id}");
@@ -634,7 +631,7 @@ async fn oversized_cancellation_details_fail_the_activity() -> Result<()> {
 /// within the limit it is recorded as sent.
 #[tokio::test]
 async fn an_oversized_workflow_task_failure_is_replaced() -> Result<()> {
-    let engine = limits_engine::start().await?;
+    let engine = Engine::start().await?;
     let endpoint = engine.endpoint();
     for over in [false, true] {
         let name = format!("payload-limits-workflow-task-{over}");

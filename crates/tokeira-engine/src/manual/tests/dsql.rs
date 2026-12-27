@@ -18,6 +18,7 @@ use tokeira_types::RandomIdentities;
 use super::{ManualStack, attributes, check_untyped_upsert};
 use crate::{
     ConstructedStack, NoConnectionHeadroom, StackTransport, build_service_stack_with_storage,
+    visibility_forms,
 };
 
 #[tokio::test]
@@ -77,7 +78,8 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
     )
     .await?;
     dsql.migration_runner().apply(&pool).await?;
-    let visibility = DsqlVisibilityStore::new(dsql.connection_director_arc());
+    let (visibility_queries, projection_sink, client_sink) =
+        visibility_forms(DsqlVisibilityStore::new(dsql.connection_director_arc()));
     let store = InMemoryStore::default();
     let namespace = ResolvedNamespace::active("default");
     let id = namespace.namespace_id;
@@ -101,8 +103,9 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         repository.clone(),
         repository,
         store,
-        visibility.clone(),
-        move || visibility.clone(),
+        visibility_queries,
+        projection_sink,
+        client_sink,
         None,
         Arc::new(InMemoryChasmNodeStore::new()),
         false,

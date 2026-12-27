@@ -14,14 +14,15 @@ use super::{
     item::{Check, Effect, Field, Item, Update},
     policy::{
         count::{
-            CountField, EntryUpdate, LimitSource, NODE_SHARDS, NodeEntry, NodeUse, Sweep,
-            ceiling_target, plan_allocate, plan_create, plan_release, shard_of,
+            CountField, EntryUpdate, LimitSource, Miscount, NODE_SHARDS, NodeEntry, NodeUse,
+            STEADY_LOOKS, Sweep, ceiling_target, plan_allocate, plan_create, plan_release,
+            shard_of,
         },
         rate::{
             AdmissionPlan, FIRST_STEP, NodeId, Priority, RateField, Request, level_of, paused_until,
         },
     },
-    store::LedgerStore,
+    store::{LedgerStore, Swept},
 };
 
 const NOW: i64 = 1_800_000_000_000_000;
@@ -191,20 +192,19 @@ async fn a_lapse_sweep_releases_the_allocation_once_and_only_for_the_expiry_it_r
         release: lapsed.allocation,
     };
 
-    assert!(store.sweep(&sweep).await.expect("the store answers"));
+    let swept = store.sweep(&sweep).await.expect("the store answers");
+    assert_eq!(swept, Swept::Applied);
     let snapshot = store.read().await.expect("the store answers");
     assert!(snapshot.entries().next().is_none());
     assert_eq!(snapshot.count.get(CountField::Unallocated), unallocated);
 
-    assert!(
-        !store.sweep(&sweep).await.expect("the store answers"),
-        "a lapse is swept once"
-    );
+    let swept = store.sweep(&sweep).await.expect("the store answers");
+    assert_eq!(swept, Swept::Changed(None), "a lapse is swept once");
     let snapshot = store.read().await.expect("the store answers");
     assert_eq!(snapshot.count.get(CountField::Unallocated), unallocated);
 
-    // Renewed after the sweeping node read it: the sweep is refused, and
-    // neither half applies.
+    // Renewed after the sweeping node read it: neither half applies, and the
+    // answer gives the expiry it has now.
     let stalled = entry(10, 4, NOW - 1);
     store
         .update_entry(EntryUpdate::Register(stalled))
@@ -223,7 +223,8 @@ async fn a_lapse_sweep_releases_the_allocation_once_and_only_for_the_expiry_it_r
         },
         release: stalled.allocation,
     };
-    assert!(!store.sweep(&stale).await.expect("the store answers"));
+    let swept = store.sweep(&stale).await.expect("the store answers");
+    assert_eq!(swept, Swept::Changed(Some(renewed.expires_us)));
     let snapshot = store.read().await.expect("the store answers");
     assert_eq!(
         snapshot.shards[stale.shard as usize]
@@ -248,7 +249,8 @@ async fn a_sweep_without_a_count_item_removes_nothing(store: &dyn LedgerStore) {
         },
         release: lapsed.allocation,
     };
-    assert!(!store.sweep(&sweep).await.expect("the store answers"));
+    let swept = store.sweep(&sweep).await.expect("the store answers");
+    assert_eq!(swept, Swept::Refused);
     let snapshot = store.read().await.expect("the store answers");
     assert_eq!(
         snapshot.shards[sweep.shard as usize]
@@ -324,6 +326,60 @@ async fn a_missing_count_item_is_created_as_the_ceiling_less_the_entries_allocat
         .expect("the store answers");
     assert!(!again.applied, "two nodes creating it create it once");
     assert_eq!(again.item, created.item);
+}
+
+/// Two nodes send the same correction, and in between another allocates what the
+/// first returned, so that the second meets the count it had read.
+async fn a_wrong_count_is_corrected_once(store: &dyn LedgerStore) {
+    let unallocated = create_count(store).await;
+    let first = entry(12, 0, NOW + 30_000_000);
+    store
+        .update_entry(EntryUpdate::Register(first))
+        .await
+        .expect("the store answers");
+    // An allocation that no node recorded.
+    let lost = store
+        .update_count(&plan_allocate(5))
+        .await
+        .expect("the store answers")
+        .item;
+    let mut miscount = None;
+    for look in 0..STEADY_LOOKS {
+        let renewed = entry(12, 0, first.expires_us + 1 + i64::from(look));
+        store
+            .update_entry(EntryUpdate::Renew(renewed))
+            .await
+            .expect("the store answers");
+        let snapshot = store.read().await.expect("the store answers");
+        miscount = Miscount::look(miscount, &snapshot.count, snapshot.entries());
+    }
+    let correction = miscount
+        .as_ref()
+        .and_then(Miscount::correction)
+        .expect("three looks in a row found the same");
+
+    let corrected = store
+        .update_count(&correction)
+        .await
+        .expect("the store answers");
+    assert!(corrected.applied);
+    assert_eq!(corrected.item.get(CountField::Unallocated), unallocated);
+
+    let allocated = store
+        .update_count(&plan_allocate(5))
+        .await
+        .expect("the store answers")
+        .item;
+    assert_eq!(
+        allocated.get(CountField::Unallocated),
+        lost.get(CountField::Unallocated)
+    );
+    let again = store
+        .update_count(&correction)
+        .await
+        .expect("the store answers");
+    assert!(!again.applied);
+    assert_eq!(again.item, allocated);
 }
 
 async fn one_read_returns_the_rate_item_the_count_item_and_every_shard(store: &dyn LedgerStore) {
@@ -448,6 +504,7 @@ contract!(
     a_sweep_without_a_count_item_removes_nothing,
     a_missing_rate_item_reads_as_level_0_no_pause_and_a_quiet_second,
     a_missing_count_item_is_created_as_the_ceiling_less_the_entries_allocations,
+    a_wrong_count_is_corrected_once,
     one_read_returns_the_rate_item_the_count_item_and_every_shard,
     every_update_means_what_apply_says,
 );

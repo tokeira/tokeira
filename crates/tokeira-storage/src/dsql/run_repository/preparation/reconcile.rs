@@ -58,7 +58,8 @@ impl DsqlRunRepository {
     ) -> Result<bool> {
         fence.ensure_home(token.home)?;
         loop {
-            let mut permit = self.director.acquire(DbClass::Maintenance).await?;
+            // A client's reset waits for this, as for the preparation's other steps.
+            let mut permit = self.director.acquire(DbClass::Commit).await?;
             let mut tx = permit.begin().await?;
             if let Some(lost) = Self::check_fence(&mut tx, &fence, token.target_run).await? {
                 return Err(lost.into());
@@ -90,5 +91,49 @@ impl DsqlRunRepository {
                 return Ok(true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        pin::pin,
+        task::{Context, Waker},
+    };
+
+    use crate::{CurrentExecutionConflictPolicy, dsql::DsqlConnectionDirector};
+
+    use super::*;
+
+    /// A client's reset waits for this step, so it waits in the line of commits, as
+    /// the preparation's other steps do.
+    #[tokio::test]
+    async fn the_end_of_a_preparation_waits_in_the_line_of_commits() {
+        let director = DsqlConnectionDirector::unconnected_for_tests();
+        let repository = DsqlRunRepository::new(
+            std::sync::Arc::clone(&director),
+            1,
+            1,
+            CurrentExecutionConflictPolicy::default(),
+            time::Duration::seconds(30),
+        )
+        .unwrap();
+        let token = PreparationToken {
+            id: Uuid::from_u128(1),
+            generation: Uuid::from_u128(2),
+            target_run: RunKey(Uuid::from_u128(3)),
+            run_id: RunId(Uuid::from_u128(4)),
+            started_at: OffsetDateTime::UNIX_EPOCH,
+            home: ShardId(0),
+            manifest_digest: [0; 32],
+        };
+        let mut end = pin!(repository.complete_run_preparation(token, WriteFence::Unfenced));
+        assert!(
+            end.as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(director.waiting_for_tests(DbClass::Commit), 1);
+        assert_eq!(director.waiting_for_tests(DbClass::Maintenance), 0);
     }
 }

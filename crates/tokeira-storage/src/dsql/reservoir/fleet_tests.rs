@@ -161,7 +161,7 @@ impl Cluster {
         let attempt = Connection {
             cluster: Arc::clone(self),
             open: outcome == Connect::Connected,
-            _place: place,
+            place,
         };
         (outcome, attempt)
     }
@@ -172,7 +172,15 @@ impl Cluster {
 struct Connection {
     cluster: Arc<Cluster>,
     open: bool,
-    _place: LiveCharge,
+    place: LiveCharge,
+}
+
+/// Put a connection a node opened among those it holds, which counts it as
+/// held, as the reservoir's ready stack does.
+fn hold(held: &Mutex<Vec<Connection>>, mut connection: Connection) {
+    let mut held = held.lock().unwrap();
+    connection.place.opened();
+    held.push(connection);
 }
 
 impl Drop for Connection {
@@ -288,18 +296,18 @@ impl Rotation {
         let Some(admission) = book_rotation(&self.ledger).await else {
             return Turn::NotReplaced;
         };
-        let connecting = Connecting::start(&self.live);
         let (outcome, replacement) = self.cluster.attempt(self.index, place, &self.attempts);
         tokio::time::sleep(CONNECT_LATENCY).await;
-        drop(connecting);
+        let turn = if replacement.open {
+            hold(&self.held, replacement);
+            self.held.lock().unwrap().remove(0);
+            Turn::Rotated
+        } else {
+            drop(replacement);
+            Turn::NotReplaced
+        };
         report(admission, outcome, &self.live).await;
-        if !replacement.open {
-            return Turn::NotReplaced;
-        }
-        let mut held = self.held.lock().unwrap();
-        held.push(replacement);
-        held.remove(0);
-        Turn::Rotated
+        turn
     }
 }
 
@@ -373,7 +381,7 @@ impl Fleet {
                 async move {
                     tokio::time::sleep(CONNECT_LATENCY).await;
                     if attempt.open {
-                        connections.lock().unwrap().push(attempt);
+                        hold(&connections, attempt);
                     }
                     outcome
                 }
@@ -1059,7 +1067,7 @@ async fn the_fleet_stays_within_the_ceiling_as_nodes_come_and_go() {
         let going = size / 5;
         for (gone, node) in nodes.drain(..going).enumerate() {
             if gone % 2 == 0 {
-                node.ledger.leave().await;
+                assert!(node.ledger.leave().await.unwrap());
             }
         }
         for index in size..size + going {
@@ -1162,7 +1170,7 @@ async fn demand_takes_only_spare_connections_and_never_one_in_use() {
         // Then one node leaves, and the connections it held are spare.
         for second in 0..180 {
             if second == 90 {
-                nodes.pop().unwrap().ledger.leave().await;
+                assert!(nodes.pop().unwrap().ledger.leave().await.unwrap());
                 earlier.pop();
             }
             tokio::time::sleep(Duration::from_secs(1)).await;

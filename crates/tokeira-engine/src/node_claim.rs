@@ -24,14 +24,11 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use time::OffsetDateTime;
-use tokeira_storage::{
-    ConnectionDirector, DbClass,
-    dsql::{
-        ConnectionControlLeaseRepository, ControlLeaseAcquireRequest, ControlLeaseClusterIdentity,
-        ControlLeaseError, ControlLeaseGuard, DsqlConnectionDirector, DsqlPermit,
-        OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION, OWNER_RENEW_INTERVAL, OwnershipAdmissionGate,
-        OwnershipAdmissionState,
-    },
+use tokeira_storage::dsql::{
+    ConnectionControlLeaseRepository, ControlLeaseAcquireRequest, ControlLeaseClusterIdentity,
+    ControlLeaseError, ControlLeaseGuard, DsqlConnectionDirector, DsqlPermit,
+    OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION, OWNER_RENEW_INTERVAL, OwnershipAdmissionGate,
+    OwnershipAdmissionState,
 };
 use tokeira_types::IncarnationId;
 use tokio::{sync::watch, task::JoinHandle};
@@ -407,7 +404,7 @@ pub(crate) async fn acquire(director: &DsqlConnectionDirector) -> Result<Acquire
         let attempted_at = Instant::now();
         let result = tokio::time::timeout(ATTEMPT_DEADLINE, async {
             let mut permit = director
-                .acquire(DbClass::Control)
+                .acquire_control((attempted_at + ATTEMPT_DEADLINE).into())
                 .await
                 .context("failed to check out a DSQL connection for the single-node claim")?;
             Ok::<_, anyhow::Error>(
@@ -787,12 +784,14 @@ impl ClaimTask {
     }
 
     /// Renew once, through a control connection past the gate, giving up at
-    /// the admission deadline or after [`REQUEST_TIMEOUT`].
+    /// the admission deadline or after [`REQUEST_TIMEOUT`]. Waiting for the
+    /// connection may take all of that time.
     async fn renew(&mut self) -> Result<(), RequestFailure> {
+        let now = Instant::now();
         let limit = self
             .hold
             .admission_deadline()
-            .saturating_duration_since(Instant::now())
+            .saturating_duration_since(now)
             .min(REQUEST_TIMEOUT);
         let Self {
             director,
@@ -802,7 +801,10 @@ impl ClaimTask {
             ..
         } = self;
         tokio::time::timeout(limit, async {
-            let mut held = RequestConnection(Some(director.acquire_shutdown_control().await?));
+            let permit = director
+                .acquire_shutdown_control((now + limit).into())
+                .await?;
+            let mut held = RequestConnection(Some(permit));
             let result = repository
                 .renew(
                     held.permit()?.connection()?,
@@ -820,8 +822,9 @@ impl ClaimTask {
     }
 
     /// Release once, through a control connection past the gate, giving up
-    /// after [`REQUEST_TIMEOUT`].
+    /// after [`REQUEST_TIMEOUT`], the wait for the connection included.
     async fn release(&mut self) -> Result<(), RequestFailure> {
+        let deadline = Instant::now() + REQUEST_TIMEOUT;
         let Self {
             director,
             repository,
@@ -830,7 +833,8 @@ impl ClaimTask {
             ..
         } = self;
         tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let mut held = RequestConnection(Some(director.acquire_shutdown_control().await?));
+            let permit = director.acquire_shutdown_control(deadline.into()).await?;
+            let mut held = RequestConnection(Some(permit));
             let result = repository
                 .release(held.permit()?.connection()?, guard, gate)
                 .await;
@@ -965,6 +969,9 @@ async fn run_claim(mut task: ClaimTask) -> Phase {
         }
     }
 }
+
+#[cfg(test)]
+pub(crate) mod deadline_tests;
 
 #[cfg(test)]
 mod tests {

@@ -2528,9 +2528,15 @@ mod tests {
 
     use tokeira_chasm_activity::ActivityLibrary;
     use tokeira_runtime::chasm::{
-        CollectingDispatchSink, CollectingVisibilitySink, DispatchMultiplexer,
+        ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink, DispatchMultiplexer,
     };
-    use tokeira_storage::InMemoryChasmNodeStore;
+    use tokeira_storage::{
+        ChasmNodeRepository, InMemoryChasmNodeStore,
+        test_hooks::{
+            StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
+            repository::HookedRepository,
+        },
+    };
 
     const SEC: i64 = 1_000_000_000;
     #[cfg(feature = "conformance")]
@@ -2538,11 +2544,15 @@ mod tests {
         tokio::sync::Mutex::const_new(());
 
     fn engine() -> Arc<ChasmEngine> {
+        engine_on(Arc::new(InMemoryChasmNodeStore::new()))
+    }
+
+    fn engine_on(store: Arc<dyn ChasmNodeRepository>) -> Arc<ChasmEngine> {
         let mut builder = Registry::builder();
         ActivityLibrary::register(&mut builder).expect("register activity library");
         let registry = Arc::new(builder.build());
         Arc::new(ChasmEngine::new(
-            Arc::new(InMemoryChasmNodeStore::new()),
+            store,
             registry,
             Arc::new(CollectingDispatchSink::default()),
             Arc::new(CollectingVisibilitySink::default()),
@@ -2743,23 +2753,29 @@ mod tests {
         assert_eq!(use_existing.reference.execution_key.run_id, first_run);
     }
 
-    /// Fill `limit` so it refuses every start the clock reaches before its
-    /// tick: a limit set at a time far ahead of the clock earns no token
-    /// until then, so once its one token is taken it has none to give.
-    fn refuse_every_start(limit: &tokeira_runtime::StartLimit) {
-        let far = std::time::Duration::from_secs(1_000_000_000);
+    /// Set `limit` with `places` left for all the time the clock reaches in a
+    /// test. An overload that starts far ahead of the clock sets it there, and
+    /// a bucket earns nothing before the time it was filled.
+    fn leave_places(limit: &tokeira_runtime::StartLimit, places: usize) {
+        const BURST: usize = 10;
+        let call = StartCall::StartActivityExecution;
         let overloaded = [tokeira_runtime::admission::SignalReading {
-            signal: "scheduling_delay",
+            signal: "activation_wait",
             value: Some(1.0),
-            target: 0.5,
+            target: Some(0.5),
         }];
-        assert_eq!(
-            limit.tick_at(far, &overloaded),
-            tokeira_runtime::admission::Decision::Set
-        );
-        limit
-            .admit_at(far, StartCall::StartActivityExecution)
-            .expect("the bucket's one token");
+        let mut now = std::time::Duration::from_secs(1_000_000_000);
+        for _ in 0..5 {
+            now += std::time::Duration::from_secs(1);
+            for _ in 0..BURST {
+                limit.admit_at(now, call).expect("an open limit admits");
+            }
+            limit.tick_at(now, &overloaded);
+        }
+        assert_eq!(limit.limit(), Some(10.0));
+        for _ in places..BURST {
+            limit.admit_at(now, call).expect("a set limit's burst");
+        }
     }
 
     // Feature: load-driven-admission: a start refused for load writes nothing
@@ -2767,7 +2783,7 @@ mod tests {
     #[tokio::test]
     async fn a_start_refused_for_load_creates_no_execution() {
         let limit = Arc::new(tokeira_runtime::StartLimit::new(true));
-        refuse_every_start(&limit);
+        leave_places(&limit, 0);
         let bridge = bridge(true).with_start_limit(Some(limit));
         let ns = uuid::Uuid::new_v4().to_string();
         let request = start_with(&ns, "act-load", "req-load", BusinessIdPolicy::default());
@@ -2808,7 +2824,7 @@ mod tests {
             .await
             .expect("an open limit admits the first start");
         assert!(first.started);
-        refuse_every_start(&limit);
+        leave_places(&limit, 0);
 
         let same = bridge
             .start(start_with(
@@ -2844,6 +2860,72 @@ mod tests {
                 .await,
             Err(EdgeError::StartRefusedForLoad(_))
         ));
+    }
+
+    /// Loses the fence of the next creates, as a rival's create would.
+    #[derive(Debug)]
+    struct LoseCreates(std::sync::atomic::AtomicU32);
+
+    #[async_trait::async_trait]
+    impl StoreHook for LoseCreates {
+        async fn before(&self, call: &StoreCall) -> StoreDecision {
+            let lost = call.method == "persist_new_execution"
+                && self
+                    .0
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                        left.checked_sub(1)
+                    })
+                    .is_ok();
+            if lost {
+                StoreDecision::Fault(StoreFault::SerializationConflict)
+            } else {
+                StoreDecision::Apply
+            }
+        }
+
+        fn after(&self, _call: &StoreCall, _completion: &StoreCompletion) {}
+
+        fn synchronous(&self, _call: &StoreCall, _completion: &StoreCompletion) {}
+    }
+
+    // Feature: load-driven-admission, Property 16: A call takes one place
+    #[tokio::test]
+    async fn a_create_takes_one_place_however_often_its_fence_is_lost() {
+        let attempts = ChasmEngineConfig::default().max_commit_retries;
+        for lost in 0..=attempts {
+            let store = HookedRepository::new(
+                Arc::new(InMemoryChasmNodeStore::new()),
+                Arc::new(LoseCreates(lost.into())),
+            );
+            let limit = Arc::new(tokeira_runtime::StartLimit::new(true));
+            leave_places(&limit, 1);
+            let bridge = ActivityBridge::new(
+                engine_on(Arc::new(store)),
+                ActivityConfig {
+                    enable_standalone: true,
+                    ..ActivityConfig::default()
+                },
+                1000,
+            )
+            .with_start_limit(Some(limit));
+            let start = |id: &str| {
+                let namespace = uuid::Uuid::new_v4().to_string();
+                let request = start_with(&namespace, id, "request", BusinessIdPolicy::default());
+                in_task(TaskKey::root("start"), bridge.start(request))
+            };
+            let answer = start("act-fenced").await;
+            if lost < attempts {
+                assert!(answer.expect("the call holds its place").started, "{lost}");
+            } else {
+                let error = answer.expect_err("the last attempt is lost too");
+                assert!(matches!(error, EdgeError::Internal(_)), "got {error:?}");
+            }
+            let next = start("act-next").await.expect_err("no place is left");
+            assert!(
+                matches!(next, EdgeError::StartRefusedForLoad(_)),
+                "{lost} lost: {next:?}"
+            );
+        }
     }
 
     // Feature: activity-executions-first-class, task 1.3 (reuse policy, terminal run):

@@ -400,6 +400,7 @@ async fn lease_faults_preserve_context_and_real_epoch_changes() {
                             "owner".into(),
                             ShardEpoch(1),
                             "new-endpoint".into(),
+                            None,
                         )
                         .await
                     }
@@ -577,7 +578,13 @@ async fn rejected_lease_is_not_replaced_by_an_ambiguous_write() {
     hook.fault(StoreFault::AmbiguousAfterApply);
     let result = in_task(
         TaskKey::root("stale"),
-        repo.renew_bundle(ShardId(0), "other".into(), ShardEpoch(0), "endpoint".into()),
+        repo.renew_bundle(
+            ShardId(0),
+            "other".into(),
+            ShardEpoch(0),
+            "endpoint".into(),
+            None,
+        ),
     )
     .await
     .unwrap();

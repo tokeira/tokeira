@@ -8,6 +8,8 @@
 //! the workflow its update attached to can close before the update is
 //! accepted, which aborts the update and retries the call.
 
+use std::sync::atomic::Ordering;
+
 use proptest::prelude::*;
 use tokeira_kernel::Kernel;
 use tokeira_storage::{InMemoryStore, WriteFence};
@@ -18,7 +20,7 @@ use super::{
     *,
 };
 use crate::{
-    admission::{StartLimit, StartRefusedForLoad},
+    admission::{StartCall, StartLimit, StartRefusedForLoad},
     test_clock::TestClock,
 };
 
@@ -155,8 +157,8 @@ async fn restored(bytes: &[u8], clock: Arc<dyn Clock>) -> Arc<InMemoryStore> {
 }
 
 /// The call's answer as text: a result's debug form or an error's chain.
-async fn answer(
-    runtime: &TokeiraRuntime<InMemoryStore>,
+async fn answer<R: RunRepository + 'static>(
+    runtime: &TokeiraRuntime<R>,
     call: Call,
     request: StartRequest,
 ) -> std::result::Result<String, anyhow::Error> {
@@ -280,6 +282,84 @@ proptest! {
             .expect("tokio runtime")
             .block_on(case(existing, call, conflict_policy, reuse_policy, same_request_id))?;
     }
+
+    // Feature: load-driven-admission, Property 16: A call takes one place
+    #[test]
+    fn a_call_takes_one_place(
+        call in call(),
+        running in any::<bool>(),
+        lost_races in 0usize..=4,
+        refused_commits in 0usize..=2,
+        fails in any::<bool>(),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .expect("tokio runtime")
+            .block_on(one_place(call, running, lost_races, refused_commits, fails))?;
+    }
+}
+
+/// Serve `call` from a store that makes it lose `lost_races` and refuses
+/// `refused_commits` of its commits, with one place left. With `running` the
+/// call replaces a running workflow. With `fails` a commit fails outright and
+/// ends the call.
+async fn one_place(
+    call: Call,
+    running: bool,
+    lost_races: usize,
+    refused_commits: usize,
+    fails: bool,
+) -> std::result::Result<(), TestCaseError> {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let existing = if running {
+        Existing::Running
+    } else {
+        Existing::Absent
+    };
+    let (bytes, template) = seed(existing, clock.clone()).await;
+    let mut request = request(&template, CALL_REQUEST);
+    request.conflict_policy = WorkflowIdConflictPolicy::TerminateExisting;
+    let repo = Repo::with_inner((*restored(&bytes, clock.clone()).await).clone());
+    repo.races_to_lose.store(lost_races, Ordering::SeqCst);
+    // Replacing a running workflow is one commit of both runs. It has no other
+    // way to be refused than a lost race, and no point where this store fails.
+    let fails = fails && !running;
+    if !running {
+        repo.commits_to_refuse
+            .store(refused_commits, Ordering::SeqCst);
+    }
+    if fails {
+        *repo.fail.lock().expect("fail point") = Some(Point::Commit);
+    }
+
+    // The lowest limit's burst, all but one place of it taken, at a time the
+    // clock never reaches: the bucket earns nothing during the test.
+    let limit = Arc::new(StartLimit::new(true));
+    let never = std::time::Duration::MAX;
+    limit.set_for_test(never, 10.0);
+    for _ in 0..9 {
+        limit
+            .admit_at(never, StartCall::StartWorkflowExecution)
+            .expect("within the burst");
+    }
+    let runtime = fixture_on(Arc::new(repo), clock)
+        .await
+        .with_start_limit(Some(Arc::clone(&limit)));
+    let before = limit.counts_since_tick_for_test();
+    let answer = answer(&runtime, call, request).await;
+    prop_assert_eq!(answer.is_err(), fails, "{}", text(&answer));
+    prop_assert!(
+        !answer.as_ref().is_err_and(refused_for_load),
+        "{}",
+        text(&answer)
+    );
+    let after = limit.counts_since_tick_for_test();
+    prop_assert_eq!(after, (before.0 + 1, before.1));
+    let next = limit.admit(StartCall::StartWorkflowExecution);
+    prop_assert_eq!(next, Err(StartRefusedForLoad));
+    Ok(())
 }
 
 #[tokio::test(start_paused = true)]

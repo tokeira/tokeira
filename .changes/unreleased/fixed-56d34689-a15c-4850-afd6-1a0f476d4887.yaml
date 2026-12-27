@@ -1,0 +1,5 @@
+kind: fixed
+body: Storage operations no longer wait beside idle DSQL connections, and a node keeps its shards while their leases last, however busy its connections are.
+time: 2026-12-23T00:00:00+00:00
+custom:
+    Slice: 56d34689-a15c-4850-afd6-1a0f476d4887

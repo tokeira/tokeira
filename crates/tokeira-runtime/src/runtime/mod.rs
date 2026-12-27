@@ -311,6 +311,9 @@ pub struct TokeiraRuntime<R> {
     /// is about to create a run. `None` when `emergency.start_admission` is
     /// `off`, and for runtimes the engine did not build.
     start_limit: Option<Arc<crate::admission::StartLimit>>,
+    /// How long this node's runs wait for an activation slot, recorded by
+    /// every lane.
+    activation_waits: Arc<crate::lane::ActivationWaits>,
     /// Background timer scanner task.
     timer_scanner_handle: Option<tokio::task::JoinHandle<()>>,
     /// Cancellation token for the timer scanner loop.
@@ -1128,6 +1131,7 @@ where
         let activation_slots = Arc::new(tokio::sync::Semaphore::new(
             crate::lane::node_activation_bound(lane_count, repo.commit_concurrency_ceiling()),
         ));
+        let activation_waits = Arc::new(crate::lane::ActivationWaits::default());
         let lanes: Vec<_> = (0..lane_count)
             .map(|lane_id| {
                 let publisher = RuntimeDispatchPublisher::new(
@@ -1178,6 +1182,7 @@ where
                     config.clone(),
                     clock.clone(),
                     activation_slots.clone(),
+                    activation_waits.clone(),
                     runtime_shutdown
                         .is_manual()
                         .then(|| runtime_shutdown.clone()),
@@ -1419,6 +1424,7 @@ where
             manual_passes_taken: std::sync::atomic::AtomicBool::new(false),
             enable_activity_eager_execution: false,
             start_limit: None,
+            activation_waits,
             activity_discovery,
             repo,
             outbound_publisher: completion_scanner_publisher,
@@ -1532,6 +1538,13 @@ where
     /// The start limit, when start admission is `on` or `shadow`.
     pub fn start_limit(&self) -> Option<&Arc<crate::admission::StartLimit>> {
         self.start_limit.as_ref()
+    }
+
+    /// How long this node's runs wait for an activation slot, which
+    /// [`admission::spawn`](crate::admission::spawn) reads. The lanes record it
+    /// whatever the store and whether or not anything reads it.
+    pub fn activation_waits(&self) -> &Arc<crate::lane::ActivationWaits> {
+        &self.activation_waits
     }
 
     /// Set queue placement before admitting traffic. Edge routing uses these hashes.

@@ -9,16 +9,13 @@
 //! @ v1.31.0`). On a later attempt nothing is persisted. An oversized query
 //! result fails that query.
 
-#[path = "support/limits_engine.rs"]
-mod limits_engine;
-
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{Context as _, Result, ensure};
 use http::{HeaderMap, HeaderValue};
 use proptest::prelude::*;
 use prost::Message;
-use tokeira_engine::{InProcessGrpcRequest, TemporalEndpoint};
+use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint};
 use tokeira_proto::{
     common::{Memo, Payload, Payloads, SearchAttributes, WorkflowExecution, WorkflowType},
     enums::{CommandType, IndexedValueType, QueryResultType, WorkflowTaskFailedCause},
@@ -481,7 +478,7 @@ proptest! {
             .build()
             .expect("test runtime");
         runtime.block_on(async {
-            let engine = limits_engine::start().await.expect("engine");
+            let engine = Engine::start().await.expect("engine");
             let endpoint = engine.endpoint();
             for kind in 0..KINDS {
                 for buffered in [false, true] {
@@ -566,7 +563,7 @@ async fn check_upsert_failure(
 
 #[tokio::test]
 async fn upsert_checks_the_count_after_all_names_map() -> Result<()> {
-    let engine = limits_engine::start().await?;
+    let engine = Engine::start().await?;
     check_upsert_failure(
         &engine.endpoint(),
         "command-limits-mapped-upsert",
@@ -580,7 +577,7 @@ async fn upsert_checks_the_count_after_all_names_map() -> Result<()> {
 
 #[tokio::test]
 async fn a_later_attempt_persists_nothing() -> Result<()> {
-    let engine = limits_engine::start().await?;
+    let engine = Engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "command-limits-later-attempt";
     check_upsert_failure(
@@ -640,7 +637,7 @@ async fn query(
 /// workflow task and answered in its completion.
 #[tokio::test]
 async fn oversized_query_results_fail_the_query() -> Result<()> {
-    let engine = limits_engine::start().await?;
+    let engine = Engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "command-limits-query";
     start(&endpoint, name).await?;

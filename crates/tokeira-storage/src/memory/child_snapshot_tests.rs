@@ -42,7 +42,12 @@ fn previous_snapshot_header(bytes: &[u8]) -> Result<(), SnapshotError> {
 async fn child_snapshot_frozen_bytes() {
     let run = run_at_close(2);
     let store = InMemoryStore::default();
-    store.inner.lock().await.runs.insert(run.run_key, run);
+    store
+        .inner
+        .lock()
+        .await
+        .runs
+        .insert(run.run_key, Box::new(run));
     let bytes = store.snapshot().await.unwrap();
     let hex = bytes
         .iter()
@@ -122,7 +127,10 @@ async fn check_snapshot_cases(
             };
             *target_revision_number = 9;
         }
-        let live = inner.runs.entry(key).or_insert_with(|| sample_state(key));
+        let live = inner
+            .runs
+            .entry(key)
+            .or_insert_with(|| Box::new(sample_state(key)));
         if inherited {
             live.inherited_build_id = Some(BuildId("b".into()));
         }
@@ -141,9 +149,9 @@ async fn check_snapshot_cases(
         .lock()
         .await
         .runs
-        .insert(closed_key, closed.clone());
+        .insert(closed_key, Box::new(closed.clone()));
     let restored = check_restore(&store, 10).await;
-    assert_eq!(restored.inner.lock().await.runs[&closed_key], closed);
+    assert_eq!(*restored.inner.lock().await.runs[&closed_key], closed);
     {
         let mut inner = store.inner.lock().await;
         inner.runs.remove(&closed_key);
@@ -190,7 +198,7 @@ async fn check_snapshot_cases(
             _ => closed.closed_children_for_describe.as_mut().unwrap()[0].initiated_event_id = 0,
         }
         let trailer = snapshot_extension(&inner, 10).unwrap();
-        inner.runs.insert(closed_key, closed);
+        inner.runs.insert(closed_key, Box::new(closed));
         let mut bytes = postcard::to_allocvec(&(10u32, SnapshotDocV10::capture(&inner))).unwrap();
         bytes.extend(trailer);
         assert!(InMemoryStore::from_snapshot(&bytes).is_err());
@@ -257,7 +265,12 @@ async fn check_restored_operations(started: bool, buffered: bool, reverse: bool,
         entries.reverse();
     }
     run.children.extend(entries);
-    store.inner.lock().await.runs.insert(key, run.clone());
+    store
+        .inner
+        .lock()
+        .await
+        .runs
+        .insert(key, Box::new(run.clone()));
     {
         let inner = store.inner.lock().await;
         let mut v8 = postcard::to_allocvec(&(8u32, SnapshotDocV8Write::capture(&inner))).unwrap();
@@ -273,7 +286,7 @@ async fn check_restored_operations(started: bool, buffered: bool, reverse: bool,
     }
     let restored = check_restore(&store, 10).await;
     let inner = restored.inner.lock().await;
-    assert_eq!(inner.runs[&key], run);
+    assert_eq!(*inner.runs[&key], run);
     let home = tokeira_types::execution_home_bundle(
         run.namespace_id.0.as_bytes(),
         run.workflow_id.0.as_bytes(),
@@ -295,7 +308,7 @@ async fn check_restored_operations(started: bool, buffered: bool, reverse: bool,
     }
     drop(inner);
     run.children.remove(&6);
-    store.inner.lock().await.runs.insert(key, run);
+    store.inner.lock().await.runs.insert(key, Box::new(run));
     check_restore(&store, 8).await;
     let inner = store.inner.lock().await;
     let mut unnecessary = postcard::to_allocvec(&(10u32, SnapshotDocV10::capture(&inner))).unwrap();
@@ -392,7 +405,7 @@ async fn deadlines_and_repeated_children_share_one_snapshot() {
                 } else {
                     inner.history.insert(key, events.clone());
                 }
-                inner.runs.insert(key, run.clone());
+                inner.runs.insert(key, Box::new(run.clone()));
                 drop(inner);
                 let bytes = store.snapshot().await.unwrap();
                 let batch = encode_history_events(&events).unwrap();
@@ -406,7 +419,7 @@ async fn deadlines_and_repeated_children_share_one_snapshot() {
                     &image.history[&key]
                 };
                 assert_eq!(restored_events, &events);
-                assert_eq!(image.runs[&key], run);
+                assert_eq!(*image.runs[&key], run);
             }
         }
     }

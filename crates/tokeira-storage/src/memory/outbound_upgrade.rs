@@ -146,7 +146,9 @@ impl InMemoryStore {
             store
                 .outbound_operations
                 .extend(rows.into_iter().map(|row| (row.incarnation.key, row)));
-            store.runs.insert(write.state.run_key, write.state);
+            store
+                .runs
+                .insert(write.state.run_key, Box::new(write.state));
         }
         store.outbound_upgrade = Some(next);
         self.record_outbound_ready(&store);

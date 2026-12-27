@@ -43,7 +43,7 @@ impl DsqlRunRepository {
             tokeira.dsql_class = "commit",
             tokeira.shard_id = shard_id.0,
         );
-        async move {
+        measure_commit(&self.signals, async move {
             record_dsql_commit_operation!(self, "commit_transition", Some(shard_id), {
                 // Validate i64 conversions before acquiring a connection or starting a
                 // transaction. This prevents mid-transaction failures from overflow on
@@ -264,7 +264,7 @@ impl DsqlRunRepository {
                     }
                 }
             })
-        }
+        })
         .instrument(span)
         .await
     }

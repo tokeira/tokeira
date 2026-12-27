@@ -5,11 +5,11 @@
 The engine measures how far behind it is falling, once a second, and limits new-run starts only when a
 measurement shows overload. Three pieces do this:
 
-1. **Measurements.** Five load signals are recorded as the work happens: how long a task at the back of the
-   runtime's queue waits for its turn, how long a run with work waits for an activation slot, how long a DSQL
-   commit takes, how long a commit or a read waits for a DSQL connection, and how many DSQL commits fail. Work
-   that has not ended counts too, so an engine that is stuck stops reading as healthy once two pieces of work of the
-   same kind hang.
+1. **Measurements.** Four load signals are recorded as the work happens: how long a run with work waits for an
+   activation slot, how long a DSQL commit takes, how long a commit or a read waits for a DSQL connection, and how
+   many DSQL commits fail. Work that has not ended counts too, so an engine that is stuck stops reading as healthy
+   once two pieces of work of the same kind hang. Beside them, the engine measures and reports the scheduling delay:
+   how long a task at the back of the runtime's queue waits for its turn. It decides nothing.
 2. **The start limit.** Once a tick, a deterministic rule reads the signals and the tick's start counts and
    decides whether the limit is open, set, cut, held, raised or reopened. A token bucket applies the limit.
    The rule sets a limit only when a signal stays above its target for longer than one short stall can hold it
@@ -29,9 +29,10 @@ Sources:
   refused start leg (`service/history/api/multioperation/api.go @ v1.32.0`). All three are the same at
   v1.31.0.
 - **When to refuse** follows Tokeira's own measurements (see [requirements](requirements.md), *Measured*):
-  CPU ran out first, and the commit step rose only from 16.0 to 22.5 ms on the way. So the scheduling-delay
-  signal is expected to carry the cut on a CPU-bound engine, and the DSQL signals carry it when the store falls
-  behind.
+  CPU ran out first, and the commit step rose only from 16.0 to 22.5 ms on the way. When the CPU runs out, only the
+  wait for a slot can carry the cut. In memory it does so from about twice what the engine finishes, and not at one
+  and a half times (*What the in-memory run found*). The DSQL signals carry it when the store falls behind. Where slots
+  and connections are few, the wait for a slot carries it on DSQL as well (*What the DSQL run found*).
 
 ## Dependencies and Non-Goals
 
@@ -74,12 +75,12 @@ client start that is about to create a run: one call to the start limit, which a
 ```mermaid
 flowchart LR
     subgraph Record["Recorded as work happens"]
-        Probe["Scheduling-delay probe<br/>(runtime)"]
         Slot["Wait for an activation slot<br/>(lanes)"]
         Commit["DSQL commit time and outcome<br/>(storage)"]
         Permit["DSQL permit wait<br/>(storage)"]
     end
     Record --> Tick["Tick loop, once a second<br/>(runtime admission)"]
+    Probe["Scheduling-delay probe<br/>(runtime)"] -->|"reported only"| Tick
     Tick --> Limit["StartLimit<br/>rule + token bucket"]
     Tick --> Report["Gauges, decision counter,<br/>log line"]
     WF["StartWorkflowExecution<br/>SignalWithStart<br/>ExecuteMultiOperation start leg"] -->|"new-run point<br/>(runtime lifecycle)"| Limit
@@ -193,8 +194,8 @@ pub struct StorageSignals {
   says the engine is overloaded.
 - Both repositories take the signals from the director they already hold.
 
-The in-memory store records nothing. An in-memory engine has the two signals that need no store: the scheduling
-delay and the wait for an activation slot. The other three have no measurement, so they never show overload.
+The in-memory store records nothing. An in-memory engine has the one load signal that needs no store, the wait for an
+activation slot. The other three have no measurement, so they never show overload.
 
 ### The wait for an activation slot (`tokeira-runtime`, `lane`)
 
@@ -202,8 +203,9 @@ A workflow's start reaches storage through its run's lane, like every other comm
 *ready* until it gets one of the node's activation slots, and all the node's lanes share them. When the node is
 asked for more than it can finish, the extra runs wait here, before their commits begin and before they ask for a
 connection. No more runs can be committing than there are slots. So on a node with about as many slots as
-connections, neither `commit_time` nor `permit_wait` grows much with the load, while the line for a slot grows
-without end. A standalone activity uses no lane; its commits show in the other signals.
+connections, commits stay fast and hardly wait for a connection, while the line for a slot grows without end. A read
+needs no slot, so many reads can wait for a connection at once, and `permit_wait` shows those. A standalone activity
+uses no lane; its commits show in the other signals.
 
 - **What is recorded.** A lane's ready order (`RunQueues`) keeps, beside each run, when it became ready. The
   dispatcher records how long that was when it takes the run and a slot. A run whose activation ended with work
@@ -229,7 +231,8 @@ from the system's clock would then show every wait as about zero.
 
 - It runs the lanes on the in-memory store, with the number of slots given by
   `InMemoryStore::with_commit_concurrency_ceiling` and a fixed delay added to every commit. Tokio's clock is paused,
-  so the result is the same each time and no real time passes.
+  so no real time passes and the machine's speed changes no reading. Two runs can still differ by a bucket or two of
+  the histogram.
 - It has 32 and 50 slots, and commits of 60 and 180 ms. Shorter commits would need far more starts and show less,
   because the wait for a slot grows with the commit's time.
 - **Loads the node can finish:** 50, 80 and 90% of what the slots can do, for 20 seconds each. Starts arrive at
@@ -240,11 +243,21 @@ from the system's clock would then show every wait as about zero.
   above the minimum, and its bucket ends below the shortest wait read under an overload from the tenth second on.
 - With the two numbers in the code, the tests stay, and check both halves of the choice.
 
-**Nothing of this change lands before this test has given both numbers.** With 50 connections at 250 starts a second, no
-workflow finished. The rule in the code refuses starts there, because it calls a wait of more than 2 ms for a
-connection an overload. With the targets of this design, the wait for a slot is the only signal expected to pass its
-target there. Without it, the engine would admit every start and finish nothing. If no two numbers meet both
-conditions, the readings go to the owner, who decides what happens next.
+**What it read** in two runs, as the longest wait at each load the node can finish, over both numbers of slots:
+
+| Load | Commits of 60 ms, at random | together | Commits of 180 ms, at random | together |
+| --- | --- | --- | --- | --- |
+| 50% | none | 61.4 ms | none | none |
+| 80% | 28.7 ms | 81.9 ms | 61.4 ms | 81.9 ms |
+| 90% | 73.7 ms | 106.5 ms | 163.8 ms | 229.4 ms |
+
+Under an overload the wait grows by the second. It passed 524.3 ms, the lowest target, within three seconds of the
+start of each, and 1,048.6 ms, the highest, within four. From the tenth second on it was at least 2.6 s at 120%, 3.9 s
+at 150% and 5.7 s at 200%. So the minimum is 500 ms, more than twice 229.4 ms, and the ceiling is 1 s.
+
+**Why the change can't do without this signal.** An engine with 50 connections to DSQL is overloaded by 250 starts a
+second. While that load lasted, the wait for a slot was the only signal above its target (*What the DSQL run found*).
+Without it no limit would have been set.
 
 ### Start admission (`tokeira-runtime`, new module `admission`)
 
@@ -252,6 +265,14 @@ conditions, the readings go to the owner, who decides what happens next.
 
 One task loops for the engine's life. It is due 5 ms after its last turn ended. On its turn it wakes itself and
 returns pending, once. When it runs again it works out how late it is: the time since it was due.
+
+**Its delay is reported and decides nothing** (Requirement 3.20). It is the one measurement that shows a program
+blocking the engine's threads, so an operator should see it. It can't say whether the engine keeps up. On one core
+it read 12 to 115 ms while every workflow finished, and from 22 ms on when the engine was offered more than it could
+finish (*What the in-memory run found*). So no target tells the two apart: a low one refuses starts an engine has
+room for, and a high one doesn't see the overload. The lanes are the likely reason. They bound how many runs are
+worked on at once, and so how many tasks are ready. What is too much waits for a slot, which is a load signal, or
+for a worker.
 
 **Why it wakes itself** (Requirement 3.18). Tokio puts a task that was woken while it ran at the back of its
 worker's queue, behind everything that was ready before it (`Harness::poll`, then `Handle::yield_now`, in the locked
@@ -271,26 +292,26 @@ leaves one sample of zero. A probe still waiting at a tick counts the same way w
 
 **Why this keeps the 3-second window filled.** The probe rests for 5 ms, and is late for the rest of the time. Late
 time leaves a sample for each 5 ms, so a turn leaves at least one sample for each 10 ms it takes, and a window holds
-about 300 samples or more, however late the probe runs. A signal needs 100. With one sample a turn, an engine
-100 ms behind would leave 28 in a window. The signal would have no value, and would count as healthy, exactly when
-the CPU is spent.
+about 300 samples or more, however late the probe runs. A value needs 100. With one sample a turn, an engine
+100 ms behind would leave 28 in a window. The gauge would show no value exactly when the CPU is spent.
 
 It also gives the p99 a plain meaning: at about 1 moment in 100, a task that joined the queue would have waited
-longer. If every probe is later than the target, the value is above the target, since each leaves a sample above it
-and at most 11 that are not. One pause of up to about 50 ms leaves the value under the lowest target.
+longer.
 
 #### Signals
 
-Each tick turns the drained measurements into one reading per signal:
+Each tick turns the drained measurements into one reading for the scheduling delay and one per load signal:
 
 ```rust
 pub struct SignalReading {
     // "scheduling_delay", "activation_wait", "commit_time", "permit_wait", "commit_failures"
     pub signal: &'static str,
-    pub value: Option<f64>,    // seconds for latency signals, a ratio for commit_failures; None = no measurement
-    pub target: f64,
+    pub value: Option<f64>,    // seconds, or a ratio for commit_failures; None = no measurement
+    pub target: Option<f64>,   // None for scheduling_delay, whose value is therefore never above its target
 }
 ```
+
+- **The scheduling delay** has a value like a latency signal's, from the same window, and no baseline and no target.
 
 - **Latency signals.** The tick keeps the last three ticks' drained counts. Their sum, and the times so far of what
   is in progress now, give the window, and the value is the window's p99 (Requirements 3.4, 3.13). A ring of the
@@ -302,12 +323,11 @@ pub struct SignalReading {
 - **Why all of it counts, and not only the oldest.** Each piece is one sample among the rest. One commit stuck on a
   broken connection, among hundreds that finish, then changes nothing, as one slow commit doesn't. If the oldest
   alone gave the value, that one commit could set a limit on an engine that keeps up.
-- **Why a minimum.** Twice the usual value is not overload when the usual value is tiny. An idle engine wakes a
-  task in microseconds, and waits under 1 ms for a connection. Twice that is a delay no client can notice, and
-  one busy moment exceeds it. The minimum is where a delay starts to say something, whatever the engine is used
-  to.
+- **Why a minimum.** Twice the usual value is not overload when the usual value is tiny. While connections are free,
+  a commit gets one in under 1 ms. Twice that is a delay no client can notice, and one busy moment exceeds it. The
+  minimum is where a delay starts to say something, whatever the engine is used to.
 - **In practice the target is the minimum.** It is higher only when the lowest p99 of the last ten minutes was above
-  half the minimum: 12.5 ms for the scheduling delay, 375 ms for a commit, 150 ms for a connection. The baseline is
+  half the minimum: 250 ms for a slot, 375 ms for a commit, 150 ms for a connection. The baseline is
   there for an engine that finishes its work on a store that is slow all the time. It can raise a target as far as
   the ceiling and no further.
 - **Why the target ends its bucket.** The histogram tells two durations apart only when they fall in different
@@ -323,8 +343,7 @@ pub struct SignalReading {
   target.
 - **Why 100 samples.** At low traffic a window holds a handful of commits. One slow commit is then the p99,
   and one failed commit in 20 is a 5% error ratio. Either would set a limit with nothing overloaded. But a window
-  is also nearly empty when everything is stuck, and then the times so far say so. The scheduling delay always has
-  its 100, from the third tick on.
+  is also nearly empty when everything is stuck, and then the times so far say so.
 - **Why the second-longest.** One piece of work that hangs says something about that piece, and not about the engine.
   A node that takes 20 starts a second, each with one commit, has 60 commits in a window. If the longest counted, one
   commit on a dead connection would set a limit there and cut it to 10. The p99 of 100 samples ignores exactly the
@@ -399,7 +418,11 @@ divided by its length.
 
 - `step = L_cut × (0.005 + 0.045 × min(t, 30 s) / 30 s)`, where `L_cut` is the limit the last cut (or set)
   left and `t` is the time since it. The step grows evenly from 0.5% to 5% of `L_cut` over 30 s, then stays at
-  5%. Raises add a fixed amount between cuts, and cuts multiply. So the limit climbs back slowly and falls fast.
+  5%. So the limit climbs slowly at first, by about 13% in the ten seconds after a cut, and doubles in about 33. By
+  then it climbs faster than cuts of a tenth every 6 seconds bring it down.
+- **The limit swings while an overload lasts.** Nothing tells the rule how much the engine can finish. So the limit
+  climbs until a signal passes its target, and falls until the signal is back within it. *What the DSQL run found*
+  shows how far and how often.
 - A cut never raises the limit. Where `0.9 × admitted rate` is at or above `L`, as when the limit is already at its
   floor, the tick holds.
 - **Why the rates use the time that really passed.** On a busy CPU the ticks come late, which is when a cut is
@@ -416,16 +439,18 @@ divided by its length.
 - **How long a stall may last depends on how busy the node was.** While the database is silent, work piles up, and
   afterwards only the share of the connections that was free clears it. So waits for a connection stay above their
   target for about (stall − 0.33 s) ÷ (share free), and that has to be less than one second. The 0.33 s is the lowest
-  target of that wait. A pause of the CPU works the same way, with the scheduling delay's 0.03 s and the share of the
-  CPU's time that was free. The table gives the longest stalls that set no limit, by this formula. A small queue model
+  target of that wait. The table gives the longest stalls that set no limit, by this formula. A small queue model
   with random arrivals agrees to about 0.1 s. No run has measured them.
 
-  | In use before the stall | The database is silent for about | The CPU pauses for about |
-  | --- | --- | --- |
-  | 50% | 0.8 s | 0.5 s |
-  | 70% | 0.6 s | 0.3 s |
-  | 80% | 0.5 s | 0.2 s |
-  | 90% | 0.4 s | 0.1 s |
+  | In use before the stall | The database is silent for about |
+  | --- | --- |
+  | 50% | 0.8 s |
+  | 70% | 0.6 s |
+  | 80% | 0.5 s |
+  | 90% | 0.4 s |
+
+  A pause of the whole process may last at least as long, by the same reasoning: what arrives during it begins to wait
+  for a connection only when the engine runs again.
 
   Where the slots run out before the connections, the slots' share and their signal's minimum take the place of the
   connections'. At 80% or more in use, a slightly longer stall can set a limit. That is right: such a node really is
@@ -583,9 +608,9 @@ These are registered in the runtime's `METRIC_NAMES`:
 | Metric | Kind | Labels | Requirement |
 | --- | --- | --- | --- |
 | `tokeira_runtime_admission_signal_value` | gauge | `signal` | 7.1. Seconds, or a ratio for `commit_failures`; NaN while a signal has no measurement, so a dashboard shows a gap and not the last value. |
-| `tokeira_runtime_admission_signal_target` | gauge | `signal` | 7.2 |
+| `tokeira_runtime_admission_signal_target` | gauge | `signal` | 7.2. None for `scheduling_delay`. |
 | `tokeira_runtime_admission_start_limit` | gauge | none | 7.3. Starts a second; 0 while open. |
-| `tokeira_runtime_admission_overloaded` | gauge | none | 7.8. 1 while the engine is overloaded, with or without a limit; otherwise 0. |
+| `tokeira_runtime_admission_engine_overloaded` | gauge | none | 7.8. 1 while the engine is overloaded, with or without a limit; otherwise 0. |
 | `tokeira_runtime_admission_decisions_total` | counter | `decision` | 7.4. One per tick. |
 | `tokeira_runtime_admission_starts_refused_total` | counter | `call` | 7.5 |
 | `tokeira_runtime_admission_starts_would_refuse_total` | counter | `call` | 7.6 |
@@ -616,6 +641,9 @@ engine no longer overloaded
   `tokeira_dsql_class_permit_wait_duration_seconds` and the gauge `tokeira_dsql_pool_class_waiters` show it under
   `projection`, `maintenance` or `control`. The `permit_wait` signal stays low, because it covers `commit` and
   `read` alone, and no start is refused.
+- **Is something blocking the engine's threads?** The value of `scheduling_delay` is several hundred milliseconds or
+  more while `activation_wait` is within its target. Below that it says little: an engine on one core that finished
+  everything read up to 115 ms. No start is refused for it.
 
 ## Data Models
 
@@ -637,7 +665,7 @@ Nothing is stored. All state is in memory and starts afresh with the process.
 | Reopen | 60 healthy, non-binding ticks in a row | 4.8 |
 | Fewest starts for a limit, and the lowest limit | 10 starts/s | 4.2, 4.9, 4.11 |
 | Burst | 0.1 s of the limit, at least 10 starts | 4.10 |
-| Probe interval, and the time one sample of a late probe stands for | 5 ms | 3.1, 3.14 |
+| Probe interval, and the time one sample of a late probe stands for | 5 ms | 3.14, 3.19 |
 | Fewest samples for a p99 | 100 in the window | 3.8 |
 | Minimum and ceiling | per latency signal, below | 3.6 |
 
@@ -645,14 +673,14 @@ Nothing is stored. All state is in memory and starts afresh with the process.
 
 | `signal` | What | Recorded in | Minimum | Ceiling |
 | --- | --- | --- | --- | --- |
-| `scheduling_delay` | Time from when the probe was due until it had its turn at the back of its worker's queue | runtime probe | 25 ms, provisional | 50 ms, provisional |
-| `activation_wait` | Time a run with work waits for an activation slot | the lanes | from the offline test | from the offline test |
+| `scheduling_delay` | Time from when the probe was due until it had its turn at the back of its worker's queue | runtime probe | none: reported only | none |
+| `activation_wait` | Time a run with work waits for an activation slot | the lanes | 500 ms | 1 s |
 | `commit_time` | Time of one commit of a run, a run and its successor, or a standalone activity, its wait for a connection included | `DsqlRunRepository`, `DsqlChasmNodeRepository` | 750 ms | 1.5 s |
 | `permit_wait` | Time a commit or a read waits for a connection, until it gets one or gives up | `ClassAdmission::acquire` | 300 ms | 400 ms |
 | `commit_failures` | Failed commits over commits | `DsqlRunRepository`, `DsqlChasmNodeRepository` | — | target fixed at 1% |
 
-At their buckets' ends, the lowest targets of the scheduling delay, the commit time and the wait for a connection
-are 26.6, 786.4 and 327.7 ms, and the highest 53.2, 1,572.9 and 426.0 ms.
+At their buckets' ends, the lowest targets of the wait for a slot, the commit time and the wait for a connection are
+524.3, 786.4 and 327.7 ms, and the highest 1,048.6, 1,572.9 and 426.0 ms.
 
 A ceiling is the value no baseline may excuse. It bounds the target when the engine started under load and
 learned a high baseline, or when a long plateau raised it.
@@ -665,15 +693,101 @@ reading taken there bounds nothing.
 
 | Constant | Readings while the engine kept up | Readings under overload | Reason |
 | --- | --- | --- | --- |
-| `scheduling_delay` minimum, 25 ms | at most 1.3 ms at 100 starts/s. At fewer than 5 starts/s on debug builds, up to 10.2 ms, and 90.1 ms once | not measured | Provisional. More than twice 10.2 ms. It is not above 90.1 ms: a debug build that starts fewer than ten runs a second is kept open by the ten, and one that starts more has not been measured. All these readings count a late probe once, leave out how late its timer was, and wait behind at most 61 tasks and not the whole queue, so the new ones can be higher. The corpus and the in-memory runs measure it the new way, and confirm or move this value. |
-| `scheduling_delay` ceiling, 50 ms | — | not measured | Provisional. Twice the minimum. The in-memory run confirms or moves it. |
-| `activation_wait`, both | not measured | not measured | The offline test measures both and sets the two numbers (*The wait for an activation slot*). |
+| `activation_wait` minimum, 500 ms | at most 229.4 ms in the offline test, at loads of up to 90%; under 0.1 ms on DSQL at 100 a second | 2.6 s or more in the test, from the tenth second of an overload of 120% or more on; up to 4.2 s on DSQL with the limit and 10.5 s without it | More than twice 229.4 ms, and below 2.6 s (*The wait for an activation slot*). |
+| `activation_wait` ceiling, 1 s | — | 2.6 s or more in the test | Twice the minimum. Its bucket ends at 1,048.6 ms, below 2.6 s. On DSQL the wait passed that after 9 and 11 seconds. |
 | `commit_time` minimum, 750 ms | 360.4 ms, in the first seconds; 213.0 ms after | half the commits above 0.9 s with 9,000 connections; at most 262.1 ms with 50 | More than twice 360.4 ms, and below the median commit on 9,000 connections. With 50, the wait is the signal to watch. |
 | `commit_time` ceiling, 1.5 s | — | mean 2.0 s | Below the mean commit under overload, so no baseline hides one like it. |
-| `permit_wait` minimum, 300 ms | 131.1 ms, in the first seconds; 53.2 ms after | 0.51 s and 2.36 s at 1,000 a second; at most 229.4 ms with 50 connections at 250 a second | More than twice 131.1 ms, and below the first two. In the third the starts were likely waiting for a slot, which `activation_wait` measures. |
+| `permit_wait` minimum, 300 ms | 131.1 ms, in the first seconds; 53.2 ms after | 0.51 s and 2.36 s at 1,000 a second; at most 294.9 ms with 50 connections at 250 a second | More than twice 131.1 ms, and below the first two. In the third the runs waited for a slot, which `activation_wait` measures. |
 | `permit_wait` ceiling, 400 ms | — | 0.51 s | Its bucket ends at 426.0 ms, below 0.51 s. |
 | `commit_failures`, 1% | none failed | at most 2 of 375,031 | No run has shown failures under overload. The signal covers a store that refuses commits, not a slow one. |
 | Fewest starts, 10/s | fewer than 5 starts/s in memory, with nothing overloaded | 250 starts/s | About 1% of one core's work (*The start limit*). The lowest rate at which a DSQL engine was measured overloaded, with 50 connections, is 25 times higher. |
+
+**What the in-memory run found.** An optimised engine had one or two cores of an x86-64 machine with 8, and workers and
+clients had the others. A closed loop first found what the engine finishes: 1,810 workflows a second on one core and
+2,334 on two. A fresh engine in mode `shadow` was then offered a share of it for 30 seconds, all of each tenth of a
+second together, whatever became of them. Overloaded, the one-core engine used 99% of its core and the one with two
+cores 186% of 200%, while the other cores were idle for more than half of the time. The values are from the third
+second on, and a workflow counts as finished if its client had the result within 30 seconds.
+
+| Cores | Offered | Finished | Scheduling delay | Longest wait for a slot | Wait for a slot above 524.3 ms |
+| --- | --- | --- | --- | --- | --- |
+| 1 | 50% | all | 13.3 to 16.4 ms | 6.7 ms | never |
+| 1 | 80% | all | 24.6 to 32.8 ms | 8.2 ms | never |
+| 1 | 100% | all | 32.8 to 49.2 ms | 10.2 ms | never |
+| 1 | 150% | 38% | 22.5 to 98.3 ms | 327.7 ms | never |
+| 1 | 200% | 15% | 22.5 to 106.5 ms | 1.4 s | after 13 s |
+| 2 | 50 and 80% | all | 1.9 to 3.1 ms | 32.8 ms | never |
+| 2 | 100% | all | 2.3 to 4.6 ms | 147.5 ms | never |
+| 2 | 150% | 42% | 2.3 to 5.6 ms | 360.4 ms | never |
+| 2 | 200% | 22% | 2.3 to 18.4 ms | 1.4 s | after 25 s |
+
+- **The wait for a slot saw the overloads of 200%, and those of 150% not at all.** It saw none of the loads that the
+  engine finished. At 150% most of what is too much doesn't wait for a slot. The workflows are started, and their
+  first tasks wait to be handed to a worker, which no signal measures.
+- **No target would do for the scheduling delay.** On one core it read 32.8 to 49.2 ms at 100%, where every workflow
+  finished, and 22.5 to 36.9 ms for all but the first seconds at 150 and 200%. An earlier build read up to 114.7 ms at
+  80%, where every workflow finished too. The likely reason: the lanes bound how many runs work at once, so the queue
+  this delay waits in stays short.
+
+Fresh engines were then overloaded for 90 seconds and given 50% afterwards, in modes `on` and `shadow`. At 150% no limit
+was set, on one core or on two, and the wait for a slot was at most 491.5 ms. At 300%, on two cores, the limit neither
+helped nor harmed: the engine stopped finishing workflows with it and without it.
+
+On a debug build offered far more than it finishes, fewer workflows finished with the limit than without it, in three
+pairs of runs. The engine had one core, and was offered 600 workflows a second for 40 seconds. Of those 24,000, 87, 159
+and 217 finished with the limit, and 325, 277 and 340 without it. In the first pair, 87 and 325, a workflow counted only
+if it finished within 15 seconds, and the clients gave up a refused start after about ten. In the other two pairs both
+had 30 seconds. The workers kept only 4 polls open for new workflows, so they may have held back how many finished, with
+the limit and without it. A possible cause of the difference, not tested: the clients repeat a refused start, and the
+engine answers those 33,000 to 38,000 tries on the core that its workflows need.
+
+None of these runs used DSQL, so they say nothing about a node whose connections are the bottleneck. The next run does.
+
+**What the DSQL run found.** One engine held 50 connections to DSQL and had 50 activation slots. Clients began
+workflows with one activity each, whatever became of the earlier ones: 100 a second for a minute, which the engine
+keeps up with, then 250 for four minutes, two and a half times as many, and then 50 for one. This ran once in mode
+`on` and once in mode `shadow`, each time with a new process and an empty database. A workflow counts as finished if
+its client had the result within 30 seconds of the moment it was due. For all of that time the client repeated a
+refused start.
+
+| Begun | Finished with the limit | Half of those took at most | Finished without it | Half of those took at most |
+| --- | --- | --- | --- | --- |
+| at 100 a second | 6,000 of 6,000 | 0.18 s | 6,000 of 6,000 | 0.17 s |
+| at 250, first minute | 11,403 of 15,000 | 10.5 s | 8,882 of 15,000 | 12.4 s |
+| second minute | 8,777 of 15,000 | 6.5 s | 2,019 of 15,000 | 12.6 s |
+| third minute | 8,976 of 15,000 | 6.1 s | 2,103 of 15,000 | 10.8 s |
+| fourth minute | 10,874 of 15,000 | 6.9 s | 3,329 of 15,000 | 11.4 s |
+| at 50 afterwards | 3,000 of 3,000 | 0.19 s | 2,980 of 3,000 | 0.30 s |
+
+- **The limit kept this engine working.** From the second minute of the overload on it finished 152 workflows a second
+  with the limit and 40 without it. The fourth minute looks better than it was, in both modes: the load fell while many
+  of its workflows were still trying. Of those begun in its first half, whose time was up by then, 4,518 of 7,500
+  finished with the limit and 1,052 without it.
+- **With the limit, what was admitted was finished,** 97 to 99% of it in each minute. Nothing but starts was refused:
+  every poll and every completion was answered without an error. No workflow task timed out. Without the limit 2,154
+  did.
+- **The wait for a slot saw the overload, and nothing else did.** With the limit it passed its target 5 seconds after
+  the rate rose, and the first limit, 231 a second, came 4 seconds later. While the load lasted, no other signal
+  passed its target in either mode. The commit time read at most 90.1 ms and the wait for a connection at most 294.9,
+  each a p99 over the window, and no commit failed. The engine had CPU to spare: it used less than one of its 16 cores
+  while the load lasted.
+- **A start over the limit waits and tries again.** There were 180,579 refused tries, about 750 a second. In each
+  minute, 23 to 40% of the workflows got no place within their 30 seconds. Those that finished mostly took seconds,
+  not the 0.18 s of an engine that keeps up.
+- **The limit swings, as the rule has it.** It climbed to about 210 a second and fell to between 100 and 123, and up
+  again, about once a minute. Every step was the rule's: cuts of a tenth, 6 or 7 seconds apart, and raises that grow
+  the longer the last cut is past. From the second minute on its mean was 153 a second, close to the 152 that the
+  engine finished. It falls further than it needs to, because the wait for a slot comes down only when the backlog is
+  worked off, and until then the limit is cut. That costs some of what the engine could finish. In each swing there
+  were 20 to 30 seconds in which hardly a run waited for a slot, and the engine then finished 131 to 140 a second. No
+  swing silenced it: at least 101 starts were admitted in every second of the overload.
+- **Afterwards** the last start was refused 16 seconds after the load had fallen, and a minute later the limit was
+  open. Some of the starts at 50 a second still waited behind the limit: 1 in 100 of those workflows took longer than
+  15.7 s. Without the limit it was 10.5 s, and 20 of the 3,000 didn't finish in time.
+
+This is one engine, one run of each mode, one kind of workflow and one overload. It doesn't show how a fleet behaves,
+what happens with other mixes of work, or whether the limit falls fast enough at 500 a second or more. The build also
+held the other changes of its release, among them a faster handing out of waiting tasks.
 
 A 300 ms wait would be long for one operation, but it is a p99 of a pool whose every connection is busy. A node
 that has just started, or whose fleet has no connections left to give, works through its load with short waits:
@@ -701,25 +815,37 @@ second, about 4,000 of the starts admitted meanwhile are the price of waiting fo
 
 - **What can be refused:** a client's start that would create a run, while the engine is overloaded and admits at
   least 10 starts a second. Each server process always admits at least 10 a second, so five nodes admit at least 50
-  between them. Everything else keeps being answered: polls, completions, signals, updates, queries, lists, and
-  starts that return a run already there.
+  between them. The limit refuses nothing else: no poll, completion, signal, update, query or list, and no start that
+  returns a run already there.
 - **How:** the start never waits for a place, and gets an error that SDKs retry after a backoff. Nothing has been
   written. By then the start has made its reads, to look up its search attributes and its workflow id. When every
   connection is in use, those reads wait, so a refusal can take as long to arrive as a read does. A refused start
   spares the engine its commit and all the work after it, but not its reads.
-- **For how long:** while the overload lasts, and then until the rising limit stops turning starts away. An engine
-  that keeps up refuses nothing, whatever the rate of starts. One that stalls once refuses nothing if the stall is
-  short enough for how busy it was: about 0.8 s of a silent database with half the connections in use, and about
-  0.4 s with 90% (*The start limit*).
-- **How soon it helps:** the first limit comes 5 to 6 seconds after an overload begins to show. It then falls by
-  about a tenth every 6 seconds while it is fully used, so from 1,000 starts a second it takes about 80 seconds more
-  to reach 250. Late ticks add to both times. Until the limit is as low as what the engine can finish, workflows get
+- **For how long:** while the overload lasts, and then until the rising limit stops turning starts away. The last
+  refusal came 16 seconds after the load fell from 250 to 50 a second on DSQL, and 20 and 25 seconds after it fell from
+  300% to 50% in memory. An engine that keeps up refuses nothing, whatever the rate of starts. One that stalls once
+  refuses nothing if the stall is short enough for how busy it was: about 0.8 s of a silent database with half the
+  connections in use, and about 0.4 s with 90% (*The start limit*).
+- **How soon it acts:** the first limit comes 5 to 6 seconds after an overload begins to show. On DSQL, at two and a
+  half times a load the engine keeps up with, that was 9 seconds after the rate rose. The limit then falls by about a
+  tenth every 6 or 7 seconds while it is fully used, so from 1,000 starts a second it takes about 80 seconds more to
+  reach 250. Late ticks add to both times. Until the limit is as low as what the engine can finish, workflows get
   slower, and some starts are admitted and then time out at the client instead of being refused.
+- **What it does for an overloaded node** depends on what the node is short of. All of this is from single engines.
+  - *Short of slots and connections, on DSQL:* the node goes on finishing workflows. At two and a half times a load it
+    keeps up with, 59 to 76% of the workflows begun in each minute finished with the limit, and 13 to 59% without it
+    (*What the DSQL run found*). It is one run of each mode, with one kind of workflow.
+  - *Short of CPU, in memory:* no gain was seen. An optimised build on two cores at 300% stopped finishing workflows
+    with it and without it. On a debug build offered far more than it finishes, fewer workflows finished with the limit
+    than without it, in three pairs of runs (*What the in-memory run found*).
+- **What a client sees meanwhile:** its starts are refused and tried again, for seconds or longer. In the DSQL run half
+  of the workflows that finished took more than 6 seconds, and in the first minute more than 10. In each minute 23 to
+  40% got no place within their 30 seconds. The limit keeps no order: a new start can get the place that an older one
+  is still trying for.
 - **If an overload is not seen:** nothing is refused, and every start is admitted. Work piles up in the engine, starts
   time out at the client after its own deadline, and in the worst case no workflow finishes until the clients send
-  less. That happened with 50 connections at 250 starts a second. The wait for a slot is there to see that overload,
-  so nothing lands before that signal has its two numbers (*The wait for an activation slot*). *Known Limits* names
-  the overloads that are still not seen.
+  less. That happened on an earlier build with 50 connections at 250 starts a second. The wait for a slot is there to
+  see that overload (*The wait for an activation slot*). *Known Limits* names the overloads that are still not seen.
 - **At a start or restart:** the limit is open and nothing waits for it. All its state is in memory. Nothing here
   grows with stored data.
 - **If this feature fails:** the limit opens.
@@ -827,11 +953,12 @@ reach the same limits.
 value is the p99 of the window's merged counts, the work in progress at the tick included. With fewer than 100
 samples it is the second-longest time in progress, or `None` when fewer than two pieces are. Its target is
 `2 × baseline`, held between the signal's minimum and ceiling and taken to its bucket's end, where the baseline is
-the lowest window value of the last 600 ticks. The error-ratio value is failures over commits in the window, with
-target 1%, or `None` with fewer than 100 commits. A tick is overloaded exactly when some value is above its target,
+the lowest window value of the last 600 ticks. The scheduling delay's value follows the same rule, and it has no
+target. The error-ratio value is failures over commits in the window, with target 1%, or `None` with fewer than 100
+commits. A tick is overloaded exactly when some value is above its target,
 and a value above its target means that the true p99, or the true second-longest time, is above it too.
 
-**Validates: Requirements 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10, 3.13**
+**Validates: Requirements 3.4, 3.5, 3.6, 3.7, 3.8, 3.9, 3.10, 3.13, 3.19**
 
 ### Property 7: The histogram's p99 is close and never low
 
@@ -877,21 +1004,21 @@ Without a cap, no poll is refused.
 
 ### Property 12: Every decision is reported
 
-*For any* sequence of ticks and starts, after each tick the value and target gauges equal its readings, the
-limit gauge equals the limit (0 while open), the overloaded gauge equals the state, and the decision counter has
-moved by exactly one, under that tick's decision. The refused counters, by call, equal the refusals. A log line
-is written on exactly the ticks that set, cut or reopen the limit, or that begin or end the overloaded state
-without one, at most one a tick, and it names every signal above its target.
+*For any* sequence of ticks and starts, after each tick the value and target gauges equal its readings, with no target
+gauge for the scheduling delay, the limit gauge equals the limit (0 while open), the overloaded gauge equals the state,
+and the decision counter has moved by exactly one, under that tick's decision. The refused counters, by call, equal the
+refusals. A log line is written on exactly the ticks that set, cut or reopen the limit, or that begin or end the
+overloaded state without one, at most one a tick, and it names every signal above its target.
 
 **Validates: Requirements 7.1, 7.2, 7.3, 7.4, 7.5, 7.7, 7.8, 7.9, 7.10**
 
 ### Property 13: An engine that keeps up never refuses a start
 
-*For any* stream of commits, waits for a slot, waits for a connection and probe delays, each with a beginning and an
-end, any commit failures and any starts, such that in the window of every tick
+*For any* stream of commits, waits for a slot and waits for a connection, each with a beginning and an end, any probe
+delays at all, any commit failures and any starts, such that in the window of every tick
 
-- at most 1 in 100 of each signal's samples are longer than its minimum, or, where it has fewer than 100, at most one
-  of the samples in progress is; and
+- at most 1 in 100 of each load signal's samples are longer than its minimum, or, where it has fewer than 100, at most
+  one of the samples in progress is; and
 - at most 1 in 100 of the commits failed;
 
 every start is admitted, the limit is open after every tick, and the engine is never overloaded, whatever the rate
@@ -899,7 +1026,7 @@ of starts and whatever baselines the engine has learned. The streams are made of
 through the timers, the histograms, the windows, the targets, the comparison and the rule. The slow hundredth can be
 as slow as may be, and the one piece on a quiet node may never end.
 
-**Validates: Requirements 3.4, 3.6, 3.8, 3.10, 3.13, 4.1, 4.12**
+**Validates: Requirements 3.4, 3.6, 3.8, 3.10, 3.13, 3.20, 4.1, 4.12**
 
 ### Property 14: Ten starts a second are never refused
 
@@ -935,8 +1062,8 @@ the other classes. The class histogram holds one for every operation whose wait 
 
 ### Property 18: One short stall refuses no start
 
-*For any* such stream in which nothing takes longer than its signal's minimum, except in stalls that hold up any share
-of the work: if for each stall less than one second passes between the moment the first of its work exceeds its
+*For any* such stream in which no commit and no wait takes longer than its signal's minimum, except in stalls that hold
+up any share of them: if for each stall less than one second passes between the moment the first of its work exceeds its
 signal's minimum and the moment the last of that work ends, and at least five ticks pass between one stall and the
 next, then every start is admitted and the engine is never overloaded.
 
@@ -945,11 +1072,11 @@ next, then every start is admitted and the engine is never overloaded.
 ### Property 19: The scheduling delay never falls silent
 
 *For any* sequence of probe turns, each late by anything from nothing to 10 s, and any ticks at least a second apart:
-from the third tick on, the window holds at least 100 samples, the scheduling delay has a value, and if every probe
-in the window was later than the target, the value is above the target. A turn leaves exactly one sample for each
-5 ms, whole or begun, that the probe was late, and one if it was on time.
+from the third tick on, the window holds at least 100 samples and the scheduling delay has a value. If every probe in
+the window was at least `L` late, the value is at least 0.98 × `L`. A turn leaves exactly one sample for each 5 ms,
+whole or begun, that the probe was late, and one if it was on time.
 
-**Validates: Requirements 3.8, 3.13, 3.14**
+**Validates: Requirements 3.8, 3.13, 3.14, 3.19**
 
 ### Property 20: A run's own queue is not a wait for a slot
 
@@ -961,8 +1088,8 @@ fewer runs have work than there are slots, every recorded wait is zero, however 
 
 ### Property 21: Work that never ends is seen
 
-*For any* latency signal, any history, and any moment with at least two pieces of its work in progress, or one late
-probe, from which none of it ends and none begins: from the fourth tick after that moment on, once the signal's
+*For any* latency signal, any history, and any moment with at least two pieces of its work in progress, from which none
+of it ends and none begins: from the fourth tick after that moment on, once the signal's
 highest target has passed too, every reading is above its target.
 
 **Validates: Requirements 3.8, 3.9, 3.13**
@@ -975,6 +1102,14 @@ long as it was above 30 starts a second. At 30 or less, the ten starts that the 
 of one window enough for the tick to hold. The cut then comes a tick later.
 
 **Validates: Requirements 4.2, 4.3**
+
+### Property 23: The scheduling delay decides nothing
+
+*For any* stream of commits and waits, any commit failures, any starts and any sequence of probe turns, each late by
+anything at all: every tick's decision, limit and overloaded state, and every start's answer, equal those of the same
+stream with a probe that is always on time.
+
+**Validates: Requirements 3.20**
 
 ## Error Handling
 
@@ -991,22 +1126,25 @@ of one window enough for the tick to hold. The cut then comes a tick later.
 
 ## Testing Strategy
 
-- **Property tests (required).** Properties 1–22 use `proptest`, the workspace standard, with at least 100
+- **Property tests (required).** Properties 1–23 use `proptest`, the workspace standard, with at least 100
   cases each, tagged `// Feature: load-driven-admission, Property N: <name>`. Properties that drive a runtime
-  run 64. Properties 1–6, 8, 12–15, 18, 19, 21 and 22 drive `StartLimit`, the probe's sample rule and the signal
+  run 64. Properties 1–6, 8, 12–15, 18, 19 and 21–23 drive `StartLimit`, the probe's sample rule and the signal
   reduction with generated times. They never sleep and never read a clock.
 - **Unit tests (example-based).**
   - The exact status, detail and message of each refusal in the error table, including the multi-operation
     failure's two legs.
-  - The recorded readings against the constants. Every reading that [requirements](requirements.md) gives for an
-    engine that kept up with 10 starts a second or more is at most half its signal's minimum. The recorded healthy
-    series, tick by tick, never sets a limit. It is
+  - The recorded readings against the constants. Every reading of a load signal that [requirements](requirements.md)
+    gives for an engine that kept up with 10 starts a second or more is at most half its signal's minimum. The recorded
+    healthy series, tick by tick, never sets a limit. It is
     `crates/tokeira-runtime/tests/fixtures/start-admission-healthy-50-connections.csv`. In each run at 1,000 starts a
     second, at least one signal is above its highest target.
   - The probe, on Tokio's paused clock, leaves the samples of the example in Requirement 3.14.
   - The probe, on a multi-thread runtime with one worker and 200 ready tasks that each work for 1 ms, has its turn
     after all 200 and reads at least 200 ms (Requirement 3.18). This is the one test that works for real time, about
     0.2 s.
+  - A probe that is always 195 ms late, while every run gets its slot at once and 4,000 starts a second are offered:
+    the limit doesn't fall, no overload begins, and one that had begun ends after its healthy minute
+    (Requirement 3.20).
   - A permit taken at once still records a wait.
   - Each of the six functions that commit leaves one sample, and only an `error` outcome counts as a failure.
   - The guard opens the limit and lowers the overloaded flag when the tick loop ends.
@@ -1025,7 +1163,7 @@ of one window enough for the tick to hold. The cut then comes a tick later.
     succeeds once the limit allows.
 - **Placement.**
   - Property 7: `tokeira-observability`.
-  - Properties 1–6, 8, 12–15, 18, 19, 21 and 22: `crates/tokeira-runtime/src/admission/`. Property 12 records
+  - Properties 1–6, 8, 12–15, 18, 19 and 21–23: `crates/tokeira-runtime/src/admission/`. Property 12 records
     through `metrics-util`'s `DebuggingRecorder`, as the runtime's other metric tests do.
   - Property 20: `crates/tokeira-runtime/src/lane/run_queues.rs`, beside that module's own properties.
   - Properties 9 and 16: beside the lifecycle tests in `tokeira-runtime`, and Property 16's
@@ -1038,31 +1176,58 @@ of one window enough for the tick to hold. The cut then comes a tick later.
   `on`, so they test what is shipped. Three guards keep them from refusing a test's start: a signal must pass its
   target, it must stay there for five ticks in a row, and the test must be starting at least 10 runs a second. A
   manually driven engine runs no tick loop, so its limit stays open unless the test drives it.
-- **The offline tests of the wait for a slot** set that signal's two numbers before the change merges, and then stay
-  (*The wait for an activation slot*). Without two such numbers nothing merges, and the owner decides.
+- **The offline tests of the wait for a slot** check that signal's two numbers against what they were chosen from
+  (*The wait for an activation slot*).
 - **Validation runs (later tasks, outside `cargo test`).**
   1. The corpus suites most sensitive to a refused start, at default settings. No start is refused and no limit is
      set. Any overloaded tick is reported with its signal and value.
-  2. An in-memory engine driven until it is out of CPU, in mode `shadow`. It records the scheduling delay and the wait
-     for a slot each second, at rates below, at and above what the engine can finish. That measures the scheduling
-     delay under overload for the first time, and confirms or moves its two constants. It needs the probe that waits
-     behind the whole queue and counts its whole delay.
-  3. The DSQL engine in mode `on`, held to about 50 connections by its process's open-file limit: 100 workflows a
-     second for two minutes, which it can finish, and then 250 for two minutes. It follows the first two and the
-     offline tests. It records every signal, the limit and the state each second, with the waits of each class. The
-     first step gives the wait for a slot on DSQL while the engine keeps up. The second shows which signal sees the
-     overload and how many seconds after the rate rises, how fast and how far the limit falls, and that admitted
-     workflows finish and no poll or completion is refused. If workflows stop finishing while no signal crosses, the
-     signals are missing something, and the finding comes back to this design.
+  2. An in-memory engine driven until it is out of CPU, on one core and on two. In mode `shadow` it records the wait
+     for a slot and the scheduling delay each second, at rates below, at and above what the engine can finish. In
+     modes `on` and `shadow` it is then overloaded for 90 seconds, and given half of what it finishes afterwards
+     (*What the in-memory run found*).
+  3. The DSQL engine, held to 50 connections by the connection quota it is given (*What the DSQL run found*). It
+     records every signal, the limit and the state each second, with the waits of each class. A workflow counts as
+     finished if its client had the result within 30 seconds of the moment it was due to start. The client repeats a
+     refused start for all of that time. By itself the SDK gives up after about ten seconds, and the limit would seem to
+     do worse than it does.
+     - It measures the build in which this rule stands together with the repaired in-memory store, the one connection
+       pool, and the faster handing out of waiting tasks, as a release has them.
+     - Each part has a new process and an empty database of its own, and the same first minute at 100 a second, so both
+       begin alike. On part one's database, part two would begin with the work that part one left. That would slow it
+       down and make the limit look better than it is.
+     - Before each part, 100 workflows in ten seconds must all finish. They are not measured. If one of the 32 shards
+       didn't answer, about three of them would fail. The run then ends there, because its numbers would say nothing
+       about the limit.
+     - Part one, in mode `on`: 100 workflows a second for one minute, which it should finish, then 250 for four, then 50
+       for one. The first step gives the wait for a slot on DSQL while the engine keeps up. The second shows which
+       signal sees the overload and how many seconds after the rate rises, how fast and how far the limit falls, and
+       that no poll or completion is refused. The third shows how long starts are still refused.
+     - If at least 95% finish at 250 and no limit is set, 250 was no overload, and says nothing about the limit. The
+       same process then gets a larger load, once: 100 for one minute, 500 for three, 50 for one.
+     - Part two, in mode `shadow`: the load at which part one set a limit, all its minutes the same. The difference
+       between the two is what the limit does. If part one set no limit, part two is left out, because it would do the
+       same.
+     - How many of the admitted workflows finish is reported, in both parts. It has no result of its own: no number says
+       how many should.
+     - Decision 7 names the results that change the rule.
 
 ## Known Limits
 
 - **An overload with few starts gets no relief from this limit.** Refusing the few would not help. Background
   work that reads the overloaded state slows down instead.
-- **A node with very few connections is not protected all the way down.** The limit never goes below 10 starts a
+- **On a node with very few connections the lowest limit is still too high.** The limit never goes below 10 starts a
   second. Ten connections that each serve an operation in 180 ms free 55 a second. At six commits a workflow, that
   node finishes at most about 9 workflows a second. Ten starts a second are then too many, and no limit helps.
-- **A large overload takes a while to cut** (*Availability*).
+- **A large overload takes a while to cut** (*Availability*). On DSQL no run has shown this limit against more than two
+  and a half times a load the engine keeps up with.
+- **The limit swings while an overload lasts,** and falls further than it needs to each time. That costs some of what
+  the engine could finish (*What the DSQL run found*).
+- **A refused start isn't free.** It has made its reads. In the DSQL run some 750 tries a second were refused.
+  - While hardly a run waited for a slot, those tries made nothing wait: `permit_wait` read 6 ms in the median tick.
+  - While runs waited for a slot, it read 197 ms in the median tick, against 123 without the limit. Its highest value,
+    294.9 ms, was a tenth below its target.
+  - Many more clients that try again could take it past the target by their tries alone. The limit would then be cut for
+    them, at worst to 10 starts a second. No run has shown that.
 - **A longer stall counts as an overload.** When every commit hangs for two seconds, a limit is set if at least 10
   starts a second are arriving. How much shorter a stall must be to set none depends on how busy the node was: about
   0.8 s of a silent database with half its connections in use, 0.5 s with 80%, 0.4 s with 90% (*The start limit*).
@@ -1077,11 +1242,12 @@ of one window enough for the tick to hold. The cut then comes a tick later.
   reads that hang waiting for a connection. A read that hangs while it holds a connection is timed by no signal. A
   start reads its workflow id before it asks for its place, so on such a node it can hang there and not be refused.
 - **An overload is not seen while every signal stays under its target.** Commits must stay under 750 ms, waits for a
-  connection under 300 ms, and waits for a slot and scheduling delays under their own minimums, for 99 in 100 of each.
-  That is the price of targets that an engine which keeps up never reaches.
-- **A host program can cause a scheduling delay.** An engine embedded in another program shares its threads. If that
-  program blocks them for more than about 50 ms in every three seconds, for five seconds or more, the engine reads as
-  overloaded, and its starts can be refused from 10 a second up. The delay is real, though the engine did not cause it.
+  connection under 300 ms and waits for a slot under 500 ms, for 99 in 100 of each. That is the price of targets that
+  an engine which keeps up never reaches. An in-memory engine offered 150% of what it finishes stays under them: its
+  runs get their slots in time, and then wait to be handed to a worker, which no signal measures.
+- **A host program that blocks the engine's threads limits no start.** An engine embedded in another program shares its
+  threads. If that program blocks them, every request gets slower, and only the scheduling delay shows why. An operator
+  sees it there; the engine goes on admitting every start until commits or waits pass their own targets.
 - **Background work that is itself the overload can swing.** It slows down while the engine is overloaded, the engine
   recovers, and a minute later the work speeds up again. How far it slows, and how it speeds up, belongs to that work's
   own spec.
@@ -1094,31 +1260,46 @@ of one window enough for the tick to hold. The cut then comes a tick later.
 2. **The lowest targets are 750 ms for a commit and 300 ms for a connection.** Each is more than twice what an engine
    that kept up showed, and below what the engine showed at 1,000 starts a second, when it was overloaded. The cost:
    these two don't see an overload that stays below them. With 50 connections at 250 starts a second both did, and
-   the wait for a slot is there to see that one.
-3. **The lowest target of the scheduling delay is 25 ms, and provisional.** It is more than twice what the corpus
-   showed. No run has measured this delay behind the whole queue, or on an engine out of CPU. The in-memory run does
-   both, and confirms or moves the number before the change merges. The cost: until then the number is a judgement.
+   only the wait for a slot saw that one.
+3. **The scheduling delay is reported and limits no start.** No target tells an engine that keeps up from one that is
+   overloaded (*What the in-memory run found*). It doesn't show the overloads either that the wait for a slot misses: at
+   150% it mostly read less than at 100%. The cost: a host program that blocks the engine's threads shows in the
+   report, and limits no start.
 4. **Background work reads a state of its own, and not whether a limit is set.** Batches can overload an engine that no
    client starts runs on, and there is then no limit to read. The cost: one more thing for an operator to know, and
    batches that cause the overload can slow down and speed up about once a minute.
-5. **The limit falls by about a tenth every 6 seconds.** A larger step would refuse starts that the engine has room for,
-   and no run has measured how fast is right. The cost: from 1,000 starts a second it takes about 80 seconds to reach
-   250, with slow workflows and some timed-out starts meanwhile. The overload run on DSQL measures it.
+5. **The limit falls by about a tenth every 6 seconds.** A larger step would refuse starts that the engine has room
+   for. The cost: from 1,000 starts a second it takes about 80 seconds to reach 250, with slow workflows and some
+   timed-out starts meanwhile. On DSQL it was fast enough at 250 starts a second: 27 seconds after it was set, the limit
+   was down to the 152 that the engine finished. Whether it is for a larger overload is not known.
 
 **Two are the owner's:**
 
 6. **Ten starts a second are always admitted.** Recommended. It is a promise to clients: no engine stops taking new
    work, and one that gets at most ten starts a second refuses none, whatever else loads it. The ten are for each
    server process, not for each client and not for the whole service: five nodes always admit 50. The cost: a node
-   with about ten slow connections finishes at most about 9 workflows a second, and no limit protects it. A lower
-   floor would protect it, and would refuse starts on quiet nodes that something else has overloaded.
-7. **The overload run on DSQL.** Recommended, after everything that costs nothing. It holds the engine to 50
-   connections and offers 100 workflows a second for two minutes, then 250 for two. It costs about $4 to $5, with an
-   estimate made on the day. Without it, no run has shown that the engine sees and sheds the overload it could not
-   see before, and the wait for a slot rests on an in-memory test alone.
+   with about ten slow connections finishes at most about 9 workflows a second, and the limit can't bring its starts
+   down to that. A lower floor could, and would refuse starts on quiet nodes that something else has overloaded.
+7. **The limit is on by default.** Recommended. An engine that keeps up refuses no start with it, in memory and on DSQL.
+   One that is short of slots and connections finished more with it than without it, in one overload on DSQL. The cost:
+   under an overload clients get refusals and have to try again. And no gain was seen where the engine is short of CPU:
+   on a debug build in memory, offered far more than it finishes, fewer workflows finished with the limit than without
+   it.
 
-**One question comes back to the owner before anything lands,** if the offline test finds no two numbers for the wait
-for a slot. This change would then be worse than the rule in the code in one measured overload. With 50 connections at
-250 starts a second no workflow finished. The rule in the code refuses there, and this one would not without that
-signal. It is unlikely: in small models, the longest wait on a node that keeps up was 164 ms, and the shortest under
-overload 1,550 ms.
+   Three results of the DSQL run would have changed the rule, and they hold for any later run of its kind
+   (*Validation runs*). A workflow counts as finished if its client had the result within 30 seconds.
+   - **1. Too early.** At 100 workflows a second at least 95% finish, and a start is refused or a limit is set. Then the
+     lowest targets are too low for DSQL. If fewer finish, the engine doesn't keep up with 100, and a refusal there is
+     no fault. It is the same result if a limit is set at 250 or 500 a second, and at least 95% finish there without it.
+     *Found:* all finished at 100 in both modes, no start was refused, and the wait for a slot was under 0.1 ms.
+   - **2. Not noticed.** Fewer than half of the workflows begun at 250 a second finish, and no signal passes its target
+     for five seconds in a row. Then the signals miss the overload, and the rule needs another one or a lower target.
+     Half or more, but fewer than 95%, is *partly overloaded and not noticed*, and counts the same. At 500 too.
+     *Found:* with the limit the wait for a slot passed its target 5 seconds after the rate rose, and stayed above it
+     for a minute.
+   - **3. No use.** A limit is set, and of the workflows begun in the last minute of the overload less than a tenth more
+     finish than without the limit, or fewer than half as many as of those begun in the minute at 100. Then the limit
+     comes too late or falls too slowly. *Found:* 10,874 of 15,000 finished with the limit and 3,329 without it.
+
+   If at least 95% finish at 250 and at 500 and no limit is set, a run has not overloaded the engine, and has shown
+   nothing about the limit.

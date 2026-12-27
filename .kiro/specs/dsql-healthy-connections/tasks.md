@@ -661,7 +661,7 @@ the engine's `WallClock` and run on Tokio's paused time.
 
 - [ ] 22. One pool
   - Tasks 22.1–22.3 and 22.6–22.11 come first, then the checkpoint 22.4, then the live check 22.5.
-  - [ ] 22.1 Property tests: Properties 23, 25 and 26
+  - [x] 22.1 Property tests: Properties 23, 25 and 26
     - Rewrite Property 23's test to its new clauses, and add Properties 25 and 26. Generate interleavings
       across the five classes, a flood of any one class or of several, waiters that give up, changing held
       counts and hold times. Let the connections held fall below the operations admitted.
@@ -679,7 +679,11 @@ the engine's `WallClock` and run on Tokio's paused time.
       `the_peak_window_keeps_only_what_can_still_be_the_most` (the node's own recent peak still uses it) and
       `the_commit_ceiling_is_fixed_by_the_reservoir_at_startup`.
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7, 12.9, 12.10, 14.5_
-  - [ ] 22.2 One pool in `ClassAdmission`, in `crates/tokeira-storage/src/dsql/connection.rs`
+    - DONE — The three properties are in `connection/admission_tests.rs`. They step operations that arrive,
+      finish, give up and hear of their grant late, against a model of the lines and the turns, while the
+      connections held rise and fall. The test of threads that give up as their grant is sent found a fault in
+      the admission it replaced, which could lose a connection's place for good; the new one gives it back.
+  - [x] 22.2 One pool in `ClassAdmission`, in `crates/tokeira-storage/src/dsql/connection.rs`
     - Remove the reserves, the class peaks and the timer for a peak to fall. Keep the watcher that grants
       waiters when the connections held change. Give each class a line of its own and grant by the turn
       cycle, passing `projection` over every second round and starting afresh at `control` when every line is
@@ -687,7 +691,9 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Keep `permit_wait` and the class metrics. `tokeira_dsql_pool_class_budget_total` reports the
       connections the node holds.
     - _Requirements: 12.1, 12.2, 12.3, 12.4, 12.5, 12.6, 12.7, 12.8, 12.9, 12.10_
-  - [ ] 22.3 Documentation
+    - DONE — One mutex guards the operations in use and the five lines. A permit travels in the grant, so a
+      waiter that gives up returns it by dropping it.
+  - [x] 22.3 Documentation
     - [060-connection-management](../../../docs/architecture/060-connection-management.md)'s Admission
       Path and Metrics describe one pool, the turns, which classes a client's call takes, how long each
       operation waits and the class budget gauge, as delivered. They no longer say that admissions never
@@ -707,17 +713,23 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Then search the storage, runtime, projection and engine crates for `reserve`, `class budget` and
       `recent peak` in comments, and correct what this task made untrue.
     - _Requirements: 12.8_
-  - [ ] 22.4 Checkpoint: third PR green
+    - DONE — 060 describes the pool, the turns, the waits, the classes and the gauge. The other documents
+      already said what was delivered. Two more comments changed: the embedded migration's in `migration.rs`,
+      and the worker-task clean-up's in the engine. `dsql-live-suites.md` lists the new live test.
+  - [x] 22.4 Checkpoint: third PR green
     - Run the §10.4 bar. Add a hand-written changie fragment, `fixed`: storage operations no longer wait
       beside idle connections.
     - Tick tasks 22.1–22.4 and 22.6–22.11 with DONE records in the PR.
+    - DONE — The bar passed: 5,537 tests, none failed. Its first documentation build failed on two links to
+      private items. After that fix the documentation of the whole workspace built, and the storage crate's
+      lints and documentation tests ran again. The live tests' code passes the lints too; task 22.5 runs it.
   - [ ] 22.5 Live check, once the owner approves its cost
     - Estimate the AWS cost first. Run `child_fan_out_live_starts_every_child` on a fresh ephemeral cluster
       after a schema warm-up. It passes when all 100 children start and the class gauges show no read waiting
       while a connection is free. Report each class's wait.
     - Run task 22.11's live tests on the same cluster.
     - _Requirements: 12.1, 12.7, 12.16_
-  - [ ] 22.6 The count of connections held, in `crates/tokeira-storage/src/dsql/reservoir.rs`
+  - [x] 22.6 The count of connections held, in `crates/tokeira-storage/src/dsql/reservoir.rs`
     - Property test: Property 28. Tag: `// Feature: dsql-healthy-connections, Property 28: The count of
       connections held never runs ahead`. Hold the ledger's answer back while the refiller and the rotator each
       have a place, and assert that no operation is admitted on it.
@@ -727,7 +739,10 @@ the engine's `WallClock` and run on Tokio's paused time.
       before the attempt is reported to the ledger. The simulated refill and turn in
       `reservoir/fleet_tests.rs` count their places the same way.
     - _Requirements: 12.3, 12.12_
-  - [ ] 22.7 Leases are kept
+    - DONE — The place itself carries whether it is being opened, so the two can never disagree, and the type
+      `Connecting` is gone. The property is in `reservoir/held_tests.rs`. The rotator reports an attempt last,
+      because a report is a write to the ledger's store.
+  - [x] 22.7 Leases are kept
     - Property test: Property 27, over the production renewer. Tag: `// Feature: dsql-healthy-connections,
       Property 27: Leases are kept`. Example cases: ten connections with 32 and with 64 renewers under a flood
       of every other class, and a node that holds none to four connections while every connect is refused.
@@ -742,7 +757,12 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Add an example test for each of those four on a node that holds no connection: it waits until its
       deadline, and takes a connection that opens before then.
     - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.6, 14.7, 14.8_
-  - [ ] 22.8 One admission for each operation
+    - DONE — The property and its cases are in `recovery/renewal_tests.rs`, over the production renewer and
+      class admission. The four operations' examples, and one for the embedded engine's ownership step, are in
+      `node_claim/deadline_tests.rs`. Shutting a fleet node's director down closes admission first, so no wait
+      outlasts it. That is the last step of `tokeirad`'s stop, after the owner claim's release, and with it the
+      node leaves the ledger. The order is in `crates/tokeira-engine/src/node_stop.rs`, with its tests.
+  - [x] 22.8 One admission for each operation
     - `acquire` panics, in builds with debug assertions, when the operation that asks or one around it already
       holds an admission. Add an example test. If the bar finds an operation that takes two, make it run on
       the connection it holds.
@@ -754,7 +774,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       takes `MIN_TARGET - 1` reads. With two free, a second admission would be granted and the test would pass
       without guarding anything.
     - _Requirements: 12.13_
-  - [ ] 22.9 What a client's call reads from visibility is `read`
+    - DONE — The check runs from the moment an operation asks, so it also stops one that would have waited.
+      Nested operations share it. No operation in the suites takes two.
+  - [x] 22.9 What a client's call reads from visibility is `read`
     - `DsqlVisibilityStore` (`crates/tokeira-projection/src/dsql_store.rs`) comes in two forms over one database:
       the clients' store and the visibility writer's. In the clients' store, `list_executions`,
       `list_component_executions`, `count_from_rollup`, the functions behind `count_executions`, `resolve_attr`
@@ -766,7 +788,9 @@ the engine's `WallClock` and run on Tokio's paused time.
       whose line it joined: a list and a count whose query names a custom search attribute, the look-ups of a
       start, of an upsert and of an activity's row, and the look-ups of an image that a projector applies.
     - _Requirements: 12.11, 12.16_
-  - [ ] 22.10 The alert, the dashboards and the class metrics
+    - DONE — `DsqlVisibilityStore::new` is the clients' store, and `writer()` gives the writer's over the same
+      shared locks. The example test, in `dsql_class_tests.rs`, starts every operation of both forms.
+  - [x] 22.10 The alert, the dashboards and the class metrics
     - `DsqlClassBudgetSaturation` fires on a class's waiters, grouped by `instance` and `class`, and its summary
       and description name both and say that operations wait for a DSQL connection. Change it in both shipped
       copies, `platforms/compose/observability/alerts/observability-alerts.yaml` and
@@ -776,7 +800,8 @@ the engine's `WallClock` and run on Tokio's paused time.
     - Add the example test for the class metrics: connections in use, waiters and waits for each class, and the
       class budget gauge equal to the connections held.
     - _Requirements: 12.8, 12.14_
-  - [ ] 22.11 What a client's call writes is `commit`, and no client waits behind a lock of the writer's
+    - DONE — The example test is `each_class_reports_its_connections_its_waiters_and_its_waits`.
+  - [x] 22.11 What a client's call writes is `commit`, and no client waits behind a lock of the writer's
     - In the clients' store, an apply, a tombstone, its clean-up and `register_attr` take `commit`.
     - `complete_run_preparation` (`crates/tokeira-storage/src/dsql/run_repository/preparation/reconcile.rs`) takes
       `commit`, like the other steps of a preparation.
@@ -795,6 +820,35 @@ the engine's `WallClock` and run on Tokio's paused time.
       - record the class of every connection that each client's call in the design's table takes, with no
         projector and no scan running.
     - _Requirements: 12.15, 12.16, 12.17_
+    - DONE — Example tests also follow an apply's locks over connections that the test itself answers. The
+      live tests compile and wait for task 22.5. The new one, `client_class_tests::live` in the engine, runs
+      on the 32 homes that the fan-out measurement prepares. It passes over `control`, which the node's
+      renewals take every second.
+
+- [x] 23. A wrong count of free connections corrects itself
+  - [x] 23.1 The correction, in `crates/tokeira-storage/src/dsql/ledger/`
+    - Property test: Property 29. Tag: `// Feature: dsql-healthy-connections, Property 29: A wrong count is
+      corrected once`.
+    - `policy/count.rs` gains `Miscount`: what a node's refreshes have seen of a difference, and the update that
+      corrects it. A refresh compares after its sweeps, from the snapshot it has. A write to the count item that
+      fails doesn't keep it from renewing the node's entry.
+    - Add example tests over real `Ledger`s, each through its own way to one in-process store that loses, repeats
+      or holds back answers, or refuses writes: a sole node whose first answer is lost, a node killed at its
+      start, a release that applies twice, a share lowered while the count item is missing, two nodes that correct
+      at once, a node that stalls between its two writes, one that takes long or several tries to register again,
+      a release that keeps failing or comes after its correction, and a count item that takes no writes for longer
+      than a lapse, which the log shows as one outage. Add random runs with and without faults, and one of busy
+      fleets of 3 and 20 nodes.
+    - Add unit tests that a correction doesn't put off the ceiling's rise, and applies once though the ceiling
+      changes in the same microsecond.
+    - Add the correction to the stores' contract cases, which also run against DynamoDB.
+    - _Requirements: 5.11_
+    - DONE — The tests are in `ledger/tests/miscount.rs`, `policy_tests.rs` and `store_tests.rs`. 060 says how long
+      a wrong count lasts and no longer asks the operator to delete the item. The model
+      `51_connection_allocation.tla` keeps its scope: the correction is outside it.
+  - [x] 23.2 Live check: the stores' contract cases against a DynamoDB table
+    - _Requirements: 5.11_
+    - DONE — All ten cases pass on a real table, the correction's among them.
 
 ## Task Dependency Graph
 
@@ -821,19 +875,21 @@ the engine's `WallClock` and run on Tokio's paused time.
   "19": ["16"],
   "20": ["17", "18", "19"],
   "21": ["20"],
-  "22": ["21"]
+  "22": ["21"],
+  "23": ["22"]
 }
 ```
 
 ## Notes
 
-- **Three PRs.**
+- **Four PRs.**
   - The first stands alone. Nodes keep today's targets, but every connection is booked from one ledger, and
     a refusal pauses the fleet.
   - The second carries the healthy share. Its validation runs come before it merges, because they show
     whether `main` still overloads at 250 a second.
   - The third carries one pool, whole, in one PR. It lands before the 1.32 release, and before the start
     limit's rule, which is set against the waits that one pool gives.
+  - The fourth is small: a wrong count of free connections corrects itself. It lands before the 1.32 release too.
 - **The operator provides the environment.** The ledger's table, its permissions, the quota permission and
   the open-file limit are the operator's to provide. The engine documents them (task 17.4) and warns when
   one is missing. No task changes a platform definition.

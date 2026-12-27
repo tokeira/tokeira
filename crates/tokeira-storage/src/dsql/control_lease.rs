@@ -117,6 +117,22 @@ impl fmt::Debug for ControlLeaseGuard {
 }
 
 impl ControlLeaseGuard {
+    /// A claim taken cleanly on `cluster`, whose holder may start work until
+    /// `admission_deadline`, for tests of what a holder does with it.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn for_tests(cluster: ControlLeaseClusterIdentity, admission_deadline: Instant) -> Self {
+        Self {
+            claim_name: "test-claim".to_owned(),
+            cluster,
+            owner_id: "test-owner".to_owned(),
+            fence_token: 1,
+            database_expires_at: OffsetDateTime::UNIX_EPOCH,
+            local_admission_deadline: admission_deadline,
+            quiescence_deadline: None,
+            outcome: ControlLeaseAcquireOutcome::Clean,
+        }
+    }
+
     /// Claim namespace protected by this guard.
     pub fn claim_name(&self) -> &str {
         &self.claim_name

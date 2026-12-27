@@ -7,14 +7,21 @@
 //!
 //! Three pieces do this:
 //!
-//! - **Measurements.** Four load signals, recorded as the work happens: how
-//!   late a runtime task runs after it is woken (this module's probe), how long
-//!   a DSQL commit takes, how long a DSQL operation waits for a class permit,
-//!   and the share of DSQL commits that fail (`tokeira_storage::StorageSignals`).
+//! - **Measurements.** Four load signals, recorded as the work happens and
+//!   while it is still going on: how long a run with work waits for an
+//!   activation slot ([`ActivationWaits`](crate::ActivationWaits)), how long a
+//!   DSQL commit takes, how long a commit or a read waits for a connection, and
+//!   the share of DSQL commits that fail (`tokeira_storage::StorageSignals`).
+//!   Beside them, the scheduling delay: how long a task at the back of the
+//!   runtime's queue waits for its turn (this module's probe). It is reported
+//!   and decides nothing, because no value of it tells an engine that keeps up
+//!   from an overloaded one.
 //! - **The start limit.** Once a tick (one second) the tick loop turns the
-//!   measurements into one [`SignalReading`] per signal, and [`StartLimit`]'s
+//!   measurements into one [`SignalReading`] each, and [`StartLimit`]'s
 //!   rule decides whether the limit is open, set, cut, held, raised or
-//!   reopened. A token bucket applies a set limit.
+//!   reopened. A token bucket applies a set limit. The same rule says whether
+//!   the engine is overloaded ([`StartLimit::is_overloaded`]), limit or no
+//!   limit, for background work that should then slow down.
 //! - **The check.** Where a client's start is about to create a run, after the
 //!   id and conflict policies and before anything is written, the caller asks
 //!   [`StartLimit::admit`] for a place. Without one the start is refused with
@@ -24,9 +31,18 @@
 //!
 //! # Invariants
 //!
-//! - Every constant (window, cut, cooldown, raise, reopen, floor, burst,
-//!   resolutions, ceilings, fewest samples, probe interval) is fixed in code.
-//!   No configuration sets a rate, a limit or a target.
+//! - An engine that keeps up refuses no start: a first limit needs a load
+//!   signal above its target in five ticks in a row. There is one exception.
+//!   With fewer than 100 commits to judge by, two that are stuck for more than
+//!   about five seconds look like an overload, and then an engine that admits
+//!   ten starts a second or more gets a limit.
+//! - Ten starts a second are always admitted, whatever the signals say. So few
+//!   can't be what overloads an engine, and refusing them would relieve
+//!   nothing.
+//! - Every constant (window, ticks before a first limit, cut, cooldown, raise,
+//!   reopen, the ten starts, minimums, ceilings, fewest samples, probe
+//!   interval) is fixed in code. No configuration sets a rate, a limit or a
+//!   target.
 //! - The rule depends only on its own state, the tick's readings, the tick's
 //!   admitted and refused counts, and the time it is given. Every method that
 //!   decides takes the time as an argument (`*_at`), so tests drive it with
@@ -39,7 +55,8 @@
 //!   would have refused is counted as a would-be refusal and not as admitted,
 //!   so the admitted rate, and every later decision, match mode `on`.
 //! - If the tick loop ends while the engine runs, nothing could ever raise or
-//!   reopen the limit, so the loop's guard opens it: the engine fails open.
+//!   reopen the limit, or say that an overload is over, so the loop's guard
+//!   does both: the engine fails open.
 //!
 //! This module never refuses anything by itself: the client entry points in
 //! `runtime/lifecycle.rs` and the edge's standalone-activity bridge ask it.
@@ -52,6 +69,8 @@ mod rule_tests;
 #[cfg(test)]
 mod signals_tests;
 #[cfg(test)]
+mod stream_tests;
+#[cfg(test)]
 mod tick_tests;
 
 use std::{
@@ -62,14 +81,34 @@ use std::{
     time::Duration,
 };
 
-pub use signals::SignalReading;
+pub use signals::{ACTIVATION_WAIT, LatencySpec, SignalReading};
 pub use tick::spawn;
 
 /// One tick: the load signals are read and the rule runs once a second.
 pub(crate) const TICK: Duration = Duration::from_secs(1);
 /// The window is the latest three ticks.
 pub(crate) const WINDOW_TICKS: usize = 3;
-/// A cut or set takes the limit to this share of the admitted rate.
+/// Overloaded ticks in a row before a first limit is set, and before the engine
+/// counts as overloaded.
+///
+/// Work that has ended stays in the window for three ticks, and can have shown
+/// in one more while it was under way. A stall of less than a second therefore
+/// reads as overload in at most four ticks in a row. The fifth means that the
+/// trouble has outlasted it.
+const OVERLOADED_AFTER_TICKS: u32 = 5;
+/// Starts a second that are always admitted. This one number is the fewest
+/// that make a limit worth setting, the lowest limit, and the fewest tokens a
+/// full bucket holds.
+///
+/// A workflow costs about 1.1 ms of CPU (16 cores were 0.89 busy at 13,000 a
+/// second), so ten a second are about 1% of one core. An engine that is
+/// overloaded while it admits so few is overloaded by other work, and refusing
+/// them would hurt their clients and relieve nothing. Ten tokens are one second
+/// of the lowest limit: with fewer, a client that starts three runs in one
+/// millisecond would be refused two of them.
+const ALWAYS_ADMITTED: f64 = 10.0;
+/// A set takes the limit to this share of the busiest rate, and a cut to this
+/// share of the admitted rate.
 const CUT_FACTOR: f64 = 0.9;
 /// No cut follows another within this long.
 const CUT_COOLDOWN: Duration = Duration::from_secs(6);
@@ -82,12 +121,20 @@ const RAISE_TO: f64 = 0.05;
 const RAISE_RAMP: Duration = Duration::from_secs(30);
 /// A raise adds at least one start a second.
 const RAISE_AT_LEAST: f64 = 1.0;
-/// Healthy, non-binding ticks in a row after which the limit opens.
+/// Healthy, non-binding ticks in a row after which the limit opens, and healthy
+/// ticks in a row after which an engine without a limit is no longer
+/// overloaded. One number for both, so that work which follows the state
+/// doesn't flap from second to second.
 const REOPEN_AFTER_QUIET_TICKS: u32 = 60;
-/// A set limit never admits fewer than one start a second.
-const FLOOR: f64 = 1.0;
-/// The bucket holds a tenth of a second of the limit, and at least one start.
+/// The bucket holds a tenth of a second of the limit, and at least
+/// [`ALWAYS_ADMITTED`] starts.
 const BURST: Duration = Duration::from_millis(100);
+/// How far short of a whole token a start may find the bucket.
+///
+/// A token earned in parts can add up to a little less than one in floating
+/// point, and the tenth start of a second would then be refused. The bucket
+/// goes that far below zero instead, so no start is gained.
+const TOKEN_ROUNDING: f64 = 1e-9;
 
 /// A new-run start was refused because the engine is overloaded. Nothing was
 /// written for it.
@@ -140,7 +187,14 @@ impl StartCall {
 pub enum Decision {
     /// The limit was open and the tick was healthy: it stays open.
     Open,
-    /// The limit was open and the tick was overloaded: it is set.
+    /// The limit was open and the tick was overloaded, but not yet the fifth
+    /// in a row: it stays open.
+    Confirm,
+    /// The limit was open and the tick was at least the fifth overloaded one
+    /// in a row, but fewer than ten starts a second arrive: it stays open.
+    FewStarts,
+    /// The limit was open, the tick was at least the fifth overloaded one in a
+    /// row, and at least ten starts a second arrive: it is set.
     Set,
     /// The limit was lowered.
     Cut,
@@ -154,8 +208,10 @@ pub enum Decision {
 
 impl Decision {
     /// Every decision, in label order.
-    pub const ALL: [Decision; 6] = [
+    pub const ALL: [Decision; 8] = [
         Decision::Open,
+        Decision::Confirm,
+        Decision::FewStarts,
         Decision::Set,
         Decision::Cut,
         Decision::Hold,
@@ -167,6 +223,8 @@ impl Decision {
     pub fn as_str(self) -> &'static str {
         match self {
             Decision::Open => "open",
+            Decision::Confirm => "confirm",
+            Decision::FewStarts => "few_starts",
             Decision::Set => "set",
             Decision::Cut => "cut",
             Decision::Hold => "hold",
@@ -187,6 +245,20 @@ pub(crate) enum AdmitOutcome {
     WouldHaveRefused,
 }
 
+/// What one tick did, for its report.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct TickOutcome {
+    pub(crate) decision: Decision,
+    /// The limit after the tick.
+    pub(crate) limit: Option<f64>,
+    /// Starts admitted a second over the window.
+    pub(crate) admitted_rate: f64,
+    /// Whether the engine is overloaded after the tick.
+    pub(crate) overloaded: bool,
+    /// Whether this tick began or ended the overloaded state.
+    pub(crate) state_changed: bool,
+}
+
 /// The most new-run starts a second the engine admits, and the rule that moves
 /// it once a tick.
 ///
@@ -203,6 +275,8 @@ pub struct StartLimit {
     /// flips it is admitted under the old decision, which is harmless: the
     /// next tick counts it.
     open: AtomicBool,
+    /// Mirrors `state.rule.overloaded` in the same way.
+    overloaded: AtomicBool,
     /// Starts admitted on the open fast path since the last tick.
     admitted_while_open: AtomicU64,
     state: Mutex<LimitState>,
@@ -215,6 +289,7 @@ impl std::fmt::Debug for StartLimit {
         f.debug_struct("StartLimit")
             .field("refuse", &self.refuse)
             .field("limit", &self.limit())
+            .field("overloaded", &self.is_overloaded())
             .finish_non_exhaustive()
     }
 }
@@ -236,6 +311,7 @@ impl StartLimit {
         Self {
             refuse,
             open: AtomicBool::new(true),
+            overloaded: AtomicBool::new(false),
             admitted_while_open: AtomicU64::new(0),
             state: Mutex::new(LimitState {
                 rule: Rule::default(),
@@ -256,7 +332,12 @@ impl StartLimit {
     /// Tokio's clock. A caller that drives [`tick_at`](Self::tick_at) by hand
     /// alongside [`admit`](Self::admit) reads its time here.
     pub fn now(&self) -> Duration {
-        tokio::time::Instant::now().saturating_duration_since(self.origin)
+        self.time_of(tokio::time::Instant::now())
+    }
+
+    /// Where `instant` lies on this limit's time line.
+    pub(crate) fn time_of(&self, instant: tokio::time::Instant) -> Duration {
+        instant.saturating_duration_since(self.origin)
     }
 
     /// Ask for one new-run start's place. Never waits. In shadow mode always
@@ -297,7 +378,7 @@ impl StartLimit {
             return AdmitOutcome::Admitted;
         };
         state.bucket.refill(now, limit);
-        if state.bucket.tokens >= 1.0 {
+        if state.bucket.tokens >= 1.0 - TOKEN_ROUNDING {
             state.bucket.tokens -= 1.0;
             state.admitted += 1;
             return AdmitOutcome::Admitted;
@@ -321,8 +402,13 @@ impl StartLimit {
     /// Apply one tick's readings at `now` and return its decision. The tick's
     /// admitted and refused counts are drained.
     pub fn tick_at(&self, now: Duration, readings: &[SignalReading]) -> Decision {
+        self.tick_outcome_at(now, readings).decision
+    }
+
+    pub(crate) fn tick_outcome_at(&self, now: Duration, readings: &[SignalReading]) -> TickOutcome {
         let overloaded = readings.iter().any(SignalReading::is_over_target);
         let mut state = self.lock();
+        let was_overloaded = state.rule.overloaded;
         let admitted = self.admitted_while_open.swap(0, Ordering::Relaxed)
             + std::mem::take(&mut state.admitted);
         let refused = std::mem::take(&mut state.refused);
@@ -344,15 +430,14 @@ impl StartLimit {
             }
             _ => {}
         }
-        self.open
-            .store(state.rule.limit.is_none(), Ordering::Release);
-        decision
-    }
-
-    /// Whether the node is unloaded enough to run without a limit. One atomic load:
-    /// batch operations ask before every attempt.
-    pub fn is_open(&self) -> bool {
-        self.open.load(Ordering::Acquire)
+        self.publish(&state.rule);
+        TickOutcome {
+            decision,
+            limit: state.rule.limit,
+            admitted_rate: state.rule.admitted_rate(),
+            overloaded: state.rule.overloaded,
+            state_changed: state.rule.overloaded != was_overloaded,
+        }
     }
 
     /// The limit in starts a second, or `None` while it is open.
@@ -360,13 +445,33 @@ impl StartLimit {
         self.lock().rule.limit
     }
 
-    /// Open the limit: the guard's answer to a tick loop that ended, so an
-    /// engine that can no longer raise or reopen its limit fails open.
+    /// Whether the engine is overloaded, with or without a limit: from the
+    /// fifth overloaded tick in a row until the limit is open and a minute of
+    /// ticks in a row was healthy.
+    ///
+    /// For the engine's own background work, which should then slow down: batch
+    /// operations ask before every attempt. A batch of terminations can overload
+    /// an engine on which no client starts runs, and no limit is set there. One
+    /// atomic load. Work that is handed no limit at all, in mode `off`, takes
+    /// the engine as not overloaded.
+    pub fn is_overloaded(&self) -> bool {
+        self.overloaded.load(Ordering::Acquire)
+    }
+
+    /// Open the limit and end the overload: the guard's answer to a tick loop
+    /// that ended, so an engine that can no longer raise or reopen its limit
+    /// fails open.
     pub(crate) fn fail_open(&self) {
         let mut state = self.lock();
-        state.rule.limit = None;
-        state.rule.quiet_ticks = 0;
-        self.open.store(true, Ordering::Release);
+        state.rule = Rule::default();
+        self.publish(&state.rule);
+    }
+
+    /// Bring the flags that are read without the lock in line with `rule`, by
+    /// a caller that holds it.
+    fn publish(&self, rule: &Rule) {
+        self.open.store(rule.limit.is_none(), Ordering::Release);
+        self.overloaded.store(rule.overloaded, Ordering::Release);
     }
 
     /// Count starts as if `admit` had answered them, for tests that drive the
@@ -384,15 +489,16 @@ impl StartLimit {
     #[cfg(any(test, feature = "test-support"))]
     pub fn refuse_every_start_for_test(&self) {
         let mut state = self.lock();
-        state.rule.limit = Some(FLOOR);
+        state.rule.limit = Some(ALWAYS_ADMITTED);
+        state.rule.overloaded = true;
         state.bucket = Bucket {
             tokens: 0.0,
             refilled_at: Duration::MAX,
         };
-        self.open.store(false, Ordering::Release);
+        self.publish(&state.rule);
     }
 
-    /// Open the limit again, for tests of what follows its state.
+    /// Open the limit and end the overload, for tests of what follows its state.
     #[cfg(any(test, feature = "test-support"))]
     pub fn open_for_test(&self) {
         self.fail_open();
@@ -413,14 +519,14 @@ impl StartLimit {
     #[cfg(test)]
     pub(crate) fn set_for_test(&self, now: Duration, limit: f64) {
         let mut state = self.lock();
-        state.rule.limit = Some(limit);
-        state.rule.last_cut_at = now;
-        state.rule.limit_at_last_cut = limit;
+        state.rule.cut_to(now, limit);
+        state.rule.last_tick_at = now;
+        state.rule.overloaded = true;
         state.bucket = Bucket {
             tokens: burst(limit),
             refilled_at: now,
         };
-        self.open.store(false, Ordering::Release);
+        self.publish(&state.rule);
     }
 
     fn lock(&self) -> MutexGuard<'_, LimitState> {
@@ -442,9 +548,21 @@ pub(crate) struct Rule {
     /// Healthy, non-binding ticks in a row. Counted in ticks, not seconds, so
     /// a late tick never shortens the quiet minute.
     pub(crate) quiet_ticks: u32,
-    /// Admitted starts in each of the window's ticks, a ring.
-    pub(crate) admitted_window: [u64; WINDOW_TICKS],
+    /// Overloaded ticks in a row, for the first limit and the state.
+    overloaded_ticks: u32,
+    /// Healthy ticks in a row, binding or not, for the state's end.
+    healthy_ticks: u32,
+    /// Whether the engine is overloaded; see [`StartLimit::is_overloaded`]. A
+    /// first limit is set only where this is true or becomes true, and the
+    /// limit opens only after enough healthy ticks to end it, so it is true
+    /// whenever a limit is set.
+    pub(crate) overloaded: bool,
+    /// Admitted starts and length of each of the window's ticks, a ring. A
+    /// tick that has yet to come has no length.
+    admitted_window: [(u64, Duration); WINDOW_TICKS],
     next_slot: usize,
+    /// When the last tick was, on the limit's time line.
+    last_tick_at: Duration,
 }
 
 impl Rule {
@@ -457,23 +575,53 @@ impl Rule {
         admitted: u64,
         refused: u64,
     ) -> Decision {
-        self.admitted_window[self.next_slot] = admitted;
+        // A tick is as long as the time since the one before it. On a busy CPU
+        // the ticks come late, which is when a cut is needed most. The bucket
+        // refills by the clock, so a limit of 100 admits 111 starts in a tick
+        // of 1.11 s. Counted as one second's, 0.9 × 111 is no lower than the
+        // limit, and it would never be cut.
+        let length = now.saturating_sub(self.last_tick_at).max(TICK);
+        self.last_tick_at = self.last_tick_at.max(now);
+        self.admitted_window[self.next_slot] = (admitted, length);
         self.next_slot = (self.next_slot + 1) % WINDOW_TICKS;
-        let admitted_rate = admitted_rate(&self.admitted_window);
-        let binding = refused >= 1;
+        if overloaded {
+            self.overloaded_ticks = self.overloaded_ticks.saturating_add(1);
+            self.healthy_ticks = 0;
+            self.overloaded |= self.overloaded_ticks >= OVERLOADED_AFTER_TICKS;
+        } else {
+            self.overloaded_ticks = 0;
+            self.healthy_ticks = self.healthy_ticks.saturating_add(1);
+        }
+        let decision = self.decide(now, overloaded, refused >= 1);
+        if self.limit.is_none() && self.healthy_ticks >= REOPEN_AFTER_QUIET_TICKS {
+            self.overloaded = false;
+        }
+        decision
+    }
 
+    fn decide(&mut self, now: Duration, overloaded: bool, binding: bool) -> Decision {
         let Some(limit) = self.limit else {
             if !overloaded {
                 return Decision::Open;
             }
-            self.cut_to(now, (CUT_FACTOR * admitted_rate).max(FLOOR));
+            if self.overloaded_ticks < OVERLOADED_AFTER_TICKS {
+                return Decision::Confirm;
+            }
+            if self.admitted_rate() < ALWAYS_ADMITTED {
+                return Decision::FewStarts;
+            }
+            // From the busiest tick, because the average lags behind a sudden
+            // rise. A limit set too low refuses starts the engine had room
+            // for, and climbs back slowly; one set a little high is cut again
+            // after the cooldown.
+            self.cut_to(now, (CUT_FACTOR * self.busiest_rate()).max(ALWAYS_ADMITTED));
             return Decision::Set;
         };
         if overloaded {
             self.quiet_ticks = 0;
-            let cut = (CUT_FACTOR * admitted_rate)
+            let cut = (CUT_FACTOR * self.admitted_rate())
                 .max(DEEPEST_CUT * limit)
-                .max(FLOOR);
+                .max(ALWAYS_ADMITTED);
             // A cut never raises the limit. Where 0.9 of the admitted rate is
             // at or above it (the engine is overloaded by work other than new
             // starts, or the limit sits at its floor) the tick holds.
@@ -509,14 +657,21 @@ impl Rule {
         self.limit_at_last_cut = limit;
         self.quiet_ticks = 0;
     }
-}
 
-/// Admitted starts a second over the window: its three ticks' admitted starts
-/// over three seconds. Before three ticks have passed the missing ticks count
-/// as zero, which can only make a first set lower.
-fn admitted_rate(window: &[u64; WINDOW_TICKS]) -> f64 {
-    let admitted: u64 = window.iter().sum();
-    admitted as f64 / (WINDOW_TICKS as f64 * TICK.as_secs_f64())
+    /// Admitted starts for each second the window's ticks took.
+    fn admitted_rate(&self) -> f64 {
+        let admitted: u64 = self.admitted_window.iter().map(|(starts, _)| starts).sum();
+        let took: Duration = self.admitted_window.iter().map(|(_, length)| length).sum();
+        admitted as f64 / took.max(TICK).as_secs_f64()
+    }
+
+    /// The highest of the window's ticks' own rates.
+    fn busiest_rate(&self) -> f64 {
+        self.admitted_window
+            .iter()
+            .map(|(starts, length)| *starts as f64 / length.max(&TICK).as_secs_f64())
+            .fold(0.0, f64::max)
+    }
 }
 
 /// The bucket that applies a set limit.
@@ -538,7 +693,7 @@ impl Bucket {
 }
 
 /// The most tokens the bucket holds at `limit`: a tenth of a second's worth,
-/// and at least one start.
+/// and at least the ten starts that are always admitted.
 fn burst(limit: f64) -> f64 {
-    (limit * BURST.as_secs_f64()).max(1.0)
+    (limit * BURST.as_secs_f64()).max(ALWAYS_ADMITTED)
 }

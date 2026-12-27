@@ -101,7 +101,13 @@ fn activity_dispatch_live_fenced_repair_and_observation() -> anyhow::Result<()> 
                             assert!(matches!(
                                 fixture
                                     .repo()
-                                    .renew_bundle(HOME, OLD_OWNER.into(), epoch, ENDPOINT.into())
+                                    .renew_bundle(
+                                        HOME,
+                                        OLD_OWNER.into(),
+                                        epoch,
+                                        ENDPOINT.into(),
+                                        None
+                                    )
                                     .await
                                     .unwrap(),
                                 LeaseOutcome::Renewed { .. }

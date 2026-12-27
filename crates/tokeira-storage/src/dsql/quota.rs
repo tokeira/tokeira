@@ -213,7 +213,7 @@ impl QuotaReader for PublishedQuota {
 /// each would fill towards nine thousand connections, and together they would
 /// pass the cluster's limit. A limit of 50 gives each a fleet ceiling of 45,
 /// about what a test pool held before its share was learned from the fleet.
-#[cfg(any(test, feature = "dsql-integration"))]
+#[cfg(any(test, feature = "dsql-integration", feature = "test-support"))]
 pub(crate) const TEST_CONNECTION_LIMIT: u32 = 50;
 
 /// [`TEST_CONNECTION_LIMIT`], as a quota reader.

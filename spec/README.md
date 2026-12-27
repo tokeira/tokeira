@@ -455,6 +455,9 @@ And it checks that a running node whose entry lapsed during a stall accounts for
 
 A node's own moves and its leaving are modelled one at a time, as the `allocating` mutex makes them in the code.
 
+What a node lost between its two writes stays lost in the model.
+In the code, later refreshes find it and return it to `unallocated` (`policy/count.rs::Miscount`), and `ledger/tests/miscount.rs` checks that over real ledgers.
+
 The sweep's expiry check is sound only if every write of an entry writes a new expiry.
 A refresh releases before it renews, so a node that resumes from a stall may lower an entry that has already lapsed.
 Should the lowered entry keep its expiry (`keep_expiry`), a sweep planned from an earlier read still applies and releases the allocation it read, and the node's own write then releases the same connections again.

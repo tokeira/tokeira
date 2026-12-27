@@ -77,7 +77,7 @@ proptest! {
                     current.status = if open { ExecutionStatus::Running } else { ExecutionStatus::Completed };
                     // The pointer's status must not relax identity equality. Keep
                     // the closing run's sequence intact even when it is current.
-                    if pointer == 2 { inner.runs.insert(key, current); }
+                    if pointer == 2 { inner.runs.insert(key, Box::new(current)); }
                     if open { inner.current_open.insert(workflow_key.clone(), key); }
                     else { inner.current_open.remove(&workflow_key); }
                 }

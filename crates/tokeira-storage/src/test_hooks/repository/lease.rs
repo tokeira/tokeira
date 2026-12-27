@@ -51,6 +51,7 @@ impl<R: LeaseRepository> LeaseRepository for HookedRepository<R> {
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome> {
         let call = self.call(
             "LeaseRepository",
@@ -60,7 +61,8 @@ impl<R: LeaseRepository> LeaseRepository for HookedRepository<R> {
         )?;
         self.invoke(
             call,
-            self.inner.renew_bundle(bundle, owner, epoch, node_endpoint),
+            self.inner
+                .renew_bundle(bundle, owner, epoch, node_endpoint, deadline),
             outcomes::lease,
             |fault| faults::lease(fault, "renew_bundle"),
         )

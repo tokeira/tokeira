@@ -91,7 +91,7 @@ async fn repair_case(
                 assert_eq!(
                     fixture
                         .repo()
-                        .renew_bundle(HOME, OLD_OWNER.into(), epoch, ENDPOINT.into())
+                        .renew_bundle(HOME, OLD_OWNER.into(), epoch, ENDPOINT.into(), None)
                         .await?,
                     LeaseOutcome::Renewed { epoch }
                 );

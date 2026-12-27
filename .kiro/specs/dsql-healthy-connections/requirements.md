@@ -432,6 +432,10 @@ whole fleet shares, so that the fleet keeps within DSQL's quotas however many no
 10. THE Engine's documentation SHALL describe the DynamoDB table the Ledger needs, for the operator to
     create: its key, its billing mode, its time-to-live attribute, its Region, and the permissions the engine
     needs on it.
+11. IF the connections the Ledger counts as free and those it has allocated to nodes do not add up to the fleet
+    ceiling, because a node ended or an answer was lost while an allocation changed, THEN THE Ledger SHALL
+    correct the count by itself, without an operator's step, and SHALL NOT hold up a start, a stop or a request
+    for it.
 
 ### Requirement 6: When the ledger is out of reach
 
@@ -678,12 +682,10 @@ ones, to keep renewing the leases of its shards, so that load never moves shards
   shard leases. It renews one owner claim, every 20 seconds, as a `control` operation, so it waits for at most
   five connections to free when no other `control` operation is ahead of it. Losing that claim stops the whole
   process, so its requests state deadlines too.
-- **The start limit.** Every class records its wait for a connection into one measurement, which the start
-  limit of [load-driven-admission](../load-driven-admission/requirements.md) reads. A backlog of `projection`
-  or `maintenance` can therefore raise it, and make the limit refuse clients' starts, though a start takes no
-  connection of either class (criterion 16 of Requirement 12). The limit's rule, which has a draft of its own,
-  must count only the waits that a client's start would share. One pool lands first, and the rule is then set
-  against it.
+- **The start limit.** The start limit of [load-driven-admission](../load-driven-admission/requirements.md)
+  reads one measurement of the wait for a connection. Only `commit` and `read` record into it, those waits that
+  are given up and those still going on included. A start takes no connection of another class (criterion 16 of
+  Requirement 12), so a backlog of `projection` or `maintenance` refuses no start.
 - **Why demand moves connections.** Holding a connection costs nothing, so every node fills to its fair
   share. An even split still leaves a busy node waiting while an idle one holds connections it does not use.
   Moving those connections costs one new connection each, so the engine moves only connections above the

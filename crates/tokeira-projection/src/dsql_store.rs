@@ -28,7 +28,7 @@ use tokeira_types::{
     ArchetypeId, ExecutionStatus, Memo, NamespaceId, RunKey, SearchAttrValue, SearchAttributes,
     TransitionSeq, VisibilityLifecycleState, dsql_spread_uuid,
 };
-use tracing::{instrument, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::{
@@ -102,6 +102,10 @@ mod transaction_start_tests;
 #[path = "dsql_division_tests.rs"]
 mod division_tests;
 
+#[cfg(test)]
+#[path = "dsql_class_tests.rs"]
+mod class_tests;
+
 #[path = "dsql_memo_parts.rs"]
 mod memo_parts;
 
@@ -118,22 +122,99 @@ use attributes::{
 };
 pub use attributes::{CopyPosition, CopyReport, LegacyCellKey};
 
+/// The visibility rows of a DSQL cluster, in one of two forms that differ only in the
+/// connections they ask for.
+///
+/// A client waits for what the *clients' store* does, so it reads in the `read` class and
+/// writes in `commit`: the lists and counts, the look-ups of search attributes, an
+/// activity's row, a deleted run's tombstone. No client waits for the *writer's store*,
+/// which the projectors and the repair scan hold, so everything it does takes
+/// `projection`. A caller chooses by the form it is given, never by an argument.
 #[derive(Clone, Debug)]
 pub struct DsqlVisibilityStore {
     director: Arc<DsqlConnectionDirector>,
-    /// One lock per rollup stripe, shared by every clone. An apply holds its run's
-    /// stripe for its whole transaction, retries included, so no two applies in this
-    /// process write the same counter row at once: the projector's and CHASM's direct
-    /// applies never fail each other with a write conflict on a counter.
-    stripes: Arc<[tokio::sync::Mutex<()>; ROLLUP_STRIPES as usize]>,
+    /// The class of what this form reads.
+    reads: DbClass,
+    /// The class of what this form writes.
+    writes: DbClass,
+    /// One lock per rollup stripe, shared by the clones of this form.
+    ///
+    /// A run's counters are in its stripe, and two applies that write one counter row at
+    /// once fail each other with a write conflict. So an apply takes three things, always
+    /// in this order:
+    ///
+    /// 1. its own form's lock for the stripe, which it keeps while it retries;
+    /// 2. a connection;
+    /// 3. the stripe's lock in `shared_stripes`, which both forms take.
+    ///
+    /// Only then does it open its transaction: one opened before it held the shared lock
+    /// could read the counters as they were before the other form's commit, and would then
+    /// conflict with it.
+    ///
+    /// The shared lock comes after the connection because the forms wait in different
+    /// lines. If the writer took it and then waited for its turn at a connection, a client's
+    /// delete of a run in the same stripe would wait out that turn too. As it is, whoever
+    /// holds the shared lock has all it needs, so a client waits there for one
+    /// transaction at most. This form's own lock comes first so that the transactions that
+    /// count in one stripe queue without a connection each: at most one of them holds one,
+    /// or waits for one. What else an apply does takes its connections outside this lock:
+    /// the look-ups of search attributes, the batches of cells, the clean-up.
+    ///
+    /// Nothing that holds a connection or a shared lock ever waits for a lock of a form's
+    /// own, so the order cannot turn into a circle. After a write conflict an apply gives
+    /// back the shared lock and the connection before it pauses.
+    stripes: Stripes,
+    /// The locks that both forms take, in the order `stripes` gives.
+    shared_stripes: Stripes,
+}
+
+type Stripes = Arc<[tokio::sync::Mutex<()>; ROLLUP_STRIPES as usize]>;
+
+fn unlocked_stripes() -> Stripes {
+    Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(())))
+}
+
+/// The lock of `run_key`'s stripe, once it is free.
+async fn lock_stripe(
+    stripes: &Stripes,
+    run_key: RunKey,
+) -> Result<tokio::sync::MutexGuard<'_, ()>> {
+    Ok(stripes[usize::try_from(stripe_for(run_key))?].lock().await)
 }
 
 impl DsqlVisibilityStore {
+    /// The clients' store.
     pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
         Self {
             director,
-            stripes: Arc::new(std::array::from_fn(|_| tokio::sync::Mutex::new(()))),
+            reads: DbClass::Read,
+            writes: DbClass::Commit,
+            stripes: unlocked_stripes(),
+            shared_stripes: unlocked_stripes(),
         }
+    }
+
+    /// The writer's store over the same rows. Take it once and clone it: the clones share
+    /// their stripes' locks, so that their transactions that count in one stripe take turns
+    /// at one connection.
+    pub fn writer(&self) -> Self {
+        Self {
+            director: Arc::clone(&self.director),
+            reads: DbClass::Projection,
+            writes: DbClass::Projection,
+            stripes: unlocked_stripes(),
+            shared_stripes: Arc::clone(&self.shared_stripes),
+        }
+    }
+
+    /// A connection for something this form reads.
+    async fn reading(&self) -> Result<DsqlPermit> {
+        self.director.acquire(self.reads).await
+    }
+
+    /// A connection for something this form writes.
+    async fn writing(&self) -> Result<DsqlPermit> {
+        self.director.acquire(self.writes).await
     }
 
     async fn image_definitions(
@@ -145,7 +226,7 @@ impl DsqlVisibilityStore {
             return Ok(HashMap::new());
         }
         let names: Vec<_> = attributes.0.keys().map(String::as_str).collect();
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut permit = self.reading().await?;
         let rows = sqlx::query(
             "SELECT attr_name, attr_id, attr_type FROM sa_registry WHERE namespace_id = $1 AND attr_name = ANY($2)",
         )
@@ -180,7 +261,7 @@ impl DsqlVisibilityStore {
         for entry in entries {
             let mut attempts = 0u32;
             loop {
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.writing().await?;
                 let result = match permit.connection() {
                     Ok(connection) => upsert_rollup_row(connection, entry).await,
                     Err(error) => Err(error),
@@ -254,9 +335,8 @@ impl DsqlVisibilityStore {
         let memo = codec::encode(&row.memo)?;
         let image = ImageAttributes::build(search_attrs)?;
         let version = Version::of_row(row);
-        let stripe = usize::try_from(stripe_for(row.run_key))?;
         let first = {
-            let _stripe = self.stripes[stripe].lock().await;
+            let _stripe = lock_stripe(&self.stripes, row.run_key).await?;
             self.retry_apply(partition_id, || {
                 self.apply_single(record, row, &memo, &image, version)
             })
@@ -274,7 +354,7 @@ impl DsqlVisibilityStore {
                 .await?;
         }
         let outcome = {
-            let _stripe = self.stripes[stripe].lock().await;
+            let _stripe = lock_stripe(&self.stripes, row.run_key).await?;
             self.retry_apply(partition_id, || {
                 self.flip(record, row, &memo, &image, version)
             })
@@ -378,7 +458,9 @@ impl DsqlVisibilityStore {
         image: &ImageAttributes,
         version: Version,
     ) -> Result<Option<SingleAttempt>> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut permit = self.writing().await?;
+        // Before the transaction, and after the connection: see `stripes`.
+        let _shared = lock_stripe(&self.shared_stripes, row.run_key).await?;
         let mut tx = permit.begin().await?;
         let (previous, previous_parts) = Self::read_stored_row(&mut tx, row).await?;
         if !visibility_version_is_newer(
@@ -453,7 +535,7 @@ impl DsqlVisibilityStore {
     ) -> Result<()> {
         #[cfg(all(test, feature = "dsql-integration"))]
         apply_faults::fire(apply_faults::Fault::CellBatch(row.run_key))?;
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut permit = self.writing().await?;
         let mut tx = permit.begin().await?;
         let started = Instant::now();
         insert_cells(&mut tx, row.namespace_id, row.run_key, version, cells).await?;
@@ -476,7 +558,9 @@ impl DsqlVisibilityStore {
         image: &ImageAttributes,
         version: Version,
     ) -> Result<ApplyOutcome> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
+        let mut permit = self.writing().await?;
+        // Before the transaction, and after the connection: see `stripes`.
+        let _shared = lock_stripe(&self.shared_stripes, row.run_key).await?;
         let mut tx = permit.begin().await?;
         let (previous, previous_parts) = Self::read_stored_row(&mut tx, row).await?;
         if !visibility_version_is_newer(
@@ -545,42 +629,62 @@ enum SingleAttempt {
 // is DEBUG, out of logs and traces at the default filter.
 #[async_trait]
 impl VisibilityStore for DsqlVisibilityStore {
-    #[instrument(name = "dsql.visibility.upsert_execution", skip_all, fields(run_key = %row.run_key.0))]
     async fn upsert_execution(&self, row: &ExecutionRow) -> Result<()> {
-        let memo = codec::encode(&row.memo)?;
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        // Preserve the one-statement whole-value write. The extra guard refuses to
-        // overwrite a split row here; that case must read its count and remove its
-        // old tail in one transaction. A stale image never writes any parts.
-        if memo.len() <= value_parts::PART_BYTES
-            && upsert_execution_row(permit.connection()?, row, Some(memo.clone()), None, true)
-                .await?
-        {
-            return Ok(());
-        }
-        let mut tx = permit.begin().await?;
-        let (previous, count) = Self::read_stored_row(&mut tx, row).await?;
-        if visibility_version_is_newer(
-            previous.as_ref(),
-            row.authority_epoch,
-            row.source_transition_seq,
-        ) {
-            let cost = memo_parts::replacement_rows(value_parts::parts_of(memo.len()), count)?;
-            anyhow::ensure!(
-                cost < TRANSACTION_ROW_BUDGET,
-                "memo replacement exceeds the row budget"
-            );
-            upsert_execution_row(&mut tx, row, Some(memo), count, false).await?;
-        }
-        tx.commit().await?;
-        Ok(())
+        in_operation(
+            tracing::info_span!("dsql.visibility.upsert_execution", run_key = %row.run_key.0),
+            async move {
+                let memo = codec::encode(&row.memo)?;
+                let mut permit = self.writing().await?;
+                // Preserve the one-statement whole-value write. The extra guard refuses to
+                // overwrite a split row here; that case must read its count and remove its
+                // old tail in one transaction. A stale image never writes any parts.
+                if memo.len() <= value_parts::PART_BYTES
+                    && upsert_execution_row(
+                        permit.connection()?,
+                        row,
+                        Some(memo.clone()),
+                        None,
+                        true,
+                    )
+                    .await?
+                {
+                    return Ok(());
+                }
+                let mut tx = permit.begin().await?;
+                let (previous, count) = Self::read_stored_row(&mut tx, row).await?;
+                if visibility_version_is_newer(
+                    previous.as_ref(),
+                    row.authority_epoch,
+                    row.source_transition_seq,
+                ) {
+                    let cost =
+                        memo_parts::replacement_rows(value_parts::parts_of(memo.len()), count)?;
+                    anyhow::ensure!(
+                        cost < TRANSACTION_ROW_BUDGET,
+                        "memo replacement exceeds the row budget"
+                    );
+                    upsert_execution_row(&mut tx, row, Some(memo), count, false).await?;
+                }
+                tx.commit().await?;
+                Ok(())
+            },
+        )
+        .await
     }
 
-    #[instrument(name = "dsql.visibility.apply_deletion", skip_all, fields(run_key = %tombstone.run_key.0))]
     async fn apply_deletion(&self, tombstone: &ProjectionRecord) -> Result<()> {
-        self.apply_tombstone(tombstone, tombstone.partition_id)
-            .await
-            .map(|_| ())
+        in_operation(
+            tracing::info_span!(
+                "dsql.visibility.apply_deletion",
+                run_key = %tombstone.run_key.0
+            ),
+            async move {
+                self.apply_tombstone(tombstone, tombstone.partition_id)
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await
     }
 
     /// Replace one attribute's cells and value at the run's current version, in one
@@ -601,7 +705,7 @@ impl VisibilityStore for DsqlVisibilityStore {
                     AttrDescriptor { attr_id, attr_type },
                     value.clone(),
                 )])?;
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.writing().await?;
                 let mut tx = permit.begin().await?;
                 let version = current_version_of(&mut tx, namespace_id, run_key).await?;
                 delete_attribute_at(&mut tx, namespace_id, run_key, version, attr_id, attr_type)
@@ -626,7 +730,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.remove_search_attr_index"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.writing().await?;
                 let mut tx = permit.begin().await?;
                 let version = current_version_of(&mut tx, namespace_id, run_key).await?;
                 delete_attribute_at(&mut tx, namespace_id, run_key, version, attr_id, attr_type)
@@ -660,7 +764,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.list_executions"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.reading().await?;
                 // A concurrent image flip can retire values or memo parts. Read
                 // the page, definitions and both kinds of data in one snapshot.
                 let mut tx = permit.begin_read_only().await?;
@@ -698,21 +802,13 @@ impl VisibilityStore for DsqlVisibilityStore {
                         attr_id,
                         attr_type,
                     }) => {
-                        count_custom_group(
-                            self.director.as_ref(),
-                            namespace_id,
-                            filter,
-                            &name,
-                            attr_id,
-                            attr_type,
-                        )
-                        .await
-                    }
-                    Some(GroupByField::System(field)) => {
-                        count_system_group(self.director.as_ref(), namespace_id, filter, field)
+                        count_custom_group(self, namespace_id, filter, &name, attr_id, attr_type)
                             .await
                     }
-                    None => count_without_group(self.director.as_ref(), namespace_id, filter).await,
+                    Some(GroupByField::System(field)) => {
+                        count_system_group(self, namespace_id, filter, field).await
+                    }
+                    None => count_without_group(self, namespace_id, filter).await,
                 };
                 let duration = started.elapsed();
                 projection_metrics::record_visibility_query_duration("count", duration);
@@ -734,7 +830,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.count_from_rollup"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.reading().await?;
                 let rows = sqlx::query(ROLLUP_SQL)
                     .bind(namespace_id.0)
                     .bind(i64::from(archetype_id.0))
@@ -761,7 +857,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.resolve_attr"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.reading().await?;
                 let row = sqlx::query(
                     r#"
                 SELECT attr_id, attr_type
@@ -790,7 +886,7 @@ impl VisibilityStore for DsqlVisibilityStore {
             async move {
                 let attr_id = deterministic_attr_id(namespace_id, &name);
                 let attr_id_i64 = i64_from_u64(attr_id.0, "search attribute id")?;
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.writing().await?;
                 let insert = sqlx::query(
                     r#"
                 INSERT INTO sa_registry (attr_id, namespace_id, attr_name, attr_type)
@@ -851,7 +947,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         namespace_id: NamespaceId,
     ) -> Result<Vec<(String, SearchAttrType)>> {
         in_operation(tracing::debug_span!("dsql.visibility.registered_attrs"), async move {
-            let mut permit = self.director.acquire(DbClass::Projection).await?;
+            let mut permit = self.reading().await?;
             let rows = sqlx::query("SELECT attr_name, attr_type FROM sa_registry WHERE namespace_id = $1 ORDER BY attr_name")
                 .bind(namespace_id.0)
                 .fetch_all(permit.connection()?)
@@ -867,7 +963,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.unregister_attrs"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Projection).await?;
+                let mut permit = self.writing().await?;
                 // One statement makes a multi-name removal atomic. The unique
                 // (namespace_id, attr_name) index bounds the keys by the request.
                 // Keep the typed cells and values so a re-registration can recover them.
@@ -889,7 +985,7 @@ impl VisibilityStore for DsqlVisibilityStore {
     // This is a trait-level limitation — the warn! log is the best we can do.
     async fn get_row(&self, run_key: RunKey) -> Option<ExecutionRow> {
         in_operation(tracing::debug_span!("dsql.visibility.get_row"), async move {
-            match self.director.acquire(DbClass::Projection).await {
+            match self.reading().await {
                 Ok(mut permit) => match get_execution_row(&mut permit, run_key).await {
                     Ok(row) => row,
                     Err(error) => {
@@ -898,7 +994,7 @@ impl VisibilityStore for DsqlVisibilityStore {
                     }
                 },
                 Err(error) => {
-                    warn!(%error, run_key = %run_key.0, "failed to acquire DSQL projection permit");
+                    warn!(%error, run_key = %run_key.0, "failed to get a DSQL connection to read a visibility row");
                     None
                 }
             }
@@ -913,8 +1009,28 @@ impl VisibilityStore for DsqlVisibilityStore {
 // is DEBUG, out of logs and traces at the default filter.
 #[async_trait]
 impl ProjectionSink for DsqlVisibilityStore {
-    #[instrument(name = "dsql.projection_sink.apply", skip_all, fields(run_key = %record.run_key.0, transition_seq = record.transition_seq.0))]
     async fn apply(&self, record: &ProjectionRecord, partition_id: u32) -> Result<ApplyOutcome> {
+        in_operation(
+            tracing::info_span!(
+                "dsql.projection_sink.apply",
+                run_key = %record.run_key.0,
+                transition_seq = record.transition_seq.0
+            ),
+            self.apply_record(record, partition_id),
+        )
+        .await
+    }
+}
+
+impl DsqlVisibilityStore {
+    /// Apply one record: a deletion's tombstone, or the image of a run after a
+    /// transition. The connections it takes, one after another, are the sink's
+    /// operation's.
+    async fn apply_record(
+        &self,
+        record: &ProjectionRecord,
+        partition_id: u32,
+    ) -> Result<ApplyOutcome> {
         let sink_started = Instant::now();
         if record.context.lifecycle_state == VisibilityLifecycleState::Deleted {
             let outcome = self.apply_tombstone(record, partition_id).await?;
@@ -2226,7 +2342,7 @@ fn count_sql(filter: &CompiledFilter) -> Result<(String, Vec<SqlValue>)> {
 }
 
 async fn count_without_group(
-    director: &DsqlConnectionDirector,
+    store: &DsqlVisibilityStore,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
 ) -> Result<CountResult> {
@@ -2236,7 +2352,7 @@ async fn count_without_group(
     // identifiers come from the compiler's own tables.
     let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
     query = bind_sql_values(query, &values);
-    let mut permit = director.acquire(DbClass::Projection).await?;
+    let mut permit = store.reading().await?;
     let row = query.fetch_one(permit.connection()?).await?;
     Ok(CountResult {
         total_count: row.try_get("total_count")?,
@@ -2278,7 +2394,7 @@ fn default_status_sql() -> String {
 }
 
 async fn count_system_group(
-    director: &DsqlConnectionDirector,
+    store: &DsqlVisibilityStore,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
     field: SystemField,
@@ -2286,7 +2402,7 @@ async fn count_system_group(
     if field == SystemField::ExecutionStatus
         && let Some(division) = filter.default_division_id()
     {
-        let mut permit = director.acquire(DbClass::Projection).await?;
+        let mut permit = store.reading().await?;
         // SQL safety: the statement contains only fixed identifiers and type
         // constants. Both namespace and registry ids are bound.
         let rows = sqlx::query(AssertSqlSafe(default_status_sql()))
@@ -2317,7 +2433,7 @@ async fn count_system_group(
     // identifiers come from the compiler's own tables.
     let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
     query = bind_sql_values(query, &values);
-    let mut permit = director.acquire(DbClass::Projection).await?;
+    let mut permit = store.reading().await?;
     let rows = query.fetch_all(permit.connection()?).await?;
     let mut groups = Vec::new();
     for row in rows {
@@ -2332,7 +2448,7 @@ async fn count_system_group(
 }
 
 async fn count_custom_group(
-    director: &DsqlConnectionDirector,
+    store: &DsqlVisibilityStore,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
     name: &str,
@@ -2345,7 +2461,7 @@ async fn count_custom_group(
     // identifiers come from the compiler's own tables.
     let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
     query = bind_sql_values(query, &values);
-    let mut permit = director.acquire(DbClass::Projection).await?;
+    let mut permit = store.reading().await?;
     let rows = query.fetch_all(permit.connection()?).await?;
     let mut groups = Vec::with_capacity(rows.len());
     for row in rows {
@@ -4107,9 +4223,9 @@ mod tests {
         Ok(())
     }
 
-    // The store holds one lock per rollup stripe, so concurrent applies of runs in one
-    // stripe never fail each other with a write conflict on a counter row, and each run
-    // is counted once.
+    // Both forms of the store take one shared lock per rollup stripe, so concurrent
+    // applies of runs in one stripe, the clients' and the writer's together, never fail
+    // each other with a write conflict on a counter row, and each run is counted once.
     #[cfg(feature = "dsql-integration")]
     #[tokio::test]
     async fn dsql_concurrent_applies_in_one_stripe_never_conflict() -> Result<()> {
@@ -4135,8 +4251,9 @@ mod tests {
             // This runtime has one thread, so the applies all record to `recorder`.
             let _recorder = metrics::set_default_local_recorder(&recorder);
             let mut applies = tokio::task::JoinSet::new();
-            for image in images {
-                let store = store.clone();
+            let forms = [store.clone(), store.writer()];
+            for (image, form) in images.into_iter().zip(forms.iter().cycle()) {
+                let store = form.clone();
                 applies.spawn(async move { store.apply(&image, 0).await });
             }
             applies.join_all().await

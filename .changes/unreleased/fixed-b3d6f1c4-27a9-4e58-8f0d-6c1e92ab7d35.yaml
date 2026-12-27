@@ -1,0 +1,5 @@
+kind: fixed
+body: A `tokeirad` that stops leaves its share of the cluster's DSQL connections to the other nodes at once, not 30 seconds or more later.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: b3d6f1c4-27a9-4e58-8f0d-6c1e92ab7d35

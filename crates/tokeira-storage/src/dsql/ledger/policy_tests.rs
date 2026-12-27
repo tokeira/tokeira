@@ -10,10 +10,10 @@ use super::{
         LocalAdmission, LocalLedger,
         count::{
             CountField, CountItem, Decision, EntryUpdate, Fleet, LimitInUse, LimitSource, Mark,
-            NodeEntry, NodeUse, PUBLISHED_LIMIT, ShardItem, Sweep, ceiling_target, decide,
-            fair_share, item_writes, mark_until_us, plan_allocate, plan_ceiling_recovery,
-            plan_count_refusal, plan_create, plan_limit, plan_mark, plan_release, plan_sweeps,
-            refresh_interval_us,
+            Miscount, NodeEntry, NodeUse, PUBLISHED_LIMIT, STEADY_LOOKS, ShardItem, Sweep,
+            ceiling_target, decide, fair_share, item_writes, mark_until_us, plan_allocate,
+            plan_ceiling_recovery, plan_count_refusal, plan_create, plan_limit, plan_mark,
+            plan_release, plan_sweeps, refresh_interval_us,
         },
         rate::{
             ADMISSION_ATTEMPTS, AdmissionPlan, Booking, FIRST_STEP, FLOOR_BURST, FLOOR_RATE,
@@ -1408,7 +1408,7 @@ proptest! {
         held in 0_u32..200,
         events in vec((0_i64..50_000, priority(), 0_u8..30), 1..300),
     ) {
-        let mut local = LocalLedger::new(&seen, nodes, allocation);
+        let mut local = LocalLedger::new(&seen, nodes);
         let share = Pace::of(&seen, nodes);
         let mut held = held;
         let mut now = T0;
@@ -1425,10 +1425,15 @@ proptest! {
                 }
                 continue;
             }
+            // The reads may go on while other calls fail. They refill nothing.
+            if kind == 1 {
+                local.keep_up(&seen, nodes);
+                continue;
+            }
             if let Some(until) = probe.take() {
                 local.probe_result(node(0), until, ProbeOutcome::Connected, now);
             }
-            match local.admit(priority, node(0), now, held) {
+            match local.admit(priority, node(0), now, held, allocation) {
                 LocalAdmission::Granted { scheduled_us, probe_until_us } => {
                     prop_assert!(held < allocation, "opened past its last allocation");
                     prop_assert!(paused_until(local.item(), scheduled_us).is_none());
@@ -1449,7 +1454,9 @@ proptest! {
         }
         prop_assert!(probes <= pauses, "{probes} probes for {pauses} pauses");
         within_pace(&mut times, share.interval_us, i64::from(share.burst))?;
-        prop_assert_eq!(local.booked(), granted);
+        prop_assert_eq!((local.uncharged(), local.charged()), (granted, 0));
+        local.charge(granted);
+        prop_assert_eq!((local.uncharged(), local.charged()), (0, granted));
         // Once the store answers, the fleet's item pays for every booking.
         let mut fleet = seen.clone();
         let arrival = fleet.get(RateField::Arrival).max(now);
@@ -1460,8 +1467,64 @@ proptest! {
         );
         // A node that never read the fleet has allocated nothing, so it opens
         // nothing.
-        let mut unread = LocalLedger::new(&RateItem::default(), 1, 0);
-        prop_assert_eq!(unread.admit(Priority::Needed, node(0), T0, 0), LocalAdmission::Full);
+        let mut unread = LocalLedger::new(&RateItem::default(), 1);
+        prop_assert_eq!(
+            unread.admit(Priority::Needed, node(0), T0, 0, 0),
+            LocalAdmission::Full
+        );
+    }
+
+    // Feature: dsql-healthy-connections, Property 29: A wrong count is corrected once
+    #[test]
+    fn a_wrong_count_is_corrected_once(
+        allocations in vec(0_u32..900, 1..8),
+        error in prop_oneof![-500_i64..0, 1_i64..500],
+        moves in vec((0_usize..8, 1_u32..50, any::<bool>()), 0..20),
+    ) {
+        let mut entries: Vec<NodeEntry> = allocations
+            .iter()
+            .enumerate()
+            .map(|(index, allocation)| registered(index, *allocation))
+            .collect();
+        let allocated: i64 = allocations.iter().copied().map(i64::from).sum();
+        let mut item = CountItem::default();
+        prop_assert!(
+            plan_create(10_000, LimitSource::Default, allocated + error, T0).apply(&mut item)
+        );
+        let mut seen: Vec<Option<Miscount>> = vec![None; entries.len()];
+        for look in 1..=STEADY_LOOKS {
+            for miscount in &mut seen {
+                let earlier = miscount.take();
+                if let Some(earlier) = &earlier {
+                    prop_assert_eq!(earlier.correction(), None, "before look {}", look);
+                }
+                *miscount = Miscount::look(earlier, &item, &entries);
+            }
+            for entry in &mut entries {
+                entry.expires_us += SECOND_US;
+            }
+        }
+        // Every node sends its correction, and allocations move in between.
+        let mut moves = moves.into_iter();
+        let mut corrected = 0;
+        for miscount in seen {
+            let miscount = miscount.expect("the count is still wrong");
+            let correction = miscount.correction();
+            corrected += u32::from(correction.expect("three looks agree").apply(&mut item));
+            for (index, count, allocates) in moves.by_ref().take(3) {
+                let index = index % entries.len();
+                let entry = &mut entries[index];
+                if allocates && plan_allocate(count).apply(&mut item) {
+                    entry.allocation += count;
+                } else if !allocates {
+                    let count = count.min(entry.allocation);
+                    entry.allocation -= count;
+                    prop_assert!(plan_release(count).apply(&mut item));
+                }
+            }
+        }
+        prop_assert_eq!(corrected, 1);
+        prop_assert_eq!(Miscount::look(None, &item, &entries), None);
     }
 
     // Feature: dsql-healthy-connections, Property 24: Item writes stay under DynamoDB's per-item limit
@@ -1471,6 +1534,155 @@ proptest! {
         prop_assert!(writes.rate_item < 1_000.0, "{writes:?}");
         prop_assert!(writes.count_item < 1_000.0, "{writes:?}");
         prop_assert!(writes.shard_item < 1_000.0, "{writes:?}");
+    }
+}
+
+fn registered(index: usize, allocation: u32) -> NodeEntry {
+    NodeEntry {
+        node: node(index),
+        allocation,
+        usage: NodeUse::default(),
+        expires_us: T0 + 30 * SECOND_US,
+    }
+}
+
+/// After how many looks a correction is due, and how much it returns, when the
+/// count is off by `differences` in turn, over and over, and one node allocates
+/// at every look. `None` if it never is within 1,000.
+fn corrected_while_moving(differences: &[i64]) -> Option<(u32, i64)> {
+    let mut seen = None;
+    (0..1_000).find_map(|look| {
+        let entry = registered(0, look);
+        let difference = differences[look as usize % differences.len()];
+        let mut item = CountItem::default();
+        let allocated = i64::from(entry.allocation) + difference;
+        assert!(plan_create(10_000, LimitSource::Default, allocated, T0).apply(&mut item));
+        seen = Miscount::look(seen.take(), &item, [&entry]);
+        let correction = seen.as_ref()?.correction()?;
+        let before = item.get(CountField::Unallocated);
+        assert!(correction.apply(&mut item));
+        Some((look + 1, item.get(CountField::Unallocated) - before))
+    })
+}
+
+/// A move under way takes from the count, so it can look like missing
+/// connections, and can hide ones that are counted twice.
+#[test]
+fn a_few_looks_prove_connections_counted_twice_and_only_all_of_them_missing_ones() {
+    assert_eq!(corrected_while_moving(&[90, 40, 60]), Some((31, 40)));
+    assert_eq!(corrected_while_moving(&[90, 40, 60, 0]), None);
+    assert_eq!(corrected_while_moving(&[-40, -10, -25]), Some((5, -10)));
+    assert_eq!(corrected_while_moving(&[-40, -10, 5]), Some((7, -10)));
+    assert_eq!(corrected_while_moving(&[-40, 5, 0, 9, 0]), Some((21, -40)));
+    // A rare one is a read that caught a move halfway.
+    assert_eq!(corrected_while_moving(&[-40, 0, 0, 0, 0, 0, 0, 0]), None);
+}
+
+/// The time also changes with a correction, after which the earlier looks say
+/// nothing.
+#[test]
+fn a_changed_ceiling_time_starts_the_looks_again() {
+    let mut entry = registered(0, 60);
+    let mut seen = None;
+    for changed in [0, 0, 1, 1, 1] {
+        assert_eq!(seen.as_ref().and_then(Miscount::correction), None);
+        let mut item = CountItem::default();
+        assert!(plan_create(10_000, LimitSource::Default, 100, T0 + changed).apply(&mut item));
+        entry.expires_us += SECOND_US;
+        seen = Miscount::look(seen, &item, [&entry]);
+    }
+    assert!(seen.unwrap().correction().is_some());
+}
+
+/// A count item 40 connections short of its ceiling, last changed at `at`, and the
+/// correction that three looks at it agree on.
+fn short_since(at: i64) -> (CountItem, Update<CountField>) {
+    let mut item = CountItem::default();
+    assert!(plan_create(10_000, LimitSource::Default, 100, T0).apply(&mut item));
+    let fall = plan_count_refusal(&item, 5_000, at).unwrap();
+    assert!(fall.apply(&mut item));
+    let mut entry = registered(0, 60);
+    let mut seen = None;
+    for _ in 0..STEADY_LOOKS {
+        entry.expires_us += SECOND_US;
+        seen = Miscount::look(seen, &item, [&entry]);
+    }
+    (item, seen.unwrap().correction().unwrap())
+}
+
+#[test]
+fn a_correction_does_not_put_off_the_ceilings_rise() {
+    let fell = T0 + SECOND_US;
+    let (mut item, correction) = short_since(fell);
+    assert!(correction.apply(&mut item));
+    // A microsecond later than without it.
+    let due = fell + 60 * SECOND_US + 1;
+    assert!(plan_ceiling_recovery(&item, due - 1).is_none());
+    let rise = plan_ceiling_recovery(&item, due).unwrap();
+    assert!(rise.apply(&mut item));
+    assert_eq!(item.get(CountField::Ceiling), 5_500);
+}
+
+/// Two nodes send the same correction, and the ceiling changes before both or
+/// between them, at the very time that the item then holds.
+#[test]
+fn a_ceiling_change_in_the_same_microsecond_lets_a_correction_apply_once() {
+    for (before, after) in [(true, false), (false, true), (true, true)] {
+        let at = T0 + SECOND_US;
+        let (mut item, correction) = short_since(at);
+        let missing = |item: &CountItem| {
+            item.get(CountField::Ceiling) - item.get(CountField::Unallocated) - 60
+        };
+        let lower = |item: &mut CountItem, limit| {
+            let now = item.get(CountField::CeilingAt);
+            let change = plan_limit(item, limit, LimitSource::Cluster, now).unwrap();
+            assert!(change.apply(item));
+            assert_eq!(item.get(CountField::CeilingAt), now);
+            assert_eq!(item.get(CountField::Ceiling), ceiling_target(limit));
+        };
+        assert_eq!(missing(&item), 40);
+        if before {
+            lower(&mut item, 4_000);
+        }
+        assert!(correction.apply(&mut item));
+        assert_eq!(missing(&item), 0);
+        if after {
+            lower(&mut item, 2_000);
+        }
+        assert!(!correction.apply(&mut item));
+        assert_eq!(missing(&item), 0);
+    }
+}
+
+/// A node that has not written its entry since may still be between two writes.
+#[test]
+fn a_silent_node_holds_a_correction_back_until_it_writes_or_is_swept() {
+    let mut item = CountItem::default();
+    assert!(plan_create(10_000, LimitSource::Default, 100, T0).apply(&mut item));
+    let (mut renewing, silent) = (registered(0, 60), registered(1, 0));
+    let mut look = |seen: Option<Miscount>, silent: Option<NodeEntry>| {
+        renewing.expires_us += SECOND_US;
+        Miscount::look(seen, &item, [renewing].iter().chain(&silent))
+    };
+    let mut seen = None;
+    for _ in 0..20 {
+        seen = look(seen, Some(silent));
+        assert_eq!(seen.as_ref().unwrap().correction(), None);
+    }
+    let renewed = NodeEntry {
+        expires_us: silent.expires_us + 1,
+        ..silent
+    };
+    for last in [Some(renewed), None] {
+        let seen = look(seen.clone(), last);
+        assert_eq!(seen.as_ref().unwrap().correction(), None);
+        let last = last.map(|last| NodeEntry {
+            expires_us: last.expires_us + 1,
+            ..last
+        });
+        let seen = look(seen, last).unwrap();
+        assert!(seen.correction().is_some());
+        assert_eq!(seen.difference, 40);
     }
 }
 
@@ -1601,4 +1813,40 @@ fn a_level_that_has_just_fallen_does_not_lapse_the_front() {
     let later = now + 800 * MS;
     let plan = plan_admission(&item, in_line(Priority::Refill, 1, later, 2));
     assert!(matches!(plan, AdmissionPlan::Skip(_)), "{plan:?}");
+}
+
+/// While only writes fail, a node still reads the fleet's item at each refresh,
+/// and no node can write there how its probe ended.
+#[test]
+fn out_of_reach_a_node_heeds_its_own_refusals_and_the_fleets() {
+    let quiet = RateItem::default();
+    let mut refused = RateItem::default();
+    let refusal = plan_refusal(&refused, Refusal::Rate, T0).unwrap();
+    assert!(refusal.apply(&mut refused));
+
+    let mut own = LocalLedger::new(&quiet, 4);
+    own.refused(Refusal::Rate, T0);
+    own.keep_up(&quiet, 4);
+    let mut others = LocalLedger::new(&quiet, 4);
+    others.keep_up(&refused, 4);
+    for local in [&mut own, &mut others] {
+        assert_eq!(level_of(local.item()), 1);
+        let until_us = T0 + PAUSE_FIRST_US;
+        let hold = Hold::Paused;
+        assert_eq!(
+            local.admit(Priority::Needed, node(0), T0, 0, 1),
+            LocalAdmission::Wait { until_us, hold }
+        );
+        let probe = local.admit(Priority::Needed, node(0), until_us, 0, 1);
+        let LocalAdmission::Granted {
+            probe_until_us: Some(probe_until_us),
+            ..
+        } = probe
+        else {
+            panic!("{probe:?}")
+        };
+        local.probe_result(node(0), probe_until_us, ProbeOutcome::Connected, until_us);
+        local.keep_up(&refused, 4);
+        assert_eq!(local.item().get(RateField::PauseUntil), 0);
+    }
 }

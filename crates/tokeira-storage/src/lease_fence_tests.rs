@@ -197,6 +197,7 @@ pub(crate) async fn only_a_change_of_ownership_writes_the_epoch(
                         OWNERS[owner].to_owned(),
                         ShardEpoch(model.named_epoch(at)),
                         ENDPOINT.to_owned(),
+                        None,
                     )
                     .await
                     .unwrap();
@@ -417,7 +418,7 @@ pub(crate) async fn the_owner_keeps_writing_across_renewals_and_refreshes(
     for round in 0..3 {
         let renewed = backend
             .leases()
-            .renew_bundle(home, OWNERS[0].to_owned(), epoch, ENDPOINT.to_owned())
+            .renew_bundle(home, OWNERS[0].to_owned(), epoch, ENDPOINT.to_owned(), None)
             .await
             .unwrap();
         assert_eq!(renewed, LeaseOutcome::Renewed { epoch }, "round {round}");

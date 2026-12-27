@@ -1,12 +1,12 @@
 //! Control operations that lose a conditional update finish on the one
-//! control connection they hold.
+//! connection they hold.
 //!
-//! The repository runs over a store whose reservoir target is the smallest
-//! allowed, so the `control` class has a single permit. A fake server answers
-//! the extended query protocol: every `UPDATE` changes no row, and every
-//! `SELECT` returns one `int8` row. Every conditional update therefore loses
-//! its race and reports the current value, which is where a second control
-//! permit would wait on the first.
+//! The repository runs over a store that holds the fewest connections a node
+//! starts with, all in use but one. A fake server answers the extended query
+//! protocol: every `UPDATE` changes no row, and every `SELECT` returns one
+//! `int8` row. Every conditional update therefore loses its race and reports
+//! the current value, which is where a second connection would never come: the
+//! operation would wait for the one it holds itself.
 
 use std::{collections::HashMap, time::Duration};
 
@@ -30,11 +30,10 @@ const INT8: i32 = 20;
 /// itself.
 const HANG: Duration = Duration::from_secs(30);
 
-/// A store holding one connection for each operation class, with every
-/// connection but the two the control and commit reserves keep taken by
-/// reads: a control operation finds one connection, and one that asked for a
-/// second while holding the first would wait on itself.
-async fn store_with_one_control_permit() -> (DsqlStore, Vec<DsqlPermit>) {
+/// A store whose connections are all taken by reads but one: an operation
+/// finds one connection, and one that asked for a second while holding the
+/// first would wait on itself.
+async fn store_with_one_free_connection() -> (DsqlStore, Vec<DsqlPermit>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -50,7 +49,7 @@ async fn store_with_one_control_permit() -> (DsqlStore, Vec<DsqlPermit>) {
     .await
     .unwrap();
     let mut reads = Vec::new();
-    for _ in 0..MIN_TARGET - 2 {
+    for _ in 0..MIN_TARGET - 1 {
         reads.push(
             ConnectionDirector::acquire(store.connection_director(), DbClass::Read)
                 .await
@@ -62,7 +61,7 @@ async fn store_with_one_control_permit() -> (DsqlStore, Vec<DsqlPermit>) {
 
 #[tokio::test]
 async fn a_lost_generation_advance_reads_the_current_generation_on_its_own_connection() {
-    let (store, _reads) = store_with_one_control_permit().await;
+    let (store, _reads) = store_with_one_free_connection().await;
     let outcome = tokio::time::timeout(
         HANG,
         store
@@ -70,7 +69,7 @@ async fn a_lost_generation_advance_reads_the_current_generation_on_its_own_conne
             .advance_generation(GenerationCounter(1)),
     )
     .await
-    .expect("a lost advance must not wait for a second control connection")
+    .expect("a lost advance must not wait for a second connection")
     .unwrap();
     assert_eq!(
         outcome,

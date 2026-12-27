@@ -248,7 +248,8 @@ impl BatchHost {
         }
     }
 
-    /// Have the batches of this node share one pace while `limit` is set.
+    /// Have the batches of this node share one pace while `limit` says that the node is
+    /// overloaded.
     pub fn with_start_limit(mut self, limit: Option<Arc<StartLimit>>) -> Self {
         self.pace = Arc::new(NodePace::new(limit));
         self

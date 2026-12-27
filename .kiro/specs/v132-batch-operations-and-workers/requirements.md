@@ -85,7 +85,8 @@ defined there. This spec adds:
   taken from the request's explicit list (`service/worker/batcher/activities.go:40
   @ v1.32.0`).
 - **Shared_Pace**: 50 attempts a second for all the batches one node works, in force
-  while that node's start limit is set (`.kiro/specs/load-driven-admission/`).
+  while that node is overloaded, with or without a limit on its starts
+  (`.kiro/specs/load-driven-admission/`, Requirement 9).
 - **Item_Attempt_Limit**: 50 retries after the first attempt, the batcher's default
   `AttemptsOnRetryableError`, which a public start never overrides
   (`service/worker/batcher/workflow.go:24, 339-342 @ v1.32.0`).
@@ -1089,10 +1090,12 @@ workflows. It keeps a Batch_Record, and one node at a time works it under a leas
 
 14. A batch SHALL apply its operation to five targets at a time and begin at most 50
     attempts a second (`common/dynamicconfig/constants.go:3438-3447 @ v1.32.0`).
-15. WHILE a node's start limit is set, THE batches it works SHALL together begin at most
-    50 attempts a second, retries included, and SHALL take turns, one attempt each.
-    WHEN the limit reopens, each batch SHALL go on at its own pace. Example: while the
-    limit is set, two batches begin 25 attempts a second each; once it is open, 50 each.
+15. WHILE a node is overloaded, THE batches it works SHALL together begin at most 50
+    attempts a second, retries included, and SHALL take turns, one attempt each. WHEN the
+    node has recovered, each batch SHALL go on at its own pace. Example: while the node is
+    overloaded, two batches begin 25 attempts a second each; once it has recovered, 50
+    each. Batches alone can overload a node on which no client starts anything, and then
+    share the pace although no start is limited.
 16. THE wait for the Shared_Pace SHALL use up none of an attempt's 30 seconds and none of
     an item's retries, and SHALL end at once when the batch is stopped, its lease is lost
     or the node shuts down. Example: 400 batches that share the pace each wait 8 seconds

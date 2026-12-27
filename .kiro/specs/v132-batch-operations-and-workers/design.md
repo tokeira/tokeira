@@ -458,21 +458,24 @@ retried. When it is another node, the target is sent there
 
 #### One pace under load
 
-A node is overloaded, for this purpose, while its start limit is set
-(`StartLimit::is_open`, `crates/tokeira-runtime/src/admission/mod.rs`). The limit's own
-rule for opening again decides when the Shared_Pace ends, so the pace has no signal,
-target or setting of its own.
+The start limit's rule says when a node is overloaded (`StartLimit::is_overloaded`,
+`crates/tokeira-runtime/src/admission/mod.rs`): from the fifth second in a row with a
+signal over its target until any limit is open again and a minute in a row was healthy.
+The Shared_Pace begins and ends with that, so it has no signal, target or setting of its
+own. It doesn't ask whether starts are limited. Batches alone can overload a node on
+which no client starts anything, and no limit is set there.
 
 - **Turns.** Each batch has one attempt at a time in a first-come queue, so a batch of
   ten targets gets as many turns as one of a million.
 - **Outside the attempt.** An attempt's 30 seconds begin after the turn. With 400
   batches a turn comes every 8 seconds, and five targets each wait 40: if that counted,
   every attempt would fail.
-- **Cost.** While the limit is open an attempt reads one flag, and batches take no shared
-  lock.
+- **Cost.** While the node is not overloaded an attempt reads one flag, and batches take no
+  shared lock.
 - **`shadow` and `off`.** The pace refuses nothing, so it applies in `shadow` too. With
-  admission `off` there is no limit to follow, and each batch keeps its own pace. If the
-  limit's task ends, the limit opens, and so does the pace.
+  admission `off` nothing says that the node is overloaded, and each batch keeps its own
+  pace. If the task that reads the signals ends, the overload counts as over, and each
+  batch goes on at its own pace.
 
 #### Fixed choices
 

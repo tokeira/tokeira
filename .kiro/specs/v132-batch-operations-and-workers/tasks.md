@@ -504,9 +504,10 @@ checkpoints run the named suites on `tokeira/conformance-v1.32.0` three times ag
       `a_target_without_a_reachable_owner_fails_alone`, `a_busy_owner_lets_calls_wait` and
       `answers_keep_their_meaning_across_nodes`.
   - [x] 6.7 Share one pace while the node is overloaded
-    - `NodePace` in `batch_engine/pace.rs`, which follows `StartLimit::is_open`.
+    - `NodePace` in `batch_engine/pace.rs`, which follows `StartLimit::is_overloaded`.
     - _Requirements: 2.10, 17.15–17.17_
     - DONE. `batches_share_one_pace_until_the_node_recovers`,
+      `batches_that_overload_a_node_without_starts_share_one_pace`,
       `one_batch_keeps_its_pace_on_an_overloaded_node`,
       `a_limit_in_shadow_mode_shares_the_pace_and_no_limit_does_not`,
       `waiting_for_the_shared_pace_costs_a_target_nothing`,

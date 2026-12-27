@@ -1,0 +1,5 @@
+kind: changed
+body: The fleet's shared count of DSQL connections corrects itself after a killed node or a lost answer from DynamoDB.
+time: 2026-12-25T00:00:00+00:00
+custom:
+    Slice: 97ba74a8-dea5-4286-b631-fde40318a04e

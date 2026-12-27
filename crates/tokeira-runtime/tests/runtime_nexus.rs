@@ -964,7 +964,7 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
     fail_worker_conversions(&second, ns, 1..=69).await?;
     assert_eq!(
         store
-            .renew_bundle(home, "second".into(), epoch, "127.0.0.1:0".into())
+            .renew_bundle(home, "second".into(), epoch, "127.0.0.1:0".into(), None)
             .await?,
         tokeira_storage::LeaseOutcome::Renewed { epoch }
     );
@@ -996,7 +996,7 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
     );
     assert_eq!(
         store
-            .renew_bundle(home, "second".into(), epoch, "127.0.0.1:0".into())
+            .renew_bundle(home, "second".into(), epoch, "127.0.0.1:0".into(), None)
             .await?,
         tokeira_storage::LeaseOutcome::Renewed { epoch }
     );

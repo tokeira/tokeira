@@ -123,8 +123,8 @@ pub(super) fn prepare_with_intents(
         })
         .collect();
     let operations = crate::derive_operations(&state, execution_home)?;
-    let mut intents =
-        crate::derive_close_intents(store.runs.get(&run_key), &transition, execution_home)?;
+    let before = store.runs.get(&run_key).map(Box::as_ref);
+    let mut intents = crate::derive_close_intents(before, &transition, execution_home)?;
     intents.extend(extra_intents);
     let intents = crate::outbound::close_batch::batch_close(intents, store.outbound_budget())?;
     let (operations, operation_deletes) = crate::outbound::close_batch::operation_changes(
@@ -295,13 +295,13 @@ pub(super) fn write(
     // same lock protects state and derived intent from partial observation.
     match workflow_dispatch {
         Some(row) => {
-            store.workflow_dispatch.insert(run_key, row);
+            store.workflow_dispatch.insert(row);
         }
         None => {
             store.workflow_dispatch.remove(&run_key);
         }
     }
-    store.runs.insert(run_key, state.clone());
+    store.runs.insert(run_key, Box::new(state.clone()));
     store.execution_index.insert(
         (
             state.namespace_id,

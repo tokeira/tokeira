@@ -51,10 +51,12 @@ use uuid::Uuid;
 use crate::{
     CHASM_CURRENT_EXECUTION_BACKFILL_MARKER, ChasmNodeRepository, CurrentExecution,
     CurrentExecutionCursor, CurrentRun, DbClass, ExpectedVersion, NodePersistOutcome, NodeWrite,
+    StorageSignals,
 };
 
 use super::{
     DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, codec,
+    run_repository::measure_commit,
     value_parts::{self, Split},
 };
 
@@ -108,14 +110,28 @@ enum Nodes<'a> {
 #[derive(Debug)]
 pub struct DsqlChasmNodeRepository {
     director: Arc<dyn DsqlConnectionAcquirer>,
+    /// The director's measurements: a standalone activity's commits count in
+    /// them like a run's.
+    signals: Arc<StorageSignals>,
 }
 
 impl DsqlChasmNodeRepository {
     /// Build a repository over the shared DSQL connection director.
     pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
         Self {
+            signals: director.signals(),
             director: director as Arc<dyn DsqlConnectionAcquirer>,
         }
+    }
+
+    /// A repository without a database, for the tests of what a commit leaves
+    /// in `signals`.
+    #[cfg(test)]
+    pub(super) fn new_with_acquirer(
+        director: Arc<dyn DsqlConnectionAcquirer>,
+        signals: Arc<StorageSignals>,
+    ) -> Self {
+        Self { director, signals }
     }
 
     /// Parse one of the execution key's UUID components, erroring with context if
@@ -554,7 +570,7 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
     ) -> Result<NodePersistOutcome> {
         in_operation(
             tracing::debug_span!("dsql.chasm_node.persist_dirty"),
-            async move {
+            measure_commit(&self.signals, async move {
                 let ids = Self::key_parts(key)?;
                 let mut permit = self.director.acquire(DbClass::Commit).await?;
                 let mut tx = permit.begin().await?;
@@ -585,7 +601,7 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
                     }
                     Err(err) => Err(err.into()),
                 }
-            },
+            }),
         )
         .await
     }
@@ -600,7 +616,7 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
     ) -> Result<NodePersistOutcome> {
         in_operation(
             tracing::debug_span!("dsql.chasm_node.persist_new_execution"),
-            async move {
+            measure_commit(&self.signals, async move {
                 let ids = Self::key_parts(key)?;
                 let (namespace_id, business_id, _) = ids;
                 let mut permit = self.director.acquire(DbClass::Commit).await?;
@@ -713,7 +729,7 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
                     }
                     Err(err) => Err(err.into()),
                 }
-            },
+            }),
         )
         .await
     }

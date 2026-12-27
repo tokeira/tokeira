@@ -85,7 +85,7 @@ pub(crate) fn start_request(
     }
 }
 
-async fn fixture(
+pub(crate) async fn fixture(
     kind: u8,
     bytes: usize,
 ) -> (

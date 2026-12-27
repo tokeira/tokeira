@@ -10,7 +10,6 @@ use std::time::Duration;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpStream,
-    sync::Notify,
 };
 
 use tokeirad::TokeiradHandle;
@@ -135,33 +134,15 @@ async fn dropping_handle_triggers_shutdown() {
         // handle drops here — shutdown signal fires.
     };
 
-    // The listener closes asynchronously once the server task observes the
-    // shutdown signal and its future completes. Poll with Notify-driven retry
-    // bounded by a total timeout; a `Notify` instance is used as the retry
-    // gate because AGENTS.md Rule 1 forbids `tokio::time::sleep`.
-    let notify = std::sync::Arc::new(Notify::new());
-    let retry_notify = notify.clone();
-
-    let retry_task = tokio::spawn(async move {
-        // Eight polling attempts spread across the 10s budget keeps the test
-        // cheap while giving shutdown time to propagate.
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-            retry_notify.notify_one();
+    // The listener closes only once the server task has seen the signal, so a
+    // connect may still succeed. The server closes its listener first and then
+    // its connections, so each try waits until its own connection ends.
+    let refused = async {
+        while let Ok(mut connection) = TcpStream::connect(addr).await {
+            let _ = connection.read(&mut [0; 1]).await;
         }
-    });
-
-    let refusal = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            notify.notified().await;
-            if TcpStream::connect(addr).await.is_err() {
-                break;
-            }
-        }
-    })
-    .await;
-
-    retry_task.abort();
-
-    refusal.expect("listener should become unreachable within 10s after handle drop");
+    };
+    tokio::time::timeout(Duration::from_secs(10), refused)
+        .await
+        .expect("listener should become unreachable within 10s after handle drop");
 }

@@ -89,6 +89,10 @@ pub(crate) struct Repo {
     repair_fences: Mutex<Vec<WriteFence>>,
     pub(super) loads: AtomicUsize,
     pub(super) commit_conflicts: AtomicUsize,
+    /// Commits still to refuse as if the run had moved on.
+    pub(super) commits_to_refuse: AtomicUsize,
+    /// Commits still to refuse as if a rival had taken the workflow id first.
+    pub(super) races_to_lose: AtomicUsize,
     pub(super) stats_loads: AtomicUsize,
     pub(super) resolutions: AtomicUsize,
     pub(super) dedupe_lookups: AtomicUsize,
@@ -99,6 +103,13 @@ pub(crate) struct Repo {
     pause: Mutex<Option<Pause>>,
     slow: Mutex<Option<(Point, std::time::Duration)>>,
     dispatch_fixture: Mutex<Option<BTreeMap<RunKey, WorkflowDispatchRow>>>,
+}
+
+/// Take one from `count`, unless it is zero.
+fn one_left(count: &AtomicUsize) -> bool {
+    count
+        .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+        .is_ok()
 }
 
 impl Repo {
@@ -764,6 +775,11 @@ impl RunRepository for Repo {
         if self.refuse_pair.load(Ordering::SeqCst) {
             return Ok(tokeira_storage::PairCommitResult::SizeRefused);
         }
+        if one_left(&self.races_to_lose) {
+            return Ok(tokeira_storage::PairCommitResult::Conflict {
+                reason: "injected lost race".into(),
+            });
+        }
         self.inner
             .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
             .await
@@ -982,6 +998,18 @@ impl RunRepository for Repo {
         fence: WriteFence,
     ) -> Result<CommitResult> {
         self.hit(Point::Commit).await?;
+        if one_left(&self.commits_to_refuse) {
+            return Ok(CommitResult::Conflict {
+                reason: "injected conflict".into(),
+            });
+        }
+        if one_left(&self.races_to_lose) {
+            return Ok(CommitResult::CurrentExecutionConflict {
+                existing_run_key: RunKey::new(),
+                existing_open: true,
+                request_ids: Vec::new(),
+            });
+        }
         let result = self
             .inner
             .commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)

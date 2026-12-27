@@ -259,7 +259,8 @@ pub async fn visibility_maintenance(
     store: &DsqlStore,
     approval: Option<(&str, bool)>,
 ) -> Result<VisibilityUpgradePlan> {
-    let visibility = DsqlVisibilityStore::new(store.connection_director_arc());
+    // No client waits for this work, so it takes the writer's connections.
+    let visibility = DsqlVisibilityStore::new(store.connection_director_arc()).writer();
     let activities = Activities(store.chasm_node_repository());
     let repo = store.run_repository();
     match approval {

@@ -30,7 +30,7 @@ use std::{
 
 use anyhow::Result;
 use async_trait::async_trait;
-use time::OffsetDateTime;
+use time::{OffsetDateTime, PrimitiveDateTime};
 use tokeira_kernel::{BasicKernel, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState};
 use tokeira_types::{
     ExecutionRef, GenerationCounter, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardEpoch,
@@ -51,6 +51,9 @@ mod activity_repair;
 mod child_snapshot_tests;
 #[cfg(test)]
 mod close_batch_tests;
+mod dispatch_rows;
+#[cfg(test)]
+mod growth_tests;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
@@ -145,6 +148,9 @@ pub struct InMemoryStore {
     /// see one switch; [`InMemoryStore::with_own_renewal_stall`] gives a handle
     /// its own, so a harness can cut one node of several off.
     renewal_stall: Arc<watch::Sender<bool>>,
+    /// Whether a commit of one run waits, as if the database didn't answer.
+    /// Clones share it; see [`InMemoryStore::stall_commits`].
+    commit_stall: Arc<watch::Sender<bool>>,
     /// The memory store has no commit budget, so it reports no ceiling unless
     /// a test asks for one with
     /// [`InMemoryStore::with_commit_concurrency_ceiling`].
@@ -168,32 +174,47 @@ impl std::fmt::Debug for InMemoryStore {
 /// Lease row for one shard/bundle: `(owner, epoch, node_endpoint)`.
 type BundleLeaseRow = (Option<String>, ShardEpoch, Option<String>);
 
+/// Everything the store holds, under its one lock.
+///
+/// A map that gets an entry for every run is a `BTreeMap`, which grows a small
+/// node at a time. A `HashMap` that is full moves all its entries to a bigger
+/// table at once, and every request waits for that, for longer the more
+/// entries it holds.
+///
+/// `runs` and `request_dedupe` are hash maps nevertheless. Each deleted run's
+/// purge walks all of both, and a walk over a sorted map takes two to three
+/// times as long. So requests still wait when one of the two grows. The second
+/// grows with the requests and not only with the runs: a start, a signal or an
+/// update, for example, each leaves a record until its run is purged.
 #[derive(Default)]
 struct StoreState {
     /// Current open run per workflow.
     ///
     /// Closed workflows are removed from this map, but remain present in
     /// `latest_run` and `execution_index` equivalents below.
-    current_open: HashMap<(NamespaceId, String), RunKey>,
+    current_open: BTreeMap<(NamespaceId, String), RunKey>,
     /// Current run per workflow, retained after close until a successor starts
     /// or the pointed-to run is explicitly deleted.
     ///
     /// DSQL persists the same distinction in `current_execution.is_open`.
     /// Keeping a pointer here prevents deleting the newest run from exposing an
     /// arbitrary older survivor through `find_latest_run`.
-    current_execution: HashMap<(NamespaceId, String), RunKey>,
+    current_execution: BTreeMap<(NamespaceId, String), RunKey>,
     /// Durable run lookup by full execution identity.
     ///
     /// This mirrors the DSQL explicit-run path: older closed runs remain
     /// addressable even after a newer run becomes current.
-    execution_index: HashMap<(NamespaceId, String, RunId), RunKey>,
+    execution_index: BTreeMap<(NamespaceId, String, RunId), RunKey>,
     /// Materialized hot state by run key.
-    runs: HashMap<RunKey, WorkflowState>,
+    ///
+    /// Each state is more than 2 KB, so the map holds a pointer to it, and a
+    /// growing map moves 24 bytes a run.
+    runs: HashMap<RunKey, Box<WorkflowState>>,
     /// Deleted immutable state retained only for outstanding outbound proof.
-    retained_runs: HashMap<RunKey, Vec<u8>>,
+    retained_runs: BTreeMap<RunKey, Vec<u8>>,
     outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
     /// Updated under the run-write lock; snapshots rebuild this derived view.
-    workflow_dispatch: HashMap<RunKey, WorkflowDispatchRow>,
+    workflow_dispatch: dispatch_rows::WorkflowDispatchRows,
     /// Reconstructible source operations, maintained with every run write.
     outbound_operations: BTreeMap<tokeira_kernel::OperationKey, crate::OperationRow>,
     /// Immutable close obligations; retirement is durable and never reconstructed.
@@ -205,7 +226,7 @@ struct StoreState {
     /// [`crate::codec::history_batch_encoded_len`] over every committed batch,
     /// maintained in the same lock acquisition as the batch so it mirrors the
     /// DSQL `workflow_hot.history_size_bytes` column.
-    history_size: HashMap<RunKey, i64>,
+    history_size: BTreeMap<RunKey, i64>,
     /// Worker Deployment registry records by namespace/name.
     worker_deployments: HashMap<DeploymentKey, StoredWorkerDeployment>,
     /// Durable namespace Workflow Rules in deterministic id order.
@@ -233,17 +254,17 @@ struct StoreState {
     /// never reset — so a recreated deployment never reuses a prior token.
     deployment_token_hwm: HashMap<DeploymentKey, u64>,
     /// Authoritative event stream by run key.
-    history: HashMap<RunKey, Vec<tokeira_kernel::HistoryEvent>>,
+    history: BTreeMap<RunKey, Vec<tokeira_kernel::HistoryEvent>>,
     /// Server-computed attribution aligned with the authoritative event stream.
-    history_principals: HashMap<RunKey, Vec<Option<tokeira_types::EventPrincipal>>>,
+    history_principals: BTreeMap<RunKey, Vec<Option<tokeira_types::EventPrincipal>>>,
     /// Workflow-scoped request dedupe records.
     request_dedupe: HashMap<(NamespaceId, String, String), RequestRecord>,
     /// Test/admin transition audit records.
-    transition_audit: HashMap<RunKey, Vec<TransitionAuditRecord>>,
+    transition_audit: BTreeMap<RunKey, Vec<TransitionAuditRecord>>,
     /// First event to (last event, sequence), derived from the audit. Empty
     /// metadata transitions can occur between any two event batches, so the
     /// complete audit cannot be binary searched directly by event number.
-    history_sequences: HashMap<RunKey, BTreeMap<i64, (i64, TransitionSeq)>>,
+    history_sequences: BTreeMap<RunKey, BTreeMap<i64, (i64, TransitionSeq)>>,
     /// Projection images awaiting projectors, in the DSQL log's key order.
     projection_log: BTreeMap<ProjectionLogKey, ProjectionRecord>,
     /// Disposable pointer to the latest projection image of each run.
@@ -251,7 +272,7 @@ struct StoreState {
     /// Keeping this outside the snapshot document avoids duplicating durable
     /// state. Restore reconstructs it from `projection_log` before the store is
     /// exposed.
-    latest_projection_keys: HashMap<RunKey, ProjectionLogKey>,
+    latest_projection_keys: BTreeMap<RunKey, ProjectionLogKey>,
     /// Counts actual image lookups without changing the production path.
     #[cfg(test)]
     projection_image_lookups: AtomicUsize,
@@ -295,7 +316,7 @@ struct StoreState {
     /// Independent hot columns, present only when a fixture differs from state.
     placement_columns: BTreeMap<RunKey, (NamespaceId, WorkflowId)>,
     /// Deterministic run-to-shard mapping.
-    run_shard_map: HashMap<RunKey, ShardId>,
+    run_shard_map: BTreeMap<RunKey, ShardId>,
     /// Total shard count for deterministic assignment.
     shard_count: u32,
     /// Bulk-write records by run (`bounded-bulk-writes`): the runs whose rows
@@ -686,24 +707,18 @@ impl InMemoryStore {
     /// longer available, without dropping incomplete executions from comparison.
     #[cfg(feature = "test-support")]
     pub async fn history_snapshot(&self) -> BTreeMap<RunKey, Vec<tokeira_kernel::HistoryEvent>> {
-        self.inner
-            .lock()
-            .await
-            .history
-            .iter()
-            .map(|(run, events)| (*run, events.clone()))
-            .collect()
+        self.inner.lock().await.history.clone()
     }
 
-    /// Reinsert authoritative maps in a chosen order without changing their
-    /// contents. Fixtures use this only at quiescence to detect traversal leaks.
+    /// Reinsert the runs and the waiting activities in a chosen order without
+    /// changing them. Fixtures use this only at quiescence to detect traversal
+    /// leaks. The histories and the waiting workflow tasks have one order, by
+    /// key.
     #[cfg(feature = "test-support")]
     pub async fn permute_host_maps(&self, reverse: bool) {
         let mut state = self.inner.lock().await;
         permute_map(&mut state.runs, reverse);
-        permute_map(&mut state.workflow_dispatch, reverse);
         permute_map(&mut state.activity_dispatch, reverse);
-        permute_map(&mut state.history, reverse);
     }
 
     /// Exercise the recovery path without constructing a transaction large
@@ -736,6 +751,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             renewal_stall: Arc::new(watch::Sender::new(false)),
+            commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
         }
     }
@@ -811,6 +827,19 @@ impl InMemoryStore {
     /// another owner took the lease over meanwhile.
     pub fn resume_lease_renewals(&self) {
         self.renewal_stall.send_replace(false);
+    }
+
+    /// Make every commit of one run wait until
+    /// [`InMemoryStore::resume_commits`], as if the database didn't answer.
+    /// Reads go on. Tests use it to fill an engine's activation slots, which
+    /// commits hold.
+    pub fn stall_commits(&self) {
+        self.commit_stall.send_replace(true);
+    }
+
+    /// Let the commits [`InMemoryStore::stall_commits`] holds go on.
+    pub fn resume_commits(&self) {
+        self.commit_stall.send_replace(false);
     }
 
     /// Make the covered bulk writes (`bounded-bulk-writes`) fail after
@@ -1046,7 +1075,7 @@ impl InMemoryStore {
                     run.workflow_id.0.as_bytes(),
                     Self::effective_shard_count(&state),
                 );
-                derive_workflow_dispatch(run, home).map(|row| (run.run_key, row))
+                derive_workflow_dispatch(run, home)
             })
             .collect();
         let outbound_ready = outbound_upgrade::ready(&state);
@@ -1058,6 +1087,7 @@ impl InMemoryStore {
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
             renewal_stall: Arc::new(watch::Sender::new(false)),
+            commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
         })
     }
@@ -1067,7 +1097,7 @@ const SNAPSHOT_V8: u32 = 8;
 const SNAPSHOT_V9: u32 = 9;
 
 fn requires_v10_runs(store: &StoreState) -> bool {
-    store.runs.values().any(crate::codec::needs_tkw6)
+    store.runs.values().any(|run| crate::codec::needs_tkw6(run))
         || store
             .retained_runs
             .values()
@@ -1089,7 +1119,7 @@ fn requires_v9_state(run: &WorkflowState) -> bool {
 // Logical deletion moves the encoded source out of runs until purge
 // finishes. An older reader must still refuse its enclosing snapshot.
 fn requires_v9_runs(store: &StoreState) -> bool {
-    store.runs.values().any(requires_v9_state)
+    store.runs.values().any(|run| requires_v9_state(run))
         || store
             .retained_runs
             .values()
@@ -1635,9 +1665,11 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
 }
 
 /// Clone a map into sorted-key pair order for canonical encoding.
-fn sorted_pairs<K: Ord + Clone, V: Clone>(map: &HashMap<K, V>) -> Vec<(K, V)> {
+fn sorted_pairs<'a, K: Ord + Clone + 'a, V: Clone + 'a>(
+    map: impl IntoIterator<Item = (&'a K, &'a V)>,
+) -> Vec<(K, V)> {
     let mut pairs = map
-        .iter()
+        .into_iter()
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<Vec<_>>();
     // Keys are unique, so sorting on the key alone is a total order.
@@ -1744,7 +1776,7 @@ where
             execution_index: sorted_pairs(execution_index),
             runs: sorted_pairs(runs)
                 .into_iter()
-                .map(|(key, run)| (key, run.into()))
+                .map(|(key, run)| (key, (*run).into()))
                 .collect(),
             retained_runs: sorted_pairs(retained_runs),
             history_size: sorted_pairs(history_size),
@@ -1807,7 +1839,7 @@ where
     Intent: Into<crate::IntentRow>,
 {
     fn into_state(self) -> StoreState {
-        let run_shard_map: HashMap<_, _> = self.run_shard_map.into_iter().collect();
+        let run_shard_map: BTreeMap<_, _> = self.run_shard_map.into_iter().collect();
         let timer_bucket = self
             .timer_bucket
             .iter()
@@ -1823,10 +1855,10 @@ where
             runs: self
                 .runs
                 .into_iter()
-                .map(|(key, run)| (key, run.into()))
+                .map(|(key, run)| (key, Box::new(run.into())))
                 .collect(),
             retained_runs: self.retained_runs.into_iter().collect(),
-            workflow_dispatch: HashMap::new(),
+            workflow_dispatch: Default::default(),
             outbound_operations: BTreeMap::new(),
             outbound_intents: self
                 .outbound_intents
@@ -1857,7 +1889,7 @@ where
                 .collect(),
             history_principals: self.history_principals.into_iter().collect(),
             request_dedupe: self.request_dedupe.into_iter().collect(),
-            history_sequences: HashMap::new(),
+            history_sequences: BTreeMap::new(),
             transition_audit: self
                 .transition_audit
                 .into_iter()
@@ -1869,7 +1901,7 @@ where
                 .into_iter()
                 .map(|record| (projection_log_key(&record), record))
                 .collect(),
-            latest_projection_keys: HashMap::new(),
+            latest_projection_keys: BTreeMap::new(),
             #[cfg(test)]
             projection_image_lookups: AtomicUsize::new(0),
             bundle_leases: self.bundle_leases.into_iter().collect(),
@@ -1942,7 +1974,7 @@ impl RunRepository for InMemoryStore {
     async fn load_outbound_source(&self, run: RunKey) -> Result<LoadedRun> {
         let store = self.inner.lock().await;
         if let Some(state) = store.runs.get(&run) {
-            return Ok(LoadedRun::Existing(state.clone()));
+            return Ok(LoadedRun::Existing(WorkflowState::clone(state)));
         }
         store
             .retained_runs
@@ -2160,7 +2192,7 @@ impl RunRepository for InMemoryStore {
             .iter()
             .filter(|(key, _)| after.is_none_or(|after| **key > after))
             .min_by_key(|(key, _)| **key)
-            .map(|(_, state)| state.clone());
+            .map(|(_, state)| WorkflowState::clone(state));
         #[cfg(feature = "test-support")]
         if let Some(state) = &state {
             store.observe_run(state.run_key);
@@ -2336,7 +2368,7 @@ impl RunRepository for InMemoryStore {
         store.observe_run(run_key);
         let loaded = match store.runs.get(&run_key) {
             Some(state) => {
-                let mut state = state.clone();
+                let mut state = WorkflowState::clone(state);
                 if state.used_worker_deployment_versions.is_none() {
                     // State, statistics and seed share this lock. Only the returned
                     // copy is ready: a load alone must not make pruning safe.
@@ -2796,7 +2828,7 @@ impl RunRepository for InMemoryStore {
             let base_state = store
                 .runs
                 .get(&base_run_key)
-                .cloned()
+                .map(|state| WorkflowState::clone(state))
                 .ok_or_else(|| anyhow::anyhow!("base run not found: {:?}", base_run_key))?;
             let base_history = store
                 .history
@@ -3084,14 +3116,14 @@ impl RunRepository for InMemoryStore {
         model.delete(1);
         store.commit_bulk_transaction(&model);
         if let Some(row) = dispatch {
-            store.workflow_dispatch.insert(successor_run_key, row);
+            store.workflow_dispatch.insert(row);
         } else {
             store.workflow_dispatch.remove(&successor_run_key);
         }
         store.history_size.insert(successor_run_key, history_size);
         store
             .runs
-            .insert(successor_run_key, successor_state.clone());
+            .insert(successor_run_key, Box::new(successor_state.clone()));
         store.execution_index.insert(
             (
                 successor_state.namespace_id,
@@ -3151,7 +3183,7 @@ impl RunRepository for InMemoryStore {
         };
         if let Some(row) = row {
             row.validate()?;
-            store.workflow_dispatch.insert(run_key, row);
+            store.workflow_dispatch.insert(row);
         } else {
             store.workflow_dispatch.remove(&run_key);
         }
@@ -3434,13 +3466,7 @@ impl RunRepository for InMemoryStore {
         limit: std::num::NonZeroU32,
     ) -> Result<WorkflowDispatchPage> {
         let store = self.inner.lock().await;
-        let page = workflow_dispatch_page_with_keys(
-            &store,
-            range,
-            after,
-            limit,
-            WorkflowDispatchRow::lookup_keys,
-        );
+        let page = store.workflow_dispatch.queue_page(range, after, limit);
         #[cfg(feature = "test-support")]
         store.observe_runs(page.candidates.iter().map(|row| row.incarnation.run_key));
         Ok(page)
@@ -3453,15 +3479,7 @@ impl RunRepository for InMemoryStore {
         limit: std::num::NonZeroU32,
     ) -> Result<Vec<RunKey>> {
         let store = self.inner.lock().await;
-        let mut keys: Vec<_> = store
-            .workflow_dispatch
-            .values()
-            .filter(|row| row.execution_home == home)
-            .map(|row| row.incarnation.run_key)
-            .filter(|key| after.is_none_or(|position| *key > position))
-            .collect();
-        keys.sort_unstable();
-        keys.truncate(limit.get() as usize);
+        let keys = store.workflow_dispatch.home_page(home, after, limit);
         #[cfg(feature = "test-support")]
         store.observe_runs(keys.iter().copied());
         Ok(keys)
@@ -3473,26 +3491,11 @@ impl RunRepository for InMemoryStore {
         after: Option<RunKey>,
         limit: std::num::NonZeroU32,
     ) -> Result<crate::StickyWorkflowDispatchPage> {
-        let limit = limit.get().min(crate::STICKY_WORKFLOW_PAGE_LIMIT) as usize;
         let store = self.inner.lock().await;
-        let mut candidates: Vec<_> = store
-            .workflow_dispatch
-            .values()
-            .filter(|row| {
-                row.execution_home == home
-                    && row.sticky
-                    && after.is_none_or(|key| row.incarnation.run_key > key)
-            })
-            .collect();
-        candidates.sort_unstable_by_key(|row| row.incarnation.run_key);
-        candidates.truncate(limit);
+        let page = store.workflow_dispatch.sticky_page(home, after, limit);
         #[cfg(feature = "test-support")]
-        store.observe_runs(candidates.iter().map(|row| row.incarnation.run_key));
-        Ok(crate::StickyWorkflowDispatchPage {
-            last_examined: candidates.last().map(|row| row.incarnation.run_key),
-            exhausted: candidates.len() < limit,
-            candidates: candidates.into_iter().cloned().collect(),
-        })
+        store.observe_runs(page.candidates.iter().map(|row| row.incarnation.run_key));
+        Ok(page)
     }
 
     async fn list_dispatchable_workflow_tasks(
@@ -3844,21 +3847,26 @@ impl RunRepository for InMemoryStore {
         // are the shard's runs whose state holds recovery work (recovery-index
         // Requirement 6), read through the same two-phase cursor as DSQL.
         let (rows, next) = read_candidate_page(cursor, limit, |phase, after, limit| {
-            let mut rows: Vec<(RunKey, WorkflowState)> = match phase {
+            let rows: Vec<(RunKey, WorkflowState)> = match phase {
                 RecoveryPhase::Legacy => Vec::new(),
+                // The placements are in the page's order, so the walk ends with
+                // the page and copies no other state. It passes over the runs
+                // that need no recovery, all of them if they are too few to
+                // fill the page.
                 RecoveryPhase::Flagged => store
-                    .runs
-                    .values()
-                    .filter(|state| {
-                        store.run_shard_map.get(&state.run_key) == Some(&shard_id)
-                            && recovery_needed(state)
-                            && after.is_none_or(|after| state.run_key > after)
-                    })
-                    .map(|state| (state.run_key, state.clone()))
+                    .run_shard_map
+                    .range((
+                        after.map_or(Bound::Unbounded, Bound::Excluded),
+                        Bound::Unbounded,
+                    ))
+                    .inspect(|_| dispatch_rows::look_at_row())
+                    .filter(|(_, home)| **home == shard_id)
+                    .filter_map(|(run_key, _)| store.runs.get(run_key))
+                    .filter(|state| recovery_needed(state))
+                    .take(limit)
+                    .map(|state| (state.run_key, WorkflowState::clone(state)))
                     .collect(),
             };
-            rows.sort_by_key(|(run_key, _)| *run_key);
-            rows.truncate(limit);
             std::future::ready(Ok(rows))
         })
         .await?;
@@ -3921,24 +3929,41 @@ impl RunRepository for InMemoryStore {
         limit: usize,
     ) -> Result<Vec<DueTimer>> {
         let store = self.inner.lock().await;
-        let key = |timer: &DueTimer| (timer.fire_at, timer.run_key, timer.timer_id.clone());
-        let mut due = store
+        let shard = shard_uuid(shard_id);
+        let from = after.map_or_else(
+            || {
+                Bound::Included(TimerPosition {
+                    shard,
+                    fire_at: PrimitiveDateTime::MIN.assume_utc(),
+                    run_key: RunKey(uuid::Uuid::nil()),
+                    timer_id: String::new(),
+                })
+            },
+            |after| {
+                Bound::Excluded(TimerPosition {
+                    shard,
+                    fire_at: after.fire_at,
+                    run_key: after.run_key,
+                    timer_id: after.timer_id.clone(),
+                })
+            },
+        );
+        // The map's own order is the DSQL listing's (`timer_bucket`'s primary
+        // key), so a cursor resumes the same way in both stores. The timer
+        // scanner reads this at least five times a second under the store's one
+        // lock, so it stops at the first timer that isn't due, however many wait.
+        let due = store
             .timer_bucket
-            .iter()
-            .filter(|(position, timer)| {
-                position.shard == shard_uuid(shard_id) && timer.fire_at <= now
-            })
+            .range((from, Bound::Unbounded))
+            .inspect(|_| dispatch_rows::look_at_row())
+            .take_while(|(position, _)| position.shard == shard && position.fire_at <= now)
+            .take(limit)
             .map(|(position, timer)| DueTimer {
                 run_key: position.run_key,
                 timer_id: timer.timer_id.clone(),
                 fire_at: timer.fire_at,
             })
-            .filter(|timer| after.is_none_or(|after| key(timer) > key(after)))
             .collect::<Vec<_>>();
-        // The DSQL listing's order (`timer_bucket`'s primary key after
-        // `shard_id`), so a cursor resumes the same way in both stores.
-        due.sort_by_key(key);
-        due.truncate(limit);
         #[cfg(feature = "test-support")]
         store.observe_runs(due.iter().map(|timer| timer.run_key));
         Ok(due)
@@ -4219,6 +4244,7 @@ impl LeaseRepository for InMemoryStore {
         owner: String,
         epoch: ShardEpoch,
         node_endpoint: String,
+        _deadline: Option<tokio::time::Instant>,
     ) -> Result<LeaseOutcome> {
         // A stalled renewal waits before it reaches the store, as a statement
         // that can't reach DSQL does, and runs as if it arrived when it goes
@@ -4363,36 +4389,6 @@ fn partition_for(run_key: RunKey) -> u32 {
     (raw as u32) % 16
 }
 
-fn workflow_dispatch_page_with_keys(
-    store: &StoreState,
-    range: &WorkflowDiscoveryRange,
-    after: Option<WorkflowDispatchPosition>,
-    limit: std::num::NonZeroU32,
-    row_keys: impl Fn(&WorkflowDispatchRow) -> [String; 3],
-) -> WorkflowDispatchPage {
-    let keys = range.lookup_keys();
-    let (mode, _, _) = range.routing.coordinates();
-    let mut rows: Vec<_> = store
-        .workflow_dispatch
-        .values()
-        .filter(|row| {
-            !row.sticky
-                && row.namespace_id == range.namespace_id
-                && row.routing.coordinates().0 == mode
-                && row_keys(row) == keys
-                && after.is_none_or(|position| row.position() > position)
-        })
-        .cloned()
-        .collect();
-    rows.sort_by_key(WorkflowDispatchRow::position);
-    rows.truncate(limit.get() as usize);
-    WorkflowDispatchPage {
-        last_examined: rows.last().map(WorkflowDispatchRow::position),
-        exhausted: rows.len() < limit.get() as usize,
-        candidates: rows,
-    }
-}
-
 /// The run's history rows as DSQL stores them: one per commit that recorded
 /// events, which is one transition-audit record with events.
 fn history_rows(store: &StoreState, run_key: RunKey) -> usize {
@@ -4414,6 +4410,8 @@ fn principals_len(principals: &[Option<tokeira_types::EventPrincipal>]) -> Resul
     }
 }
 
+#[cfg(test)]
+mod bounded_read_tests;
 #[cfg(test)]
 mod contract_tests;
 #[cfg(test)]
@@ -4945,6 +4943,7 @@ mod tests {
                 "owner".to_owned(),
                 epoch,
                 "127.0.0.1:9000".to_owned(),
+                None,
             )
             .await
             .unwrap();
@@ -5145,10 +5144,15 @@ mod tests {
                 let run_key = RunKey::new();
                 let mut state = sample_state(run_key);
                 state.used_worker_deployment_versions = versions.clone();
-                store.inner.lock().await.runs.insert(run_key, state.clone());
+                store
+                    .inner
+                    .lock()
+                    .await
+                    .runs
+                    .insert(run_key, Box::new(state.clone()));
                 let snapshot = store.snapshot().await.unwrap();
                 let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
-                assert_eq!(restored.inner.lock().await.runs[&run_key], state);
+                assert_eq!(*restored.inner.lock().await.runs[&run_key], state);
 
                 let doc = SnapshotDocV8Write::capture(&*store.inner.lock().await);
                 let positional = postcard::to_allocvec(&(SNAPSHOT_V8, &doc)).unwrap();
@@ -6623,7 +6627,7 @@ mod tests {
         history: Vec<HistoryEvent>,
     ) {
         let mut inner = store.inner.lock().await;
-        inner.runs.insert(run_key, state.clone());
+        inner.runs.insert(run_key, Box::new(state.clone()));
         inner
             .history_principals
             .insert(run_key, vec![None; history.len()]);
@@ -9846,7 +9850,7 @@ mod tests {
                 cancellation: None,
             },
         );
-        store.inner.lock().await.runs.insert(key, run);
+        store.inner.lock().await.runs.insert(key, Box::new(run));
         let old = store.snapshot().await.unwrap();
         assert_eq!(old[0], 8);
         assert_snapshot_version_disagreement(&store, old.clone()).await;
@@ -10032,11 +10036,16 @@ mod tests {
             Some(tokeira_kernel::state::ActivityBuildAssignment::Workflow);
         run.activities
             .insert(activity.activity_id.clone(), activity);
-        store.inner.lock().await.runs.insert(key, run.clone());
+        store
+            .inner
+            .lock()
+            .await
+            .runs
+            .insert(key, Box::new(run.clone()));
         let bytes = store.snapshot().await.unwrap();
         assert_eq!(u32::from(bytes[0]), SNAPSHOT_V9);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
-        assert_eq!(restored.inner.lock().await.runs[&key], run);
+        assert_eq!(*restored.inner.lock().await.runs[&key], run);
     }
 
     // The reader refuses an offer on a started attempt, so the commit must
@@ -10111,11 +10120,16 @@ mod tests {
         activity.build_id = Some(BuildId(String::new()));
         run.activities
             .insert(activity.activity_id.clone(), activity);
-        store.inner.lock().await.runs.insert(key, run.clone());
+        store
+            .inner
+            .lock()
+            .await
+            .runs
+            .insert(key, Box::new(run.clone()));
         let bytes = store.snapshot().await.unwrap();
         assert_eq!(u32::from(bytes[0]), SNAPSHOT_V8);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
-        assert_eq!(restored.inner.lock().await.runs[&key], run);
+        assert_eq!(*restored.inner.lock().await.runs[&key], run);
     }
 
     #[tokio::test]
@@ -10125,7 +10139,12 @@ mod tests {
         let mut run = sample_state(key);
         run.build_id = Some(BuildId("current".into()));
         run.inherited_build_id = Some(BuildId("original".into()));
-        store.inner.lock().await.runs.insert(key, run.clone());
+        store
+            .inner
+            .lock()
+            .await
+            .runs
+            .insert(key, Box::new(run.clone()));
         let bytes = store.snapshot().await.unwrap();
         assert_eq!(bytes[0], 9);
         let (doc, _) = postcard::take_from_bytes::<SnapshotDocV9>(&bytes[1..]).unwrap();
@@ -10159,7 +10178,7 @@ mod tests {
         let key = RunKey::new();
         let mut run = sample_state(key);
         run.inherited_build_id = Some(BuildId("b".into()));
-        store.inner.lock().await.runs.insert(key, run);
+        store.inner.lock().await.runs.insert(key, Box::new(run));
         let original = store.snapshot().await.unwrap();
         let (mut doc, trailer) =
             postcard::take_from_bytes::<SnapshotDocV9>(&original[1..]).unwrap();
@@ -10220,11 +10239,16 @@ mod tests {
             },
             principal: None,
         });
-        store.inner.lock().await.runs.insert(key, run.clone());
+        store
+            .inner
+            .lock()
+            .await
+            .runs
+            .insert(key, Box::new(run.clone()));
         let bytes = store.snapshot().await.unwrap();
         assert_eq!(bytes[0], 9);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
-        assert_eq!(restored.inner.lock().await.runs[&key], run);
+        assert_eq!(*restored.inner.lock().await.runs[&key], run);
     }
 
     #[tokio::test]
@@ -10261,7 +10285,7 @@ mod tests {
             declined_revision: 7,
             ..Default::default()
         });
-        store.inner.lock().await.runs.insert(key, run);
+        store.inner.lock().await.runs.insert(key, Box::new(run));
         let bytes = store.snapshot().await.unwrap();
         assert_eq!(bytes[0], 9);
         let restored = InMemoryStore::from_snapshot(&bytes).unwrap();

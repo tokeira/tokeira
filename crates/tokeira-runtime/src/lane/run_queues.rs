@@ -2,8 +2,9 @@
 //!
 //! A lane keeps one FIFO per run that has work, and a ready order of runs
 //! waiting for an activation. This module owns only that bookkeeping: it does
-//! no I/O and never awaits, so the lane can call it under a plain mutex and the
-//! accounting can be property-tested without a runtime.
+//! no I/O, reads no clock and never awaits, so the lane can call it under a
+//! plain mutex and the accounting can be property-tested without a runtime.
+//! Callers pass the time, from Tokio's clock.
 //!
 //! Invariants the lane relies on:
 //!
@@ -18,12 +19,17 @@
 //!   activations for one run and commands leave a run's queue in arrival order.
 //! - **Fair re-entry.** A run finished with work left goes to the back of the
 //!   ready order, behind every run already waiting.
+//! - **A wait is a wait for a slot.** The ready order keeps when each run in it
+//!   became ready: when its first command arrived, or when its last activation
+//!   ended with work left. A command behind its run's earlier ones changes
+//!   nothing, so one busy run never looks like a node short of slots.
 //! - **Bounded map.** An entry is removed once it is idle with no claims and an
 //!   empty queue, so the map holds at most the claimed runs plus the active ones.
 
 use std::collections::{HashMap, VecDeque};
 
 use tokeira_types::RunKey;
+use tokio::time::Instant;
 
 /// The most commands one lane holds accepted but not started, summed over its
 /// runs: the lane's mailbox capacity. It bounds the memory a lane's backlog can
@@ -90,7 +96,8 @@ pub(crate) struct RunQueues<T> {
     queued: usize,
     active: usize,
     runs: HashMap<RunKey, RunEntry<T>>,
-    ready: VecDeque<RunKey>,
+    /// The runs waiting for an activation, each with when it became ready.
+    ready: VecDeque<(RunKey, Instant)>,
 }
 
 impl<T> RunQueues<T> {
@@ -140,10 +147,10 @@ impl<T> RunQueues<T> {
         self.prune(run);
     }
 
-    /// Append `item` to `run`'s queue under a claim the caller already holds.
-    /// Returns `true` when the run became ready, so the caller wakes the
-    /// dispatcher.
-    pub(crate) fn enqueue(&mut self, run: RunKey, item: T) -> bool {
+    /// Append `item` to `run`'s queue at `now`, under a claim the caller
+    /// already holds. Returns `true` when the run became ready, so the caller
+    /// wakes the dispatcher.
+    pub(crate) fn enqueue(&mut self, run: RunKey, item: T, now: Instant) -> bool {
         let entry = self.runs.entry(run).or_insert_with(RunEntry::new);
         debug_assert!(
             entry.reserved > entry.queue.len(),
@@ -153,15 +160,15 @@ impl<T> RunQueues<T> {
         self.queued += 1;
         if entry.state == RunState::Idle {
             entry.state = RunState::Ready;
-            self.ready.push_back(run);
+            self.ready.push_back((run, now));
             return true;
         }
         false
     }
 
-    /// Hand the first ready run to an activation.
-    pub(crate) fn pop_ready(&mut self) -> Option<RunKey> {
-        let run = self.ready.pop_front()?;
+    /// Hand the first ready run to an activation, with when it became ready.
+    pub(crate) fn pop_ready(&mut self) -> Option<(RunKey, Instant)> {
+        let (run, ready_since) = self.ready.pop_front()?;
         let entry = self
             .runs
             .get_mut(&run)
@@ -169,7 +176,12 @@ impl<T> RunQueues<T> {
         debug_assert_eq!(entry.state, RunState::Ready);
         entry.state = RunState::Active;
         self.active += 1;
-        Some(run)
+        Some((run, ready_since))
+    }
+
+    /// When each run still waiting for an activation became ready.
+    pub(crate) fn ready_since(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.ready.iter().map(|&(_, since)| since)
     }
 
     /// Start the next command of an active run, releasing its claim.
@@ -183,9 +195,11 @@ impl<T> RunQueues<T> {
         Some(item)
     }
 
-    /// End `run`'s activation. A run with work left re-enters the ready order
-    /// at the back; returns whether it did.
-    pub(crate) fn finish(&mut self, run: RunKey) -> bool {
+    /// End `run`'s activation at `now`. A run with work left re-enters the
+    /// ready order at the back, ready from `now` on: until then its commands
+    /// waited for its own activation and not for a slot. Returns whether it
+    /// did.
+    pub(crate) fn finish(&mut self, run: RunKey, now: Instant) -> bool {
         let Some(entry) = self.runs.get_mut(&run) else {
             debug_assert!(false, "finished a run with no entry");
             return false;
@@ -198,7 +212,7 @@ impl<T> RunQueues<T> {
             return false;
         }
         entry.state = RunState::Ready;
-        self.ready.push_back(run);
+        self.ready.push_back((run, now));
         true
     }
 
@@ -260,10 +274,14 @@ impl<T> RunQueues<T> {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::{
+        collections::{HashMap, HashSet, VecDeque},
+        time::Duration,
+    };
 
     use proptest::prelude::*;
     use tokeira_types::RunKey;
+    use tokio::time::Instant;
     use uuid::Uuid;
 
     use super::{LaneRefusal, RunQueues};
@@ -337,11 +355,14 @@ mod tests {
         budget: usize,
         drain: usize,
         last_taken: HashMap<RunKey, u64>,
+        /// These two properties hold at any time, so all of it is one instant.
+        now: Instant,
     }
 
     impl Harness {
         fn new(budget: usize, drain: usize) -> Self {
             Self {
+                now: Instant::now(),
                 queues: RunQueues::new(budget),
                 model: Model::default(),
                 next_item: 0,
@@ -368,7 +389,7 @@ mod tests {
 
         fn finish(&mut self, run: RunKey) -> Result<(), TestCaseError> {
             let waiting_before: Vec<RunKey> = self.model.ready.iter().copied().collect();
-            let requeued = self.queues.finish(run);
+            let requeued = self.queues.finish(run, self.now);
             let has_work = self.model.queued(run) > 0;
             prop_assert_eq!(requeued, has_work);
             if has_work {
@@ -384,7 +405,7 @@ mod tests {
         }
 
         fn pop(&mut self) -> Result<Option<RunKey>, TestCaseError> {
-            let popped = self.queues.pop_ready();
+            let popped = self.queues.pop_ready().map(|(run, _)| run);
             let expected = self.model.ready.pop_front();
             prop_assert_eq!(popped, expected);
             if let Some(run) = popped {
@@ -421,7 +442,7 @@ mod tests {
                     if self.model.claims(run) > self.model.queued(run) {
                         let item = self.next_item;
                         self.next_item += 1;
-                        let became_ready = self.queues.enqueue(run, item);
+                        let became_ready = self.queues.enqueue(run, item, self.now);
                         let idle = self.model.state(run) == State::Idle;
                         prop_assert_eq!(became_ready, idle);
                         self.model.queues.entry(run).or_default().push_back(item);
@@ -490,7 +511,7 @@ mod tests {
         }
 
         fn check_ready_order(&self) -> Result<(), TestCaseError> {
-            let ready: Vec<RunKey> = self.queues.ready.iter().copied().collect();
+            let ready: Vec<RunKey> = self.queues.ready.iter().map(|&(run, _)| run).collect();
             let expected: Vec<RunKey> = self.model.ready.iter().copied().collect();
             prop_assert_eq!(&ready, &expected);
             let distinct: HashSet<RunKey> = ready.iter().copied().collect();
@@ -536,17 +557,165 @@ mod tests {
         }
     }
 
+    #[derive(Clone, Debug)]
+    enum SlotOp {
+        /// A command arrives for a run.
+        Arrive(u8),
+        /// Time passes.
+        Pass(u64),
+        /// The activation at this place among those in flight ends, having
+        /// taken up to so many of its run's commands.
+        End(usize, usize),
+    }
+
+    fn slot_op() -> impl Strategy<Value = SlotOp> {
+        prop_oneof![
+            4 => (0..RUNS).prop_map(SlotOp::Arrive),
+            3 => (0u64..500).prop_map(SlotOp::Pass),
+            3 => (0usize..8, 1usize..4).prop_map(|(at, taken)| SlotOp::End(at, taken)),
+        ]
+    }
+
+    /// The ready order as the property states it: a run is ready from when it
+    /// has work and no activation, until a slot takes it.
+    #[derive(Default)]
+    struct SlotModel {
+        now_ms: u64,
+        commands: HashMap<RunKey, usize>,
+        /// Runs in flight, in the order they got their slots.
+        active: Vec<RunKey>,
+        /// Ready runs and when each became ready, first come, first served.
+        ready: VecDeque<(RunKey, u64)>,
+        /// More runs than slots have had work at some moment.
+        crowded: bool,
+    }
+
+    impl SlotModel {
+        /// The runs with a command queued or being worked on.
+        fn with_work(&self) -> usize {
+            let queued = self.commands.iter().filter(|&(_, &queued)| queued > 0);
+            let runs: HashSet<RunKey> = queued
+                .map(|(&run, _)| run)
+                .chain(self.active.iter().copied())
+                .collect();
+            runs.len()
+        }
+
+        fn waits(&self, run: RunKey) -> bool {
+            self.active.contains(&run) || self.ready.iter().any(|&(ready, _)| ready == run)
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        // Feature: load-driven-admission, Property 20: A run's own queue is not a wait for a slot
+        #[test]
+        fn a_runs_own_queue_is_not_a_wait_for_a_slot(
+            slots in 1usize..6,
+            ops in prop::collection::vec(slot_op(), 0..200),
+        ) {
+            let start = Instant::now();
+            let mut queues = RunQueues::new(512);
+            let mut model = SlotModel::default();
+            for op in &ops {
+                let now = start + Duration::from_millis(model.now_ms);
+                match *op {
+                    SlotOp::Arrive(index) => {
+                        let run = key(index);
+                        if queues.try_reserve(run).is_err() {
+                            continue;
+                        }
+                        queues.enqueue(run, (), now);
+                        *model.commands.entry(run).or_default() += 1;
+                        if !model.waits(run) {
+                            model.ready.push_back((run, model.now_ms));
+                        }
+                    }
+                    SlotOp::Pass(ms) => {
+                        model.now_ms += ms;
+                        continue;
+                    }
+                    SlotOp::End(at, most) => {
+                        if model.active.is_empty() {
+                            continue;
+                        }
+                        let run = model.active.remove(at % model.active.len());
+                        for _ in 0..most {
+                            if queues.take_next(run).is_some() {
+                                *model.commands.entry(run).or_default() -= 1;
+                            }
+                        }
+                        queues.finish(run, now);
+                        if model.commands[&run] > 0 {
+                            model.ready.push_back((run, model.now_ms));
+                        }
+                    }
+                }
+                model.crowded |= model.with_work() > slots;
+                // The dispatcher: a free slot goes to the first ready run.
+                while model.active.len() < slots {
+                    let expected = model.ready.pop_front();
+                    let popped = queues.pop_ready();
+                    let waited = popped
+                        .map(|(run, since)| (run, now.saturating_duration_since(since)));
+                    prop_assert_eq!(
+                        waited,
+                        expected.map(|(run, since)| {
+                            (run, Duration::from_millis(model.now_ms - since))
+                        })
+                    );
+                    let Some((run, waited)) = waited else { break };
+                    if !model.crowded {
+                        prop_assert_eq!(waited, Duration::ZERO, "a free slot was there");
+                    }
+                    model.active.push(run);
+                }
+                let mut waiting: Vec<Instant> = queues.ready_since().collect();
+                waiting.sort_unstable();
+                let mut expected: Vec<Instant> = model
+                    .ready
+                    .iter()
+                    .map(|&(_, since)| start + Duration::from_millis(since))
+                    .collect();
+                expected.sort_unstable();
+                prop_assert_eq!(waiting, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn five_hundred_commands_for_one_run_show_no_wait_for_a_slot() {
+        let start = Instant::now();
+        let mut queues = RunQueues::new(1_024);
+        let run = key(0);
+        for _ in 0..500 {
+            queues.try_reserve(run).unwrap();
+            queues.enqueue(run, (), start);
+        }
+        // Each activation takes a second and one command. A slot is always
+        // free, so the run gets one the moment it is ready again.
+        for second in 0..500 {
+            let now = start + Duration::from_secs(second);
+            assert_eq!(queues.pop_ready(), Some((run, now)));
+            queues.take_next(run).unwrap();
+            queues.finish(run, now + Duration::from_secs(1));
+        }
+        assert_eq!(queues.pop_ready(), None);
+    }
+
     #[test]
     fn drain_all_returns_every_queued_item_and_its_claims() {
+        let now = Instant::now();
         let mut queues = RunQueues::new(8);
         let (a, b) = (key(0), key(1));
         for (run, item) in [(a, 1), (a, 2), (b, 3)] {
             queues.try_reserve(run).unwrap();
-            queues.enqueue(run, item);
+            queues.enqueue(run, item, now);
         }
         // A claim still being built survives the drain; its holder releases it.
         queues.try_reserve(b).unwrap();
-        assert_eq!(queues.pop_ready(), Some(a));
+        assert_eq!(queues.pop_ready(), Some((a, now)));
 
         let mut drained = queues.drain_all();
         drained.sort_unstable();
@@ -555,7 +724,7 @@ mod tests {
         assert_eq!(queues.reserved(), 1);
         assert!(!queues.has_ready());
         assert!(queues.is_active(a));
-        assert!(!queues.finish(a));
+        assert!(!queues.finish(a, now));
         queues.release(b);
         assert!(queues.runs.is_empty());
     }

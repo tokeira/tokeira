@@ -7,14 +7,17 @@
 //! run, so while a node is overloaded its batches also share one such pace
 //! between them.
 //!
-//! - A node is overloaded for this purpose while its start limit is set, so the
-//!   shared pace begins and ends with that limit and needs no rule of its own.
+//! - The start limit's rule says when a node is overloaded
+//!   ([`StartLimit::is_overloaded`]), so the shared pace needs no rule of its own.
+//!   A limit need not be set: batches alone can overload a node on which no
+//!   client starts anything.
 //! - Batches take turns. A batch has one attempt in the queue at a time, however
 //!   many of its targets are waiting, so a small batch gets as many turns as a
 //!   large one.
 //! - The wait for a turn is no part of the attempt: hundreds of batches may wait
 //!   far longer than the 30 s an attempt has, and none of them fails a target by it.
-//! - While the limit is open, an attempt reads one flag and takes no shared lock.
+//! - While the node is not overloaded, an attempt reads one flag and takes no shared
+//!   lock.
 
 use std::{
     sync::{Arc, Mutex},
@@ -93,11 +96,13 @@ impl NodePace {
     /// Whether the node's batches share one pace now. Shadow mode counts too: it
     /// refuses nothing, and neither does this.
     fn is_shared(&self) -> bool {
-        self.limit.as_ref().is_some_and(|limit| !limit.is_open())
+        self.limit
+            .as_ref()
+            .is_some_and(|limit| limit.is_overloaded())
     }
 
-    /// Wait for a turn. Once the limit reopens, the waiting batches pass one after
-    /// the other with no wait.
+    /// Wait for a turn. Once the node has recovered, the waiting batches pass one
+    /// after the other with no wait.
     async fn turn(&self) {
         let _front = self
             .queue

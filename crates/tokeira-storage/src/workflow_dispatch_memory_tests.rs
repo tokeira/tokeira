@@ -54,10 +54,9 @@ impl Backend for InMemoryStore {
     async fn sticky_seed(&self, rows: &[(ShardId, WorkflowState)]) -> Result<()> {
         let mut store = self.inner.lock().await;
         for (home, state) in rows {
-            store.workflow_dispatch.insert(
-                state.run_key,
-                derive_workflow_dispatch(state, *home).unwrap(),
-            );
+            store
+                .workflow_dispatch
+                .insert(derive_workflow_dispatch(state, *home).unwrap());
         }
         Ok(())
     }
@@ -80,11 +79,7 @@ impl Backend for InMemoryStore {
 
     async fn seed_stale_row(&self, state: &WorkflowState) -> Result<()> {
         let row = derive_workflow_dispatch(state, ShardId(0)).unwrap();
-        self.inner
-            .lock()
-            .await
-            .workflow_dispatch
-            .insert(state.run_key, row);
+        self.inner.lock().await.workflow_dispatch.insert(row);
         Ok(())
     }
 }
@@ -180,7 +175,8 @@ async fn workflow_dispatch_digest_collision_advances_past_rejected_coordinates()
         fairness_weight: 1.0,
     });
     let mut collision = wanted.clone();
-    collision.next_state.run_key = RunKey::new();
+    let colliding = RunKey::new();
+    collision.next_state.run_key = colliding;
     collision.next_state.workflow_id.0 = "collision".into();
     collision.next_state.task_queue.0 = "different-queue".into();
     collision.next_state.priority.as_mut().unwrap().priority_key = 1;
@@ -195,22 +191,26 @@ async fn workflow_dispatch_digest_collision_advances_past_rejected_coordinates()
     super::projection_accumulator_tests::commit(&store, collision, false, WriteFence::Unfenced)
         .await
         .unwrap();
-    let state = store.inner.lock().await;
-    let page = workflow_dispatch_page_with_keys(
-        &state,
-        &range,
-        None,
-        std::num::NonZeroU32::new(1).unwrap(),
-        |_| range.lookup_keys(),
-    );
+    {
+        // Digests that collide in earnest can't be made, so the other queue's
+        // task is stored under the wanted queue's.
+        let mut state = store.inner.lock().await;
+        let row = state.workflow_dispatch.get(&colliding).unwrap().clone();
+        state.workflow_dispatch.remove(&colliding);
+        state
+            .workflow_dispatch
+            .insert_under(row, |_| range.lookup_keys());
+    }
+    let one = std::num::NonZeroU32::new(1).unwrap();
+    let page = store
+        .list_workflow_dispatch_page(&range, None, one)
+        .await
+        .unwrap();
     assert!(!range.matches(&page.candidates[0]));
-    let next = workflow_dispatch_page_with_keys(
-        &state,
-        &range,
-        page.last_examined,
-        std::num::NonZeroU32::new(1).unwrap(),
-        |_| range.lookup_keys(),
-    );
+    let next = store
+        .list_workflow_dispatch_page(&range, page.last_examined, one)
+        .await
+        .unwrap();
     assert!(range.matches(&next.candidates[0]));
 }
 
@@ -429,7 +429,7 @@ proptest::proptest! {
                 assert_eq!(store.row(key).await.unwrap().is_some(), !delete);
             }
             if loss == 0 {
-                assert_eq!(store.renew_bundle(home, "old".into(), epoch, "endpoint".into()).await.unwrap(), LeaseOutcome::Renewed { epoch });
+                assert_eq!(store.renew_bundle(home, "old".into(), epoch, "endpoint".into(), None).await.unwrap(), LeaseOutcome::Renewed { epoch });
             } else {
                 store.relinquish_bundle(home, "old".into(), epoch).await.unwrap();
                 if loss == 2 {

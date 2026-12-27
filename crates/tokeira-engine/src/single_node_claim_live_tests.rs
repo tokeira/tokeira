@@ -18,7 +18,7 @@ use tokeira_storage::dsql::{
 
 use super::{
     distributed_schema_live_tests::{Live, bindable, free_port},
-    node_claim::{ACQUIRE_WINDOW, CLAIM_NAME, Loss, NodeClaim, OWNER_PREFIX},
+    node_claim::{ACQUIRE_WINDOW, CLAIM_NAME, Loss, OWNER_PREFIX},
     *,
 };
 
@@ -33,40 +33,53 @@ async fn serves(addr: SocketAddr) -> bool {
     }
 }
 
-/// A started node and its claim.
+/// A started node, which holds the claim.
 struct Node {
     stack: ServerStack,
-    claim: NodeClaim,
+    storage: NodeStorage,
     grpc: u16,
 }
 
 impl Node {
     async fn start(live: &Live) -> Result<Self> {
         let grpc = free_port();
-        let (stack, _snapshot, claim) = live.start(grpc, free_port()).await?;
-        let claim = claim.ok_or_else(|| anyhow!("a node without a controller holds no claim"))?;
-        Ok(Self { stack, claim, grpc })
+        let (stack, _snapshot, storage) = live.start(grpc, free_port()).await?;
+        let storage = storage
+            .filter(|storage| storage.claim.is_some())
+            .ok_or_else(|| anyhow!("a node without a controller holds no claim"))?;
+        Ok(Self {
+            stack,
+            storage,
+            grpc,
+        })
     }
 
     fn addr(&self) -> SocketAddr {
         self.stack.1
     }
 
-    /// Stop as `tokeirad` does on SIGTERM: drain the server, cancel background
-    /// work, and release the claim.
+    /// Stop as `tokeirad` does on SIGTERM.
     async fn stop(self) -> Result<()> {
         let (server_task, _addr, shutdown_tx, background_cancel, _logs, _recorder) = self.stack;
-        let _ = shutdown_tx.send(());
-        server_task.await.context("the server task joins")??;
-        background_cancel.cancel();
-        self.claim.shut_down().await
+        let (served, stored) = node_stop::serve_until_stopped(
+            server_task,
+            shutdown_tx,
+            background_cancel,
+            Some(self.storage),
+            async { Ok("SIGTERM") },
+        )
+        .await;
+        served.and(stored)
     }
 
     /// Die without releasing anything: the claim's renewals stop and its gate
     /// admits nothing, then the server and background work stop.
     async fn crash(self) {
         let (server_task, _addr, shutdown_tx, background_cancel, _logs, _recorder) = self.stack;
-        self.claim.crash();
+        self.storage
+            .claim
+            .expect("a started node holds the claim")
+            .crash();
         background_cancel.cancel();
         let _ = shutdown_tx.send(());
         let _ = server_task.await;
@@ -212,9 +225,13 @@ async fn one_node_without_a_controller_serves_a_cluster() {
     .expect("the claim goes to another owner");
     let Node {
         stack: (server_task, _addr, _shutdown_tx, background_cancel, _logs, _recorder),
-        mut claim,
+        mut storage,
         grpc,
     } = b;
+    let claim = storage
+        .claim
+        .as_mut()
+        .expect("a started node holds the claim");
     let loss = tokio::time::timeout(StdDuration::from_secs(45), claim.lost())
         .await
         .expect("node B's next renewal finds another owner");
@@ -225,7 +242,7 @@ async fn one_node_without_a_controller_serves_a_cluster() {
         .expect("the server task joins")
         .expect("node B's server drains cleanly");
     background_cancel.cancel();
-    let error = claim
+    let error = storage
         .shut_down()
         .await
         .expect_err("node B returns an error for its lost claim");

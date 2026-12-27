@@ -718,7 +718,7 @@ async fn interleaving(fixture: &Fixture, writers: usize, event: LeaseEvent, orde
             LeaseEvent::Renew => {
                 let renewed = fixture
                     .repo()
-                    .renew_bundle(HOME, OLD_OWNER.to_owned(), epoch, ENDPOINT.to_owned())
+                    .renew_bundle(HOME, OLD_OWNER.to_owned(), epoch, ENDPOINT.to_owned(), None)
                     .await
                     .expect("the interleaving's step succeeds");
                 assert_eq!(renewed, LeaseOutcome::Renewed { epoch });

@@ -2,11 +2,13 @@
 //! drains on a fixed cadence.
 //!
 //! The engine's start admission (`load-driven-admission`) reads several
-//! latencies once a second — how late a runtime task runs after it is woken,
-//! how long a DSQL commit takes, how long a DSQL operation waits for a
-//! connection permit — and judges overload from each one's p99. The recorders
-//! live in different crates (`tokeira-storage`, `tokeira-runtime`), and both
-//! already depend on this one, so the histogram lives here.
+//! latencies once a second. It judges overload from the p99 of three: how long
+//! a run waits for an activation slot, how long a DSQL commit takes, and how
+//! long a commit or a read waits for a DSQL connection. A fourth, how long a
+//! task at the back of the runtime's queue waits for its turn, it only
+//! reports. The recorders live in different crates (`tokeira-storage`,
+//! `tokeira-runtime`), and both already depend on this one, so the histogram
+//! lives here.
 //!
 //! The metrics exporter's histograms cannot serve: they are write-only from
 //! the process's point of view. This one keeps its counts in process, and the
@@ -61,8 +63,14 @@ impl LatencyHistogram {
     /// once, not ordered against anything else. A sample recorded while a drain
     /// is under way lands in that drain or the next one.
     pub fn record(&self, duration: Duration) {
-        let micros = u64::try_from(duration.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX);
-        self.counts[bucket_index(micros)].fetch_add(1, Ordering::Relaxed);
+        self.counts[bucket_index(whole_micros(duration))].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one duration in `counts`, as [`record`](Self::record) would count
+    /// it in a histogram. For what a reader adds to the counts it drained.
+    pub fn count_into(counts: &mut [u64; LatencyHistogram::BUCKETS], duration: Duration) {
+        let count = &mut counts[bucket_index(whole_micros(duration))];
+        *count = count.saturating_add(1);
     }
 
     /// Move every count into `counts`, overwriting what it held, and zero this
@@ -97,6 +105,32 @@ impl LatencyHistogram {
         unreachable!("the cumulative count reaches the total by the last bucket")
     }
 
+    /// The upper bound of the bucket holding the second-longest sample, or
+    /// `None` for fewer than two samples.
+    ///
+    /// As with [`p99`](Self::p99), a value in the last bucket is reported as
+    /// that bucket's lower bound.
+    pub fn second_longest(counts: &[u64; LatencyHistogram::BUCKETS]) -> Option<Duration> {
+        let mut seen = 0u64;
+        for (index, &count) in counts.iter().enumerate().rev() {
+            seen = seen.saturating_add(count);
+            if seen >= 2 {
+                return Some(Duration::from_micros(bucket_upper_bound(index)));
+            }
+        }
+        None
+    }
+
+    /// The upper bound of the bucket `duration` falls in: the value
+    /// [`p99`](Self::p99) answers for a sample of that length.
+    ///
+    /// A threshold taken to its bucket's end never lies below a value reported
+    /// from its own bucket, so a reported value above such a threshold means
+    /// that the true value is above it too.
+    pub fn bucket_end(duration: Duration) -> Duration {
+        Duration::from_micros(bucket_upper_bound(bucket_index(whole_micros(duration))))
+    }
+
     /// The number of samples in drained `counts`.
     pub fn samples(counts: &[u64; LatencyHistogram::BUCKETS]) -> u64 {
         counts
@@ -123,6 +157,12 @@ impl std::fmt::Debug for LatencyHistogram {
             .field("pending_samples", &pending)
             .finish()
     }
+}
+
+/// Whole microseconds, rounded up, so a reported value is never below the true
+/// one.
+fn whole_micros(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos().div_ceil(1_000)).unwrap_or(u64::MAX)
 }
 
 fn bucket_index(micros: u64) -> usize {
@@ -222,6 +262,43 @@ mod tests {
             LatencyHistogram::p99(&drained(&histogram)),
             Some(Duration::from_micros(LAST_BUCKET_FROM_MICROS))
         );
+    }
+
+    #[test]
+    fn the_second_longest_needs_two_samples() {
+        let mut counts = [0; LatencyHistogram::BUCKETS];
+        assert_eq!(LatencyHistogram::second_longest(&counts), None);
+        LatencyHistogram::count_into(&mut counts, Duration::from_secs(9));
+        assert_eq!(LatencyHistogram::second_longest(&counts), None);
+        LatencyHistogram::count_into(&mut counts, Duration::from_micros(5));
+        assert_eq!(
+            LatencyHistogram::second_longest(&counts),
+            Some(Duration::from_micros(5))
+        );
+        LatencyHistogram::count_into(&mut counts, Duration::from_secs(9));
+        assert_eq!(
+            LatencyHistogram::second_longest(&counts),
+            Some(LatencyHistogram::bucket_end(Duration::from_secs(9)))
+        );
+    }
+
+    #[test]
+    fn a_bucket_ends_where_a_sample_of_that_length_is_reported() {
+        for duration in [
+            Duration::ZERO,
+            Duration::from_micros(7),
+            Duration::from_millis(25),
+            Duration::from_millis(300),
+            Duration::from_millis(1_500),
+            Duration::from_secs(80),
+        ] {
+            let histogram = LatencyHistogram::new();
+            histogram.record(duration);
+            assert_eq!(
+                LatencyHistogram::p99(&drained(&histogram)),
+                Some(LatencyHistogram::bucket_end(duration))
+            );
+        }
     }
 
     proptest! {

@@ -147,9 +147,7 @@ impl InMemoryStore {
                 .get(&token.target_run)
                 .ok_or(RecoveryError::InvalidPreparation("published run is absent"))?
                 .clone();
-            return Ok(PublicationResult::AlreadyPublished {
-                new_run: Box::new(new_run),
-            });
+            return Ok(PublicationResult::AlreadyPublished { new_run });
         }
         if record.phase != PreparationPhase::Ready {
             return Err(RecoveryError::InvalidPreparation("preparation is not ready").into());

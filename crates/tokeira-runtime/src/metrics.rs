@@ -248,17 +248,21 @@ pub const OUTBOUND_ATTEMPTS_TOTAL: &str = "tokeira_runtime_outbound_attempts_tot
 pub const OUTBOUND_CIRCUIT_BREAKER_BLOCKED_TOTAL: &str =
     "tokeira_runtime_outbound_circuit_breaker_blocked_total";
 
-/// Each start-admission load signal's value, labelled by `signal`: seconds for a
-/// latency signal, a ratio for `commit_failures`. NaN while the signal has too
-/// few samples in its window to measure, so a dashboard shows a gap rather than
-/// the last measured value.
+/// Each start-admission signal's value, labelled by `signal`: seconds for a
+/// latency, a ratio for `commit_failures`. NaN while the signal has too few
+/// samples in its window to measure, so a dashboard shows a gap rather than the
+/// last measured value.
 pub const ADMISSION_SIGNAL_VALUE: &str = "tokeira_runtime_admission_signal_value";
-/// Each start-admission load signal's target, labelled by `signal`, in the
-/// value's unit.
+/// Each start-admission signal's target, labelled by `signal`, in the value's
+/// unit. `scheduling_delay` has none: it is reported and decides nothing.
 pub const ADMISSION_SIGNAL_TARGET: &str = "tokeira_runtime_admission_signal_target";
 /// The start limit in new-run starts a second; 0 while it is open.
 pub const ADMISSION_START_LIMIT: &str = "tokeira_runtime_admission_start_limit";
-/// One per tick, labelled by `decision`: open, set, cut, hold, raise or reopen.
+/// 1 while the engine is overloaded, with or without a start limit; otherwise
+/// 0. At 1 with the limit at 0, work other than starts overloads the engine.
+pub const ADMISSION_OVERLOADED: &str = "tokeira_runtime_admission_engine_overloaded";
+/// One per tick, labelled by `decision`: open, confirm, few_starts, set, cut,
+/// hold, raise or reopen.
 pub const ADMISSION_DECISIONS_TOTAL: &str = "tokeira_runtime_admission_decisions_total";
 /// New-run starts refused for load, labelled by `call`.
 pub const ADMISSION_STARTS_REFUSED_TOTAL: &str = "tokeira_runtime_admission_starts_refused_total";
@@ -266,13 +270,19 @@ pub const ADMISSION_STARTS_REFUSED_TOTAL: &str = "tokeira_runtime_admission_star
 pub const ADMISSION_STARTS_WOULD_REFUSE_TOTAL: &str =
     "tokeira_runtime_admission_starts_would_refuse_total";
 
-pub(crate) fn set_admission_signal(signal: &'static str, value: Option<f64>, target: f64) {
+pub(crate) fn set_admission_signal(signal: &'static str, value: Option<f64>, target: Option<f64>) {
     gauge!(ADMISSION_SIGNAL_VALUE, "signal" => signal).set(value.unwrap_or(f64::NAN));
-    gauge!(ADMISSION_SIGNAL_TARGET, "signal" => signal).set(target);
+    if let Some(target) = target {
+        gauge!(ADMISSION_SIGNAL_TARGET, "signal" => signal).set(target);
+    }
 }
 
 pub(crate) fn set_admission_start_limit(limit: Option<f64>) {
     gauge!(ADMISSION_START_LIMIT).set(limit.unwrap_or(0.0));
+}
+
+pub(crate) fn set_admission_overloaded(overloaded: bool) {
+    gauge!(ADMISSION_OVERLOADED).set(f64::from(u8::from(overloaded)));
 }
 
 pub(crate) fn record_admission_decision(decision: crate::admission::Decision) {
@@ -291,6 +301,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ADMISSION_SIGNAL_VALUE, MetricType::Gauge),
     (ADMISSION_SIGNAL_TARGET, MetricType::Gauge),
     (ADMISSION_START_LIMIT, MetricType::Gauge),
+    (ADMISSION_OVERLOADED, MetricType::Gauge),
     (ADMISSION_DECISIONS_TOTAL, MetricType::Counter),
     (ADMISSION_STARTS_REFUSED_TOTAL, MetricType::Counter),
     (ADMISSION_STARTS_WOULD_REFUSE_TOTAL, MetricType::Counter),

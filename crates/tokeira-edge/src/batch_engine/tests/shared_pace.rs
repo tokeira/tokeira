@@ -1,6 +1,9 @@
-//! The pace that a node's batches share while the node's start limit is set.
+//! The pace that a node's batches share while the node is overloaded.
 
-use tokeira_runtime::StartLimit;
+use tokeira_runtime::{
+    StartLimit,
+    admission::{Decision, SignalReading},
+};
 
 use super::*;
 
@@ -50,6 +53,31 @@ async fn batches_share_one_pace_until_the_node_recovers() {
     }
     assert_eq!(in_the_second(&one, began, 4), 50);
     assert_eq!(in_the_second(&two, began, 4), 50);
+}
+
+/// Batches can overload a node on which no client starts anything. No start limit
+/// is set there, and they share one pace all the same.
+#[tokio::test(start_paused = true)]
+async fn batches_that_overload_a_node_without_starts_share_one_pace() {
+    let limit = Arc::new(StartLimit::new(true));
+    let slow_commits = [SignalReading {
+        signal: "commit_time",
+        value: Some(2.0),
+        target: Some(1.5),
+    }];
+    for _ in 0..5 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_ne!(limit.tick(&slow_commits), Decision::Set);
+    }
+    assert_eq!(limit.limit(), None);
+    let node = Arc::new(NodePace::new(Some(limit)));
+    let ((first, _a), (second, _b)) = (batch_on(&node), batch_on(&node));
+    let began = Instant::now();
+    tokio::join!(
+        send(first, 100, Duration::ZERO, Observed::default()),
+        send(second, 100, Duration::ZERO, Observed::default()),
+    );
+    assert_eq!(began.elapsed().as_millis().div_ceil(1000), 4);
 }
 
 /// A batch alone on its node has the same pace either way.

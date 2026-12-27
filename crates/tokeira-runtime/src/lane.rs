@@ -64,8 +64,12 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
 
+mod activation_waits;
 mod run_queues;
 
+pub use activation_waits::ActivationWaits;
+#[cfg(test)]
+pub(crate) use activation_waits::WaitingRun;
 pub(crate) use run_queues::LaneRefusal;
 use run_queues::{LANE_BUDGET, RunQueues};
 
@@ -330,6 +334,9 @@ struct LaneShared {
     state: Mutex<LaneState>,
     schedule_watchers: crate::schedule::ScheduleWatchers,
     shard_owner: Arc<RwLock<ShardOwner>>,
+    /// Where this lane records how long its runs waited for a slot, shared by
+    /// every lane whose activations use the same slots.
+    activation_waits: Arc<ActivationWaits>,
 }
 
 struct LaneState {
@@ -347,12 +354,15 @@ impl std::fmt::Debug for LaneShared {
 }
 
 impl LaneShared {
+    /// A lane's state, with its waiting runs counted in `activation_waits` for
+    /// as long as the state lives.
     fn new(
         config: &LaneConfig,
         shard_owner: Arc<RwLock<ShardOwner>>,
         schedule_watchers: crate::schedule::ScheduleWatchers,
-    ) -> Self {
-        Self {
+        activation_waits: Arc<ActivationWaits>,
+    ) -> Arc<Self> {
+        let shared = Arc::new(Self {
             schedule_watchers,
             state: Mutex::new(LaneState {
                 queues: RunQueues::new(LANE_BUDGET),
@@ -360,7 +370,22 @@ impl LaneShared {
                 closed: false,
             }),
             shard_owner,
-        }
+            activation_waits,
+        });
+        shared.activation_waits.watch(&shared);
+        shared
+    }
+
+    /// Hand the first ready run to an activation that has its slot, and record
+    /// how long the run waited for it. Answers the run, and the lane's queued
+    /// commands and activations in flight.
+    fn start_next(&self) -> Option<(RunKey, usize, usize)> {
+        let mut state = self.lock();
+        let (run_key, ready_since) = state.queues.pop_ready()?;
+        // Under the lock, so that start admission, which looks at the ready
+        // order before it drains what was recorded, never misses this run.
+        self.activation_waits.record(ready_since.elapsed());
+        Some((run_key, state.queues.queued(), state.queues.active()))
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, LaneState> {
@@ -411,7 +436,9 @@ impl SubmitReservation {
             drop(item);
             return;
         }
-        let became_ready = state.queues.enqueue(self.run_key, item);
+        let became_ready = state
+            .queues
+            .enqueue(self.run_key, item, tokio::time::Instant::now());
         drop(state);
         if became_ready {
             // Capacity one is enough: a pending wake already makes the
@@ -1345,6 +1372,8 @@ where
         config,
         clock,
         slots,
+        // No runtime reads the waits of a lane spawned on its own.
+        Arc::default(),
         None,
         Arc::new(tokeira_types::RandomIdentities),
     )
@@ -1369,6 +1398,7 @@ pub(crate) fn spawn_lane_owned<K, R, P>(
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     slots: Arc<Semaphore>,
+    activation_waits: Arc<ActivationWaits>,
     shutdown: Option<crate::RuntimeShutdownHandle>,
     identities: Arc<dyn tokeira_types::IdentitySource>,
 ) -> LaneHandle
@@ -1381,11 +1411,12 @@ where
     // wake covers any number of runs that became ready since the last look.
     let (wake, wake_rx) = mpsc::channel::<()>(1);
     let max_occ_retries = config.max_occ_retries;
-    let shared = Arc::new(LaneShared::new(
+    let shared = LaneShared::new(
         &config,
         shard_owner.clone(),
         schedule_watchers,
-    ));
+        activation_waits,
+    );
     let context = Arc::new(LaneContext {
         lane_id,
         kernel,
@@ -1472,7 +1503,7 @@ async fn dispatch<K, R, P>(
                 let run_key = running.remove(&id).expect("every activation task is tracked");
                 let (depth, active) = {
                     let mut state = context.shared.lock();
-                    state.queues.finish(run_key);
+                    state.queues.finish(run_key, tokio::time::Instant::now());
                     (state.queues.queued(), state.queues.active())
                 };
                 // The slot is held until the run is handed back, so it counts
@@ -1486,13 +1517,7 @@ async fn dispatch<K, R, P>(
                 // Only this task pops the ready order, so the run seen ready
                 // above is still there; `None` is only a defensive path that
                 // gives the slot straight back.
-                let Some((run_key, depth, active)) = ({
-                    let mut state = context.shared.lock();
-                    state
-                        .queues
-                        .pop_ready()
-                        .map(|run_key| (run_key, state.queues.queued(), state.queues.active()))
-                }) else {
+                let Some((run_key, depth, active)) = context.shared.start_next() else {
                     continue;
                 };
                 let future = activate(context.clone(), run_key, slot);
@@ -1712,7 +1737,13 @@ where
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
 {
-    let shared = LaneShared::new(config, shard_owner.clone(), Default::default());
+    let shared = LaneShared::new(
+        config,
+        shard_owner.clone(),
+        Default::default(),
+        Arc::default(),
+    );
+    let now = tokio::time::Instant::now();
     {
         let mut state = shared.lock();
         let mut message = Some(first_message);
@@ -1721,10 +1752,12 @@ where
                 .queues
                 .try_reserve(next.run_key)
                 .expect("the test lane has room");
-            state.queues.enqueue(next.run_key, LaneItem::Command(next));
+            state
+                .queues
+                .enqueue(next.run_key, LaneItem::Command(next), now);
         }
     }
-    let run_key = shared
+    let (run_key, _) = shared
         .lock()
         .queues
         .pop_ready()
@@ -1749,8 +1782,8 @@ where
     ))
     .await;
     let mut state = shared.lock();
-    state.queues.finish(run_key);
-    let next = state.queues.pop_ready()?;
+    state.queues.finish(run_key, now);
+    let (next, _) = state.queues.pop_ready()?;
     match state.queues.take_next(next)? {
         LaneItem::Command(message) => Some(message),
         LaneItem::OutboundMetadata(_) | LaneItem::SystemObservation(_) => None,
@@ -4932,6 +4965,7 @@ mod tests {
             _owner: String,
             _epoch: ShardEpoch,
             _node_endpoint: String,
+            _deadline: Option<tokio::time::Instant>,
         ) -> Result<LeaseOutcome> {
             Ok(LeaseOutcome::Renewed {
                 epoch: ShardEpoch::ZERO,
@@ -5737,11 +5771,12 @@ mod tests {
         LaneHandle {
             lane_id: 0,
             max_occ_retries: LaneConfig::default().max_occ_retries,
-            shared: Arc::new(LaneShared::new(
+            shared: LaneShared::new(
                 &LaneConfig::default(),
                 test_shard_owner(),
                 Default::default(),
-            )),
+                Arc::default(),
+            ),
             wake,
             identity_requests: Arc::default(),
             identities: Arc::new(tokeira_types::RandomIdentities),

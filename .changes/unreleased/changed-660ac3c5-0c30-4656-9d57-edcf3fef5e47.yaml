@@ -1,5 +1,0 @@
-kind: changed
-body: A one-time versioning override routes a workflow to its target until a task completes there. It also releases a pin to that same version.
-time: 2026-12-14T12:21:32+00:00
-custom:
-    Slice: 660ac3c5-0c30-4656-9d57-edcf3fef5e47

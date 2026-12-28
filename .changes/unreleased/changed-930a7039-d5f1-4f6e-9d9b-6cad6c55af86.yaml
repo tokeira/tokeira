@@ -1,5 +1,0 @@
-kind: changed
-body: A server without a controller recovers ten shards at a time, and tries a failed one again. Each answers as soon as it is recovered, which takes longer with more open runs.
-time: 2026-12-24T00:00:00Z
-custom:
-    Slice: 930a7039-d5f1-4f6e-9d9b-6cad6c55af86

@@ -1,5 +1,0 @@
-kind: fixed
-body: A parent workflow now gets the result of a child that was reset, and a child's start event names its first run. The parent waited forever before.
-time: 2026-12-26T18:52:08+00:00
-custom:
-    Slice: ef5094a6-0ec1-45f3-9317-d317bd935507

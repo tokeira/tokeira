@@ -1,5 +1,0 @@
-kind: fixed
-body: A strong DescribeNamespace read returns DATA_LOSS for a damaged namespace document, as in Temporal v1.32.0.
-time: 2026-12-26T17:56:58+00:00
-custom:
-    Slice: 93ffecce-24a3-4a26-a731-0a8533f42c9b

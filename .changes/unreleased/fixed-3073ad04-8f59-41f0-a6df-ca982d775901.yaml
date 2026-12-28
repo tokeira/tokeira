@@ -1,5 +1,0 @@
-kind: fixed
-body: Waiting queries follow a workflow’s auto-upgrade to the new worker version while pinned workflows keep their version.
-time: 2026-12-26T20:29:52+00:00
-custom:
-    Slice: 3073ad04-8f59-41f0-a6df-ca982d775901

@@ -1,5 +1,0 @@
-kind: fixed
-body: The placement controller no longer stalls when another controller advances the routing generation first.
-time: 2026-12-10T00:00:00+00:00
-custom:
-    Slice: 8d8c32d5-3f06-46a2-8684-060b4e396659

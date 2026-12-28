@@ -1,5 +1,0 @@
-kind: fixed
-body: A retry, cron or continue-as-new run now names itself as its original run, as in Temporal. SDKs showed the first run of the chain there.
-time: 2026-12-26T18:52:07+00:00
-custom:
-    Slice: 2347e6b9-20d6-4257-9ca5-c4e6a39af16e

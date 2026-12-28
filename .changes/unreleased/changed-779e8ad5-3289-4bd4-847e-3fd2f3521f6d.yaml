@@ -1,5 +1,0 @@
-kind: changed
-body: During an upgrade from 0.9.1, worker deployment version calls that bring payload metadata which isn't UTF-8 text answer UNAVAILABLE until it finishes.
-time: 2026-12-24T11:20:00+00:00
-custom:
-    Slice: 779e8ad5-3289-4bd4-847e-3fd2f3521f6d

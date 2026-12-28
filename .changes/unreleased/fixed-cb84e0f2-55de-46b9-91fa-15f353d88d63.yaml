@@ -1,5 +1,0 @@
-kind: fixed
-body: A workflow that was reset no longer takes a child that an earlier run of its chain left behind for its own.
-time: 2026-12-26T19:11:27+00:00
-custom:
-    Slice: cb84e0f2-55de-46b9-91fa-15f353d88d63

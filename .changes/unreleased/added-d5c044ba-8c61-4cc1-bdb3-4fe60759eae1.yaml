@@ -1,5 +1,0 @@
-kind: added
-body: During an upgrade, signals, cancels, child starts and child results that waited for a shard are usually tried again within five seconds of its move.
-time: 2026-12-24T18:35:54+00:00
-custom:
-    Slice: d5c044ba-8c61-4cc1-bdb3-4fe60759eae1

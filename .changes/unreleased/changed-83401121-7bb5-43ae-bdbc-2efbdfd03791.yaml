@@ -1,5 +1,0 @@
-kind: changed
-body: During an upgrade, 0.9.1 nodes can read every workflow that this release writes. They leave out what 0.9.1 doesn't know, and new nodes show all of it.
-time: 2026-12-10T02:10:00+00:00
-custom:
-    Slice: 83401121-7bb5-43ae-bdbc-2efbdfd03791

@@ -1,5 +1,0 @@
-kind: fixed
-body: Workflow writes retry an Aurora DSQL conflict on any statement, such as one after a schema change, and no longer answer the client with INTERNAL.
-time: 2026-12-23T16:44:03+00:00
-custom:
-    Slice: fe499261-666d-44a8-96be-d74304d67442

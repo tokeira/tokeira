@@ -1,5 +1,0 @@
-kind: fixed
-body: A retry, cron or continue-as-new run that follows a child reset on 0.9.1 now names the first run of its chain, as in Temporal.
-time: 2026-12-26T19:52:30+00:00
-custom:
-    Slice: 12219832-47fb-4dc7-840a-3ee065cebd9f

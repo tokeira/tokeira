@@ -1,5 +1,0 @@
-kind: added
-body: A node's readiness answer shows when 0.9.1 can no longer start on the store. Going back then takes a backup made before that, and what was written after the backup is lost.
-time: 2026-12-22T21:15:55+00:00
-custom:
-    Slice: 4d87ce04-f78b-4343-8238-248b71596bd3

@@ -1,5 +1,0 @@
-kind: fixed
-body: An update that is sent again after its workflow's shard moved no longer waits without end if the workflow task that carries it was lost in the move.
-time: 2026-12-25T12:40:00+00:00
-custom:
-    Slice: 3b0d6a52-94c7-4e1f-8a6d-5f27c19be804

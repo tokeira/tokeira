@@ -1,5 +1,0 @@
-kind: fixed
-body: A node gives up a lease call that the database never answers and asks again, so one lost connection no longer leaves a shard without an owner.
-time: 2026-12-23T00:00:00+00:00
-custom:
-    Slice: 515b2869-5a40-4301-9d68-9ab8f017fad5

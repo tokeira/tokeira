@@ -1,5 +1,0 @@
-kind: changed
-body: A failed embedded start on DSQL has its own error if a later release writes to the store while it starts or waits, or if the store belongs to another cluster.
-time: 2026-12-25T17:20:00+00:00
-custom:
-    Slice: 1f79c6bb-d3ea-44aa-9c9a-0e7dc3c5fe9a

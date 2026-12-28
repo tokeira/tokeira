@@ -1,5 +1,0 @@
-kind: fixed
-body: A server stopped while it starts ends cleanly and frees its cluster, so the next one doesn't wait minutes. A claim it has just taken over from a crashed server still expires.
-time: 2026-12-23T14:09:24+00:00
-custom:
-    Slice: 4882d472-0ff2-461b-9944-3fcde3d59264

@@ -1,5 +1,0 @@
-kind: fixed
-body: Queries that ask to reject a closed workflow return its status even when no worker has started the first workflow task.
-time: 2026-12-26T20:19:16+00:00
-custom:
-    Slice: 683377e8-9cc7-44c9-a006-d97a66a2b2c2

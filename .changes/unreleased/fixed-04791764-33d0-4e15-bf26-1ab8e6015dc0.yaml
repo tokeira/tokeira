@@ -1,5 +1,0 @@
-kind: fixed
-body: Schedules with jitter no longer lose starts. Before, a start whose jitter moved it beyond the next check, a second later, never ran.
-time: 2026-12-18T01:05:25+00:00
-custom:
-    Slice: 04791764-33d0-4e15-bf26-1ab8e6015dc0

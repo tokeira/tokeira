@@ -1,5 +1,0 @@
-kind: changed
-body: A child start keeps the versioning override of its command. A drained version goes back to draining by default when a workflow is started or moved with an override to it.
-time: 2026-12-14T15:09:38+00:00
-custom:
-    Slice: 5440cee1-99e6-4fd7-9ed3-75076acc696f

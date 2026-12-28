@@ -1,5 +1,0 @@
-kind: changed
-body: Nodes learn at once when a shard moves to another node.
-time: 2026-12-23T18:53:41+00:00
-custom:
-    Slice: 74f5129e-f102-4d38-aa7a-8c053174d738

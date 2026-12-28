@@ -1,5 +1,0 @@
-kind: fixed
-body: A poll for a standalone activity's outcome waits up to 29 seconds instead of 19, ends a second before the caller's deadline, and leaves the run ID out of an empty answer.
-time: 2026-12-26T18:48:00+00:00
-custom:
-    Slice: 94f265f4-5254-488b-b3b5-44b149710f20

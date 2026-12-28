@@ -1,5 +1,0 @@
-kind: fixed
-body: A write that loses every retry to other writes, or to a schema change, answers UNAVAILABLE instead of INTERNAL, so SDKs send the call again.
-time: 2026-12-24T12:34:35+00:00
-custom:
-    Slice: 87cc9791-8038-4367-830a-764b5bf3b700

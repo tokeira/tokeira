@@ -1,5 +1,0 @@
-kind: fixed
-body: Dropping an engine, or no longer waiting for its shutdown, now also calls off a snapshot that is being written. Before, a slow disk could later put it over a newer one.
-time: 2026-12-24T22:52:19+00:00
-custom:
-    Slice: 880549d0-1b12-4ed6-90e3-4bd389f334b6

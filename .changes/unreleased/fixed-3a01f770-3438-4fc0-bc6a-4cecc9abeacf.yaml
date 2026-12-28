@@ -1,5 +1,0 @@
-kind: fixed
-body: A shard with a long backlog of signals, child starts or results to deliver no longer makes its server read the same rows again and again.
-time: 2026-12-27T15:30:00+00:00
-custom:
-    Slice: 3a01f770-3438-4fc0-bc6a-4cecc9abeacf

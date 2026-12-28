@@ -1,5 +1,0 @@
-kind: fixed
-body: A damaged workflow run no longer fails calls that describe or list worker deployments or query pinned workflows. Until it is repaired, a draining version stays so.
-time: 2026-12-26T20:00:38+00:00
-custom:
-    Slice: 55aeeb4e-8929-49d0-ab48-811cb7ca0210

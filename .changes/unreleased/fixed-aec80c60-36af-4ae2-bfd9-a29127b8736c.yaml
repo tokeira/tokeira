@@ -1,5 +1,0 @@
-kind: fixed
-body: The ID of a standalone activity can be used again as soon as the activity has closed. Until now it stayed taken while a completion callback was still to be delivered.
-time: 2026-12-26T16:21:02+00:00
-custom:
-    Slice: aec80c60-36af-4ae2-bfd9-a29127b8736c

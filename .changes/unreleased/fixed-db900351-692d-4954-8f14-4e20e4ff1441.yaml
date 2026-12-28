@@ -1,5 +1,0 @@
-kind: fixed
-body: Without a maximum, an initial retry interval of about three years or more gets v1.32.0's default maximum in a standalone activity, and a schedule's start fails if that is invalid.
-time: 2026-12-26T20:30:00+00:00
-custom:
-    Slice: db900351-692d-4954-8f14-4e20e4ff1441

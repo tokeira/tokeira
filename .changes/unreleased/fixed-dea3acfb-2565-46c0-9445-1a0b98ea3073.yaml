@@ -1,5 +1,0 @@
-kind: fixed
-body: When a ramp ends or moves to another version, a workflow whose first task on the ramp's version failed follows its task queue's routing again.
-time: 2026-12-24T11:59:10+00:00
-custom:
-    Slice: dea3acfb-2565-46c0-9445-1a0b98ea3073

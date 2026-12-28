@@ -1,5 +1,0 @@
-kind: changed
-body: A namespace holds at most 100 worker deployments, as in v1.32.0. A new one beyond that is refused, also when several are created at the same time.
-time: 2026-12-15T17:00:16+00:00
-custom:
-    Slice: 66cfc04b-12a4-4641-b04e-bb702b2730b3

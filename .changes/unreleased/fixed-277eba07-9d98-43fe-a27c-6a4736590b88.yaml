@@ -1,5 +1,0 @@
-kind: fixed
-body: A direct query returns NotFound for a deleted run or Unavailable for damaged state or history as soon as the server reads it. A worker that claims it gets an empty poll.
-time: 2026-12-27T10:51:07+00:00
-custom:
-    Slice: 277eba07-9d98-43fe-a27c-6a4736590b88

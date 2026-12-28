@@ -1,5 +1,0 @@
-kind: added
-body: A server with runtime.successor prepares while the old one serves. It checks the claims every 250 ms when the store answers promptly and waits up to 5 seconds per check.
-time: 2026-12-24T18:54:00+00:00
-custom:
-    Slice: 01278250-0d5b-46d8-8fae-c22f43e9d600

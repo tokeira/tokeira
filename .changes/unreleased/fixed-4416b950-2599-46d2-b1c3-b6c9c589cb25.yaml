@@ -1,5 +1,0 @@
-kind: fixed
-body: A workflow run that times out is no longer retried if its policy excludes `TemporalTimeout:StartToClose`, and its last event says why no retry follows.
-time: 2026-12-26T18:01:10+00:00
-custom:
-    Slice: 4416b950-2599-46d2-b1c3-b6c9c589cb25

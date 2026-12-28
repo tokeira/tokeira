@@ -1,5 +1,0 @@
-kind: fixed
-body: If 0.9.1 reset a child and its new run is still stored, the parent now gets the result and its close policy applies. Describe shows the first run of children that 0.9.1 started.
-time: 2026-12-26T19:52:31+00:00
-custom:
-    Slice: 128b5005-525d-4774-9423-5de599ac9c59

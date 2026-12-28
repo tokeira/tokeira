@@ -1,5 +1,0 @@
-kind: fixed
-body: A node under a placement controller goes on sending heartbeats and serving while it takes shards, and one failed take no longer ends its controller stream.
-time: 2026-12-22T13:30:00.000000+00:00
-custom:
-    Slice: 12348830-28fe-4861-a425-8f265f2f929e

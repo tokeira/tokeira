@@ -1,5 +1,0 @@
-kind: changed
-body: Namespace changes stay readable to 0.9.1 nodes during an upgrade, so those nodes can still start and refresh their namespaces.
-time: 2026-12-22T22:41:00+00:00
-custom:
-    Slice: 76cc1f2e-9f0e-46fe-989a-54d35b3fcc40

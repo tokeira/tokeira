@@ -1,5 +1,0 @@
-kind: fixed
-body: Workers returning after an outage skip queries whose callers timed out or disconnected while waiting.
-time: 2026-12-26T20:26:27+00:00
-custom:
-    Slice: 6d17e908-91e0-463c-922a-8438074c0680

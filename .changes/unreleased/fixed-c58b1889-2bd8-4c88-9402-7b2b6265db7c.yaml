@@ -1,5 +1,0 @@
-kind: fixed
-body: A run that follows by continue-as-new, retry or cron no longer shows the summary and details that were set for the start of an earlier run.
-time: 2026-12-24T10:45:00+00:00
-custom:
-    Slice: c58b1889-2bd8-4c88-9402-7b2b6265db7c

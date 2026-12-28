@@ -1,5 +1,0 @@
-kind: fixed
-body: From 0.10.0 on, standalone activities are kept apart by namespace.
-time: 2026-12-23T12:00:00+00:00
-custom:
-    Slice: 89ea4b01-4b72-468d-af59-2e67a6c1cd3b

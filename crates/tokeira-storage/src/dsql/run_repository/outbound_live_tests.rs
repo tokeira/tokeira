@@ -7,82 +7,14 @@ use crate::{
     DefinitiveOutcome, DeliveryGuard, ExecutionHomeFence, IntentKind, IntentRetirement,
     PublicationResult, RecoveryError, RunPreparation, ScanBound,
     bulk_write_tests::{Backend, OwnedRows},
-    dsql::value_parts,
+    dsql::{schema_state_for_tests::fixture_statement, value_parts},
     memory::projection_accumulator_tests::{applied, fresh_transition},
-    outbound_upgrade::{
-        OUTBOUND_UPGRADE, OutboundPreparationError, OutboundUpgradeProgress,
-        apply_outbound_recovery, classify, plan_outbound_recovery,
-    },
 };
 use tokeira_kernel::{
     BasicKernel, Command, CurrentRunSeen, HistoryEventKind, Kernel, OperationKind,
     PendingExternalSignal, TerminateRequest,
 };
 use tokeira_types::{Payload, Payloads, RequestContext};
-
-#[tokio::test]
-#[ignore = "requires an empty disposable Aurora DSQL database before any other preparations"]
-async fn outbound_live_concurrent_empty_database_preparation() -> Result<()> {
-    race_empty_database_preparation(pause_point::PauseKey::AfterOutboundMarkerInsert).await
-}
-
-#[tokio::test]
-#[ignore = "requires an empty disposable Aurora DSQL database before any other preparations"]
-async fn outbound_live_marker_committed_before_insert() -> Result<()> {
-    race_empty_database_preparation(pause_point::PauseKey::BeforeOutboundMarkerInsert).await
-}
-
-async fn race_empty_database_preparation(pause: pause_point::PauseKey) -> Result<()> {
-    let fixture = Fixture::connect()
-        .await?
-        .context("requires a disposable database")?;
-    let first = fixture.store.run_repository();
-    let second = DsqlRunRepository::new(
-        fixture.store.connection_director_arc(),
-        first.shard_count,
-        first.projection_partition_count,
-        CurrentExecutionConflictPolicy::Reject,
-        first.lease_duration,
-    )?;
-    assert!(first.outbound_upgrade_status().await?.progress.is_none());
-    let (reached, resume) = pause_point::arm(pause);
-    let preparation = first.ensure_outbound_prepared();
-    tokio::pin!(preparation);
-    tokio::select! {
-        result = &mut preparation => bail!("expected to pause at {pause:?}, got {result:?}"),
-        signal = reached => signal?,
-    }
-    second.ensure_outbound_prepared().await?;
-    assert!(second.outbound_ready());
-    assert!(!first.outbound_ready());
-    drop(resume);
-    preparation.await?;
-    assert!(first.outbound_ready());
-    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM outbound_recovery_upgrade")
-        .fetch_one(&fixture.pool)
-        .await?;
-    assert_eq!(count, 1);
-    let marker = first
-        .outbound_upgrade_status()
-        .await?
-        .progress
-        .context("both starters became ready without the outbound marker")?;
-    assert!(marker.complete);
-    assert_eq!(marker.revision, 1);
-    // Both schedules need an absent marker on the same disposable database.
-    // Remove only the completed marker this test observed after the race.
-    let deleted = sqlx::query(
-        "DELETE FROM outbound_recovery_upgrade WHERE name = $1 AND revision = 1 AND phase = 1 AND progress_data = $2",
-    )
-    .bind(OUTBOUND_UPGRADE)
-    .bind(postcard::to_allocvec(&marker)?)
-    .execute(&fixture.pool)
-    .await?;
-    assert_eq!(deleted.rows_affected(), 1);
-    fixture.store.shutdown().await?;
-    fixture.pool.close().await;
-    Ok(())
-}
 
 fn close(state: &WorkflowState) -> Transition {
     BasicKernel
@@ -831,249 +763,156 @@ async fn outbound_live_reset_conflict_preserves_all_participants() -> Result<()>
     Ok(())
 }
 
+/// What is wrong with a run, its row's state and part count, and its page if that is
+/// stored anew.
+type UnreadableRow<'a> = (&'static str, &'a [u8], Option<i32>, Option<&'a [u8]>);
+
 #[tokio::test]
-async fn outbound_live_interrupted_large_legacy_cutover() -> Result<()> {
+async fn outbound_live_recovery_pages_past_an_unreadable_run() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let repo = fixture.store.run_repository();
+    let first = RunKey::new().0.as_u128() & !1;
+    let mut runs = Vec::new();
+    for id in [first, first + 1] {
+        let key = RunKey(Uuid::from_u128(id));
+        let start = fresh_transition(key);
+        runs.push(applied(
+            repo.commit_transition_for_bundle(key, ShardId(0), start, WriteFence::Unfenced)
+                .await?,
+        ));
+        fixture_statement(&fixture.pool, async |db| {
+            sqlx::query("UPDATE workflow_hot SET recovery_needed = true WHERE run_key = $1")
+                .bind(key.0)
+                .execute(db)
+                .await
+        })
+        .await?;
+    }
+    let before = RecoveryCursor {
+        phase: RecoveryPhase::Flagged,
+        after: Some(RunKey(Uuid::from_u128(first - 1))),
+    };
+    let replace = async |bytes: &[u8], parts: Option<i32>| {
+        fixture_statement(&fixture.pool, async |db| {
+            sqlx::query(
+                "UPDATE workflow_hot SET state_data = $2, state_parts = $3 WHERE run_key = $1",
+            )
+            .bind(runs[0].run_key.0)
+            .bind(bytes)
+            .bind(parts)
+            .execute(db)
+            .await
+        })
+        .await
+    };
+    // The one page of a run that 0.9.1 converted.
+    let state = codec::encode_workflow_state(&runs[0])?;
+    let pointer = outbound_upgrade_parts::StatePointer::new(&state)?;
+    let store_page = async |data: &[u8]| {
+        fixture_statement(&fixture.pool, async |db| {
+            sqlx::query(
+                "INSERT INTO outbound_upgrade_state_part (run_key, generation, part_no, data) \
+                 VALUES ($1, $2, 0, $3) \
+                 ON CONFLICT (run_key, generation, part_no) DO UPDATE SET data = EXCLUDED.data",
+            )
+            .bind(runs[0].run_key.0)
+            .bind(pointer.generation)
+            .bind(data)
+            .execute(db)
+            .await
+        })
+        .await
+    };
+    let converted = pointer.encode()?;
+    let mut altered = state.clone();
+    *altered.last_mut().unwrap() ^= 1;
+    let unreadable: [UnreadableRow<'_>; 8] = [
+        ("a later pointer", b"TKUP\x02", None, None),
+        ("half a pointer", b"TKUP\x01", None, None),
+        ("nothing", &[], None, None),
+        ("a missing part", &[], Some(2), None),
+        ("a missing page", &converted, None, None),
+        ("another page", &converted, None, Some(&altered)),
+        ("a short page", &converted, None, Some(&state[1..])),
+        ("a count too", &converted, Some(2), Some(&state)),
+    ];
+    for (what, bytes, parts, page) in unreadable {
+        if let Some(page) = page {
+            store_page(page).await?;
+        }
+        replace(bytes, parts).await?;
+        let error = repo.load_run(runs[0].run_key).await.unwrap_err();
+        assert!(codec::is_undecodable(&error), "{what}: {error:?}");
+        let page = repo
+            .list_recovery_candidates_for_shard(ShardId(0), Some(&before), 2)
+            .await
+            .context(what)?;
+        assert_eq!(page.states.len(), 1, "{what}");
+        assert_eq!(page.states[0].run_key, runs[1].run_key);
+        assert_eq!(page.next.unwrap().after, Some(runs[1].run_key));
+        let skipped = repo
+            .list_recovery_candidates_for_shard(ShardId(0), Some(&before), 1)
+            .await?;
+        assert!(skipped.states.is_empty());
+        assert_eq!(skipped.next.as_ref().unwrap().after, Some(runs[0].run_key));
+        let next = repo
+            .list_recovery_candidates_for_shard(ShardId(0), skipped.next.as_ref(), 1)
+            .await?;
+        assert_eq!(next.states, page.states);
+    }
+    // The last page was sound. Without the count, the same rows are the run again.
+    replace(&converted, None).await?;
+    let page = repo
+        .list_recovery_candidates_for_shard(ShardId(0), Some(&before), 2)
+        .await?;
+    assert_eq!(page.states, runs);
+    for run in &runs {
+        let closed = applied(
+            repo.commit_transition(run.run_key, close(run), WriteFence::Unfenced)
+                .await?,
+        );
+        delete_and_purge(repo, &closed).await?;
+    }
+    fixture.store.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn outbound_live_old_state_pointer_loads_and_is_purged_with_its_run() -> Result<()> {
     let Some(fixture) = Fixture::connect().await? else {
         return Ok(());
     };
     let repo = fixture.store.run_repository();
     let start = fresh_transition(RunKey::new());
-    let mut source = applied(
+    let source = applied(
         repo.commit_transition(start.next_state.run_key, start, WriteFence::Unfenced)
             .await?,
     );
-    source.outbound = None;
-    source.last_completion_result =
-        Some(Payloads(vec![Payload::new(vec![7; 4 * 1024 * 1024 + 17])]));
-    let first = source.last_event_id + 1;
-    let mut events = Vec::new();
-    for index in 0..33 {
-        let event_id = first + index;
-        source.pending_external_signals.insert(
-            event_id,
-            PendingExternalSignal {
-                initiated_event_id: event_id,
-                target_namespace_id: source.namespace_id,
-                target_namespace: None,
-                target_workflow_id: WorkflowId("destination".into()),
-                target_run_id: None,
-                signal_name: "signal".into(),
-            },
-        );
-        events.push(HistoryEvent {
-            event_group_markers: Vec::new(),
-            user_metadata: None,
-            event_id,
-            happened_at: source.started_at,
-            kind: HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
-                workflow_task_completed_event_id: 0,
-                namespace_id: source.namespace_id,
-                namespace: None,
-                target_workflow_id: WorkflowId("destination".into()),
-                target_run_id: None,
-                signal_name: "signal".into(),
-                input: Payloads::default(),
-                header: None,
-                control: "original".into(),
-            },
-        });
-    }
-    source.last_event_id = events.last().expect("fixture events").event_id;
-    let bytes = crate::codec::encode_workflow_state_as_previous_release(&source)?;
-    let encoded_events = codec::encode_history_events(&events)?;
-    let split = value_parts::split(&bytes);
-    let mut tx = fixture.pool.begin().await?;
-    run_value_parts::write_parts(
-        &mut tx,
-        source.run_key,
-        run_value_parts::RunValueKind::State,
-        run_value_parts::STATE_VALUE_KEY,
-        &split,
-        run_value_parts::OnConflict::Replace,
-    )
-    .await?;
-    sqlx::query("UPDATE workflow_hot SET state_data=$2,state_parts=$3,history_size_bytes=coalesce(history_size_bytes,0)+$4 WHERE run_key=$1")
-        .bind(source.run_key.0)
-        .bind(split.first)
-        .bind(split.count)
-        .bind(i64::try_from(encoded_events.len())?)
-        .execute(&mut *tx)
-        .await?;
-    commit::write_history_batch(
-        &mut tx,
-        source.run_key,
-        first,
-        source.last_event_id,
-        source.transition_seq,
-        &encoded_events,
-        None,
-        run_value_parts::OnConflict::Replace,
-    )
-    .await?;
-    tx.commit().await?;
-    // This fixture is the only writer on the explicitly selected disposable DB.
-    sqlx::query("DELETE FROM outbound_recovery_upgrade WHERE name=$1")
-        .bind(OUTBOUND_UPGRADE)
-        .execute(&fixture.pool)
-        .await?;
-    let error = repo.ensure_outbound_prepared().await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref(),
-        Some(OutboundPreparationError::PlanRequired)
-    ));
-    let plan = plan_outbound_recovery(repo, &[]).await?;
-    assert_eq!(plan.unresolved_count, 0);
-    assert!(plan.legacy >= 1 && plan.pending >= 33);
-    assert!(
-        apply_outbound_recovery(repo, &"0".repeat(64), true, &[])
-            .await
-            .is_err()
-    );
-    let mut progress = OutboundUpgradeProgress {
-        revision: 1,
-        plan_digest: plan.digest.clone(),
-        repairs_digest: crate::schema_contract::sha256_hex(&postcard::to_allocvec(&Vec::<
-            crate::outbound_upgrade::OutboundRepair,
-        >::new(
-        ))?),
-        ..Default::default()
-    };
-    repo.commit_outbound_upgrade_page(None, progress.clone(), None)
-        .await?;
-    while let Some(candidate) = repo.read_outbound_upgrade_run(progress.after).await? {
-        let (write, issues) = classify(repo, candidate, &[]).await?;
-        assert!(issues.is_empty());
-        let mut next = progress.clone();
-        next.revision += 1;
-        next.examined += 1;
-        next.after = Some(write.state.run_key);
-        next.historical_unknown += u64::from(write.historical_unknown);
-        if write.state.run_key == source.run_key {
-            let mut interrupted = next.clone();
-            interrupted.revision += 1;
-            assert!(
-                repo.commit_outbound_upgrade_page(Some(progress.clone()), interrupted, Some(write))
-                    .await
-                    .is_err()
-            );
-            assert!(
-                matches!(repo.load_run(source.run_key).await?, LoadedRun::Existing(state) if state.outbound.is_none())
-            );
-            let staged: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM outbound_upgrade_state_part WHERE run_key=$1",
-            )
-            .bind(source.run_key.0)
-            .fetch_one(&fixture.pool)
-            .await?;
-            assert!(staged > 4);
-            break;
-        }
-        repo.commit_outbound_upgrade_page(Some(progress), next.clone(), Some(write))
-            .await?;
-        progress = next;
-    }
-    let error = repo.ensure_outbound_prepared().await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref(),
-        Some(OutboundPreparationError::Incomplete)
-    ));
-    assert!(
-        apply_outbound_recovery(repo, &plan.digest, true, &[])
-            .await?
-            .complete
-    );
-    repo.ensure_outbound_prepared().await?;
-    let LoadedRun::Existing(prepared) = repo.load_run(source.run_key).await? else {
-        panic!("prepared source missing");
-    };
-    assert_eq!(
-        prepared.last_completion_result,
-        source.last_completion_result
-    );
-    assert_eq!(
-        prepared.pending_external_signals,
-        source.pending_external_signals
-    );
-    let mut cursor = None;
-    let mut rediscovered = false;
-    loop {
-        let page = repo
-            .list_recovery_candidates_for_shard(ShardId(0), cursor.as_ref(), 32)
-            .await?;
-        for state in page.states {
-            if state.run_key == source.run_key {
-                assert_eq!(state.last_completion_result, source.last_completion_result);
-                assert_eq!(
-                    state.pending_external_signals,
-                    source.pending_external_signals
-                );
-                rediscovered = true;
-            }
-        }
-        cursor = page.next;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    assert!(
-        rediscovered,
-        "prepared large state must remain a recovery candidate"
-    );
-    assert_eq!(
-        repo.read_history(source.run_key, first - 1, 100).await?,
-        events
-    );
-    let pointer: Vec<u8> =
-        sqlx::query_scalar("SELECT state_data FROM workflow_hot WHERE run_key=$1")
-            .bind(source.run_key.0)
-            .fetch_one(&fixture.pool)
-            .await?;
-    assert!(pointer.starts_with(b"TKUP\x01"));
-    let mut malformed = pointer.clone();
-    malformed[4] = 2;
-    sqlx::query("UPDATE workflow_hot SET state_data=$2 WHERE run_key=$1")
-        .bind(source.run_key.0)
-        .bind(malformed)
-        .execute(&fixture.pool)
-        .await?;
-    assert!(repo.load_run(source.run_key).await.is_err());
-    sqlx::query("UPDATE workflow_hot SET state_data=$2 WHERE run_key=$1")
-        .bind(source.run_key.0)
-        .bind(pointer)
-        .execute(&fixture.pool)
-        .await?;
-    let ending = BasicKernel.apply(
-        LoadedRun::Existing(prepared.clone()),
-        Command::Terminate(TerminateRequest {
-            first_execution_run_id: None,
-            reason: "fixture cleanup".into(),
-            details: None,
-            identity: "live-test".into(),
-            links: Vec::new(),
-            request: RequestContext::unattributed(prepared.started_at),
-            now: prepared.started_at,
-        }),
-    )?;
-    let closed = applied(
-        repo.commit_transition(prepared.run_key, ending, WriteFence::Unfenced)
+    let mut closed = applied(
+        repo.commit_transition(source.run_key, close(&source), WriteFence::Unfenced)
             .await?,
     );
-    let home = tokeira_types::execution_home_bundle(
-        closed.namespace_id.0.as_bytes(),
-        closed.workflow_id.0.as_bytes(),
-        1,
-    );
-    repo.delete_run_for_bundle(
-        closed.run_key,
-        home,
-        DeleteRunRequest {
-            expected_seq: closed.transition_seq,
-            deleted_at: closed.started_at,
-        },
-        WriteFence::Unfenced,
-    )
-    .await?;
-    repo.purge_run(closed.run_key).await?;
+    closed.last_completion_result =
+        Some(Payloads(vec![Payload::new(vec![7; 4 * 1024 * 1024 + 17])]));
+    let bytes = codec::encode_workflow_state(&closed)?;
+    let pointer = outbound_upgrade_parts::StatePointer::new(&bytes)?;
+    for (index, data) in bytes.chunks(value_parts::PART_BYTES).enumerate() {
+        sqlx::query("INSERT INTO outbound_upgrade_state_part (run_key, generation, part_no, data) VALUES ($1,$2,$3,$4)")
+            .bind(closed.run_key.0).bind(pointer.generation).bind(i32::try_from(index)?).bind(data)
+            .execute(&fixture.pool).await?;
+    }
+    sqlx::query("UPDATE workflow_hot SET state_data = $2, state_parts = NULL WHERE run_key = $1")
+        .bind(closed.run_key.0)
+        .bind(pointer.encode()?)
+        .execute(&fixture.pool)
+        .await?;
+    let LoadedRun::Existing(loaded) = repo.load_run(closed.run_key).await? else {
+        panic!("run behind a TKUP pointer is missing");
+    };
+    assert_eq!(loaded.last_completion_result, closed.last_completion_result);
+    delete_and_purge(repo, &closed).await?;
     let remaining: i64 =
         sqlx::query_scalar("SELECT count(*) FROM outbound_upgrade_state_part WHERE run_key=$1")
             .bind(closed.run_key.0)
@@ -1368,9 +1207,10 @@ async fn outbound_live_child_start_survives_unrelated_parent_commit() -> Result<
     child_start_after_parent_commit(false).await
 }
 
-// TKW6 keeps two distinct initiations of one ID both while open and at close.
+// Two distinct initiations of one ID stay apart both while open and at close,
+// in the envelope that every release from 0.9.1 on reads.
 #[tokio::test]
-async fn outbound_live_repeated_children_and_close_copy_use_tkw6() -> Result<()> {
+async fn outbound_live_repeated_children_and_close_copy_keep_their_envelope() -> Result<()> {
     let Some(fixture) = Fixture::connect().await? else {
         return Ok(());
     };
@@ -1404,7 +1244,7 @@ async fn outbound_live_repeated_children_and_close_copy_use_tkw6() -> Result<()>
                 .bind(key.0)
                 .fetch_one(&fixture.pool)
                 .await?;
-        assert_eq!(postcard::take_from_bytes::<u32>(&bytes)?.0, 0x544B_5736);
+        assert_eq!(postcard::take_from_bytes::<u32>(&bytes)?.0, 0x544B_5734);
         let LoadedRun::Existing(state) = repo.load_run(key).await? else {
             panic!("parent missing");
         };

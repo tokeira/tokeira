@@ -176,17 +176,13 @@ pub enum ActivityTokenResolutionError {
         activity_id: String,
     },
 
-    /// Another node holds the run's execution home, so this one can't answer
-    /// for the activity. The caller retries, as for any other call that finds
-    /// its home elsewhere.
+    /// Any other failure while resolving, kept as the error it is. The edge
+    /// answers a home that another node holds ([`NotShardOwner`]), an unknown
+    /// stored form, a closed store or one that didn't answer as retryable
+    /// (`common/persistence/sql/execution.go:229 @ v1.32.0` answers
+    /// `UNAVAILABLE`), which it could not tell from this error's text.
     #[error(transparent)]
-    NotOwner(#[from] NotShardOwner),
-
-    /// Any other failure met on the way, such as a store that didn't answer. It keeps its
-    /// cause, because a call that failed for the store can be made again
-    /// (`common/persistence/sql/execution.go:229 @ v1.32.0` answers `UNAVAILABLE`).
-    #[error("activity token resolution failed: {0}")]
-    Runtime(#[source] anyhow::Error),
+    Runtime(#[from] anyhow::Error),
 }
 
 /// A malformed override or mask after resolving the current pin
@@ -326,6 +322,12 @@ pub struct BlackholedQuery {
     pub version: String,
 }
 
+/// Matching saw no worker on the selected queue before the final second
+/// (service/matching/matcher.go:50, service/matching/pri_matcher.go:452-479 @ v1.32.0).
+#[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[error("no poller seen for task queue recently, worker may be down")]
+pub struct NoRecentQueryPoller;
+
 /// A query waited out its deadline without any worker answering — the
 /// frontend rewrites context-deadline errors to
 /// `DeadlineExceeded("query timed out before a worker could process it")`
@@ -366,10 +368,15 @@ pub struct UpdateAbortedByClosingWorkflow;
 #[error("workflow update was aborted")]
 pub struct UpdateAbortedByServer;
 
-/// A buffered query was let go without an answer: the run's shard left this node,
-/// or the workflow task that it waited for ended and no route to a worker could be
-/// read. It answers UNAVAILABLE with this exact message, so the caller asks again:
-/// v1.32.0's `consts.ErrBufferedQueryCleared`
+/// An admitted query lost its run to deletion. Keep
+/// the resolved ID even if the request left it blank and a successor exists
+/// (common/persistence/execution_manager.go:474-481 @ v1.32.0).
+#[derive(Clone, Debug, Error)]
+#[error("queried workflow run no longer exists")]
+pub struct QueriedRunNotFound(pub tokeira_types::RunId);
+
+/// Losing a waiter on shard loss or shutdown asks the caller to
+/// retry with v1.32.0's `consts.ErrBufferedQueryCleared`
 /// (service/history/consts/const.go:89,
 /// service/history/workflow/query_registry.go:154-165 @ v1.32.0).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]

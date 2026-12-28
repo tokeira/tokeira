@@ -7,10 +7,7 @@
 //! used here because these blobs are internal to Tokeira storage, not part of
 //! the public Temporal wire contract.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    sync::{LazyLock, Mutex},
-};
+use std::{collections::BTreeMap, sync::Mutex};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -23,12 +20,12 @@ use tokeira_types::{Payloads, WorkflowRuleRecord};
 // the same bytes. They are re-exported here so DSQL call sites keep one codec
 // path.
 pub use crate::codec::{
-    BlobFormatError, StateExtensionError, decode_backlog_payload, decode_history_events,
-    decode_history_principals, decode_projection_context, decode_timer_state,
-    decode_workflow_state, encode_backlog_payload, encode_history_events,
-    encode_history_principals, encode_projection_context, encode_timer_state,
-    encode_workflow_state, ensure_contiguous_prefix, history_batch_encoded_len, measured_state_len,
-    reset_history_batches,
+    BlobFormatError, StateExtensionError, UnknownStoredForm, decode_backlog_payload,
+    decode_history_events, decode_history_principals, decode_memo, decode_projection_context,
+    decode_timer_state, decode_workflow_state, encode_backlog_payload, encode_history_events,
+    encode_history_principals, encode_memo, encode_projection_context, encode_timer_state,
+    encode_workflow_state, ensure_contiguous_prefix, history_batch_encoded_len, is_undecodable,
+    measured_state_len, reset_history_batches,
 };
 use crate::{
     StoredNamespace, StoredTaskQueueConfig, StoredTaskQueueConfigKind,
@@ -93,10 +90,13 @@ pub fn encode_worker_compute_controller(record: &WorkerComputeControllerRecord) 
 /// A partial or extended suffix cannot safely be interpreted as an absent check.
 pub fn decode_worker_compute_controller(bytes: &[u8]) -> Result<WorkerComputeControllerRecord> {
     let (version, _) = postcard::take_from_bytes::<u16>(bytes)?;
-    ensure!(
-        matches!(version, 1 | 2),
-        "unsupported worker compute controller format version {version}"
-    );
+    if !matches!(version, 1 | 2) {
+        return Err(crate::codec::unsupported_version(
+            "worker compute controller format",
+            u32::from(version),
+            2,
+        ));
+    }
     let (mut record, suffix) = postcard::take_from_bytes::<WorkerComputeControllerRecord>(bytes)?;
     if version == 2 && !suffix.is_empty() {
         let (check, rest) = postcard::take_from_bytes(suffix)?;
@@ -151,30 +151,29 @@ pub fn encode_worker_deployment(record: &StoredWorkerDeployment) -> Result<Vec<u
     // bound counts, but names and user metadata also consume this column.
     ensure!(
         bytes.len() <= crate::write_budget::DSQL_MAX_VALUE_BYTES,
-        "worker deployment {} needs {} bytes, exceeding the DSQL value limit of {} bytes. Reduce version metadata or split task queues across deployments.",
-        record.name.0,
-        bytes.len(),
-        crate::write_budget::DSQL_MAX_VALUE_BYTES
+        crate::DeploymentTooLarge(format!(
+            "worker deployment {} needs {} bytes, exceeding the DSQL value limit of {} bytes. Reduce version metadata or split task queues across deployments.",
+            record.name.0,
+            bytes.len(),
+            crate::write_budget::DSQL_MAX_VALUE_BYTES
+        ))
     );
     Ok(bytes)
 }
 
-fn first_unknown_routing_version(record: &StoredWorkerDeployment) -> bool {
-    // A rollback can read this deployment on every namespace refresh.
-    // Keep one warning per deployment across all repository instances.
-    static WARNED: LazyLock<Mutex<BTreeSet<crate::DeploymentKey>>> = LazyLock::new(Mutex::default);
-    WARNED
-        .lock()
-        .expect("queue routing warning lock poisoned")
-        .insert(crate::DeploymentKey {
-            namespace_id: record.namespace_id,
-            deployment_name: record.name.clone(),
-        })
+/// A listing needs the queue memberships even when only the prefix is readable.
+/// Never use this view for a single-record read or a write.
+pub fn decode_listed_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> {
+    read_deployment(bytes, true)
 }
 
-/// An unknown suffix has the same fallback as a missing one so a rollback
-/// can still list the namespace. Corruption in a known layout is an error.
+/// The suffix can change both the routes and the token returned to callers.
+/// Treating an unfamiliar layout as absent would also lose it on the next CAS.
 pub fn decode_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> {
+    read_deployment(bytes, false)
+}
+
+fn read_deployment(bytes: &[u8], listing: bool) -> Result<StoredWorkerDeployment> {
     let (mut record, tail) = postcard::take_from_bytes::<StoredWorkerDeployment>(bytes)?;
     if let Some((&version, payload)) = tail.split_first() {
         let invalid = || {
@@ -198,12 +197,33 @@ pub fn decode_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> 
                 record.public_conflict_token = Some(token);
                 routes
             }
-            _ => {
-                if first_unknown_routing_version(&record) {
-                    tracing::warn!(?version, namespace = ?record.namespace_id, deployment = %record.name.0,
-                        "Ignoring unknown deployment suffix. Upgrade before writing this deployment to avoid replacing its routing data and conflict token.");
+            _ if listing => {
+                // Leaving out the deployment makes its queues look unversioned.
+                // A refresh can run every second, so remember just the last
+                // suffix and write seen for each affected deployment.
+                static WARNED: Mutex<BTreeMap<crate::DeploymentKey, (u8, crate::ConflictToken)>> =
+                    Mutex::new(BTreeMap::new());
+                let key = crate::DeploymentKey {
+                    namespace_id: record.namespace_id,
+                    deployment_name: record.name.clone(),
+                };
+                let state = (version, record.conflict_token);
+                let previous = WARNED
+                    .lock()
+                    .expect("deployment warning lock poisoned")
+                    .insert(key, state);
+                if previous != Some(state) {
+                    tracing::warn!(version, namespace = ?record.namespace_id, deployment = %record.name.0,
+                        "Listing a worker deployment from its readable fields. Use a newer release to read or change its full routing and conflict token.");
                 }
                 None
+            }
+            _ => {
+                return Err(UnknownStoredForm {
+                    kind: "worker deployment suffix",
+                    found: u32::from(version),
+                }
+                .into());
             }
         };
         if let Some(table) = routes {
@@ -236,12 +256,16 @@ pub fn encode_task_queue_config(record: &StoredTaskQueueConfig) -> Result<Vec<u8
 
 /// Deserialize and validate one complete task-queue policy record.
 pub fn decode_task_queue_config(bytes: &[u8]) -> Result<StoredTaskQueueConfig> {
+    // The version comes before anything that a later layout could move.
+    let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
+    if version != TASK_QUEUE_CONFIG_DOCUMENT_VERSION {
+        return Err(crate::codec::unsupported_version(
+            "task-queue configuration document",
+            version,
+            TASK_QUEUE_CONFIG_DOCUMENT_VERSION,
+        ));
+    }
     let document: TaskQueueConfigDocument = decode(bytes)?;
-    ensure!(
-        document.version == TASK_QUEUE_CONFIG_DOCUMENT_VERSION,
-        "unsupported task-queue configuration document version {}",
-        document.version
-    );
     let kind = match document.kind {
         1 => StoredTaskQueueConfigKind::Workflow,
         2 => StoredTaskQueueConfigKind::Activity,
@@ -295,9 +319,19 @@ fn validate_task_queue_config(record: &StoredTaskQueueConfig) -> Result<()> {
     Ok(())
 }
 
-/// Serialize one complete namespace record as the current document version.
-pub fn encode_namespace(record: &StoredNamespace) -> Result<Vec<u8>> {
-    crate::namespace::encode_namespace_document(record)
+/// Serialize one complete namespace record in the document version that `forms`
+/// allows. `stored` is the document that a replacement finds.
+///
+/// # Errors
+///
+/// [`crate::UpgradeNotFinished`] when the record has no older document and an
+/// earlier node may be left.
+pub fn encode_namespace(
+    forms: crate::SharedForms,
+    record: &StoredNamespace,
+    stored: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    crate::namespace::encode_namespace_for(forms, record, stored)
 }
 
 /// Deserialize and validate one namespace record of either document version.
@@ -330,30 +364,6 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-
-    #[test]
-    fn unknown_routing_warning_is_once_per_deployment_in_each_namespace() {
-        let mut record = StoredWorkerDeployment {
-            namespace_id: NamespaceId::new(),
-            name: crate::DeploymentName("orders".into()),
-            create_time: OffsetDateTime::UNIX_EPOCH,
-            routing_config: Default::default(),
-            queue_routing: Default::default(),
-            last_modifier_identity: String::new(),
-            manager_identity: None,
-            routing_config_update_state: Default::default(),
-            versions: Default::default(),
-            conflict_token: Default::default(),
-            public_conflict_token: None,
-            create_request_ids: Default::default(),
-        };
-        assert!(first_unknown_routing_version(&record));
-        assert!(!first_unknown_routing_version(&record));
-        record.name.0 = "shipping".into();
-        assert!(first_unknown_routing_version(&record));
-        record.namespace_id = NamespaceId::new();
-        assert!(first_unknown_routing_version(&record));
-    }
 
     #[test]
     fn dispatch_rows_write_an_empty_input_of_one_byte() {
@@ -391,7 +401,8 @@ mod tests {
         101, 45, 97, 114, 103, 115, 0, 0,
     ];
 
-    // A TKH2 batch of five update events in the forms that hold the admitted
+    // A TKH2 batch, as builds between 0.9.1 and this release wrote it, of five
+    // update events in the forms that hold the admitted
     // request and the worker's identity: admitted with a whole request at
     // event 10, accepted with that request at 11, accepted without a request
     // at 12, completed at 13, and admitted with a request that has neither
@@ -536,12 +547,16 @@ mod tests {
         .collect();
         // The bytes pin each form's position in the event enum and the order
         // of the request's fields, which postcard encodes by position.
-        let encoded = encode_history_events(&current).unwrap();
-        assert_eq!(encoded, UPDATE_EVENTS_WITH_THE_REQUEST);
         assert_eq!(
-            decode_history_events(fixture_run, &encoded).unwrap(),
+            decode_history_events(fixture_run, UPDATE_EVENTS_WITH_THE_REQUEST).unwrap(),
             current
         );
+        // What is written now has the request behind the events, and its
+        // arguments once.
+        let encoded = crate::codec::tests::encoded(&current);
+        let args = b"fixture-args";
+        let copies = encoded.windows(args.len()).filter(|bytes| bytes == args);
+        assert_eq!(copies.count(), 3);
     }
 
     #[test]
@@ -755,6 +770,23 @@ mod tests {
             let encoded = encode_task_queue_config(&record).unwrap();
             let decoded = decode_task_queue_config(&encoded).unwrap();
             prop_assert_eq!(decoded, record);
+        }
+    }
+
+    #[test]
+    fn a_numbered_document_is_unknown_only_above_its_version() {
+        let unknown =
+            |error: anyhow::Error| UnknownStoredForm::in_chain(&error).map(|form| form.found);
+        let compute = |bytes: &[u8]| decode_worker_compute_controller(bytes).unwrap_err();
+        let config = |bytes: &[u8]| decode_task_queue_config(bytes).unwrap_err();
+        assert_eq!(unknown(compute(&[3])), Some(3));
+        assert_eq!(
+            unknown(config(&[TASK_QUEUE_CONFIG_DOCUMENT_VERSION as u8 + 1])),
+            Some(TASK_QUEUE_CONFIG_DOCUMENT_VERSION + 1)
+        );
+        for damaged in [&[][..], &[0], &[1]] {
+            assert_eq!(unknown(compute(damaged)), None);
+            assert_eq!(unknown(config(damaged)), None);
         }
     }
 

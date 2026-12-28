@@ -58,10 +58,6 @@ async fn heartbeat_origin_survives_owner_reload_and_legacy_stays_absent() {
         }
         let restored =
             Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap());
-        tokeira_storage::prepare_execution_placement(restored.as_ref())
-            .await
-            .unwrap();
-        restored.ensure_outbound_prepared().await.unwrap();
         let runtime = TokeiraRuntime::new(
             restored.clone(),
             1,

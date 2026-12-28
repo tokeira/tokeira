@@ -50,7 +50,7 @@ impl DsqlRunRepository {
             tokeira.dsql_class = "commit",
             tokeira.bundle_id = execution_home_bundle.0,
         );
-        async move {
+        let result = async move {
             record_dsql_operation!(self, "delete_run_for_bundle", Some(execution_home_bundle), {
                 convert::i64_from_u64(request.expected_seq.0, "delete expected transition_seq")?;
                 if let WriteFence::Lease(fence) = &fence {
@@ -189,19 +189,13 @@ impl DsqlRunRepository {
                     .execute(&mut *tx)
                     .await?;
 
-                match tx.commit().await {
-                    Ok(()) => Ok(DeleteRunResult::Deleted { tombstone }),
-                    Err(error) if Self::is_serialization_failure(&error) => {
-                        Ok(DeleteRunResult::Conflict {
-                            reason: "DSQL serialization conflict".to_owned(),
-                        })
-                    }
-                    Err(error) => Err(error.into()),
-                }
+                tx.commit().await?;
+                Ok(DeleteRunResult::Deleted { tombstone })
             })
         }
         .instrument(span)
-        .await
+        .await;
+        conflict_of(result, |reason| DeleteRunResult::Conflict { reason })
     }
 }
 

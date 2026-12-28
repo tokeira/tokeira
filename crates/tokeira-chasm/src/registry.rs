@@ -128,6 +128,7 @@ struct RootFunctions {
     visibility: SnapshotFn,
     search: SearchFn,
     lifecycle: LifecycleFn,
+    lifecycle_for_start: LifecycleFn,
 }
 
 /// A typed handler's immutable dispatch entry. Identity is global across tasks;
@@ -527,6 +528,9 @@ impl RegistryBuilder {
                 visibility: |bytes| Ok(decode_component::<C>(bytes)?.visibility_snapshot()),
                 search: |bytes| Ok(decode_component::<C>(bytes)?.search_attributes()),
                 lifecycle: |bytes, ctx| Ok(decode_component::<C>(bytes)?.lifecycle_state(ctx)),
+                lifecycle_for_start: |bytes, ctx| {
+                    Ok(decode_component::<C>(bytes)?.lifecycle_for_start(ctx))
+                },
             });
         }
         Ok(self)
@@ -721,6 +725,22 @@ impl Registry {
                 ))
             })?;
         (root.lifecycle)(data, ctx)
+    }
+
+    /// What a start with the same business id takes a stored root for
+    /// ([`Lifecycle::lifecycle_for_start`](crate::Lifecycle::lifecycle_for_start)), or
+    /// `None` for a component without root adapters, of which only the stored lifecycle
+    /// is known.
+    pub fn lifecycle_for_start(
+        &self,
+        component_type_id: u32,
+        data: &[u8],
+        ctx: &dyn Context,
+    ) -> Result<Option<LifecycleState>, ChasmError> {
+        self.component_for_archetype(component_type_id)
+            .and_then(|entry| entry.root)
+            .map(|root| (root.lifecycle_for_start)(data, ctx))
+            .transpose()
     }
 
     /// Rebuild a registered root's visibility from durable data. A component

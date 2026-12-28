@@ -324,6 +324,11 @@ upgrade cannot silently invent missing policies or erase undelivered work.
 6. THE rollout procedure SHALL require compatible writers before enabling the new recovery guarantee, using an explicit checked cutover condition defined in the design.
 7. THE implementation SHALL provide a documented inspection and resolution procedure for legacy unresolved-recovery conditions.
 
+Criteria 3 to 7 are about stores from before 0.7.0, and the releases from 0.7.0 to 0.9.1
+carry what they ask for. A store reaches later releases only through 0.9.1. So those
+have no conversion and no command for it, and refuse a store on which it isn't recorded
+as complete (`online-upgrades`, Requirement 18).
+
 Already-lost historical close obligations cannot be inferred as delivered or undelivered
 from close history alone. The design must state its cutover boundary and any supported
 repair evidence explicitly. The PR must not claim to have retroactively recovered work

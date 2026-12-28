@@ -383,7 +383,7 @@ write occurs. This central point covers normal and speculative live offers,
 backlog drain, and recovery.
 
 ### Query fallback (`tokeira-runtime/src/runtime/query.rs`,
-`tokeira-edge/src/workflow_service.rs`)
+`tokeira-runtime/src/runtime/query/delivery.rs`)
 
 A direct or released buffered query derives:
 
@@ -391,10 +391,14 @@ A direct or released buffered query derives:
 sticky_deadline = now + affinity.schedule_to_start_timeout;
 ```
 
-The query task retains sticky preference until that per-query deadline, then
-falls back through the existing query broker path. It never compares `now`
-with the time of the last WFT completion because that time is no longer stored
-as affinity expiry.
+`now` is when the query is sent, which for a buffered query is its release.
+The run's owner makes one sticky offer, which only the cached worker can take.
+It ends at that per-query deadline, at the caller's deadline if that comes
+first, or at once if the worker hasn't polled recently. Only then does the
+owner make a separate offer on the normal queue, for the time that is left.
+The two queues can live on different nodes, so no query waits in both
+([direct workflow queries](../queue-home-delivery/design.md#direct-workflow-queries)).
+The age of the affinity plays no part, because an affinity has no expiry.
 
 ### Auto-reset points (`tokeira-kernel/src/state.rs`,
 `tokeira-kernel/src/kernel.rs`)

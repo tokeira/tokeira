@@ -34,6 +34,16 @@ enum OutboundDeliveryPhase {
   // decode failure as terminal. Incompatible contents require a new phase
   // so older owners can decline it without failing the operation.
   OUTBOUND_DELIVERY_PHASE_SYSTEM_NEXUS = 7;
+  // Phases 8 to 11 carry the same contents and ask for the same work as
+  // phases 1, 2, 4 and 6. The sender uses them when the event or the closing
+  // state that the receiver will read holds a form that 0.9.1 doesn't know.
+  // An owner that runs 0.9.1 would act without it, and the loss would stay.
+  // It doesn't know these numbers, so it declines them before it reads or
+  // writes anything, and the work waits until the shard has moved.
+  OUTBOUND_DELIVERY_PHASE_CHILD_START_EXACT = 8;
+  OUTBOUND_DELIVERY_PHASE_CHILD_REPLACE_EXACT = 9;
+  OUTBOUND_DELIVERY_PHASE_EXTERNAL_EXACT = 10;
+  OUTBOUND_DELIVERY_PHASE_CHILD_RESULT_EXACT = 11;
 }
 
 message OutboundDeliveryRequest {

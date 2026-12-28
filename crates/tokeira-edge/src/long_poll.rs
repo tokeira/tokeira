@@ -8,6 +8,9 @@
 //! task poll unless the operator sets the emergency poll cap, and never makes a poll
 //! wait for admission.
 //!
+//! A node that stops is the one other reason to refuse. The gate carries that signal for
+//! every call that waits at the edge, polls or not ([`LongPollGate::stop`]).
+//!
 //! The "return empty just before the caller's deadline" budget is computed here
 //! (`long_poll_budget`, `task_poll_deadline`) and applied at each poll call site, as is
 //! the check that a task poll's caller set a deadline long enough to poll with
@@ -27,6 +30,7 @@ use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore},
     time::Instant,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::errors::{EdgeError, EdgeResult};
@@ -260,12 +264,17 @@ pub(crate) fn task_poll_deadline(
 /// (`service/frontend/fx.go:265-277 @ v1.31.0`, `:294-306 @ v1.32.0`). A poll over the cap
 /// is therefore refused whatever its deadline or task queue, and before it records a
 /// heartbeat, a polled deployment or a poller, or claims a task.
+///
+/// The gate also knows whether the node is stopping, which ends a call's wait before its
+/// own time: see [`LongPollGate::stop`].
 #[derive(Clone, Debug)]
 pub struct LongPollGate {
     /// The places under the cap, or `None` when no cap is set.
     cap: Option<Arc<Semaphore>>,
     /// The source of each admitted poll's jitter draw.
     jitter: PollJitter,
+    /// Cancelled when the node stops.
+    stopping: CancellationToken,
 }
 
 /// A task poll's place under the cap, released when dropped.
@@ -293,7 +302,41 @@ impl LongPollGate {
                 Arc::new(Semaphore::new(places))
             }),
             jitter: PollJitter::Random,
+            stopping: CancellationToken::new(),
         }
+    }
+
+    /// The node is stopping: end the waits that the edge keeps itself, and refuse every
+    /// call that would begin one. There is no way back.
+    ///
+    /// Each open wait answers what it answers at the end of its own time, so its caller
+    /// asks again and finds the next node. The refusal is `UNAVAILABLE`: an empty answer
+    /// would have a poller ask this node again at once, and again, for as long as its
+    /// connection lasts. The task polls themselves end in the brokers, which can tell a
+    /// poll that waits from one that was handed a task.
+    ///
+    /// A call with which another node gives this one a Nexus task ends with `UNAVAILABLE`
+    /// too, also while a worker is busy with the task
+    /// (`crate::grpc::nexus_dispatch`).
+    pub fn stop(&self) {
+        self.stopping.cancel();
+    }
+
+    /// Completes once the node is stopping. A call races only its own idle wait against
+    /// this, never work that it has begun.
+    pub(crate) async fn stopped(&self) {
+        self.stopping.cancelled().await;
+    }
+
+    /// Refuse a call that asks to wait, once the node is stopping (see
+    /// [`LongPollGate::stop`]).
+    pub(crate) fn admit_wait(&self) -> EdgeResult<()> {
+        if self.stopping.is_cancelled() {
+            return Err(EdgeError::ServiceUnavailable(
+                "this node is stopping".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// This gate with every poll's jitter draw fixed at `draw`, a fraction in `[0, 1)`
@@ -334,9 +377,11 @@ impl LongPollGate {
 
     /// Take a place for one task poll, without waiting.
     ///
-    /// Without a cap this always succeeds. With one, it fails with
-    /// [`EdgeError::TooManyLongPolls`] when every place is taken as the poll arrives.
+    /// With a cap, it fails with [`EdgeError::TooManyLongPolls`] when every place is taken
+    /// as the poll arrives. On a node that is stopping it fails with
+    /// [`EdgeError::ServiceUnavailable`].
     pub fn try_acquire(&self) -> EdgeResult<LongPollPermit> {
+        self.admit_wait()?;
         let place = match &self.cap {
             None => None,
             // The gate never closes its semaphore, so `TryAcquireError::Closed` cannot

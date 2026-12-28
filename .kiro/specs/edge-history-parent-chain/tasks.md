@@ -135,14 +135,14 @@ and wire-history verification; serializer round-trip guarantees remain unchanged
 
 - [x] 6.1 Update `handle_start_child_workflow` in `publisher.rs` to populate new `StartRequest` fields
   - Set `parent_run_id`, `parent_namespace_id`, `parent_initiated_event_id` from dispatch op
-  - Set `original_execution_run_id: None`, `continued_failure: None`, `last_completion_result: None`
+  - Set `first_execution_run_id` to the child's own run ID, `original_execution_run_id: None`, `continued_failure: None`, `last_completion_result: None`
   - File: `crates/tokeira-runtime/src/publisher.rs`
 
 - [x] 6.2 Update `DispatchOp::StartChildWorkflow` handling in `publisher.rs` to pass new fields
   - File: `crates/tokeira-runtime/src/publisher.rs`
 
 - [x] 6.3 Update continue-as-new successor creation in `lane.rs` to populate new `StartRequest` fields
-  - Set `original_execution_run_id` from predecessor state
+  - Set `first_execution_run_id` from predecessor state and leave `original_execution_run_id` unset
   - Set `continued_failure` from `new_state.close_failure`
   - Set `last_completion_result` from `new_state.close_result`
   - Set `retry_policy` from the CAN event's `retry_policy` field (command override with state fallback — the kernel already resolved this when emitting the event)

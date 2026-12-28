@@ -360,10 +360,6 @@ async fn eager_reply_loss_reload_and_both_timeouts_retry_normally() {
         stop(&runtime).await;
         let restored =
             Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap());
-        tokeira_storage::prepare_execution_placement(restored.as_ref())
-            .await
-            .unwrap();
-        restored.ensure_outbound_prepared().await.unwrap();
         let reloaded = TokeiraRuntime::new(
             restored.clone(),
             1,

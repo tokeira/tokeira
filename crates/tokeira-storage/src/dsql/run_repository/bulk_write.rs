@@ -172,9 +172,16 @@ pub(super) async fn remaining_purge_table(
 pub(super) const SELECT_RECORD_FOR_UPDATE: &str =
     "SELECT phase FROM run_bulk_write WHERE run_key = $1 FOR UPDATE";
 
-/// Run one transaction of a paged write, again when DSQL refuses it with a
-/// serialization conflict. Every transaction of these writes is safe to repeat.
-async fn retry_on_conflict<T, F, Fut>(mut transaction: F) -> Result<T>
+/// Run one transaction of a paged write, or a whole write that finds out for
+/// itself how far it has come, again when DSQL refuses it with a serialization
+/// conflict. The refused transaction has written nothing, and every write that
+/// runs here is safe to repeat.
+///
+/// The tries are counted for what runs here: a page has them for itself, while
+/// all the transactions of a whole write share them. After the last one DSQL's
+/// refusal goes up as it is, and [`ConflictsExhausted`](crate::ConflictsExhausted)
+/// recognizes it.
+pub(in crate::dsql) async fn retry_on_conflict<T, F, Fut>(mut transaction: F) -> Result<T>
 where
     F: FnMut() -> Fut,
     Fut: std::future::Future<Output = Result<T>>,

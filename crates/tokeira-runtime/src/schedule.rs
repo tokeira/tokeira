@@ -1305,7 +1305,7 @@ async fn load_chain_latest_run<R: RunRepository + 'static>(
         let LoadedRun::Existing(state) = answer(repo.load_run(key)).await? else {
             return Ok(None);
         };
-        if chain_root(&state) != workflow.run_id {
+        if state.first_run() != workflow.run_id {
             anyhow::ensure!(target.run_id.is_none(), "scheduled workflow chain mismatch");
             target.run_id = Some(workflow.run_id);
             continue;
@@ -1350,20 +1350,6 @@ async fn load_chain_latest_run<R: RunRepository + 'static>(
         };
         target.run_id = Some(next);
     }
-}
-
-/// The first run of the chain `state` belongs to.
-///
-/// A continued-as-new run carries the chain's first run as
-/// `first_execution_run_id`. A reset run replays its base run's start, so it
-/// carries the same first run when the base had one; a reset of a chain's first
-/// run, whose start names no first run, carries the base as
-/// `original_execution_run_id` instead (`runtime/reset.rs`).
-fn chain_root(state: &tokeira_kernel::WorkflowState) -> RunId {
-    state
-        .first_execution_run_id
-        .or(state.original_execution_run_id)
-        .unwrap_or(state.run_id)
 }
 
 /// The note v1.32.0's workflow-backed scheduler writes when a run's close

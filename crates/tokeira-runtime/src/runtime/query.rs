@@ -19,11 +19,16 @@
 use std::ops::ControlFlow;
 
 use tokeira_kernel::deadline_after;
+use tokeira_proto::enums::QueryRejectCondition;
 
 use super::*;
-use crate::errors::UpdateLifecycleError;
+use crate::{
+    QueryCallEnd, RelayedQuery, deployment_registry::RoutingSnapshot, errors::UpdateLifecycleError,
+};
 use tokeira_observability::{QueryDispatchOutcomeLabel, QueryDispatchPathLabel};
 use tokeira_types::StickyAffinity;
+
+mod delivery;
 
 /// Resolve a query, history page, activity task by ID or explicitly named
 /// workflow operation (including describe) to a published run. A reservation
@@ -66,6 +71,7 @@ struct QueryRoute {
     queue: QueueKey,
     /// The worker that has cached the run, which gets the query first.
     sticky: Option<StickyAffinity>,
+    listing: Option<Arc<RoutingSnapshot>>,
 }
 
 /// Sends queries to a run's workers without a workflow task.
@@ -75,92 +81,216 @@ struct QueryRoute {
 /// that moment, as in v1.32.0 (`queryDirectlyThroughMatching`,
 /// service/history/api/queryworkflow/api.go:171-183,242-260 @ v1.32.0). It owns what it
 /// needs, so that a commit can leave the sending to a task of its own.
+#[derive(Clone)]
 pub(crate) struct DirectQueries {
+    fleet: Option<crate::nexus::Fleet>,
     broker: InMemoryBroker,
     registry: Option<DeploymentRegistry>,
     clock: Arc<dyn Clock>,
+    reset: Option<(LaneHandle, RuntimeShutdownHandle)>,
 }
 
 impl DirectQueries {
     /// `registry` decides which version serves a run. `None` is a runtime without
     /// worker deployments.
     pub(crate) fn new(
+        fleet: Option<crate::nexus::Fleet>,
         broker: InMemoryBroker,
         registry: Option<DeploymentRegistry>,
         clock: Arc<dyn Clock>,
+        reset: Option<(LaneHandle, RuntimeShutdownHandle)>,
     ) -> Self {
         Self {
+            fleet,
             broker,
             registry,
             clock,
+            reset,
         }
     }
 
-    /// Send queries that waited for a workflow task of the run.
-    ///
-    /// Nobody waits for the outcome here. If the run's route can't be read, the queries
-    /// are dropped, and dropping one tells its caller to ask again.
-    pub(crate) async fn release(&self, state: &WorkflowState, waited: Vec<BufferedQuery>) {
-        if let Err(error) = self.send(state, waited).await {
-            tracing::warn!(?error, run_key = ?state.run_key, "waiting queries found no route to a worker");
+    /// The lane has finished its commit. A caller can still receive a
+    /// timeout, a drained pin or a peer refusal through the original waiter.
+    pub(crate) async fn release(&self, state: WorkflowState, waited: Vec<BufferedQuery>) {
+        let state = Arc::new(state);
+        for query in waited {
+            self.send(state.clone(), query).await;
         }
     }
 
-    async fn send(&self, state: &WorkflowState, queries: Vec<BufferedQuery>) -> Result<()> {
-        let QueryRoute { queue, sticky } = self.route(state).await?;
-        let origin = WorkerTaskOrigin::from_queue_key(
-            &queue,
-            state.task_queue.clone(),
-            WorkerTaskClass::Query,
-        );
-        // Each direct query gets a fresh sticky attempt window. Affinity
-        // itself has no expiry; v1.31.0 derives this request deadline from
-        // StickyTaskQueueScheduleToStartTimeout when the query is enqueued
-        // (`service/history/api/queryworkflow/api.go:350-410 @ v1.31.0`).
-        let now = self.clock.now();
-        let sticky_deadline = sticky
-            .as_ref()
-            .map(|affinity| query_sticky_deadline(now, affinity.schedule_to_start_timeout));
-        for query in queries {
-            self.broker
-                .publish_query_task(QueryTask {
-                    priority_key: state.priority.as_ref().map_or(0, |p| p.priority_key),
-                    run_key: state.run_key,
-                    query_type: query.query_type,
-                    query_args: query.query_args,
-                    queue: queue.clone(),
-                    sticky_preferred: sticky.as_ref().map(|sticky| sticky.worker_identity.clone()),
-                    sticky_queue: sticky.as_ref().map(|sticky| sticky.sticky_queue.clone()),
-                    sticky_deadline,
-                    deadline: query.deadline,
-                    response_tx: query.response_tx,
-                    origin: origin.clone(),
-                })
-                .await;
+    async fn send(&self, state: Arc<WorkflowState>, query: BufferedQuery) {
+        let mut caller = query.response_tx;
+        // A released query belongs to the original caller even though it
+        // is sent by the publisher. Cancellation interrupts normal routing.
+        // A sticky call that has started keeps its own window.
+        tokio::select! {
+            biased;
+            () = caller.closed() => {},
+            result = self.dispatch(state, query.query_type, query.query_args, query.deadline) => {
+                let _ = caller.send(result);
+            }
         }
-        Ok(())
     }
 
-    /// V3 query routing follows the same live target as a workflow task.
-    /// In particular, AUTO_UPGRADE queries move to a newly-current version
-    /// without waiting for another WFT to record that version on the run
-    /// (`TestUnpinnedQuery_Sticky`, versioning_3_test.go @ v1.31.0).
-    /// Reuse Tokeira's runtime resolver so routing remains a derived effect
-    /// of authoritative run + deployment state rather than edge state.
+    async fn dispatch_local(
+        &self,
+        state: &WorkflowState,
+        query: &RelayedQuery,
+        deadline: OffsetDateTime,
+        hold: Option<&crate::NexusQueueHold>,
+    ) -> Result<QueryCallEnd> {
+        // Publish a permanent error before closing the reply channel. If a
+        // poll is cancelled or a read lags the barrier, closure alone asks
+        // the owner to try again. Keep the token guard until after response_rx
+        // drops on every exit, including cancellation during a route read.
+        let (outcome, mut claim) = oneshot::channel();
+        let mut claimed = |answer: std::result::Result<_, oneshot::error::RecvError>| {
+            Ok(match answer {
+                Ok(answer) => QueryCallEnd::Answered(answer),
+                Err(_) => match claim.try_recv() {
+                    Ok(Err(error)) => QueryCallEnd::MatchingFailed(error),
+                    _ => QueryCallEnd::Retry,
+                },
+            })
+        };
+        let mut route = self.route(state).await?;
+        let (response_tx, mut response_rx) = oneshot::channel();
+        let check_at = tokio::time::Instant::now()
+            + (deadline - self.clock.now() - Duration::SECOND)
+                .try_into()
+                .unwrap_or(std::time::Duration::ZERO);
+        let mut task = QueryTask {
+            priority_key: state.priority.as_ref().map_or(0, |p| p.priority_key),
+            run_key: state.run_key,
+            required_barrier: query.barrier,
+            query_type: query.query_type.clone(),
+            query_args: query.query_args.clone(),
+            queue: route.queue.clone(),
+            sticky_preferred: None,
+            sticky_queue: None,
+            deadline,
+            claim: Some(crate::QueryClaim {
+                workflow_id: state.workflow_id.clone(),
+                run_id: state.run_id,
+                outcome,
+            }),
+            response_tx,
+            origin: WorkerTaskOrigin::from_queue_key(
+                &route.queue,
+                state.task_queue.clone(),
+                WorkerTaskClass::Query,
+            ),
+        };
+        loop {
+            let QueryRoute {
+                queue,
+                sticky,
+                listing,
+            } = route;
+            task.origin = WorkerTaskOrigin::from_queue_key(
+                &queue,
+                state.task_queue.clone(),
+                WorkerTaskClass::Query,
+            );
+            task.queue = queue.clone();
+            if query.sticky {
+                let Some(cache) = sticky.filter(|a| a.sticky_queue == query.task_queue) else {
+                    // A route change alone says nothing about worker health.
+                    return Ok(QueryCallEnd::Retry);
+                };
+                task.sticky_preferred = Some(cache.worker_identity);
+                task.sticky_queue = Some(cache.sticky_queue);
+            }
+            let Some(offer) = self
+                .broker
+                .offer_query(task, listing.clone(), query.sticky, hold)
+                .await
+            else {
+                return Ok(QueryCallEnd::StickyUnavailable);
+            };
+            // Even a subsecond query gets an immediate match first. A
+            // refresh of the same target neither restarts this timer nor
+            // prevents it from firing during a stalled listing read
+            // (service/matching/matcher_data.go:281-307, service/matching/pri_matcher.go:452-479,
+            // service/matching/physical_task_queue_manager.go:41,242-255,
+            // common/tqid/task_queue_id.go:308-310 @ v1.32.0).
+            let no_poller = async {
+                tokio::time::sleep_until(check_at).await;
+                if self.broker.withdraw_unpolled_query(&offer).await {
+                    return QueryCallEnd::MatchingFailed(crate::NoRecentQueryPoller.into());
+                }
+                std::future::pending().await
+            };
+            tokio::pin!(no_poller);
+            let Some(mut previous) = listing else {
+                return tokio::select! {
+                    answer = &mut response_rx => claimed(answer),
+                    failure = &mut no_poller => Ok(failure),
+                };
+            };
+            // A timed refresh is not a new task. A worker can still win
+            // while storage reads the listing. Race its answer against the
+            // entire refresh, including failed reads and their retry delay.
+            loop {
+                let refresh = async {
+                    previous.changed().await;
+                    loop {
+                        if let Ok(next) = self.route(state).await
+                            && let Some(snapshot) = &next.listing
+                            && snapshot.newer_than(&previous)
+                        {
+                            return next;
+                        }
+                        // The registry shares a failed read for this long.
+                        // An invalidated listing cannot be claimed or used
+                        // to redirect the offer in the meantime.
+                        tokio::time::sleep(crate::deployment_registry::ROUTING_CACHE_TTL).await;
+                    }
+                };
+                let next = tokio::select! {
+                    answer = &mut response_rx => return claimed(answer),
+                    failure = &mut no_poller => return Ok(failure),
+                    next = refresh => next,
+                };
+                // The admitted directive stays fixed. Matching reselects
+                // on changed routing (service/matching/task_queue_partition_manager.go:1032-1045,1069-1073,2214-2221 @ v1.32.0).
+                if next.queue != queue || (query.sticky && next.sticky.is_none()) {
+                    let Some(waiting) = offer.withdraw() else {
+                        return claimed(response_rx.await);
+                    };
+                    task = waiting;
+                    route = next;
+                    break;
+                }
+                previous = next
+                    .listing
+                    .expect("a refreshed movable offer has a listing");
+                if !self.broker.refresh_query(&offer, previous.clone()).await {
+                    return claimed(response_rx.await);
+                }
+            }
+        }
+    }
+
     async fn route(&self, state: &WorkflowState) -> Result<QueryRoute> {
         let mut queue = crate::workflow_delivery::normal_queue(state);
+        let mut listing = None;
         let mut routed_version = state.effective_deployment().cloned();
         let has_versioning = state.has_routing_versioning_info();
         if let Some(build) = crate::workflow_delivery::workflow_task_build_id(state) {
             queue.deployment = None;
             queue.build_id = Some(build);
         } else if has_versioning && let Some(registry) = &self.registry {
-            let routing = registry
-                .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
+            let snapshot = registry
+                .workflow_task_listing(state.namespace_id, &state.task_queue.0)
                 .await?;
-            routed_version =
-                super::workflow_task::resolve_workflow_task_target_version(&routing, state)
-                    .deployment_version;
+            let routing = snapshot.workflow_routing(&state.task_queue.0);
+            let target =
+                super::workflow_task::resolve_workflow_task_target_version(&routing, state);
+            if !target.pinned {
+                listing = Some(snapshot);
+            }
+            routed_version = target.deployment_version;
             queue.deployment = routed_version
                 .as_ref()
                 .map(|version| DeploymentId(version.deployment_name.clone()));
@@ -168,10 +298,8 @@ impl DirectQueries {
                 .as_ref()
                 .map(|version| BuildId(version.build_id.clone()));
         }
-        // A sticky worker is eligible only while it still owns the version to
-        // which the query routes. If AUTO_UPGRADE moved the target, v1.31.0
-        // bypasses the old sticky queue and sends the query to the new normal
-        // queue (`TestUnpinnedQuery_Sticky`, versioning_3_test.go @ v1.31.0).
+        // A cache of the superseded build must not answer for the new one
+        // (service/matching/task_queue_partition_manager.go:2214-2224 @ v1.32.0).
         let sticky_route_eligible =
             !has_versioning || routed_version.as_ref() == state.effective_deployment();
         let sticky = state
@@ -179,7 +307,26 @@ impl DirectQueries {
             .as_ref()
             .filter(|affinity| sticky_route_eligible && !affinity.sticky_queue.0.is_empty())
             .cloned();
-        Ok(QueryRoute { queue, sticky })
+        Ok(QueryRoute {
+            queue,
+            sticky,
+            listing,
+        })
+    }
+}
+
+// Only the two named conditions opt into a rejection. Unrecognized wire
+// values and the default admit every status except pause
+// (service/history/api/queryworkflow/api.go:88-119 @ v1.32.0).
+fn rejects_query(status: ExecutionStatus, condition: QueryRejectCondition) -> bool {
+    match status {
+        ExecutionStatus::Running => false,
+        ExecutionStatus::Paused => true,
+        _ => {
+            condition == QueryRejectCondition::NotOpen
+                || (condition == QueryRejectCondition::NotCompletedCleanly
+                    && status != ExecutionStatus::Completed)
+        }
     }
 }
 
@@ -195,28 +342,32 @@ where
     R: RunRepository + 'static,
 {
     /// Read the run for a query with `timeout_after` left, and refuse the query as the
-    /// run's state asks. `None` is a paused run.
+    /// run's state asks. Rejection takes precedence over readiness.
     async fn queried_run(
         &self,
         run_key: RunKey,
+        admitted_id: Option<RunId>,
         timeout_after: Duration,
-    ) -> Result<Option<QueriedRun>> {
+        condition: QueryRejectCondition,
+    ) -> Result<ControlFlow<QueryResult, QueriedRun>> {
         let state = match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => state,
             LoadedRun::Absent => {
+                if let Some(run_id) = admitted_id {
+                    return Err(crate::QueriedRunNotFound(run_id).into());
+                }
                 return Err(crate::KernelRejected(tokeira_kernel::Reject::MissingRun).into());
             }
         };
 
-        // A paused workflow rejects queries without dispatch, matching Temporal:
-        // the run is frozen, so there is no worker turn to evaluate the query
-        // against. The edge translates this into a `QueryRejected` response.
-        if state.status == tokeira_types::ExecutionStatus::Paused {
+        if rejects_query(state.status, condition) {
             runtime_metrics::record_query_dispatch(
                 QueryDispatchPathLabel::Direct,
                 QueryDispatchOutcomeLabel::Rejected,
             );
-            return Ok(None);
+            return Ok(ControlFlow::Break(QueryResult::Rejected {
+                status: state.status,
+            }));
         }
 
         // Leave out a speculative task that was lost before a worker started it. The
@@ -224,26 +375,20 @@ where
         // until its caller's time is up. Only the owner of the run's home holds the
         // requests that tell which updates are lost.
         let mut state = state;
-        let owned = self
-            .shard_owner
-            .read()
-            .expect("shard_owner lock poisoned")
-            .is_active(self.execution_home(&state));
-        if owned {
+        // Working out the home takes the ownership lock, so do that before asking for it.
+        let home = self.execution_home(&state);
+        if self.owns_home(home) {
             tokeira_kernel::forget_lost_updates(&mut state, |update_id| {
                 self.update_registry
                     .contains_registered_update(run_key, update_id)
             });
         }
 
-        // A pinned query must not enter the broker when its target version is
-        // drained and its workflow task-queue family has no eligible poller:
-        // there is no worker that can ever answer it. v1.31.0 fails this
-        // synchronously with ErrBlackholedQuery (`checkQueryBlackholed`,
-        // task_queue_partition_manager.go @ v1.31.0). The runtime combines
-        // authoritative per-run routing with the deployment registry's durable
-        // status and ephemeral poll observations; the edge remains translation-only.
-        if state.effective_behavior() == tokeira_kernel::VersioningBehavior::Pinned
+        // A direct query in a fleet checks drainage at the queue home.
+        // Its workers may never have polled the execution owner. Attached
+        // queries stay here and use the registry's peer observations.
+        if (self.nexus_task_broker.query_fleet().is_none() || state.pending_workflow_task.is_some())
+            && state.effective_behavior() == tokeira_kernel::VersioningBehavior::Pinned
             && let Some(version) = state.effective_deployment()
             && let Some(registry) = self.deployment_registry()
             && registry
@@ -324,7 +469,7 @@ where
         // rides (or is unblocked by) the next workflow task.
         let safe_to_dispatch_directly = has_completed_any_wft
             && (!state.status.is_open() || state.pending_workflow_task.is_none());
-        Ok(Some(QueriedRun {
+        Ok(ControlFlow::Continue(QueriedRun {
             state,
             waits: !safe_to_dispatch_directly,
         }))
@@ -349,9 +494,32 @@ where
         query_args: Payloads,
         timeout_after: Duration,
     ) -> Result<QueryResult> {
-        const PAUSED: QueryResult = QueryResult::Rejected {
-            status: tokeira_types::ExecutionStatus::Paused,
-        };
+        self.query_workflow_with_condition(
+            execution,
+            query_type,
+            query_args,
+            QueryRejectCondition::None,
+            timeout_after,
+        )
+        .await
+    }
+
+    /// Apply the caller's rejection condition to the admission snapshot of the
+    /// resolved run. A later close cannot turn an admitted query into a rejection.
+    pub async fn query_workflow_with_condition(
+        &self,
+        execution: ExecutionRef,
+        query_type: String,
+        query_args: Payloads,
+        condition: QueryRejectCondition,
+        timeout_after: Duration,
+    ) -> Result<QueryResult> {
+        let began = tokio::time::Instant::now();
+        let deadline = self
+            .clock
+            .now()
+            .checked_add(timeout_after)
+            .ok_or_else(|| anyhow!("query deadline exceeds the supported time range"))?;
         let run_key = resolve_published_run(self.repo.as_ref(), &execution)
             .await?
             .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
@@ -365,16 +533,14 @@ where
             .read()
             .expect("shard_owner lock poisoned")
             .acquisition(home);
-        let Some(QueriedRun { state, waits }) = self.queried_run(run_key, timeout_after).await?
-        else {
-            return Ok(PAUSED);
+        let QueriedRun { state, waits } = match self
+            .queried_run(run_key, None, timeout_after, condition)
+            .await?
+        {
+            ControlFlow::Break(rejected) => return Ok(rejected),
+            ControlFlow::Continue(run) => run,
         };
 
-        let deadline = self
-            .clock
-            .now()
-            .checked_add(timeout_after)
-            .ok_or_else(|| anyhow!("query deadline exceeds the supported time range"))?;
         let (response_tx, response_rx) = oneshot::channel();
         let query_id = self.identities.next_uuid().to_string();
         let query = BufferedQuery {
@@ -421,43 +587,66 @@ where
             // handled as if it had come after that commit. v1.32.0 needs no second
             // read, since it buffers the query under the workflow's lock
             // (service/history/api/queryworkflow/api.go:190-204 @ v1.32.0).
-            match self.queried_run(run_key, timeout_after).await? {
-                None => return Ok(PAUSED),
-                Some(run) if run.waits => None,
-                // Whoever takes the query out of the buffer sends it: this call, or
-                // the lane after that commit.
-                Some(run) => self
-                    .buffered_queries
-                    .remove(run_key, &query_id)
-                    .map(|query| (run.state, query)),
+            // Unblocking goes straight to matching. A close after admission
+            // must not reapply the condition (service/history/api/queryworkflow/api.go:211-260 @ v1.32.0).
+            match self
+                .queried_run(
+                    run_key,
+                    Some(state.run_id),
+                    timeout_after,
+                    QueryRejectCondition::None,
+                )
+                .await
+            {
+                Ok(ControlFlow::Continue(run)) if run.waits => None,
+                // Only the side that takes the entry decides. The lane may
+                // already have sent a worker's answer or reported deletion.
+                // If deletion missed this entry, our read names the same run
+                // that history would retry (service/history/api/queryworkflow/api.go:52-73,
+                // service/history/api/retry_util.go:12-18 @ v1.32.0).
+                recheck => {
+                    if let Some(query) = self.buffered_queries.remove(run_key, &query_id) {
+                        match recheck? {
+                            ControlFlow::Break(rejected) => return Ok(rejected),
+                            ControlFlow::Continue(run) => Some((run.state, query)),
+                        }
+                    } else {
+                        None
+                    }
+                }
             }
         } else {
             Some((state, query))
         };
-        if let Some((state, query)) = direct {
-            DirectQueries::new(
-                self.broker.clone(),
-                self.deployment_registry(),
-                self.clock.clone(),
-            )
-            .send(&state, vec![query])
-            .await?;
-            runtime_metrics::record_query_dispatch(
-                QueryDispatchPathLabel::Direct,
-                QueryDispatchOutcomeLabel::Published,
-            );
-        } else {
-            runtime_metrics::record_query_dispatch(
-                QueryDispatchPathLabel::Buffered,
-                QueryDispatchOutcomeLabel::Queued,
-            );
-        }
-
         let timeout_after: std::time::Duration = timeout_after
             .try_into()
             .map_err(|_| anyhow!("query timeout must be non-negative"))?;
-
-        let answer = tokio::time::timeout(timeout_after, response_rx);
+        let answer = tokio::time::timeout_at(began + timeout_after, async {
+            if let Some((state, query)) = direct {
+                runtime_metrics::record_query_dispatch(
+                    QueryDispatchPathLabel::Direct,
+                    QueryDispatchOutcomeLabel::Published,
+                );
+                DirectQueries::new(
+                    self.nexus_task_broker.query_fleet(),
+                    self.broker.clone(),
+                    self.deployment_registry(),
+                    self.clock.clone(),
+                    Some((
+                        self.pick_lane(run_key).clone(),
+                        self.runtime_shutdown.clone(),
+                    )),
+                )
+                .send(Arc::new(state), query)
+                .await;
+            } else {
+                runtime_metrics::record_query_dispatch(
+                    QueryDispatchPathLabel::Buffered,
+                    QueryDispatchOutcomeLabel::Queued,
+                );
+            }
+            response_rx.await?
+        });
         let answer = match hold {
             // v1.32.0 fails the buffered queries of each run when its shard
             // unloads (service/history/workflow/context.go:145-157,
@@ -478,11 +667,12 @@ where
                 cleanup.disarm();
                 Ok(result)
             }
-            // A query that waited was let go: no route to a worker could be read
-            // ([`DirectQueries::release`]), or the run closed before a worker could
-            // answer (`BufferedQueryRegistry::settle`). The caller can ask again.
-            Ok(Err(_)) if waits => Err(crate::errors::BufferedQueryCleared.into()),
-            Ok(Err(_)) => Err(anyhow!("query response channel closed")),
+            // A shutdown or a close before the first task can drop a
+            // buffered sender without a worker answer. Let the caller retry.
+            Ok(Err(error)) if waits && error.is::<oneshot::error::RecvError>() => {
+                Err(crate::errors::BufferedQueryCleared.into())
+            }
+            Ok(Err(error)) => Err(error),
             Err(_) => Err(crate::errors::QueryTimedOut.into()),
         }
     }
@@ -967,7 +1157,36 @@ where
             .try_into()
             .map_err(|_| anyhow!("update timeout must be non-negative"))?;
 
-        match tokio::time::timeout(timeout_after, &mut wait.rx).await {
+        // A stop of the node ends the wait as its timeout does. An answer that is
+        // already there comes first: a rejection is told nowhere else.
+        let mut stopped = false;
+        let mut resolution = tokio::select! {
+            biased;
+            resolution = tokio::time::timeout(timeout_after, &mut wait.rx) => {
+                resolution.map_err(|_elapsed| ())
+            }
+            () = self.update_waits_stopped.cancelled() => {
+                stopped = true;
+                Err(())
+            }
+        };
+        if resolution.is_err() {
+            if let Some(reached) = self
+                .update_lifecycle_snapshot(run_key, execution.clone(), &update_id)
+                .await?
+            {
+                return Ok(reached);
+            }
+            // The update ended while the run was read. If the node stops, its
+            // caller still has time, so it gets what ended the update: the worker's
+            // rejection, or that the update went with its shard, which it then asks
+            // the next owner for. What comes after the caller's time isn't its
+            // answer.
+            if stopped {
+                resolution = wait.rx.try_recv().map(Ok).map_err(drop);
+            }
+        }
+        match resolution {
             Ok(Ok(UpdateResolution::Accepted { accepted_event_id })) => {
                 let _ = accepted_event_id;
                 self.snapshot_or_update_not_found(run_key, execution, &update_id)
@@ -1057,31 +1276,25 @@ where
             Ok(Ok(UpdateResolution::Cleared { accepted: false }) | Err(_)) => {
                 Err(crate::errors::UpdateAbortedByServer.into())
             }
-            // The time is up, so the caller gets the stage that the update has
-            // reached. A rejection leaves no trace in the run. If the run no longer
-            // has the update, it was still only admitted when the time ended
-            // (`WaitLifecycleStage`,
-            // service/history/workflow/update/update.go:244-248 @ v1.32.0). A run
-            // deleted meanwhile has no update to answer for.
-            Err(_) => {
+            // The time is up, or the node stops, and the read above didn't find the
+            // update. A rejection leaves no trace in the run, so the update was
+            // still only admitted when the wait ended (`WaitLifecycleStage`,
+            // service/history/workflow/update/update.go:244-248 @ v1.32.0). The
+            // caller repeats its request, at the next owner if this node stops. A
+            // run deleted meanwhile has no update to answer for.
+            Err(()) => {
                 let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
                     return Err(UpdateLifecycleError::UpdateNotFound { run_key, update_id }.into());
                 };
-                let found = self
-                    .look_up_update_in(run_key, &state, execution.clone(), &update_id)
-                    .await?;
-                Ok(match found {
-                    UpdateLookup::Found(snapshot) => snapshot,
-                    UpdateLookup::Lost | UpdateLookup::Unknown => UpdateLifecycleSnapshot {
-                        workflow_execution: ExecutionRef {
-                            run_id: Some(state.run_id),
-                            ..execution
-                        },
-                        update_id,
-                        update_name: String::new(),
-                        stage: UpdateLifecycleStage::Admitted,
-                        outcome: None,
+                Ok(UpdateLifecycleSnapshot {
+                    workflow_execution: ExecutionRef {
+                        run_id: Some(state.run_id),
+                        ..execution
                     },
+                    update_id,
+                    update_name: String::new(),
+                    stage: UpdateLifecycleStage::Admitted,
+                    outcome: None,
                 })
             }
         }

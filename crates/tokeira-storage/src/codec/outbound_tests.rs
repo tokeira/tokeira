@@ -165,8 +165,8 @@ proptest! {
         prop_assert_eq!(decode_workflow_state(state.run_key, &bytes).unwrap(), state.clone());
         for supported in [PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION, PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION] {
             let error = envelope_payload(WORKFLOW_STATE_KIND, &[supported], state.run_key, &bytes)
-                .unwrap_err().downcast::<BlobFormatError>().unwrap();
-            prop_assert_eq!(error.observed, WORKFLOW_STATE_ENVELOPE_VERSION);
+                .unwrap_err();
+            prop_assert_eq!(tests::unknown_form(&error), WORKFLOW_STATE_ENVELOPE_VERSION);
         }
     }
 
@@ -183,8 +183,8 @@ proptest! {
             tag: OUTBOUND_STATE_SECTION,
             payload: postcard::to_allocvec(&outbound).unwrap(),
         }]).unwrap());
-        prop_assert!(decode_workflow_state(state.run_key, &bytes)
-            .unwrap_err().downcast::<StateExtensionError>().is_ok());
+        let error = decode_workflow_state(state.run_key, &bytes).unwrap_err();
+        prop_assert_eq!(tests::unknown_form(&error), version);
     }
 }
 

@@ -11,7 +11,7 @@ use tokeira_kernel::WorkflowState;
 use tokeira_types::{NamespaceId, RunId};
 use tokio::sync::Notify;
 
-use super::{WorkflowExecution, chain_root};
+use super::WorkflowExecution;
 
 type Chain = (NamespaceId, RunId);
 
@@ -27,7 +27,7 @@ impl ScheduleWatchers {
     /// Called only after a terminal commit, on the task that made it, so it does nothing
     /// but wake the task that waits.
     pub(crate) fn closed(&self, state: &WorkflowState) {
-        if let Some((_, closed)) = self.0.remove(&(state.namespace_id, chain_root(state))) {
+        if let Some((_, closed)) = self.0.remove(&(state.namespace_id, state.first_run())) {
             closed.notify_one();
         }
     }

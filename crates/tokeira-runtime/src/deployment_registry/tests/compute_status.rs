@@ -2,8 +2,9 @@
 
 use super::*;
 use crate::{
-    InMemoryNexusEndpointStore, InMemoryWorkerComputeRepository, NexusEndpointRegistry,
-    NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore,
+    InMemoryWorkerComputeRepository, NexusEndpointRegistry, NexusEndpointSpec,
+    NexusEndpointSpecTarget, nexus::NexusEndpointLookupError,
+    nexus_store_hooks::HookedNexusEndpoints,
 };
 use tokeira_storage::test_hooks::{
     StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
@@ -15,6 +16,7 @@ use tokeira_types::IncarnationId;
 struct ControllerFaults {
     read: AtomicBool,
     write: AtomicBool,
+    lookup: AtomicBool,
     fail_once: AtomicBool,
     conflict_once: AtomicBool,
     pause_next_load: AtomicBool,
@@ -47,6 +49,7 @@ impl StoreHook for ControllerFaults {
             return StoreDecision::Fault(StoreFault::SerializationConflict);
         }
         if (read && self.read.load(Ordering::Relaxed))
+            || (call.method == "find_by_name" && self.lookup.load(Ordering::Relaxed))
             || (call.method == "record_provider_check"
                 && (self.write.load(Ordering::Relaxed)
                     || self.fail_once.swap(false, Ordering::Relaxed)))
@@ -66,7 +69,7 @@ struct Fixture {
     background: WorkerComputeReconciler,
     clock: Arc<AdjustableClock>,
     namespace: WorkerComputeNamespace,
-    endpoints: Arc<InMemoryNexusEndpointStore>,
+    endpoints: NexusEndpointRegistry,
     sink: Arc<RecordingReconcileSink>,
     fault: Arc<ControllerFaults>,
 }
@@ -82,19 +85,20 @@ impl Fixture {
         let deployments = Arc::new(InMemoryStore::default());
         let controllers =
             Arc::new(InMemoryWorkerComputeRepository::default().with_clock(clock.clone()));
-        let endpoints = Arc::new(InMemoryNexusEndpointStore::new());
         let fault = Arc::new(ControllerFaults::default());
+        let endpoints = HookedNexusEndpoints::new(deployments.clone(), fault.clone());
+        let endpoints = NexusEndpointRegistry::new(Arc::new(endpoints));
         let controllers = Arc::new(HookedRepository::new(controllers, fault.clone()));
         let background = WorkerComputeReconciler::new(
             deployments.clone(),
             controllers.clone(),
-            NexusEndpointRegistry::new(endpoints.clone()),
+            endpoints.clone(),
             IncarnationId::new(),
         );
         let reconciler = WorkerComputeReconciler::new(
             deployments.clone(),
             controllers,
-            NexusEndpointRegistry::new(endpoints.clone()),
+            endpoints.clone(),
             IncarnationId::new(),
         );
         let registry =
@@ -141,7 +145,7 @@ impl Fixture {
         self.registry.update_compute_config(cmd).await.unwrap();
     }
 
-    fn register(&self) {
+    async fn register(&self) {
         self.endpoints
             .create(
                 NexusEndpointSpec {
@@ -153,6 +157,7 @@ impl Fixture {
                 },
                 0,
             )
+            .await
             .unwrap();
     }
 
@@ -210,7 +215,7 @@ async fn provider_check_on_hint_or_sweep_tracks_replacement_removal_and_six_hour
                     .error_message
                     .contains("endpoint 'capacity' is not registered")
             );
-            f.register();
+            f.register().await;
             f.clock
                 .advance(Duration::hours(6) - Duration::nanoseconds(1));
             f.sweep().await;
@@ -267,7 +272,7 @@ async fn validation_records_only_the_stored_configuration_and_reports_failure() 
         assert!(
             matches!(err, RegistryError::InvalidArgument(message) if message == first.error_message)
         );
-        f.register();
+        f.register().await;
         f.clock.advance(Duration::seconds(1));
         let mut remove = cmd.clone();
         remove.removals.insert("main".into());
@@ -288,7 +293,7 @@ async fn failed_early_validation_write_retries_on_the_next_sweep() {
         f.store(Some("no-sync"), "one").await;
         f.sweep().await;
         let first = f.status().await.unwrap();
-        f.register();
+        f.register().await;
         f.clock.advance(Duration::seconds(1));
         f.fault.fail_once.store(true, Ordering::Relaxed);
         let cmd = validate_compute_cmd(f.namespace.namespace_id, "d", Some("b"));
@@ -312,7 +317,7 @@ async fn failed_retry_marker_preserves_the_stored_deadline() {
         f.store(Some("no-sync"), "one").await;
         f.sweep().await;
         let first = f.status().await.unwrap();
-        f.register();
+        f.register().await;
         f.fault.write.store(true, Ordering::Relaxed);
         let cmd = validate_compute_cmd(f.namespace.namespace_id, "d", Some("b"));
         assert!(matches!(
@@ -382,7 +387,7 @@ async fn polled_build_starts_unchecked_after_deletion_or_eviction() {
                 .await
                 .unwrap();
             assert!(f.status().await.is_none());
-            f.register();
+            f.register().await;
             f.store(Some("no-sync"), "two").await;
             assert!(f.status().await.is_none());
             f.sweep().await;
@@ -412,7 +417,7 @@ async fn restoring_identical_config_is_due_on_another_node() {
                     .await
                     .unwrap();
             }
-            f.register();
+            f.register().await;
             f.clock.advance(Duration::seconds(1));
             f.store(Some("no-sync"), "restore").await;
             assert_eq!(f.status().await.unwrap().error_message, first.error_message);
@@ -433,7 +438,7 @@ async fn identical_restore_before_removal_reads_the_version_is_due_on_hint() {
         f.sweep().await;
         let first = f.status().await.unwrap();
         assert!(!first.error_message.is_empty());
-        f.register();
+        f.register().await;
         f.clock.advance(Duration::seconds(1));
 
         f.fault.pause_next_load.store(true, Ordering::Relaxed);
@@ -465,7 +470,7 @@ async fn failed_removal_write_keeps_deadline_if_restore_precedes_sweep() {
         f.store(Some("no-sync"), "one").await;
         f.sweep().await;
         let first = f.status().await.unwrap();
-        f.register();
+        f.register().await;
         f.fault.fail_once.store(true, Ordering::Relaxed);
         f.store(None, "remove").await;
         f.store(Some("no-sync"), "restore").await;
@@ -497,6 +502,32 @@ async fn hint_still_activates_scaling_when_check_write_fails() {
         let record = f.reconciler.load_controller(&key).await.unwrap().unwrap();
         assert!(record.provider_check.is_none());
         assert!(record.groups.values().any(|g| g.last_action_id.is_some()));
+    })
+    .await;
+}
+
+// Nobody knows then whether the endpoint exists. "Not registered" would stand for six hours.
+#[tokio::test]
+async fn an_endpoint_lookup_without_an_answer_records_no_check() {
+    in_task(TaskKey::root("silent endpoints"), async {
+        let f = Fixture::new().await;
+        f.register().await;
+        f.store(Some("no-sync"), "one").await;
+        let key = f.sink.0.lock().unwrap().pop().unwrap();
+        f.fault.lookup.store(true, Ordering::Relaxed);
+        let hint = f
+            .reconciler
+            .reconcile_key(&f.namespace, &key, f.clock.now());
+        assert!(hint.await.unwrap_err().is::<NexusEndpointLookupError>());
+        let cmd = validate_compute_cmd(f.namespace.namespace_id, "d", Some("b"));
+        assert!(matches!(
+            f.registry.validate_compute_config(cmd).await,
+            Err(RegistryError::StoreUnavailable(_))
+        ));
+        assert_eq!(f.status().await, None);
+        f.fault.lookup.store(false, Ordering::Relaxed);
+        f.sweep().await;
+        assert!(f.status().await.unwrap().error_message.is_empty());
     })
     .await;
 }

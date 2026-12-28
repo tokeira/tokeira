@@ -31,8 +31,9 @@ struct Nodes {
 impl Nodes {
     async fn new(eager: bool) -> Self {
         let store = Arc::new(InMemoryStore::with_shard_count(1));
-        let a = fenced_node(store.clone(), NODE_A).with_activity_eager_execution(eager);
-        let b = fenced_node(store.clone(), NODE_B);
+        let a = fenced_node(store.clone(), NODE_A, tokeira_clock::system_clock())
+            .with_activity_eager_execution(eager);
+        let b = fenced_node(store.clone(), NODE_B, tokeira_clock::system_clock());
         a.acquire_shard(HOME).await.unwrap();
         Self { store, a, b }
     }
@@ -289,11 +290,12 @@ fn assert_not_owner(answer: Result<()>, case: &str) {
 
 /// `node` resolves no activity of the run by ID, whatever the activity's state.
 async fn assert_answers_for_no_activity(node: &Node, run_key: RunKey) {
-    let by_id = node.resolve_activity_token(run_key, ACTIVITY).await;
-    assert!(
-        matches!(by_id, Err(crate::ActivityTokenResolutionError::NotOwner(_))),
-        "{by_id:?}"
-    );
+    match node.resolve_activity_token(run_key, ACTIVITY).await {
+        Err(crate::ActivityTokenResolutionError::Runtime(error)) => {
+            assert!(error.is::<NotShardOwner>(), "{error:?}");
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 fn assert_activity_gone(answer: Result<()>, case: &str) {
@@ -744,7 +746,7 @@ async fn a_refused_reply_from_before_a_move_frees_the_query_behind_its_task() {
             assert_not_owner(TaskReply::BadCommand.send(former, &task).await, &case);
             assert!(queries.has_buffered(run.run_key), "{case}");
             assert_workflow_task_gone(TaskReply::BadCommand.send(owner, &task).await, &case);
-            let query = if admitted_again {
+            if admitted_again {
                 let next = workflow_task(owner, &queue).await;
                 assert_ne!(next.token.logical_seq, task.token.logical_seq, "{case}");
                 // The task's transport takes the query out of the buffer.
@@ -752,7 +754,7 @@ async fn a_refused_reply_from_before_a_move_frees_the_query_behind_its_task() {
                     .drain_all(run.run_key)
                     .try_into()
                     .unwrap_or_else(|queries: Vec<_>| panic!("{case}: {} queries", queries.len()));
-                query.response_tx
+                query.response_tx.send(Ok(answered.clone())).unwrap();
             } else {
                 let pending = nodes.state(run.run_key).await.pending_workflow_task;
                 assert!(pending.is_none(), "{case}: {pending:?}");
@@ -760,10 +762,13 @@ async fn a_refused_reply_from_before_a_move_frees_the_query_behind_its_task() {
                     .broker()
                     .poll_query_task(&queue, &worker(), WAIT)
                     .await;
-                query.expect(&case).response_tx
-            };
+                query
+                    .expect(&case)
+                    .response_tx
+                    .send(answered.clone())
+                    .unwrap();
+            }
             assert_eq!(nodes.history(run.run_key).await, history, "{case}");
-            query.send(answered.clone()).unwrap();
         };
         let (name, arguments) = ("query".to_string(), Payloads::default());
         let query = owner.query_workflow(execution(&run), name, arguments, Duration::seconds(30));
@@ -814,20 +819,40 @@ async fn a_caller_from_before_a_move_learns_the_outcome_stored_elsewhere() {
 enum Departure {
     /// The node gives it up.
     GivenUp,
+    /// The node gives up all that it holds, as a process on its own does at its
+    /// end.
+    AllGivenUp,
+    /// The lease runs out by the node's clock.
+    Lapsed,
     /// The node learns that it lost the lease.
     LeaseLost,
     /// The node lost the lease and takes a new one before it noticed.
     TakenAnew,
+    /// The node's background work ends, which holds its homes.
+    WorkEnded,
 }
 
 impl Departure {
-    const ALL: [Self; 3] = [Self::GivenUp, Self::LeaseLost, Self::TakenAnew];
+    /// Those after which the node can hold the home again.
+    const ALL: [Self; 5] = [
+        Self::GivenUp,
+        Self::AllGivenUp,
+        Self::Lapsed,
+        Self::LeaseLost,
+        Self::TakenAnew,
+    ];
 
     async fn leave_a(self, nodes: &Nodes) {
         match self {
             Self::GivenUp => MembershipShardLifecycle::relinquish_shard(&nodes.a, HOME)
                 .await
                 .unwrap(),
+            Self::AllGivenUp => nodes.a.release_self_assigned_shards().await.unwrap(),
+            Self::Lapsed => {
+                let acquisition = nodes.a.shard_owner.read().unwrap().acquisition(HOME);
+                *acquisition.unwrap().deadline.lock().unwrap() = Some(tokio::time::Instant::now());
+            }
+            Self::WorkEnded => nodes.a.runtime_shutdown.begin_shutdown(),
             Self::LeaseLost => {
                 let held = epoch(&nodes.a).unwrap();
                 nodes.taken_over().await;
@@ -847,7 +872,7 @@ impl Departure {
 /// stage; any other caller is told to ask again.
 #[tokio::test]
 async fn an_update_caller_is_answered_when_the_home_leaves() {
-    for departure in Departure::ALL {
+    for departure in Departure::ALL.into_iter().chain([Departure::WorkEnded]) {
         for accepted in [false, true] {
             let case = format!("{departure:?}, accepted {accepted}");
             let nodes = Nodes::new(false).await;
@@ -1117,6 +1142,108 @@ async fn waiting_for_an_update_accepted_earlier_reads_nothing() {
         reads.push([after[0] - before[0], after[1] - before[1]]);
     }
     assert_eq!(reads[0], reads[1]);
+}
+
+/// A stopping node ends its waits while it gives up its shards. A caller whose
+/// shard leaves while the node looks up what to tell it still hears of its update,
+/// and never that there is none.
+#[tokio::test(start_paused = true)]
+async fn a_stop_never_denies_an_update_that_leaves_with_its_shard() {
+    for accepted in [false, true] {
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, queue, run) = idle_run_on(&repo).await;
+        let home = node.home_for_identity(run.origin.namespace_id, &run.workflow_id);
+        if accepted {
+            accept_update(&node, &queue, &run).await;
+        }
+        let steps = async {
+            until_callers_wait(&node, &run, 1).await;
+            // The paused clock moves on only once the caller has nothing left to
+            // do but wait, so its next read is the one after the stop.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            let (looks, go_on) = repo.pause(Point::Loaded);
+            node.stop_polls().await;
+            looks.await.unwrap();
+            node.relinquish_shard(home).await;
+            go_on.send(()).unwrap();
+        };
+        let asked = async { tokio::join!(send_update(&node, &run), steps) };
+        let (answer, ()) = in_time(&format!("accepted {accepted}"), asked).await;
+        if accepted {
+            assert_eq!(answer.unwrap().stage, UpdateLifecycleStage::Accepted);
+        } else {
+            let error = answer.expect_err("the update isn't accepted");
+            assert!(error.is::<crate::UpdateAbortedByServer>(), "{error:?}");
+        }
+    }
+}
+
+/// A stopping node still takes the replies of workers. The caller of an update that one
+/// rejects meanwhile hears of it, since no other node could tell.
+#[tokio::test(start_paused = true)]
+async fn a_rejection_during_a_stop_reaches_its_caller() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let (node, queue, run) = idle_run_on(&repo).await;
+    let steps = async {
+        until_callers_wait(&node, &run, 1).await;
+        let mut reply = completion(&workflow_task(&node, &queue).await, false);
+        reply.commands = vec![update_rejected()];
+        // As above, the caller's next read is the one after the stop.
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let (looks, go_on) = repo.pause(Point::Loaded);
+        node.stop_polls().await;
+        looks.await.unwrap();
+        node.complete_workflow_task(reply).await.unwrap();
+        go_on.send(()).unwrap();
+    };
+    let asked = async { tokio::join!(send_update(&node, &run), steps) };
+    let (answer, ()) = in_time("a rejection", asked).await;
+    let outcome = answer.unwrap().outcome;
+    assert!(
+        matches!(outcome, Some(crate::UpdateOutcome::Rejected { .. })),
+        "{outcome:?}"
+    );
+}
+
+/// A home can leave while the store's word that an update has completed is still
+/// on its way. The node doesn't know the outcome then, so it tells the caller to
+/// ask again, who finds it at the next owner. Once the node has heard, its callers
+/// have the outcome, whatever becomes of the home.
+#[tokio::test]
+async fn a_caller_gets_the_outcome_that_is_known_when_the_home_leaves() {
+    for known in [false, true] {
+        let case = format!("known {known}");
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, queue, run) = idle_run_on(&repo).await;
+        let home = node.home_for_identity(run.origin.namespace_id, &run.workflow_id);
+        let steps = async {
+            let task = workflow_task(&node, &queue).await;
+            let mut reply = completion(&task, false);
+            reply.commands = vec![update_accepted(), update_completed()];
+            let (stored, go_on) = repo.pause(Point::Committed);
+            let leaves = async {
+                stored.await.unwrap();
+                if !known {
+                    node.relinquish_shard(home).await;
+                }
+                go_on.send(()).unwrap();
+            };
+            let (replied, ()) = tokio::join!(node.complete_workflow_task(reply), leaves);
+            replied.unwrap();
+            node.relinquish_shard(home).await;
+        };
+        let asked = async { tokio::join!(send_update(&node, &run), steps) };
+        let (answer, ()) = in_time(&case, asked).await;
+        if known {
+            assert_update_completed(&answer.unwrap().outcome.unwrap(), &case);
+        } else {
+            let error = answer.expect_err(&case);
+            assert!(error.is::<crate::UpdateAbortedByServer>(), "{error:?}");
+        }
+        let next = node_on_repo(&repo).await;
+        let again = in_time(&case, send_update(&next, &run)).await;
+        assert_update_completed(&again.unwrap().outcome.unwrap(), &case);
+    }
 }
 
 /// A caller can attach to an update that another caller is still admitting. When
@@ -1543,10 +1670,16 @@ pub(super) async fn reset_past_the_first_task<R: RunRepository + 'static>(
     node: &TokeiraRuntime<R>,
     run: &StartedWorkflowTask,
 ) -> RunId {
-    let run_id = RunId::new();
+    try_reset_past_the_first_task(node, run).await.unwrap()
+}
+
+pub(super) async fn try_reset_past_the_first_task<R: RunRepository + 'static>(
+    node: &TokeiraRuntime<R>,
+    run: &StartedWorkflowTask,
+) -> Result<RunId> {
     let reset = tokeira_kernel::ResetRequest {
         fork_event_id: 4,
-        new_run_id: run_id,
+        new_run_id: RunId::new(),
         reapply_exclude_signal: false,
         reapply_exclude_update: false,
         reapply_exclude_nexus: false,
@@ -1560,10 +1693,8 @@ pub(super) async fn reset_past_the_first_task<R: RunRepository + 'static>(
         },
         now: OffsetDateTime::now_utc(),
     };
-    Box::pin(node.reset_workflow(execution(run), reset))
-        .await
-        .unwrap();
-    run_id
+    let answer = Box::pin(node.reset_workflow(execution(run), reset)).await?;
+    Ok(answer.successor_run_id)
 }
 
 /// A worker that completes a task without a word about an update that the task's
@@ -1764,11 +1895,12 @@ async fn a_refused_close_is_forgotten_with_the_home() {
         };
         in_time(&format!("{departure:?}, the mark"), leaving).await;
         match departure {
-            Departure::GivenUp => {
+            Departure::GivenUp | Departure::AllGivenUp | Departure::Lapsed => {
                 node.acquire_shard(HOME).await.unwrap();
             }
             Departure::LeaseLost => hand_over(&nodes.b, node).await,
             Departure::TakenAnew => {}
+            Departure::WorkEnded => unreachable!("this node holds no home again"),
         }
         for (what, answer) in ask().await {
             answer.unwrap_or_else(|error| panic!("{departure:?}, {what}: {error:?}"));

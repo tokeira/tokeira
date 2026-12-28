@@ -112,7 +112,7 @@ termination). The new run becomes the chain's current.
 - `crates/tokeira-kernel/src/kernel.rs:1301` (`apply_reset`), `:1302` (`expect_open` — the
   closed-run gate), `:1333-1345` (WFTFailed on the predecessor + `close(Terminated)`), `:1359`
   (`apply_parent_close_policy`), `:266` (`replay_history_prefix`), `:447`
-  (`original_execution_run_id` propagation).
+  (a start records the run's own ID as `original_execution_run_id`).
 - `crates/tokeira-kernel/src/event.rs:540-641` (update event kinds — **no `UpdateAdmitted`**),
   `:561` (`WorkflowExecutionOptionsUpdated`), `:84` (`original_execution_run_id`).
 - `crates/tokeira-edge/src/translate/mod.rs:891-898` (Edge `ResetWorkflowExecutionRequest` — no

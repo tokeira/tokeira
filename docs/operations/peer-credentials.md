@@ -78,7 +78,7 @@ reply, leaves the task to the execution home's sticky sweep or to the queue home
 | `selected_queue`, `queue_kind` | Nonempty full queue name, optional deployment/build coordinates with presence preserved, known normal/sticky kind. A build coordinate requires a deployment coordinate. |
 | `routing` | Known live/exact mode; live has no fixed coordinates, exact requires a deployment. |
 | `version_directive` | Known behavior; pinned requires deployment/build. Assigned build remains optional source routing information. |
-| `scheduled_at`, `priority` | Valid protobuf timestamp; finite nonnegative fairness weight. Original scheduling time and priority are preserved. |
+| `scheduled_at`, `priority` | Valid protobuf timestamp; any fairness weight is taken as it is. Original scheduling time and priority are preserved. |
 | `sticky_origin` | Required for sticky delivery; both original queues, worker identity and valid deadline at or after scheduling are required. Sticky selection matches the original sticky queue; normal fallback retains the original normal name and deadline. |
 | `workflow_id`, `use_ramping_version` | Nonempty workflow ID and the version directive's ramping flag: inputs to the receiver's own current or ramping version selection. |
 | Outcome | Known `Admitted`, `Known`, `StickyUnavailable`, `NotHome`, `Full` or `Expired`; a known reason is present exactly for `StickyUnavailable`. |
@@ -105,7 +105,7 @@ is a tested obligation, not a proved latency bound.
 | `selected_queue` | Required, with a nonempty name. Optional deployment/build coordinates preserve presence, including present empty values; a build without a deployment is accepted. The method implies a normal activity queue; no task-kind or sticky field is sent. |
 | `dispatch_revision` | Full signed 64-bit value, including zero and negative values. |
 | `dispatch_at`, `expires_at` | Required timestamps, with seconds from -62,135,596,800 through 253,402,300,799 and nanos from 0 through 999,999,999, representable by the runtime clock. Expiry must be strictly after eligibility. |
-| `priority` | Optional; preserves absence, signed priority key and fairness key. Fairness weight must be finite and nonnegative; zero retains unset semantics. |
+| `priority` | Optional; preserves absence, signed priority key and fairness key. Any fairness weight is taken as it is; zero retains unset semantics. |
 | Outcome | Known `Admitted`, `Known`, `NotHome`, `Full`, `Expired` or `NotDue`. Zero/unspecified and unknown values are malformed replies. |
 
 Invalid request shapes are `InvalidArgument`. Unknown protobuf fields follow normal compatibility rules and

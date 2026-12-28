@@ -18,11 +18,13 @@ const LARGEST_PRIMARY_KEY: usize = 993;
 const LARGEST_INDEX_ENTRY: usize = 1003;
 
 /// The longest value of each text column that is part of a key.
-const TEXT_BYTES: [(&str, &str, usize); 2] = [
+const TEXT_BYTES: [(&str, &str, usize); 3] = [
     // A SHA-256 in hexadecimal.
     ("tokeira_batch_operation", "job_key", 64),
     // v1.32.0 puts 23 bytes before it and allows 1,000 for both.
     ("tokeira_schedule", "schedule_id", 977),
+    // `LONGEST_NAME` in `dsql/nexus_endpoint.rs`. The default limit of a call is 200.
+    ("nexus_endpoint", "name", 987),
 ];
 
 #[derive(Debug, Default)]
@@ -30,17 +32,23 @@ struct Table {
     /// The type of each column.
     columns: BTreeMap<String, String>,
     primary_key: Vec<String>,
+    /// The index that each unique constraint makes, with its columns.
+    unique: Vec<(String, Vec<String>)>,
 }
 
 impl Table {
-    /// Read the part of a statement in lower case behind the first parenthesis, with a column
-    /// or the key on each line.
+    /// Read the part of a statement in lower case behind the first parenthesis, with a
+    /// column, the key or a named constraint on each line.
     fn parse(body: &str) -> Self {
         let mut table = Self::default();
         for line in body.lines() {
             let line = line.trim().trim_end_matches(',');
             if let Some(columns) = line.strip_prefix("primary key ") {
                 table.primary_key = names(columns);
+            } else if let Some(constraint) = line.strip_prefix("constraint ") {
+                let (name, rest) = constraint.split_once(" unique ").unwrap();
+                let columns = rest.split_inclusive(')').next().unwrap();
+                table.unique.push((name.to_owned(), names(columns)));
             } else if let Some((column, rest)) = line.split_once(' ') {
                 if rest.contains("primary key") {
                     table.primary_key = vec![column.to_owned()];
@@ -89,7 +97,11 @@ fn key_sizes(statements: &[String]) -> (BTreeMap<String, usize>, BTreeMap<String
         if let Some(rest) = statement.strip_prefix("create table if not exists ") {
             let (name, body) = rest.split_once(" (").unwrap();
             let table = Table::parse(body);
-            keys.insert(name.to_owned(), table.bytes(name, &table.primary_key));
+            let key = table.bytes(name, &table.primary_key);
+            keys.insert(name.to_owned(), key);
+            for (index, columns) in &table.unique {
+                indexes.insert(index.clone(), table.bytes(name, columns) + key);
+            }
             tables.insert(name.to_owned(), table);
         } else if statement.contains(" index async ") {
             let words: Vec<_> = statement.split_whitespace().collect();
@@ -138,13 +150,18 @@ fn a_key_is_read_however_the_table_names_it() {
                        at timestamptz\n);";
     let index = "create index async if not exists idx_two\non two (at)\ninclude (number);";
     let older = "create index async if not exists idx_old on old (name);";
-    let statements = [own_line, column_line, index, older].map(str::to_owned);
+    let unique = "create table if not exists three (\n    id uuid not null primary key,\n    \
+                  at bigint,\n    constraint three_at unique (at) include (id)\n);";
+    let statements = [own_line, column_line, index, older, unique].map(str::to_owned);
     let (keys, indexes) = key_sizes(&statements);
     assert_eq!(
         keys,
-        BTreeMap::from([("one".into(), 24), ("two".into(), 4)])
+        BTreeMap::from([("one".into(), 24), ("two".into(), 4), ("three".into(), 16)])
     );
-    assert_eq!(indexes, BTreeMap::from([("idx_two".into(), 12)]));
+    assert_eq!(
+        indexes,
+        BTreeMap::from([("idx_two".into(), 12), ("three_at".into(), 24)])
+    );
 }
 
 #[test]
@@ -155,6 +172,7 @@ fn the_longest_ids_fit_every_key() {
         "tokeira_batch_operation_part",
         "tokeira_schedule",
         "tokeira_schedule_value",
+        "nexus_endpoint",
     ] {
         assert!(keys.contains_key(table), "{table} was not read");
     }
@@ -162,6 +180,7 @@ fn the_longest_ids_fit_every_key() {
         "idx_batch_operation_running",
         "idx_schedule_wake",
         "idx_schedule_asked",
+        "nexus_endpoint_name_key",
     ] {
         assert!(indexes.contains_key(index), "{index} was not read");
     }

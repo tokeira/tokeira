@@ -1,12 +1,15 @@
 //! Reference-only destination admission shared by local and authenticated peer
 //! delivery. Transport observations never retire work or authorize source writes.
 
+use std::{collections::BTreeSet, sync::Arc};
+
 use anyhow::Result;
 use async_trait::async_trait;
 use tokeira_storage::{DeliveryGuard, RequestRecord, RunRepository, WriteFence};
 use tokeira_types::{
     ExecutionRef, NamespaceId, RequestId, RunId, RunKey, ShardId, TransitionSeq, WorkflowId,
 };
+use tokio::sync::watch;
 use tonic::Code;
 
 use crate::signal_limits::signal_record_id;
@@ -183,6 +186,14 @@ pub struct OutboundDeliveryReference {
     pub destination: RunKey,
     /// Placement hint, checked against the hydrated identity.
     pub destination_home: ShardId,
+    /// The receiver must know every form of this release that the recipe
+    /// holds. An owner that still runs 0.9.1 would do the work without them,
+    /// and the loss would stay. The flag travels as a phase number that such
+    /// an owner declines before it reads or writes anything. A receiver of
+    /// this release does the same work with it and without it. Only a child's
+    /// start, its replacement, its result, and an external signal or
+    /// cancellation can carry it.
+    pub exact: bool,
 }
 
 /// Definitive external-operation refusals; transport failures are never causes.
@@ -224,6 +235,94 @@ pub enum OutboundDeliveryOutcome {
     NotOwner,
     /// No definitive outcome; the durable source obligation remains pending.
     Retryable,
+    /// The owner didn't know the phase of an exact reference, so it runs an
+    /// older release. It did nothing. The transport concludes this from the
+    /// refusal, and no receiver sends it.
+    OlderReceiver,
+}
+
+/// The work waits for its shard to move, and is never refused for this reason.
+/// The driver retries it as it does any failure, so the obligation stays
+/// stored until an owner of this release takes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "the owner of shard {} runs an older release and can't take this work without a loss; \
+     it is tried again when the shard has moved", .0.0
+)]
+pub(crate) struct ReceiverIsOlder(pub(crate) ShardId);
+
+/// Which shard a failed delivery waits for. Its owner couldn't be reached or had
+/// given the shard up, couldn't read what the sender stored, or runs an older
+/// release. All of that can end when the shard moves.
+///
+/// It is context on the error, so whoever asks the error for its own type still
+/// finds it. Only a delivery to another node gets it: a failure of this node has
+/// nothing to do with where the shards are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("the delivery to shard {} failed", .0.0)]
+pub(crate) struct WaitsForShard(pub(crate) ShardId);
+
+impl WaitsForShard {
+    pub(crate) fn after(self, error: impl Into<anyhow::Error>) -> anyhow::Error {
+        error.into().context(self)
+    }
+}
+
+/// What has to happen before work can go out that a node of 0.9.1 would alter
+/// or refuse for good.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum UpgradeWait {
+    /// This shard moves to this release.
+    Shard(ShardId),
+    /// The upgrade ends. For work that doesn't say which shard it needs, or that
+    /// any older node would refuse.
+    Finish,
+}
+
+/// The shards that have yet to move to this release, or `None` while no upgrade
+/// is known.
+///
+/// Work that waits for one of them can't be done before it has moved, and its
+/// tries lie up to 64 seconds apart by then. Whoever follows the upgrade says
+/// here what it has seen. The outbound driver then tries that work at once when
+/// a shard has left the set. A Nexus callback that an older node would alter or
+/// refuse isn't even tried before that.
+///
+/// Clones share one set. Without anybody who sets it, the driver goes by its
+/// ordinary waits, and no callback is kept back.
+#[derive(Clone, Debug, Default)]
+pub struct UnmovedShards(Arc<watch::Sender<Option<BTreeSet<ShardId>>>>);
+
+impl UnmovedShards {
+    /// Replace the set. A shard that has just lost its older owner still belongs
+    /// to it until its next owner has it: between the two nobody takes the work.
+    /// `None` says that the upgrade is finished.
+    pub fn set(&self, shards: Option<BTreeSet<ShardId>>) {
+        self.0.send_if_modified(|known| {
+            let news = *known != shards;
+            *known = shards;
+            news
+        });
+    }
+
+    /// The set as it was last given.
+    #[must_use]
+    pub fn get(&self) -> Option<BTreeSet<ShardId>> {
+        self.0.borrow().clone()
+    }
+
+    /// Whether what `wait` names is still to come. Without a known upgrade
+    /// nothing is.
+    pub(crate) fn awaits(&self, wait: UpgradeWait) -> bool {
+        self.0.borrow().as_ref().is_some_and(|unmoved| match wait {
+            UpgradeWait::Shard(shard) => unmoved.contains(&shard),
+            UpgradeWait::Finish => true,
+        })
+    }
+
+    pub(crate) fn subscribe(&self) -> watch::Receiver<Option<BTreeSet<ShardId>>> {
+        self.0.subscribe()
+    }
 }
 
 /// Bounded transport installed only by peer-enabled bootstrap. Implementations

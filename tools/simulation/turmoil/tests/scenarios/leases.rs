@@ -22,7 +22,8 @@ fn bundles_keep_one_owner_per_epoch_while_the_cluster_forms() {
     logs();
     let mut run = topology::cluster(seed()).expect("the cluster builds");
     run.observe(oracle::one_owner_per_epoch);
-    run.worker(|trace| workload::one_activity_across_nodes(trace, QueuePlacement::Any));
+    let store = run.store();
+    run.worker(|trace| workload::one_activity_across_nodes(trace, store, QueuePlacement::Any));
     let trace = run.drive([]).expect("the simulation runs to the end");
     assert!(
         trace.completed("workflow"),
@@ -42,7 +43,8 @@ fn a_lease_after(fault: Action) -> Trace {
     logs();
     let mut run = topology::cluster(seed()).expect("the cluster builds");
     run.observe(oracle::one_owner_per_epoch);
-    run.worker(workload::work_a_lease_later);
+    let store = run.store();
+    run.worker(|trace| workload::work_a_lease_later(trace, store));
     run.drive([Fault::when_seen(HOME_CHOSEN, fault)])
         .expect("the simulation runs to the end")
 }
@@ -51,8 +53,6 @@ fn a_lease_after(fault: Action) -> Trace {
 // leases lapse, and it must admit nothing on them from then on
 // (`bundle-lease-fence`, Property 3: a lapsed owner admits nothing).
 #[test]
-#[ignore = "the edge's HistoryNotifyingRepository does not pass on bundle_lease_duration, so \
-            the runtime never sets its lease deadline and serves the start on a lapsed lease"]
 fn a_node_that_cannot_renew_admits_nothing_once_its_leases_lapse() {
     let trace = a_lease_after(Action::StallRenewals(CUT_NODE));
     assert!(
@@ -68,8 +68,6 @@ fn a_node_that_cannot_renew_admits_nothing_once_its_leases_lapse() {
 // Liveness: once the lease on the workflow's home lapses, the other node takes
 // the home over at a higher epoch and serves the workflow to completion.
 #[test]
-#[ignore = "the controller offers a node only bundles nobody owns, whether or not the lease \
-            has lapsed, so no node is offered the lapsed home"]
 fn a_lapsed_home_is_taken_over_and_its_workflow_completes() {
     let trace = a_lease_after(Action::StallRenewals(CUT_NODE));
     taken_over(&trace);
@@ -77,8 +75,6 @@ fn a_lapsed_home_is_taken_over_and_its_workflow_completes() {
 
 // As above, with the owner crashed rather than cut off.
 #[test]
-#[ignore = "the controller offers a node only bundles nobody owns, whether or not the lease \
-            has lapsed, so no node is offered the crashed node's home"]
 fn a_crashed_nodes_home_is_taken_over_and_its_workflow_completes() {
     let trace = a_lease_after(Action::Crash(CUT_NODE));
     taken_over(&trace);
@@ -88,9 +84,6 @@ fn a_crashed_nodes_home_is_taken_over_and_its_workflow_completes() {
 // leases still name the old one. Once they lapse, its home must be served
 // again, by the restarted node or the other one.
 #[test]
-#[ignore = "the controller offers only bundles nobody owns, and the lapsed leases still name \
-            the old incarnation, so no node is offered them; the restarted node's edge routes \
-            its old self's bundles as a remote node and refuses the start"]
 fn a_restarted_nodes_home_is_served_again() {
     let trace = a_lease_after(Action::Bounce(CUT_NODE));
     assert!(

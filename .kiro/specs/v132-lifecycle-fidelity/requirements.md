@@ -1420,8 +1420,11 @@ that replay, reset and history readers see the update that ran.
    update's id, name and arguments SHALL stay readable and SHALL read as it did:
    `accepted_request` and the admitted `request` hold that id, name and arguments,
    the admitted origin is `REAPPLY`, and the completed `meta.identity` is empty.
-9. A release that does not know the forms of criterion 8 SHALL fail to read a history
-   batch that holds one, and SHALL NOT read it as other events.
+9. In a stored history batch, release 0.9.1 SHALL read the earlier form in the place of
+   each form of criterion 8: with the id and name, and with the arguments or the outcome
+   where the event has them. An empty outcome SHALL read as a success without payloads
+   (`.kiro/specs/online-upgrades/design.md`). This release SHALL read the whole request
+   and the identity from the same batch.
 10. THE callbacks an update's request carries SHALL NOT be registered or delivered, as
     in stock `1.32.0`, where update callbacks are off (Requirement 7.2, 7.5;
     `service/history/workflow/mutable_state_impl.go:3355-3372 @ v1.32.0`). THE
@@ -1478,8 +1481,9 @@ that replay, reset and history readers see the update that ran.
     (`service/history/api/updateworkflow/api.go:276-311 @ v1.32.0`). For example, a
     worker that accepts `u1` and answers it with `outcome {}` completes `u1`, and a
     client that waits for completion gets stage `COMPLETED` with `outcome {}`, not a
-    success without payloads. THE stored history SHALL hold such an event only in a
-    batch, or a snapshot, whose version an earlier release refuses.
+    success without payloads. THE stored history, and a snapshot, SHALL keep such an
+    outcome apart from a success without payloads, so that a restart changes none of
+    these answers.
 14. WHEN a worker rejects an update that it has accepted, THE workflow task SHALL fail
     with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the message `invalid state
     transition attempted for Update <update id>: received *update.Rejection message
@@ -2473,6 +2477,54 @@ from the first attempt at second 0.
     from a whole replacement or the original schedule on restore
     (`common/activityoptions/merge.go:77-122` and
     `service/history/api/updateactivityoptions/api.go:186-212,288-291,321,359-382 @ v1.32.0`).
+19. WHEN a workflow fails with an application failure that carries
+    `next_retry_delay` and its policy permits a retry, THE next run SHALL wait
+    that long instead of the policy's interval. The policy's maximum interval
+    SHALL bound the delay and SHALL replace a zero or negative one. Without a
+    maximum, a zero or negative delay SHALL end the retries with
+    `RETRY_STATE_TIMEOUT`. For example, with an initial interval of 1 second
+    and a maximum of 100, a requested 30 seconds starts the next run after 30
+    seconds, and a requested 300 seconds or zero starts it after 100
+    (`service/history/workflow/retry.go:46-68,99-107 @ v1.32.0`).
+20. WHEN a run reaches its run timeout before the execution deadline, THE
+    server SHALL decide on a retry as for a failed run, with the failure type
+    `TemporalTimeout:StartToClose`. The timed-out event SHALL record that
+    decision's retry state, also when a cron run follows. For example, a policy
+    that excludes this type closes the run with
+    `RETRY_STATE_NON_RETRYABLE_FAILURE` and starts no retry
+    (`service/history/timer_queue_active_task_executor.go:685-719` and
+    `common/retrypolicy/retry_policy.go:27-64 @ v1.32.0`).
+21. WHEN a run closes because the execution deadline is reached, THE
+    timed-out event SHALL record `RETRY_STATE_TIMEOUT` with or without a retry
+    policy, and neither a retry nor a cron run SHALL follow. The same SHALL
+    hold for a run timeout that is handled within a millisecond of the
+    execution deadline (`service/history/timer_queue_active_task_executor.go:687-701,834`
+    and `service/history/shard/task_key_generator.go:76-78 @ v1.32.0`).
+22. WHEN a run starts, THE started event SHALL name the run itself as its
+    original run, also for a retry, a cron run, a continue-as-new run and a
+    child. Its first run SHALL be the first run of its chain, which is the
+    run itself unless it continues another. For example, the second run of a
+    retried workflow names itself as the original run and the run before it
+    as the first (`service/history/workflow/mutable_state_impl.go:2893-2904,2929-2936,6256`
+    and `service/history/workflow/retry.go:158 @ v1.32.0`).
+23. WHEN a run is reset, THE new run SHALL keep the first, original and
+    continued run of the run that it was made from, also when that run came
+    from a reset itself. The parent of a child SHALL get the result of the
+    new run, and its close policy SHALL apply to it. A parent that was
+    reset SHALL take over no child that an earlier run of its chain left
+    behind (`service/history/workflow/mutable_state_impl.go:1110-1113,2999-3008`,
+    `service/history/api/recordchildworkflowcompleted/api.go:132-135` and
+    `service/history/transfer_queue_active_task_executor.go:450-463,1179-1245,1928-1999 @ v1.32.0`).
+24. WHEN 0.9.1 has reset a child, THE result and the parent's close policy
+    SHALL reach their ends as for any other reset child. This SHALL hold for
+    the runs that continue the reset run, and for a parent that 0.9.1 reset
+    too. For example, 0.9.1 reset the child A to R, and R completes after
+    the upgrade: the parent that recorded A gets the result. Once retention
+    has removed the reset run, this SHALL still hold for the runs that 0.9.1
+    started and for the run directly after the reset run. Where a node of
+    0.9.1 owns the target's shard, the work SHALL wait until the shard has
+    moved. A result or a close policy that a node of 0.9.1 dropped before the
+    sender's shard had moved is not sent again.
 
 ### Requirement 30: Hold deliveries to an unavailable destination
 
@@ -2494,7 +2546,9 @@ Nexus calls are waiting.
    URLs with the same scheme and host share a destination.
 4. WHEN a call fails, THE runtime SHALL count the failure according to
    `components/nexusoperations/executors.go:1023-1047` or
-   `chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`.
+   `chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`, except a
+   call that no home of the task queue has accepted (`v132-nexus`
+   Requirement 16.22).
 5. WHILE a delivery is withheld, THE runtime SHALL leave its attempt,
    failure, backoff and history unchanged and keep operation deadlines
    active. THE runtime SHALL count refusals without labeling callback hosts.
@@ -2507,7 +2561,12 @@ Nexus calls are waiting.
 7. WHEN a scheduled Nexus start or cancellation has an open or half-open
    local breaker, Describe SHALL show `BLOCKED` and
    `The circuit breaker is open.` Otherwise the stored state SHALL apply.
-   A scheduled callback SHALL remain `SCHEDULED` with no reason.
+   A scheduled callback SHALL remain `SCHEDULED` with no reason. The
+   exception is a workflow's callback that waits for an upgrade of
+   Tokeira (`.kiro/specs/online-upgrades/design.md`, component 11).
+   WHILE it waits, Describe SHALL show `BLOCKED`, no next attempt time,
+   and this reason:
+   `The callback waits for the upgrade, because an older node would alter or refuse it.`
 
 ### Requirement 31: Schedules through failures, restarts and repeated requests
 

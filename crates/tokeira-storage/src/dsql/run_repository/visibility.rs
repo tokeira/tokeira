@@ -1,4 +1,5 @@
-use super::{run_value_parts::whole_states, *};
+use super::{run_value_parts::whole_state, *};
+use crate::{api::may_be_open_and_pinned_to_version, recovery_index::recovery_state};
 
 impl DsqlRunRepository {
     #[instrument(name = "dsql.has_open_pinned_workflows", skip(self), fields(namespace_id = %namespace_id.0, deployment_name = %version.deployment_name.0, build_id = %version.build_id.0))]
@@ -7,8 +8,7 @@ impl DsqlRunRepository {
         namespace_id: NamespaceId,
         version: &WorkerDeploymentVersionKey,
     ) -> Result<bool> {
-        record_dsql_operation!(self, "has_open_pinned_workflows", None, {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
+        record_dsql_read!(self, "has_open_pinned_workflows", None, |permit| {
             let rows = sqlx::query_as::<_, (Uuid, Vec<u8>, Option<i32>)>(
                 "SELECT run_key, state_data, state_parts
              FROM workflow_hot
@@ -19,13 +19,10 @@ impl DsqlRunRepository {
             .await?;
             metrics::record_dsql_rows_read("has_open_pinned_workflows", rows.len());
 
-            for (run_key, state_data) in whole_states(&mut permit, rows).await? {
-                // A run deleted since the scan read it pins nothing.
-                let Some(state_data) = state_data else {
-                    continue;
-                };
-                let state = codec::decode_workflow_state(RunKey(run_key), &state_data)?;
-                if workflow_is_open_and_pinned_to_version(&state, namespace_id, version) {
+            for (run_key, first, count) in rows {
+                let run_key = RunKey(run_key);
+                let state_data = whole_state(&mut permit, run_key, first, count).await;
+                if may_be_open_and_pinned_to_version(run_key, state_data, namespace_id, version)? {
                     return Ok(true);
                 }
             }
@@ -109,19 +106,14 @@ impl DsqlRunRepository {
                         // Every row read stays in the page, a run deleted since as
                         // `None`, because the page's count of rows decides whether
                         // its phase has more.
-                        whole_states(&mut permit, rows)
-                            .await?
-                            .into_iter()
-                            .map(|(run_key, state_data)| {
-                                let run_key = RunKey(run_key);
-                                state_data
-                                    .map(|state_data| {
-                                        codec::decode_workflow_state(run_key, &state_data)
-                                    })
-                                    .transpose()
-                                    .map(|state| (run_key, state))
-                            })
-                            .collect::<Result<Vec<_>>>()
+                        let mut page = Vec::with_capacity(rows.len());
+                        for (key, first, count) in rows {
+                            let run = RunKey(key);
+                            let bytes =
+                                run_value_parts::whole_state(&mut permit, run, first, count).await;
+                            page.push(recovery_state(&self.reported, run, bytes)?);
+                        }
+                        Ok(page)
                     })
                     .await?;
                 Ok(RecoveryPage {

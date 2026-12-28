@@ -224,11 +224,12 @@ components without ambient injection or panic-as-control-flow.
 4. THE CHASM_Engine SHALL make `MutableContext` available only inside an `UpdateComponent` or
    `StartExecution` Transition.
 5. WHILE a `PollComponent` long-poll is blocked, THE CHASM_Engine SHALL resolve it when the component's
-   VersionedTransition advances past the caller's token, or return an empty outcome when the deadline
-   (minus the long-poll buffer) elapses without the VT advancing. *Verified by: Property 7*
-6. WHEN `PollComponent` returns a non-empty outcome, THE CHASM_Engine SHALL return a state whose
-   VersionedTransition is `Advanced` past the caller's token and SHALL NOT return a state whose VT is
-   `Behind` the caller's token. *Verified by: Property 7*
+   VersionedTransition advances past the caller's token: at once when a commit of the same node advances
+   it, and within ten seconds when another node does. The engine SHALL set no limit of its own; the
+   caller ends the wait (`service/history/chasm_engine.go:736-746 @ v1.32.0`). *Verified by: Property 7*
+6. WHEN `PollComponent` resolves, THE CHASM_Engine SHALL return a state whose VersionedTransition is
+   `Advanced` past the caller's token and SHALL NOT return a state whose VT is `Behind` the caller's
+   token. *Verified by: Property 7*
 7. THE CHASM_Engine SHALL accept the engine as an explicit handle rather than an ambient context value,
    and component transition functions SHALL return `Result<_, ChasmError>` rather than panicking.
 8. THE CHASM_Crate SHALL NOT use `unwrap` or `expect` outside test code.
@@ -396,8 +397,10 @@ activities directly on the CHASM substrate matching the targeted release.
    (`validator.go @ v1.31.0`).
 10. WHERE `activity.enableStandalone` is disabled for a namespace, THE Edge_Bridge SHALL NOT admit the
     activity request and SHALL return the status the targeted release returns for the disabled feature.
-11. THE Activity_Component configuration SHALL default `enableStandalone` to `false` per namespace,
-    `longPollTimeout` to 20 seconds, and `longPollBuffer` to 1 second (foundation §7).
+11. THE Activity_Component configuration SHALL default `enableStandalone` to `true`,
+    `longPollTimeout` to 29 seconds, the longest wait that a client of `v1.32.0` sees, and
+    `longPollBuffer` to 1 second
+    ([why 29 and not the 60 of the setting](../v132-standalone-activities/requirements.md#requirement-15-describe-and-outcome-fidelity)).
 12. THE Activity_Component configuration SHALL reject unknown fields and SHALL round-trip through
     serialization without loss. *Verified by: Property 10*
 

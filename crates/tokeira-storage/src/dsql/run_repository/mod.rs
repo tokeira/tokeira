@@ -35,13 +35,13 @@ use crate::{
     WorkflowRuleDeleteResult, WriteFence, api::AppliedProjectionSeed,
     deleted_workflow_projection_context, dispatchable_workflow_task, metrics,
     prepare_workflow_projection, seed_workflow_projection_accumulator_from_newer,
-    workflow_is_open_and_pinned_to_version,
 };
 
 use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, codec, convert};
 use crate::recovery_index::{
     RecoveryCursor, RecoveryPage, RecoveryPhase, read_candidate_page, recovery_needed,
 };
+pub(super) use bulk_write::retry_on_conflict;
 
 /// Current projection fanout for records written by this repository.
 ///
@@ -61,6 +61,98 @@ fn dsql_retry_operation_label(
     }
 }
 
+// Like record_dsql_operation, let each attempt borrow the same permit
+// across await. A fresh transaction sees the session's refreshed catalog.
+macro_rules! retry_serialization {
+    ($retries:expr, $body:block) => {{
+        let mut remaining = $retries;
+        loop {
+            let result: anyhow::Result<_> = (async $body).await;
+            match result {
+                Err(error) if remaining > 0 &&
+                    $crate::dsql::run_repository::is_serialization_failure_error(&error) => {
+                    remaining -= 1;
+                }
+                outcome => break outcome,
+            }
+        }
+    }};
+}
+pub(super) use retry_serialization;
+
+/// How often a client's read is repeated after a serialization failure: five
+/// attempts in all, like a paged write. A session meets each schema change
+/// once, so a read needs more than one repeat only while the schema changes
+/// under it.
+pub(super) const READ_RETRIES: u32 = 4;
+
+// A read that a client's call begins with. DSQL refuses a session's first
+// statement after a schema change (OC001), a plain SELECT included, and outside
+// a transaction nobody else repeats it: the caller would answer INTERNAL. The
+// repeat keeps the connection, whose session has the new catalog by then;
+// another connection could be one that hasn't met the change yet. The body must
+// hold the whole read, because the pages of a refused read and of its repeat
+// may come from different snapshots.
+macro_rules! repeat_read {
+    ($director:expr, |$permit:ident| $body:block) => {
+        $crate::dsql::run_repository::repeat_read!($director, $crate::DbClass::Read, |$permit| {
+            $body
+        })
+    };
+    // For a read that the background shares with clients, in the caller's class.
+    ($director:expr, $class:expr, |$permit:ident| $body:block) => {{
+        let mut $permit = $director.acquire($class).await?;
+        $crate::dsql::run_repository::repeat_read!(@attempts $body)
+    }};
+    (@attempts $body:block) => {{
+        let mut refusals = 0_u32;
+        let result = $crate::dsql::run_repository::retry_serialization!(
+            $crate::dsql::run_repository::READ_RETRIES,
+            {
+                let result: anyhow::Result<_> = (async $body).await;
+                refusals += u32::from($crate::dsql::run_repository::is_refused(&result));
+                result
+            }
+        );
+        $crate::dsql::run_repository::count_refusals(refusals, &result);
+        result
+    }};
+}
+pub(super) use repeat_read;
+
+/// Exercise the same read loop as a DSQL permit with a statement supplied
+/// by a test that runs without a database.
+#[cfg(feature = "test-support")]
+pub async fn repeat_read_for_test<T>(mut statement: impl FnMut() -> Result<T>) -> Result<T> {
+    repeat_read!(@attempts { statement() })
+}
+
+pub(super) fn is_refused<T>(result: &Result<T>) -> bool {
+    result.as_ref().is_err_and(is_serialization_failure_error)
+}
+
+/// Count a read's refusals, and whether the repeats got it an answer or were
+/// refused to the last. The read's own record has only its last outcome, so
+/// without this nobody sees how often DSQL refuses reads while the schema
+/// changes. If a repeat ends with another error, its refusals still count, but
+/// no outcome of the repeats does: that error says nothing about them, and the
+/// read's own record has it.
+pub(super) fn count_refusals<T>(refusals: u32, result: &Result<T>) {
+    use tokeira_observability::{RetryOutcomeLabel, StorageOperationLabel::Read};
+
+    if refusals == 0 {
+        return;
+    }
+    for _ in 0..refusals {
+        metrics::record_dsql_occ_conflict(Read);
+    }
+    if result.is_ok() {
+        metrics::record_dsql_retry(Read, RetryOutcomeLabel::Success);
+    } else if is_refused(result) {
+        metrics::record_dsql_retry(Read, RetryOutcomeLabel::Exhausted);
+    }
+}
+
 macro_rules! record_dsql_operation {
     ($repo:expr, $operation:expr, $shard_id:expr, $body:block) => {{
         let started = std::time::Instant::now();
@@ -71,6 +163,20 @@ macro_rules! record_dsql_operation {
         $repo.record_operation_result($operation, $shard_id, started.elapsed(), &result);
         result
     }};
+}
+
+// `repeat_read!`, recorded as one operation with the outcome of its last try.
+macro_rules! record_dsql_read {
+    ($repo:expr, $operation:expr, $shard_id:expr, |$permit:ident| $body:block) => {
+        record_dsql_operation!($repo, $operation, $shard_id, {
+            repeat_read!($repo.director, |$permit| $body)
+        })
+    };
+    ($repo:expr, $operation:expr, $shard_id:expr, $class:expr, |$permit:ident| $body:block) => {
+        record_dsql_operation!($repo, $operation, $shard_id, {
+            repeat_read!($repo.director, $class, |$permit| $body)
+        })
+    };
 }
 
 macro_rules! record_dsql_commit_operation {
@@ -105,13 +211,17 @@ mod atomic_successors_live_tests;
 mod bulk_write;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod bulk_write_tests;
+#[cfg(test)]
+mod client_write_tests;
 mod commit;
 #[cfg(test)]
 mod commit_signal_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod contract_tests;
 #[cfg(test)]
-mod control_permit_tests;
+pub(super) mod control_permit_tests;
+#[cfg(test)]
+mod damaged_run_tests;
 mod delete;
 mod derived_record;
 #[cfg(all(test, feature = "dsql-integration"))]
@@ -128,20 +238,25 @@ mod large_value_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod lease_fence_tests;
 mod leases;
+#[cfg(test)]
+pub(super) use leases::{LeaseUpgrade, check_prefix};
+#[cfg(any(test, feature = "dsql-integration"))]
+pub(super) use leases::{has_lease_columns, read_leases};
 mod load;
 mod outbound;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod outbound_live_tests;
-mod outbound_upgrade;
 mod outbound_upgrade_parts;
 mod pair;
-mod placement;
-#[cfg(all(test, feature = "dsql-integration"))]
-mod placement_tests;
 mod preparation;
+#[cfg(test)]
+mod preparation_conflict_tests;
+#[cfg(test)]
+mod read_conflict_tests;
 mod run_value_parts;
 mod successor;
 mod timers;
+mod unreadable_rows;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod update_refusals_tests;
 mod visibility;
@@ -149,6 +264,8 @@ mod workflow_dispatch;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod workflow_dispatch_tests;
 mod workflow_rules;
+#[cfg(test)]
+mod write_conflict_tests;
 
 #[cfg(test)]
 #[cfg(feature = "dsql-integration")]
@@ -169,16 +286,14 @@ pub(crate) mod pause_point {
     /// What a pause point holds.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum PauseKey {
-        /// A competing starter can commit after the empty read but before the insert.
-        BeforeOutboundMarkerInsert,
-        /// Both inserts can be in flight before either starter commits.
-        AfterOutboundMarkerInsert,
         /// A fenced write of this run, after its fence read.
         Write(RunKey),
         /// An acquisition of this home, before its commit.
         Acquisition(ShardId),
         /// A release of this home, before its commit.
         Release(ShardId),
+        /// Upgrade leases have been read, but capacity has yet to be read.
+        UpgradeLeases,
         /// A copy page of this materialized run, before its transaction.
         Page(RunKey),
         /// Activity repair after all reads/writes, before its commit.
@@ -237,6 +352,15 @@ pub(crate) mod pause_point {
         (reached_rx, resume_tx)
     }
 
+    /// Give up a hold that no transaction of `key` has reached: its receiver
+    /// fails. For an operation that ends, so that nobody waits for it further.
+    pub(crate) fn disarm(key: PauseKey) {
+        ARMED
+            .lock()
+            .expect("pause point lock poisoned")
+            .retain(|armed| armed.key != key);
+    }
+
     /// A transaction of `key` at its pause point.
     pub(crate) async fn reached(key: PauseKey) {
         let held = {
@@ -272,8 +396,8 @@ pub struct DsqlRunRepository {
     /// Production uses `DsqlConnectionDirector`; tests use a fake acquirer to
     /// prove routing and zero-limit behavior without opening SQL connections.
     director: Arc<dyn DsqlConnectionAcquirer>,
-    placement_ready: std::sync::atomic::AtomicBool,
-    outbound_ready: std::sync::atomic::AtomicBool,
+    upgrade: leases::LeaseUpgrade,
+    lease_columns_ready: std::sync::atomic::AtomicBool,
     /// Non-zero runtime shard count used to map run keys to shard ownership.
     shard_count: u32,
     /// Non-zero projection partition count used when writing projection logs.
@@ -285,6 +409,8 @@ pub struct DsqlRunRepository {
     /// The director's measurements, which every commit's time and outcome is
     /// recorded into for the engine's start admission.
     signals: Arc<crate::StorageSignals>,
+    /// The unreadable runs that this repository's repeated reads have logged.
+    reported: crate::codec::ReportedRuns,
 }
 
 impl DsqlRunRepository {
@@ -306,14 +432,15 @@ impl DsqlRunRepository {
             bail!("lease_duration must be positive");
         }
         Ok(Self {
-            placement_ready: std::sync::atomic::AtomicBool::new(false),
-            outbound_ready: std::sync::atomic::AtomicBool::new(false),
+            upgrade: leases::LeaseUpgrade::default(),
+            lease_columns_ready: std::sync::atomic::AtomicBool::new(false),
             signals: director.signals(),
             director: director as Arc<dyn DsqlConnectionAcquirer>,
             shard_count,
             projection_partition_count,
             conflict_policy,
             lease_duration,
+            reported: Default::default(),
         })
     }
 
@@ -335,14 +462,15 @@ impl DsqlRunRepository {
             bail!("lease_duration must be positive");
         }
         Ok(Self {
-            placement_ready: std::sync::atomic::AtomicBool::new(false),
-            outbound_ready: std::sync::atomic::AtomicBool::new(false),
+            upgrade: leases::LeaseUpgrade::default(),
+            lease_columns_ready: std::sync::atomic::AtomicBool::new(false),
             director,
             shard_count,
             projection_partition_count,
             conflict_policy,
             lease_duration,
             signals: Arc::new(crate::StorageSignals::default()),
+            reported: Default::default(),
         })
     }
 
@@ -604,11 +732,33 @@ fn classify_outcome<T>(result: &Result<T>) -> &'static str {
     }
 }
 
-fn is_serialization_failure_error(error: &anyhow::Error) -> bool {
+pub(super) fn is_serialization_failure_error(error: &anyhow::Error) -> bool {
     error
         .chain()
         .find_map(|cause| cause.downcast_ref::<sqlx::Error>())
         .is_some_and(DsqlRunRepository::is_serialization_failure)
+}
+
+/// The answer of a write that runs in one transaction: a serialization failure
+/// of any of its statements becomes the write's own conflict.
+///
+/// DSQL answers SQLSTATE 40001 to a read as well as to COMMIT, for example to a
+/// transaction's first statement after another session changed the schema
+/// (OC001). The transaction is over then and has written nothing. The caller can
+/// therefore do what it does when another commit was faster: read the run again
+/// and repeat the write. As an error the same failure would reach a client as
+/// INTERNAL, which an SDK takes as final from a server that tells its errors
+/// apart (`internal/common/retry/interceptor.go:162-164` in Go SDK v1.44.0).
+///
+/// Surround the whole transaction with this, and let its statements pass their
+/// errors up. Every other error keeps its meaning, a lost lease fence included.
+pub(super) fn conflict_of<T>(result: Result<T>, conflict: impl FnOnce(String) -> T) -> Result<T> {
+    match result {
+        Err(error) if is_serialization_failure_error(&error) => {
+            Ok(conflict("DSQL serialization conflict".to_owned()))
+        }
+        result => result,
+    }
 }
 
 fn extract_sqlstate(error: &anyhow::Error) -> Option<String> {
@@ -679,7 +829,10 @@ impl RunRepository for DsqlRunRepository {
     ) -> anyhow::Result<bool> {
         in_operation(
             tracing::debug_span!("dsql.complete_run_preparation"),
-            async move { self.do_complete_preparation(token, fence).await },
+            async move {
+                retry_on_conflict(|| self.do_complete_preparation(token.clone(), fence.clone()))
+                    .await
+            },
         )
         .await
     }
@@ -718,7 +871,14 @@ impl RunRepository for DsqlRunRepository {
     ) -> Result<crate::PreparationToken> {
         in_operation(
             tracing::debug_span!("dsql.prepare_run_publication"),
-            async move { Box::pin(self.do_prepare_publication(preparation, fence)).await },
+            async move {
+                // A repeat finds the preparation by its request key and goes on
+                // with it, so it can't stage a second one.
+                retry_on_conflict(|| {
+                    Box::pin(self.do_prepare_publication(&preparation, fence.clone()))
+                })
+                .await
+            },
         )
         .await
     }
@@ -729,7 +889,19 @@ impl RunRepository for DsqlRunRepository {
     ) -> Result<crate::PublicationResult> {
         in_operation(
             tracing::debug_span!("dsql.publish_prepared_run"),
-            measure_commit(&self.signals, self.do_publish_preparation(token, fence)),
+            async move {
+                // A repeat reads the pointer and the participants again. If one of
+                // them moved, it says so. The reset then drops what it prepared,
+                // and its client starts it again. Each attempt is a commit of its
+                // own, so each is timed on its own.
+                retry_on_conflict(|| {
+                    measure_commit(
+                        &self.signals,
+                        self.do_publish_preparation(token.clone(), fence.clone()),
+                    )
+                })
+                .await
+            },
         )
         .await
     }
@@ -740,7 +912,10 @@ impl RunRepository for DsqlRunRepository {
     ) -> Result<bool> {
         in_operation(
             tracing::debug_span!("dsql.abandon_prepared_run"),
-            async move { self.do_abandon_preparation(token, fence).await },
+            async move {
+                retry_on_conflict(|| self.do_abandon_preparation(token.clone(), fence.clone()))
+                    .await
+            },
         )
         .await
     }
@@ -788,7 +963,11 @@ impl RunRepository for DsqlRunRepository {
     ) -> Result<()> {
         in_operation(
             tracing::debug_span!("dsql.reconcile_outbound_run"),
-            async move { self.do_reconcile_outbound_run(home, run, fence).await },
+            async move {
+                // The recovery of a home runs this for each of its runs and starts
+                // over if one of them fails.
+                retry_on_conflict(|| self.do_reconcile_outbound_run(home, run, fence.clone())).await
+            },
         )
         .await
     }
@@ -890,64 +1069,6 @@ impl RunRepository for DsqlRunRepository {
             fence,
         ))
     }
-    fn placement_ready(&self) -> bool {
-        self.placement_ready
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    fn outbound_ready(&self) -> bool {
-        self.outbound_ready
-            .load(std::sync::atomic::Ordering::Acquire)
-    }
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        in_operation(
-            tracing::debug_span!("dsql.ensure_outbound_prepared"),
-            async move { self.do_ensure_outbound_prepared().await },
-        )
-        .await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
-        in_operation(
-            tracing::debug_span!("dsql.outbound_upgrade_status"),
-            async move { self.do_outbound_upgrade_status().await },
-        )
-        .await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        in_operation(
-            tracing::debug_span!("dsql.read_outbound_upgrade_run"),
-            async move { self.do_read_outbound_upgrade_run(after).await },
-        )
-        .await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
-        next: crate::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        in_operation(
-            tracing::debug_span!("dsql.commit_outbound_upgrade_page"),
-            async move {
-                self.do_commit_outbound_upgrade_page(expected, next, write)
-                    .await
-            },
-        )
-        .await
-    }
-
-    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
-        in_operation(
-            tracing::debug_span!("dsql.prepare_placement_page"),
-            async move { self.do_prepare_placement_page().await },
-        )
-        .await
-    }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
         in_operation(tracing::debug_span!("dsql.resolve_execution"), async move {
@@ -990,6 +1111,16 @@ impl RunRepository for DsqlRunRepository {
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
         in_operation(tracing::debug_span!("dsql.load_run"), async move {
             self.do_load_run(run_key).await
+        })
+        .await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        in_operation(tracing::debug_span!("dsql.load_run_identity"), async move {
+            self.do_load_run_identity(run_key).await
         })
         .await
     }
@@ -1061,7 +1192,7 @@ impl RunRepository for DsqlRunRepository {
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
         in_operation(
             tracing::debug_span!("dsql.load_run_with_stats"),
-            async move { self.do_load_run_with_stats(run_key).await },
+            async move { self.do_load_run_with_stats(run_key, DbClass::Read).await },
         )
         .await
     }
@@ -1728,7 +1859,7 @@ impl DsqlRunRepository {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use crate::WriteFence;
     use std::{
         borrow::Cow,
@@ -2385,6 +2516,7 @@ mod tests {
 
         let tasks = collect_dispatchable_workflow_tasks(
             vec![
+                (RunKey::new().0, Vec::new()),
                 encoded_workflow_row(no_task),
                 encoded_workflow_row(started),
                 encoded_workflow_row(eligible),
@@ -2553,6 +2685,40 @@ mod tests {
             );
             assert!(!sql.contains("history_batch.run_key"), "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn visibility_images_are_read_in_the_callers_class() {
+        let recorder = Arc::new(RecordingAcquirer::default());
+        let repo = test_repo(Arc::clone(&recorder));
+        let key = RunKey::new();
+
+        for class in [DbClass::Projection, DbClass::Maintenance] {
+            assert!(repo.workflow_visibility_image(key, class).await.is_err());
+            let pending = repo.pending_visibility_image(key, class, true);
+            assert!(pending.await.is_err());
+        }
+        assert!(repo.load_run_with_stats(key).await.is_err());
+
+        assert_eq!(
+            recorder.classes(),
+            [
+                DbClass::Projection,
+                DbClass::Projection,
+                DbClass::Maintenance,
+                DbClass::Maintenance,
+                DbClass::Read
+            ]
+        );
+    }
+
+    #[test]
+    fn a_pending_image_is_read_by_the_logs_whole_key_prefix() {
+        let sql = super::load::READ_PENDING_PROJECTION;
+        assert!(
+            sql.contains("WHERE partition_id = $1 AND fanout = $2 AND run_key = $3"),
+            "{sql}"
+        );
     }
 
     #[tokio::test]
@@ -2731,7 +2897,7 @@ mod tests {
         }
     }
 
-    fn sample_transition(run_key: RunKey) -> Transition {
+    pub(super) fn sample_transition(run_key: RunKey) -> Transition {
         Transition {
             expected_seq: TransitionSeq::ZERO,
             next_state: sample_state(run_key),
@@ -2913,9 +3079,9 @@ mod tests {
     }
 
     #[derive(Debug)]
-    pub(super) struct TestDatabaseError {
-        pub(super) message: &'static str,
-        pub(super) code: Option<&'static str>,
+    pub(in crate::dsql) struct TestDatabaseError {
+        pub(in crate::dsql) message: &'static str,
+        pub(in crate::dsql) code: Option<&'static str>,
     }
 
     impl fmt::Display for TestDatabaseError {

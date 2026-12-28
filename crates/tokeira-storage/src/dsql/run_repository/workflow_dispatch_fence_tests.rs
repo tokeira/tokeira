@@ -63,24 +63,22 @@ async fn repair_case(
         let _ = repair_done.send(());
         result
     };
+    let held_answer = event.held_takeover_answer(epoch);
+    // The last to commit can be the owner's release too, in place of a takeover.
+    let release_last = release_last && matches!(event, LeaseEvent::TakeoverLandingLast);
     let takeover = async {
-        if matches!(event, LeaseEvent::TakeoverLandingLast) {
-            take_over_now.await?;
-            Ok(Some(if release_last {
-                fixture
-                    .repo()
-                    .relinquish_bundle(HOME, OLD_OWNER.into(), epoch)
-                    .await
-                    .map(|outcome| match outcome {
-                        LeaseOutcome::Acquired { epoch } => epoch,
-                        other => panic!("release: {other:?}"),
-                    })
-            } else {
-                fixture.take_over().await
-            }))
-        } else {
-            anyhow::Ok(None)
+        if held_answer.is_none() {
+            return anyhow::Ok(None);
         }
+        take_over_now.await?;
+        Ok(Some(if release_last {
+            fixture
+                .repo()
+                .relinquish_bundle(HOME, OLD_OWNER.into(), epoch)
+                .await
+        } else {
+            fixture.held_takeover().await
+        }))
     };
     let driver = async {
         at_repair.await?;
@@ -111,7 +109,7 @@ async fn repair_case(
                     .relinquish_bundle(HOME, OLD_OWNER.into(), epoch)
                     .await?;
             }
-            LeaseEvent::TakeoverLandingLast => {
+            LeaseEvent::TakeoverLandingLast | LeaseEvent::TakeoverMeetingRenewal => {
                 let (at_takeover, resume_takeover) = pause_point::arm(if release_last {
                     PauseKey::Release(HOME)
                 } else {
@@ -157,8 +155,12 @@ async fn repair_case(
         };
         let _ = resume_repair.send(());
         wait_repair.await?;
-        if let Some(resume) = held_takeover {
-            let _ = resume.send(());
+        match held_takeover {
+            Some(resume) if release_last => {
+                let _ = resume.send(());
+            }
+            Some(resume) => fixture.let_takeover_lose(event, epoch, resume).await,
+            None => {}
         }
         anyhow::Ok(successor_row)
     };
@@ -199,20 +201,36 @@ async fn repair_case(
                     .logical_seq
             );
         }
-        if matches!(event, LeaseEvent::TakeoverLandingLast) {
-            let error = taken?
-                .expect("takeover attempted")
-                .expect_err("repair landing first aborts takeover");
+        let taken = taken?;
+        let holder = if release_last {
+            // The store doesn't repeat a release. Its caller does.
+            let error = taken
+                .expect("release attempted")
+                .expect_err("repair landing first aborts release");
             assert!(
                 error
                     .downcast_ref::<sqlx::Error>()
                     .is_some_and(DsqlRunRepository::is_serialization_failure),
                 "{error:#}"
             );
-            assert_eq!(
-                fixture.lease_at(HOME).await?,
-                Some((Some(OLD_OWNER.into()), epoch))
-            );
+            (OLD_OWNER, epoch)
+        } else {
+            assert_eq!(taken.transpose()?, held_answer, "{event:?}");
+            match held_answer {
+                Some(LeaseOutcome::Acquired { epoch }) => (NEW_OWNER, epoch),
+                _ => (OLD_OWNER, epoch),
+            }
+        };
+        assert_eq!(
+            fixture.lease_at(HOME).await?,
+            Some((Some(holder.0.into()), holder.1))
+        );
+        if holder.0 != OLD_OWNER {
+            let late = fixture
+                .repo()
+                .reconcile_workflow_dispatch_run(HOME, key, old_fence(epoch))
+                .await;
+            assert!(is_lease_lost(&late), "{late:?}");
         }
     }
     // Remove this case's recovery candidates and dispatch keys, so no later
@@ -252,6 +270,7 @@ async fn workflow_dispatch_live_fenced_repair_isolates_lease_conflicts() -> anyh
         LeaseEvent::Takeover,
         LeaseEvent::Release,
         LeaseEvent::TakeoverLandingLast,
+        LeaseEvent::TakeoverMeetingRenewal,
         LeaseEvent::Renew,
     ] {
         for delete in [false, true] {

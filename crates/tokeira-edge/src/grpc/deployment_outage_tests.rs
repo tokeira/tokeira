@@ -20,9 +20,7 @@ use tokeira_proto::{
         workflow_service_server::WorkflowService as _,
     },
 };
-use tokeira_runtime::{
-    InMemoryNexusEndpointStore, NewManagerIdentity, NexusEndpointRegistry, WorkerComputeReconciler,
-};
+use tokeira_runtime::{NewManagerIdentity, NexusEndpointRegistry, WorkerComputeReconciler};
 use tokeira_storage::{
     InMemoryStore, InMemoryWorkerComputeRepository, PersistenceCapacityExhausted,
     test_hooks::{TaskKey, in_task, repository::HookedRepository},
@@ -55,7 +53,7 @@ fn node() -> Arc<TokeiraRuntime<InMemoryStore>> {
         .set_worker_compute_reconciler(WorkerComputeReconciler::new(
             deployments,
             Arc::new(controllers),
-            NexusEndpointRegistry::new(Arc::new(InMemoryNexusEndpointStore::new())),
+            NexusEndpointRegistry::default(),
             IncarnationId::new(),
         ));
     runtime

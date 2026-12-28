@@ -2,8 +2,8 @@
 
 use super::super::{AppliedRun, ReadVersion, StoreCompletion, StoreOutcome};
 use crate::{
-    CommitResult, DeleteRunResult, LeaseFenceLost, LeaseOutcome, PairCommitResult, PlacementPage,
-    PublicationResult, WorkflowRuleCreateResult, WorkflowRuleDeleteResult,
+    CommitResult, DeleteRunResult, LeaseFenceLost, LeaseOutcome, NexusEndpointStoreError,
+    PairCommitResult, PublicationResult, WorkflowRuleCreateResult, WorkflowRuleDeleteResult,
 };
 use tokeira_kernel::{LoadedRun, WorkflowState};
 use tokeira_types::RunKey;
@@ -27,6 +27,16 @@ pub fn applied<T>(_: &T) -> StoreCompletion {
     completion(StoreOutcome::Applied)
 }
 pub(super) fn error(error: &anyhow::Error) -> StoreCompletion {
+    if let Some(refused) = error.downcast_ref::<NexusEndpointStoreError>() {
+        return match refused {
+            NexusEndpointStoreError::VersionMismatch { .. } => completion(StoreOutcome::Conflict),
+            NexusEndpointStoreError::DuplicateName(_) => completion(StoreOutcome::Duplicate),
+            NexusEndpointStoreError::NotFound(_)
+            | NexusEndpointStoreError::NameTooLong { .. }
+            | NexusEndpointStoreError::MalformedPageToken => completion(StoreOutcome::Refused),
+            NexusEndpointStoreError::Store(cause) => self::error(cause),
+        };
+    }
     let serialization = error
         .downcast_ref::<sqlx::Error>()
         .and_then(sqlx::Error::as_database_error)
@@ -176,12 +186,6 @@ pub(super) fn lease(result: &LeaseOutcome) -> StoreCompletion {
     completion(match result {
         LeaseOutcome::Acquired { .. } | LeaseOutcome::Renewed { .. } => StoreOutcome::Applied,
         LeaseOutcome::Rejected { .. } => StoreOutcome::Refused,
-    })
-}
-pub(super) fn placement(result: &PlacementPage) -> StoreCompletion {
-    completion(match result {
-        PlacementPage::Committed(_) => StoreOutcome::Applied,
-        PlacementPage::Retry { .. } => StoreOutcome::Error,
     })
 }
 pub(super) fn create_rule(result: &WorkflowRuleCreateResult) -> StoreCompletion {

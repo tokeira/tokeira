@@ -4,6 +4,7 @@
 //! transport-facing workflow operations, and the storage crate keeps their records.
 //! These types stay independent of generated proto and edge authentication types.
 
+use std::sync::Arc;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     ActivityControlTarget, ActivityRetryPolicyPatch, FieldChange, PostResetOptions, PriorityPatch,
@@ -11,6 +12,18 @@ use tokeira_kernel::{
 };
 pub use tokeira_storage::{BatchOperationState, BatchOperationType};
 use tokeira_types::{NamespaceId, Payloads, TaskQueueName};
+use tokio::sync::OwnedSemaphorePermit;
+
+tokio::task_local! {
+    pub(crate) static BATCH_TARGET_PERMIT: Arc<OwnedSemaphorePermit>;
+}
+
+/// Keep the receiving server's handler place until both the forwarded call
+/// and any deletion it starts have ended. Local batches already await each
+/// deletion in their own worker, even when the batch stops.
+pub async fn scope_batch_target<F: Future>(permit: OwnedSemaphorePermit, call: F) -> F::Output {
+    BATCH_TARGET_PERMIT.scope(Arc::new(permit), call).await
+}
 
 /// The caller's name for a batch, unique within its namespace.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

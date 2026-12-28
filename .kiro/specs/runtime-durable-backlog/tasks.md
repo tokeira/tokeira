@@ -50,7 +50,7 @@ Adds Tier C (durable backlog) to the three-tier delivery model. The implementati
   - [x] 3.2 Change `BrokerState` to use `TimestampedWorkflowTask` in `sticky_ready` and `general_ready`
     - Update `publish_workflow_task` to wrap tasks with `entered_at = Instant::now()`
     - Update `try_take` to unwrap `TimestampedWorkflowTask` back to `DispatchableWorkflowTask` on delivery
-    - Preserve original `entered_at` when promoting sticky → general (Requirement 1.3)
+    - Preserve original `entered_at` when promoting sticky → general (Requirement 1.3; replaced, with Property 2 in task 3.6, by [workflow-dispatch](../workflow-dispatch/requirements.md#requirement-7-recoverable-sticky-dispatch) Requirement 7)
     - _Requirements: 1.1, 1.3, 1.4_
 
   - [x] 3.3 Change `ActivityBrokerState` to use `TimestampedActivityTask` in `ready`

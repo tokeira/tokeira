@@ -481,6 +481,19 @@ Key changes from the previous plan:
     - **Validates: Requirements 9.1.5, 9.2.1, 9.2.2, 9.2.4, 9.2.5**
   - [x] 12.3 Checkpoint — the §10.4 bar passes
 
+- [x] 13. End the polls of a queue that has moved to another node
+  - [x] 13.1 Write the failing test
+    - A workflow, a sticky, an activity and a Nexus poll wait at a node with a real runtime, and its routes then name another node. Each poll has to end empty within a second.
+    - A further test lets the routes change after a poll has passed its route check and before it begins to wait.
+    - _Requirements: 6.2.4_
+  - [x] 13.2 Tell a waiting poll that another node has its queue
+    - `CacheBackedRouter::task_queue_moved` in `crates/tokeira-edge/src/routing.rs` watches the routing cache and looks again after half a second.
+    - The workflow, activity and Nexus brokers wait for it beside their queue's wake. The poll that serves both kinds of activities ends as a whole.
+    - _Requirements: 6.2.4, 6.2.5, 6.2.6_
+  - [x] 13.3 Property test: Property 9
+    - _Requirements: 6.2.4, 6.2.5_
+  - [x] 13.4 Checkpoint — the §10.4 bar passes
+
 ## Notes
 
 - Tasks marked with `*` are test tasks — ALL tests are REQUIRED per project convention

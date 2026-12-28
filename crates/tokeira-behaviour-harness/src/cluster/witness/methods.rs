@@ -10,11 +10,11 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
     match (call.repository.as_str(), call.method.as_str()) {
         ("ProjectionLog", "read_page") => Some(true),
         ("RunRepository", "load_outbound_source") => Some(true),
-        ("ChasmNodeRepository", "backfill_marker_set") => Some(false),
         ("ChasmNodeRepository", "current_run") => Some(false),
         ("ChasmNodeRepository", "distinct_archetypes") => Some(false),
         ("ChasmNodeRepository", "load_execution") => Some(false),
         ("ChasmNodeRepository", "load_subtree") => Some(false),
+        ("ChasmNodeRepository", "namespace_executions") => Some(false),
         ("ChasmNodeRepository", "scan_current_executions") => Some(false),
         ("ChasmNodeRepository", "scan_executions") => Some(false),
         ("LeaseRepository", "bundle_lease_duration") => Some(false),
@@ -47,11 +47,9 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
         ("RunRepository", "list_workflow_rules") => Some(false),
         ("RunRepository", "load_intent") => Some(false),
         ("RunRepository", "load_run") => Some(false),
+        ("RunRepository", "load_run_identity") => Some(false),
         ("RunRepository", "load_run_with_stats") => Some(false),
         ("RunRepository", "lookup_request_dedupe") => Some(false),
-        ("RunRepository", "outbound_ready") => Some(false),
-        ("RunRepository", "outbound_upgrade_status") => Some(false),
-        ("RunRepository", "placement_ready") => Some(false),
         ("RunRepository", "read_attributed_history") => Some(false),
         ("RunRepository", "read_attributed_history_to_end") => Some(false),
         ("RunRepository", "read_history") => Some(false),
@@ -61,7 +59,6 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
         ("RunRepository", "read_history_to_end") => Some(false),
         ("RunRepository", "read_intent_page") => Some(false),
         ("RunRepository", "read_operation_page") => Some(false),
-        ("RunRepository", "read_outbound_upgrade_run") => Some(false),
         ("RunRepository", "read_published_preparations") => Some(false),
         ("RunRepository", "read_transition_audit") => Some(false),
         ("RunRepository", "recovery_is_empty") => Some(false),
@@ -90,7 +87,6 @@ pub(super) fn historical(call: &StoreCall) -> Option<bool> {
         ("NexusEndpointStore", "get") => Some(false),
         ("NexusEndpointStore", "list") => Some(false),
         ("NexusEndpointStore", "find_by_name") => Some(false),
-        ("NexusEndpointStore", "resolve_by_name") => Some(false),
         ("NamespaceRepository", "load_namespace") => Some(false),
         ("NamespaceRepository", "load_namespace_by_id") => Some(false),
         ("NamespaceRepository", "list_namespaces") => Some(false),
@@ -120,7 +116,6 @@ pub(super) fn transition(call: &StoreCall) -> bool {
                 | "publish_prepared_run"
                 | "delete_run_for_bundle"
                 | "materialize_reset_successor"
-                | "commit_outbound_upgrade_page"
         )
 }
 

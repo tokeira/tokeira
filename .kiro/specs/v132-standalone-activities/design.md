@@ -76,7 +76,7 @@ differs, the observable answer is the same:
   that doesn't know the section treats every pause as having no request id, which is
   how every release before the id behaves, and a stored run without the section reads
   the same way. The envelope version does not change. The activity's visibility row
-  fills the existing `execution_time` column, which workflow rows already use. On a rollback, the previous release ignores the section and drops it when it rewrites a run, so after a later roll-forward a paused activity has forgotten its id and a retried pause with the original id is refused; the release note says so. The pause request id adds nothing to a history batch, so the umbrella's § Stored history across the delta specs does not apply to it.
+  fills the existing `execution_time` column, which workflow rows already use. While a store in use is upgraded, a node of release 0.9.1 ignores the section and never writes such a run, because the run's shard has moved to this release (`.kiro/specs/online-upgrades/`), so no id is lost. The pause request id adds nothing to a history batch, so the umbrella's § Stored history across the delta specs does not apply to it.
 
 ## Components and Interfaces
 
@@ -307,6 +307,34 @@ when the standalone bridge is absent.
   an empty application type and a 5 KiB ASCII message leave 4,088 message bytes
   in the cause. A closing attempt keeps the whole failure (Requirement 15.8,
   `chasm/lib/activity/activity.go:1374-1378,1396-1410 @ v1.32.0`).
+- One helper at the gRPC edge gives both waiting calls their time
+  (`activity_long_poll`). It takes the caller's deadline as it was when the call
+  arrived, and `ActivityConfig` for the longest wait and the second that is left to the
+  caller. No other place holds these two values. The engine's own wait has no end; the
+  edge drops it when the time is up or the node stops.
+- The commits of a node wake the calls that wait on that node, and no other. In `1.32.0`
+  one node has the execution and all of its calls. Here every node can commit to every
+  execution, so a waiting call also reads its execution every ten seconds. That is one
+  read for each open call in ten seconds, whatever the size of the store. The first of
+  these reads comes after five to ten seconds, drawn at random, so that calls which
+  began together don't read together. If the store refuses such a read, the call waits
+  on and reads again ten seconds later. If the read hangs and a commit of the node wakes
+  the call, the call drops that read and reads again.
+
+What this means for availability (Requirement 15.12–15.16):
+
+- **A stop of a node** ends no call with an error and waits for none of these calls.
+  Each gets the empty answer at once, and its client polls again on another node.
+- **During the move to this release** an old node answers after 19 seconds as before.
+  A client can go from one kind of node to the other between two polls.
+- **Open calls:** a client that waits holds one call open, as before, for up to 29
+  seconds instead of 19. The call holds a database connection only during its reads.
+  While the store doesn't answer, such a read can last until the wait ends. Then more
+  open calls than connections can hold all of the node's connections.
+- **A proxy or load balancer that ends calls after 30 seconds or more** never ends one
+  of these waits. A shorter limit has to be raised. One between 20 and 29 seconds did
+  these waits no harm before. An idle worker's poll needs more, as before: it lasts up to
+  60 seconds.
 
 ### Paused status (Requirement 11)
 
@@ -351,18 +379,125 @@ The property test and the three verification tasks of
   Describe, Poll and both kinds of completion need no second path. The payload is
   written as Go's `encoding/json` writes a string: `<`, `>`, `&`, U+2028 and U+2029
   are escaped. See Requirement 18.6.
-- Delete an open activity in two commits: the termination, then the removal. The first
-  attempt at each completion callback belongs to the first commit, so it is made before
-  the activity goes. A callback that would need a second attempt is lost, as it is when
-  `1.32.0` deletes before the retry. If the removal fails, so does the call, and its
-  repeat deletes the closed activity. The call takes one commit longer than the
-  delete of a closed activity, and waits for the first attempt at each callback, as a
-  terminate does. The attempts run one after another, and each request has 10 seconds
-  (`chasm/lib/callback/config.go:23-27 @ v1.32.0`). An address that doesn't answer
-  therefore holds the call for up to 10 seconds a callback. If its caller gives up
-  first, the activity stays closed, and the repeated call only deletes it, with the
-  callbacks that weren't tried yet. Neither time grows with stored data, and no other
-  execution waits. See Requirements 18.10 and 18.11.
+- Delete an open activity in two commits: the termination, then the removal. If the
+  removal fails, so does the call, and its repeat deletes the closed activity. In
+  `1.32.0` the task that deletes and the tasks that send the callbacks run side by side,
+  so a callback that reads the activity too late is lost. Here the call waits between
+  its two commits until the sender has read the activity for each callback, for one
+  second at most, and not at all once the server stops. What the sender has read goes
+  out, although the activity is gone by then. If the second is over first, the
+  callbacks that weren't read are lost, and the Nexus operations that wait for them end
+  at their own timeouts. That takes a store that is slower than a second, or more
+  callbacks in line than it reads in one. Also lost is a callback whose address is
+  busy, stopped or out of room, and one whose next attempt is due later. The call waits
+  only for callbacks on its own server: if another server closed the activity a moment
+  ago, that server's callbacks may read it too late. The time doesn't grow with stored
+  data, and no other execution waits. See Requirements 18.10 and 18.11.
+- Hand completion callbacks to a sender of the engine's own (`CallbackSender`,
+  `crates/tokeira-runtime/src/chasm/callback_sender.rs`). The executor of the delivery
+  task returns at once. The attempt runs in the background, in the engine's shutdown
+  group, and commits its outcome through the held task as before. So no commit, timer
+  pass or scan of the outboxes waits for a receiver. The senders of a workflow's
+  callbacks and of its Nexus operations can't take these over: they work on runs, on
+  shards that the node holds, and on rows of `run_operation`. The breaker is the same
+  code with a set of its own. An address that is dead for both kinds of callback
+  therefore gets more attempts than in `1.32.0`: at least six, and up to 100 if they are
+  under way together.
+  - *Nothing is lost.* The stored outbox stays the authority. A callback that the sender
+    has no room for, or whose address is stopped, stays there, and the scan hands it
+    over again. A scan begins every 30 seconds, and within about a second once there is
+    room or the address has answered. It reads the latest run of every activity ID, one
+    after another, so its length grows with the number of stored activities. An address
+    that answers slowly and has more than 1,024 callbacks pending asks for one such scan
+    after another, at most one a second.
+  - *Nobody waits for a silent address.* 100 attempts to one address leave 150 places
+    in its namespace and 400 in all, so a callback to another address waits for no
+    place. When three addresses in one namespace are silent at once, they can take all
+    of its 250 places. A fourth address there then waits for 11 seconds, until the
+    breaker stops the three. The more addresses of one namespace fall silent at the
+    same moment, the longer the others in it wait: 11 seconds for every 250 calls, so
+    88 seconds behind a full line of 2,048. What doesn't fit in that line waits for a
+    later scan. One busy namespace leaves half of everything free. If two or more fill
+    all 500 places, others wait up to 11 seconds for each 500 calls ahead of them.
+  - *Start.* A server that takes its shards itself hands nothing over before it has
+    recorded its migrations, because an outcome is a write. A server with a controller
+    hands over what it finds before it serves, and waits for none of it. Attempts begin
+    once the server listens at its own callback address.
+  - *Stop.* Nothing new begins, and an attempt that waits for an answer is given up. It
+    would otherwise hold up the next owner of the store for up to 11 seconds. An
+    attempt that has its answer commits it.
+  - *Availability.* No start, stop, takeover, timeout or call waits for a receiver,
+    whatever number of callbacks is stored. A start still reads the latest run of every
+    activity ID once before it serves, with or without callbacks, and that time grows
+    with stored data. `durable-deadlines-immediate-serving` replaces that scan.
+
+    Callbacks to the server's own address can be late after a restart of the whole
+    fleet. In a server with a controller such a callback fails with `UNAVAILABLE` while
+    no server has the shard, and that counts against the address, as it does in `1.32.0`
+    (`chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`) and for the callbacks
+    of workflows. If six of them fail in a row, the namespace's callbacks to that
+    address stop on this server for a minute, and go out with the next scan, up to 30
+    seconds later. Callbacks to other addresses go on. See Requirement 20.
+- Decide a start with an ID that was used before on the outcome of its latest run, not
+  on the lifecycle that the engine stores for it. That lifecycle stays `Running` while
+  a closed activity has callbacks to send, because it is what keeps the activity in the
+  scan. The component therefore answers a start separately
+  (`Lifecycle::lifecycle_for_start`, `crates/tokeira-chasm/src/component.rs`).
+  - *The earlier run keeps its place in the scan.* The scan reads
+    `chasm_current_execution`, which has one row for each ID, and that row names the
+    latest run. The transaction that gives the ID to a new run also writes a row for
+    the earlier one, if that has work left. The row has the same columns. It stands
+    under the namespace `ffffffff-ffff-ffff-ffff-ffffffffffff`, its business ID is
+    `<namespace id>/<run id>`, and the activity's own ID is in `request_id`. The server
+    makes every namespace's ID itself: a random UUID of version 4 or, for `default`, the
+    fixed one. The rows' namespace is neither. So no lookup finds such a row, whatever ID
+    a caller chooses, and no answer or list shows it. The scan comes to these rows last,
+    reads the run behind each like any other, and removes the row once the run has
+    settled its callbacks or is gone. After a crash the next scan does it. The first scan
+    of every start removes none, because that start may still be refused.
+  - *A reserved archetype would not do.* A server of `0.9.1` that starts while the table
+    names an archetype it doesn't know ends with an error
+    (`crates/tokeira-engine/src/chasm_extensions.rs @ v0.9.1`).
+  - *Everything that touches the table:*
+
+    | Reader or writer | This release | `0.9.1` |
+    |---|---|---|
+    | A call that names an ID | Asks for a namespace, an archetype and an ID, so it never meets the row | The same |
+    | A start | Writes the row in the transaction that takes the ID, and only for a run that isn't settled | Replaces no run until it is settled, and writes no such row |
+    | The scan of the outboxes | Serves the run, or removes the row | Finds no run under the row's own name, and goes on |
+    | The check of the archetypes at a start | Counts the row for its own archetype | The same |
+    | The deletion of a run | Removes the row with the run | Removes the run and leaves the row, which the next scan of this release removes |
+    | The deletion of a namespace | Deletes each run, and the row with it | Deletes no standalone activity and leaves the row |
+    | The copy of the older pointer table | This release has none | Writes only IDs that have no row yet, and none of these |
+
+    Listing and counting activities read the visibility store. The snapshot of the
+    in-memory store holds no standalone activities.
+  - *One row for each run.* Neither run refers to the other. So the deletion of one
+    leaves the callbacks of the other alone, and ten quick restarts give ten rows, not
+    a chain that each scan would have to follow. After each scan there are as many such
+    rows as there are earlier runs with callbacks pending. `1.32.0` keeps a task in its
+    queue for each of these callbacks.
+  - *Components.* An activity that a component started counts as open for a start until
+    the component has its outcome (Requirement 21.3). The scan runs the component's
+    start again until then, and the start finds its activity by the latest run's request
+    ID. With another run in between, it would start the activity a second time. `1.32.0`
+    makes no such difference.
+  - *Mixed releases.* While both releases serve, a server of `0.9.1` may still send those
+    callbacks of an earlier run that it already knew. Its scan has put the run's next
+    attempt among its timers, and nothing takes it out when the ID goes to another run
+    (`crates/tokeira-runtime/src/chasm/rebuild.rs`,
+    `crates/tokeira-runtime/src/chasm/sweeper.rs @ v0.9.1`). All others come only from
+    servers of `1.32`. The attempts are fenced as before, so none is settled twice. On a
+    server of `0.9.1` the ID stays taken until the latest run has settled its callbacks:
+    a start is refused, or gets the closed run with `USE_EXISTING`. If `1.32` is
+    withdrawn, the processes of `0.9.1` that start then don't know the callbacks of the
+    earlier runs, and these wait until `1.32` is back.
+  - *Availability.* A start waits for no callback. It reads one row more if the ID had a
+    run before, and writes one more if that run has work left, whatever is stored. A scan
+    reads one row and one run more for each such run. It removes the row of each run that
+    is done in a commit of its own, one after another. So the first scan after a receiver
+    has come back takes longer with the number of runs that it had held up, on every
+    server. No call waits for a scan. See Requirement 21.
 - Check a component's user metadata in the executor that starts the activity, after
   decoding and before the search attributes. A refusal is permanent unless the
   current run is the one that this start created. See Requirement 4.6.
@@ -410,6 +545,7 @@ A repeated scan of the same deadline adds nothing
 | `tokeira_chasm_activity::ActivityState` | `#[prost(int64, optional, tag = "41")] start_delay_nanos`; optional tags 42–44 `sdk_name`, `sdk_version`, `retry_state`; `#[prost(bytes = "vec", optional, tag = "45")] attempt_failure_payload` | Additive prost fields; old rows decode as absent, and a record with no attempt failure reads its last failure from `failure_payload` as before |
 | `tokeira_chasm_activity::ActivityState` | Protobuf fields 46 (heartbeat total) and 47 (request id and repeated encoded links) | Absent fields read as zero and no links. Readers unaware of these fields skip them and drop them on rewrite. |
 | `tokeira_chasm_activity::ActivityState` | No new field for cancellation. Fields 26 (request id), 27 (reason) and 34 (identity) are as `0.9.1` writes them. Field 35 (canceled details) holds the reason where no worker held the activity. `0.9.1` leaves it empty there. | `0.9.1` reads field 35 as an encoded `Payloads` in every case, so it shows the reason too. |
+| `chasm_current_execution` | A second kind of row, for a closed run that has lost its ID while it has callbacks pending. It stands under a namespace ID that no namespace has. No new table or column | `0.9.1` passes over it and removes none |
 | Kernel activity record (`ActivityPauseInfo`) | `pause_request_id: String`, `#[serde(skip)]` | Positional layout unchanged; stored in a new state-extension section with a frozen payload layout; a run without the section reads `""` |
 | Edge and kernel `PauseActivityRequest` | `pause_request_id: String` | In-memory types only |
 | `ActivityExecutionSummary` | `execution_time: Option<OffsetDateTime>` | In-memory type only |
@@ -592,12 +728,21 @@ a live attempt. Empty and unreadable tokens receive the corresponding
 
 **Validates: Requirements 1.8, 1.9, 1.10**
 
+### Property 19: The scan finds every run with work left
+
+*For any* sequence of starts, closes and deletions of the runs of two IDs, and of scans
+in between, the scan finds exactly the latest run of each ID, closed or not, and the
+earlier runs that still had work when they lost it, without those that a scan has since
+found closed or that were deleted.
+
+**Validates: Requirement 21.2**
+
 ## Testing Strategy
 
 - Property tests use `proptest` beside the code they exercise: Properties 1, 2 and
   11 in `tokeira-chasm-activity` and `tokeira-edge`; 3, 4, 5, 9, 10, 13 and 15–18 in
-  `tokeira-edge`; 6, 7, 8 and 12 in `tokeira-kernel` (pure models, no I/O); 14 in
-  `tokeira-storage`. Each
+  `tokeira-edge`; 6, 7, 8 and 12 in `tokeira-kernel` (pure models, no I/O); 14 and 19
+  in `tokeira-storage`. Each
   carries `// Feature: v132-standalone-activities, Property N: <title>`.
 - Example tests pin the exact texts of Requirements 4, 5, 6.1, 7.2, 12.1 and 16.
 - Corpus checkpoints run on Conformance_Branch against `tokeirad --features

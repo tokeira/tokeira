@@ -646,9 +646,20 @@ impl ScheduleStore {
     }
 
     /// Remove every schedule of a namespace that is going away. Returns how many there were.
-    pub async fn delete_namespace(&self, namespace_id: NamespaceId) -> anyhow::Result<usize> {
+    ///
+    /// Once `stopping` is cancelled, it begins no further step and says how many it has
+    /// removed. The step under way is still finished: a delete that was cut off could take
+    /// effect after this process has given up its claim on the store.
+    pub async fn delete_namespace(
+        &self,
+        namespace_id: NamespaceId,
+        stopping: &CancellationToken,
+    ) -> anyhow::Result<usize> {
         let mut deleted = 0;
         loop {
+            if stopping.is_cancelled() {
+                return Ok(deleted);
+            }
             let page = self
                 .repository
                 .delete_namespace_schedules(namespace_id, DELETED_AT_ONCE)

@@ -1,8 +1,8 @@
 //! Workflow retry-policy defaults and activity retry evaluation.
 //!
-//! Workflow admission shares defaults with schedule firing so persisted policies
-//! agree across entry points. Activity evaluation decides whether to retry and
-//! how long to wait; it does not use the workflow defaulting function.
+//! A schedule's start fills in and checks its policy here. The edge does the same for a
+//! start that a client sends, and both must decide alike. Activity evaluation decides
+//! whether to retry and how long to wait; it does not use the workflow defaulting function.
 
 use time::Duration;
 use tokeira_proto::enums::TimeoutType;
@@ -79,9 +79,9 @@ impl ActivityFailure {
 /// Callers must preserve `None` policies. Zero attempts remain unlimited, and
 /// explicit nonzero fields are retained. Admission validates wire durations;
 /// this function does not validate policies or decide whether a failure retries.
-/// Defaults follow common/retrypolicy/retry_policy.go:32-56 @ v1.31.0. The derived
-/// maximum retains the admission cap (common/primitives/timestamp/duration.go:10-12,82-85
-/// @ v1.31.0), matching the workflow start translator.
+/// Defaults follow common/retrypolicy/retry_policy.go:32-56 @ v1.31.0. The default
+/// maximum is 100 times the initial interval. It can be negative, or longer than the
+/// longest interval. [`scheduled_retry_policy`] then refuses it or cuts it.
 ///
 /// Schedules retain unset fields at create/update and default a copy at firing:
 /// service/frontend/workflow_handler.go:3812-3861,4528-4532;
@@ -97,14 +97,25 @@ pub fn workflow_retry_policy_with_defaults(mut policy: RetryPolicy) -> RetryPoli
         .maximum_interval
         .is_none_or(|interval| interval.is_zero())
     {
-        policy.maximum_interval = Some(
-            policy
-                .initial_interval
-                .saturating_mul(100)
-                .min(LONGEST_INTERVAL),
-        );
+        policy.maximum_interval = Some(default_maximum_interval(policy.initial_interval));
     }
     policy
+}
+
+/// The maximum interval of a policy that has none, 100 times its initial one.
+///
+/// It is a product of signed 64-bit nanoseconds, as in v1.32.0. From an initial interval of
+/// about three years on it wraps, and can be negative, zero or positive. It is then checked
+/// like a maximum that was sent. So saturating it here would start what a direct start
+/// refuses (common/retrypolicy/retry_policy.go:89-95,114-122 @ v1.32.0).
+fn default_maximum_interval(initial: Duration) -> Duration {
+    let longest = if initial.is_negative() {
+        i64::MIN
+    } else {
+        i64::MAX
+    };
+    let nanoseconds = i64::try_from(initial.whole_nanoseconds()).unwrap_or(longest);
+    Duration::nanoseconds(nanoseconds.wrapping_mul(100))
 }
 
 /// The longest interval that admission keeps, 100 years
@@ -117,7 +128,13 @@ const LONGEST_INTERVAL: Duration = Duration::seconds(3_153_600_000);
 /// out and then checks it, in this order. A policy that allows one attempt never retries, and
 /// is taken as it is (chasm/lib/workflow/validator.go:87-95 and
 /// common/retrypolicy/retry_policy.go:80-140 @ v1.32.0).
-pub(crate) fn scheduled_retry_policy(policy: RetryPolicy) -> Result<RetryPolicy, String> {
+///
+/// It decides as the edge does for a direct start, whose answer names the exact fault.
+///
+/// # Errors
+///
+/// The reason for the log. Nobody waits for the answer to a scheduled start.
+pub fn scheduled_retry_policy(policy: RetryPolicy) -> Result<RetryPolicy, String> {
     let mut policy = workflow_retry_policy_with_defaults(policy);
     if policy.maximum_attempts == 1 {
         return Ok(policy);
@@ -140,10 +157,10 @@ pub(crate) fn scheduled_retry_policy(policy: RetryPolicy) -> Result<RetryPolicy,
         .maximum_interval
         .map(|interval| checked("MaximumInterval", interval))
         .transpose()?;
-    // The defaults have made it positive, unless it is negative and refused above.
+    // Zero is no maximum. The default one is zero if its product wraps exactly to it.
     if policy
         .maximum_interval
-        .is_some_and(|maximum| maximum < policy.initial_interval)
+        .is_some_and(|maximum| maximum.is_positive() && maximum < policy.initial_interval)
     {
         return Err("MaximumInterval cannot be less than InitialInterval on retry policy.".into());
     }
@@ -312,7 +329,10 @@ mod duration_tests {
                 maximum_attempts: 0,
                 non_retryable_error_types: Vec::new(),
             };
-            compute_retry_backoff(&policy, attempt).whole_nanoseconds()
+            let backoff = compute_retry_backoff(&policy, attempt);
+            let workflow = crate::runtime::workflow_task::retry_backoff(&policy, attempt, None);
+            assert_eq!(workflow, Some(backoff), "a workflow waits the same time");
+            backoff.whole_nanoseconds()
         });
         assert_eq!(
             actual,
@@ -323,6 +343,56 @@ mod duration_tests {
                 16_677_181_699_666_568,
             ]
         );
+    }
+
+    // The first retry takes the power of zero, which is one for every factor. Later ones
+    // overflow with an infinite factor, and have no interval with one that is not a number
+    // (common/backoff/retry.go:178-184 and service/history/workflow/retry.go:100-107 @ v1.32.0).
+    #[test]
+    fn a_factor_without_a_finite_interval_waits_the_maximum_or_ends_the_retries() {
+        let initial = Duration::seconds(2);
+        let maximum = Duration::seconds(100);
+        let longest = Duration::nanoseconds(i64::MAX);
+        for (factor, maximum_interval, second) in [
+            (f64::INFINITY, Some(maximum), Some(maximum)),
+            (f64::INFINITY, Some(Duration::ZERO), Some(longest)),
+            (f64::INFINITY, None, Some(longest)),
+            (f64::MAX, Some(maximum), Some(maximum)),
+            (f64::MAX, None, Some(longest)),
+            (f64::NAN, Some(maximum), Some(maximum)),
+            (f64::NAN, Some(Duration::ZERO), None),
+            (f64::NAN, None, None),
+        ] {
+            let policy = RetryPolicy {
+                initial_interval: initial,
+                backoff_coefficient: factor,
+                maximum_interval,
+                maximum_attempts: 0,
+                non_retryable_error_types: Vec::new(),
+            };
+            for (attempt, expected) in [(1, Some(initial)), (2, second), (u32::MAX, second)] {
+                let case = format!("{factor} up to {maximum_interval:?}, attempt {attempt}");
+                let decision = evaluate_activity_retry(
+                    &policy,
+                    attempt,
+                    &ActivityFailure::Other,
+                    time::OffsetDateTime::UNIX_EPOCH,
+                    None,
+                );
+                let retry = expected.map_or(
+                    RetryDecision::Exhausted {
+                        reason: RetryExhaustedReason::Timeout,
+                    },
+                    |backoff| RetryDecision::Retry {
+                        next_attempt: attempt.saturating_add(1),
+                        backoff,
+                    },
+                );
+                assert_eq!(decision, retry, "an activity with {case}");
+                let workflow = crate::runtime::workflow_task::retry_backoff(&policy, attempt, None);
+                assert_eq!(workflow, expected, "a workflow with {case}");
+            }
+        }
     }
 
     // common/retrypolicy/retry_policy.go:80-140 @ v1.32.0
@@ -370,6 +440,54 @@ mod duration_tests {
         assert!(scheduled_retry_policy(typed.clone()).is_err());
         typed.non_retryable_error_types = vec!["TemporalTimeout:Heartbeat".into()];
         assert!(scheduled_retry_policy(typed).is_ok());
+    }
+
+    // common/retrypolicy/retry_policy.go:89-95,109-122 @ v1.32.0
+    #[test]
+    fn a_scheduled_start_checks_the_default_maximum_as_it_wraps() {
+        let policy = |initial_interval, maximum_interval, maximum_attempts| RetryPolicy {
+            initial_interval,
+            backoff_coefficient: 2.0,
+            maximum_interval,
+            maximum_attempts,
+            non_retryable_error_types: Vec::new(),
+        };
+        let wrapped = Duration::nanoseconds(553_255_926_290_448_384);
+        let negative = Duration::nanoseconds(-8_446_744_073_709_551_616);
+        let last = Duration::nanoseconds(i64::MAX / 100);
+        for (initial, attempts, kept) in [
+            (last, 0, Ok(LONGEST_INTERVAL)),
+            (last + Duration::NANOSECOND, 0, Err("MaximumInterval set")),
+            (
+                Duration::seconds(100_000_000),
+                0,
+                Err("MaximumInterval set"),
+            ),
+            // One attempt never retries, so its maximum isn't judged.
+            (Duration::seconds(100_000_000), 1, Ok(negative)),
+            (Duration::seconds(190_000_000), 0, Ok(wrapped)),
+            (
+                Duration::seconds(185_000_000),
+                0,
+                Err("MaximumInterval cannot"),
+            ),
+            (Duration::nanoseconds(1 << 62), 0, Ok(Duration::ZERO)),
+            (Duration::MAX, 0, Err("MaximumInterval set")),
+        ] {
+            let case = format!("{initial:?}, {attempts} attempts");
+            match (
+                scheduled_retry_policy(policy(initial, None, attempts)),
+                kept,
+            ) {
+                (Ok(actual), Ok(maximum)) => assert_eq!(
+                    actual,
+                    policy(initial.min(LONGEST_INTERVAL), Some(maximum), attempts),
+                    "{case}"
+                ),
+                (Err(actual), Err(reason)) => assert!(actual.contains(reason), "{case}: {actual}"),
+                (actual, _) => panic!("{case}: {actual:?}"),
+            }
+        }
     }
 
     #[test]
@@ -460,7 +578,7 @@ mod duration_tests {
                 non_retryable_error_types: Vec::new(),
             };
             let _ = compute_retry_backoff(&policy, attempt);
-            let _ = crate::runtime::workflow_task::retry_backoff(&policy, attempt);
+            let _ = crate::runtime::workflow_task::retry_backoff(&policy, attempt, None);
             let _ = evaluate_activity_retry(
                 &policy,
                 attempt, &crate::retry::ActivityFailure::Other,

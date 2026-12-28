@@ -25,6 +25,11 @@ pub(crate) fn logical(run_key: RunKey) {
     record(run_key, "logical");
 }
 
+/// A read of the run's identity alone, which is not a load of the run.
+pub(crate) fn identity(run_key: RunKey) {
+    record(run_key, "identity");
+}
+
 #[cfg(feature = "dsql")]
 pub(crate) fn sql(run_key: RunKey, statement: &'static str) {
     record(run_key, statement);

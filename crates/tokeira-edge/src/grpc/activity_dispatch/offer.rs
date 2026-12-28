@@ -13,7 +13,8 @@ use tokeira_proto::internal::runtime::{
     self as wire, activity_task_dispatch_client::ActivityTaskDispatchClient,
 };
 use tokeira_runtime::{
-    ActivityOfferError, ActivityOfferOutcome, ActivityQueueOffer, RemoteActivityOfferSink,
+    ActivityOfferError, ActivityOfferOutcome, ActivityQueueOffer, ControllerConnection,
+    RemoteActivityOfferSink,
 };
 use tokeira_storage::DispatchableActivityTask;
 use tokeira_types::{
@@ -29,7 +30,7 @@ use super::super::{
         PeerOfferEndpoint,
     },
 };
-use crate::{RoutingCache, routing_cache::refresh_bundle_from_controller};
+use crate::{RoutingCache, routing_cache::RefreshSource};
 
 pub(crate) const OFFER_PATH: &str =
     "/tokeira.internal.runtime.v1.ActivityTaskDispatch/OfferActivityTask";
@@ -85,13 +86,10 @@ pub(super) fn decode(
         || value.destination_home >= homes
         || queue.name.is_empty()
         || expires_at <= dispatch_at
-        || value
-            .priority
-            .as_ref()
-            .is_some_and(|p| !p.fairness_weight.is_finite() || p.fairness_weight < 0.0)
     {
         return Err(invalid());
     }
+    // No fairness weight is refused, as for a workflow task's offer.
     Ok(ActivityQueueOffer {
         task: DispatchableActivityTask {
             run_key: RunKey(run),
@@ -193,7 +191,7 @@ fn failure(status: Status) -> ActivityOfferError {
 #[derive(Debug)]
 pub struct PeerActivityOfferSink {
     routing: Arc<RoutingCache>,
-    controller: String,
+    controller: RefreshSource,
     peer: Arc<PeerOfferEndpoint>,
     channels: PeerChannels,
     destinations: Arc<Mutex<HashMap<String, usize>>>,
@@ -207,7 +205,7 @@ impl PeerActivityOfferSink {
     ) -> Self {
         Self {
             routing,
-            controller,
+            controller: RefreshSource::new(controller),
             peer,
             channels: Default::default(),
             destinations: Arc::default(),
@@ -216,6 +214,12 @@ impl PeerActivityOfferSink {
     /// Reach peers through the engine connector, including authenticated in-process tests.
     pub fn with_peer_connector(mut self, connector: PeerConnector) -> Self {
         self.channels = PeerChannels::with_connector(connector);
+        self
+    }
+    /// Ask the controller over the node's supplied connection to it, and dial
+    /// none for a question.
+    pub fn with_controller_connection(mut self, connection: ControllerConnection) -> Self {
+        self.controller = self.controller.with_connection(connection);
         self
     }
 }
@@ -229,7 +233,8 @@ impl RemoteActivityOfferSink for PeerActivityOfferSink {
     ) -> Result<ActivityOfferOutcome, ActivityOfferError> {
         tokio::time::timeout(OFFER_TIMEOUT, async {
             if refresh {
-                refresh_bundle_from_controller(&self.routing, self.controller.clone(), destination)
+                self.controller
+                    .refresh(&self.routing, destination)
                     .await
                     .map_err(|_| ActivityOfferError::Routing)?;
             }

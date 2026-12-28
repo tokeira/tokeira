@@ -312,10 +312,6 @@ fn apply_start(&self, loaded: LoadedRun, req: StartRequest) -> Result<Transition
             current.attempt = pending.attempt.max(1);
         }
         builder.state.previous_started_event_id = 0; // First WFT
-        builder.state.sticky = Some(StickyAffinity {
-            worker_identity,
-            expires_at: req.now + Duration::seconds(30),
-        });
     }
 
     Ok(builder.finish())

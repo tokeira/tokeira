@@ -479,7 +479,11 @@ impl<R: RunRepository + tokeira_storage::LeaseRepository + 'static> Fixture<R> {
     }
 
     async fn remote_replay(&self) -> ActivityStartOutcome {
-        let starter = self.starter(ShardId(0));
+        self.remote_start(ShardId(0)).await.unwrap()
+    }
+
+    async fn remote_start(&self, home: ShardId) -> Result<ActivityStartOutcome> {
+        let starter = self.starter(home);
         let request = ActivityTaskStartRequest {
             offered: DispatchableActivityTask {
                 run_key: self.run(),
@@ -511,13 +515,12 @@ impl<R: RunRepository + tokeira_storage::LeaseRepository + 'static> Fixture<R> {
                     scoped_versioned: false,
                 },
                 starter.start(
-                    ShardId(0),
+                    home,
                     request,
                     tokio::time::Instant::now() + Duration::from_secs(10),
                 ),
             )
             .await
-            .unwrap()
     }
 
     fn run(&self) -> RunKey {
@@ -661,6 +664,25 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+// The owner has let the shard go since the poll chose it. The poll has to try
+// again at the next owner instead of losing the task.
+#[tokio::test]
+async fn a_start_that_meets_a_moved_shard_is_retried() {
+    let fixture = Fixture::with_homes(vec![1], vec![2], 3, 8).await;
+    let LoadedRun::Existing(state) = fixture.store.load_run(fixture.run()).await.unwrap() else {
+        panic!("run")
+    };
+    let home = tokeira_types::execution_home_bundle(
+        state.namespace_id.0.as_bytes(),
+        state.workflow_id.0.as_bytes(),
+        8,
+    );
+    fixture.runtime.relinquish_shard(home).await;
+    let error = fixture.remote_start(home).await.unwrap_err();
+    assert!(error.is::<RetryableActivityTaskStart>(), "{error:?}");
+    fixture.stop().await;
 }
 
 #[test]

@@ -283,7 +283,9 @@ Single-owner reconciliation and backlog retirement do not depend on those tasks.
       Implementation evidence: V081 and the pre-construction placement pass;
       the approved [note](placement-recovery-note.md), shared reset fixture,
       restart/conservation properties and live placement contracts establish
-      the prerequisite independently of default delivery.
+      the prerequisite independently of default delivery. Releases after 0.9.1
+      don't have this pass, and check at their start that it is complete
+      (`online-upgrades`, tasks 9.1 and 9.2).
     - Align outer runtime admission and task-token epoch lookup with execution
       home, then verify a public start and delivery when only that home is held
       and its run-key hash selects another shard.

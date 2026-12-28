@@ -34,7 +34,8 @@ These transitions use only their inputs and run state.
 - Standalone Nexus operations beyond their Stock_Rejection.
 - Registering, firing or limiting update completion callbacks.
 - Any change to cross-namespace command posture.
-- Any change to endpoint administration (`api-conformance-nexus-admin`).
+- Any change to what the calls of endpoint administration accept and refuse
+  (`api-conformance-nexus-admin`).
 
 ## Architecture
 
@@ -51,6 +52,8 @@ below keeps the observable answer and says how.
 | The system endpoint's operations run in the history service through `StartNexusOperation` (`components/nexusoperations/executors.go:1112`; `service/history/handler.go:2543 @ v1.32.0`) | The runtime's outbound Nexus publisher routes SWS_Operation to the target owner through the same signal-with-start path the edge's `SignalWithStartWorkflowExecution` uses, then resolves the caller's operation with `Command::NexusOperationResolved` | The target effect and caller resolution commit separately. A repeated invocation applies policy to the current target. A transport retry keeps the original proposal |
 | A CHASM callback component chooses internal or outbound delivery by URL (`chasm/lib/callback/component.go:96-110`; `chasm/lib/callback/request.go:105-118 @ v1.32.0`) | The runtime's callback firing already resolves System_Callback_URL to the local completion listener (`crates/tokeira-runtime/src/publisher.rs:117`) | Delivery is chosen by the URL alone in both |
 | Callbacks for a sent update wait in memory on the update object until acceptance (`service/history/workflow/update/update.go:411-433 @ v1.32.0`) | They wait in the run's state extension, keyed by admitted update id | Each accepting transition has the same ordered requests after a reload. The extension lets the lane commit these requests under the run's fence without depending on a process-local waiter |
+| The history service calls the queue's matching host and keeps that call open until the worker answers. Matching holds the task, the timer and the way back (`service/matching/matching_engine.go:2645-2718 @ v1.32.0`) | The node that owns the caller's run calls the queue's home and keeps that call open until the worker answers (Requirement 16) | One worker gets the task, the window has the same length, and its end gives the same error. A home that goes away before the hand-out costs no attempt if another one takes the queue within the window |
+| One matching host owns the table of endpoints. It serialises every change under a version of the whole table, and each host keeps all endpoints in memory and follows that version with a long poll (`service/matching/nexus_endpoint_client.go:84-235`, `common/nexus/endpoint_registry.go:224-268 @ v1.32.0`) | Every node writes the table itself, and a unique constraint and each row's own version decide between two writers. A node reads an endpoint when it needs it and uses it for up to 2 seconds (Requirement 17) | The refusals are the same. A new endpoint is known earlier than at `1.32.0`, and a change after 2 seconds at the latest. No node has to be up for another one to know an endpoint |
 | HSM and CHASM implementations behind rollout flags | One implementation | The corpus's two modes ask the same public questions; Tokeira gives one answer |
 
 ### Planes touched
@@ -83,25 +86,26 @@ flowchart LR
 - **History is authority (§3).** The lane commits the workflow-task failure,
   the caller's operation events, the target's signal-with-start and each update
   callback attachment under the run fence. Attempt failures update the pending
-  state under that same fence without a history event.
-- **Storage.** No table, column or migration changes. The rules in
+  state under that same fence without a history event. The call that takes a Nexus
+  task to its queue's home and the hand-out there are derived from the run. When they
+  are lost, the run still asks for the delivery and it is made again.
+- **Storage.** One new table holds the endpoints (Stored endpoints, below). Nothing else
+  changes in the schema. The rules in
   `.kiro/specs/temporal-v1.32-compatibility/design.md` under Stored history
   across the delta specs apply. `WorkflowUpdateCallbacksAttached` has its
   own appended discriminant. The held callbacks occupy optional state
   extension section 10. The cancellation failure and start attempt time
   use the conditional formats described under Data Models.
-- **Rollback.** A reader without the update callback attachment variant
-  rejects that event in history or buffered state. An older writer can
-  read a run with only held callbacks and drops them on rewrite.
-  A node without the Nexus attempt extension refuses TKW5 state or a
-  version 9 snapshot before decoding the positional data. A node without
-  TKH3 cannot read a run's history once a batch holds a Nexus cancellation
-  with a handler failure. It rejects the batch with `BlobFormatError`.
-  A reader without the cancellation discriminant also rejects a run with
-  that event still buffered in its state. The shared history rules in
-  `.kiro/specs/temporal-v1.32-compatibility/design.md` also apply. For
-  example, a workflow task start with a worker stamp selects TKH3 even
-  if the run has no Nexus operation.
+- **Release 0.9.1.** It can read every run and every batch
+  (`.kiro/specs/temporal-v1.32-compatibility/design.md`, Stored history
+  across the delta specs). Where callbacks were attached to an update, it
+  reads an options event that changes nothing. In place of a cancellation
+  with the handler's failure it reads a failed operation with the same
+  failure, because its own cancelled event has no room for one. That holds
+  for history and for an event that waits in the buffer. It skips held
+  callbacks and Nexus attempt data in a run's state. It never writes a run
+  that this release has written, so it drops nothing. It refuses a version
+  9 snapshot before it decodes the positional data.
 
 ## Components and Interfaces
 
@@ -222,10 +226,10 @@ cannot identify the current workflow. The kernel checks the request and
 scheduled event on the destination. A mismatch or a missing operation gives
 HTTP 404 (`components/nexusoperations/completion.go:199-247 @ v1.32.0`).
 
-Both routes accept an absent or empty start time. They parse a nonempty value
-as IMF-fixdate, RFC 850 or asctime and reject a malformed date with HTTP 400
-(`common/nexus/nexusrpc/completion.go:237-242 @ v1.32.0` and Go 1.26.8
-`net/http/header.go:120-137`).
+Both routes accept an absent or empty start time and close time. They parse a nonempty
+start time as IMF-fixdate, RFC 850 or asctime and a close time as RFC 3339, and reject
+a malformed one with HTTP 400 (`common/nexus/nexusrpc/completion.go:236-250 @ v1.32.0`
+and Go 1.26.8 `net/http/header.go:120-137`).
 
 A failed completion preserves the handler's error. For example, an unmarked
 failed `nexus.OperationError` becomes a non-retryable application failure
@@ -241,6 +245,90 @@ Nonempty unrecognized metadata and opaque details use a `json/plain` payload
 `service/frontend/nexus_completion_http_handler.go:336-351`,
 `components/nexusoperations/completion.go:55-114,199-222` and
 `components/nexusoperations/executors.go:944-960 @ v1.32.0`).
+
+**What the server posts for a failed operation.** A workflow or standalone activity that
+fails, times out or is cancelled or terminated posts a `nexus.Failure`, as v1.32.0 does. For
+example, a terminated workflow gives
+`{"message":"operation terminated","metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{"terminatedFailureInfo":{}}}`,
+without the reason, because the address can belong to a third party. The bytes are those of v1.32.0's own encoder: the members and fields in its order, no empty
+ones, 64-bit numbers as text, binary data in base64, and `<`, `>` and `&` escaped as Go does.
+A chain of causes stands in `cause`, and `details` repeats it, as there. One function writes
+this form for both senders, and the details that the frontend gives an HTTP caller come from
+the same code (`common/nexus/nexusrpc/completion.go:119-135`,
+`common/nexus/failure.go:109-184`,
+`service/history/workflow/mutable_state_impl.go:841-957` and
+`chasm/lib/activity/activity.go:527-582 @ v1.32.0`).
+
+The state tells a failure from a cancellation, and the callback's own headers go over it and
+over the rest. All headers are composed in one place, for the request over HTTP and for the
+hand-off to the same process, which reads them back as the listener does. Headers that
+Go works out from the request itself, such as `Host` and `Content-Length`, don't go out
+(`common/nexus/nexusrpc/completion.go:137-182 @ v1.32.0` and `net/http/request.go:97-103` in
+Go 1.26.8).
+
+**A failure while 0.9.1 may still serve.** A node of 0.9.1 reads a form of its own, with the
+stored failure in a member `failure`. It refuses a body without this member with HTTP 400, and
+then the outcome would be lost for good. It ignores other members, as v1.32.0 and the SDKs do.
+Until the upgrade is finished, a failure therefore goes out so that every receiver finds the
+form that it reads:
+
+| Address | Body | Why |
+|---|---|---|
+| `temporal://system` | The form of 0.9.1 | Only nodes of this cluster read it, and every release reads this form |
+| Any other | The members of v1.32.0, then `failure` | It can lead to a handler outside or back to this cluster |
+| Any, if that body is over 2 MiB | The form of v1.32.0 | 0.9.1 refuses such a body, and the form of v1.32.0 is mostly smaller |
+| Any, if that one is over 2 MiB too | The form of 0.9.1, if it fits | The form of v1.32.0 repeats a cause at each level above it. Twelve causes of 30 KB make 2.3 MB of it, and 1.4 MB of the form of 0.9.1 |
+
+After the upgrade every body has the form of v1.32.0. The one exception is the last row, which
+stays right at `temporal://system`, because every release reads both forms. Both forms aren't sent
+for good, because the member takes up to four bytes for each byte of the failure. A failure of
+600 KB, which v1.32.0 delivers, would then never pass the limit of 2 MiB. The address alone can't
+decide either, because it doesn't name the release behind it. The server reads both forms in every
+release, because the workflow behind an operation can run on another cluster, which may still have
+0.9.1. Nothing about this is stored.
+
+**A failure that 0.9.1 can't take.** A larger failure goes out in the form of v1.32.0 alone: from
+about 420 KB at an address outside, where both forms together are over the limit, and from about
+520 KB at `temporal://system`. A node of 0.9.1 would refuse this body for good. If this cluster gave
+out the callback, it therefore waits until the upgrade is finished, in the way that a result with
+binary metadata waits ([online upgrades](../online-upgrades/design.md)). Only this callback is late,
+by at most the rest of the upgrade, and the operation's own timeouts go on. The callback of a
+standalone activity doesn't wait, because an old node sends it too.
+
+In the other direction, a node of 0.9.1 may send a failure whose form is over 2 MiB. It gives up
+on HTTP 400 and tries again after HTTP 413. While the upgrade is unfinished, the server therefore
+answers 413 to a failed or canceled completion over the limit. Once the sender's shard has moved,
+a node of this release sends the failure in a form that fits, if there is one. A node in a fleet
+listens for completions early in its start, and looks at the upgrade only at the end of it. So
+before it listens it counts every shard as an older node's, unless the store already said that
+the upgrade is finished. A node that runs alone has no older node beside it and answers 400.
+
+**A completion that can't be read.** The server refuses it with HTTP 400 and v1.32.0's
+message, on both routes and in its order: start time, close time, links, state, content type,
+body. The close time has no use beyond this check. A body over 2 MiB counts as unreadable, as
+in v1.32.0, whose handler reads through a limited reader. A sender gives up on 400. It would
+try HTTP 413 again and again, although the same body can never pass, so the server answers 413
+only for a failure or a cancellation during an upgrade, as above
+(`common/nexus/nexusrpc/completion.go:230-303` and
+`service/frontend/nexus_completion_http_handler.go:219-224,468-472 @ v1.32.0`).
+
+**Redirects.** v1.32.0 sends starts, cancels and completions with Go's plain `http.Client`, and
+the server follows the same rules:
+
+| Answer | What the sender does |
+|---|---|
+| 301, 302, 303 | It goes on with a GET without a body. The other headers go along, the callback's own and its token too, but not those that describe the body. A 2xx to that GET counts as success |
+| 307, 308 for a start or a completion | It doesn't follow. Go repeats a body only if it can read it a second time, and v1.32.0 hands it over as a stream. The answer is an unexpected status, so the sender tries the first address again later |
+| 307, 308 for a cancel | It goes on with the same POST, which has no body |
+| Any of these without `Location` | It is the answer |
+
+A login, a cookie and the headers for a proxy go only to the first host and to hosts below it,
+whatever the port, and once dropped they don't come back. The tenth redirect ends the attempt with
+`stopped after 10 redirects`. The time limit of the request covers all of them. For example, a
+callback to `https://a.example/done` that gets a 308 to `https://b.example/done` sends nothing to
+`b.example` (`chasm/lib/callback/fx.go:38`, `chasm/lib/nexusoperation/fx.go:131`,
+`common/nexus/nexusrpc/completion.go:56-135` and `common/nexus/nexusrpc/handle.go:24-33 @ v1.32.0`,
+with `net/http/client.go:147-171,512-540,597-838,1005-1045` in Go 1.26.8).
 
 The external start carries the caller's scheduled-event link. Workflow and activity
 links from the reply survive transport. A backing workflow's callback links to
@@ -522,8 +610,15 @@ A missing endpoint fails the start or cancellation with a non-retryable
 wraps the failure and the cancellation stores it directly
 (`components/nexusoperations/executors.go:174-191,694-709,864-871 @ v1.32.0`).
 Cancellation checks System_Endpoint before consulting the registry. The
-registry reads the store on each lookup, so the HTTP path can find a newly
-created endpoint (`crates/tokeira-runtime/src/nexus.rs:719-727,831-833`).
+registry never remembers that an endpoint is missing, so the HTTP path can
+find one that was created a moment ago (Requirement 17.3). A lookup that got
+no answer isn't "missing": the delivery ends with a retryable error and the
+operation stays as it is (Requirement 17.7).
+
+An operation from before the end of an upgrade from release 0.9.1 doesn't fail.
+It is held back like one behind an open breaker, and Describe shows it as
+blocked with the same message as its reason. `online-upgrades` owns that rule
+(its Requirement 23, and "Work between shards" in its design).
 
 ### Standalone refusals (Requirement 7)
 
@@ -1334,11 +1429,522 @@ becomes `62000ms` after half a second. A malformed value passes through
 `service/matching/task_queue_partition_manager.go:1099-1113` and
 `service/matching/matching_engine.go:2781-2790 @ v1.32.0`).
 
+### Nexus tasks for workers on another node (Requirement 16)
+
+A Nexus task concerns two nodes that need not be the same. The Waiting_Node wants the
+answer. The Queue_Home has the workers. For example, node A owns the run that starts
+operation `op`, and the workers of queue `billing` poll at node B. A gives the task to B
+in one call and keeps that call open. B hands the task to a worker, and the worker's
+answer comes back as the answer to the call.
+
+```mermaid
+sequenceDiagram
+  participant A as A, waits for the answer
+  participant B as B, home of queue billing
+  participant W as worker
+  participant C as C, any node
+  A->>A: start the window
+  A->>B: DispatchNexusTask (queue, request, time left)
+  W->>B: PollNexusTaskQueue
+  B-->>W: the task and its token
+  W->>C: RespondNexusTaskCompleted
+  C->>B: the same request
+  B-->>A: the worker's answer
+  B-->>C: OK
+  C-->>W: OK
+  A->>A: record the answer in the run
+```
+
+If A is the home itself, the task goes into A's own broker and no other node is asked. A
+single node always works this way.
+
+Direct workflow queries share home lookup, the peer credential, connections and reply forwarding with Nexus tasks. Each method has 8,192 handler places of its own. A home can hold 4,096 queries and 4,096 waiting Nexus requests with 256 MiB of each kind at once. Even when queries fill their handlers, 4,096 Nexus handlers remain available for tasks a waiting worker takes. A query reserves space through the reply even when a worker is waiting, because it keeps its arguments for rerouting. A full query allowance leaves the Nexus allowance available. Its sticky and normal attempts each have their own home, as described in [queue home delivery](../queue-home-delivery/design.md).
+
+**Decision on one open call.** This is Temporal's own shape. Its history host calls the
+queue's matching host and keeps the call open until the worker answers
+(`service/matching/matching_engine.go:2645-2718 @ v1.32.0`). Tokeira announces workflow
+and activity tasks differently: it sends the home a short offer, and the home fetches the
+task later. For Nexus tasks the open call is better, for three reasons:
+
+- The home already does all of this for a request that arrives over HTTP. It publishes
+  the task in its broker (`publish_http`), waits for the worker's answer, and removes the
+  task when the caller goes away. The choice of the version, the rate limit, the scaling
+  of pollers and the shutdown of workers need no change.
+- One lock decides who gets the task, the one of the home's broker. With an offer two
+  nodes would have to agree on it.
+- The worker's token stays as it is, a namespace, a queue and a UUID. A token of release
+  0.9.1 works unchanged.
+
+It has a price, which the limits below keep small. Each waiting task holds a stream and a
+second copy of its input. And if the home is lost while a worker is busy, the worker's
+answer is lost with it, as in Temporal.
+
+#### The Waiting_Node
+
+One function gives a task to its queue and returns the result. The deliveries of
+operations, the HTTP handler and the attempts to start compute all use it. It takes the
+queue, the request and the end of the window, and looks up the queue's home in the
+routing snapshot.
+
+- **The home is this node.** The task goes into the node's own broker as before. If the
+  node loses the queue before a worker has the task, the function takes the task back and
+  goes on with the new home.
+- **The home is another node.** The function sends the Dispatch_Call.
+- **There is no home.** The function looks again a second later.
+
+The home is this node only while it holds the bundle. If the routes name this node and it
+doesn't hold the bundle, there is no home, and the function looks again a second later. The
+lease goes before the routes follow, so without this rule the task would go to and fro in
+the meantime.
+
+For an operation the node keeps the record that it keeps today for a task in its own
+broker, so the discovery of due operations passes over it. The call runs in a task of its
+own. It never holds one of the 32 places of the outbound driver
+(`crates/tokeira-runtime/src/outbound/driver.rs:39-40`), so an open call doesn't hold up
+other deliveries. The record owns that task. When the record goes, the call ends: the
+node has lost the caller's shard, the HTTP caller has gone away or the claim on the
+compute attempt has ended. The end of the call reaches the home, which takes the task out
+of its broker. A worker that already has it gets `NOT_FOUND` for its answer. The new owner
+of the shard finds the operation in the run and delivers it again at the same attempt,
+since no attempt was recorded.
+
+If the operation ends while a call is open, the call stays open. For example, an
+asynchronous operation's callback can arrive before the worker's start reply. That reply
+still succeeds, and the node drops it because the operation is over. If no worker answers,
+the record and its place go at the end of the window. A task that waits in the node's own
+broker is withdrawn at once (Requirement 14.18).
+
+The worker's answer goes through the same code as an answer at this node, from the point
+where the node knows which operation it belongs to. The authority of that step is the one
+that the node had when the window began.
+
+| What ends a call | What the Waiting_Node does |
+|---|---|
+| The worker's answer | Applies it |
+| The window's end | Records `UPSTREAM_TIMEOUT` |
+| `timed_out` or `DEADLINE_EXCEEDED` | Waits for its own end and records `UPSTREAM_TIMEOUT` |
+| `not_home` or `moved` | Looks up the home again and sends again at once if it is another one, but at most once between two waits of a second. Otherwise it waits a second first |
+| `UNAVAILABLE`, a refused or broken connection, or a try to connect that took 5 seconds | Sends again after a second |
+| The routes name another home while the call waits for a connection | Sends the task there, by the same rule as after `moved` |
+| `RESOURCE_EXHAUSTED` | Sends again after a second |
+| `UNIMPLEMENTED` | Sends again when the routes name another node or epoch |
+| Any other status that the home sent, or an answer that can't be read | Doesn't send again. Records the retryable `INTERNAL`, "internal error", at the window's end (`common/nexus/failure.go:366-373 @ v1.32.0`) |
+
+A broken connection is recognised by the transport error behind the status, not by its
+code. Both messages may have 128 MiB, as between Temporal's nodes
+(`common/rpc/grpc.go:42-43,96 @ v1.32.0`).
+
+Between two calls the node looks at the routing snapshot once a second. A call that waits
+for a connection follows the snapshot itself. Once the call has left the node, only the
+home can end it early, because the Waiting_Node can't tell whether a worker has the task.
+
+**Decision on sending again until the window ends.** Temporal sends once more after a
+second and then gives up (`common/util.go:49-50,188-202` and
+`client/matching/retryable_client_gen.go:239-252 @ v1.32.0`). There a lost host's queues
+belong to another host as soon as the membership has noticed the loss. In Tokeira nobody
+owns a queue until the lost node's lease has run out. If every attempt failed after a
+second, the backoff would grow during that time, and the operation would start late even
+though the queue has a home again. With a call each second, an operation whose window is
+open starts within a second of the new home. The error and its text are Temporal's.
+
+This also holds for a call that still waits for a connection. A call that was already open
+when the node's address fell silent stays open until the window ends and counts as
+`UPSTREAM_TIMEOUT`. At `1.32.0` too, keepalive between nodes is off by default
+(`common/dynamicconfig/constants.go:316-327 @ v1.32.0`).
+
+One effect remains: an HTTP caller without a `Request-Timeout` waits up to 60 seconds for
+the error, where Temporal answers after about a second.
+
+**Decision on an address that doesn't answer.** A try to connect ends after 5 seconds. The
+calls of one node to another share a connection, and the transport tells only the first of
+them that a try has failed. The next call then starts another try, so the twentieth would
+wait 100 seconds. Therefore all Dispatch_Calls that wait for the connection end with the
+first one. The failure also answers for calls that come up to 0.9 seconds later, but no
+longer than the try itself took. Each task is sent again after a second, and that begins
+the next try. The other calls between nodes keep their own tries. Some of them, such as
+the start of an activity, are made only three times in quick succession, and one
+remembered failure would use up all three.
+
+#### The Dispatch_Call
+
+| Field of `DispatchNexusTask` | Rule |
+|---|---|
+| `protocol_version` | 1. Other values are refused. |
+| `namespace_id`, `task_queue` | The queue. The home computes its bundle again and refuses a mismatch. |
+| `bundle_id`, `epoch` | The home that the sender believes in. |
+| `remaining` | What is left of the window, as a duration, since clocks of nodes differ. More than zero, two minutes at most. |
+| `request` | The public `temporal.api.nexus.v1.Request`, without the headers that never reach a worker. Before each call the Waiting_Node reduces a parseable `operation-timeout` by the part of the window that has passed. |
+| `counted_as` | The Deployment Version under which the sender itself reports the task as demand for workers. Empty if it doesn't. See Demand below. |
+
+| Result | Meaning |
+|---|---|
+| `completed` | The worker's `temporal.api.nexus.v1.Response` |
+| `failed` | The worker's failure, or the handler error of an older SDK |
+| `timed_out` | The home's clock reached the end of the window |
+| `not_home` | The receiver doesn't own the bundle at this epoch |
+| `moved` | The receiver gave the queue up before a worker had the task |
+
+The call has peer credentials with an audience of its own. Its deadline is the end of the
+window, and the home stops a second later at the latest, also when the connection hangs.
+The Waiting_Node goes by its own clock. A `timed_out` that arrives early doesn't end the
+window: the node waits for its own end and then records the same error.
+
+#### The Queue_Home
+
+The home checks the bundle and the epoch, puts the task into its broker as it does for a
+request over HTTP, and waits for the first of five things: the worker's answer, the end of
+the window, the end of the call from the other side, the loss of the queue, or the
+beginning of the node's own stop. Whatever ends the wait also takes the task out of the
+broker.
+
+- **Version.** The home selects the current or ramping version from the routing of the
+  deployment and selects again when that changes, until a worker has the task. The
+  Waiting_Node doesn't choose, since only the home knows which version's workers wait.
+- **Rate limit, poller scaling, workers that shut down.** They apply to these tasks as to
+  the node's own.
+- **Demand.** The worker compute adds up the waiting tasks that all nodes report for a
+  version. The node that owns a run reports the run's waiting operations, from the pending
+  operations in the run and under the version of the run
+  (`crates/tokeira-runtime/src/worker_compute/sampling.rs:241-280`). The workers that a
+  task waits for can have another version, and only the home chooses it. So the call names
+  the version under which the sender reports the task, and the home leaves the task out of
+  its own count only while the task waits for a worker of that version. For example, a run
+  of `shop` with build `b1` calls an operation whose workers are `billing` with build
+  `b2`. The run's node reports the operation for `shop`, and the home reports it for
+  `billing`. For a run without a version, a request over HTTP or an attempt to start
+  compute the sender reports nothing, so the home counts the task.
+- **Headers.** The remaining timeouts are written when the worker gets the task. The
+  function that does this for operations of workflows (`worker_headers` in
+  `crates/tokeira-runtime/src/nexus.rs`) does it for every task. Its text for a duration
+  covers minutes, because a window can last up to two of them.
+
+**Loss of the queue.** When the node loses the bundle, or its lease on it runs out, it
+ends each call whose task no worker has, with `moved`. A call whose task a worker already
+has stays open until the window ends. The worker's answer counts if it reaches this node.
+If it reaches another node, that one asks the new home, which doesn't know the task, and
+the worker gets `NOT_FOUND`. Temporal's old and new hosts do the same.
+
+**The home stops.** From the beginning of its stop a node takes no new call, so a busy
+worker's answer can't reach it any more. A call that stayed open would only use up
+the sender's window, and a window that ends with a call open counts as
+`UPSTREAM_TIMEOUT`, towards the pause of the endpoint too. So the home ends all these calls
+with `UNAVAILABLE` when its stop begins, before it gives up its bundles, and refuses new
+ones. An answer that has taken the task by then counts, because its worker hears that it
+does. The home gives it to the call before anything else, also before it deletes the record
+that a scoped worker's task has in the store. It waits for no other answer: the sender
+counts its second from the end of the call, so any wait would delay the next hand-out by as
+much. A node that has already lost the bundle still says `not_home`, which the sender can
+follow at once. The handler of a busy worker runs a second time at the new home. At
+`1.32.0` a host that stops drops such a call within 2 seconds, and the worker's answer goes
+to the queue's new host, which doesn't know the task
+(`service/matching/service.go:87-131`,
+`service/matching/matching_engine.go:2689-2718,2803-2827 @ v1.32.0`).
+
+#### Limits
+
+**At the Waiting_Node: 100 starts and 100 cancels** for each caller namespace and
+endpoint, counted over all shards of the node. These are Temporal's numbers and its key
+(`common/dynamicconfig/constants.go:2363-2372` and
+`service/history/queues/grouper.go:41-57 @ v1.32.0`). The limit bounds the streams and the
+copies of the input: 100 starts with 2 MiB of input are 200 MiB at each of the two nodes.
+It also spares the operations behind it. Without it every operation for a queue without
+workers would show a failed attempt after 9 seconds and go into a backoff that grows to an
+hour. With it most of them wait for their first attempt and start soon after the first
+worker comes.
+
+The row of a due operation doesn't name its endpoint
+(`crates/tokeira-storage/src/outbound.rs:73-82`). So the node learns only after it has
+read the run whether the operation has a place. If not, the delivery ends without an
+attempt, and the driver takes the row up again when a pass reaches it and the endpoint has
+a free place. Temporal puts such a task back in the same way, for a second at first and up
+to three minutes later (`common/util.go:69-71 @ v1.32.0`).
+
+**Many operations over the limit.** The driver has 8 places for deliveries of one shard
+and remembers the delay of 4,096 rows. Rows that wait for a place use neither: the driver
+remembers which endpoint such a row is for, and passes over it without reading its run
+while that endpoint has no place. So 20,000 waiting rows leave room for other work.
+
+They still make a pass long. The commit that schedules an operation hands its row to the
+driver, which delivers it without waiting for a pass (`v132-lifecycle-fidelity`
+Requirement 30.6). New rows for a full endpoint need one look each. When such a look has
+found no place, the driver takes the next new row at once, so 4,000 of them don't hold up a
+new row for another endpoint. If the notice of a row is lost, a pass finds it. A pass reads
+8 rows of a kind in 100 ms, so 20,000 rows take about 250 seconds with one shard. It ends
+at the last row that was there when it began, so that new rows can't prolong it. A row
+behind that one waits for the next pass, up to 500 seconds in all. Any backlog of that size
+has this effect; the limit doesn't cause it. A later attempt, and an operation that a new
+owner finds, can wait for one pass as well. Avoiding that would need the endpoint in the
+row.
+
+**At the Queue_Home: 4,096 calls and 256 MiB.** HTTP callers have no limit at their own
+node, and the limit above counts for each endpoint alone, so the home needs one too.
+Temporal's matching host has none. Tokeira's node also runs workflows, and a refused task
+comes again each second, while a node without memory takes its shards down with it.
+4,096 calls are the starts of 40 full endpoints at other nodes, or the starts and cancels
+of 20. The 256 MiB count requests that no worker has taken: from then on the home keeps
+only the way back. Beyond either limit the home accepts a call only while more workers wait
+for its queue than tasks do. The broker compares the two under its lock when it takes the
+task in, so 1,000 calls that arrive together don't all count on the same waiting worker.
+8,192 calls are the end in any case. For example, 4,096 HTTP requests for queues without
+workers fill the places, and an operation for `billing` still starts if a worker waits
+there. If all its workers are busy, the call comes again each second.
+
+These numbers are constants in the code. The places are the call's own, so a burst of
+Nexus tasks doesn't take the places of other peer calls. A place is taken before the
+request is read, and its bytes are counted once the size is known.
+
+#### The worker's answer
+
+A node that gets `RespondNexusTaskCompleted` or `RespondNexusTaskFailed` looks into its
+own broker first. That also covers a task that it handed out before it lost the queue.
+
+| The node | Its answer |
+|---|---|
+| knows the task | handles the request |
+| doesn't know it and is the queue's home, or the request was sent on | `NOT_FOUND` |
+| doesn't know it, and another node is the home | sends the request on once, marked as sent on, with the worker's own headers and credentials, and returns the answer unchanged |
+| doesn't know it, and the queue has no home or the home can't be reached | `UNAVAILABLE` |
+
+This is the path of the replies to workflow tasks, with a mark of its own. The home
+authorizes the worker, checks the token's namespace and the response, and looks up the
+origin of a scoped worker's task, which it wrote itself when it handed the task out.
+
+The worker gets OK as soon as the home has passed its answer on, before the caller's run
+has recorded it. If the call breaks between the two, the attempt is made again. Temporal
+does the same. A lost OK leads to a second answer from the worker, which gets
+`NOT_FOUND`, as in Temporal, where the first answer also removed the task.
+
+**Security.** A worker chooses the queue that its token names. It can reach only that
+queue's home, whose address comes from the routing, and the home checks the worker's own
+credentials.
+
+#### Who counts an attempt
+
+Only the Waiting_Node, by its own clock, once at the end of a window. For an operation the
+window is 9 seconds: the request timeout of 10 less the second that matching keeps for its
+answer. A shorter schedule-to-start or schedule-to-close timeout shortens it as today. An
+HTTP request keeps its 60 seconds or the caller's `Request-Timeout` less a second, and an
+attempt to start compute its two minutes.
+
+**The outbound driver alone writes the failure of an operation.** The task that holds the
+call writes nothing. It keeps in the record how the window would end at this moment, and
+the driver reads that when the window is over.
+
+| At this moment | The window would end with |
+|---|---|
+| The node hasn't sent a call yet, or the queue has had no home since the window began | `UNAVAILABLE` |
+| A call is open, also while its connection is still being made | `UPSTREAM_TIMEOUT` |
+| The task waits in the node's own broker, or a worker of this node has it | `UPSTREAM_TIMEOUT` |
+| Between two calls | What the last call left (Requirements 16.7 and 16.8) |
+| The node was the home itself and has lost the queue | `UNAVAILABLE` |
+
+- **Answer or failure, never both.** The broker's lock guards the record, and one clock
+  decides. A worker's answer that comes before the window's end takes the record away, and
+  the driver then finds nothing to write. From the end on the broker takes no answer. The
+  driver gets the record together with what it says, and that doesn't change any more.
+- **When the driver comes.** The delivery sets a timer for the end of its window. The
+  driver then reads the row directly, as at the end of a backoff, however many other rows
+  wait. If this read fails, the driver repeats it each second. If the write fails, the
+  driver comes back after 2 seconds and then after twice the time, up to 64 seconds, as
+  for every failed delivery. The timer is kept with what the driver remembers of the row.
+  It goes only with the shard, and then the new owner sends the attempt again.
+- **The record stays until its result is written.** Meanwhile nothing starts the same
+  attempt again. A record goes without a result only when the node has lost the shard, or
+  when the operation is over and has no row any more.
+- **A home of release 0.9.1.** The driver writes nothing. It ends the record and sends the
+  same attempt again at once, with a new window.
+
+An HTTP request and an attempt to start compute have no row. Their caller waits at the
+node, and its own timer takes the record away and returns the error. Here too the broker's
+lock decides between the answer and the end.
+
+| During the window | Temporal `1.32.0` | Tokeira |
+|---|---|---|
+| No worker polls | One attempt, `UPSTREAM_TIMEOUT` at the end | The same |
+| A worker takes the task and stays silent | The same | The same |
+| The home moves before the hand-out | The open call ends with INTERNAL "canceled", one attempt | The task goes to the new home within the same attempt |
+| The home moves after the hand-out | The call stays open at the old host. An answer that reaches the new host gets `NOT_FOUND`, and the attempt ends with `UPSTREAM_TIMEOUT` | The same |
+| The home stops in order before the hand-out | The open call ends at once with INTERNAL "canceled", one attempt | The call ends at once with `UNAVAILABLE`. The task is sent again each second within the same attempt. Without a new home in the window one attempt, `UNAVAILABLE`, at the end |
+| The home stops in order after the hand-out | The open call ends within 2 seconds with `UNAVAILABLE`. The client sends the task again to the queue's new host, and the handler runs again | The same as before the hand-out, and the handler runs again |
+| The home dies before the hand-out | The client sends once more after a second. Then one attempt, `UNAVAILABLE` | The task is sent again each second. A new home within the window gets it. Otherwise one attempt, `UNAVAILABLE`, at the end |
+| The home dies after the hand-out | The same. The first worker's answer is lost and the handler can run again | The same as before the hand-out. The first worker's answer is lost and the handler can run again |
+| The home hangs | One attempt, "request timed out", at the end of the caller's own 10 seconds | One attempt, `UPSTREAM_TIMEOUT` at the end |
+| The home has no room | No such limit at the home | The task is sent again each second. Without a place in the window one attempt, `RESOURCE_EXHAUSTED`, at the end |
+| The home answers with another error | One attempt, `INTERNAL`, at once | One attempt, `INTERNAL`, at the end |
+| The home runs release 0.9.1 | | No attempt. The window starts again |
+| The caller's shard moves | The new owner sends the same attempt again | The same |
+
+A compute attempt has one kind of failure for all of these rows, a transport failure, and
+its own retry interval.
+
+**What pauses the endpoint.** Six failures in a row pause an endpoint for 60 seconds
+(`v132-lifecycle-fidelity` Requirement 30). Tokeira chooses which windows count for that:
+
+| The window ends because | Counts as a failure of the endpoint |
+|---|---|
+| no worker answered (`UPSTREAM_TIMEOUT`) | Yes |
+| the home answered with an error of its own (`INTERNAL`) | Yes |
+| the queue had no home, or nobody could reach it (`UNAVAILABLE`) | No |
+| the home had no room (`RESOURCE_EXHAUSTED`) | No |
+| the home runs release 0.9.1 | No |
+
+In the last three cases the call gives its permit back without a result. The streak stays
+as it was. If the call was the one trial after a pause, the next call is the trial. The
+operation is tried again as the table above says: after its backoff, or at once for a home
+of release 0.9.1.
+
+Temporal counts a failed call to its matching service too
+(`components/nexusoperations/executors.go:1023-1047 @ v1.32.0`). There the queues of a lost
+host have a new host at once. In Tokeira a queue has no home until the lost node's lease
+has run out, up to 30 seconds with the default lease. The cause is the way Tokeira places
+its queues, and says nothing about the endpoint. If such windows counted, six operations
+would pause the endpoint for a minute, and it would stay silent long after its queue has a
+home again.
+
+#### A node of release 0.9.1 during an upgrade
+
+| Caller's node | Queue's home | What happens |
+|---|---|---|
+| new | new | Works |
+| new | 0.9.1 | The home answers `UNIMPLEMENTED`. The operation waits without a counted attempt until the queue has another home, and goes there within a second. An HTTP caller gets `UPSTREAM_TIMEOUT` at the end of its window |
+| 0.9.1 | new | As in a fleet of 0.9.1: each attempt times out and the backoff grows, up to an hour. When the caller's shard is on a new node, the next due attempt works |
+| 0.9.1 | the same 0.9.1 node | Works |
+
+`UNIMPLEMENTED` must not reach the caller's run as the handler's own answer. There it
+would be the error of a handler that doesn't know the operation, which ends the operation
+for good.
+
+| Worker's answer arrives at | What happens |
+|---|---|
+| a 0.9.1 node that isn't the queue's home | `NOT_FOUND`. The attempt ends with its window and is repeated, so the handler can run twice |
+| a new node | Goes to the queue's home, also when that is a 0.9.1 node, since the request is the public one |
+
+A home that answered `UNIMPLEMENTED` isn't asked again for the same task until the
+window ends. A waiting operation thus costs one call each 9 seconds.
+
+#### What a user sees when a node goes away
+
+| Node | Stops in order | Crashes |
+|---|---|---|
+| The queue's home | Workers' polls end empty and come back. Its open calls end at once, and their tasks go to the new home a second later, or when it has the bundle. No failed attempt if that takes less than the rest of the window. Otherwise the operation shows "service unavailable", which doesn't count towards the pause of the endpoint. The handler of a busy worker runs again at the new home, and the first worker gets `NOT_FOUND` for its answer | New operations of the queue wait until the lease has run out and another node has the bundle. The pending operation shows "service unavailable" after its first window. A busy worker's answer is lost, and the handler runs again |
+| The caller's node | The new owner delivers the operation again. A worker that is already busy gets `NOT_FOUND` for its answer, and the handler runs again | The same after the lease has run out. An HTTP caller loses its connection |
+| A node that passes an answer on | Finishes the call | The worker sends the answer again through another node. If the first one arrived, it gets `NOT_FOUND` |
+
+Other queues and other operations aren't affected in any of these cases.
+
+### Stored endpoints (Requirement 17)
+
+**The table.** Migration V155 creates `nexus_endpoint` with one row for each endpoint: its
+ID as the primary key, name, version, description, the target's columns and both times. The
+columns of the other kind of target are null, so a target is readable in SQL. `UNIQUE (name)`
+stands in `CREATE TABLE` itself. As an index of its own it would be built in the background,
+and until it is ready two rows with one name could get in. A description is stored as an
+encoded payload, and no bytes mean that there is none. An empty payload has no bytes of its
+own, so it is stored as its field `data` with a length of zero, `12 00`. Any protobuf reader
+takes that for an empty payload. The two bytes don't count against the limit for a description.
+
+**The calls.** `NexusEndpointStore` in `tokeira-storage` has seven asynchronous calls: create,
+get, update, delete, list, find by name, and the time since when the table holds every
+endpoint, which only the rule for an upgrade needs. `DsqlNexusEndpointStore` makes one statement for
+each, except that an update or a deletion that changed nothing reads the row to say why. A write
+takes a connection of the class `commit` and a read one of the class `read`, as the other calls
+of a client do. `InMemoryStore` keeps endpoints in memory, for a node without DSQL.
+
+**A later release's target.** A release that brings another kind of target puts it into a column
+of its own and leaves the target columns of today null. This release takes such a row for an
+unknown form (`online-upgrades`, component 10). Reading it is an error, and the statements that
+update and delete leave it alone. For example, an update would otherwise fill `target_url` beside
+the new column, and the later release would find two targets. A row with a part of one target or
+with two of them is damaged: no release writes it. Reading it is an internal error, and an
+operator can put it right with an update, or delete it.
+
+**Two writers.** When two nodes create one name at once, DSQL refuses the commit that comes
+second. That node repeats its statement, meets the first row, and answers `ALREADY_EXISTS`.
+Two updates of one version end the same way: the second finds another version. Changes of
+different endpoints don't conflict, because there is no version of the whole table.
+
+**What a node remembers.** `NexusEndpointRegistry` in `tokeira-runtime` is the only way to an
+endpoint for the administration calls, the check of a command, the dispatch, the HTTP path,
+the compute providers and the count of the work that waits for a version's workers. One node
+has one registry. It keeps an entry for each name or ID that was asked for in the last 2
+seconds.
+
+- An entry is a read of the store, under way or finished. Whoever asks for the same name
+  meanwhile waits for it. If the caller that runs it goes away, another one runs it.
+- An entry counts from the moment its read began. After 2 seconds it is never used, also
+  when the store is silent. Then nobody could say for how long a deleted endpoint would
+  still be called. Those who already wait for a read take its answer, however long it takes.
+- A caller accepts "there is none" only from a read that began after the caller came. So a
+  client that has created an endpoint and tells another one at once is never proven wrong.
+- An error answers those who wait for that read, and nobody after them.
+- A change through this node drops all its entries, before the call is answered and also
+  when it gets no answer. If a change that was given up lands later still, this node uses
+  the old state for up to 2 seconds more, like any other node.
+- One pass that counts waiting work asks once for each endpoint and keeps the answers to its
+  end, which can take longer than 2 seconds. Without that, thousands of operations whose
+  endpoint is missing would each read the store. If a lookup gets no answer, the pass ends
+  without a count (`crates/tokeira-runtime/src/worker_compute/sampling.rs`).
+
+**Which endpoint an operation calls.** The edge finds the ID when it checks the command, and the
+kernel puts it into the scheduled event. The run's state doesn't have it. An attempt that makes
+a call reads that event anyway, for the caller's headers, so nothing new is stored. The dispatch
+looks the name up first. Nearly always the endpoint that has the name also has the ID, and then
+that is all. Otherwise it looks for the ID, and takes what it finds.
+
+- If nothing has the name, the attempt reads the event too, and looks for the ID if the event has
+  one. Before it fails for good it looks for the name once more. Between the first two lookups the
+  operation's own endpoint can be deleted while another one gets the name. v1.32.0 looks for the
+  ID first and then for the name, so it finds that other one.
+- An operation whose endpoint is gone while another has its name asks the store once more with
+  each attempt, because "there is none" is never remembered.
+- The name still decides what an operation shares with others: the pause after failures, the
+  places for calls to workers, the wait after an upgrade, and whether describing the workflow
+  shows it as blocked. v1.32.0 groups the calls by the name too (`components/nexusoperations/tasks.go:94-96,175-177` and
+  `components/nexusoperations/statemachine.go:134,550 @ v1.32.0`). For an operation whose endpoint
+  was renamed this has two effects:
+  - Others can wait for the old name after an upgrade, where one of them looks each 30 seconds.
+    If it is the renamed one's turn, it finds its endpoint and ends the pause. The others look
+    again at once, no more of them at a time than the node makes calls, and the first one that
+    finds nothing begins the pause anew.
+  - If another endpoint has the old name now, and its workers have taken all their places, the
+    renamed operation waits for a place there too, even if its own endpoint has a URL.
+- A worker gets the endpoint's name of the time of the call in `Request.endpoint`. The dispatch
+  puts it into the task, which goes to the queue's home as it is, so the worker sees the same name
+  on every node.
+- An operation from before the end of an upgrade doesn't wait for a missing name if its ID leads
+  to an endpoint. To know that, each waiting operation's event is read once when it begins to
+  wait on a node.
+- The count of waiting work goes by the name, because it reads only the state. The few operations
+  that were scheduled before a rename count for the endpoint that has the name now, or not at
+  all. The counts are only advice for the number of workers.
+
+**What it costs.** An endpoint in use costs each node one read each 2 seconds. For example,
+three nodes that use ten endpoints all the time make 15 reads a second. The read is one entry
+of the index on the name and then one row by its key, with a thousand endpoints as with one.
+A workflow that names an endpoint that doesn't exist costs a read for each command.
+
+**Availability.** A start reads no endpoint, so it takes the same time with one endpoint as
+with a million. When the store is silent, calls that need an endpoint fail as Requirement 17.7
+says, for as long as the store is silent. Nothing else waits for them, and no run could
+commit a transition in that time anyway.
+
+**An upgrade.** The new table is additive, so it is there before the first new node serves
+(`.kiro/specs/online-upgrades/`). Release 0.9.1 neither reads nor writes it. So new nodes use
+it from their start, also before the upgrade is recorded. What release 0.9.1 had only in its
+memory an operator creates again, and the operations that need it wait.
+
 ## Data Models
+
+The Dispatch_Calls and their places are kept in memory only. No stored layout changes for
+Requirement 16. Requirement 17 adds the table `nexus_endpoint`, and a section of its own in a
+snapshot of the in-memory store, which release 0.9.1 skips. The section begins with the version
+of its layout. This release refuses a snapshot whose section has another version, because
+without its endpoints the next snapshot would lose them.
 
 | Type | Change | Wire counterpart |
 |---|---|---|
 | `CommandAnnotations.nexus_header` | The edge lowercases keys and the kernel moves the map into the scheduled event | `ScheduleNexusOperationCommandAttributes.nexus_header` (6) to `NexusOperationScheduledEventAttributes.nexus_header` (6) |
+| `CommandAnnotations.nexus_endpoint_id` | The edge gives the ID that it has found, and the kernel moves it into the scheduled event's `endpoint_id`. An event of release 0.9.1 has the name there. That release only passes the field on to clients, so it works with an ID as well | `NexusOperationScheduledEventAttributes.endpoint_id` |
 | `tokeira_kernel::WorkflowCommand` | `InvalidNexusOperation { refusal: NexusCommandRefusal }` | `WorkflowTaskFailedEventAttributes` with cause `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES` |
 | `HistoryEventKind::WorkflowUpdateCallbacksAttached` | The appended variant carries `workflow_update_options: Vec<WorkflowUpdateOptionsUpdate>` under its own discriminant. The serializer writes `WORKFLOW_EXECUTION_OPTIONS_UPDATED` with only field 8 set in the existing envelope. | `WorkflowExecutionOptionsUpdatedEventAttributes.workflow_update_options` (8) |
 | `WorkflowUpdateOptionsUpdate` (kernel) | new: `update_id`, `attached_request_id`, `attached_completion_callbacks` | `WorkflowExecutionOptionsUpdatedEventAttributes.WorkflowUpdateOptionsUpdate` |
@@ -1347,22 +1953,22 @@ becomes `62000ms` after half a second. A malformed value passes through
 | edge metric | `+ tokeira_edge_nexus_request_errors_total` | `nexus_request_errors` |
 
 `PendingNexusOperation.last_attempt_complete_time` lives outside the
-positional layout. The Nexus flag in TKW5 requires section 11 with triples
+positional layout. Section 11 holds triples
 of operation id, scheduled event id and completion time in operation id
 order. When any delivery is stopped, a second vector follows with the stopped operation
 ids and scheduled event ids in the same order. For example, a stopped
 first start alone has an empty time vector and one stop. A mismatched
-schedule, duplicate id, missing section or empty stop vector fails decoding.
-Both stores select TKW5 for a run with a time, a stop or an inherited
-build. The flag is set for a time or stop, so a run that only inherits a
-build needs no section 11. Other runs use TKW4. Memory snapshots use
+schedule, duplicate id or empty stop vector fails decoding.
+Every run keeps the TKW4 envelope, and one without a time or a stop has
+no section 11. Memory snapshots use
 version 9 for an inherited build, a time or stop, a routing
-revision, a TKH3 event in history or the transition audit, a buffered
+revision, an event in history or the transition audit with something
+that version 8 has no place for, a buffered
 activity start with a worker stamp, or a successor
 recipe. Other snapshots use version 8. Version 9 requires the extension
 frame even when empty, so losing the trailer cannot silently resume a
-stopped delivery. The previous release cannot read a TKW5 run or a version 9
-snapshot. A reader supporting only the time vector
+stopped delivery. Release 0.9.1 reads the run and skips section 11, but
+cannot read a version 9 snapshot. A reader supporting only the time vector
 rejects the trailing stop data. Without stops the section contains only
 the time vector.
 An older record without the field gives no completion
@@ -1376,16 +1982,16 @@ and `service/history/api/describeworkflow/api.go:759-765 @ v1.32.0`).
 JSON includes the time and stop directly. System Nexus delivery sends a reference
 and the receiver reloads the operation from the source run.
 
-A cancellation with a handler failure selects TKH3 for its batch.
-`NexusOperationCanceledWithFailure` carries the wrapped failure under an
-appended discriminant, so even a buffered cancellation has an unambiguous
-layout. The public event is `NexusOperationCanceled` with field 2 populated
+`NexusOperationCanceledWithFailure` carries the handler's wrapped failure
+under an appended discriminant. A stored batch and the buffer in a run's
+state hold a failed operation with that failure in its place, and a section
+says that it was cancelled. The public event is `NexusOperationCanceled` with field 2 populated
 (`proto/upstream/temporal/api/history/v1/message.proto:1144-1152`).
 The caller reads the recorded wrapper even after the pending operation
 is gone. A cancellation without a recorded failure retains its operation
-identity so the edge can supply the generic cancellation. Caller headers already
-fit TKH2. A batch without failures on cancellations, event markers, command
-metadata, child overrides or routing revisions keeps TKH2 bytes and History Size.
+identity so the edge can supply the generic cancellation. Caller headers have a
+place in the events of release 0.9.1. A batch that needs no section keeps its bytes
+and History Size.
 
 The callback URL, token, start time and links use the transport and command types.
 The existing history events carry the resulting links and event time.
@@ -1607,6 +2213,78 @@ rejected.
 
 **Validates: Requirements 15.1, 15.3, 15.4**
 
+### Property 18: One worker gets a Nexus task
+
+*For any* order of moves of the queue, polls and broken polls, where no Dispatch_Call
+breaks, at most one poll returns a given task in one window. *For any* order that also
+breaks calls, at most one poll returns the task for each call. If a worker of the chosen
+version polls the home within the window, the home has room and stays until the end, no
+rate limit holds the poll back and its connection doesn't break, exactly one poll does.
+
+**Validates: Requirements 16.1, 16.2, 16.3, 16.5, 16.9, 16.11**
+
+### Property 19: One window counts at most one attempt
+
+*For any* sequence of homes during a window, each of them serving, without room,
+unreachable, moving, failing or running release 0.9.1, the window ends with one result. An
+answer that arrived in time wins. Without one the last call decides: nothing if the home
+didn't know the call, `UPSTREAM_TIMEOUT` if it is still open or the home ended it because
+its own clock reached the window's end, `RESOURCE_EXHAUSTED` if the home had no room,
+`INTERNAL` if the home answered with another error, and `UNAVAILABLE` otherwise. The
+result is the same when discovery runs at the moment the window ends, when an answer comes
+at that moment, and when the read of the row or the write of the result fails at first. A
+second after the window's end no Dispatch_Call of it is open, and once the result is
+written neither node keeps anything of it.
+
+**Validates: Requirements 16.4, 16.6, 16.7, 16.8**
+
+### Property 20: An answer counts once, on whichever node it arrives
+
+*For any* number of copies of a worker's answer sent to any nodes while the home stays,
+the caller gets the first that arrives in time. Every other copy gets `NOT_FOUND`. No
+request passes more than two nodes, and a worker that may not answer the task gets the
+same refusal on every node.
+
+**Validates: Requirements 16.12, 16.13, 16.14**
+
+### Property 21: The limits hold, and a waiting worker is served beyond them
+
+*For any* number of operations and HTTP requests, a node never has more than 100 starts
+and 100 cancels open for one caller namespace and endpoint, and a home never has more than
+8,192 Nexus calls. An operation over the limit shows no failed attempt. A home at 4,096 calls or
+256 MiB accepts a call while more workers wait for its queue than tasks do, and refuses
+every other.
+
+**Validates: Requirements 16.17, 16.19**
+
+### Property 22: What a node uses of an endpoint is at most two seconds old
+
+*For any* sequence of changes made through two nodes, waits, lookups and times without an
+answer from the store, the state of an endpoint that a lookup gives was stored at some
+moment of the last 2 seconds, and is no older than the last change that the same node made.
+"There is none" is true at the moment of the lookup. A lookup fails only while the store is
+silent. How long a pass that counts waiting work keeps its answers isn't part of this.
+
+**Validates: Requirements 17.3, 17.4, 17.7**
+
+### Property 23: Every receiver of a failure finds the form that it reads
+
+*For any* failure and any address, this release reads the whole failure in every body of up to
+2 MiB that any release posts. While the upgrade of a fleet is unfinished, a node of 0.9.1 reads
+the whole failure in what this release posts to it, if the first form for that address is within
+2 MiB: the form of 0.9.1 at `temporal://system`, and both forms together at any other. A larger
+failure that fits in the form of v1.32.0 would go out in a body that 0.9.1 refuses. A workflow's
+callback waits instead, if this cluster gave it out. That of a standalone activity and that of
+another cluster don't wait. For example, a message of 450 KB is 1.8 MB in the form of 0.9.1 and
+2.25 MB in both, so at an address outside only the form of v1.32.0 is left.
+
+What stands beside the member `failure` equals the body of v1.32.0, byte for byte, except that
+an empty message is written out as `"message":""`, because 0.9.1 requires the member. After the
+upgrade the body is that of v1.32.0 and nothing else, except at `temporal://system` for a
+failure that fits only in the form of 0.9.1.
+
+**Validates: Requirements 11.15, 11.17**
+
 ## Error Handling
 
 | Condition | Internal | External |
@@ -1619,9 +2297,26 @@ rejected.
 | Endpoint deleted before start or cancel | `NexusResolution::Failed` on start, `NexusCancellationAttemptOutcome::NonRetryableFailure` on cancel | `NOT_FOUND` handler failure "endpoint not registered", non-retryable |
 | Invalid callback expression | Configuration validation error | Startup fails with the field and expression |
 | External start without a template | Retryable delivery error | No request or operation transition |
+| A completion whose times, links, state, content type or body can't be read, or whose body is over 2 MiB | `CallbackResponse` 400 before any run is read | HTTP 400 `BAD_REQUEST` with v1.32.0's message. The sender gives up |
+| A failed or canceled completion over 2 MiB while the upgrade of a fleet from 0.9.x is unfinished | `CallbackResponse` 413 before any run is read | HTTP 413 with the same message as plain text. The sender tries again |
 | Standalone RPC denied by policy | authorization | `PERMISSION_DENIED` |
 | Authorized standalone RPC with empty or unknown namespace | namespace validation | `INVALID_ARGUMENT` "Namespace is empty." or `NOT_FOUND`, respectively |
 | Admitted standalone RPC | edge refusal | `UNIMPLEMENTED` "Standalone Nexus operation is disabled" |
+| No worker answered a Nexus task in its window | `NexusResolution::AttemptFailed`, or the cancel's retryable failure | Pending operation shows `UPSTREAM_TIMEOUT` "upstream timeout" and the next attempt time. An HTTP caller gets the same error |
+| The queue had no home that could be reached when the window ended | The same outcome with another failure | `UNAVAILABLE` "service unavailable" |
+| The queue's home had no room when the window ended | The same outcome with another failure | `RESOURCE_EXHAUSTED` "resource exhausted" |
+| The queue's home answered with an error that this spec doesn't name | The same outcome with another failure | `INTERNAL` "internal error" |
+| The queue's home runs release 0.9.1 | The delivery ends without a command | The operation stays scheduled at the same attempt |
+| 100 starts or cancels for the endpoint are open | The delivery ends with a retryable error and without a command | The operation stays scheduled at the same attempt |
+| Worker's answer for a task that the queue's home doesn't know | `EdgeError::NotFound` | `NOT_FOUND` "Nexus task not found or already expired" |
+| Worker's answer when the queue has no home, or its home can't be reached | transport error | `UNAVAILABLE`. The SDK sends it again |
+| Dispatch_Call without peer credentials | refused before the message is read | `UNAUTHENTICATED` to the calling node |
+| The store is silent at a create, update or delete of an endpoint | `NexusEndpointStoreError::Store` | `UNAVAILABLE` |
+| The store is silent at a get or a list of endpoints | `NexusEndpointStoreError::Store` | `INTERNAL` "error looking up Nexus endpoint with ID …" or "error listing Nexus endpoints" |
+| The store is silent when a command names an endpoint | `NexusEndpointLookupError` | `UNAVAILABLE` to the worker, whose workflow task stays open |
+| The store is silent when a start or a cancel is due | The delivery ends with a retryable error and without a command | The operation stays scheduled at the same attempt |
+| The store is silent when an HTTP request names an endpoint | `HandlerError` | `INTERNAL` "internal error" |
+| The store is silent when a compute provider is checked | `RegistryError::StoreUnavailable` | No result is recorded. `UNAVAILABLE` to a client that asked for the check |
 
 ## Remaining differences from `1.32.0`
 
@@ -1636,8 +2331,59 @@ rejected.
 - Property 12 exercises both namespace substitutions in the publisher. Property 13
   checks event order, time and links in the kernel. Runtime and edge examples cover
   reset, attached callbacks, activity links, namespace checks and failure conversion.
+- Property 23 runs over 35 failures that v1.32.0's own sender encoded, one for each kind of
+  failure and each special case of its encoder. The file is
+  `crates/tokeira-runtime/tests/fixtures/nexus_completion_failures_v1_32_0.tsv`. The reader of
+  0.9.1 stands in the test. Examples cover both senders before and after the end of an
+  upgrade, the limit to the byte, a failure that fits in one form only, the wait of one that
+  0.9.1 can't take, the headers and the refusals on both routes.
+- The redirects run against servers on the loopback address, which record what arrives.
 - Property 14 checks the production configuration. A paused clock checks the
   spacing of warnings and the unchanged operation across outbound retries.
+- Properties 18, 19 and 21 run against the brokers of two or three nodes in one process,
+  with a paused clock and a transport that the test can delay and break. Property 20 runs
+  against the gRPC services of three nodes.
+- One test sends a Dispatch_Call to a real server without the service and checks the
+  answer that Requirement 16.8 relies on.
+- Examples with two nodes cover a start, a cancel, an HTTP request and an attempt to
+  start compute, each with its worker on the other node, and a scoped worker whose
+  answer goes through a third node.
+- More examples with two nodes:
+  - A worker's answer reaches the old home after the queue has left it (Requirement 16.10).
+  - The home stops while tasks wait and while workers are busy, and so does the sender. A
+    test measures how long the tasks take to the next home, and that no attempt fails
+    (Requirement 16.10).
+  - An operation ends while a worker at the other node has its task. The worker's answer
+    succeeds and changes nothing (Requirement 16.11).
+  - The demand reported by both nodes counts a waiting operation once, also when the run
+    and the workers have different versions (Requirement 16.15).
+  - A worker sees the headers of a window longer than a minute, and the headers after the
+    task was sent again (Requirement 16.16).
+  - A worker sees the same request from a caller at its own node and at another one.
+- While 20,000 operations of one endpoint wait on a shard, a test schedules an operation
+  for another endpoint and the start of a child workflow, and measures how long both take
+  (Requirement 16.18).
+- Property 22 runs two registries over one store with a paused clock. Examples count the
+  reads of lookups at the same time and of a busy endpoint, and cover a read whose caller
+  goes away, one that hangs, and an endpoint that is made while an earlier read runs
+  (Requirements 17.3 to 17.5).
+- The store of the endpoints has one contract test for the store in memory and the one in
+  DSQL, with creates of one name and updates of one version at the same time. The second is
+  ignored by default. On a cluster it also checks that a starting node accepts the table, that
+  a lookup by name reads one entry of the index and one row, and that a later release's target
+  is neither used, changed nor deleted (Requirements 17.1, 17.2, 17.10).
+- An endpoint is made on a node that then stops, and is read from the next one over the same
+  store (Requirement 17.1). Each place of Requirement 17.7 has a test with a silent store.
+- Operations are scheduled and started, then their endpoint gets another name, loses it to
+  another one, or is made again. Their starts and cancels go where Requirements 17.11 and 17.12
+  say, over HTTP and to workers, with events of both releases, after a reset, while others wait
+  for the old name, and when the name changes hands between two lookups. Workers at the caller's
+  node and at another one see the present name (Requirement 17.13).
+- The contract test of the two stores also stores an endpoint with the longest description and URL
+  together, reads and lists it, and gives it the longest name of a task queue in place of the URL.
+  A test of the administration calls raises the limits as far as they go and checks that one more
+  byte is refused (Requirement 17.8).
+- Fixed bytes hold the layout of the endpoints in a snapshot of the in-memory store.
 - Each property test carries `// Feature: v132-nexus, Property N: <title>`.
 - Corpus: the checkpoint tasks name the suites that must come out clean or classified
   three times.

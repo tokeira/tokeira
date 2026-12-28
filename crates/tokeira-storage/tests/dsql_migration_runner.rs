@@ -14,6 +14,8 @@ use sqlx::{Connection as _, PgConnection, postgres::PgPoolOptions};
 use tokeira_storage::dsql::MigrationRunner;
 
 const DISPOSABLE_ACKNOWLEDGEMENT: &str = "MIGRATE_DISPOSABLE_EMPTY_DATABASE";
+/// The storage contract suite creates its database with this test and routes by this count.
+const SHARD_COUNT: u32 = 4096;
 
 #[tokio::test]
 #[ignore = "mutates an explicitly acknowledged disposable DSQL database; set TOKEIRA_DSQL_MIGRATION_RUNNER_TEST_DATABASE_URL and TOKEIRA_DSQL_MIGRATION_RUNNER_TEST_ACK"]
@@ -43,13 +45,17 @@ async fn plain_runner_paths_migrate_a_new_database() -> Result<()> {
     let planned = runner.dry_run()?.len();
     let (migrated, repeated) = match first.as_str() {
         "connection" => {
-            let migrated = runner.apply_connection(&mut connection).await?;
-            let repeated = runner.apply(&pool).await?;
+            let migrated = runner
+                .apply_connection(&mut connection, SHARD_COUNT)
+                .await?;
+            let repeated = runner.apply(&pool, SHARD_COUNT).await?;
             (migrated, repeated)
         }
         "pool" => {
-            let migrated = runner.apply(&pool).await?;
-            let repeated = runner.apply_connection(&mut connection).await?;
+            let migrated = runner.apply(&pool, SHARD_COUNT).await?;
+            let repeated = runner
+                .apply_connection(&mut connection, SHARD_COUNT)
+                .await?;
             (migrated, repeated)
         }
         other => bail!(
@@ -67,6 +73,13 @@ async fn plain_runner_paths_migrate_a_new_database() -> Result<()> {
         repeated.applied
     );
 
+    let finished: bool = sqlx::query_scalar(
+        "SELECT finished_at IS NOT NULL FROM store_upgrade WHERE data_version = $1",
+    )
+    .bind(i32::try_from(tokeira_types::data_version::DATA_VERSION.0)?)
+    .fetch_one(&mut connection)
+    .await?;
+    ensure!(finished, "creation must finish the data upgrade");
     let recorded: i64 = sqlx::query_scalar("SELECT count(*) FROM schema_version")
         .fetch_one(&mut connection)
         .await?;

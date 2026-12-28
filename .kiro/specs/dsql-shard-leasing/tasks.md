@@ -79,7 +79,7 @@ Implement `LeaseRepository` for `DsqlRunRepository` with `try_acquire_bundle` an
     - If the INSERT affected 0 rows, execute `UPDATE shard_lease SET owner = $2, epoch = CASE WHEN owner = $2 AND lease_expiry > $4 THEN epoch ELSE epoch + 1 END, lease_expiry = $3 WHERE shard_id = $1 AND (owner = $2 OR lease_expiry <= $4)` with `$4 = app_now` — no SQL `now()`
     - If the UPDATE affected 1 row, SELECT epoch back and call `interpret_acquire(insert_rows_affected = 0, update_rows_affected = 1, acquired_epoch = Some(epoch), rejected_row = None)`
     - If both INSERT and UPDATE affected 0 rows, SELECT owner+epoch and call `interpret_acquire` with rejection data
-    - Map SQLSTATE 40001 to `anyhow::Error` with context (no retry)
+    - After SQLSTATE 40001 repeat the whole transaction up to three times, each with a new `app_now`, and then return `anyhow::Error` with context
     - _Requirements: 1.1, 1.2, 1.3, 2.1, 2.2, 3.1, 3.2, 4.1, 4.2, 9.1, 11.1, 12.1, 13.1, 13.3_
 
   - [x] 5.2 Implement `renew_bundle`
@@ -147,6 +147,7 @@ Implement `LeaseRepository` for `DsqlRunRepository` with `try_acquire_bundle` an
   - [x] 8.4 Write unit test for OCC error classification
     - Verify `is_serialization_failure` returns `true` for SQLSTATE 40001 errors
     - Verify `is_serialization_failure` returns `false` for other database errors
+    - Verify that a take that meets a conflict is repeated and reports the winner (`a_conflicting_take_reads_the_winner_on_a_fresh_attempt`)
     - _Requirements: 4.2, 8.1_
 
 - [x] 9. Integration tests (gated behind `dsql-integration` feature)
@@ -157,7 +158,7 @@ Implement `LeaseRepository` for `DsqlRunRepository` with `try_acquire_bundle` an
 
   - [x] 9.2 Integration test: concurrent acquire — exactly one succeeds
     - Two tasks attempt `try_acquire_bundle` for the same shard simultaneously
-    - Verify exactly one gets `Acquired`; the other gets either an OCC error (SQLSTATE 40001) or `LeaseOutcome::Rejected` (the ON CONFLICT WHERE clause rejected the update for an active different-owner lease)
+    - Verify exactly one gets `Acquired`; the other gets `LeaseOutcome::Rejected` with the winner, at once or after a repeat
     - Verify the durable `shard_lease` row has the winning owner and epoch = 1
     - _Requirements: 4.1, 4.2_
 
@@ -170,7 +171,7 @@ Implement `LeaseRepository` for `DsqlRunRepository` with `try_acquire_bundle` an
 
   - [x] 9.4 Integration test: INSERT ON CONFLICT race on first acquire
     - Two tasks attempt first-time `try_acquire_bundle` for a shard that has no existing row
-    - Verify exactly one succeeds with epoch 1, the other either gets OCC error or `Rejected`
+    - Verify exactly one succeeds with epoch 1, and the other gets `Rejected` with the winner
     - _Requirements: 4.1, 13.1_
 
   - [x] 9.5 Integration test: active same-owner reacquire is idempotent

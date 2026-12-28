@@ -97,9 +97,6 @@ async fn an_empty_outcome_completes_the_update_for_every_reader() {
 
     let snapshot = store.snapshot().await.unwrap();
     let restored = Arc::new(InMemoryStore::from_snapshot(&snapshot).unwrap());
-    tokeira_storage::prepare_execution_placement(restored.as_ref())
-        .await
-        .unwrap();
     let restarted = build_grpc(restored).await;
     for grpc in [&grpc, &restarted] {
         let polled = grpc

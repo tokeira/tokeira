@@ -420,8 +420,8 @@ async fn measure_shape(live: &Live, keys: &[Uuid], divided: &[Uuid]) -> Result<(
         expr: None,
     };
     for (with, case) in [(false, &baseline), (true, &filter)] {
-        let list = list_query(case, SortOrder::Workflow, &page)?;
-        let (count, binds) = count_sql(case)?;
+        let list = list_query(case, TextMatch::Ordered, SortOrder::Workflow, &page)?;
+        let (count, binds) = count_sql(case, TextMatch::Ordered)?;
         let list_plan =
             bind_sql_values(explain(ns, &list.sql), &list.values).bind(i64::try_from(list.limit)?);
         let count_plan = bind_sql_values(explain(ns, &count), &binds);

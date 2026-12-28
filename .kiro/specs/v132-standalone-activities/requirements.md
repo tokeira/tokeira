@@ -861,6 +861,42 @@ describe shows `sdk_name = "temporal-go"`; an activity that ran out of attempts 
     - Example: with no policy on start, poll returns a one-second initial interval,
       a coefficient of 2, a 100-second maximum interval and maximum attempts 0
       (`common/dynamicconfig/constants.go:2655-2658 @ v1.32.0`).
+    - Example: an initial interval of 190,000,000 seconds and no maximum. 100 times
+      that overflows signed 64-bit nanoseconds and becomes 553,255,926.290448384
+      seconds. The start accepts this as the maximum. So the activity never waits
+      longer than that between two attempts, and describe and poll return it
+      (`common/retrypolicy/retry_policy.go:89-95,114-122 @ v1.32.0`).
+12. WHILE a `PollActivityExecution` waits for the outcome, or a
+    `DescribeActivityExecution` with a token for the next state, THE Edge SHALL answer
+    empty one second before the caller's deadline, and after 29 seconds at the latest.
+    `1.32.0` sets the longest wait to 60 seconds (`activity.longPollTimeout`), and that
+    takes no effect: its frontend passes the call on with a limit of 30 seconds, and
+    the wait ends one second before that (`chasm/lib/activity/config.go:17-29`,
+    `chasm/lib/activity/gen/activitypb/v1/service_client.pb.go:179`,
+    `client/history/client.go:34`, `common/contextutil/deadline.go:32-38 @ v1.32.0`).
+    WHILE standalone activities are disabled, THE Edge SHALL say so whatever the
+    deadline is (`chasm/lib/activity/frontend.go:126-128,155-157 @ v1.32.0`).
+    - Example: a caller with 10 seconds left gets the empty answer after 9 seconds.
+      One with 60 seconds left, and one that names no deadline, get it after 29.
+    - Example: a caller with one second left gets the empty answer at once, also when
+      the activity has closed or doesn't exist.
+13. THE caller's deadline SHALL count from the arrival of the call, and the wait SHALL
+    run once. A change that is not what the call waits for SHALL NOT start it again,
+    and a store that doesn't answer SHALL NOT prolong it
+    (`chasm/lib/activity/handler.go:209-244,267-293 @ v1.32.0`).
+    - Example: a poll arrives, a worker takes the task after 10 seconds and heartbeats
+      after 20; the poll still answers empty after 29.
+14. THE empty answer SHALL be a success with no field set, the run ID included
+    (`chasm/lib/activity/handler.go:239-244,287-292 @ v1.32.0`).
+15. WHEN the activity closes or changes on the node that holds the waiting call, THE
+    call SHALL be answered at once. WHEN that happens on another node, THE call SHALL
+    be answered within ten seconds, because it reads the activity that often. WHEN the
+    store refuses such a read, THE call SHALL wait on. WHEN the store refuses the read
+    that follows a commit on the call's own node, THE call SHALL return that error, as
+    in `1.32.0` (`service/history/chasm_engine.go:736-742 @ v1.32.0`).
+    - Example: the store refuses all reads from the fifth second of a wait on. If the
+      activity doesn't change, the call still answers empty after 29 seconds.
+16. WHEN a node begins to stop, THE node SHALL answer every such call empty at once.
 
 ### Requirement 16: Standalone start task-queue checks
 
@@ -1052,17 +1088,21 @@ activity did what I asked.
    that `0.9.1` canceled without a worker SHALL keep its outcome without a detail.
 10. WHEN `DeleteActivityExecution` names an activity that is not closed, THE server
     SHALL terminate it before it deletes it, with the reason "Delete activity
-    execution", no identity and no request ID, and count one termination. THE server
-    SHALL make one attempt to deliver this outcome to each Nexus operation and
-    component that waits for the activity, and then delete it. A closed activity is
-    only deleted, so a delete that is repeated while the first one still delivers can
-    lose a callback that was never tried
+    execution", no identity and no request ID, and count one termination
     (`chasm/lib/activity/handler.go:296-317`,
     `service/history/chasm_engine.go:583-624`,
-    `chasm/lib/activity/statemachine.go:296-319 @ v1.32.0`).
+    `chasm/lib/activity/statemachine.go:296-319 @ v1.32.0`). THE server SHALL give the
+    completion callbacks of the activity that are being sent on the same server up to
+    one second to read its outcome, and then delete it without waiting for a receiver.
+    A callback that has read the outcome goes out once, and its result is not kept. A
+    callback that has not is lost with the activity: its address is busy or stopped, its
+    next attempt is due later, or another server closed the activity a moment ago
+    (`chasm/lib/callback/tasks.go:118-150`,
+    `service/history/transfer_queue_task_executor_base.go:213-289 @ v1.32.0`).
     - Example: a caller polls `ship` for its outcome and an operator deletes `ship`.
       The caller gets a terminated failure with the message "Delete activity
-      execution", or `NOT_FOUND` if it reads `ship` too late.
+      execution", or `NOT_FOUND` if it reads `ship` too late. A Nexus operation that
+      waits for `ship` gets the same failure.
 11. WHEN an activity is deleted while a call waits for it to change on the same
     server, THE call SHALL end at once: with the outcome if it reads the activity
     before it is gone, and otherwise with `NOT_FOUND`
@@ -1120,3 +1160,68 @@ to describe the attempts workers actually run.
    The fork change is separate from server emission.
    - Example: two real pickups appear as two samples in the capture for
      `TestActivityParityTestSuite/TestScheduleToStartMetric`.
+
+### Requirement 20: Completion callbacks go out beside the commits
+
+**User Story:** As an operator, I want no call, timeout or start of a server to wait
+for a receiver that doesn't answer, and one such receiver to hold up no callback to
+another address.
+
+#### Acceptance Criteria
+
+1. WHEN a completion callback of a standalone activity is due, THE server SHALL send
+   it in the background. No call, timeout, start of a server or takeover of a shard
+   SHALL wait for a receiver
+   (`service/history/outbound_queue_factory.go:85-160 @ v1.32.0`).
+   - Example: a server starts with 1,000 pending callbacks to an address that never
+     answers. It serves as soon as it has read them, before one attempt is over, and an
+     activity whose timeout is due meanwhile times out on time.
+2. WHEN a change to an activity is committed, THE server SHALL wake the calls that
+   wait for it on the same server before it does anything else for that change that
+   can take long.
+3. THE server SHALL make at most 100 attempts at once to one address in one namespace
+   (`common/dynamicconfig/constants.go:2368-2372 @ v1.32.0`), at most 250 in one
+   namespace and at most 500 in all. It SHALL hold at most 1,024, 2,048 and 4,096
+   callbacks in memory for the same three. The rest stay in the store until there is
+   room.
+   - Example: one address takes 100 callbacks and answers none. A callback to another
+     address goes out at once.
+4. WHEN six attempts in a row to one address in one namespace have failed, THE server
+   SHALL send nothing more to it for a minute, and then one callback. WHEN that one is
+   answered, THE others SHALL follow. A callback that waited for this has used up no
+   attempt (`common/circuitbreaker/circuitbreaker.go:54-70`,
+   `chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0`).
+5. WHEN a receiver doesn't answer, THE attempt SHALL end after 10 seconds, or after 11
+   seconds within an embedded engine, and count as failed
+   (`chasm/lib/callback/config.go:23-27 @ v1.32.0`).
+6. WHEN a server stops, THE server SHALL begin no more attempts, give up those that
+   wait for an answer, and record those that have one. A callback without a recorded
+   outcome SHALL go out again from the server that has the store next. A receiver can
+   therefore get a callback twice, with the same token.
+
+### Requirement 21: An activity's ID is free once the activity has closed
+
+**User Story:** As a caller, I want to start an activity with the ID of one that has
+closed, whatever its callbacks still do.
+
+#### Acceptance Criteria
+
+1. WHEN `StartActivityExecution` names an ID whose latest run has closed, THE server
+   SHALL decide at once by the reuse policy and that run's outcome, whatever its
+   callbacks do. The conflict policy SHALL count only while the latest run is open
+   (`chasm/lib/activity/activity.go:166-178`,
+   `service/history/chasm_engine.go:1005-1009 @ v1.32.0`).
+   - Example: `ship` is terminated, and its callback waits for a receiver that doesn't
+     answer. A start of `ship` with the default policies gives a new run. So does one
+     with `USE_EXISTING`, and callbacks that come with it belong to the new run. With
+     `REJECT_DUPLICATE` the caller gets `ActivityExecutionAlreadyStarted`.
+2. WHEN a new run takes an ID, THE server SHALL go on sending the callbacks of the
+   earlier runs as before, also after a restart and from another server. WHEN a run is
+   deleted, THE callbacks of the other runs SHALL stay.
+   - Example: `ship` is started and completed five times within a second, while the
+     receiver is down. Then the fifth run is deleted. The receiver comes back and gets
+     the callbacks of the other four.
+3. WHERE a component of the server started the activity, its ID SHALL stay taken until
+   the component has recorded the outcome. The component recognizes the activity that
+   it started by the latest run of the ID. No receiver outside the server is asked.
+   `1.32.0` makes no such difference.

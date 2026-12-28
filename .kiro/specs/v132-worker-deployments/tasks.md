@@ -96,8 +96,9 @@ built with `--features conformance`.
   - DONE. Explicit child starts and status-based reactivation are covered.
   - [x] 2.1 Child command and initiated event carry the override
     - DONE. The kernel reports override errors after child attribute checks.
-      History records the canonical oneof. An independently encoded TKH2 batch
-      and a TKH3 batch pin decoding and the rollback limit.
+      History records the canonical oneof. Independently encoded batches with
+      and without it pin decoding, and release 0.9.1 reads both, without the
+      override.
     - Optional field on the kernel command and event; edge translation with the
       bad-attributes failure; serialiser writes the `v0.32` form.
     - _Requirements: 5.1, 5.2_
@@ -154,7 +155,8 @@ built with `--features conformance`.
   - [x] 3.1 Lineage revisions and the start request
     - DONE. Routed starts use the selected revision. Other starts use `-1` with the current setting.
       State section 13 and snapshot version 9 retain the revisions. Frozen
-      fixtures cover TKHB, TKH2, the shared TKH3 layout and snapshot 8.
+      fixtures cover the earlier batches, the section that holds the
+      revisions and snapshot 8.
     - Add the two revision fields and `target_revision_number`; the runtime fills it
       from the routing answer; inline, eager and reset starts pass `-1` with the
       setting in force.
@@ -446,8 +448,8 @@ built with `--features conformance`.
     Provider_Check, the record's `provider_check` value and format version `2`, and
     records for versions whose groups it does not scale; its requirements gain the
     check's timing and texts.
-    - DONE. The controller contract covers the check, inactive records and
-      rollback, exercised by `controller_v2_survives_older_reader_and_rewrite`
+    - DONE. The controller contract covers the check, inactive records and a
+      write by release 0.9.1, exercised by `controller_v2_survives_older_reader_and_rewrite`
       and `provider_check_on_hint_or_sweep_tracks_replacement_removal_and_six_hours`.
     - _Requirements: 11.1, 11.4_
   - [x] 5.9 Checkpoint: bar green; `TestWorkerDeploymentSuite` and
@@ -478,8 +480,8 @@ built with `--features conformance`.
   - [x] 6.4 Validate completion options and test name, version and behavior selection including Property 15.
     - DONE. Boundary and generated tests cover error order, fallback and the recorded completion fields.
     - _Requirements: 19.5, 19.6, 19.7_
-  - [x] 6.5 Check the field inventory, rollback rules and comments for obsolete deferrals.
-    - DONE. The start and deployment specs agree on ignoring eager options. The inventory covers poll and completion errors and the design lists the fields an older writer loses.
+  - [x] 6.5 Check the field inventory, what release 0.9.1 reads and comments for obsolete deferrals.
+    - DONE. The start and deployment specs agree on ignoring eager options. The inventory covers poll and completion errors and the design says for each stored form what release 0.9.1 makes of it.
     - _Requirements: 19.1–19.8_
   - [x] 6.6 Share ordered versioning validation across polls and completions.
     - DONE. Polls retain capability build lengths and flags through authorization. Each handler checks identity, queue and versioning in frontend order.
@@ -494,17 +496,17 @@ built with `--features conformance`.
     - DONE. Visibility tests compare unversioned runs with and without inheritance. A reused activity ID discards the entire observation section and increments the counter once.
     - _Requirements: 19.6, 19.9, 19.10_
   - [x] 6.10 Preserve the worker's build flag, start stamp and redirect count through storage, replay and history responses.
-    - DONE. TKH3 stores the additional values. Tests pin stored and buffered
+    - DONE. A section beside the events stores the additional values. Tests pin stored and buffered
       bytes, snapshot selection, older defaults, public and forwarded polls,
       sticky starts, delayed starts, by-ID completion and the workflow
-      completion stamp. The release notes explain the rollback limit.
+      completion stamp.
     - _Requirements: 20.1–20.4, 20.6_
   - [x] 6.11 Verify paired schedules through replay and reset, including Property 16.
     - DONE. The generated reset test checks both choices and their delivery queues. The response test checks both assignments in Describe and both start types in history.
     - _Requirements: 19.3, 20.1, 20.2, 20.5_
 
   - [x] 6.12 Preserve legacy build inheritance from commands through start and replay.
-    - DONE. Frozen TKH3 bytes cover the four fields and an explicitly empty
+    - DONE. Frozen bytes cover the four fields and an explicitly empty
       inherited ID on its own. Tests cover command refusals,
       child transfer, retry and cron after completion or timeout, and Property 17.
       Public requests verify reset, Describe and the cross-queue refusal with
@@ -516,7 +518,7 @@ built with `--features conformance`.
       unassigned and its history unchanged.
     - _Requirements: 20.6–20.12_
   - [x] 6.13 Preserve workflow task and query routing when activity observations are lost.
-    - DONE. TKW5 and snapshot version 9 retain the inherited build.
+    - DONE. Section 17 and snapshot version 9 retain the inherited build.
       Tests discard unreadable observations and distinguish an inherited
       assignment from one made by a failed first poll.
     - _Requirements: 19.1, 19.10, 20.11_
@@ -528,10 +530,9 @@ built with `--features conformance`.
       moves to and from unversioned workers, a due retry kept through a
       second move and a second restart, refusal of a workflow task start
       on another build after a completion, unversioned runs that record
-      nothing and keep TKW4, frozen bytes for both offer kinds and the
-      snapshot run layout, each positional and section 14 refusal, the
-      commit-time offer check, retained runs, invalid inherited IDs and
-      Nexus flag mismatches.
+      nothing, frozen bytes for both offer kinds and the snapshot run
+      layout, each refusal of sections 14 and 17, the commit-time offer
+      check, retained runs and invalid inherited IDs.
     - _Requirements: 19.3, 19.10, 20.3, 20.12_
 
 ## Task Dependency Graph
@@ -570,7 +571,9 @@ built with `--features conformance`.
   completion transitions. It uses the existing activity stamp. The two override
   forms, the optional child override, the two lineage revisions and the start
   request field follow the design. No transition kind is added.
-- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. Section 14 keeps deployment identities for Describe. TKW5 and snapshot version 9 keep the inherited build, activity assignments, deployment presence and where pending offers stay after their run's build moved, a build or an explicit unversioned marker, in positional state. TKH3 carries legacy build inheritance, child overrides, routing revisions, activity build flags, task start stamps and redirect counters. Snapshot version 9 covers inherited builds, activity build data, retained TKW5 sources, TKH3 events, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
-- The release note states the runs a rollback can no longer read (design § Data models).
+- Stored data follows design § Data models. An empty section 12 marks a pending move to unversioned workers. Section 13 holds notification revisions. Section 14 keeps deployment identities for Describe. Section 17 and snapshot version 9 keep the inherited build, activity assignments, deployment presence and where pending offers stay after their run's build moved, a build or an explicit unversioned marker. Section 24 keeps the own builds of a run without a deployment and of its activities where release 0.9.1 would route by them to other workers. Section 27 of a history batch carries legacy build inheritance, child overrides, routing revisions, activity build flags, task start stamps and redirect counters. Snapshot version 9 covers inherited builds, activity build data, buffered stamped activity starts, routing revisions and Nexus attempt data in live and retained runs, events with something that version 8 has no place for, and successor recipes. Successor intents use version 2. The worker-compute controller record gains the provider check result after its positional body, under format version `2`. Versioned routing by queue name and type follows the deployment record and occupies snapshot section 6. A public conflict token that differs from the write generation uses DSQL suffix version 2 and snapshot section 7. There is no DDL.
+- Design § Data models says what release 0.9.1 makes of each form. What this release
+  keeps from it until the upgrade of a store in use is finished belongs to
+  `.kiro/specs/online-upgrades/`.
 - Group 5 touches no kernel code and no history: the provider check result is advisory
   controller state (design § Compute status).

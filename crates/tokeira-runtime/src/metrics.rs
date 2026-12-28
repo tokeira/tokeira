@@ -15,12 +15,14 @@ use tokeira_types::{
 
 use crate::worker_compute::{ObserveResult, ScalerSuppression, WorkerComputeProviderTargetKind};
 
-/// Successful writes rebuilding missing deliveries for a deployment with routing history.
+/// Successful writes rebuilding deliveries that a deployment with routing history has lost. The
+/// first write after an upgrade adds them to a record that never had any, and doesn't count.
 pub const QUEUE_ROUTING_RESEEDS_TOTAL: &str = "tokeira_runtime_queue_routing_reseeds_total";
 
 /// Workflow hint admission attempts by bounded source and outcome labels.
 pub const WORKFLOW_OFFER_ADMISSIONS_TOTAL: &str = "tokeira_runtime_workflow_offer_admissions_total";
-/// Workflow hint refusals by count or aggregate serialized-byte bound.
+/// Workflow hints refused, or given up for a more urgent one, by count or aggregate
+/// serialized-byte bound.
 pub const WORKFLOW_OFFER_SATURATION_TOTAL: &str = "tokeira_runtime_workflow_offer_saturation_total";
 /// Queue-home acquisition cleanup by cancellation, deadline or shutdown.
 pub const WORKFLOW_OFFER_RETIREMENTS_TOTAL: &str =
@@ -60,6 +62,9 @@ pub const WORKFLOW_OFFER_SWEEP_SKIPPED_TOTAL: &str =
 pub const WORKFLOW_DISPATCH_READS_TOTAL: &str = "tokeira_runtime_workflow_dispatch_reads_total";
 /// Examined workflow candidates skipped, labelled only by a bounded reason.
 pub const WORKFLOW_DISPATCH_SKIPS_TOTAL: &str = "tokeira_runtime_workflow_dispatch_skips_total";
+/// Runs that a task queue's statistics left out, so that they read low, labelled only
+/// by a bounded reason.
+pub const QUEUE_STATS_SKIPS_TOTAL: &str = "tokeira_runtime_queue_stats_skips_total";
 /// Workflow offers admitted by durable discovery.
 pub const WORKFLOW_DISPATCH_ADMISSIONS_TOTAL: &str =
     "tokeira_runtime_workflow_dispatch_admissions_total";
@@ -99,6 +104,8 @@ pub const LANE_ACTIVE_ACTIVATIONS: &str = "tokeira_runtime_lane_active_activatio
 /// for a run past its share, `overloaded` for a lane past its budget.
 pub const LANE_REFUSALS_TOTAL: &str = "tokeira_runtime_lane_refusals_total";
 pub const NOT_SHARD_OWNER_TOTAL: &str = "tokeira_runtime_not_shard_owner_total";
+/// Attempts to take a direct query to another node, by outcome.
+pub const QUERY_DISPATCH_CALLS_TOTAL: &str = "tokeira_runtime_query_dispatch_calls_total";
 pub const QUERY_DISPATCH_TOTAL: &str = "tokeira_runtime_query_dispatch_total";
 pub const QUERY_BUFFER_WAIT_SECONDS: &str = "tokeira_runtime_query_buffer_wait_seconds";
 pub const WORKFLOW_TASK_STARTED_TOTAL: &str = "tokeira_runtime_workflow_task_started_total";
@@ -202,6 +209,13 @@ pub const NEXUS_OUTBOUND_LATENCY_SECONDS: &str = "tokeira_runtime_nexus_outbound
 /// method. A stop leaves the operation pending, so it has no terminal outcome.
 pub const NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL: &str =
     "tokeira_runtime_nexus_outbound_delivery_stops_total";
+/// Calls that took a Nexus task to its queue's home at another node, by outcome.
+pub const NEXUS_DISPATCH_CALLS_TOTAL: &str = "tokeira_runtime_nexus_dispatch_calls_total";
+/// Deliveries put off because their endpoint had its full number of open calls.
+pub const NEXUS_WAITS_FOR_PLACE_TOTAL: &str = "tokeira_runtime_nexus_waits_for_place_total";
+/// Times to answer a Nexus task that ended while no node had the task, or after its
+/// queue's home had failed with it, by reason.
+pub const NEXUS_UNSENT_TASKS_TOTAL: &str = "tokeira_runtime_nexus_unsent_tasks_total";
 
 /// Workflow operations that returned a result.
 pub const NEXUS_OPERATION_SUCCESS_TOTAL: &str = "tokeira_runtime_nexus_operation_success_total";
@@ -242,9 +256,12 @@ pub const ACTIVITY_PAYLOAD_SIZE_TOTAL: &str = "tokeira_runtime_activity_payload_
 /// Discovery observations, including repeated observations of unresolved work.
 pub const OUTBOUND_PENDING_OBSERVATIONS_TOTAL: &str =
     "tokeira_runtime_outbound_pending_observations_total";
-/// Attempt outcomes: advanced, retrying, blocked_by_data or obsolete only.
+/// Attempt outcomes: advanced, retrying, waiting, blocked_by_data or obsolete only.
+/// "waiting" means that the endpoint had no place, so no attempt was made.
 pub const OUTBOUND_ATTEMPTS_TOTAL: &str = "tokeira_runtime_outbound_attempts_total";
-/// Delivery refusals, with no caller-controlled destination labels.
+/// Delivery refusals, with no caller-controlled destination labels. The `task`
+/// is nexus_start, nexus_cancel or callback for a destination that is down, and
+/// nexus_endpoint for a call that waits for its endpoint to be created.
 pub const OUTBOUND_CIRCUIT_BREAKER_BLOCKED_TOTAL: &str =
     "tokeira_runtime_outbound_circuit_breaker_blocked_total";
 
@@ -322,6 +339,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ACTIVITY_OFFER_RETIREMENTS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_READS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_SKIPS_TOTAL, MetricType::Counter),
+    (QUEUE_STATS_SKIPS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_ADMISSIONS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_SLICE_YIELDS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_CAPACITY_BLOCKS_TOTAL, MetricType::Counter),
@@ -346,6 +364,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (LANE_ACTIVE_ACTIVATIONS, MetricType::Gauge),
     (LANE_REFUSALS_TOTAL, MetricType::Counter),
     (NOT_SHARD_OWNER_TOTAL, MetricType::Counter),
+    (QUERY_DISPATCH_CALLS_TOTAL, MetricType::Counter),
     (QUERY_DISPATCH_TOTAL, MetricType::Counter),
     (QUERY_BUFFER_WAIT_SECONDS, MetricType::DurationHistogram),
     (WORKFLOW_TASK_STARTED_TOTAL, MetricType::Counter),
@@ -420,6 +439,9 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     ),
     (NEXUS_OUTBOUND_REQUESTS_TOTAL, MetricType::Counter),
     (NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL, MetricType::Counter),
+    (NEXUS_DISPATCH_CALLS_TOTAL, MetricType::Counter),
+    (NEXUS_WAITS_FOR_PLACE_TOTAL, MetricType::Counter),
+    (NEXUS_UNSENT_TASKS_TOTAL, MetricType::Counter),
     (
         NEXUS_OUTBOUND_LATENCY_SECONDS,
         MetricType::DurationHistogram,
@@ -868,6 +890,29 @@ pub(crate) fn record_nexus_delivery_stop(namespace: &str, method: &'static str) 
     .increment(1);
 }
 
+/// Count a query relay separately from admission and from Nexus traffic.
+pub fn record_query_dispatch_call(outcome: &'static str) {
+    counter!(QUERY_DISPATCH_CALLS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+/// Count one call with a Nexus task to the node of its workers. A task whose home can't
+/// be reached makes one each second.
+pub fn record_nexus_dispatch_call(outcome: &'static str) {
+    counter!(NEXUS_DISPATCH_CALLS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+/// Count a delivery that found its endpoint's places taken. The driver then passes over the
+/// operation until a place is free, which counts nothing.
+pub fn record_nexus_wait_for_place(method: &'static str) {
+    counter!(NEXUS_WAITS_FOR_PLACE_TOTAL, "method" => method).increment(1);
+}
+
+/// Count a Nexus task whose time to answer ended while no node had it, or after the home
+/// of its queue had failed with it (`failed`).
+pub fn record_nexus_unsent_task(reason: &'static str) {
+    counter!(NEXUS_UNSENT_TASKS_TOTAL, "reason" => reason).increment(1);
+}
+
 /// Record the wall-clock latency of one outbound Nexus request (`OutboundRequestLatency`,
 /// `executors.go:331 @ v1.31.0`).
 pub fn record_nexus_outbound_latency(namespace: &str, method: &str, duration: std::time::Duration) {
@@ -1164,7 +1209,7 @@ pub(crate) fn record_breaker_blocked(task: &'static str) {
     counter!(OUTBOUND_CIRCUIT_BREAKER_BLOCKED_TOTAL, "task" => task).increment(1);
 }
 
-/// The driver supplies one of its four fixed outcome labels.
+/// The driver supplies one of its five fixed outcome labels.
 pub(crate) fn record_outbound_attempt(outcome: &'static str) {
     counter!(OUTBOUND_ATTEMPTS_TOTAL, "outcome" => outcome).increment(1);
 }
@@ -1520,6 +1565,27 @@ mod tests {
         assert_eq!(value, &DebugValue::Counter(1));
 
         assert!(snapshot.contains_key(NEXUS_OUTBOUND_LATENCY_SECONDS));
+    }
+
+    #[test]
+    fn nexus_dispatch_helpers_name_no_run_and_no_queue() {
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || {
+            record_nexus_dispatch_call("moved");
+            record_nexus_wait_for_place("StartOperation");
+            record_nexus_unsent_task("unreachable");
+        });
+        let snapshot = snapshot_map(&recorder);
+        for (metric, label, value) in [
+            (NEXUS_DISPATCH_CALLS_TOTAL, "outcome", "moved"),
+            (NEXUS_WAITS_FOR_PLACE_TOTAL, "method", "StartOperation"),
+            (NEXUS_UNSENT_TASKS_TOTAL, "reason", "unreachable"),
+        ] {
+            let (labels, count) = snapshot.get(metric).expect(metric);
+            assert_eq!(labels.len(), 1, "{metric}");
+            assert_eq!(labels.get(label), Some(&value.to_owned()), "{metric}");
+            assert_eq!(count, &DebugValue::Counter(1), "{metric}");
+        }
     }
 
     #[test]

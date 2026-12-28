@@ -176,6 +176,7 @@ async fn a_describe_shows_the_rates_that_another_node_counted() {
             5,
             Default::default(),
             NexusTaskRequest::CancelOperation {
+                endpoint: "endpoint".into(),
                 service: "service".into(),
                 operation: "operation".into(),
                 operation_id: "5".into(),

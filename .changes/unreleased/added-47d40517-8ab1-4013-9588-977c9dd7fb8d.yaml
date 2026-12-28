@@ -1,0 +1,5 @@
+kind: added
+body: Stop 0.9.x yourself and allow at least 120 seconds. A worker poll can take 60 seconds and other calls can take longer. Shard recovery grows with the number of open runs.
+time: 2026-12-25T12:58:59+00:00
+custom:
+    Slice: 47d40517-8ab1-4013-9588-977c9dd7fb8d

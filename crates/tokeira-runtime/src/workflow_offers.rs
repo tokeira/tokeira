@@ -4,7 +4,7 @@
 //! take so expiry, retargeting and late results cannot release another offer.
 //! Only the execution owner's fenced transition acknowledges durable intent.
 
-use crate::discovery::QueueHome;
+use crate::discovery::{PASS_ADMISSIONS, QueueHome};
 use std::{
     collections::HashMap,
     sync::{
@@ -12,6 +12,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
     },
 };
+use tokeira_storage::StoredRoutingConfig;
 use tokeira_types::{LogicalTaskSeq, QueueKey, RunKey, ShardId};
 use tokio::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -25,6 +26,9 @@ pub(crate) const BYTE_CAPACITY: usize = 64 * 1024 * 1024;
 pub(crate) type OfferKey = (RunKey, LogicalTaskSeq);
 pub(crate) type OfferRevision = (OfferKey, Instant);
 type Scope = (ShardId, u64, OfferKey);
+/// The routing that a waiting task's queue was chosen by. Inside, `None` is a runtime
+/// without worker deployments.
+pub(crate) type Placement = Arc<Option<StoredRoutingConfig>>;
 
 #[derive(Clone, Debug)]
 struct RetainedOffer {
@@ -35,11 +39,29 @@ struct RetainedOffer {
     in_flight: bool,
     bytes: usize,
     cancel: CancellationToken,
+    /// What discovery placed it by, once discovery has loaded its run.
+    placed_by: Option<Placement>,
+    /// Discovery has made it, from the tasks that wait in storage.
+    discovered: bool,
+}
+
+/// How many offers one queue has, in all homes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct QueueOffers {
+    held: usize,
+    /// Of those, the ones that a poll has taken.
+    taken: usize,
+    /// Of the others, the ones that discovery has made.
+    discovered: usize,
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct WorkflowOffers {
     retained: HashMap<Scope, RetainedOffer>,
+    // Discovery asks for these counts before each batch of lookups, and for each queue
+    // that waits. Without an index each question would go through all that is retained.
+    queues: HashMap<QueueKey, QueueOffers>,
+    homes: HashMap<ShardId, usize>,
     // Revisions are unique across scopes, so dequeue and late completion can
     // resolve their exact admission without scanning unrelated retained offers.
     by_revision: HashMap<OfferRevision, Scope>,
@@ -57,6 +79,8 @@ pub(crate) struct WorkflowOffers {
 pub(crate) struct OfferReservation {
     pub(crate) home: ShardId,
     pub(crate) generation: u64,
+    /// The routing that the page's tasks are placed by, for the offers it makes.
+    pub(crate) placed_by: Option<Placement>,
     remaining: usize,
     counter: Arc<AtomicUsize>,
 }
@@ -126,6 +150,7 @@ pub(crate) struct OfferAdmissionInput<'a> {
     pub(crate) queue: QueueKey,
     pub(crate) home: &'a QueueHome,
     pub(crate) now: Instant,
+    /// The offer takes a place that discovery has reserved for its page.
     pub(crate) reserved: bool,
     pub(crate) bytes: usize,
     pub(crate) deadline: Option<Instant>,
@@ -138,9 +163,78 @@ impl WorkflowOffers {
     pub(crate) fn contains(&self, key: OfferKey) -> bool {
         self.key_counts.contains_key(&key)
     }
+    /// Offers of `queue` that no poll has taken yet.
+    pub(crate) fn ready(&self, queue: &QueueKey) -> usize {
+        self.queues
+            .get(queue)
+            .map_or(0, |offers| offers.held - offers.taken)
+    }
+    /// Of those, the ones that discovery has made. The rest are new tasks, pushed as they
+    /// were committed.
+    pub(crate) fn discovered(&self, queue: &QueueKey) -> usize {
+        self.queues.get(queue).map_or(0, |offers| offers.discovered)
+    }
+    /// How many more offers `queue` may have.
+    pub(crate) fn room(&self, queue: &QueueKey) -> usize {
+        QUEUE_CAPACITY.saturating_sub(self.queues.get(queue).map_or(0, |offers| offers.held))
+    }
+    /// Whether a new task has to wait in storage, although `queue` may have room for it.
+    ///
+    /// While each of the `waiting` polls has an offer the workers are the bottleneck, and
+    /// new tasks would take each place as it comes free, for as long as they arrive
+    /// faster than they are done. The last page of room is left to discovery, which
+    /// brings the older ones.
+    pub(crate) fn last_page_is_kept(&self, queue: &QueueKey, waiting: usize) -> bool {
+        let ready = self.ready(queue);
+        ready > 0 && ready >= waiting && self.room(queue) <= PASS_ADMISSIONS
+    }
+    /// Whether one more offer on `queue` needs the place of another.
+    pub(crate) fn is_full(&self, queue: &QueueKey, home: &QueueHome) -> bool {
+        self.room(queue) == 0 || self.available(home.id) == 0
+    }
+    /// Give up an offer that no poll has taken, for one of `bytes` that goes before it.
+    /// `false` if there is none of this revision, or if the other has no room even then.
+    pub(crate) fn give_way(&mut self, key: OfferKey, revision: Instant, bytes: usize) -> bool {
+        let Some(scope) = self.by_revision.get(&(key, revision)).copied() else {
+            return false;
+        };
+        let offer = &self.retained[&scope];
+        if offer.in_flight || (self.bytes - offer.bytes).saturating_add(bytes) > BYTE_CAPACITY {
+            return false;
+        }
+        self.remove(&scope);
+        true
+    }
+    /// Whether the task is offered in this acquisition where `placement` puts it, so
+    /// that its run need not be loaded to say so again.
+    ///
+    /// Nothing else can move a waiting task: a change to the run itself, such as
+    /// another pinned version, gives its task another sequence number. An offer that
+    /// arrived without being discovered has no placement, and is looked up once.
+    pub(crate) fn in_place(&self, home: &QueueHome, key: OfferKey, placement: &Placement) -> bool {
+        self.retained
+            .get(&(home.id, home.generation, key))
+            .and_then(|offer| offer.placed_by.as_ref())
+            .is_some_and(|by| Arc::ptr_eq(by, placement) || by == placement)
+    }
+    /// Remember what the offer on `queue` was placed by. A task that is offered
+    /// elsewhere keeps what it has.
+    pub(crate) fn placed(
+        &mut self,
+        home: &QueueHome,
+        key: OfferKey,
+        queue: &QueueKey,
+        placement: Placement,
+    ) {
+        if let Some(offer) = self.retained.get_mut(&(home.id, home.generation, key))
+            && offer.queue == *queue
+        {
+            offer.placed_by = Some(placement);
+        }
+    }
     pub(crate) fn available(&self, home: ShardId) -> usize {
         HOME_CAPACITY.saturating_sub(
-            self.retained.keys().filter(|scope| scope.0 == home).count()
+            self.homes.get(&home).copied().unwrap_or(0)
                 + self
                     .reserved
                     .iter()
@@ -164,6 +258,7 @@ impl WorkflowOffers {
         OfferReservation {
             home: home.id,
             generation: home.generation,
+            placed_by: None,
             remaining: granted,
             counter,
         }
@@ -199,12 +294,7 @@ impl WorkflowOffers {
             }
         }
         let old_bytes = previous.map_or(0, |entry| entry.bytes);
-        let count_full = self
-            .retained
-            .values()
-            .filter(|entry| entry.queue == queue)
-            .count()
-            >= QUEUE_CAPACITY
+        let count_full = self.room(&queue) == 0
             || (previous.is_none() && !reserved && self.available(home.id) == 0);
         let bytes_full = (self.bytes - old_bytes).saturating_add(bytes) > BYTE_CAPACITY;
         if count_full || bytes_full {
@@ -231,6 +321,8 @@ impl WorkflowOffers {
         self.bytes += bytes;
         self.by_revision.insert((key, revision), scope);
         *self.key_counts.entry(key).or_default() += 1;
+        self.join(&queue, reserved);
+        *self.homes.entry(home.id).or_default() += 1;
         self.retained.insert(
             scope,
             RetainedOffer {
@@ -241,6 +333,8 @@ impl WorkflowOffers {
                 in_flight: false,
                 bytes,
                 cancel: home.cancel.child_token(),
+                placed_by: None,
+                discovered: reserved,
             },
         );
         (OfferAdmission::Admitted, revision, removed)
@@ -256,21 +350,44 @@ impl WorkflowOffers {
         if !entry.home.valid() || now >= entry.expires_at {
             return None;
         }
-        entry.in_flight = true;
+        if !std::mem::replace(&mut entry.in_flight, true) {
+            let offers = self
+                .queues
+                .get_mut(&entry.queue)
+                .expect("retained queue is indexed");
+            offers.taken += 1;
+            offers.discovered -= usize::from(entry.discovered);
+        }
         // Taking and duplicate admission cannot extend retention or the absolute sticky deadline.
         entry.expires_at = entry.expires_at.min(now + OFFER_LEASE);
         Some(entry.cancel.clone())
+    }
+    /// Have an offer wait again whose poll went away before its start had an answer. It
+    /// keeps its revision and its expiry. `false` if it has ended or was replaced meanwhile.
+    pub(crate) fn put_back(&mut self, key: OfferKey, revision: Instant) -> bool {
+        let Some(entry) = self
+            .by_revision
+            .get(&(key, revision))
+            .and_then(|scope| self.retained.get_mut(scope))
+        else {
+            return false;
+        };
+        if !std::mem::replace(&mut entry.in_flight, false) {
+            return false;
+        }
+        let offers = self
+            .queues
+            .get_mut(&entry.queue)
+            .expect("retained queue is indexed");
+        offers.taken -= 1;
+        offers.discovered += usize::from(entry.discovered);
+        true
     }
     /// Rekey a waiting offer to another version of its task queue. The home, the
     /// revision and the expiry stay, so nothing outlives its admission. `false`
     /// leaves it where it is: a poll has taken it, it is gone, or `queue` is full.
     pub(crate) fn reroute(&mut self, key: OfferKey, revision: Instant, queue: &QueueKey) -> bool {
-        let full = self
-            .retained
-            .values()
-            .filter(|entry| entry.queue == *queue)
-            .count()
-            >= QUEUE_CAPACITY;
+        let full = self.room(queue) == 0;
         let Some(entry) = self
             .by_revision
             .get(&(key, revision))
@@ -281,8 +398,31 @@ impl WorkflowOffers {
         if full || entry.in_flight {
             return false;
         }
-        entry.queue = queue.clone();
+        let from = std::mem::replace(&mut entry.queue, queue.clone());
+        // Discovery didn't put it there. If the routing is taken back, a page with the
+        // former one must not find it in place, so it is looked up once more.
+        entry.placed_by = None;
+        let discovered = entry.discovered;
+        self.join(queue, discovered);
+        self.leave(&from, false, discovered);
         true
+    }
+    fn join(&mut self, queue: &QueueKey, discovered: bool) {
+        let offers = self.queues.entry(queue.clone()).or_default();
+        offers.held += 1;
+        offers.discovered += usize::from(discovered);
+    }
+    fn leave(&mut self, queue: &QueueKey, taken: bool, discovered: bool) {
+        let offers = self
+            .queues
+            .get_mut(queue)
+            .expect("retained queue is indexed");
+        offers.held -= 1;
+        offers.taken -= usize::from(taken);
+        offers.discovered -= usize::from(discovered && !taken);
+        if offers.held == 0 {
+            self.queues.remove(queue);
+        }
     }
     pub(crate) fn finish(&mut self, key: OfferKey, revision: Instant) -> bool {
         let Some(scope) = self.by_revision.get(&(key, revision)).copied() else {
@@ -305,6 +445,15 @@ impl WorkflowOffers {
         *count -= 1;
         if *count == 0 {
             self.key_counts.remove(&scope.2);
+        }
+        self.leave(&entry.queue, entry.in_flight, entry.discovered);
+        let count = self
+            .homes
+            .get_mut(&scope.0)
+            .expect("retained home is indexed");
+        *count -= 1;
+        if *count == 0 {
+            self.homes.remove(&scope.0);
         }
         self.bytes -= entry.bytes;
         entry.cancel.cancel();
@@ -408,6 +557,7 @@ mod tests {
             LogicalTaskSeq(1),
         )
     }
+    /// Discovery makes the offers with an odd id. The others are pushed.
     fn admit(
         offers: &mut WorkflowOffers,
         id: u16,
@@ -421,7 +571,7 @@ mod tests {
             queue: queue(id / 256),
             home,
             now,
-            reserved: false,
+            reserved: id % 2 == 1,
             bytes,
             deadline,
             retarget: true,
@@ -496,8 +646,17 @@ mod tests {
             !offers.reroute(key(0), revision(1), &queue(1)),
             "no such revision"
         );
+        assert_eq!((offers.ready(&queue(0)), offers.room(&queue(0))), (256, 0));
+        assert_eq!(
+            (offers.ready(&queue(1)), offers.room(&queue(1))),
+            (1, QUEUE_CAPACITY - 1)
+        );
+        assert!(offers.reroute(key(3), revision(3), &queue(1)));
+        assert_eq!([0, 1].map(|at| offers.discovered(&queue(at))), [127, 1]);
+        assert!(offers.reroute(key(3), revision(3), &queue(0)));
 
         offers.take(key(1), revision(1), now).unwrap();
+        assert_eq!((offers.ready(&queue(0)), offers.room(&queue(0))), (255, 0));
         assert!(
             !offers.reroute(key(1), revision(1), &queue(1)),
             "a poll holds it"
@@ -508,6 +667,52 @@ mod tests {
         );
         assert_eq!(offers.expire(now + READY_RETENTION).len(), QUEUE_CAPACITY);
         assert_eq!(offers.bytes, 0);
+        assert!(offers.queues.is_empty() && offers.homes.is_empty());
+    }
+
+    // An offer that is said to be in place is not looked up again until it expires.
+    #[test]
+    fn an_offer_is_in_place_only_under_the_routing_that_placed_it() {
+        let mut offers = WorkflowOffers::default();
+        let (now, home) = (Instant::now(), home(0));
+        let next = QueueHome {
+            generation: 2,
+            ..home.clone()
+        };
+        let routing = |revision_number| -> Placement {
+            Arc::new(Some(StoredRoutingConfig {
+                revision_number,
+                ..Default::default()
+            }))
+        };
+        let revision = admit(&mut offers, 1, &home, now, 1, None).1;
+        assert!(
+            !offers.in_place(&home, key(1), &routing(1)),
+            "a pushed offer has yet to be looked up"
+        );
+        offers.placed(&home, key(1), &queue(1), routing(1));
+        assert!(
+            !offers.in_place(&home, key(1), &routing(1)),
+            "the lookup said queue 1, and the offer is on queue 0"
+        );
+        offers.placed(&home, key(1), &queue(0), routing(1));
+        assert!(offers.in_place(&home, key(1), &routing(1)));
+        assert!(!offers.in_place(&home, key(1), &routing(2)));
+        assert!(!offers.in_place(&home, key(1), &Arc::new(None)));
+        assert!(!offers.in_place(&next, key(1), &routing(1)));
+        assert!(!offers.in_place(&home, key(2), &routing(1)));
+
+        // A poll that has taken it changes nothing about its place.
+        offers.take(key(1), revision, now).unwrap();
+        assert!(offers.in_place(&home, key(1), &routing(1)));
+        assert!(offers.finish(key(1), revision));
+        assert!(!offers.in_place(&home, key(1), &routing(1)));
+
+        // Newer routing has moved it, and may have been taken back since.
+        let revision = admit(&mut offers, 1, &home, now, 1, None).1;
+        offers.placed(&home, key(1), &queue(0), routing(1));
+        assert!(offers.reroute(key(1), revision, &queue(1)));
+        assert!(!offers.in_place(&home, key(1), &routing(1)));
     }
 
     proptest! {
@@ -570,7 +775,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(100))]
         // Feature: queue-home-delivery, Property 2: independent finite traces account for every ready/in-flight lease.
         #[test]
-        fn property_2_retention_traces_match_model(actions in prop::collection::vec((0u8..7, 0u16..600, 0u64..7), 1..250)) {
+        fn property_2_retention_traces_match_model(actions in prop::collection::vec((0u8..9, 0u16..600, 0u64..7), 1..250)) {
             let origin = Instant::now();
             let home = home(0);
             let mut tick = 0;
@@ -579,6 +784,11 @@ mod tests {
             let mut late = Vec::new();
             for (action, id, advance) in actions {
                 let now = origin + Duration::from_secs(tick);
+                // Few of the ids are offered, so what is done to an offer picks one of those.
+                let id = match model.len() {
+                    offered @ 1.. if matches!(action, 2 | 3 | 6 | 7) => *model.keys().nth(usize::from(id) % offered).unwrap(),
+                    _ => id,
+                };
                 match action {
                     0 | 1 => {
                         let known = model.contains_key(&id);
@@ -600,7 +810,11 @@ mod tests {
                         }
                     }
                     4 => {
-                        for (id, revision) in &late { prop_assert!(!offers.finish(key(*id), *revision)); }
+                        for (id, revision) in &late {
+                            prop_assert!(!offers.finish(key(*id), *revision));
+                            prop_assert!(!offers.give_way(key(*id), *revision, 1));
+                            prop_assert!(!offers.put_back(key(*id), *revision));
+                        }
                     }
                     5 => {
                         tick += advance;
@@ -608,6 +822,22 @@ mod tests {
                         model.retain(|id, (_, expires, revision)| {
                             if *expires <= tick { late.push((*id, *revision)); false } else { true }
                         });
+                    }
+                    6 => {
+                        if let Some((in_flight, _, revision)) = model.get(&id).copied() {
+                            prop_assert!(!offers.give_way(key(id), revision, BYTE_CAPACITY + 1));
+                            prop_assert_eq!(offers.give_way(key(id), revision, 1), !in_flight);
+                            if !in_flight {
+                                late.push((id, revision));
+                                model.remove(&id);
+                            }
+                        }
+                    }
+                    7 => {
+                        if let Some((in_flight, _, revision)) = model.get_mut(&id) {
+                            prop_assert_eq!(offers.put_back(key(id), *revision), *in_flight);
+                            *in_flight = false;
+                        }
                     }
                     _ => {
                         offers.retire_home(&home);
@@ -619,6 +849,15 @@ mod tests {
                 prop_assert_eq!(offers.by_revision.len(), model.len());
                 prop_assert_eq!(offers.key_counts.len(), model.len());
                 prop_assert_eq!(offers.bytes, model.len());
+                let mut queues = HashMap::<_, QueueOffers>::new();
+                for (id, (in_flight, ..)) in &model {
+                    let counts = queues.entry(queue(id / 256)).or_default();
+                    counts.held += 1;
+                    counts.taken += usize::from(*in_flight);
+                    counts.discovered += usize::from(id % 2 == 1 && !in_flight);
+                }
+                prop_assert_eq!(&offers.queues, &queues);
+                prop_assert_eq!(offers.homes.values().sum::<usize>(), model.len());
                 for (id, (in_flight, expires, revision)) in &model {
                     let actual = &offers.retained[&(home.id, home.generation, key(*id))];
                     prop_assert_eq!(actual.in_flight, *in_flight);

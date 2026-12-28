@@ -89,7 +89,7 @@ pub(super) async fn read(connection: &mut PgConnection, row: &PgRow) -> Result<M
         Some(count),
         rest,
     )?;
-    codec::decode(&data)
+    codec::decode_memo(&data)
 }
 
 #[cfg(test)]

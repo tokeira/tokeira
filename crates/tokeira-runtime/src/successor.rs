@@ -477,11 +477,10 @@ fn build_continue_as_new_start(
         // start time so execution-level timeouts and
         // lineage queries span the whole
         // continue-as-new chain, not just this hop.
-        // `unwrap_or(self)` seeds these on the first
+        // `unwrap_or(self)` seeds the time on the first
         // run, which has no predecessor to inherit
         // from.
-        let first_execution_run_id =
-            Some(new_state.first_execution_run_id.unwrap_or(new_state.run_id));
+        let first_execution_run_id = Some(new_state.first_run());
         let first_run_started_at = Some(
             new_state
                 .first_run_started_at
@@ -554,7 +553,11 @@ fn build_continue_as_new_start(
             // scheduling intent survive the hop
             // (`service/history/workflow/mutable_state_impl.go:2480,2573 @ v1.31.0`).
             completion_callbacks: new_state.completion_callbacks.clone(),
-            user_metadata: new_state.user_metadata.clone(),
+            // The summary and details describe the start that set them, so no
+            // later run gets them
+            // (addWorkflowExecutionStartedEventForContinueAsNew in
+            // service/history/workflow/mutable_state_impl.go @ v1.32.0).
+            user_metadata: None,
             links,
             on_conflict_options: None,
             priority: new_state.priority.clone(),
@@ -593,11 +596,10 @@ fn build_continue_as_new_start(
             parent_initiated_event_id: new_state.parent_initiated_event_id,
             root_workflow_id,
             root_run_id,
-            original_execution_run_id: Some(
-                new_state
-                    .original_execution_run_id
-                    .unwrap_or(new_state.run_id),
-            ),
+            // The new run is its own original run: the kernel gives a start
+            // without one the run's own ID. Only a reset keeps another's
+            // (service/history/workflow/mutable_state_impl.go:2929-2936 @ v1.32.0).
+            original_execution_run_id: None,
             continued_failure: new_state.close_failure.clone(),
             // Cron carries the last SUCCESSFUL result
             // forward even across a failed run; the

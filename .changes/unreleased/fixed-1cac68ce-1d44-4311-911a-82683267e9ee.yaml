@@ -1,0 +1,5 @@
+kind: fixed
+body: A node can route from the readable part of a later worker deployment and refuses changes that would discard unreadable routing data.
+time: 2026-12-26T12:07:13+00:00
+custom:
+    Slice: 1cac68ce-1d44-4311-911a-82683267e9ee

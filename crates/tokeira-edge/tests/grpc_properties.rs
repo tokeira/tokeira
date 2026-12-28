@@ -1053,6 +1053,7 @@ fn arb_poll_response() -> impl Strategy<Value = PollWorkflowTaskQueueResponse> {
                     .transpose()
                     .expect("valid timestamp"),
                 payload: WorkflowTaskPayloadDto {
+                    query_workflow_type: None,
                     workflow_id,
                     run_key: RunKey(Uuid::from_u128(run_key)),
                     run_id: RunId(Uuid::from_u128(run_key)),
@@ -1853,12 +1854,13 @@ proptest! {
         query_args in arb_payloads(),
     ) {
         let edge = QueryWorkflowRequest {
+            reject_condition: Default::default(),
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,
             query_type: query_type.clone(),
             query_args: query_args.clone(),
-            timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(30),
         };
         let proto = workflowservice::QueryWorkflowRequest {
             namespace,

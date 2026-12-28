@@ -19,6 +19,7 @@ pub(crate) mod close_batch;
 pub(crate) mod intent_codec;
 pub(crate) mod preparation;
 pub(crate) mod successor;
+pub use close_batch::written_close_intents;
 pub use preparation::{PreparationToken, PublicationResult, RunPreparation};
 
 /// Maximum descriptors returned by one discovery page.
@@ -36,7 +37,9 @@ pub(crate) fn validate_page_limit(limit: usize) -> anyhow::Result<()> {
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
     /// Ordinary writers must not guess metadata absent from legacy state.
-    #[error("run {0:?} requires checked outbound-recovery preparation before writing")]
+    #[error(
+        "run {0:?} lacks outbound metadata; upgrade the store through Tokeira 0.9.1 before writing"
+    )]
     LegacyState(RunKey),
     /// A future required layout cannot be treated as an empty old layout.
     #[error("run {run:?} has unsupported outbound-state version {version}")]
@@ -691,6 +694,8 @@ pub fn derive_close_intents(
                     parent_run,
                     identity: ChildOutcomeIdentity {
                         parent_initiated_event: state.parent_initiated_event_id,
+                        // As 0.9.1 writes it and compares it. What the parent knows the
+                        // child by is found when the result is sent.
                         child_first_run: state.first_execution_run_id.unwrap_or(state.run_id),
                         child_final_run: state.run_id,
                     },

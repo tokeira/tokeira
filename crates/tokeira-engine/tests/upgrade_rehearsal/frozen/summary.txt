@@ -1,0 +1,126 @@
+# Summary
+
+From 2026-01-01T00:00:00Z to 2026-01-01T00:00:17Z, 56 lines.
+
+## What went wrong, and what nobody saw
+
+| What | Count | First | Last |
+|---|---|---|---|
+| a look at the store failed | 2 | 2026-01-01T00:00:05.5Z | 2026-01-01T00:00:06.5Z |
+| a shard took no signal of a probe | 1 | 2026-01-01T00:00:11Z | 2026-01-01T00:00:11Z |
+| controller-3-current warned about the upgrade | 1 | 2026-01-01T00:00:09.000003Z | 2026-01-01T00:00:09.000003Z |
+| order 2 couldn't be carried out | 1 | 2026-01-01T00:00:16.3Z | 2026-01-01T00:00:16.3Z |
+| probe left out a node that took no connection | 1 | 2026-01-01T00:00:03.6Z | 2026-01-01T00:00:03.6Z |
+| the damaged run: its deleted Text value isn't back, and it isn't listed as unresolved either | 1 | 2026-01-01T00:00:16.6Z | 2026-01-01T00:00:16.6Z |
+| the load load-2 broke off | 1 | - | - |
+| the stage compare hasn't ended | 1 | - | - |
+| the stage finish didn't run | 1 | - | - |
+| the stage load failed | 1 | 2026-01-01T00:00:14.6Z | 2026-01-01T00:00:14.6Z |
+| the stage serve hasn't ended | 1 | - | - |
+| the stage watch hasn't ended | 1 | - | - |
+| the watch found no program to look at | 1 | 2026-01-01T00:00:00.6Z | 2026-01-01T00:00:00.6Z |
+
+## Loads
+
+| Load | Runs a second | Started | Signalled | Failed | Not sent | Open at the end |
+|---|---|---|---|---|---|---|
+| load-1 | 5.0 | 9 | 8 | 2 | 0 | 1 |
+
+## The longest silence of each shard
+
+| Probe | Shards | With a gap | Median ms | 95th ms | Longest ms |
+|---|---|---|---|---|---|
+| probe-1 | 3 | 1 | 260 | 2000 | 2000 |
+
+## Gaps
+
+| Probe | Shard | Last signal | Silent ms | Refused ms | From | To | Refusal |
+|---|---|---|---|---|---|---|---|
+| probe-1 | 7 | 2026-01-01T00:00:06Z | 2000 | 1800 | 127.0.0.1:1 | 127.0.0.1:2 | Unavailable: a \| b |
+
+## The move of the shards
+
+| Data version | Shards | First mark | Last mark | Seconds |
+|---|---|---|---|---|
+| 1 | 2 | 2026-01-01T00:00:06Z | 2026-01-01T00:00:08.5Z | 2.5 |
+
+## The upgrade by each program's gauges
+
+| Program | Shards | Moved at the end | First one moved | All moved | Finished |
+|---|---|---|---|---|---|
+| controller-3-current | 2 | 2 | 2026-01-01T00:00:09.3Z | 2026-01-01T00:00:09.4Z | 2026-01-01T00:00:09.5Z |
+| node-2-current | 2 | 1 | 2026-01-01T00:00:09.2Z | - | - |
+
+## What the programs said of the upgrade
+
+| Time | Program | What |
+|---|---|---|
+| 2026-01-01T00:00:08.000001Z | controller-4-current | the shard move has begun shards=2 |
+| 2026-01-01T00:00:09.000003Z | controller-3-current | moving: 1 of 2 shards on this release; shard 1 answers nothing: node n failed to take it |
+| 2026-01-01T00:00:09.500000Z | controller-3-current | upgrade is finished |
+| 2026-01-01T00:00:09.600000Z | node-2-current | the upgrade is finished; shared data now has its new form |
+
+## Parts of a lone process's silence
+
+| Program | prepare_ms | claim_wait_ms | noticed_ms | quiescence_ms | build_ms | record_ms | first_shard_ms | last_shard_ms |
+|---|---|---|---|---|---|---|---|---|
+| alone-0-current | - | 250 | - | 0 | 120 | 40 | 15 | 700 |
+
+## Prepared migrations
+
+| Time | Version | Name |
+|---|---|---|
+| 2026-01-01T00:00:04.9Z | 137 | one |
+| 2026-01-01T00:00:05.8Z | 138 | two |
+
+## Calls that failed for good
+
+| Stage | Call | Status | Count | First | Last |
+|---|---|---|---|---|---|
+| load | StartWorkflowExecution | Internal | 2 | 2026-01-01T00:00:12Z | 2026-01-01T00:00:12.5Z |
+
+## Signals of a probe that would have failed for good
+
+| Probe | Node | Status | Count | First | Last |
+|---|---|---|---|---|---|
+| probe-1 | 127.0.0.1:1 | Internal | 2 | 2026-01-01T00:00:05.2Z | 2026-01-01T00:00:05.4Z |
+
+## Calls that a node failed by a conflict with the changing schema
+
+| Node | INTERNAL with OC001 | INTERNAL after the last retry | First | Last |
+|---|---|---|---|---|
+| 127.0.0.1:1 | 1 | 1 | 2026-01-01T00:00:05.4Z | 2026-01-01T00:00:12.5Z |
+| 127.0.0.1:2 | 0 | 0 | - | - |
+
+## Calls
+
+| Stage | Name | Call | Calls | Failed | Answers | Calls by attempts | Median ms | 99th ms | Longest ms |
+|---|---|---|---|---|---|---|---|---|---|
+| load | load-1 | StartWorkflowExecution | 10 | 1 | Internal: 1, Ok: 9, Unavailable: 4 | 1: 5, 2: 4 | 3 | 90 | 90 |
+
+## Connections to the database at most
+
+| Program | Held | In use |
+|---|---|---|
+| node-1-previous | 20 | 9 |
+| node-2-current | 30 | 2 |
+| all together | 50 | 11 |
+| by the fleet's own table | 50 | - |
+
+## Programs
+
+| Time | Program | What |
+|---|---|---|
+| 2026-01-01T00:00:00Z | node-1-previous | started, process 41 |
+| 2026-01-01T00:00:01Z | node-1-previous | says: ready |
+| 2026-01-01T00:00:03Z | node-2-current | started, process 42 |
+| 2026-01-01T00:00:04.1Z | node-2-current | gets traffic |
+| 2026-01-01T00:00:15.5Z | the script | order 1: "stop 120 node-1-previous" |
+| 2026-01-01T00:00:16Z | node-1-previous | ended: exit status: 0 |
+| 2026-01-01T00:00:16.2Z | the script | order 2: "kill node-1-previous" |
+
+## Comparisons
+
+| Time | Runs | Answered signals | Differences |
+|---|---|---|---|
+| 2026-01-01T00:00:17Z | 2000 | 73 | 0 |

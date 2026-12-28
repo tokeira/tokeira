@@ -75,6 +75,19 @@ pub trait Lifecycle {
     /// The component's current lifecycle, derived from its own (and possibly its
     /// children's) state. Must be a pure function of state — no I/O, no mutation.
     fn lifecycle_state(&self, ctx: &dyn Context) -> LifecycleState;
+
+    /// What a start with the same business id takes this execution for.
+    ///
+    /// An execution can be over for its callers and still have work of its own, such as
+    /// completions to send. Its [`lifecycle_state`](Self::lifecycle_state) then stays
+    /// `Running`, so that the engine goes on with that work, and this says how it
+    /// ended. A start that replaces it leaves the work to it.
+    ///
+    /// Once the answer isn't `Running` any more it has to stay so, because the business
+    /// id may already belong to another run.
+    fn lifecycle_for_start(&self, ctx: &dyn Context) -> LifecycleState {
+        self.lifecycle_state(ctx)
+    }
 }
 
 /// A unit of durable state and behaviour.

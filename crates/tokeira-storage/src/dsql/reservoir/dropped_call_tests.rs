@@ -5,7 +5,10 @@
 //! whose server holds the call's statement until the test says how it ends. The
 //! clock is paused only while a caller or the settler waits for its limit.
 
-use tokeira_types::{GenerationCounter, Memo, Payloads, ShardEpoch, ShardId};
+use tokeira_types::{
+    GenerationCounter, IncarnationId, Memo, Payloads, RunKey, ShardEpoch, ShardId,
+    data_version::DATA_VERSION,
+};
 use tokio::task::JoinHandle;
 
 use super::{
@@ -14,10 +17,10 @@ use super::{
     *,
 };
 use crate::{
-    ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass,
-    LeaseRepository, PairCommitResult, RunRepository, WriteFence,
+    ConnectionDirector, ControlRepository, CurrentExecutionConflictPolicy, DbClass, LastTake,
+    LeaseRepository, NodeSighting, PairCommitResult, RunRepository, WriteFence,
     atomic_successors_test_support::{pair, start},
-    dsql::{DsqlConnectionDirector, DsqlPermit, DsqlRunRepository},
+    dsql::{DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, MigrationRunner},
 };
 
 /// A run repository on a pool of one connection.
@@ -40,10 +43,19 @@ impl Store {
             time::Duration::seconds(30),
         )
         .unwrap();
+        let wire = Arc::clone(&wires[0].1);
+        // A take asks first whether this release's migrations are recorded, and a
+        // list of the leases whether their newer columns are there.
+        let recorded = MigrationRunner::compatibility_contract().target_version;
+        wire.answer(
+            "SELECT version FROM schema_version",
+            vec![Column::Int4(i32::try_from(recorded).unwrap())],
+        );
+        wire.answer("information_schema.columns", vec![Column::Bool(true)]);
         Self {
             director,
             repository: Arc::new(repository),
-            wire: Arc::clone(&wires[0].1),
+            wire,
         }
     }
 
@@ -51,11 +63,23 @@ impl Store {
         ConnectionDirector::acquire(&*self.director, DbClass::Read).await
     }
 
+    /// Run `call` until the server has its statement `text`, and hasn't run it.
+    async fn run_to<T: std::fmt::Debug>(
+        &self,
+        text: &'static str,
+        call: Call<T>,
+    ) -> JoinHandle<anyhow::Result<T>> {
+        self.wire.hold_at_statement(text);
+        let mut call = call(Arc::clone(&self.repository));
+        tokio::select! {
+            () = self.wire.reply_held() => call,
+            ended = &mut call => panic!("ended without its statement {text}: {ended:?}"),
+        }
+    }
+
     /// Drop `call` once the server has its statement `text` and hasn't run it.
     async fn drop_at<T: std::fmt::Debug>(&self, text: &'static str, call: Call<T>) {
-        self.wire.hold_at_statement(text);
-        let call = call(Arc::clone(&self.repository));
-        self.wire.reply_held().await;
+        let call = self.run_to(text, call).await;
         call.abort();
         assert!(call.await.unwrap_err().is_cancelled());
     }
@@ -151,9 +175,95 @@ fn lease_calls() -> Vec<(&'static str, &'static str, Call<()>)> {
     ]
 }
 
+fn call<T, F>(run: impl FnOnce(Arc<DsqlRunRepository>) -> F + 'static) -> Call<()>
+where
+    F: Future<Output = anyhow::Result<T>> + Send + 'static,
+{
+    Box::new(|repository| {
+        let run = run(repository);
+        tokio::spawn(async move { run.await.map(drop) })
+    })
+}
+
+/// The calls that follow an upgrade of the store and complete its rows, as in
+/// [`lease_calls`].
+fn upgrade_calls() -> Vec<(&'static str, &'static str, Call<()>)> {
+    vec![
+        (
+            "placement_claim",
+            "SELECT cluster_id",
+            call(|repository| async move { repository.placement_claim().await }),
+        ),
+        (
+            "upgrade_rows",
+            "SELECT now()",
+            call(|repository| async move { repository.upgrade_rows().await }),
+        ),
+        (
+            "record_upgrade_finished",
+            "INSERT INTO store_upgrade",
+            call(|repository| async move { repository.record_upgrade_finished().await }),
+        ),
+        (
+            "record_sighting",
+            "INSERT INTO node_sighting",
+            call(|repository| async move {
+                let sighting = NodeSighting {
+                    node_id: IncarnationId::new(),
+                    data_version: DATA_VERSION,
+                    stream: 1,
+                    stream_open: true,
+                    endpoint: "node".to_owned(),
+                    places_free: 1,
+                    offers: vec![],
+                    last_take: LastTake::None,
+                    heartbeat_age: StdDuration::ZERO,
+                };
+                repository.record_sighting(&sighting, &[]).await
+            }),
+        ),
+        (
+            "clear_take_failures",
+            "DELETE FROM take_failure",
+            call(|repository| async move {
+                let owner = IncarnationId::new();
+                repository.clear_take_failures(ShardId(0), owner).await
+            }),
+        ),
+        (
+            "forget_old_sightings",
+            "DELETE FROM node_sighting",
+            call(|repository| async move { repository.forget_old_sightings().await }),
+        ),
+        (
+            "live_writer_leases",
+            "SELECT count(*) FROM shard_lease",
+            call(|repository| async move { repository.live_writer_leases().await }),
+        ),
+        (
+            "workflow_visibility_image",
+            "SELECT state_data",
+            call(|repository| async move {
+                let run = RunKey::new();
+                let class = DbClass::Projection;
+                repository.workflow_visibility_image(run, class).await
+            }),
+        ),
+        (
+            "pending_visibility_image",
+            "SELECT partition_id, fanout",
+            call(|repository| async move {
+                let run = RunKey::new();
+                let class = DbClass::Projection;
+                repository.pending_visibility_image(run, class, false).await
+            }),
+        ),
+    ]
+}
+
 #[tokio::test]
-async fn a_lease_call_dropped_in_its_statement_keeps_its_connection_until_it_is_settled() {
-    for (name, statement, call) in lease_calls() {
+async fn a_call_dropped_in_its_statement_keeps_its_connection_until_it_is_settled() {
+    for (name, statement, call) in lease_calls().into_iter().chain(upgrade_calls()) {
         let store = Store::start().await;
         store.drop_at(statement, call).await;
         store.assert_free_only_once_settled(name).await;
@@ -161,12 +271,10 @@ async fn a_lease_call_dropped_in_its_statement_keeps_its_connection_until_it_is_
 }
 
 #[tokio::test]
-async fn a_lease_call_whose_connection_breaks_hands_it_to_nobody() {
-    for (name, statement, call) in lease_calls() {
+async fn a_call_whose_connection_breaks_hands_it_to_nobody() {
+    for (name, statement, call) in lease_calls().into_iter().chain(upgrade_calls()) {
         let store = Store::start().await;
-        store.wire.hold_at_statement(statement);
-        let call = call(Arc::clone(&store.repository));
-        store.wire.reply_held().await;
+        let call = store.run_to(statement, call).await;
         store.wire.close();
         assert!(call.await.unwrap().is_err(), "{name}");
         store.assert_retired(name).await;

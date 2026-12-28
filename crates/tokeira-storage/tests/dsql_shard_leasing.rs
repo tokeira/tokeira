@@ -98,20 +98,39 @@ async fn concurrent_first_acquire_has_single_winner() -> Result<()> {
     );
     let second = spawn_acquire(Arc::clone(&context.store), barrier, shard_id, "owner-b");
 
-    let first = first.await?;
-    let second = second.await?;
-    let outcomes = [first, second];
-    let acquired = outcomes
-        .iter()
-        .filter(|outcome| matches!(outcome, Ok(LeaseOutcome::Acquired { .. })))
-        .count();
-
-    assert_eq!(acquired, 1);
-    let row = context
+    let outcomes = [first.await??, second.await??];
+    let (owner, epoch) = context
         .read_lease(shard_id)
         .await?
         .expect("lease row exists");
-    assert_eq!(row.1, 1);
+    assert_eq!(epoch, 1);
+    assert!(matches!(owner.as_str(), "owner-a" | "owner-b"));
+    for (candidate, outcome) in ["owner-a", "owner-b"].into_iter().zip(outcomes) {
+        let expected = if candidate == owner {
+            LeaseOutcome::Acquired {
+                epoch: ShardEpoch(1),
+            }
+        } else {
+            LeaseOutcome::Rejected {
+                current_owner: owner.clone(),
+                current_epoch: ShardEpoch(1),
+            }
+        };
+        assert_eq!(outcome, expected);
+    }
+
+    // The winner could lose its commit reply. A repeated take by that node
+    // must refresh the same epoch or it would fence its own in-flight work.
+    assert_eq!(
+        context
+            .store
+            .run_repository()
+            .try_acquire_bundle(shard_id, owner, "127.0.0.1:7233".to_owned())
+            .await?,
+        LeaseOutcome::Acquired {
+            epoch: ShardEpoch(1)
+        }
+    );
     Ok(())
 }
 
@@ -319,7 +338,7 @@ async fn lease_case(context: &TestContext, row: Option<(Holder, bool, i64)>) -> 
         .try_acquire_bundle(shard_id, "caller".to_owned(), "127.0.0.1:7233".to_owned())
         .await?;
     let (owner, epoch, expiry) = sqlx::query_as::<_, (Option<String>, i64, OffsetDateTime)>(
-        "SELECT owner, epoch, lease_expiry FROM shard_lease WHERE shard_id = $1",
+        "SELECT owner, epoch, COALESCE(held_until, lease_expiry) FROM shard_lease WHERE shard_id = $1",
     )
     .bind(shard_id_to_uuid(shard_id))
     .fetch_one(&context.pool)
@@ -409,7 +428,7 @@ impl TestContext {
             ..DsqlPoolConfig::default()
         };
         let store = DsqlStore::from_database_url_for_tests(url.clone(), config).await?;
-        store.migration_runner().apply(&pool).await?;
+        store.migration_runner().apply(&pool, shard_count).await?;
         Ok(Some(Self {
             pool,
             store: Arc::new(store),
@@ -425,7 +444,7 @@ impl TestContext {
     }
 
     async fn expire_lease(&self, shard_id: ShardId) -> Result<()> {
-        let result = sqlx::query("UPDATE shard_lease SET lease_expiry = $1 WHERE shard_id = $2")
+        let result = sqlx::query("UPDATE shard_lease SET held_until = $1 WHERE shard_id = $2")
             .bind(OffsetDateTime::now_utc() - Duration::seconds(1))
             .bind(shard_id_to_uuid(shard_id))
             .execute(&self.pool)

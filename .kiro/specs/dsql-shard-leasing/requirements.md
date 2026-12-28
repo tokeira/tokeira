@@ -15,7 +15,7 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 - Implement `LeaseRepository` for `DsqlRunRepository` (or a dedicated `DsqlLeaseRepository`)
 - `try_acquire_bundle`: insert new lease or takeover expired lease, reject active lease held by another owner
 - `renew_bundle`: extend expiry for current owner at matching epoch, reject stale callers
-- OCC conflict surfacing (no silent retry)
+- OCC conflicts: a take is repeated a few times, and a renewal surfaces the conflict without a repeat
 - `tracing::instrument` on all methods
 - `DbClass::Control` for all lease operations
 
@@ -34,12 +34,14 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 - **LeaseOutcome**: Enum returned by lease operations — `Acquired { epoch }`, `Renewed { epoch }`, or `Rejected { current_owner, current_epoch }`.
 - **ShardId**: A `u32` identifying a shard bundle. Stored as UUID in DSQL via `shard_id_to_uuid` (BLAKE3-based spread UUID).
 - **ShardEpoch**: A `u64` monotonically increasing epoch number for shard ownership fencing. `ShardEpoch::ZERO` (0) represents the state before any lease has been acquired.
-- **shard_lease**: DSQL table with columns `shard_id UUID PK`, `owner TEXT`, `epoch BIGINT`, `lease_expiry TIMESTAMPTZ`. Created by Feature 1.
+- **shard_lease**: DSQL table with columns `shard_id UUID PK`, `owner TEXT`, `epoch BIGINT`, `lease_expiry TIMESTAMPTZ` and `node_endpoint TEXT`, created by Feature 1. Later migrations add `held_until TIMESTAMPTZ` and `data_version INTEGER`.
+- **Marked lease**: A lease that a node of 1.32 or later has taken or released. Its row has a `held_until` and a `data_version`, and its `lease_expiry` is always 1 January 2200, so that a 0.9.x node, which reads only that column, never sees it end. A lease without a `held_until` is unmarked: a 0.9.x node wrote it last ([online-upgrades](../online-upgrades/requirements.md) Requirement 2). The autoscaler's leader lease, which has a row of its own in this table, is never marked.
+- **Real expiry**: When a lease ends: `held_until` of a marked lease, and `lease_expiry` of an unmarked one. In SQL it is `COALESCE(held_until, lease_expiry)`.
+- **Claim that holds back a takeover**: One of the store's two ownership claims, `tokeirad-owner` and `embedded-owner`, while another process holds it, and for 5 minutes after it has expired without a release ([online-upgrades](../online-upgrades/requirements.md) Requirement 2.11). A process that runs alone takes shards under a claim of its own, so no claim holds it back. For example, a node of a fleet takes no shard from a lone `tokeirad` that still has the store, although the leases of its shards look expired.
 - **DsqlRunRepository**: The production DSQL storage backend in `tokeira-storage/src/dsql/run_repository.rs` that implements `RunRepository` and will also implement `LeaseRepository`.
 - **DbClass::Control**: The connection class of shard lease and cluster-control operations. While every connection is in use, it takes the first turn of each round ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12).
 - **OCC**: Optimistic Concurrency Control — DSQL's conflict detection model where transactions proceed optimistically and conflicts are detected at commit time (SQLSTATE 40001).
-- **Lease_Expiry**: A wall-clock `TIMESTAMPTZ` indicating when a lease becomes stale. The runtime uses this to detect abandoned leases and attempt takeover.
-- **Lease_Duration**: A configurable duration added to the current time to compute `lease_expiry` when acquiring or renewing a lease. Not part of the trait signature — computed internally by the implementation.
+- **Lease_Duration**: A configurable duration added to the current time to compute the real expiry when acquiring or renewing a lease. Not part of the trait signature — computed internally by the implementation.
 - **Epoch_Fence**: The mechanism by which `commit_transition` (Feature 2) reads `shard_lease.epoch` within the commit transaction to prevent stale owners from writing.
 - **shard_id_to_uuid**: A method on `DsqlRunRepository` that deterministically converts `ShardId(u32)` to a UUID using `dsql_spread_uuid` for SQL binding.
 
@@ -53,7 +55,7 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 
 #### Acceptance Criteria
 
-1. WHEN `try_acquire_bundle` is called and no `shard_lease` row exists for the given shard, THE DsqlLeaseRepository SHALL insert a new row with epoch 1, the caller's owner identity, and a computed lease_expiry, and return `LeaseOutcome::Acquired { epoch: ShardEpoch(1) }`.
+1. WHEN `try_acquire_bundle` is called and no `shard_lease` row exists for the given shard, THE DsqlLeaseRepository SHALL insert a new row with epoch 1, the caller's owner identity, and the mark: a computed `held_until`, the release's data version, and the far `lease_expiry`. It SHALL return `LeaseOutcome::Acquired { epoch: ShardEpoch(1) }`.
 2. THE DsqlLeaseRepository SHALL use `DbClass::Control` when acquiring a connection for the lease operation.
 3. THE DsqlLeaseRepository SHALL bind the shard_id as UUID via `shard_id_to_uuid`.
 
@@ -63,8 +65,8 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 
 #### Acceptance Criteria
 
-1. WHEN `try_acquire_bundle` is called and a `shard_lease` row exists with `lease_expiry <= now()`, THE DsqlLeaseRepository SHALL update the row with the new owner, epoch incremented by 1, and a new lease_expiry, and return `LeaseOutcome::Acquired` with the new epoch.
-2. WHEN `try_acquire_bundle` is called by the same owner that already holds the lease and the lease has expired, THE DsqlLeaseRepository SHALL treat this as a takeover — incrementing the epoch and updating the expiry — and return `LeaseOutcome::Acquired` with the new epoch. This differs from active same-owner re-acquire (Requirement 3.2) because the expired epoch may have been used by another node during the expiry window.
+1. WHEN `try_acquire_bundle` is called and a `shard_lease` row exists that has no owner or whose real expiry has passed, THE DsqlLeaseRepository SHALL update the row with the new owner, epoch incremented by 1, and the mark with a new `held_until`, and return `LeaseOutcome::Acquired` with the new epoch. IF the row's data version is above the caller's, or a claim holds back the takeover, THEN it SHALL change nothing and return `LeaseOutcome::Rejected` with the row's owner and epoch. Neither condition applies to the autoscaler's leader lease.
+2. WHEN `try_acquire_bundle` is called by the same owner that already holds the lease and the lease has expired, THE DsqlLeaseRepository SHALL treat this as a takeover, under the conditions of criterion 1 — incrementing the epoch and updating the expiry — and return `LeaseOutcome::Acquired` with the new epoch. This differs from active same-owner re-acquire (Requirement 3.2) because the expired epoch may have been used by another node during the expiry window.
 
 ### Requirement 3: Lease Acquisition — Active Lease Rejection
 
@@ -72,8 +74,8 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 
 #### Acceptance Criteria
 
-1. WHEN `try_acquire_bundle` is called and a `shard_lease` row exists with `lease_expiry > now()` and the owner differs from the caller, THE DsqlLeaseRepository SHALL return `LeaseOutcome::Rejected` with the current owner and current epoch.
-2. WHEN `try_acquire_bundle` is called by the same owner that already holds an active (non-expired) lease, THE DsqlLeaseRepository SHALL refresh the expiry without incrementing the epoch and return `LeaseOutcome::Acquired` with the existing epoch. This makes same-owner re-acquire idempotent — the runtime's existing renewer continues working with the same epoch, avoiding the stale-renewer self-fencing problem.
+1. WHEN `try_acquire_bundle` is called and a `shard_lease` row exists whose real expiry hasn't passed and whose owner differs from the caller, THE DsqlLeaseRepository SHALL return `LeaseOutcome::Rejected` with the current owner and current epoch.
+2. WHEN `try_acquire_bundle` is called by the same owner that already holds an active (non-expired) lease, THE DsqlLeaseRepository SHALL refresh the real expiry, mark the lease if it isn't marked, leave the epoch as it is, and return `LeaseOutcome::Acquired` with the existing epoch. This makes same-owner re-acquire idempotent — the runtime's existing renewer continues working with the same epoch, avoiding the stale-renewer self-fencing problem.
 
 ### Requirement 4: Lease Acquisition — OCC Conflict Handling
 
@@ -82,7 +84,7 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 #### Acceptance Criteria
 
 1. WHEN two nodes attempt `try_acquire_bundle` for the same shard concurrently, THE DsqlLeaseRepository SHALL rely on DSQL's OCC to ensure only one transaction commits successfully.
-2. WHEN a DSQL OCC conflict is detected (SQLSTATE 40001) during `try_acquire_bundle`, THE DsqlLeaseRepository SHALL surface the error to the caller without silent retry.
+2. WHEN a DSQL OCC conflict is detected (SQLSTATE 40001) during `try_acquire_bundle`, THE DsqlLeaseRepository SHALL repeat the whole transaction up to three times, each time with a new snapshot and a new current time, so that the caller that lost learns who holds the lease. IF the last attempt conflicts too, THEN it SHALL surface the error to the caller.
 
 ### Requirement 5: Lease Renewal — Matching Owner and Epoch
 
@@ -90,7 +92,7 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 
 #### Acceptance Criteria
 
-1. WHEN `renew_bundle` is called with an owner and epoch that match the durable `shard_lease` row, THE DsqlLeaseRepository SHALL update the `lease_expiry` to a new computed value and return `LeaseOutcome::Renewed { epoch }`.
+1. WHEN `renew_bundle` is called with an owner and epoch that match the durable `shard_lease` row, THE DsqlLeaseRepository SHALL set `held_until` to a new computed value, write the node's address again, and return `LeaseOutcome::Renewed { epoch }`. It SHALL leave `lease_expiry`, which stays far, and the other columns as they are.
 2. THE DsqlLeaseRepository SHALL use `DbClass::Control` when acquiring a connection for the renewal operation.
 3. THE DsqlLeaseRepository SHALL bind the shard_id as UUID via `shard_id_to_uuid`.
 
@@ -125,7 +127,7 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 
 #### Acceptance Criteria
 
-1. THE DsqlLeaseRepository SHALL compute `lease_expiry` as `now() + lease_duration` when acquiring or renewing a lease.
+1. THE DsqlLeaseRepository SHALL compute the real expiry as the node's current time plus `lease_duration` when acquiring or renewing a lease, and SHALL store it in `held_until`. EVERY comparison SHALL go by the real expiry: `held_until` of a marked lease, and `lease_expiry` of an unmarked one. For the autoscaler's leader lease, both SHALL go by `lease_expiry`.
 2. THE DsqlLeaseRepository SHALL accept a configurable lease duration at construction time.
 3. THE lease duration SHALL have a sensible default (e.g., 30 seconds) suitable for production deployments where the renewal interval is shorter than the lease duration.
 
@@ -158,10 +160,10 @@ The `shard_lease` table was created by Feature 1 (`dsql-schema-connection`). The
 
 ### Requirement 13: Transaction Isolation for Lease Operations
 
-**User Story:** As a Tokeira developer, I want lease operations to use transactions with FOR UPDATE on the shard_lease primary key, so that DSQL's OCC provides correct serialization of concurrent lease mutations.
+**User Story:** As a Tokeira developer, I want each lease operation to be one transaction of conditional writes on the shard_lease primary key, so that DSQL's OCC provides correct serialization of concurrent lease mutations and a renewal aborts none of the owner's own writes.
 
 #### Acceptance Criteria
 
-1. WHEN `try_acquire_bundle` acquires a lease, THE DsqlLeaseRepository SHALL use `INSERT ... ON CONFLICT (shard_id) DO NOTHING` for the new-lease path and SHALL run the conditional `UPDATE ... WHERE shard_id = $1 AND (owner = $2 OR lease_expiry <= $4)` only when the insert affects zero rows. The UPDATE uses `CASE WHEN owner = $2 AND lease_expiry > $4 THEN epoch ELSE epoch + 1 END` to preserve the epoch for active same-owner re-acquire and increment it for all takeover paths. This two-statement transactional approach eliminates the no-row race and is validated against live DSQL.
-2. WHEN `renew_bundle` reads the `shard_lease` row, THE DsqlLeaseRepository SHALL use `SELECT ... FOR UPDATE` with an equality predicate on the `shard_id` primary key to lock the row within the transaction.
-3. THE lease read and subsequent write SHALL occur within the same DSQL transaction to prevent TOCTOU races.
+1. WHEN `try_acquire_bundle` acquires a lease, THE DsqlLeaseRepository SHALL try up to three conditional writes in one transaction, and stop at the first that writes a row: `INSERT ... ON CONFLICT (shard_id) DO NOTHING` for a new lease; an `UPDATE` that refreshes the caller's own lease while its real expiry hasn't passed, and doesn't write the epoch; and an `UPDATE` that takes over a lease without an owner or past its real expiry, and increments the epoch. Both updates SHALL require a data version at or below the caller's. Trying the insert first eliminates the race of two callers that both find no row. A refresh writes no key column, so it aborts none of the owner's fenced writes ([bundle-lease-fence](../bundle-lease-fence/bugfix.md)). Before the third write, a process without an ownership claim of its own SHALL read both claims in one statement and without a lock, and SHALL leave that write out if a claim holds back the takeover. So a take has up to four statements. Two other reads come on top: the store's schema version at the beginning, until the process has seen this release's migrations recorded, and the row itself at the end of a refused take, to report its holder.
+2. WHEN `renew_bundle` renews a lease, THE DsqlLeaseRepository SHALL use one conditional `UPDATE` with equality predicates on the `shard_id` primary key, the owner and the epoch. It SHALL read the row only if that update changes nothing, to report the current holder. No lease statement SHALL read the row `FOR UPDATE`, because DSQL would treat that as a write of its key columns.
+3. THE condition that each write sets on the lease's row SHALL be part of the statement that writes, so that no other transaction can come between the check and the write. The claims are read in the same transaction, but without a lock, so a claim that changes meanwhile doesn't make the take fail. Two takes of one shard still meet at its row, and only one of them commits.

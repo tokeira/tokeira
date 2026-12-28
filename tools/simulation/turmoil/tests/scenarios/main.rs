@@ -14,6 +14,8 @@ mod harness;
 mod leases;
 mod outbound;
 mod routing;
+mod store_faults;
+mod upgrade;
 
 /// The seed scenarios run with when `TURMOIL_SEED` is unset.
 const DEFAULT_SEED: u64 = 0x7e_6b_1a;

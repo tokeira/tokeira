@@ -27,6 +27,10 @@ database connections and schema and `tokeira-engine` owns startup composition.
   endpoints are not discovery or identity.
 - Startup either creates, recovers, or validates the explicit cluster and
   returns typed readiness under one deadline.
+- `ManagedDsqlLifecycle::recover` never creates a cluster. An engine that replaces a
+  running one uses it. A descriptor that is missing, or names no cluster yet, is an
+  error, and the file stays as it is. Reading a path without a descriptor creates no
+  directory or lock file there.
 - Only an active `UsableCluster` may proceed to storage-owned schema checks.
 - Ordinary engine startup and shutdown do not receive deletion capability.
 - Destruction follows plan, explicit confirmation bound to that exact plan,

@@ -318,7 +318,7 @@ impl WftTimeoutTrackingState {
 
     /// Drop every entry for a shard on handoff; the new owner rebuilds them from
     /// durable state during its sweep. Also disarms this shard's precise
-    /// speculative timers (re-derived on the new owner's sweep, F2).
+    /// speculative timers (see [`crate::speculative_timer`] for the new owner's).
     pub fn remove_all_for_shard(&self, shard_id: ShardId) {
         self.inner
             .lock()

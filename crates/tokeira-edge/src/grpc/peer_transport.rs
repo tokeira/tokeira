@@ -7,7 +7,7 @@
 //! network supplies its own.
 
 use std::{
-    collections::HashMap,
+    collections::BTreeMap,
     error::Error as StdError,
     fmt,
     future::Future,
@@ -25,6 +25,8 @@ use tonic::{
     transport::{Channel, Endpoint},
 };
 use tower::{BoxError, Service, ServiceExt};
+
+use super::peer_line::{Departure, Line};
 
 /// Opens a lazy channel to a peer node's configured [`Endpoint`].
 ///
@@ -52,7 +54,24 @@ pub type PeerConnector = Arc<dyn Fn(&Endpoint) -> Channel + Send + Sync>;
 /// responses pass through unchanged; a call that may have reached the peer must
 /// never be replayed here. The underlying channel remains lazy and cloneable.
 #[derive(Clone, Debug)]
-pub struct PeerChannel(Channel);
+pub struct PeerChannel {
+    channel: Channel,
+    line: Line,
+}
+
+impl PeerChannel {
+    fn new(channel: Channel) -> Self {
+        Self {
+            channel,
+            line: Line::default(),
+        }
+    }
+
+    /// For a caller whose calls shall fail together when the peer can't be reached.
+    pub(super) fn line(&self) -> Line {
+        self.line.clone()
+    }
+}
 
 impl Service<Request<Body>> for PeerChannel {
     type Response = Response<Body>;
@@ -60,21 +79,26 @@ impl Service<Request<Body>> for PeerChannel {
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
 
     fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.0.poll_ready(cx).map_err(Into::into)
+        self.channel.poll_ready(cx).map_err(Into::into)
     }
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         // Keep the instance whose readiness reserved buffer capacity. A clone
         // shares the connection, but does not inherit that reservation.
-        let replacement = self.0.clone();
-        let mut channel = std::mem::replace(&mut self.0, replacement);
+        let replacement = self.channel.clone();
+        let mut channel = std::mem::replace(&mut self.channel, replacement);
         Box::pin(async move {
             let (parts, body) = request.into_parts();
             let bytes = body.collect().await?.to_bytes();
-            let request = Request::from_parts(parts.clone(), Body::new(Full::new(bytes.clone())));
+            let departure = parts.extensions.get::<Departure>().cloned();
+            let message = || match &departure {
+                Some(departure) => departure.clone().message(bytes.clone()),
+                None => Body::new(Full::new(bytes.clone())),
+            };
+            let request = Request::from_parts(parts.clone(), message());
             match channel.call(request).await {
                 Err(error) if canceled_before_send(&error) => {
-                    let request = Request::from_parts(parts, Body::new(Full::new(bytes)));
+                    let request = Request::from_parts(parts, message());
                     channel
                         .ready()
                         .await?
@@ -104,7 +128,9 @@ fn canceled_before_send(mut error: &(dyn StdError + 'static)) -> bool {
 }
 
 pub(crate) struct PeerChannels {
-    entries: Mutex<HashMap<String, (Channel, Instant)>>,
+    // In one order, so that a node that ends in a simulation closes its connections
+    // as it did in the run before from the same seed.
+    entries: Mutex<BTreeMap<String, (PeerChannel, Instant)>>,
     connect: PeerConnector,
 }
 
@@ -132,15 +158,19 @@ impl PeerChannels {
 
     pub(crate) fn get(&self, authority: &str) -> Result<PeerChannel, Status> {
         let mut entries = self.entries.lock().expect("peer channel cache poisoned");
-        if let Some((channel, used)) = entries.get_mut(authority) {
+        if let Some((channel, used)) = entries.get_mut(authority)
+            && !channel.line.is_over()
+        {
             *used = Instant::now();
-            return Ok(PeerChannel(channel.clone()));
+            return Ok(channel.clone());
         }
         let endpoint = Endpoint::from_shared(format!("http://{authority}"))
             .map_err(|_| Status::unavailable("workflow-task owner endpoint is invalid"))?
             .connect_timeout(Duration::from_secs(5));
-        let channel = (self.connect)(&endpoint);
-        if entries.len() >= 256 {
+        // A channel whose line has failed isn't used again. It began to connect for the
+        // next call at once, and nobody has followed that try since the call was ended.
+        let channel = PeerChannel::new((self.connect)(&endpoint));
+        if entries.remove(authority).is_none() && entries.len() >= 256 {
             let oldest = entries
                 .iter()
                 .min_by_key(|(_, (_, used))| *used)
@@ -150,7 +180,7 @@ impl PeerChannels {
             }
         }
         entries.insert(authority.to_owned(), (channel.clone(), Instant::now()));
-        Ok(PeerChannel(channel))
+        Ok(channel)
     }
 }
 

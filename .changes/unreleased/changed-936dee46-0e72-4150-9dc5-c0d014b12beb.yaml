@@ -1,5 +1,5 @@
 kind: changed
-body: Previous releases cannot read the history of most runs that execute a workflow or activity task after the upgrade, even with worker versioning off.
+body: History keeps the build of the worker that a workflow task or an activity ran on, even with worker versioning off. During an upgrade, a 0.9.1 node leaves it out.
 time: 2026-12-16T21:20:54+00:00
 custom:
     Slice: 936dee46-0e72-4150-9dc5-c0d014b12beb

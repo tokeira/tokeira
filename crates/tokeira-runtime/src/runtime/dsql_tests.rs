@@ -175,9 +175,6 @@ async fn acquisition_spans_recovery_pages(activities: bool) -> Result<()> {
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
     let home = ShardId(4094);
-    // This includes outbound preparation. It must finish with no lease held,
-    // before these current-format runs become candidates for a real acquisition.
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     anyhow::ensure!(
         repo.list_recovery_candidates_for_shard(home, None, 1)
             .await?
@@ -480,7 +477,6 @@ async fn workflow_dispatch_live_acquisition_rejects_superseded_tracker_installs(
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let queue = QueueKey {
         namespace_id: NamespaceId::new(),
         task_queue: TaskQueueName("live-acquisition".into()),
@@ -728,7 +724,7 @@ fn workflow_dispatch_live_fenced_repair_final_gate() {
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|lease| lease.bundle_id == home)
+                .filter(|lease| lease.bundle_id == home && !lease.is_free())
             {
                 if let Some(owner) = lease.owner_node_id {
                     repo.relinquish_bundle(home, owner, lease.epoch)
@@ -825,7 +821,6 @@ async fn live_dispatch_observation(lost: Option<TaskKind>) -> Result<()> {
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let request = super::lost_publication_tests::request();
     let queue = QueueKey {
         namespace_id: request.namespace_id,
@@ -1092,7 +1087,6 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let mut parent = tests::sample_start_request(None, None);
     parent.run_key = RunKey::derive(parent.namespace_id, &parent.workflow_id, parent.run_id);
     parent.workflow_task_timeout = Duration::minutes(5);
@@ -1459,7 +1453,6 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let mut parent = tests::sample_start_request(None, None);
     parent.run_key = RunKey::derive(parent.namespace_id, &parent.workflow_id, parent.run_id);
     parent.workflow_task_timeout = Duration::minutes(5);
@@ -1845,7 +1838,6 @@ async fn external_live(peer: bool) -> Result<()> {
     .await?;
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
-    tokeira_storage::prepare_execution_placement(&repo).await?;
     let result = external_routes(repo, &log, peer).await;
     finish_cleanup(result, director.shutdown().await, "connection shutdown")
 }

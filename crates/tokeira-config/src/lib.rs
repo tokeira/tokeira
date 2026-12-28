@@ -58,58 +58,14 @@ pub struct Cli {
     pub json: bool,
 }
 
-/// Daemon operator commands; none starts the runtime. Storage maintenance
-/// resolves its explicitly selected connection configuration.
+/// Operator commands that run without starting the runtime.
 #[derive(clap::Subcommand, Debug)]
 pub enum CliCommand {
-    /// Inspect and prepare durable storage without activating runtime homes.
-    Storage {
-        /// Explicit storage maintenance operation.
-        #[command(subcommand)]
-        command: StorageCommand,
-    },
     /// Manage the protected credential shared by controller-managed runtimes.
     PeerCredential {
         /// Explicit credential operation.
         #[command(subcommand)]
         command: PeerCredentialCommand,
-    },
-}
-
-/// Review-before-action storage maintenance commands.
-#[derive(clap::Subcommand, Debug)]
-pub enum StorageCommand {
-    /// Prepare legacy outbound work during a stopped-cluster cutover.
-    OutboundRecovery {
-        /// Ordinary server configuration locator, used only for its storage connection.
-        #[arg(long)]
-        config: Option<String>,
-        /// Plan is read-only; apply requires the exact reviewed digest.
-        #[command(subcommand)]
-        command: OutboundRecoveryCommand,
-    },
-}
-
-/// Checked legacy preparation. No command starts listeners or acquires a home.
-#[derive(clap::Subcommand, Debug)]
-pub enum OutboundRecoveryCommand {
-    /// Print a bounded JSON inventory, missing evidence and an approval digest.
-    Plan {
-        /// Optional JSON array of original policy or verified child repair evidence.
-        #[arg(long)]
-        repairs: Option<PathBuf>,
-    },
-    /// Apply or resume the exact reviewed inventory with all writers stopped.
-    Apply {
-        /// SHA-256 digest from plan, retained when resuming an interrupted apply.
-        #[arg(long)]
-        plan_digest: String,
-        /// Explicitly assert that every old and current writer process is stopped.
-        #[arg(long, required = true)]
-        confirm_stopped_writers: bool,
-        /// The same JSON repair evidence used to produce the reviewed plan.
-        #[arg(long)]
-        repairs: Option<PathBuf>,
     },
 }
 
@@ -135,6 +91,10 @@ pub struct TokeiraConfig {
     pub capacity: CapacityConfig,
     #[serde(default)]
     pub emergency: EmergencyConfig,
+    /// Left out of a serialized document while it says nothing: releases before
+    /// 1.32 refuse a document that has it.
+    #[serde(default, skip_serializing_if = "ProcessConfig::is_default")]
+    pub runtime: ProcessConfig,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -164,6 +124,9 @@ pub struct InfrastructureConfig {
 pub struct PlacementMembershipConfig {
     #[serde(default)]
     pub controller_endpoint: Option<String>,
+    /// Time between two heartbeats of this node to its placement controller.
+    /// Anything above 5000 acts as 5000: the controllers place shards only on
+    /// nodes that they have heard in the last 10 seconds.
     #[serde(default = "default_heartbeat_interval_ms")]
     pub heartbeat_interval_ms: u64,
     #[serde(default = "default_reconnect_base_delay_ms")]
@@ -222,11 +185,10 @@ pub struct DsqlInfraConfig {
     /// the server ignores the value and warns once at startup that it is set.
     #[serde(default)]
     pub conn_lease_table: Option<String>,
-    /// Schema policy for listener-backed distributed DSQL startup. Absent or
-    /// `validate_only`, the node checks the schema without changing it and
-    /// refuses to start on one its release can't run on. `automatic` is
-    /// refused: a distributed node never migrates the schema it shares, which
-    /// `tkr schema setup` does.
+    /// On a served DSQL store, a listener-backed node prepares missing
+    /// migrations when unset or automatic. Validate-only accepts prepared
+    /// migrations and refuses missing ones without writing. An empty store
+    /// needs a complete schema from tkr schema setup under either policy.
     #[serde(default)]
     pub migration_policy: Option<DsqlMigrationPolicy>,
 }
@@ -379,6 +341,11 @@ pub struct WorkerComputePolicyConfig {
 /// is present, [`tokeira_engine::Engine`](https://docs.rs/tokeira-engine/latest/tokeira_engine/struct.Engine.html)
 /// restores this file at boot, refreshes it on the configured cadence, and
 /// writes one final snapshot during graceful shutdown.
+///
+/// The final snapshot has 30 seconds, which include the end of a periodic one that
+/// is still being written. If it isn't on the disk by then, the shutdown goes on
+/// and reports an error. The file keeps the snapshot before it, and what changed
+/// since that one is lost.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotPolicyConfig {
@@ -873,6 +840,10 @@ fn default_nexus_completion_retry_max_attempts() -> u32 {
 /// namespace-scoped upstream but the endpoint client ignores namespace because
 /// endpoints are global resources (`nexus_endpoint_client.go:60-62 @ v1.31.0`), so a
 /// global default is faithful.
+///
+/// A URL, a description or a task queue's name never gets more than 983,040 bytes,
+/// however high its limit is set here. DSQL takes no value over 1 MiB, and one row can
+/// hold two of these.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NexusEndpointLimitsConfig {
@@ -1061,6 +1032,31 @@ pub struct EmergencyConfig {
     /// Start admission that follows load. Read once, at startup.
     #[serde(default)]
     pub start_admission: StartAdmission,
+}
+
+/// The `[runtime]` section: how a `tokeirad` behaves towards the process that it
+/// replaces.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProcessConfig {
+    /// Wait for the process that holds the store, without a limit, and take over
+    /// as soon as it has stopped. Without this a start beside another process
+    /// gives up after 80 seconds.
+    ///
+    /// The process prepares its schema and its connections before it waits. It
+    /// may stay set: one that finds nobody starts as usual. A second process
+    /// that was started by mistake then waits too, and takes over when the
+    /// first one stops, which upgrades the store if the second is newer.
+    ///
+    /// Only for a process without a placement controller, on DSQL.
+    #[serde(default)]
+    pub successor: bool,
+}
+
+impl ProcessConfig {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// How the engine admits new-run starts under load (`load-driven-admission`).
@@ -1651,6 +1647,20 @@ impl TokeiraConfig {
                 message: "must be positive; leave it unset for no cap".to_string(),
             });
         }
+        if self.runtime.successor {
+            if placement.controller_endpoint.is_some() {
+                errors.push(ValidationError::Field {
+                    field: "runtime.successor".to_string(),
+                    message: "can't be combined with infrastructure.placement.controller_endpoint: a new node of a fleet takes over from the old ones shard by shard, and doesn't wait for them to stop".to_string(),
+                });
+            }
+            if self.infrastructure.storage == ConfigStorageKind::InMemory {
+                errors.push(ValidationError::Field {
+                    field: "runtime.successor".to_string(),
+                    message: "needs infrastructure.storage = \"dsql\": a store in memory ends with its process, so there is nothing to take over".to_string(),
+                });
+            }
+        }
 
         if errors.is_empty() {
             Ok(())
@@ -1896,65 +1906,6 @@ mod tests {
         let parsed: TokeiraConfig = toml::from_str(&disabled.to_toml().unwrap()).unwrap();
         assert!(!parsed.policy.compatibility.enable_activity_eager_execution);
         assert_eq!(disabled, parsed);
-    }
-
-    #[test]
-    fn outbound_storage_cli_requires_review_digest_and_stopped_writer_confirmation() {
-        let prefix = [
-            "tokeirad",
-            "storage",
-            "outbound-recovery",
-            "--config",
-            "file:maintenance.toml",
-        ];
-        let plan = Cli::try_parse_from(prefix.into_iter().chain(["plan"])).unwrap();
-        assert!(matches!(
-            plan.command,
-            Some(CliCommand::Storage {
-                command: StorageCommand::OutboundRecovery {
-                    config: Some(_),
-                    command: OutboundRecoveryCommand::Plan { repairs: None }
-                }
-            })
-        ));
-        assert!(
-            Cli::try_parse_from(
-                prefix
-                    .into_iter()
-                    .chain(["apply", "--plan-digest", "digest"])
-            )
-            .is_err()
-        );
-        assert!(
-            Cli::try_parse_from(
-                prefix
-                    .into_iter()
-                    .chain(["apply", "--confirm-stopped-writers"])
-            )
-            .is_err()
-        );
-        let apply = Cli::try_parse_from(prefix.into_iter().chain([
-            "apply",
-            "--plan-digest",
-            "digest",
-            "--confirm-stopped-writers",
-            "--repairs",
-            "repairs.json",
-        ]))
-        .unwrap();
-        assert!(matches!(
-            apply.command,
-            Some(CliCommand::Storage {
-                command: StorageCommand::OutboundRecovery {
-                    command: OutboundRecoveryCommand::Apply {
-                        confirm_stopped_writers: true,
-                        repairs: Some(_),
-                        ..
-                    },
-                    ..
-                }
-            })
-        ));
     }
 
     #[test]
@@ -2465,6 +2416,45 @@ mod tests {
         config.validate().expect("a cap of 1 is valid");
         config.emergency.cap_poll_admission = None;
         config.validate().expect("no cap is valid");
+    }
+
+    fn successor_on_dsql() -> TokeiraConfig {
+        let mut config = TokeiraConfig::default();
+        config.infrastructure.storage = ConfigStorageKind::Dsql;
+        config.infrastructure.dsql.endpoint = Some("cluster.example".to_string());
+        config.runtime.successor = true;
+        config
+    }
+
+    #[test]
+    fn a_successor_is_set_by_name_and_off_otherwise() {
+        for text in ["", "[runtime]\n"] {
+            let parsed: TokeiraConfig = toml::from_str(text).unwrap();
+            assert!(!parsed.runtime.successor, "{text:?}");
+            // 0.9.1 refuses a section that it doesn't know.
+            assert!(!parsed.to_toml().unwrap().contains("runtime"), "{text:?}");
+        }
+        let config = successor_on_dsql();
+        config.validate().expect("a successor on DSQL");
+        let encoded = config.to_toml().unwrap();
+        assert_eq!(toml::from_str::<TokeiraConfig>(&encoded).unwrap(), config);
+    }
+
+    #[test]
+    fn a_successor_is_refused_where_it_has_nobody_to_wait_for() {
+        let mut fleet = successor_on_dsql();
+        fleet.infrastructure.placement.controller_endpoint =
+            Some("http://127.0.0.1:7240".to_string());
+        let mut in_memory = successor_on_dsql();
+        in_memory.infrastructure.storage = ConfigStorageKind::InMemory;
+        for (config, other) in [
+            (fleet, "infrastructure.placement.controller_endpoint"),
+            (in_memory, "infrastructure.storage"),
+        ] {
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("runtime.successor"), "{error}");
+            assert!(error.contains(other), "{error}");
+        }
     }
 
     #[test]
@@ -3219,6 +3209,8 @@ mod tests {
                         start_admission,
                         ..EmergencyConfig::default()
                     },
+                    // A store in memory has no successor.
+                    runtime: ProcessConfig::default(),
                 },
             )
     }

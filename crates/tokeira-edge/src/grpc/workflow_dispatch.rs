@@ -820,10 +820,139 @@ mod tests {
             .unwrap_err();
         assert!(received.is::<WorkflowOfferRejected>());
         let moved = forwarded_start_error(WorkflowOfferMoved.into());
+        // A home of 0.9.1 asks only whether a header of this name is there. It must
+        // take the task for gone and not send the start again.
+        assert_eq!(moved.code(), Code::NotFound);
+        let known = moved.metadata().get("x-tokeira-stale-workflow-offer");
+        assert!(known.is_some());
         let received = receive_start_response(std::future::ready(Err(moved)))
             .await
             .unwrap_err();
         assert!(received.is::<WorkflowOfferMoved>());
+    }
+
+    // The owner has let the shard go since the poll chose it. The poll has to
+    // try again at the next owner instead of losing the task.
+    #[tokio::test]
+    async fn a_start_that_meets_a_moved_shard_is_retried() {
+        let status = forwarded_start_error(anyhow::Error::new(tokeira_runtime::NotShardOwner {
+            bundle_id: tokeira_types::ShardId(4),
+            current_epoch: tokeira_types::ShardEpoch(9),
+            current_owner_node_id: None,
+        }));
+        assert_eq!(status.code(), Code::Unavailable);
+        let received = receive_start_response(std::future::ready(Err(status)))
+            .await
+            .unwrap_err();
+        assert!(received.is::<tokeira_runtime::RetryableWorkflowTaskStart>());
+    }
+
+    /// Keeps each call waiting for its authorization, and tells when a call is there and
+    /// when it is dropped.
+    #[derive(Default)]
+    struct StandsStill {
+        entered: tokio::sync::Notify,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Authenticator for StandsStill {
+        async fn authenticate(&self, _: &HeaderMap) -> EdgeResult<Option<Claims>> {
+            Ok(None)
+        }
+
+        async fn authorize(
+            &self,
+            _: Option<&Claims>,
+            _: Action,
+            _: Option<&str>,
+        ) -> EdgeResult<Option<AuthPrincipal>> {
+            struct TellsWhenDropped(Arc<tokio::sync::Notify>);
+            impl Drop for TellsWhenDropped {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _call = TellsWhenDropped(self.dropped.clone());
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    // A poll that goes away drops its call to the owner of the run. The owner's lane commits
+    // no start that nobody waits for, but it sees only whether the handler of the call still
+    // waits. So the handler has to end with the call.
+    #[tokio::test]
+    async fn a_start_ends_at_the_owner_with_the_call_that_asked_for_it() {
+        // Less than the ten seconds after which a call that nobody drops ends by itself.
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let owner = read_baseline::runtime(Arc::new(InMemoryStore::default()), "owner");
+        let auth = Arc::new(StandsStill::default());
+        let service = read_baseline::owner_service(owner.clone(), auth.clone()).await;
+        let bound = "127.0.0.1:0".parse().unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::bind(bound).unwrap();
+        let address = incoming.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service.into_service())
+                .serve_with_incoming(incoming),
+        );
+        let placement = PlacementConfig {
+            shard_count: 1,
+            bundle_count: 1,
+            partition_count: 1,
+            hash_version: 1,
+        };
+        let node_id = IncarnationId(uuid::Uuid::new_v4());
+        let epoch = ShardEpoch::ZERO;
+        let mut routes = RoutingSnapshot::new(placement);
+        let owners = &mut routes.execution_bundle_owners;
+        owners.insert(ShardId(0), BundleOwner { node_id, epoch });
+        let endpoint = NodeEndpoint {
+            host: address.ip().to_string(),
+            port: address.port(),
+        };
+        routes.node_endpoints.insert(node_id, endpoint);
+        let cache = Arc::new(RoutingCache::new(placement));
+        cache.replace_snapshot(routes);
+
+        let offered = DispatchableWorkflowTask {
+            run_key: RunKey(uuid::Uuid::new_v4()),
+            logical_seq: LogicalTaskSeq::ONE,
+            queue: QueueKey {
+                namespace_id: ResolvedNamespace::default().namespace_id,
+                task_queue: TaskQueueName("queue".into()),
+                task_kind: TaskKind::Workflow,
+                deployment: None,
+                build_id: None,
+            },
+            sticky_preferred: None,
+            normal_queue: None,
+            sticky_deadline: None,
+            priority: None,
+            order: None,
+        };
+        let poll = ForwardedPoll {
+            headers: HeaderMap::new(),
+            namespace: "default".into(),
+            sticky: false,
+            normal_task_queue: None,
+            scoped_versioned: false,
+            decorations: Arc::new(Mutex::new(None)),
+        };
+        let call = tokio::spawn(FORWARDED_POLL.scope(poll, async move {
+            let worker = WorkerIdentity("worker".into());
+            let starter = RemoteWorkflowTaskStarter::new(cache);
+            starter.start(ShardId(0), offered, worker).await
+        }));
+        let entered = tokio::time::timeout(PATIENCE, auth.entered.notified()).await;
+        entered.expect("the call doesn't reach the owner");
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        let dropped = tokio::time::timeout(PATIENCE, auth.dropped.notified()).await;
+        dropped.expect("the owner goes on with the call");
+        server.abort();
+        read_baseline::stop(&owner).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -1258,7 +1387,11 @@ mod tests {
             queue_runtime.buffered_queries(),
             queue_runtime.broker(),
             crate::LongPollGate::new(None),
-            Arc::new(crate::CacheBackedRouter::new(cache, IncarnationId::new())),
+            Arc::new(crate::CacheBackedRouter::new(
+                cache,
+                IncarnationId::new(),
+                |_| false,
+            )),
             crate::HistoryWaitRegistry::default(),
         );
         let queue_service = crate::grpc::workflow_service::WorkflowServiceGrpc::new(queue_service);
@@ -1307,7 +1440,7 @@ mod tests {
         assert_eq!(stale.message(), "Workflow task not found.");
         assert!(!stale.metadata().contains_key("grpc-encoding"));
         assert!(matches!(
-            query_reply.await.unwrap(),
+            query_reply.await.unwrap().unwrap(),
             tokeira_runtime::QueryResult::Completed { .. }
         ));
         let update = update_reply.await.unwrap();
@@ -1563,7 +1696,7 @@ mod tests {
         key: RunKey,
         barrier: i64,
         data: Vec<u8>,
-    ) -> tokio::sync::oneshot::Receiver<tokeira_runtime::QueryResult> {
+    ) -> tokio::sync::oneshot::Receiver<anyhow::Result<tokeira_runtime::QueryResult>> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         runtime
             .buffered_queries()

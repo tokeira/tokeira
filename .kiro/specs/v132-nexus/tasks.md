@@ -201,16 +201,15 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       Tests pin the event and extension bytes, writer validation, stale ids,
       redelivery, caller errors and nested wire options.
   - [x] 3.5 Preserve the handler cause on canceled Nexus completions
-    - Store the converted failure on `NexusOperationCanceled` in the shared
-      history envelope for new fields on existing events
-      (`.kiro/specs/temporal-v1.32-compatibility/design.md`, Stored history
-      across the delta specs, rule 2). Verify a nested cause and a legacy
+    - Store the converted failure with the cancellation under the shared
+      rules (`.kiro/specs/temporal-v1.32-compatibility/design.md`, Stored
+      history across the delta specs). Verify a nested cause and a legacy
       application failure normalized to cancellation after history reload
       (`components/nexusoperations/completion.go:89-114 @ v1.32.0`).
     - _Requirements: 11.4_
     - DONE. A caller poll matches the reloaded cancellation, including
       its details, nested cause and token. Tests cover legacy conversion,
-      unchanged TKH2 bytes and promotion of a mixed batch to TKH3.
+      unchanged bytes of a batch without such a failure, and a mixed batch.
   - [x] 3.6 Property tests: Property 9, Property 10, Property 11
     - Tags: `… Property 9: standalone refusal`, `… Property 10: request errors
       and operation latency`, `… Property 11: update-callback attachment events`
@@ -362,6 +361,194 @@ Each top-level group lands as one reviewable PR, in order. Every group ends gree
       error keeps its text on a second formatting pass. Only overflow
       adds the truncation marker.
 
+- [x] 8. Reach Nexus workers from any node
+  - [x] 8.1 Write the failing tests with two nodes
+    - One process holds two nodes with a shared store. The caller's run is on the first
+      and the queue's home is the second. A start, a cancel, an HTTP request and an
+      attempt to start compute each have to reach the worker, and the answer has to
+      arrive. A further test sends the answer through a third node.
+    - _Requirements: 16.2, 16.3, 16.12_
+    - DONE. The tests hold three nodes with real runtimes, and each kind of task is
+      answered at each of the three.
+  - [x] 8.2 Add the internal call
+    - `proto/tokeira/internal/runtime/v1/nexus_dispatch.proto` with `DispatchNexusTask`
+      and an audience of its own in `crates/tokeira-auth/src/peer.rs`. The peer gate gives
+      it its own places and a deadline from the window. Tests cover missing and wrong
+      credentials, every malformed field, and the answer of a real server without the
+      service.
+    - _Requirements: 16.8, 16.20_
+    - DONE. A credential for another internal call is refused too.
+  - [x] 8.3 Serve the call at the home
+    - Check the bundle and the epoch, put the task into the broker as for a request over
+      HTTP, and end on the worker's answer, the window, the end of the call or the loss of
+      the queue. The broker tells whether a worker has the task. Write the headers of
+      every task at the hand-out. Leave a task out of the demand while the sender counts it
+      for the same version.
+    - Examples cover an answer that reaches the old home after the queue has left, the
+      demand of both nodes for one operation, a window over a minute, and the same request
+      from a caller at the home and at another node.
+    - _Requirements: 16.3, 16.10, 16.11, 16.15, 16.16_
+    - DONE. A worker whose credential names one build gets each kind of task. The record
+      of its poll takes the operation's own timeout as its expiry, or the end of the window
+      for an operation without one.
+  - [x] 8.4 Send a task to its queue's home
+    - One function for operations, HTTP requests and compute attempts, a trait in the
+      runtime that the edge implements. It sends again each second or when the routes
+      name another home, and ends with the record that owns it. A node that loses a queue
+      takes back its own waiting tasks and sends them to the new home. The end of the
+      operation leaves an open call alone.
+    - Both messages may have 128 MiB. A test tells a broken connection from an error that
+      the home sent, and from an answer that is too large.
+    - Examples cover an operation that ends while a worker at another node has its task,
+      the reduced `operation-timeout` after a resend, and routes that name a node which no
+      longer holds the bundle.
+    - _Requirements: 16.1, 16.2, 16.5, 16.6, 16.9, 16.11, 16.16_
+    - DONE. The same task has the same content for a worker at the caller's node and at
+      another one.
+  - [x] 8.5 Apply the answer and end the window
+    - Split the code that handles a worker's answer after the task is found, and use it
+      for answers from a Dispatch_Call. The task that holds the call keeps in the record
+      how the window would end. The outbound driver alone writes the failure:
+      `UPSTREAM_TIMEOUT`, `UNAVAILABLE`, `RESOURCE_EXHAUSTED`, `INTERNAL`, or nothing for a
+      home of release 0.9.1.
+    - A timer brings the driver to the row when the window ends. The record stays until the
+      result is written.
+    - Tests cover discovery at the moment the window ends, an answer at that moment, a
+      window that ends before the first call and between two calls, and, while 20,000 other
+      rows wait, a failed read of the row and a failed write.
+    - One test each for a missing home, a full home and a home of release 0.9.1: six such
+      windows in a row don't pause the endpoint. Six windows without an answer do.
+    - _Requirements: 14.18, 16.4, 16.7, 16.8, 16.22_
+    - DONE. A failed read of the row is repeated each second. A record whose operation is
+      gone leaves once the driver no longer finds the row.
+  - [x] 8.6 Send a worker's answer to the queue's home
+    - `RespondNexusTaskCompleted` and `RespondNexusTaskFailed` go on once, with the
+      worker's credentials. Tests cover a home that can't be reached, a queue without a
+      home, a second answer, a scoped worker of another build and a home of release
+      0.9.1.
+    - _Requirements: 16.12, 16.13, 16.14_
+    - DONE. An answer that found no home can be sent again and still counts at the node
+      that gave the task out.
+  - [x] 8.7 Limit the open operations and the open calls
+    - 100 starts and 100 cancels for each caller namespace and endpoint, checked after the
+      run is loaded. The driver remembers the endpoint of a row that waits for a place.
+      4,096 calls and 256 MiB at the home, 8,192 calls while more workers wait than tasks
+      do.
+    - The tests schedule the other operation while 20,000 rows wait, and behind 4,000 new
+      rows of the full endpoint.
+    - _Requirements: 16.17, 16.18, 16.19_
+    - DONE. A place is free again as soon as its window ends, also while the failure still
+      waits to be written. A row that waits for a place costs no read of its run and no
+      delivery slot.
+  - [x] 8.8 Property tests: Property 18, Property 19, Property 20, Property 21
+    - _Requirements: 16.1–16.9, 16.11–16.14, 16.17, 16.19_
+    - DONE.
+  - [x] 8.9 Count calls, waiting operations and windows without a home
+    - Add the metrics to the operator's metrics reference.
+    - _Requirements: 16.21_
+    - DONE. `docs/architecture/040-delivery-broker.md` lists the three metrics and their
+      labels.
+  - [x] 8.10 Look for assumptions that a Nexus task is local
+    - Read every use of the Nexus broker, its correlation and its waiters, and list what
+      still expects the task on this node. Fix it here or report it.
+    - _Requirements: 16.2, 16.12_
+    - DONE. The deadline in a scoped worker's record knew only operations of workflows, and
+      now knows every kind of task. The pause of an endpoint is read at the run's owner,
+      which also keeps it.
+  - [x] 8.11 Checkpoint — full bar and corpus `TestNexusWorkflowTestSuiteHSM`,
+    `TestNexusWorkflowTestSuiteCHASM`, `TestNexusApiTestSuiteWithTemporalFailures` and
+    `TestNexusAPIValidationTestSuite`, as clean as before
+    - The corpus runs against one node, so it shows only that the local path is unchanged.
+    - _Requirements: 16.1_
+    - DONE. Each suite passed three times. The corpus itself skips two tests of the HSM
+      suite and four of the CHASM suite.
+
+- [ ] 9. Keep the endpoints in the store, for every node
+  - [x] 9.1 Add the table and the store's calls
+    - Migration V155 with the unique constraint, the asynchronous `NexusEndpointStore` in
+      `tokeira-storage`, one implementation in DSQL and one in memory with its section of
+      the snapshot. One contract test runs on both.
+    - _Requirements: 17.1, 17.2, 17.8_
+    - DONE. The contract is in `crates/tokeira-storage/src/nexus_endpoint/tests.rs`, with
+      creates of one name from several stores at the same time.
+  - [x] 9.2 Look endpoints up through the node's view
+    - `crates/tokeira-runtime/src/nexus/endpoints.rs`: entries of 2 seconds, one read for
+      lookups at the same time, no memory of a missing endpoint or an error. Every user of
+      an endpoint goes through it.
+    - _Requirements: 17.3, 17.4, 17.5_
+    - DONE. Tests cover a read that hangs, one that fails, one whose caller goes away, and
+      reads that began before or during a change.
+  - [x] 9.3 Property test: Property 22
+    - _Requirements: 17.3, 17.4, 17.7_
+    - DONE. It is in `crates/tokeira-runtime/src/nexus/endpoints/tests.rs`.
+  - [x] 9.4 Tell a silent store from a missing endpoint
+    - The administration calls, the check of a command, starts and cancels that are due, the
+      HTTP path and the check of a compute provider, each with a test.
+    - _Requirements: 17.7_
+    - DONE. A node that is short of connections and one that closes keep their own answers,
+      as with other calls.
+  - [x] 9.5 Give every node the cluster's endpoints
+    - The engine hands the stored endpoints to the administration calls and the runtime.
+      The unused way to configure endpoints goes, with its two public types. Tests make an
+      endpoint on a node, stop it, and use the endpoint on the next one.
+    - _Requirements: 17.1, 17.6_
+    - DONE. `crates/tokeira-engine/src/start_order_tests.rs` has the restart.
+  - [x] 9.6 Say in the upgrade guide how to create the endpoints again
+    - Task 5.8 of `online-upgrades` holds back the operations that need them meanwhile.
+    - _Requirements: 6.2, 6.3, 17.9_
+    - DONE. The guide is `docs/operations/upgrades.md`.
+  - [x] 9.8 Call an operation's endpoint by its ID
+    - The scheduled event has the ID. The dispatch takes the endpoint with this ID, and the one
+      with the name if there is none.
+    - _Requirements: 17.11, 17.12_
+    - DONE. The tests are in `crates/tokeira-runtime/tests/runtime_nexus/renamed_endpoint.rs`.
+  - [x] 9.9 Tell the worker the endpoint's name
+    - Starts and cancels of a workflow's operation carry the present name, on every node.
+    - _Requirements: 17.13_
+    - DONE. `crates/tokeira-edge/src/grpc/nexus_dispatch_tests.rs` has a rename between a start
+      and its cancel, with the worker at either node.
+  - [x] 9.10 Keep an empty description apart from none
+    - Create, update and get give back what the client gave. The table stays as it is.
+    - _Requirements: 17.1_
+    - DONE. The test is in `crates/tokeira-edge/src/nexus_endpoint.rs`.
+  - [ ] 9.7 Checkpoint — full bar, the contract on a DSQL cluster and corpus
+    `TestNexusEndpointsOperatorSuite`
+    - _Requirements: 17.1, 17.2_
+
+- [x] 10. Post a failed operation's outcome as v1.32.0 does
+  - [x] 10.1 Write the failure in the form of v1.32.0
+    - Both senders and the frontend's answers to HTTP callers use one encoder.
+    - _Requirements: 11.15_
+    - DONE. `crates/tokeira-runtime/src/nexus_http/failure_json.rs`.
+  - [x] 10.2 Keep the form of 0.9.1 readable until the upgrade is finished
+    - Task 5 of `online-upgrades` supplies the end of the upgrade.
+    - _Requirements: 11.17_
+    - DONE.
+  - [x] 10.3 Send the callback's own headers and the close time
+    - The hand-off to the same process reads the composed headers back.
+    - _Requirements: 11.16_
+    - DONE.
+  - [x] 10.4 Refuse an unreadable completion in the words of v1.32.0, on both routes
+    - _Requirements: 11.18_
+    - DONE.
+  - [x] 10.5 Property test: Property 23
+    - _Requirements: 11.15, 11.17_
+    - DONE. `crates/tokeira-runtime/src/nexus_http/failure_json_tests.rs`.
+  - [x] 10.6 Checkpoint — full bar and corpus `TestCallbacksSuiteHSM`, `TestCallbacksSuiteCHASM`,
+    `TestNexusWorkflowTestSuiteHSM`, `TestNexusWorkflowTestSuiteCHASM`
+    - _Requirements: 11.15, 11.16, 11.17, 11.18_
+    - DONE. `TestNexusOperationAsyncFailure` runs in both Nexus suites.
+  - [x] 10.7 Deliver a failure of up to 2 MiB during and after an upgrade
+    - Fall back to the form of 0.9.1 where only that one fits.
+    - Hold a failure back that 0.9.1 can't take, and answer 413 to one that is too large.
+    - In a fleet, count the upgrade as unfinished from before the node listens for completions
+      until its first look at it, unless the store has said that it is finished.
+    - _Requirements: 11.17, 11.18, 11.19_
+    - DONE.
+  - [x] 10.8 Follow redirects as Go's client does
+    - _Requirements: 11.20_
+    - DONE. `crates/tokeira-runtime/src/nexus_http/redirect.rs`.
+
 ## Task Dependency Graph
 
 ```mermaid
@@ -375,6 +562,11 @@ flowchart LR
   G7 --> G4
   G2 --> G4
   G3 --> G4
+  G5 --> G8[8 workers on other nodes]
+  G7 --> G8
+  G2 --> G9[9 stored endpoints]
+  G8 --> G9
+  G3 --> G10[10 failures as v1.32.0 posts them]
 ```
 
 Group 1 comes first because a worker handler's `temporal://system` callback must pass
@@ -389,6 +581,12 @@ runs after `v132-lifecycle-fidelity`'s update `request_id` precondition has land
   concurrent payload change, so it lands after that change.
 - The signal-with-start leaves of `TestLinksTestSuite` in checkpoint 2.14 also need
   `v132-lifecycle-fidelity`'s signal backlinks; they come out clean only after both.
-- No task changes a table, a column or a migration. Task 3.4 appends an event kind,
+- Group 8 changes `crates/tokeira-runtime/src/nexus.rs` and the outbound Nexus publisher.
+  It starts after the current work on exact outbound deliveries, which changes the same
+  files. Within the group, 8.2 and 8.3 come first, then 8.4 and 8.5, then 8.6 and 8.7.
+- `shard-placement-membership` criteria 6.2.4 to 6.2.6 (its task 13) end the polls that
+  wait at a queue's old home. Checkpoint 8.11 needs them.
+- Task 9.1 adds the one table of this spec. Its migration follows those of the upgrade, V144
+  to V154. No other task changes a table, a column or a migration. Task 3.4 appends an event kind,
   which leaves the history-batch envelope unchanged, and adds a state-extension section (`design.md`
   § Where the design touches §2, §3 and storage).

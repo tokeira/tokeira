@@ -144,16 +144,12 @@ async fn seed(existing: Existing, clock: Arc<dyn Clock>) -> (Vec<u8>, StartReque
     (store.snapshot().await.expect("snapshot"), template)
 }
 
-async fn restored(bytes: &[u8], clock: Arc<dyn Clock>) -> Arc<InMemoryStore> {
-    let store = Arc::new(
+fn restored(bytes: &[u8], clock: Arc<dyn Clock>) -> Arc<InMemoryStore> {
+    Arc::new(
         InMemoryStore::from_snapshot(bytes)
             .expect("restore")
             .with_clock(clock),
-    );
-    tokeira_storage::prepare_execution_placement(store.as_ref())
-        .await
-        .expect("placement");
-    store
+    )
 }
 
 /// The call's answer as text: a result's debug form or an error's chain.
@@ -231,11 +227,11 @@ async fn case(
 
     let limit = Arc::new(StartLimit::new(true));
     limit.refuse_every_start_for_test();
-    let limited_store = restored(&bytes, clock.clone()).await;
+    let limited_store = restored(&bytes, clock.clone());
     let limited = fixture_on(limited_store.clone(), clock.clone())
         .await
         .with_start_limit(Some(limit));
-    let open_store = restored(&bytes, clock.clone()).await;
+    let open_store = restored(&bytes, clock.clone());
     let open = fixture_on(open_store.clone(), clock.clone()).await;
 
     let before = limited_store.snapshot().await.expect("snapshot");
@@ -321,7 +317,7 @@ async fn one_place(
     let (bytes, template) = seed(existing, clock.clone()).await;
     let mut request = request(&template, CALL_REQUEST);
     request.conflict_policy = WorkflowIdConflictPolicy::TerminateExisting;
-    let repo = Repo::with_inner((*restored(&bytes, clock.clone()).await).clone());
+    let repo = Repo::with_inner((*restored(&bytes, clock.clone())).clone());
     repo.races_to_lose.store(lost_races, Ordering::SeqCst);
     // Replacing a running workflow is one commit of both runs. It has no other
     // way to be refused than a lost race, and no point where this store fails.

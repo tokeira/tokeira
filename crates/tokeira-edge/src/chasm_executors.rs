@@ -20,7 +20,7 @@ use tokeira_chasm::{
 use tokeira_chasm_activity::{
     ActivityCallback, ActivityConfig, ActivityExecution, ActivityState, ActivityStatus,
     CallbackSpec, CallbackTarget, DELIVER_CALLBACK_TASK_ID, DISPATCH_TASK_ID, DeliverCallback,
-    DispatchTask, activity_callback,
+    DispatchTask, NexusTarget, activity_callback,
     callbacks::{decode_task_id, encode_task_id},
     non_retryable_delivery_failure, retryable_delivery_failure,
     statemachine::terminal_outcome,
@@ -34,11 +34,14 @@ use tokeira_proto::{
     public::temporal::api::sdk::v1::UserMetadata,
 };
 use tokeira_runtime::{
-    CompletionDeliveryOutcome, NexusCompletion, NexusCompletionClient, NexusCompletionFailureBody,
-    NexusCompletionRuntimeConfig,
-    chasm::{ChasmEngine, Engine, OutcomeApplied, SideEffectExecutor},
-    invoke_nexus_callback_with_start_time, nexus_completion_backoff,
+    CompletionCallbackTrackingState, CompletionContext, CompletionDeliveryOutcome, NexusCompletion,
+    NexusCompletionClient, NexusCompletionRuntimeConfig,
+    chasm::{
+        CallbackAttempt, CallbackSender, ChasmEngine, Engine, OutcomeApplied, SideEffectExecutor,
+    },
+    completion_failure_body, invoke_nexus_callback, nexus_completion_backoff,
 };
+use tokio::sync::Notify;
 
 use crate::{
     chasm_activity::{
@@ -65,12 +68,31 @@ pub struct ActivityDispatchExecutor {
 
 /// Delivers task type 6 through either Nexus or an Internal return address. Both
 /// arms record their attempt through the held activity task's generic outcome fence.
+///
+/// Executing a task only hands it to the [`CallbackSender`], which runs the attempt in
+/// the background. A clone is what each attempt works with.
+#[derive(Clone)]
 pub struct DeliverCallbackExecutor {
     engine: Weak<ChasmEngine>,
     client: Arc<dyn NexusCompletionClient>,
     config: NexusCompletionRuntimeConfig,
     namespaces: Arc<dyn NamespaceCache>,
+    sender: CallbackSender,
+    own: Option<(CompletionCallbackTrackingState, Arc<Notify>)>,
 }
+
+/// The address of v1.32.0's deliveries within the server
+/// (`chasm/nexus_completion.go:13 @ v1.32.0`). They share their places like those to
+/// any other address.
+const INTERNAL_ADDRESS: &str = "temporal://internal";
+
+/// How long an attempt waits for its receiver, whatever the client.
+///
+/// A callback request has ten seconds (`callback.request.timeout`,
+/// `chasm/lib/callback/config.go:23-27 @ v1.32.0`). The HTTP client keeps them itself,
+/// and the second on top lets its error arrive, which says more than this limit's. The
+/// client of an embedded engine calls the engine and has no limit of its own.
+const LONGEST_DELIVERY: std::time::Duration = std::time::Duration::from_secs(11);
 
 impl std::fmt::Debug for DeliverCallbackExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -87,13 +109,43 @@ impl DeliverCallbackExecutor {
         client: Arc<dyn NexusCompletionClient>,
         config: NexusCompletionRuntimeConfig,
         namespaces: Arc<dyn NamespaceCache>,
+        sender: CallbackSender,
     ) -> Self {
         Self {
             engine,
             client,
             config,
             namespaces,
+            sender,
+            own: None,
         }
+    }
+
+    /// Hold back the node's callbacks to itself for as long as `workflows` does it
+    /// ([`CompletionCallbackTrackingState::holds`]).
+    ///
+    /// An attempt would wait for the shard, and in the end count as a failed one. The
+    /// task of a callback held back stays pending. `held_back` is notified each time,
+    /// and the caller then has to rebuild the outboxes a little later.
+    #[must_use]
+    pub fn hold_own_like(
+        mut self,
+        workflows: CompletionCallbackTrackingState,
+        held_back: Arc<Notify>,
+    ) -> Self {
+        self.own = Some((workflows, held_back));
+        self
+    }
+
+    fn holds(&self, target: &NexusTarget) -> bool {
+        let Some((workflows, held_back)) = &self.own else {
+            return false;
+        };
+        let holds = workflows.holds(&target.url, &target.header);
+        if holds {
+            held_back.notify_one();
+        }
+        holds
     }
 
     fn retry_failure(
@@ -119,12 +171,151 @@ impl DeliverCallbackExecutor {
         }
     }
 
+    /// Make one attempt from the read of the activity to the commit of its outcome.
+    ///
+    /// Whenever this ends without an outcome, the task stays pending and the outbox
+    /// scan hands it over again.
+    async fn deliver(
+        &self,
+        key: &ExecutionKey,
+        id: TaskId,
+        wanted: &DeliverCallback,
+        mut attempt: CallbackAttempt,
+    ) -> anyhow::Result<()> {
+        // A stop drops what only waits. What writes to the store runs to its end: the
+        // database can still commit a write that nobody waits for any more, and by
+        // then the store may have its next owner.
+        let stop = attempt.stopping();
+        let Some(ready) = stop
+            .run_until_cancelled(self.ready(key, wanted, &mut attempt))
+            .await
+        else {
+            return Ok(());
+        };
+        let Some((state, callback)) = ready? else {
+            return Ok(());
+        };
+        let outcome = match &callback.target {
+            Some(activity_callback::Target::Nexus(target)) => {
+                let delivery = self.nexus_delivery(key, state, target, &mut attempt);
+                let Some(delivery) = stop.run_until_cancelled(delivery).await else {
+                    return Ok(());
+                };
+                self.nexus_outcome(key, &callback, delivery)
+            }
+            Some(activity_callback::Target::Internal(target)) => {
+                let Some(engine) = self.engine.upgrade() else {
+                    return Ok(());
+                };
+                let result = self.internal_delivery(&engine, target, &state).await;
+                Some(self.internal_outcome(&engine, key, &callback, result))
+            }
+            None => Some(non_retryable_delivery_failure(application_failure(
+                "callback target is missing",
+                true,
+            ))),
+        };
+        let _turn = attempt.turn().await;
+        let (Some(outcome), Some(engine)) = (outcome, self.engine.upgrade()) else {
+            tracing::debug!(?key, "callback delivery engine has stopped");
+            return Ok(());
+        };
+        match engine
+            .apply_side_effect_outcome(key, DELIVER_CALLBACK_TASK_ID, id, outcome)
+            .await?
+        {
+            OutcomeApplied::Applied(_) => {}
+            OutcomeApplied::NotHeld | OutcomeApplied::ExecutionMissing => {
+                tracing::debug!(?key, task_id = ?id, "callback attempt is no longer held")
+            }
+        }
+        Ok(())
+    }
+
+    /// The activity and its callback once the attempt may begin, or `None` if it may
+    /// not begin now or is no longer due.
+    async fn ready(
+        &self,
+        key: &ExecutionKey,
+        wanted: &DeliverCallback,
+        attempt: &mut CallbackAttempt,
+    ) -> anyhow::Result<Option<(ActivityState, ActivityCallback)>> {
+        let Some((state, callback)) = attempt.read(self.scheduled(key, wanted)).await? else {
+            return Ok(None);
+        };
+        let address = match &callback.target {
+            Some(activity_callback::Target::Nexus(target)) if self.holds(target) => {
+                return Ok(None);
+            }
+            Some(activity_callback::Target::Nexus(target)) => target.url.clone(),
+            Some(activity_callback::Target::Internal(_)) | None => INTERNAL_ADDRESS.to_owned(),
+        };
+        // The state holds the activity's result, which is too much to keep for all that
+        // wait. By the end of a wait it may be old too.
+        let mut read = Some((state, callback));
+        if !attempt.place(&address, || read = None).await {
+            return Ok(None);
+        }
+        match read {
+            Some(read) => Ok(Some(read)),
+            None => attempt.read(self.scheduled(key, wanted)).await,
+        }
+    }
+
+    /// The activity and the callback that `wanted` names, if that attempt is due.
+    async fn scheduled(
+        &self,
+        key: &ExecutionKey,
+        wanted: &DeliverCallback,
+    ) -> anyhow::Result<Option<(ActivityState, ActivityCallback)>> {
+        let Some(engine) = self.engine.upgrade() else {
+            tracing::debug!(?key, "callback delivery engine has stopped");
+            return Ok(None);
+        };
+        let snapshot = match engine.read_component(key).await {
+            Ok(snapshot) => snapshot,
+            Err(ChasmError::ExecutionNotFound) => {
+                tracing::debug!(?key, "callback activity is gone");
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let state = ActivityState::decode(
+            snapshot
+                .data
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("activity root has no data"))?,
+        )?;
+        let callback = state.callbacks.iter().find(|callback| {
+            callback.id == wanted.callback_id
+                && callback.state() == CallbackState::Scheduled
+                && callback.attempt == wanted.stamp
+        });
+        Ok(callback.cloned().map(|callback| (state, callback)))
+    }
+
+    /// Ask the receiver, for [`LONGEST_DELIVERY`] at most, and tell `attempt` how it
+    /// answered.
     async fn nexus_delivery(
         &self,
         key: &ExecutionKey,
-        state: &ActivityState,
-        target: &tokeira_chasm_activity::NexusTarget,
+        state: ActivityState,
+        target: &NexusTarget,
+        attempt: &mut CallbackAttempt,
     ) -> anyhow::Result<CompletionDeliveryOutcome> {
+        // Retries preserve the original schedule time
+        // (chasm/lib/activity/activity.go:532-543 @ v1.32.0).
+        let time = |nanos| time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(nanos));
+        let start_time = Some(time(state.scheduled_time_nanos)?);
+        let close_time = Some(time(state.close_time_nanos)?);
+        let upgrade_unfinished = self
+            .own
+            .as_ref()
+            .is_some_and(|(callbacks, _)| callbacks.upgrade_unfinished());
+        let completion = activity_completion(&state, &target.url, upgrade_unfinished)?;
+        // Up to 500 attempts wait for their receivers at once. Each keeps what it sends,
+        // not the activity's input and heartbeat details as well.
+        drop(state);
         let mut links = Vec::new();
         match self.namespaces.get_by_id(&key.namespace_id).await? {
             Some(namespace) if !namespace.is_deleted() => {
@@ -143,21 +334,56 @@ impl DeliverCallbackExecutor {
         }
         // The completion identifies the activity itself. Registration links
         // describe the callback and do not belong on the caller's start event.
-        // Retries preserve the original schedule time
-        // (chasm/lib/activity/activity.go:532-543 @ v1.32.0).
-        let start = time::OffsetDateTime::from_unix_timestamp_nanos(i128::from(
-            state.scheduled_time_nanos,
-        ))?;
-        invoke_nexus_callback_with_start_time(
-            self.client.as_ref(),
-            &self.config,
-            &target.url,
-            &target.header.clone().into_iter().collect(),
-            activity_completion(state)?,
-            &links,
-            Some(start),
+        let context = CompletionContext {
+            header: &target.header,
+            links: &links,
+            start_time,
+            close_time,
+        };
+        let delivery = tokio::time::timeout(
+            LONGEST_DELIVERY,
+            invoke_nexus_callback(
+                self.client.as_ref(),
+                &self.config,
+                &target.url,
+                completion,
+                &context,
+            ),
         )
         .await
+        .unwrap_or_else(|_| Err(anyhow::anyhow!("callback delivery timed out")));
+        // Only what may do better later speaks against the address
+        // (chasm/lib/callback/invocable_outbound.go:31-36 @ v1.32.0).
+        attempt.answered(matches!(
+            delivery,
+            Err(_) | Ok(CompletionDeliveryOutcome::RetryableError { .. })
+        ));
+        delivery
+    }
+
+    /// What `delivery` means for the callback, or `None` if the engine is gone.
+    fn nexus_outcome(
+        &self,
+        key: &ExecutionKey,
+        callback: &ActivityCallback,
+        delivery: anyhow::Result<CompletionDeliveryOutcome>,
+    ) -> Option<TaskOutcome> {
+        let detail = match delivery {
+            Ok(CompletionDeliveryOutcome::Delivered) => {
+                return Some(TaskOutcome::Completed {
+                    payload: Vec::new(),
+                });
+            }
+            Ok(CompletionDeliveryOutcome::NonRetryableError { detail }) => {
+                return Some(non_retryable_delivery_failure(application_failure(
+                    &detail, true,
+                )));
+            }
+            Ok(CompletionDeliveryOutcome::RetryableError { detail }) => detail,
+            Err(error) => format!("nexus completion delivery error: {error}"),
+        };
+        let engine = self.engine.upgrade()?;
+        Some(self.retry_failure(&engine, key, callback, &detail))
     }
 
     async fn internal_delivery(
@@ -202,8 +428,10 @@ impl DeliverCallbackExecutor {
             // (chasm/lib/callback/invocable_internal.go:105-131 @ v1.32.0).
             Err(
                 error @ (ChasmError::RetriesExhausted { .. }
+                | ChasmError::StoreConflict(_)
                 | ChasmError::StoreUnavailable(_)
-                | ChasmError::StoreAtCapacity),
+                | ChasmError::StoreAtCapacity
+                | ChasmError::Unavailable(_)),
             ) => self.retry_failure(engine, key, callback, &error.to_string()),
             Err(error) => {
                 non_retryable_delivery_failure(application_failure(&error.to_string(), true))
@@ -222,7 +450,13 @@ fn callback_seed(key: &ExecutionKey, callback_id: &str) -> u64 {
     seed.finish()
 }
 
-fn activity_completion(state: &ActivityState) -> anyhow::Result<NexusCompletion> {
+/// How the activity ended, for the callback address `url`.
+/// See [`completion_failure_body`] for `upgrade_unfinished`.
+fn activity_completion(
+    state: &ActivityState,
+    url: &str,
+    upgrade_unfinished: bool,
+) -> anyhow::Result<NexusCompletion> {
     if state.status() == ActivityStatus::Completed {
         // Nexus activity completion carries only the first result payload
         // (`chasm/lib/activity/activity.go:549–556 @ v1.32.0`); the workflow
@@ -272,20 +506,12 @@ fn activity_completion(state: &ActivityState) -> anyhow::Result<NexusCompletion>
             },
         ));
     }
-    let body = NexusCompletionFailureBody {
-        message: if canceled {
-            "operation canceled"
-        } else {
-            "operation failed"
-        }
-        .into(),
-        failure: failure_to_payload(&failure),
-    }
-    .encode();
+    let failure = failure_to_payload(&failure);
+    let body = |message| completion_failure_body(message, &failure, url, upgrade_unfinished);
     Ok(if canceled {
-        NexusCompletion::Canceled(body)
+        NexusCompletion::Canceled(body("operation canceled"))
     } else {
-        NexusCompletion::Failed(body)
+        NexusCompletion::Failed(body("operation failed"))
     })
 }
 
@@ -296,70 +522,17 @@ impl SideEffectExecutor for DeliverCallbackExecutor {
     }
 
     async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> anyhow::Result<()> {
-        let Some(engine) = self.engine.upgrade() else {
-            tracing::debug!(?key, "callback delivery engine has stopped");
-            return Ok(());
-        };
-        let delivery = DeliverCallback::decode(&task.payload)?;
-        let snapshot = match engine.read_component(key).await {
-            Ok(snapshot) => snapshot,
-            Err(ChasmError::ExecutionNotFound) => {
-                tracing::debug!(?key, "callback activity is gone");
-                return Ok(());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let state = ActivityState::decode(
-            snapshot
-                .data
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("activity root has no data"))?,
-        )?;
-        let Some(callback) = state.callbacks.iter().find(|callback| {
-            callback.id == delivery.callback_id
-                && callback.state() == CallbackState::Scheduled
-                && callback.attempt == delivery.stamp
-        }) else {
-            return Ok(());
-        };
-        let outcome = match &callback.target {
-            Some(activity_callback::Target::Nexus(target)) => {
-                match self.nexus_delivery(key, &state, target).await {
-                    Ok(CompletionDeliveryOutcome::Delivered) => TaskOutcome::Completed {
-                        payload: Vec::new(),
-                    },
-                    Ok(CompletionDeliveryOutcome::NonRetryableError { detail }) => {
-                        non_retryable_delivery_failure(application_failure(&detail, true))
-                    }
-                    Ok(CompletionDeliveryOutcome::RetryableError { detail }) => {
-                        self.retry_failure(&engine, key, callback, &detail)
-                    }
-                    Err(error) => self.retry_failure(
-                        &engine,
-                        key,
-                        callback,
-                        &format!("nexus completion delivery error: {error}"),
-                    ),
+        let wanted = DeliverCallback::decode(&task.payload)?;
+        let (callbacks, id) = (self.clone(), task.id);
+        self.sender.hand_over(key, id, |attempt| {
+            let key = key.clone();
+            async move {
+                if let Err(error) = callbacks.deliver(&key, id, &wanted, attempt).await {
+                    tracing::warn!(?error, ?key, task_id = ?id,
+                        "callback attempt failed; the committed task remains pending");
                 }
             }
-            Some(activity_callback::Target::Internal(target)) => {
-                let result = self.internal_delivery(&engine, target, &state).await;
-                self.internal_outcome(&engine, key, callback, result)
-            }
-            None => non_retryable_delivery_failure(application_failure(
-                "callback target is missing",
-                true,
-            )),
-        };
-        match engine
-            .apply_side_effect_outcome(key, DELIVER_CALLBACK_TASK_ID, task.id, outcome)
-            .await?
-        {
-            OutcomeApplied::Applied(_) => {}
-            OutcomeApplied::NotHeld | OutcomeApplied::ExecutionMissing => {
-                tracing::debug!(?key, task_id = ?task.id, "callback attempt is no longer held")
-            }
-        }
+        });
         Ok(())
     }
 }
@@ -694,6 +867,8 @@ impl SideEffectExecutor for StartActivityExecutor {
                 &self.config,
                 self.max_id_length,
                 None,
+                // The strictest answer fits: this start asks for no delay.
+                tokeira_storage::SharedForms::Previous,
                 StartActivity {
                     links: Vec::new(),
                     attach_links: false,

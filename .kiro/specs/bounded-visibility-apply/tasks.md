@@ -7,7 +7,7 @@ First, show the defect with live tests that fail on the current code. Then:
 - write each image's cells at its version and flip the run's row to it;
 - clean up below the version, and match queries to it;
 - read values once;
-- copy the old index during offline visibility maintenance;
+- copy the old index, which only the releases from 0.7.0 to 0.9.1 do;
 - align the specs and documentation, and prove it all on an ephemeral cluster.
 
 ## Tasks
@@ -50,7 +50,10 @@ First, show the defect with live tests that fail on the current code. Then:
 - [x] 5. Read the component hydration and the used-versions seed from the value table at the row's version
   - _Requirements: 2.5, 2.7_
 
-- [x] 6. The copy
+- [x] 6. The copy, which later releases don't have
+  - The two records below are about the code up to 0.9.1 and about a command that was never released. `online-upgrades`
+    retires both: its task 9.1 removes the copy, and its group 7 restores Text values and ordered words while nodes
+    serve.
   - [x] 6.1 Add the copy: the progress row read `FOR UPDATE`, pages of runs from the stored position, each run's old
     rows at its version and one value per attribute, at most 2,500 rows a transaction with the position written in it,
     completion, and conflicted transactions run again
@@ -80,7 +83,8 @@ First, show the defect with live tests that fail on the current code. Then:
   - **Property 2: A query matches one image**
   - **Property 3: Cleanup never touches the current image**
   - **Property 4: Values read as before**
-  - **Property 5: The copy keeps every answer**
+  - **Property 5: What the copy left is completed, and nothing is invented** (its test is that of Property 14 of
+    `online-upgrades`)
   - **Validates: Requirements 2.1-2.7**
 
 - [x] 8. Write the unit tests listed in the design
@@ -93,10 +97,8 @@ First, show the defect with live tests that fail on the current code. Then:
   - _Requirements: 2.1-2.7_
 
 - [x] 11. Document the visibility upgrade.
-  - DONE. The operations page and release notes describe stopped writers, the review
-    digest, restoration of Text values and startup admission.
-  - DONE. The operations page explains the two key samples and how embedded hosts
-    review and apply a plan.
+  - DONE. The operations page describes the background pass, its status, each reason why a run
+    can't be restored, and the repair of single runs, from an embedded host too.
   - _Requirements: 2.1, 2.6_
 
 - [x] 12. Checkpoint:

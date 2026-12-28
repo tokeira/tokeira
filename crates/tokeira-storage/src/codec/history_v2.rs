@@ -1,9 +1,14 @@
-//! TKHB and TKH2 share the original three-field event. Postcard cannot
-//! distinguish an appended field from the start of the next event.
+//! The three-field event of TKHB and TKH2, as 0.9.1 reads it. Postcard cannot
+//! distinguish an appended field from the start of the next event, so a field
+//! that the live event gained is skipped here and stands behind the batch
+//! (`history_details`).
+//!
 //! Snapshot 8 embeds this layout twice, in history and the transition audit.
-//! Keep both independent of changes to the live event envelope.
+//! Keep both independent of changes to the live event.
 
-use serde::{Deserialize, Serialize, Serializer};
+#[cfg(test)]
+use serde::Serializer;
+use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
     AdmittedUpdateRequest, CompletionCallback, ContinueAsNewInitiator,
@@ -19,15 +24,19 @@ use tokeira_types::{
     SearchAttributes, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
 };
 
-/// Borrow the original fields so the common write path never clones payloads.
+/// The events in this layout, with whatever is new in their kinds, as builds
+/// between 0.9.1 and this release wrote them.
+#[cfg(test)]
 pub(super) struct Batch<'a>(pub(super) &'a [HistoryEvent]);
 
+#[cfg(test)]
 impl Serialize for Batch<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.iter().map(EventRef::from))
+        serializer.collect_seq(self.0.iter().map(|event| EventRef::new(event, &event.kind)))
     }
 }
 
+/// Borrow the original fields so the common write path never clones payloads.
 #[derive(Serialize)]
 pub(super) struct EventRef<'a> {
     event_id: i64,
@@ -36,12 +45,13 @@ pub(super) struct EventRef<'a> {
     kind: &'a HistoryEventKind,
 }
 
-impl<'a> From<&'a HistoryEvent> for EventRef<'a> {
-    fn from(event: &'a HistoryEvent) -> Self {
+impl<'a> EventRef<'a> {
+    /// The event with `kind` in the place of its own.
+    pub(super) fn new(event: &HistoryEvent, kind: &'a HistoryEventKind) -> Self {
         Self {
             event_id: event.event_id,
             happened_at: event.happened_at,
-            kind: &event.kind,
+            kind,
         }
     }
 }
@@ -57,7 +67,7 @@ pub(crate) struct Event {
 
 impl From<HistoryEvent> for Event {
     fn from(event: HistoryEvent) -> Self {
-        debug_assert!(!super::requires_v3(&event));
+        debug_assert!(!super::exceeds_snapshot_v8(&event));
         Self {
             event_id: event.event_id,
             happened_at: event.happened_at,
@@ -78,9 +88,32 @@ impl From<Event> for HistoryEvent {
     }
 }
 
-pub(super) fn decode(bytes: &[u8]) -> anyhow::Result<Vec<HistoryEvent>> {
-    let events: Vec<Event> = super::decode(bytes)?;
-    Ok(events.into_iter().map(Into::into).collect())
+/// What a batch holds.
+pub(super) struct Decoded<'a> {
+    pub(super) events: Vec<HistoryEvent>,
+    /// The bytes of each event.
+    pub(super) stored: Vec<&'a [u8]>,
+    /// The bytes after the last event.
+    pub(super) extension: &'a [u8],
+}
+
+pub(super) fn decode(bytes: &[u8]) -> postcard::Result<Decoded<'_>> {
+    let (count, mut extension) = postcard::take_from_bytes::<usize>(bytes)?;
+    // The count can be wrong, so it reserves nothing. An event takes at least
+    // one byte, which ends the loop.
+    let mut events = Vec::new();
+    let mut stored = Vec::new();
+    for _ in 0..count {
+        let (event, after) = postcard::take_from_bytes::<Event>(extension)?;
+        events.push(event.into());
+        stored.push(&extension[..extension.len() - after.len()]);
+        extension = after;
+    }
+    Ok(Decoded {
+        events,
+        stored,
+        extension,
+    })
 }
 
 // Remote derive checks the frozen field names against the kernel at compile
@@ -104,7 +137,10 @@ enum Kind {
         #[serde(default)]
         initiator: Option<ContinueAsNewInitiator>,
         attempt: u32,
+        // 0.9.1 would take a limit of zero for one that has passed.
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_execution_timeout: Option<Duration>,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_run_timeout: Option<Duration>,
         workflow_task_timeout: Duration,
         parent_workflow_id: Option<WorkflowId>,
@@ -334,7 +370,9 @@ enum Kind {
         header: Option<Headers>,
         memo: Memo,
         search_attributes: SearchAttributes,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_execution_timeout: Option<Duration>,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_run_timeout: Option<Duration>,
         workflow_task_timeout: Duration,
         retry_policy: Option<RetryPolicy>,
@@ -572,7 +610,9 @@ enum Kind {
         input: Payloads,
         memo: Memo,
         search_attributes: SearchAttributes,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_execution_timeout: Option<Duration>,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_run_timeout: Option<Duration>,
         workflow_task_timeout: Duration,
         retry_policy: Option<RetryPolicy>,
@@ -618,7 +658,9 @@ enum Kind {
         retry_policy: Option<RetryPolicy>,
         initiator: Option<ContinueAsNewInitiator>,
         attempt: u32,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_execution_timeout: Option<Duration>,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_run_timeout: Option<Duration>,
         workflow_task_timeout: Duration,
         parent_workflow_id: Option<WorkflowId>,
@@ -667,7 +709,9 @@ enum Kind {
         header: Option<Headers>,
         memo: Memo,
         search_attributes: SearchAttributes,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_execution_timeout: Option<Duration>,
+        #[serde(serialize_with = "super::zero_limits::serialize")]
         workflow_run_timeout: Option<Duration>,
         workflow_task_timeout: Duration,
         retry_policy: Option<RetryPolicy>,
@@ -746,7 +790,9 @@ enum Kind {
     WorkflowUpdateCallbacksAttached {
         workflow_update_options: Vec<tokeira_kernel::WorkflowUpdateOptionsUpdate>,
     },
-    // Only TKH3 can carry the handler's cancellation failure.
+    // The four kinds above are read here and never written: builds between
+    // 0.9.1 and this release stored them. The ones below were never stored in
+    // this layout. The writer puts an older kind in the place of either.
     #[serde(skip)]
     NexusOperationCanceledWithFailure {
         operation_id: String,
@@ -798,8 +844,7 @@ enum Kind {
     },
     // Every tag from NexusOperationCanceledWithFailure on is skipped in this
     // frozen layout. Serde numbers later variants differently on read and
-    // write across that gap. Only starts with a recorded deadline need this
-    // tag and TKH3. An unlimited start uses the V2 tag before the gap.
+    // write across that gap, so no kind after it can ever have a tag here.
     #[serde(skip)]
     WorkflowExecutionStartedV3 {
         inherited_build_id: Option<tokeira_types::BuildId>,

@@ -179,7 +179,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "<unset>",
         false,
         None,
-        "Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused."
+        "On a served DSQL store, unset or automatic prepares missing migrations. validate_only refuses to start if any are missing. Create empty stores with tkr schema setup."
     ),
     field!(
         "infrastructure.placement.controller_endpoint",
@@ -195,7 +195,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "5000",
         false,
         None,
-        "Node membership heartbeat interval."
+        "Time between a node's heartbeats to its placement controller; above 5000 it acts as 5000."
     ),
     field!(
         "infrastructure.placement.reconnect_base_delay_ms",
@@ -531,7 +531,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "4096",
         false,
         Some("nexus-admin"),
-        "Maximum external Nexus URL length."
+        "Maximum external Nexus URL length in bytes, at most 983,040."
     ),
     field!(
         "policy.nexus_endpoint_limits.description_max_size",
@@ -539,7 +539,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "20000",
         false,
         Some("nexus-admin"),
-        "Maximum encoded Nexus endpoint description size."
+        "Maximum encoded Nexus endpoint description size in bytes, at most 983,040."
     ),
     field!(
         "policy.nexus_endpoint_limits.task_queue_max_length",
@@ -547,7 +547,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "1000",
         false,
         Some("nexus-admin"),
-        "Maximum Nexus worker task-queue name length."
+        "Maximum Nexus worker task-queue name length in bytes, at most 983,040."
     ),
     field!(
         "policy.nexus_endpoint_limits.list_default_page_size",
@@ -862,6 +862,20 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "Start admission that follows load: `on` refuses new-run starts while the engine is \
          overloaded, `shadow` only reports the limit it would apply, `off` reads no load signals."
     ),
+    field!(
+        "runtime.successor",
+        TokeiraNative,
+        "false",
+        false,
+        None,
+        "Wait without a limit for the process that holds the store, and take over as soon as it \
+         has stopped. Without it a start beside another process gives up after 80 seconds. It may \
+         stay set: a process that finds nobody starts as usual. But a second process that was \
+         started by mistake then waits too, and takes over when the first one stops, which \
+         upgrades the store if the second is newer. Only on DSQL and without \
+         infrastructure.placement.controller_endpoint. Remove the section before you go back to a \
+         release before 1.32, which refuses it."
+    ),
 ];
 
 #[cfg(test)]
@@ -1018,6 +1032,9 @@ disable_stickiness = false
 freeze_projection = false
 cap_poll_admission = 100
 start_admission = "on"
+
+[runtime]
+successor = false
 "#;
 
 #[cfg(test)]

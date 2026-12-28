@@ -10,6 +10,7 @@ use super::*;
 use crate::{
     ActivityRepairCursor, ActivityRepairPage, ActivityRepairPhase,
     activity_dispatch::{activity_repair_continuation, activity_repair_fits},
+    codec::RunDecodeError,
 };
 
 /// Compare the observed incarnation as well as its raw identity/home. DSQL OCC
@@ -66,10 +67,12 @@ impl DsqlRunRepository {
         .fetch_optional(&mut *tx)
         .await?;
         let matches = if let Some((stored_home, first, parts)) = hot {
-            anyhow::ensure!(
-                Self::shard_id_from_uuid(stored_home)? == home,
-                "activity start observation home mismatch"
-            );
+            // As for a repair: every commit writes the home of the run's workflow.
+            RunDecodeError::unless(
+                stored_home == Self::shard_id_to_uuid(home),
+                observed.run_key,
+                "it is in another shard than its workflow",
+            )?;
             let bytes =
                 super::run_value_parts::join_state(&mut tx, observed.run_key, first, parts).await?;
             let current = codec::decode_workflow_state(observed.run_key, &bytes)?;
@@ -114,25 +117,21 @@ impl DsqlRunRepository {
         let mut record = None;
         let state = if let Some((stored_home, seq, first, parts, kinds, kinds_seq)) = hot {
             record = super::derived_record::read_record(seq, kinds, kinds_seq);
-            anyhow::ensure!(
-                Self::shard_id_from_uuid(stored_home)? == home,
-                "activity repair stored home mismatch for {run:?}"
-            );
+            // What the row and its state say of the run agrees after every commit. Where
+            // it doesn't, no repeat helps, and only this run may be given up.
+            RunDecodeError::unless(
+                stored_home == Self::shard_id_to_uuid(home),
+                run,
+                "it is in another shard than its activities",
+            )?;
             let bytes = super::run_value_parts::join_state(&mut tx, run, first, parts).await?;
             let state = codec::decode_workflow_state(run, &bytes)?;
-            let actual = tokeira_types::execution_home_bundle(
-                state.namespace_id.0.as_bytes(),
-                state.workflow_id.0.as_bytes(),
-                self.shard_count,
-            );
-            anyhow::ensure!(
-                state.run_key == run && actual == home,
-                "activity repair authoritative home mismatch for {run:?}"
-            );
-            anyhow::ensure!(
-                state.transition_seq.0 == u64::try_from(seq)?,
-                "activity repair state sequence mismatch for {run:?}"
-            );
+            self.check_repaired_state(&state, home)?;
+            RunDecodeError::unless(
+                u64::try_from(seq).is_ok_and(|seq| seq == state.transition_seq.0),
+                run,
+                "its state is of another transition",
+            )?;
             Some(state)
         } else {
             None
@@ -190,21 +189,25 @@ impl DsqlRunRepository {
             if let Some(row) = physical {
                 let raw_run: Uuid = row.try_get("run_key")?;
                 let raw_id: String = row.try_get("activity_id")?;
-                anyhow::ensure!(
+                RunDecodeError::unless(
                     raw_run == run.0 && key == crate::activity_dispatch_key(run, &raw_id),
-                    "activity repair slot disagrees with raw identity for {run:?}"
-                );
+                    run,
+                    "an activity's row is under the key of another",
+                )?;
                 if let Some(desired) = wanted.get(&key) {
-                    anyhow::ensure!(
+                    RunDecodeError::unless(
                         desired.incarnation.activity_id == raw_id,
-                        "activity repair slot hash collision for {run:?}"
-                    );
+                        run,
+                        "two activities have the same key",
+                    )?;
                 }
                 if state.is_none() {
-                    anyhow::ensure!(
-                        Self::shard_id_from_uuid(row.try_get("shard_id")?)? == home,
-                        "orphan activity repair home mismatch for {run:?}"
-                    );
+                    let stored_home: Uuid = row.try_get("shard_id")?;
+                    RunDecodeError::unless(
+                        stored_home == Self::shard_id_to_uuid(home),
+                        run,
+                        "an activity without a run is in another shard",
+                    )?;
                 }
             }
             let desired = wanted.get(&key);

@@ -6,6 +6,8 @@ use anyhow::Result;
 use tokeira_storage::{ControlRepository, GenerationAdvanceResult};
 use tokeira_types::GenerationCounter;
 
+use crate::service::store_call;
+
 /// Thin controller wrapper around the storage-level CAS surface.
 #[derive(Clone)]
 pub struct GenerationManager {
@@ -27,11 +29,13 @@ impl GenerationManager {
         &self,
         expected: GenerationCounter,
     ) -> Result<GenerationAdvanceResult> {
-        self.control_repo.advance_generation(expected).await
+        // A late CAS and the next attempt cannot both advance the same
+        // generation. The next pass reads the winning value afresh.
+        store_call(self.control_repo.advance_generation(expected)).await
     }
 
     pub async fn current_generation(&self) -> Result<GenerationCounter> {
-        self.control_repo.current_generation().await
+        store_call(self.control_repo.current_generation()).await
     }
 }
 

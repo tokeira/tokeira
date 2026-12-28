@@ -165,7 +165,7 @@ unchanged. Measured outcomes remain in the table even when they pass.
 `TestTaskQueueStats_Pri_Suite` public `DescribeTaskQueue` statistics belong to
 `v132-batch-operations-and-workers`. Its cache-lifetime method and seven scenario
 groups that force internal forwarding or asynchronous matching receive exact
-registry exclusions, listed in the [addendum](#http-synchronization-and-scope-addendum-2026-09-15).
+registry exclusions, listed in the [addendum](#http-synchronization-and-scope-addendum--2026-09-15).
 The default `NoTaskForwardNoPollForwardAllowSyncSuite` scenario, the non-root
 request validation, and the empty-queue statistics case remain active. These use
 public setup and assertions; the deployment helpers in this file use frontend RPCs,

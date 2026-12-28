@@ -1,0 +1,5 @@
+kind: fixed
+body: A damaged row of a workflow's outgoing signal, child start, cancellation or Nexus call no longer stops those of all other workflows on its shard.
+time: 2026-12-26T21:01:50+00:00
+custom:
+    Slice: c2a9a6f5-a740-4d52-b810-0fb63977df81

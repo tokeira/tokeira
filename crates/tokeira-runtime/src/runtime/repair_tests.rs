@@ -6,27 +6,13 @@ mod discovery_scheduler_tests;
 use super::*;
 use async_trait::async_trait;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokeira_kernel::*;
-use tokeira_storage::*;
+use tokeira_storage::{dsql::TestConnections, *};
 use tokeira_types::*;
 use tokio::sync::oneshot;
-
-#[derive(Clone, Debug, Default)]
-struct PlacementLogCapture(Arc<Mutex<Vec<u8>>>);
-
-impl std::io::Write for PlacementLogCapture {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Point {
@@ -35,6 +21,7 @@ pub(crate) enum Point {
     TimerPage,
     Load,
     Loaded,
+    Lookup,
     StatsLoad,
     Candidates,
     Repair,
@@ -43,9 +30,13 @@ pub(crate) enum Point {
     ActivityRepairFinished,
     ActivityHome,
     ActivityHomeFinished,
+    BulkWrites,
     Commit,
     Committed,
+    Delete,
     Prepared,
+    /// After a publication, also one that found a conflict.
+    Published,
     ActivityObservation,
 }
 
@@ -77,6 +68,7 @@ pub(crate) struct Repo {
     pub(crate) sticky_gate: Mutex<Option<Arc<StickyPageGate>>>,
     pub(crate) observed_loads: Mutex<Option<Vec<RunKey>>>,
     pub(crate) fail_run_load: Mutex<Option<RunKey>>,
+    pub(crate) fail_outbound_reads: AtomicBool,
     pub(crate) outbound_reads: Mutex<Vec<OutboundRead>>,
     pub(crate) timer_reads: Mutex<Vec<ShardId>>,
     pub(crate) timer_fixture: Mutex<Option<BTreeMap<ShardId, Vec<DueTimer>>>>,
@@ -84,7 +76,8 @@ pub(crate) struct Repo {
     pub(crate) outbound_read: tokio::sync::Notify,
     pub(crate) history_reads: AtomicUsize,
     pub(crate) fail: Mutex<Option<Point>>,
-    conflicts: AtomicUsize,
+    /// How many of the next workflow repairs end in a conflict.
+    pub(super) conflicts: AtomicUsize,
     repair_attempts: AtomicUsize,
     repair_fences: Mutex<Vec<WriteFence>>,
     pub(super) loads: AtomicUsize,
@@ -98,11 +91,28 @@ pub(crate) struct Repo {
     pub(super) dedupe_lookups: AtomicUsize,
     legacy_delivery_calls: AtomicUsize,
     discovery_gate: Mutex<Option<Arc<discovery_scheduler_tests::Gate>>>,
-    preparation_retries: AtomicUsize,
-    preparation_attempts: AtomicUsize,
     pause: Mutex<Option<Pause>>,
     slow: Mutex<Option<(Point, std::time::Duration)>>,
     dispatch_fixture: Mutex<Option<BTreeMap<RunKey, WorkflowDispatchRow>>>,
+    /// The node's connections, if its repairs wait for them, and how long each
+    /// repair keeps one.
+    connections: Option<(TestConnections, std::time::Duration)>,
+    /// The longest that a repair has waited for its connection.
+    pub(super) longest_wait: Mutex<std::time::Duration>,
+    /// How long, on tokio's clock, each page of waiting tasks and each run's load
+    /// takes.
+    pub(super) reads_take: Mutex<std::time::Duration>,
+    /// How long, on tokio's clock, each start's commit takes.
+    pub(super) commits_take: Mutex<std::time::Duration>,
+    /// How much longer each start's commit takes than the one before it, over 256 of
+    /// them, so that starts which begin together end one by one.
+    pub(super) commits_apart: Mutex<std::time::Duration>,
+    commits_timed: AtomicUsize,
+    /// The queue of each page of waiting tasks that was read.
+    pub(super) dispatch_pages: Mutex<Vec<TaskQueueName>>,
+    /// When each run was first asked for. For a run that no node was told of, that is
+    /// when discovery came to its task.
+    pub(super) first_loads: Mutex<HashMap<RunKey, tokio::time::Instant>>,
 }
 
 /// Take one from `count`, unless it is zero.
@@ -118,6 +128,43 @@ impl Repo {
             inner,
             ..Self::default()
         }
+    }
+
+    /// `inner`, behind `connections`. Each repair takes one of them for `hold`.
+    pub(super) fn behind(
+        inner: InMemoryStore,
+        connections: TestConnections,
+        hold: std::time::Duration,
+    ) -> Self {
+        Self {
+            connections: Some((connections, hold)),
+            ..Self::with_inner(inner)
+        }
+    }
+
+    pub(super) fn connections(&self) -> &TestConnections {
+        let (connections, _) = self.connections.as_ref().expect("a store behind some");
+        connections
+    }
+
+    /// A connection for one repair, if this store has any, after the time that
+    /// the repair's statements take on it.
+    async fn repair_connection(&self) -> Result<Option<impl Sized>> {
+        let Some((connections, hold)) = &self.connections else {
+            return Ok(None);
+        };
+        let asked = tokio::time::Instant::now();
+        let permit = connections
+            .admission()
+            .acquire(DbClass::Maintenance, None)
+            .await?;
+        let waited = asked.elapsed();
+        {
+            let mut longest = self.longest_wait.lock().unwrap();
+            *longest = waited.max(*longest);
+        }
+        tokio::time::sleep(*hold).await;
+        Ok(Some(permit))
     }
 
     async fn discovery_query(
@@ -146,6 +193,14 @@ impl Repo {
     /// test can model a slow storage call without a gate.
     pub(super) fn slow(&self, point: Point, by: std::time::Duration) {
         *self.slow.lock().unwrap() = Some((point, by));
+    }
+
+    /// Let the time pass that a storage call takes, if the test has given it any.
+    async fn take(time: &Mutex<std::time::Duration>) {
+        let takes = *time.lock().unwrap();
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
     }
 
     async fn hit(&self, point: Point) -> Result<()> {
@@ -202,6 +257,10 @@ impl Repo {
 }
 
 fn runtime(repo: Arc<Repo>) -> Arc<TokeiraRuntime<Repo>> {
+    runtime_of(repo, 1)
+}
+
+pub(super) fn runtime_of(repo: Arc<Repo>, shard_count: u32) -> Arc<TokeiraRuntime<Repo>> {
     Arc::new(TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         repo,
         1,
@@ -216,7 +275,7 @@ fn runtime(repo: Arc<Repo>) -> Arc<TokeiraRuntime<Repo>> {
         NexusEndpointRegistry::default(),
         Arc::new(NoopNexusHttpClient),
         NexusCompletionDeps::default(),
-        1,
+        shard_count,
         "repair-test".into(),
         "127.0.0.1:0".into(),
         false,
@@ -410,6 +469,38 @@ proptest::proptest! {
 }
 
 #[tokio::test]
+async fn a_damaged_run_does_not_keep_its_shard_from_serving() {
+    let repo = Arc::new(Repo::default());
+    let damaged = seed(&repo).await.run_key;
+    let good = seed(&repo).await;
+    repo.inner.replace_state_blob(damaged, Vec::new()).await;
+    let runtime = runtime(repo.clone());
+    runtime
+        .recover_self_assigned_shard(ShardId(0), ShardEpoch::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(runtime.active_shards(), vec![ShardId(0)]);
+    let signal = || {
+        Command::Signal(SignalRequest {
+            signal_name: "still serving".into(),
+            input: Payloads::default(),
+            header: None,
+            links: vec![],
+            request: RequestContext::unattributed(good.started_at),
+            now: good.started_at,
+        })
+    };
+    let error = runtime.submit(damaged, signal()).await.unwrap_err();
+    assert!(codec::is_undecodable(&error), "{error:?}");
+    runtime.submit(good.run_key, signal()).await.unwrap();
+    let LoadedRun::Existing(updated) = repo.inner.load_run(good.run_key).await.unwrap() else {
+        panic!("missing healthy run")
+    };
+    assert!(updated.transition_seq > good.transition_seq);
+    stop(&runtime).await;
+}
+
+#[tokio::test]
 async fn failures_in_either_walk_remain_non_serving_and_restart_from_head() {
     for point in [Point::Candidates, Point::Repair, Point::Home] {
         let repo = Arc::new(Repo::default());
@@ -594,6 +685,10 @@ async fn acquisition_drains_an_admitted_lane_commit_before_reading_repair_pages(
 
 #[async_trait]
 impl RunRepository for Repo {
+    fn commit_concurrency_ceiling(&self) -> Option<usize> {
+        self.inner.commit_concurrency_ceiling()
+    }
+
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,
@@ -658,6 +753,7 @@ impl RunRepository for Repo {
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<tokeira_storage::PublicationResult> {
         let result = self.inner.publish_prepared_run(token, fence).await?;
+        self.hit(Point::Published).await?;
         if self.lose_publication_reply.swap(false, Ordering::SeqCst) {
             anyhow::bail!("lost publication reply");
         }
@@ -693,6 +789,10 @@ impl RunRepository for Repo {
                 limit,
             });
         self.outbound_read.notify_one();
+        anyhow::ensure!(
+            !self.fail_outbound_reads.load(Ordering::SeqCst),
+            "injected page read failure"
+        );
         self.inner
             .read_operation_page(home, kind, bound, after, limit)
             .await
@@ -728,6 +828,7 @@ impl RunRepository for Repo {
         run: tokeira_types::RunKey,
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<()> {
+        let _connection = self.repair_connection().await?;
         self.inner.reconcile_outbound_run(home, run, fence).await
     }
     async fn expand_close_batch(
@@ -788,50 +889,6 @@ impl RunRepository for Repo {
     fn recovery_is_empty(&self) -> bool {
         self.inner.recovery_is_empty()
     }
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> anyhow::Result<()> {
-        self.inner.ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> anyhow::Result<tokeira_storage::outbound_upgrade::OutboundUpgradeStatus> {
-        self.inner.outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<tokeira_types::RunKey>,
-    ) -> anyhow::Result<Option<tokeira_kernel::WorkflowState>> {
-        self.inner.read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeProgress>,
-        next: tokeira_storage::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
-    }
-    async fn prepare_placement_page(&self) -> Result<PlacementPage> {
-        self.preparation_attempts.fetch_add(1, Ordering::SeqCst);
-        if self
-            .preparation_retries
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
-            .is_ok()
-        {
-            return Ok(PlacementPage::Retry {
-                cause: "injected placement connection failure".into(),
-            });
-        }
-        self.inner.prepare_placement_page().await
-    }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
         self.resolutions.fetch_add(1, Ordering::SeqCst);
@@ -852,6 +909,7 @@ impl RunRepository for Repo {
         workflow_id: &WorkflowId,
         run_id: Option<RunId>,
     ) -> Result<Option<tokeira_storage::RunLookup>> {
+        self.hit(Point::Lookup).await?;
         self.inner
             .lookup_run(namespace_id, workflow_id, run_id)
             .await
@@ -870,14 +928,28 @@ impl RunRepository for Repo {
             anyhow::bail!("injected run hydration failure");
         }
         self.hit(Point::Load).await?;
+        self.first_loads
+            .lock()
+            .unwrap()
+            .entry(run_key)
+            .or_insert_with(tokio::time::Instant::now);
+        Self::take(&self.reads_take).await;
         let result = self.inner.load_run(run_key).await?;
         self.hit(Point::Loaded).await?;
         Ok(result)
     }
 
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
+    }
+
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
         self.stats_loads.fetch_add(1, Ordering::SeqCst);
         self.hit(Point::StatsLoad).await?;
+        Self::take(&self.reads_take).await;
         self.inner.load_run_with_stats(run_key).await
     }
 
@@ -998,6 +1070,12 @@ impl RunRepository for Repo {
         fence: WriteFence,
     ) -> Result<CommitResult> {
         self.hit(Point::Commit).await?;
+        Self::take(&self.commits_take).await;
+        let nth = u32::try_from(self.commits_timed.fetch_add(1, Ordering::SeqCst) % 256).unwrap();
+        let longer = *self.commits_apart.lock().unwrap() * nth;
+        if !longer.is_zero() {
+            tokio::time::sleep(longer).await;
+        }
         if one_left(&self.commits_to_refuse) {
             return Ok(CommitResult::Conflict {
                 reason: "injected conflict".into(),
@@ -1028,6 +1106,7 @@ impl RunRepository for Repo {
         request: DeleteRunRequest,
         fence: WriteFence,
     ) -> Result<DeleteRunResult> {
+        self.hit(Point::Delete).await?;
         self.inner
             .delete_run_for_bundle(run_key, execution_home_bundle, request, fence)
             .await
@@ -1066,6 +1145,7 @@ impl RunRepository for Repo {
         after: Option<RunKey>,
         limit: usize,
     ) -> Result<Vec<tokeira_storage::RunBulkWrite>> {
+        self.hit(Point::BulkWrites).await?;
         self.inner
             .list_run_bulk_writes(shard_id, after, limit)
             .await
@@ -1101,6 +1181,7 @@ impl RunRepository for Repo {
         after: Option<tokeira_storage::ActivityRepairCursor>,
         fence: WriteFence,
     ) -> Result<tokeira_storage::ActivityRepairPage> {
+        let _connection = self.repair_connection().await?;
         self.hit(Point::ActivityRepair).await?;
         let page = self
             .inner
@@ -1117,6 +1198,7 @@ impl RunRepository for Repo {
         fence: WriteFence,
     ) -> Result<()> {
         self.repair_fences.lock().unwrap().push(fence.clone());
+        let _connection = self.repair_connection().await?;
         self.hit(Point::Repair).await?;
         self.inner
             .reconcile_workflow_dispatch_run(home, run_key, fence)
@@ -1197,6 +1279,11 @@ impl RunRepository for Repo {
         let _guard = self
             .discovery_query(TaskKind::Workflow, &range.queue_name)
             .await;
+        self.dispatch_pages
+            .lock()
+            .unwrap()
+            .push(range.queue_name.clone());
+        Self::take(&self.reads_take).await;
         self.inner
             .list_workflow_dispatch_page(range, after, limit)
             .await
@@ -1835,84 +1922,10 @@ async fn execution_home_lookup_reuses_the_lane_load_for_cold_and_hot_commands() 
 }
 
 #[tokio::test]
-async fn restored_store_requires_preparation_before_any_runtime_construction() {
-    let store = InMemoryStore::default();
-    let restored =
-        Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap());
-    assert!(!restored.placement_ready());
-    let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        TokeiraRuntime::new(
-            restored.clone(),
-            1,
-            LaneConfig::default(),
-            TimerScannerConfig::default(),
-            WorkflowTimeoutScannerConfig::default(),
-        )
-    }));
-    assert!(
-        refused.is_err(),
-        "the assertion is before spawning or seeding any runtime work"
-    );
-    prepare_execution_placement(restored.as_ref())
-        .await
-        .unwrap();
-    let runtime = TokeiraRuntime::new(
-        restored,
-        1,
-        LaneConfig::default(),
-        TimerScannerConfig::default(),
-        WorkflowTimeoutScannerConfig::default(),
-    );
-    runtime.runtime_shutdown.begin_shutdown();
-    runtime
-        .runtime_shutdown
-        .wait(std::time::Instant::now() + std::time::Duration::from_secs(10))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
-async fn placement_preparation_retries_without_restart_and_backoff_is_cancellable() {
-    let repo = Repo::default();
-    let output = PlacementLogCapture::default();
-    let writer = output.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || writer.clone())
-        .without_time()
-        .with_ansi(false)
-        .finish();
-    let dispatch = tracing::Dispatch::new(subscriber);
-    let _guard = tracing::dispatcher::set_default(&dispatch);
-    repo.preparation_retries.store(9, Ordering::SeqCst);
-    assert!(prepare_execution_placement(&repo).await.unwrap().complete());
-    assert_eq!(repo.preparation_attempts.load(Ordering::SeqCst), 10);
-    let log = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
-    let retries: Vec<_> = log.lines().filter(|line| line.contains(" WARN ")).collect();
-    assert_eq!(retries.len(), 9);
-    for (index, line) in retries.iter().enumerate() {
-        assert!(line.contains(&format!("attempt={}", index + 1)));
-        assert!(line.contains("cause=\"injected placement connection failure\""));
-    }
-
-    repo.preparation_retries.store(100, Ordering::SeqCst);
-    let mut waiting = Box::pin(prepare_execution_placement(&repo));
-    assert!(
-        std::future::poll_fn(|cx| std::task::Poll::Ready(
-            std::future::Future::poll(waiting.as_mut(), cx).is_pending()
-        ))
-        .await
-    );
-    assert_eq!(repo.preparation_attempts.load(Ordering::SeqCst), 11);
-    drop(waiting);
-    assert_eq!(repo.preparation_retries.load(Ordering::SeqCst), 99);
-}
-
-#[tokio::test]
 async fn seeded_default_constructor_repairs_missing_and_stale_rows_before_activation() {
     let original = Repo::default();
     let state = seed(&original).await;
     let restored = InMemoryStore::from_snapshot(&original.inner.snapshot().await.unwrap()).unwrap();
-    prepare_execution_placement(&restored).await.unwrap();
     let mut stale = derive_workflow_dispatch(&state, ShardId(0)).unwrap();
     stale.incarnation.run_key = RunKey::new();
     let orphan = stale.incarnation.run_key;
@@ -2340,4 +2353,43 @@ impl StickyPageGate {
         let _ = waiting.await;
         guard
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn thirty_twenty_second_pages_can_take_ten_minutes_to_recover() {
+    let state = seed(&Repo::default()).await;
+    let template = derive_workflow_dispatch(&state, ShardId(0)).unwrap();
+    let rows = (0..(29 * 64 + 1))
+        .map(|_| {
+            let mut row = template.clone();
+            row.incarnation.run_key = RunKey::new();
+            (row.incarnation.run_key, row)
+        })
+        .collect();
+    let repo = Arc::new(Repo {
+        dispatch_fixture: Mutex::new(Some(rows)),
+        ..Default::default()
+    });
+    let runtime = runtime(repo.clone());
+    let mut sweep = Box::pin(runtime.recover_self_assigned_shard(ShardId(0), ShardEpoch::ZERO));
+    let mut page = repo.pause(Point::Home);
+    let began = tokio::time::Instant::now();
+    for n in 0..30 {
+        let (reading, answer) = page;
+        tokio::select! {
+            result = &mut sweep => panic!("sweep ended before page {n}: {result:?}"),
+            read = reading => read.unwrap(),
+        }
+        tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(sweep.as_mut().poll(cx).is_pending()))
+                .await
+        );
+        page = repo.pause(Point::Home);
+        answer.send(()).unwrap();
+    }
+    sweep.await.unwrap();
+    assert_eq!(began.elapsed(), std::time::Duration::from_secs(600));
+    assert_eq!(runtime.active_shards(), [ShardId(0)]);
+    stop(&runtime).await;
 }

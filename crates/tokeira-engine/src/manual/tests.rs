@@ -1,6 +1,8 @@
 //! Direct service tests for explicit progress, stack isolation and teardown.
 
 mod child_ids;
+mod run_ids;
+mod workflow_retry;
 
 use super::*;
 use prost::Message;

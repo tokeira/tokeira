@@ -6,7 +6,7 @@ use anyhow::Result;
 use sqlx::error::{DatabaseError, ErrorKind};
 
 use super::super::StoreFault;
-use crate::{CommitResult, DeleteRunResult, PairCommitResult, PlacementPage};
+use crate::{CommitResult, DeleteRunResult, PairCommitResult};
 
 // SQLx does not expose construction of PgDatabaseError. Repository callers inspect the
 // DatabaseError SQLSTATE, not the concrete driver type; keep that exact surface.
@@ -70,8 +70,9 @@ pub(super) fn activity_start_observation(fault: StoreFault) -> Result<bool> {
 }
 
 pub(super) fn commit(fault: StoreFault, reason: &str) -> Result<CommitResult> {
-    // dsql/run_repository/commit.rs:126–133,235–253 and successor.rs:106–120
-    // normalize 40001 but leave transport failures in the error chain.
+    // dsql/run_repository/mod.rs::conflict_of and successor.rs:106–120 turn a
+    // 40001 of any statement into a conflict but leave transport failures in the
+    // error chain.
     if fault == StoreFault::SerializationConflict {
         Ok(CommitResult::Conflict {
             reason: reason.into(),
@@ -93,7 +94,7 @@ pub(super) fn pair(fault: StoreFault) -> Result<PairCommitResult> {
 }
 
 pub(super) fn delete(fault: StoreFault) -> Result<DeleteRunResult> {
-    // dsql/run_repository/delete.rs:192–200 only normalizes the commit conflict.
+    // dsql/run_repository/mod.rs::conflict_of, as for a commit.
     if fault == StoreFault::SerializationConflict {
         Ok(DeleteRunResult::Conflict {
             reason: "DSQL serialization conflict".into(),
@@ -101,14 +102,6 @@ pub(super) fn delete(fault: StoreFault) -> Result<DeleteRunResult> {
     } else {
         raw(fault)
     }
-}
-
-pub(super) fn placement(fault: StoreFault) -> Result<PlacementPage> {
-    // dsql/run_repository/placement.rs:126–163 turns both 40001 and I/O failures
-    // into a retry page, including a page whose commit reply was lost.
-    Ok(PlacementPage::Retry {
-        cause: format!("{:#}", error(fault)),
-    })
 }
 
 pub(super) fn lease<T>(fault: StoreFault, operation: &str) -> Result<T> {

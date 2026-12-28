@@ -5,11 +5,14 @@
 use sqlx::{Row, postgres::PgRow};
 use tokeira_types::{LogicalTaskSeq, WorkerIdentity};
 
-use super::*;
-use crate::workflow_dispatch::{
-    WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition,
-    WorkflowDispatchRouting, WorkflowDispatchRow, WorkflowTaskIncarnation,
-    derive_workflow_dispatch,
+use super::{unreadable_rows::Scan, *};
+use crate::{
+    codec::RunDecodeError,
+    workflow_dispatch::{
+        WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition,
+        WorkflowDispatchRouting, WorkflowDispatchRow, WorkflowTaskIncarnation,
+        derive_workflow_dispatch,
+    },
 };
 
 pub(super) const SELECT_ROW: &str = "SELECT run_key, shard_id, queue_namespace, queue_name,
@@ -134,6 +137,20 @@ pub(super) fn decode(row: PgRow) -> Result<WorkflowDispatchRow> {
     Ok(result)
 }
 
+const TASKS: Scan<WorkflowDispatchPosition, WorkflowDispatchRow> = Scan {
+    name: "waiting workflow tasks",
+    row: "workflow_dispatch row",
+    run_column: "run_key",
+    place: |row| {
+        Ok(WorkflowDispatchPosition {
+            priority_key: row.try_get("priority_key")?,
+            scheduled_at: row.try_get("scheduled_at")?,
+            run_key: RunKey(row.try_get("run_key")?),
+        })
+    },
+    decode,
+};
+
 impl DsqlRunRepository {
     pub(super) async fn do_list_sticky_workflow_dispatch(
         &self,
@@ -145,19 +162,29 @@ impl DsqlRunRepository {
         let mut permit = self.director.acquire(DbClass::Read).await?;
         // The key page and payload join are one statement, so they already share
         // a snapshot without an explicit transaction or a queued rollback on error.
-        let candidates = query
-            .build()
-            .fetch_all(permit.connection()?)
-            .await?
-            .into_iter()
-            .map(decode)
-            .collect::<Result<Vec<_>>>()?;
+        let rows = query.build().fetch_all(permit.connection()?).await?;
+        let last = rows.last().map(TASKS.place).transpose()?;
         Ok(crate::StickyWorkflowDispatchPage {
-            last_examined: candidates.last().map(|row| row.incarnation.run_key),
-            exhausted: candidates.len()
-                < limit.get().min(crate::STICKY_WORKFLOW_PAGE_LIMIT) as usize,
-            candidates,
+            last_examined: last.map(|place| place.run_key),
+            exhausted: rows.len() < limit.get().min(crate::STICKY_WORKFLOW_PAGE_LIMIT) as usize,
+            candidates: self.readable_rows(&TASKS, rows)?,
         })
+    }
+
+    /// Fail as for a damaged run unless the state is of a workflow of `home`, whose take
+    /// repairs it. A repair writes rows of `home` for what the state says.
+    ///
+    /// The shard count can't be the reason, which would make every run look so: a node
+    /// that is configured with another one than the store's refuses to start
+    /// (`StoreUpgradeRefusal::ShardCount`).
+    pub(super) fn check_repaired_state(&self, state: &WorkflowState, home: ShardId) -> Result<()> {
+        let own = tokeira_types::execution_home_bundle(
+            state.namespace_id.0.as_bytes(),
+            state.workflow_id.0.as_bytes(),
+            self.shard_count,
+        );
+        let defect = "its state belongs to another shard";
+        RunDecodeError::unless(own == home, state.run_key, defect)
     }
 
     pub(super) async fn do_reconcile_workflow_dispatch_run(
@@ -184,20 +211,14 @@ impl DsqlRunRepository {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some((stored_home, seq, first, parts, kinds, kinds_seq)) = hot {
-            anyhow::ensure!(
-                Self::shard_id_from_uuid(stored_home)? == home,
-                "workflow dispatch repair home mismatch for {run_key:?}"
-            );
+            RunDecodeError::unless(
+                stored_home == Self::shard_id_to_uuid(home),
+                run_key,
+                "it is in another shard than its workflow task",
+            )?;
             let bytes = super::run_value_parts::join_state(&mut tx, run_key, first, parts).await?;
             let state = codec::decode_workflow_state(run_key, &bytes)?;
-            anyhow::ensure!(
-                tokeira_types::execution_home_bundle(
-                    state.namespace_id.0.as_bytes(),
-                    state.workflow_id.0.as_bytes(),
-                    self.shard_count,
-                ) == home,
-                "workflow dispatch authoritative placement mismatch for {run_key:?}"
-            );
+            self.check_repaired_state(&state, home)?;
             // The local acquisition gate excludes same-owner authoritative
             // writers; the transaction fence excludes a replacement owner.
             let record = super::derived_record::read_record(seq, kinds, kinds_seq);
@@ -221,12 +242,11 @@ impl DsqlRunRepository {
                     .bind(run_key.0)
                     .fetch_optional(&mut *tx)
                     .await?;
-            if let Some(stored_home) = stored_home {
-                anyhow::ensure!(
-                    Self::shard_id_from_uuid(stored_home)? == home,
-                    "orphan dispatch repair home mismatch for {run_key:?}"
-                );
-            }
+            RunDecodeError::unless(
+                stored_home.is_none_or(|stored| stored == Self::shard_id_to_uuid(home)),
+                run_key,
+                "a workflow task without a run is in another shard",
+            )?;
             sqlx::query("DELETE FROM workflow_dispatch WHERE run_key=$1")
                 .bind(run_key.0)
                 .execute(&mut *tx)
@@ -242,21 +262,19 @@ impl DsqlRunRepository {
         after: Option<WorkflowDispatchPosition>,
         limit: std::num::NonZeroU32,
     ) -> Result<WorkflowDispatchPage> {
-        let mut query = queue_page_query(range, after, limit);
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        let mut tx = permit.begin().await?;
-        let candidates = query
-            .build()
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(decode)
-            .collect::<Result<Vec<_>>>()?;
-        tx.commit().await?;
+        // DescribeTaskQueue reads this page as well as discovery, and a refused
+        // page would leave its tasks out of the answer's backlog.
+        let rows: Vec<PgRow> = repeat_read!(self.director, |permit| {
+            let mut query = queue_page_query(range, after, limit);
+            let mut tx = permit.begin().await?;
+            let rows = query.build().fetch_all(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(rows)
+        })?;
         Ok(WorkflowDispatchPage {
-            last_examined: candidates.last().map(WorkflowDispatchRow::position),
-            exhausted: candidates.len() < limit.get() as usize,
-            candidates,
+            last_examined: rows.last().map(TASKS.place).transpose()?,
+            exhausted: rows.len() < limit.get() as usize,
+            candidates: self.readable_rows(&TASKS, rows)?,
         })
     }
 
@@ -266,18 +284,20 @@ impl DsqlRunRepository {
         after: Option<RunKey>,
         limit: std::num::NonZeroU32,
     ) -> Result<Vec<RunKey>> {
-        let sql = home_page_sql(after.is_some());
-        let mut query = sqlx::query_scalar::<_, Uuid>(sql)
-            .bind(Self::shard_id_to_uuid(home))
-            .bind(i64::from(limit.get()));
-        if let Some(after) = after {
-            query = query.bind(after.0);
-        }
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        let mut tx = permit.begin().await?;
-        let keys = query.fetch_all(&mut *tx).await?;
-        tx.commit().await?;
-        Ok(keys.into_iter().map(RunKey).collect())
+        // DescribeTaskQueue reads the sticky backlog from these pages.
+        repeat_read!(self.director, |permit| {
+            let sql = home_page_sql(after.is_some());
+            let mut query = sqlx::query_scalar::<_, Uuid>(sql)
+                .bind(Self::shard_id_to_uuid(home))
+                .bind(i64::from(limit.get()));
+            if let Some(after) = after {
+                query = query.bind(after.0);
+            }
+            let mut tx = permit.begin().await?;
+            let keys = query.fetch_all(&mut *tx).await?;
+            tx.commit().await?;
+            Ok(keys.into_iter().map(RunKey).collect())
+        })
     }
 }
 

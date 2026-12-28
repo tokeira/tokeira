@@ -1034,7 +1034,9 @@ mod live {
     async fn dsql_batch_operation_contract() -> Result<()> {
         let url = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL")?;
         let pool = PgPool::connect(&url).await?;
-        MigrationRunner::embedded().apply(&pool).await?;
+        MigrationRunner::embedded()
+            .apply(&pool, DsqlPoolConfig::default().shard_count)
+            .await?;
         let store = DsqlStore::from_database_url_for_tests(
             &url,
             DsqlPoolConfig {

@@ -1,0 +1,5 @@
+kind: fixed
+body: Child workflows, signals and cancellations between workflows, and results to parents no longer wait up to 3.5 seconds each on a quiet server with many shards.
+time: 2026-12-28T11:58:00+00:00
+custom:
+    Slice: 5134432b-f654-4222-8c9a-b6556876063f

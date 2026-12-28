@@ -323,7 +323,8 @@ impl BatchOperationRepository for InMemoryStore {
     ) -> Result<RecordWrite<StoredBatchOperation>> {
         // As `renew_bundle` waits: a stalled renewal is judged when it gets
         // through, not when it was sent.
-        self.renewal_stall
+        self.lease_faults
+            .renewals_stalled
             .subscribe()
             .wait_for(|stalled| !*stalled)
             .await

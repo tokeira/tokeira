@@ -93,8 +93,8 @@ fn list_page(size: usize, token: Option<&str>, sort: SortOrder) -> Result<PageBo
         cursor.check_order(sort)?;
     }
     Ok(PageBounds {
-        // The workflow edge supplies a positive size. Scan, archived lists
-        // and direct callers can still pass zero (service/frontend/workflow_handler.go:2736-2739 @ v1.32.0).
+        // The workflow edge supplies a positive size. Scans and direct callers
+        // can still pass zero (service/frontend/workflow_handler.go:2736-2739 @ v1.32.0).
         limit: size.clamp(1, crate::types::MAX_PAGE_SIZE),
         after,
     })

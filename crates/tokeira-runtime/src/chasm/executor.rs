@@ -21,6 +21,9 @@ pub trait SideEffectExecutor: Send + Sync {
     fn task_type_id(&self) -> u32;
 
     /// Perform the effect, retaining its durable identity as the idempotence key.
+    ///
+    /// The commit that staged the task waits for this, and so do the timer pass and
+    /// the outbox scan. An effect that can take long has to go on in the background.
     async fn execute(&self, key: &ExecutionKey, task: &ScheduledTask) -> anyhow::Result<()>;
 }
 

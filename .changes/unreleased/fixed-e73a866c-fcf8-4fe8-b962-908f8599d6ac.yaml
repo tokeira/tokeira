@@ -1,0 +1,5 @@
+kind: fixed
+body: A standalone activity that fails or times out keeps its full failure when a 0.9.1 node answers for it or writes it during an upgrade.
+time: 2026-12-22T22:42:00+00:00
+custom:
+    Slice: e73a866c-fcf8-4fe8-b962-908f8599d6ac

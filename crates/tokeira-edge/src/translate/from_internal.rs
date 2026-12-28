@@ -74,6 +74,7 @@ pub async fn poll_response(
         scheduled_time: Some(started.scheduled_time),
         started_time: Some(started.started_time),
         payload: WorkflowTaskPayloadDto {
+            query_workflow_type: None,
             run_id: started.run_id,
             workflow_id: started.workflow_id.0,
             run_key: started.run_key,

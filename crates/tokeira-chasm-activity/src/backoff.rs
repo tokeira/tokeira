@@ -34,6 +34,10 @@ pub fn exponential_retry_interval(
     // Saturating conversion: NaN/inf and out-of-range floats clamp to the i64
     // bounds, reproducing the source's `max(0, min(int64(result), MaxInt64))`.
     let interval = if raw.is_nan() {
+        // Go's conversion gives zero or the least integer, by processor, and the source
+        // raises both to zero. For a workflow's activity the maximum then stands in, but
+        // here only a longer interval becomes the maximum, so this retry is due at once
+        // (common/backoff/retry.go:178-209 @ v1.32.0).
         0
     } else if raw >= i64::MAX as f64 {
         i64::MAX
@@ -77,6 +81,22 @@ mod tests {
     #[test]
     fn zero_maximum_means_no_cap() {
         assert_eq!(exponential_retry_interval(SEC, 2.0, 0, 11), 1024 * SEC);
+    }
+
+    // common/backoff/retry.go:178-209 @ v1.32.0
+    #[test]
+    fn a_factor_that_is_not_finite_matches_the_source() {
+        for maximum in [0, 100 * SEC] {
+            for factor in [f64::INFINITY, f64::NAN] {
+                assert_eq!(exponential_retry_interval(SEC, factor, maximum, 1), SEC);
+            }
+            let longest = if maximum == 0 { i64::MAX } else { maximum };
+            for attempt in [2, i32::MAX] {
+                let interval = |factor| exponential_retry_interval(SEC, factor, maximum, attempt);
+                assert_eq!(interval(f64::INFINITY), longest);
+                assert_eq!(interval(f64::NAN), 0);
+            }
+        }
     }
 
     #[test]

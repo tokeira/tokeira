@@ -382,6 +382,7 @@ fn embedded_tasks_and_query_polls_preserve_execution_deadlines() {
         scheduled_time: None,
         started_time: None,
         payload: WorkflowTaskPayloadDto {
+            query_workflow_type: None,
             workflow_id: "wf".into(),
             run_key,
             run_id,

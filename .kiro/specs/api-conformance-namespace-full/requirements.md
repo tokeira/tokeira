@@ -24,8 +24,10 @@ single-cluster product scope.
 - **Deleted-name tombstone:** The temporary renamed namespace record, in state
   `DELETED` with a deletion in progress, used while namespace-owned executions are
   reclaimed.
-- **Reclaim:** Authoritative deletion of every workflow execution owned by a namespace,
-  followed by removal of the namespace record.
+- **Component execution:** A standalone activity, or an execution of another component
+  that isn't a workflow.
+- **Reclaim:** Authoritative deletion of every workflow execution and every component
+  execution owned by a namespace, followed by removal of the namespace record.
 - **Delete delay:** Time between successful execution reclaim and final namespace-record
   removal. An explicit request value takes precedence over the cluster default.
 - **Task-token namespace:** Namespace identity embedded in, or authoritatively resolved
@@ -218,16 +220,19 @@ so that administrative namespaces can be fully reclaimed.
 9. WHILE the deleted-name tombstone exists, THE Namespace Service SHALL return state
    `DELETED` when described by stable namespace ID.
 10. WHEN deletion targets a namespace containing open or closed executions, THE reclaim
-    coordinator SHALL delete every owned execution through the authoritative run-deletion
-    path.
+    coordinator SHALL delete every owned execution, workflow and component alike, through
+    the authoritative deletion path of its kind
+    (`service/worker/deletenamespace/deleteexecutions/activities.go:146-215 @ v1.32.0`).
+    - Example: a namespace holds two workflows, and an activity ID with a closed run and
+      an open one. All four go before the namespace record does.
 11. WHEN reclaim deletes namespace-owned executions, THE reclaim coordinator SHALL leave
     executions in every other namespace unchanged.
 12. WHEN `namespace_delete_delay` is present, THE reclaim coordinator SHALL use that
     explicit duration, including explicit zero.
 13. WHEN `namespace_delete_delay` is absent, THE reclaim coordinator SHALL use the pinned
     v1.31.0 default of zero.
-14. WHEN execution reclaim and the selected delete delay finish, THE Namespace Service
-    SHALL remove the deleted-name tombstone.
+14. WHEN execution reclaim, the selected delete delay and the last reclaim of criterion 26
+    finish, THE Namespace Service SHALL remove the deleted-name tombstone.
 15. WHEN the tombstone has been removed, THE Namespace Service SHALL return
     `NamespaceNotFound` for `DescribeNamespace` by the deleted namespace ID.
 16. WHEN the tombstone has been removed, THE admission layer SHALL return
@@ -243,7 +248,11 @@ so that administrative namespaces can be fully reclaimed.
     with the selected delete delay, replacing any deletion already in progress.
 20. WHEN `DeleteNamespace` is repeated while a reclaim is in progress, THE reclaim
     coordinator SHALL start the reclaim again with the new request's delay, and SHALL
-    compute the removal deadline afresh from that delay.
+    compute the removal deadline afresh from that delay. This SHALL hold for every repeat
+    that succeeds, up to the removal of the tombstone.
+    - Example: a namespace is deleted without a delay. Four seconds later its tombstone is
+      about to go when the deletion is repeated with a delay of an hour, and succeeds. The
+      tombstone stays for that hour.
 21. THE reclaim coordinator SHALL reclaim only namespaces with a deletion in progress, at
     the request and after a restart. A namespace in state `DELETED` with no deletion in
     progress keeps its executions.
@@ -251,6 +260,35 @@ so that administrative namespaces can be fully reclaimed.
     THE Namespace Service SHALL read a record marked deleted as state `DELETED`, and SHALL
     treat it as a deletion in progress only if its name already ends with its deleted
     suffix or it holds a removal deadline. Records are written only in the current form.
+23. WHEN reclaim comes to a component execution, THE reclaim coordinator SHALL delete it
+    at once. It SHALL NOT close an open one first, and SHALL NOT wait for completion
+    callbacks. A callback that hasn't been sent by then is lost
+    (`service/history/api/forcedeleteworkflowexecution/api.go`,
+    `common/dynamicconfig/constants.go:1175 @ v1.32.0`).
+    - Example: an activity has completed, and the receiver of its callback has been down
+      for an hour. Its namespace is deleted. The activity goes, and the receiver never
+      hears of it.
+24. IF a workflow run or a component execution can't be deleted, THEN THE reclaim
+    coordinator SHALL still delete all other component executions, keep the tombstone,
+    and try again: after 2 seconds, and then after twice as long each time, up to a
+    minute.
+25. WHEN the server stops during a reclaim, THE reclaim coordinator SHALL finish the
+    deletion that it is writing and begin no other. Another server, or the next start,
+    SHALL go on with the rest.
+26. WHEN the delete delay is over, and at least 4 seconds have passed since the first
+    reclaim ended, THE reclaim coordinator SHALL reclaim once more, and only then SHALL
+    the tombstone be removed. The other servers read the namespaces every 2 seconds, and
+    until then they accept starts in the deleted one. The other 2 seconds are v1.32.0's
+    (`service/worker/deletenamespace/reclaimresources/workflow.go:160-172 @ v1.32.0`).
+    After a failure, and after a reclaim during which the record has changed, THE reclaim
+    coordinator SHALL begin with a first reclaim again, because the record can now be that
+    of another deletion.
+    - Example: a namespace is deleted without a delay. One second later another server,
+      which hasn't noticed, accepts a workflow and an activity. Both go before the
+      namespace record does.
+    - Example: a server reclaims `default` for a minute. Meanwhile another server finishes
+      the deletion, and `default` is registered and deleted again. The record of the second
+      deletion stays for at least 4 seconds as well, although the first one was equal to it.
 
 ### Requirement 4: Task-Token Namespace Enforcement
 

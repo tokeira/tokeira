@@ -282,16 +282,19 @@ where
         if let Some(repair) = repair {
             repair.validate()?;
         }
-        let page = repo
-            .list_run_bulk_writes(shard_id, after, RECORD_PAGE)
-            .await?;
+        let page = crate::recovery::recovery_read(|| {
+            repo.list_run_bulk_writes(shard_id, after, RECORD_PAGE)
+        })
+        .await?;
         for record in &page {
             if record.phase == BulkWritePhase::Materializing {
                 if let Some(repair) = repair {
                     repair.validate()?;
                 }
-                repo.abandon_materialization(record.run_key, fence.clone())
-                    .await?;
+                crate::recovery::recovery_answer(
+                    repo.abandon_materialization(record.run_key, fence.clone()),
+                )
+                .await?;
             }
             purger.enqueue(record.run_key);
         }

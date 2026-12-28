@@ -30,8 +30,24 @@ baseline is Tokeira commit `689e89a8622d114de1dd80232a22bb63705d50d1`.
 - **Ready:** state whose accumulator is known, including an explicitly empty list.
   Readiness in a loaded copy does not imply that readiness has been persisted.
 - **Durably ready:** the run's stored state carries the accumulator section.
-- **Legacy writer:** a writer that ignores the new section and still derives the
-  accumulator by reading the preceding image.
+- **Older writer:** a 0.9.x node, the only node of another release that writes a store
+  beside this one ([online-upgrades](../online-upgrades/requirements.md)). It keeps the
+  section: it seeds a missing list when it loads a run, and refuses to commit a run
+  without one (`crates/tokeira-storage/src/dsql/run_repository/load.rs`, and
+  `prepare_workflow_projection` in `crates/tokeira-storage/src/api.rs` @ v0.9.1).
+- **Legacy writer:** a release before 0.6.0, which has no section and derives the
+  accumulator by reading the preceding image. None writes beside this release. Its
+  store goes through 0.9.1 first, whose conversion needs every writer stopped. Such a
+  release also can't read a run that 0.9.1 has written or converted: the state has a
+  format version that it refuses (`decode_enveloped` in
+  `crates/tokeira-storage/src/codec.rs` @ v0.5.1).
+- **Converted run:** a run that a legacy writer wrote last and that 0.9.1's outbound
+  recovery has converted since (`tokeirad storage outbound-recovery apply`, the same
+  since 0.7.0). The conversion adds the outbound part and one transition, writes no
+  image and may change nothing else (`validate_write` in
+  `crates/tokeira-storage/src/outbound_upgrade.rs` @ v0.9.1). So the run stays
+  unseeded until its next write, and its latest image is one transition older than its
+  state.
 - **Equivalent successful transitions:** the same accepted transition sequence,
   post-transition workflow fields and history statistics on both derivations.
   Commits newly refused because the state encodes larger are the stated exception.
@@ -197,8 +213,10 @@ is not a readiness test for legacy state.
 2.13 WHEN loading a durably ready run, THE repository SHALL perform no projection
 image lookup for the accumulator, including when its persisted list is empty.
 
-2.14 WHEN an older writer removes the section while writing a new baseline image,
-THE next new-reader load SHALL seed from that image under criteria 2.7-2.12.
+2.14 WHEN a run that an older writer wrote is loaded, THE repository SHALL take the
+list from its state, as for a run that this release wrote. Only a converted run SHALL
+be seeded from its image, under criteria 2.7-2.12, until a successful transition of
+either release writes the section.
 
 2.15 WHILE a loaded seed has not been written in a successful transition, THE system
 SHALL treat it as non-durable for deletion eligibility, including after a no-op or
@@ -226,8 +244,8 @@ unknown-tag skipping; tag 2 remains reserved for separate work.
 the accumulator through its existing per-run state-extension mechanism.
 
 2.20 WHEN an accumulator is durably ready, THE system SHALL preserve it across lane
-eviction, process restart and loss of all applied projection images, provided no
-legacy writer can subsequently rewrite the run.
+eviction, process restart, a write by an older writer and loss of all applied
+projection images. A legacy writer would drop it, and none can write the run again.
 
 2.21 WHEN checking a commit's growth, THE repository SHALL include the accumulator
 section's actual encoded bytes, including its framing, in measured state size.
@@ -281,8 +299,12 @@ projection-passes meets this with its release gate (its criterion 2.13). The
 release that first deletes images carries a migration past the previous release's
 maximum readable version, so a node of any release that checks its schema at
 startup refuses to run against it, and a rollback to such a release is refused the
-same way. Releases before that check refuse nothing, so the release says to upgrade
-with every node stopped.
+same way. A distributed node of a release before 0.6.0 checks nothing, so the release
+says to upgrade with every node stopped.
+
+Beside this release the condition doesn't arise. The older writers are 0.9.x nodes,
+which keep the section and, on DSQL, seed a converted run from the newer of its image
+and its applied value, as this release does.
 
 4.2 WHILE an extant run is not durably ready, THE deleting system SHALL retain its
 latest projection image, or on DSQL the applied visibility row of that image, even
@@ -324,10 +346,12 @@ missing-image behaviour.
   corrupt images, and inconsistent run identity or sequence.
 - Survival tests cover eviction before and after seed persistence, restart and
   in-memory snapshot restore, and continued commits after all applied images have
-  been removed from a durably ready run with legacy writers excluded.
-- An actual legacy-writer cycle ignores the section, performs the old image merge,
-  rewrites without the section, then reloads through the new seeding path. It covers
-  inherited initial versions and reset runs as well as ordinary v1-to-v2 changes.
+  been removed from a durably ready run, by this release and by an older writer.
+- This release and 0.9.1 record completions of one run in turn, 0.9.1 through its own
+  decoder and encoder. After every write the state has the list, the image is complete
+  and a load returns that list. The runs are ordinary ones, runs with an inherited
+  version, reset runs and converted runs. A converted run's past is written by a frozen
+  copy of a legacy writer, and its first load seeds the list from its image.
 - Codec properties cover round trips, an explicitly empty section, absence,
   unrelated known and unknown tags, deterministic ordering, and malformed framing.
 - Growth tests measure the exact encoded section overhead and verify the existing

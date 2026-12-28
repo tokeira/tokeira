@@ -33,6 +33,13 @@ pub fn is_store_outage(_error: &anyhow::Error) -> bool {
     false
 }
 
+/// Whether a cause of `error` leaves the connection it came from unusable
+/// ([`ends_session`]).
+#[cfg(any(feature = "dsql", feature = "test-support"))]
+pub(crate) fn breaks_connection(error: &anyhow::Error) -> bool {
+    sqlx_causes(error).any(ends_session)
+}
+
 /// Whether `error` leaves the connection it came from unusable.
 ///
 /// An IO or TLS error means the stream is gone. A protocol error means sqlx
@@ -41,8 +48,8 @@ pub fn is_store_outage(_error: &anyhow::Error) -> bool {
 /// closes the connection after sending one. Every other database error leaves
 /// the session usable, and sqlx's rollback-on-drop cleans up any transaction.
 #[cfg(any(feature = "dsql", feature = "test-support"))]
-pub(crate) fn breaks_connection(error: &anyhow::Error) -> bool {
-    sqlx_causes(error).any(|error| match error {
+pub(crate) fn ends_session(error: &sqlx::Error) -> bool {
+    match error {
         sqlx::Error::Io(_) | sqlx::Error::Tls(_) | sqlx::Error::Protocol(_) => true,
         sqlx::Error::Database(database) => database
             .try_downcast_ref::<PgDatabaseError>()
@@ -50,7 +57,7 @@ pub(crate) fn breaks_connection(error: &anyhow::Error) -> bool {
                 matches!(database.severity(), PgSeverity::Fatal | PgSeverity::Panic)
             }),
         _ => false,
-    })
+    }
 }
 
 #[cfg(any(feature = "dsql", feature = "test-support"))]

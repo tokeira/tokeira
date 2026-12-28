@@ -155,7 +155,9 @@ async fn cleanup<R: RunRepository + LeaseRepository + 'static>(c: Cluster<R>) {
         .into_iter()
         .filter(|lease| homes.contains(&lease.bundle_id))
     {
-        if let Some(owner) = lease.owner_node_id {
+        if !lease.is_free()
+            && let Some(owner) = lease.owner_node_id
+        {
             let released = c
                 .store
                 .relinquish_bundle(lease.bundle_id, owner, lease.epoch)
@@ -173,7 +175,7 @@ async fn cleanup<R: RunRepository + LeaseRepository + 'static>(c: Cluster<R>) {
         .filter(|lease| homes.contains(&lease.bundle_id))
         .collect();
     assert!(
-        owned.iter().all(|lease| lease.owner_node_id.is_none()),
+        owned.iter().all(|lease| lease.is_free()),
         "cleanup leases: {owned:?}"
     );
     c.stop().await;
@@ -559,11 +561,6 @@ pub(in crate::peer) fn run(suite: Suite) -> Result<()> {
             },
         ))
         .map_err(|_| anyhow::anyhow!("live activity database connection failed"))?;
-    // The operator bootstraps the schema first. Placement preparation must
-    // finish before any case acquires a live lease, even on repeated selections.
-    runtime.block_on(tokeira_storage::prepare_execution_placement(
-        store.run_repository(),
-    ))?;
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
     let mut runner = TestRunner::new(Config {

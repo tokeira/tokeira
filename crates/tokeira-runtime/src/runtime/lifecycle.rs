@@ -18,7 +18,9 @@ use std::{
 };
 
 use tokeira_kernel::deadline_after;
+use tokeira_observability::ChannelTraceContext;
 use tokeira_proto::public::temporal::api::workflow::v1::versioning_override::PinnedOverrideBehavior;
+use tokeira_storage::{ConflictsExhausted, answer::answer_within};
 
 use super::*;
 use crate::{
@@ -28,6 +30,12 @@ use crate::{
     outbound::delivery::{committed_by_attempt, system_request_record},
     signal_limits::{SignalRefusal, run_applied_signal, run_holds_signal_record, signal_record_id},
 };
+
+/// Public resets and failed sticky queries share the same eventless
+/// transition. The latter also carry a lane check for the observed cache.
+pub(super) fn reset_sticky_task_queue(now: OffsetDateTime) -> Command {
+    Command::ResetSticky(tokeira_kernel::ResetStickyRequest { now })
+}
 
 /// Temporal v1.31.0's eager-workflow-start compatibility value is enabled by
 /// default. Keeping it pinned avoids an operator setting changing API behaviour
@@ -65,8 +73,9 @@ fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRe
     let mut terminate_context = request.request.clone();
     // This internal termination has its own stable dedupe identity: reusing an
     // arbitrary client request id could collide with an earlier signal/update
-    // and leave the run open forever. Temporal authors both values in the
-    // history service (`service/history/api/deleteworkflow/api.go @ v1.31.0`).
+    // and leave the run open forever. The reason and identity come from
+    // service/history/api/deleteworkflow/api.go:65-74 and
+    // service/history/consts/const.go:13 @ v1.32.0.
     terminate_context.request_id = tokeira_types::RequestId(format!(
         "delete-workflow-execution:{}",
         terminate_context.request_id.0
@@ -80,6 +89,294 @@ fn workflow_deletion_termination(request: &DeleteWorkflowRequest) -> TerminateRe
         links: Vec::new(),
         request: terminate_context,
         now: request.now,
+    }
+}
+
+/// The lane can commit after shutdown ends the task's wait for its reply.
+/// Each holds a share until it knows its own outcome, so only the last drop
+/// can tell whether a committed termination still needs removal.
+pub(crate) struct DeletionProgress {
+    /// Only W3C data crosses the task boundary. Retaining the caller's span
+    /// would extend its lifetime through removal and possibly the purge.
+    pub(crate) origin: Option<ChannelTraceContext>,
+    namespace_id: NamespaceId,
+    workflow_id: tokeira_types::WorkflowId,
+    run_id: RunId,
+    waiting: BufferedQueryRegistry,
+    needs_removal: AtomicBool,
+}
+
+impl DeletionProgress {
+    /// Only the lane that committed this deletion's termination may call this.
+    /// A competing close still releases its queries to a worker.
+    pub(crate) fn terminated(&self, key: RunKey) {
+        self.needs_removal.store(true, Ordering::Relaxed);
+        self.waiting.clear_run(key, self.run_id);
+    }
+
+    fn removed(&self) {
+        // Removal follows the lane reply. Only the last Arc drop reads the
+        // flag, so it needs no ordering beyond the reply and Arc ownership.
+        self.needs_removal.store(false, Ordering::Relaxed);
+    }
+}
+
+impl Drop for DeletionProgress {
+    fn drop(&mut self) {
+        if *self.needs_removal.get_mut() {
+            // A store error can contain workflow data. A lost write reply
+            // also leaves removal uncertain, so name the exact run to check.
+            tracing::warn!(
+                namespace_id = %self.namespace_id.0,
+                workflow_id = ?self.workflow_id.0,
+                run_id = %self.run_id.0,
+                "Workflow terminated for deletion but removal was not confirmed. If the run still exists, retry deletion with this run ID."
+            );
+        }
+    }
+}
+
+// A detached target can hold the last forwarded batch place. Give each
+// read the same liveness window as shard recovery, excluding the pool wait.
+// Dropping a removal write could strand its purge, so only reads use this.
+async fn deletion_read<T>(read: impl Future<Output = Result<T>>) -> Result<T> {
+    answer_within(crate::recovery::ANSWER_LIMIT, read)
+        .await
+        .ok_or_else(|| {
+            crate::RetryableWorkflowTaskStart("workflow deletion read timed out".into())
+        })?
+}
+
+/// Only the handles needed by a deletion can outlive its caller. Keeping
+/// the runtime itself alive would prevent its drop from signalling shutdown.
+struct RunDeletion<R> {
+    run_key: RunKey,
+    progress: Arc<DeletionProgress>,
+    bundle: ShardId,
+    request: DeleteWorkflowRequest,
+    repo: Arc<R>,
+    shard_owner: Arc<RwLock<ShardOwner>>,
+    runtime_drain: Arc<RuntimeDrain>,
+    lane: LaneHandle,
+    lane_id: usize,
+    max_conflicts: u32,
+    stopping: CancellationToken,
+    purger: crate::purge::RunPurger,
+    workflow_timeout_tracking: WorkflowTimeoutTrackingState,
+    wft_timeout_tracking: WftTimeoutTrackingState,
+    activity_tracking: ActivityTrackingState,
+    nexus_timeout_tracking: NexusTimeoutTrackingState,
+    completion_callback_tracking: CompletionCallbackTrackingState,
+    update_registry: UpdateRegistry,
+    close_attempt_tracking: CloseAttempts,
+    broker: InMemoryBroker,
+    activity_broker: InMemoryActivityBroker,
+    nexus_task_broker: NexusTaskBroker,
+}
+
+enum DeletionStep {
+    Terminate(SubmitReservation, Box<Command>),
+    Remove {
+        deletion: DeleteRunRequest,
+        fence: tokeira_storage::WriteFence,
+        write: Option<crate::serving_gate::WritePermit>,
+    },
+}
+
+impl<R: RunRepository + 'static> RunDeletion<R> {
+    async fn confirm_current(&self) -> Result<()> {
+        let current = self
+            .repo
+            .lookup_run(self.progress.namespace_id, &self.progress.workflow_id, None)
+            .await?
+            .ok_or(WorkflowDeletionNotFound {
+                run_key: self.run_key,
+            })?;
+        if current.current() != self.run_key {
+            return Err(crate::CurrentRunChanged.into());
+        }
+        Ok(())
+    }
+
+    async fn admit(&self, state: &WorkflowState) -> Result<DeletionStep> {
+        let run_key = self.run_key;
+        if state.status.is_open() {
+            let command = Command::Terminate(workflow_deletion_termination(&self.request));
+            super::commit::check_admission(
+                &self.shard_owner,
+                &self.runtime_drain,
+                self.bundle,
+                &command,
+            )?;
+            return Ok(DeletionStep::Terminate(
+                self.lane.reserve(run_key)?,
+                Box::new(command),
+            ));
+        }
+        let fence = {
+            let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
+            let epoch = owner
+                .epoch_of(self.bundle)
+                .ok_or_else(|| NotShardOwner::local(self.bundle, ShardEpoch::ZERO))?;
+            if self.runtime_drain.is_draining() || !owner.is_active(self.bundle) {
+                return Err(NotShardOwner::local(self.bundle, epoch).into());
+            }
+            owner.fence_at(self.bundle, epoch)
+        };
+        // Recovery reconciles the workflow dispatch row that removal deletes.
+        // Each attempt therefore needs a fresh permit as well as its lease fence.
+        let write = crate::serving_gate::admit(&self.shard_owner, self.bundle).await?;
+        Ok(DeletionStep::Remove {
+            deletion: DeleteRunRequest {
+                expected_seq: state.transition_seq,
+                deleted_at: self.request.now,
+            },
+            fence,
+            write,
+        })
+    }
+
+    async fn finish(
+        &self,
+        mut step: DeletionStep,
+        mut require_current: bool,
+    ) -> Result<WorkflowDeletion> {
+        let run_key = self.run_key;
+        let mut conflicts = 0;
+        loop {
+            match step {
+                DeletionStep::Terminate(reservation, command) => {
+                    // The lane owns the write independently of this wait. History
+                    // carries the intent on its close task (service/history/tasks/close_task.go:14-20,
+                    // service/history/transfer_queue_active_task_executor.go:499-506 @ v1.32.0).
+                    // Here a caller's departure cannot interrupt the attempt.
+                    let check = WorkflowCheck::Delete(self.progress.clone());
+                    let started = std::time::Instant::now();
+                    let termination =
+                        reservation.submit_checked(*command, false, Some(check), None);
+                    match self.until_stop(termination).await {
+                        Ok(result) => {
+                            runtime_metrics::record_lane_submit_duration(
+                                self.lane_id,
+                                started.elapsed(),
+                            );
+                            if matches!(result, CommitResult::Applied { .. }) {
+                                self.wft_timeout_tracking.remove(run_key);
+                            }
+                            // A new run may already have taken this workflow ID.
+                            require_current = false;
+                        }
+                        // If a different close won, selection still needs confirmation.
+                        Err(error) if refused_by_closed_run(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                DeletionStep::Remove {
+                    deletion,
+                    fence,
+                    write,
+                } => {
+                    // Only a started removal and its purge handoff must finish
+                    // on shutdown. Dropping the write could strand a tombstone
+                    // without a purge until the next acquisition.
+                    let outcome = self
+                        .repo
+                        .delete_run_for_bundle(run_key, self.bundle, deletion, fence)
+                        .await
+                        .map_err(|error| crate::errors::lease_loss(error, &self.shard_owner));
+                    drop(write);
+                    match outcome? {
+                        DeleteRunResult::Deleted { tombstone } => {
+                            self.progress.removed();
+                            self.purge().await;
+                            self.cleanup().await;
+                            return Ok(WorkflowDeletion { tombstone });
+                        }
+                        DeleteRunResult::NotFound => {
+                            self.progress.removed();
+                            return Err(WorkflowDeletionNotFound { run_key }.into());
+                        }
+                        DeleteRunResult::Conflict { reason } => {
+                            if conflicts >= self.max_conflicts {
+                                return Err(anyhow::Error::new(ConflictsExhausted {
+                                    write: "workflow deletion",
+                                })
+                                .context(format!("delete {run_key:?}: {reason}")));
+                            }
+                            conflicts += 1;
+                            // A conflict cannot change the run already selected.
+                            require_current = false;
+                        }
+                    }
+                }
+            }
+            step = self
+                .until_stop(async {
+                    let LoadedRun::Existing(state) =
+                        deletion_read(self.repo.load_run(run_key)).await?
+                    else {
+                        // A concurrent deletion may have finished first.
+                        self.progress.removed();
+                        return Err(WorkflowDeletionNotFound { run_key }.into());
+                    };
+                    if require_current && !state.status.is_open() {
+                        deletion_read(self.confirm_current()).await?;
+                    }
+                    self.admit(&state).await
+                })
+                .await?;
+        }
+    }
+
+    // A lane reply, reload or permit may never arrive during shutdown. None
+    // owns a removal transaction, so shutdown need not wait for them.
+    async fn until_stop<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => {
+                Err(crate::RetryableWorkflowTaskStart("runtime is shutting down".into()).into())
+            }
+            answer = work => answer,
+        }
+    }
+
+    async fn purge(&self) {
+        let run_key = self.run_key;
+        if !self.request.purge_inline || self.stopping.is_cancelled() {
+            self.purger.enqueue(run_key);
+        } else if let Err(error) = self.repo.purge_run(run_key).await {
+            tracing::warn!(
+                ?error,
+                ?run_key,
+                "a deleted run's purge failed; the purger will finish it"
+            );
+            self.purger.enqueue(run_key);
+        }
+    }
+
+    async fn cleanup(&self) {
+        let run_key = self.run_key;
+        self.workflow_timeout_tracking.remove(run_key);
+        self.wft_timeout_tracking.remove(run_key);
+        self.wft_timeout_tracking.disarm_speculative(run_key);
+        self.activity_tracking.remove_all_for_run(run_key);
+        self.nexus_timeout_tracking.remove_all_for_run(run_key);
+        self.completion_callback_tracking
+            .remove_all_for_run(run_key);
+        self.update_registry.drain_for_run(run_key, false);
+        self.progress
+            .waiting
+            .clear_run(run_key, self.progress.run_id);
+        self.close_attempt_tracking.remove(run_key);
+        // Waiters above need their answer even at shutdown. The queues are
+        // disposable, so a busy broker must not hold up shutdown.
+        self.stopping
+            .run_until_cancelled(async {
+                self.broker.remove_run(run_key).await;
+                self.activity_broker.remove_run(run_key).await;
+                self.nexus_task_broker.remove_run(run_key).await;
+            })
+            .await;
     }
 }
 
@@ -350,9 +647,7 @@ where
                             return Ok(StartWorkflowResult::Started {
                                 run_key: request.run_key,
                                 run_id: request.run_id,
-                                first_execution_run_id: new_state
-                                    .first_execution_run_id
-                                    .unwrap_or(new_state.run_id),
+                                first_execution_run_id: new_state.first_run(),
                                 mutation_metadata: mutation_metadata(&new_state),
                                 eager_workflow_task,
                             });
@@ -405,9 +700,7 @@ where
                             return Ok(StartWorkflowResult::Started {
                                 run_key: request.run_key,
                                 run_id: request.run_id,
-                                first_execution_run_id: new_state
-                                    .first_execution_run_id
-                                    .unwrap_or(new_state.run_id),
+                                first_execution_run_id: new_state.first_run(),
                                 mutation_metadata: mutation_metadata(&new_state),
                                 eager_workflow_task,
                             });
@@ -874,7 +1167,7 @@ where
                         return Ok(MultiOperationResult {
                             run_key,
                             run_id,
-                            first_execution_run_id: state.first_execution_run_id.unwrap_or(run_id),
+                            first_execution_run_id: state.first_run(),
                             started: false,
                             update_already_completed,
                             execution_status,
@@ -1718,13 +2011,8 @@ where
             .resolve_execution(&execution)
             .await?
             .ok_or(crate::KernelRejected(tokeira_kernel::Reject::MissingRun))?;
-        self.submit(
-            run_key,
-            Command::ResetSticky(tokeira_kernel::ResetStickyRequest {
-                now: self.clock.now(),
-            }),
-        )
-        .await
+        self.submit(run_key, reset_sticky_task_queue(self.clock.now()))
+            .await
     }
 
     /// Forcibly terminate a workflow execution.
@@ -1744,12 +2032,11 @@ where
     /// Terminate an open workflow if necessary, then authoritatively delete the
     /// exact run selected by the edge.
     ///
-    /// Temporal v1.31.0 terminates an open target with reason `Delete workflow
-    /// execution`, identity `history-service`, and `deleteAfterTerminate=true`
-    /// before its durable delete task removes visibility/current/mutable/history
-    /// (`service/history/api/deleteworkflow/api.go @ v1.31.0`). Tokeira keeps
-    /// the semantic split: the ordinary kernel transition records termination;
-    /// the repository performs the subsequent operational purge.
+    /// Temporal terminates an open target for deletion before removing the
+    /// execution (service/history/api/deleteworkflow/api.go:49-81,
+    /// service/history/deletemanager/delete_manager.go:184-203 @ v1.32.0).
+    /// The termination commits through the lane so it can clear buffered
+    /// queries even if the caller leaves before the repository purge.
     pub async fn delete_workflow(
         &self,
         run_key: RunKey,
@@ -1761,162 +2048,72 @@ where
     /// Delete the selected run. When the caller resolved an empty run ID,
     /// confirm a closed target is still current before making it unreachable
     /// (service/history/api/deleteworkflow/api.go:25-52 @ v1.32.0).
+    ///
+    /// Cancellation can stop admission. Once the lane can commit a termination
+    /// for deletion, caller departure no longer cancels the attempt. A stop,
+    /// shard move or store failure before removal can leave the run terminated.
+    /// Retry with the same run ID to avoid deleting a successor.
     pub async fn delete_workflow_target(
         &self,
         run_key: RunKey,
         request: DeleteWorkflowRequest,
-        mut require_current: bool,
+        require_current: bool,
     ) -> Result<WorkflowDeletion> {
-        let mut conflicts = 0;
-        loop {
-            let state = match self.repo.load_run(run_key).await? {
-                LoadedRun::Existing(state) => state,
-                LoadedRun::Absent => return Err(WorkflowDeletionNotFound { run_key }.into()),
-            };
-
-            if state.status.is_open() {
-                match self
-                    .submit(
-                        run_key,
-                        Command::Terminate(workflow_deletion_termination(&request)),
-                    )
-                    .await
-                {
-                    Ok(_) => {
-                        // Our termination committed. A subsequent start may
-                        // reuse this ID but must never inherit this deletion.
-                        require_current = false;
-                        continue;
-                    }
-                    Err(error)
-                        if error
-                            .downcast_ref::<crate::lane::KernelRejected>()
-                            .is_some_and(|rejected| {
-                                matches!(rejected.0, tokeira_kernel::Reject::RunClosed(_))
-                            }) =>
-                    {
-                        // Another serialized command closed the run first. A
-                        // fresh load decides whether it is now deletable.
-                        continue;
-                    }
-                    Err(error) => return Err(error),
-                }
-            }
-
-            if require_current {
-                let current = self
-                    .repo
-                    .lookup_run(state.namespace_id, &state.workflow_id, None)
-                    .await?
-                    .map(|run| run.current())
-                    .ok_or(WorkflowDeletionNotFound { run_key })?;
-                if current != run_key {
-                    return Err(crate::CurrentRunChanged.into());
-                }
-                // Selection is final. Even if the tombstone conflicts below,
-                // its retry can only remove this already closed execution.
-                require_current = false;
-            }
-            let (bundle, fence) = {
-                let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
-                let bundle = execution_home_bundle(
-                    state.namespace_id.0.as_bytes(),
-                    state.workflow_id.0.as_bytes(),
-                    owner.shard_count(),
-                );
-                let local_epoch = owner
-                    .epoch_of(bundle)
-                    .ok_or_else(|| NotShardOwner::local(bundle, ShardEpoch::ZERO))?;
-                if self.runtime_drain.is_draining() || !owner.is_active(bundle) {
-                    return Err(NotShardOwner::local(bundle, local_epoch).into());
-                }
-                // The deletion's first transaction is fenced by the home's
-                // lease, as a lane's commit is (`bundle-lease-fence`).
-                (bundle, owner.fence_at(bundle, local_epoch))
-            };
-
-            // The first transaction removes the run's workflow dispatch row,
-            // which a recovery's repair reconciles, so it holds the execution
-            // home's write permit, as a lane's commit does. Waiting for the
-            // permit is still cancellable.
-            let write = crate::serving_gate::admit(&self.shard_owner, bundle).await?;
-            // The first transaction and the purge's handoff run in a task the
-            // caller's cancellation doesn't stop: a caller whose deadline
-            // expires while the first transaction commits can't leave a
-            // committed deletion without its purge (`bounded-bulk-writes`).
-            // DeleteWorkflowExecution returns once the run is unreachable, as
-            // v1.31.0 returns once it has added its delete task
-            // (`service/history/api/deleteworkflow/api.go:86-98 @ v1.31.0`).
-            let repo = self.repo.clone();
-            let purger = self.purger.clone();
-            let shard_owner = self.shard_owner.clone();
-            let purge_inline = request.purge_inline;
-            let deletion = DeleteRunRequest {
-                expected_seq: state.transition_seq,
-                deleted_at: request.now,
-            };
-            let outcome = self
-                .runtime_shutdown
-                .spawn_request(async move {
-                    let outcome = repo
-                        .delete_run_for_bundle(run_key, bundle, deletion, fence)
-                        .await
-                        .map_err(|error| crate::errors::lease_loss(error, &shard_owner));
-                    // The purge writes none of the rows a repair reconciles, so it
-                    // doesn't hold a recovery of the home up.
-                    drop(write);
-                    let outcome = outcome?;
-                    if matches!(outcome, DeleteRunResult::Deleted { .. }) {
-                        if !purge_inline {
-                            purger.enqueue(run_key);
-                        } else if let Err(error) = repo.purge_run(run_key).await {
-                            tracing::warn!(
-                                ?error,
-                                run_key = ?run_key,
-                                "a deleted run's purge failed; the purger will finish it"
-                            );
-                            purger.enqueue(run_key);
-                        }
-                    }
-                    anyhow::Ok(outcome)
-                })
-                .await
-                .map_err(|error| anyhow!("workflow deletion task failed: {error}"))??;
-            match outcome {
-                DeleteRunResult::Deleted { tombstone } => {
-                    self.cleanup_deleted_run(run_key).await;
-                    return Ok(WorkflowDeletion { tombstone });
-                }
-                DeleteRunResult::NotFound => {
-                    return Err(WorkflowDeletionNotFound { run_key }.into());
-                }
-                DeleteRunResult::Conflict { reason } => {
-                    if conflicts >= self.config.max_occ_retries {
-                        return Err(anyhow!(
-                            "workflow deletion OCC retries exhausted for {run_key:?}: {reason}"
-                        ));
-                    }
-                    conflicts += 1;
-                }
-            }
+        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
+            return Err(WorkflowDeletionNotFound { run_key }.into());
+        };
+        let bundle = if state.status.is_open() {
+            self.ready().await?;
+            self.shard_id_for(run_key).await?
+        } else {
+            self.execution_home(&state)
+        };
+        let deletion = RunDeletion {
+            run_key,
+            progress: Arc::new(DeletionProgress {
+                origin: ChannelTraceContext::capture_current(),
+                namespace_id: state.namespace_id,
+                workflow_id: state.workflow_id.clone(),
+                run_id: state.run_id,
+                waiting: self.buffered_queries.clone(),
+                needs_removal: AtomicBool::new(false),
+            }),
+            bundle,
+            request,
+            repo: self.repo.clone(),
+            shard_owner: self.shard_owner.clone(),
+            runtime_drain: self.runtime_drain.clone(),
+            lane: self.pick_lane(run_key).clone(),
+            lane_id: lane_index_for_run_key(run_key, self.lanes.len()),
+            max_conflicts: self.config.max_occ_retries,
+            stopping: self.runtime_shutdown.cancellation_token(),
+            purger: self.purger.clone(),
+            workflow_timeout_tracking: self.workflow_timeout_tracking.clone(),
+            wft_timeout_tracking: self.wft_timeout_tracking.clone(),
+            activity_tracking: self.activity_tracking.clone(),
+            nexus_timeout_tracking: self.nexus_timeout_tracking.clone(),
+            completion_callback_tracking: self.completion_callback_tracking.clone(),
+            update_registry: self.update_registry.clone(),
+            close_attempt_tracking: self.close_attempt_tracking.clone(),
+            broker: self.broker.clone(),
+            activity_broker: self.activity_broker.clone(),
+            nexus_task_broker: self.nexus_task_broker.clone(),
+        };
+        // Before admission neither a queued termination nor a removal can
+        // commit. Dropping this future still cancels a wait for the home.
+        if require_current && !state.status.is_open() {
+            deletion.confirm_current().await?;
         }
-    }
-
-    async fn cleanup_deleted_run(&self, run_key: RunKey) {
-        self.workflow_timeout_tracking.remove(run_key);
-        self.wft_timeout_tracking.remove(run_key);
-        self.wft_timeout_tracking.disarm_speculative(run_key);
-        self.activity_tracking.remove_all_for_run(run_key);
-        self.nexus_timeout_tracking.remove_all_for_run(run_key);
-        self.completion_callback_tracking
-            .remove_all_for_run(run_key);
-        self.update_registry.drain_for_run(run_key, false);
-        self.buffered_queries
-            .fail_run_queries(run_key, "workflow execution was deleted");
-        self.close_attempt_tracking.remove(run_key);
-        self.broker.remove_run(run_key).await;
-        self.activity_broker.remove_run(run_key).await;
-        self.nexus_task_broker.remove_run(run_key).await;
+        let first = deletion.admit(&state).await?;
+        drop(state);
+        let place = crate::batch::BATCH_TARGET_PERMIT.try_with(Arc::clone).ok();
+        self.runtime_shutdown
+            .spawn(async move {
+                let _place = place;
+                deletion.finish(first, require_current).await
+            })
+            .await
+            .map_err(|error| anyhow!("workflow deletion task failed: {error}"))?
     }
 
     /// Apply the selected options under the run fence, so that a priority patch
@@ -2446,9 +2643,7 @@ where
                     return Ok(ConflictResolution::DedupRetried {
                         run_key,
                         run_id: state.run_id,
-                        first_execution_run_id: state
-                            .first_execution_run_id
-                            .unwrap_or(state.run_id),
+                        first_execution_run_id: state.first_run(),
                         execution_status: state.status,
                         started_by_request,
                     });
@@ -2457,18 +2652,14 @@ where
                     WorkflowIdConflictPolicy::Fail => ConflictResolution::Rejected {
                         run_key,
                         run_id: state.run_id,
-                        first_execution_run_id: state
-                            .first_execution_run_id
-                            .unwrap_or(state.run_id),
+                        first_execution_run_id: state.first_run(),
                         start_request_id: start_request_id.clone(),
                         reason: StartRejectReason::ConflictPolicyFail,
                     },
                     WorkflowIdConflictPolicy::UseExisting => ConflictResolution::UseExisting {
                         run_key,
                         run_id: state.run_id,
-                        first_execution_run_id: state
-                            .first_execution_run_id
-                            .unwrap_or(state.run_id),
+                        first_execution_run_id: state.first_run(),
                     },
                     WorkflowIdConflictPolicy::TerminateExisting => {
                         ConflictResolution::TerminateAndStart { run_key }
@@ -2498,7 +2689,7 @@ where
                 return Ok(ConflictResolution::DedupRetried {
                     run_key,
                     run_id: state.run_id,
-                    first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
+                    first_execution_run_id: state.first_run(),
                     execution_status: state.status,
                     started_by_request,
                 });
@@ -2507,14 +2698,14 @@ where
                 WorkflowIdConflictPolicy::Fail => ConflictResolution::Rejected {
                     run_key,
                     run_id: state.run_id,
-                    first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
+                    first_execution_run_id: state.first_run(),
                     start_request_id: start_request_id.clone(),
                     reason: StartRejectReason::ConflictPolicyFail,
                 },
                 WorkflowIdConflictPolicy::UseExisting => ConflictResolution::UseExisting {
                     run_key,
                     run_id: state.run_id,
-                    first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
+                    first_execution_run_id: state.first_run(),
                 },
                 WorkflowIdConflictPolicy::TerminateExisting => {
                     ConflictResolution::TerminateAndStart { run_key }
@@ -2539,7 +2730,7 @@ where
             return Ok(ConflictResolution::DedupRetried {
                 run_key,
                 run_id: state.run_id,
-                first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
+                first_execution_run_id: state.first_run(),
                 execution_status: state.status,
                 started_by_request,
             });
@@ -2565,9 +2756,7 @@ where
                     ConflictResolution::Rejected {
                         run_key,
                         run_id: state.run_id,
-                        first_execution_run_id: state
-                            .first_execution_run_id
-                            .unwrap_or(state.run_id),
+                        first_execution_run_id: state.first_run(),
                         start_request_id: start_request_id.clone(),
                         reason: StartRejectReason::ReuseAllowFailedOnly,
                     }
@@ -2576,7 +2765,7 @@ where
             WorkflowIdReusePolicy::RejectDuplicate => ConflictResolution::Rejected {
                 run_key,
                 run_id: state.run_id,
-                first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
+                first_execution_run_id: state.first_run(),
                 start_request_id: start_request_id.clone(),
                 reason: StartRejectReason::ReuseRejectDuplicate,
             },
@@ -2618,7 +2807,7 @@ pub(crate) fn signaled(state: &tokeira_kernel::WorkflowState) -> SignalWithStart
     SignalWithStartResult::Signaled {
         run_key: state.run_key,
         run_id: state.run_id,
-        first_execution_run_id: state.first_execution_run_id.unwrap_or(state.run_id),
+        first_execution_run_id: state.first_run(),
     }
 }
 
@@ -2940,11 +3129,15 @@ fn patched_retry_policy(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use opentelemetry::trace::TracerProvider as _;
+    use std::{sync::Arc, time::Duration as StdDuration};
     use tokeira_kernel::Kernel;
     use tokeira_storage::WriteFence;
+    use tracing::Instrument;
+    use tracing_subscriber::{fmt::format::FmtSpan, layer::SubscriberExt};
 
     use super::*;
+    use crate::runtime::repair_tests::{Point, Repo};
     use proptest::prelude::*;
     use tokeira_storage::{InMemoryStore, RunRepository};
     use tokeira_types::{
@@ -3207,6 +3400,52 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_deletion_that_loses_every_try_says_that_conflicts_stopped_it() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = deletion_runtime(repo.clone());
+        let start = deletion_start_request();
+        let run_key = start.run_key;
+        let execution = ExecutionRef {
+            namespace_id: start.namespace_id,
+            workflow_id: start.workflow_id.clone(),
+            run_id: Some(start.run_id),
+        };
+        runtime.start_workflow(start).await.unwrap();
+        runtime
+            .terminate_workflow(
+                execution,
+                TerminateRequest {
+                    first_execution_run_id: None,
+                    reason: "operator termination".to_string(),
+                    details: None,
+                    identity: "operator".to_string(),
+                    links: Vec::new(),
+                    request: RequestContext {
+                        request_id: RequestId("terminate-before-delete".to_string()),
+                        caller_identity: Some("operator".to_string()),
+                        principal: None,
+                        received_at: OffsetDateTime::UNIX_EPOCH,
+                    },
+                    now: OffsetDateTime::UNIX_EPOCH + Duration::seconds(1),
+                },
+            )
+            .await
+            .unwrap();
+        repo.inject_conflict(run_key, usize::MAX).await;
+
+        let error = runtime
+            .delete_workflow(run_key, deletion_request("delete-contended"))
+            .await
+            .expect_err("each try meets a conflict");
+
+        assert!(ConflictsExhausted::in_chain(&error), "{error:?}");
+        assert!(matches!(
+            repo.load_run(run_key).await.unwrap(),
+            LoadedRun::Existing(_)
+        ));
+    }
+
     // A deletion returns once its first transaction makes the run unreachable,
     // and the purger removes the rest (`bounded-bulk-writes` criterion 2.6).
     #[tokio::test]
@@ -3237,6 +3476,376 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    async fn leave_deletion_at(
+        point: Point,
+    ) -> (Arc<Repo>, TokeiraRuntime<Repo>, RunKey, oneshot::Sender<()>) {
+        let repo = Arc::new(Repo::default());
+        let runtime = TokeiraRuntime::new(
+            repo.clone(),
+            1,
+            LaneConfig::default(),
+            TimerScannerConfig::default(),
+            WorkflowTimeoutScannerConfig::default(),
+        );
+        let start = deletion_start_request();
+        let key = start.run_key;
+        runtime.start_workflow(start).await.unwrap();
+        let (entered, resume) = repo.pause(point);
+        let request = deletion_request("leaving");
+        tokio::select! {
+            answer = runtime.delete_workflow(key, request) => panic!("{point:?}: {answer:?}"),
+            result = entered => result.unwrap(),
+        }
+        (repo, runtime, key, resume)
+    }
+
+    async fn deletion_survives_departure(point: Point) {
+        let (repo, runtime, key, resume) = leave_deletion_at(point).await;
+        let (removing, finish) = repo.pause(Point::Delete);
+        resume.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), removing)
+            .await
+            .expect("removal follows the termination")
+            .unwrap();
+        let (retried, finish_retry) = repo.pause(Point::Delete);
+        repo.inner.inject_conflict(key, 1).await;
+        finish.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), retried)
+            .await
+            .expect("removal retries even without its caller")
+            .unwrap();
+        finish_retry.send(()).unwrap();
+        let tasks = &runtime.runtime_shutdown;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while !matches!(repo.load_run(key).await.unwrap(), LoadedRun::Absent) {
+            assert!(std::time::Instant::now() < deadline, "still present");
+            tokio::task::yield_now().await;
+        }
+        tasks.begin_shutdown();
+        tasks.wait(deadline).await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workflow_deletion_survives_a_caller_leaving_during_termination() {
+        deletion_survives_departure(Point::Commit).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workflow_deletion_survives_a_caller_leaving_after_termination() {
+        deletion_survives_departure(Point::Committed).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_workflow_deletion_does_not_wait_for_the_lane_reply() {
+        for point in [Point::Commit, Point::Committed] {
+            let (_repo, runtime, _, resume) = leave_deletion_at(point).await;
+            runtime.runtime_shutdown.begin_shutdown();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            runtime.runtime_shutdown.wait(deadline).await.unwrap();
+            resume.send(()).unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_workflow_deletion_does_not_wait_for_a_reload() {
+        let (repo, runtime, _, resume) = leave_deletion_at(Point::Committed).await;
+        let (loading, blocked) = repo.pause(Point::Load);
+        resume.send(()).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), loading)
+            .await
+            .expect("the deletion rechecks the closed run")
+            .unwrap();
+        runtime.runtime_shutdown.begin_shutdown();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        runtime.runtime_shutdown.wait(deadline).await.unwrap();
+        assert!(blocked.is_closed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_forwarded_batch_deletion_keeps_its_place_until_removal_finishes() {
+        let places = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = places.clone().acquire_owned().await.unwrap();
+        let (repo, runtime, key, finish) =
+            crate::scope_batch_target(permit, leave_deletion_at(Point::Delete)).await;
+        tokio::time::advance(StdDuration::from_secs(60)).await;
+        assert_eq!(places.available_permits(), 0);
+        finish.send(()).unwrap();
+        let _next = tokio::time::timeout(std::time::Duration::from_secs(2), places.acquire())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            repo.load_run(key).await.unwrap(),
+            LoadedRun::Absent
+        ));
+        assert!(repo.read_history_to_end(key, 0).await.unwrap().is_empty());
+        drop(runtime);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_deletion_reload_releases_the_batch_place() {
+        let places = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = places.clone().acquire_owned().await.unwrap();
+        let (repo, runtime, key, resume) =
+            crate::scope_batch_target(permit, leave_deletion_at(Point::Committed)).await;
+        let (entered, blocked) = repo.pause(Point::Load);
+        resume.send(()).unwrap();
+        entered.await.unwrap();
+        tokio::time::advance(StdDuration::from_secs(29)).await;
+        assert_eq!(places.available_permits(), 0);
+        let _place = tokio::time::timeout(StdDuration::from_secs(2), places.acquire())
+            .await
+            .expect("silent reload must give up its place")
+            .unwrap();
+        assert!(blocked.is_closed());
+        assert!(matches!(
+            repo.load_run(key).await.unwrap(),
+            LoadedRun::Existing(state) if state.status == ExecutionStatus::Terminated
+        ));
+        runtime
+            .delete_workflow(key, deletion_request("retry"))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_current_run_lookup_after_a_competing_close_ends_deletion() {
+        let repo = Arc::new(Repo::default());
+        let runtime = TokeiraRuntime::new(
+            repo.clone(),
+            1,
+            LaneConfig::default(),
+            TimerScannerConfig::default(),
+            WorkflowTimeoutScannerConfig::default(),
+        );
+        let start = deletion_start_request();
+        let key = start.run_key;
+        runtime.start_workflow(start).await.unwrap();
+        let (loaded, resume) = repo.pause(Point::Loaded);
+        let deletion =
+            runtime.delete_workflow_target(key, deletion_request("delete-current"), true);
+        tokio::pin!(deletion);
+        tokio::select! {
+            answer = &mut deletion => panic!("early deletion: {answer:?}"),
+            result = loaded => result.unwrap(),
+        }
+        runtime
+            .submit(
+                key,
+                Command::Terminate(workflow_deletion_termination(&deletion_request(
+                    "other-close",
+                ))),
+            )
+            .await
+            .unwrap();
+        let (lookup, blocked) = repo.pause(Point::Lookup);
+        resume.send(()).unwrap();
+        tokio::select! {
+            answer = &mut deletion => panic!("skipped current run check: {answer:?}"),
+            result = lookup => result.unwrap(),
+        }
+        let start = tokio::time::Instant::now();
+        let error = tokio::time::timeout(StdDuration::from_secs(31), deletion)
+            .await
+            .expect("current run lookup must end")
+            .unwrap_err();
+        assert!(start.elapsed() >= StdDuration::from_secs(30));
+        assert!(error.is::<crate::RetryableWorkflowTaskStart>(), "{error:?}");
+        assert!(blocked.is_closed());
+    }
+
+    #[derive(Clone, Default)]
+    struct DeletionLog(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for DeletionLog {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl DeletionLog {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            let tracer = opentelemetry_sdk::trace::SdkTracerProvider::builder()
+                .build()
+                .tracer("deletion");
+            tracing::subscriber::set_default(
+                tracing_subscriber::registry()
+                    .with(
+                        tracing_subscriber::fmt::layer()
+                            .with_span_events(FmtSpan::NEW | FmtSpan::CLOSE)
+                            .with_target(false)
+                            .with_ansi(false)
+                            .without_time()
+                            .with_writer(move || writer.clone()),
+                    )
+                    .with(tracing_opentelemetry::layer().with_tracer(tracer)),
+            )
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deletion_links_termination_without_keeping_the_call_span_open() {
+        let log = DeletionLog::default();
+        let _capture = log.capture();
+        let call = tracing::info_span!("delete.call");
+        let origin = call.in_scope(ChannelTraceContext::capture_current).unwrap();
+        let (_repo, _runtime, _, resume) = leave_deletion_at(Point::Commit).instrument(call).await;
+        let text = log.text();
+        assert!(text.contains("delete.call: close"), "{text}");
+        let lane = text
+            .lines()
+            .find(|line| line.contains("lane.process") && line.contains("Terminate"))
+            .unwrap();
+        assert!(lane.contains(&origin.trace_id_hex()), "{lane}");
+        assert!(lane.contains(&origin.span_id_hex()), "{lane}");
+        resume.send(()).unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_interrupted_deletion_warns_once_with_only_the_run_identity() {
+        for failure in [Some(Point::Load), Some(Point::Delete), None] {
+            let log = DeletionLog::default();
+            let _capture = log.capture();
+            let place = Arc::new(tokio::sync::Semaphore::new(1));
+            let permit = place.clone().acquire_owned().await.unwrap();
+            let (repo, runtime, key, resume) =
+                crate::scope_batch_target(permit, leave_deletion_at(Point::Committed)).await;
+            let LoadedRun::Existing(state) = repo.inner.load_run(key).await.unwrap() else {
+                panic!("termination committed");
+            };
+            if let Some(point) = failure {
+                *repo.fail.lock().unwrap() = Some(point);
+            } else {
+                runtime.shard_owner.write().unwrap().remove(ShardId(0));
+            }
+            resume.send(()).unwrap();
+            let _done = tokio::time::timeout(StdDuration::from_secs(2), place.acquire())
+                .await
+                .unwrap()
+                .unwrap();
+            let text = log.text();
+            let warnings: Vec<_> = text.lines().filter(|line| line.contains("WARN")).collect();
+            assert_eq!(warnings.len(), 1, "{text}");
+            let warning = warnings[0];
+            assert!(
+                warning.contains(&state.namespace_id.0.to_string()),
+                "{warning}"
+            );
+            assert!(warning.contains(&state.workflow_id.0), "{warning}");
+            assert!(warning.contains(&state.run_id.0.to_string()), "{warning}");
+            assert!(
+                !warning.contains("injected") && !warning.contains("leaving"),
+                "{warning}"
+            );
+            assert!(matches!(repo.inner.load_run(key).await.unwrap(),
+                LoadedRun::Existing(run) if run.status == ExecutionStatus::Terminated));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deletion_warns_neither_before_commit_nor_after_removal() {
+        let log = DeletionLog::default();
+        let _capture = log.capture();
+        let (repo, runtime, key, resume) = leave_deletion_at(Point::Commit).await;
+        drop(resume);
+        runtime
+            .delete_workflow(key, deletion_request("retry"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            repo.load_run(key).await.unwrap(),
+            LoadedRun::Absent
+        ));
+        assert!(!log.text().contains("WARN"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_before_the_deletion_reply_warns_only_after_the_lane_commits() {
+        let log = DeletionLog::default();
+        let _capture = log.capture();
+        let (_repo, runtime, key, resume) = leave_deletion_at(Point::Committed).await;
+        runtime.runtime_shutdown.begin_shutdown();
+        runtime
+            .runtime_shutdown
+            .wait(std::time::Instant::now() + StdDuration::from_secs(2))
+            .await
+            .unwrap();
+        assert!(!log.text().contains("WARN"));
+        resume.send(()).unwrap();
+        let _ = runtime
+            .pick_lane(key)
+            .submit(key, reset_sticky_task_queue(OffsetDateTime::UNIX_EPOCH))
+            .await;
+        assert_eq!(log.text().matches("WARN").count(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn workflow_deletion_is_cancellable_before_admission() {
+        let (repo, runtime, key, resume) = leave_deletion_at(Point::Loaded).await;
+        assert!(resume.is_closed());
+        runtime.runtime_shutdown.begin_shutdown();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        runtime.runtime_shutdown.wait(deadline).await.unwrap();
+        assert!(
+            matches!(repo.load_run(key).await.unwrap(), LoadedRun::Existing(state) if state.status.is_open())
+        );
+    }
+
+    /// The end of the runtime waits for the transaction of a deletion whose
+    /// caller has gone, and leaves the purge to the shard's next owner.
+    #[tokio::test]
+    async fn a_stop_finishes_a_deletions_transaction_and_begins_no_purge() {
+        let repo = Arc::new(Repo::default());
+        let runtime = Arc::new(TokeiraRuntime::new(
+            repo.clone(),
+            1,
+            LaneConfig::default(),
+            TimerScannerConfig::default(),
+            WorkflowTimeoutScannerConfig::default(),
+        ));
+        let start = deletion_start_request();
+        let run_key = start.run_key;
+        runtime.start_workflow(start).await.unwrap();
+
+        let (deleting, go_on) = repo.pause(Point::Delete);
+        let caller = tokio::spawn({
+            let (runtime, request) = (runtime.clone(), deletion_request("delete-at-stop"));
+            async move { runtime.delete_workflow(run_key, request).await }
+        });
+        deleting.await.unwrap();
+        caller.abort();
+        let tasks = &runtime.runtime_shutdown;
+        tasks.begin_shutdown();
+        while tasks.remaining_tasks() > 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tasks.remaining_tasks(), 1, "the transaction is under way");
+
+        go_on.send(()).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        tasks.wait(deadline).await.unwrap();
+        assert!(matches!(
+            repo.load_run(run_key).await.unwrap(),
+            LoadedRun::Absent
+        ));
+        let recorded = repo.list_run_bulk_writes(ShardId(0), None, 10).await;
+        assert_eq!(
+            recorded.unwrap().len(),
+            1,
+            "its rows are still to be purged"
         );
     }
 

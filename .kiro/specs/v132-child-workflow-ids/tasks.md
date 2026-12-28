@@ -4,12 +4,14 @@
 The [design](design.md) names the test cases and the
 [requirements](requirements.md) define their expected results.
 
-- [ ] 1. Prepare the stored representation and upgrade boundary (10 h)
-  - [x] 1.1 Add the checked child pair adapter and the separate five-field Describe copy. Select TKW6 for repeated active IDs or a copy, measure the exact bytes, validate rows and preserve legacy reads (4 h). _Requirements: 4.7–4.9, 6.1–6.3, 6.5–6.7_
-    - DONE. The checked pair adapter preserves sorted legacy bytes. TKW6 protects repeated active IDs and the separate five Describe fields. Measurement uses the writer’s layout.
+- [x] 1. Prepare the stored representation and keep it readable by release 0.9.1 (10 h)
+  - DONE. A run keeps the envelope of release 0.9.1. What that release can't read follows in sections that it skips.
+  - [x] 1.1 Add the checked child pair adapter and the separate five-field Describe copy. Keep the TKW4 envelope, write the younger children of a repeated active ID in section 19 and the copy in section 18, measure the exact bytes, validate rows and preserve legacy reads (4 h). _Requirements: 4.7–4.9, 6.1–6.3, 6.5–6.7_
+    - DONE. The checked pair adapter preserves sorted legacy bytes. Sections 19 and 18 of the TKW4 envelope hold the younger children of a repeated active ID and the separate five Describe fields. Release 0.9.1 reads the run and skips both. Measurement uses the writer’s layout.
   - [x] 1.2 Include the copy in the same snapshot 10 change as the map. Check retained sources, version selection and trailer handling. Keep explicit 8 and 9 readers and writers (4 h). _Requirements: 4.7–4.9, 6.4–6.5_
     - DONE. Snapshot 10 carries the close projection and checks live and retained sources. Versions 8 and 9 keep their own layouts.
-  - [ ] 1.3 Pass the cached admission choice to the pure kernel for all three live completion forms. Keep replay independent. Lower events and state, including external restrictions, cancel reasons and the Describe copy, before derivation and cache publication for ordinary and reset commits. Compare the released operation keys (2 h). _Requirements: 6.6–6.10_
+  - [x] 1.3 Read stored runs with release 0.9.1's own decoder. Check that it finds the oldest child of each repeated workflow ID and no other, finds no child in a closed run, and derives the same workflow and activity work as this release (2 h). _Requirements: 6.2, 6.8–6.9_
+    - DONE. `the_oldest_child_stays_visible_to_the_previous_release` and `a_closed_run_is_readable_by_the_previous_release` check the two cases. `the_previous_release_reads_every_run` generates runs and compares the work that both releases derive. Only the start of a younger child may be missing on the older side.
   - _Requirements: 4.7–4.9, 6.1–6.10_
 
 - [x] 2. Change the in-memory key and all consumers together (12 h)
@@ -58,14 +60,14 @@ The [design](design.md) names the test cases and the
 
 - [x] 8. Preserve external targeting and Describe fields (15 h)
   - DONE. Signals and cancels preserve their targeting rules. Describe keeps one row per initiation across parent close.
-  - [x] 8.1 Carry the child-only flag through both commands, two TKH3 initiation variants, sizing, `requires_v3`, frozen fixtures, wire output, replay, repair and both delivery paths. Verify the parent at the destination and preserve closed-target precedence (5 h). _Requirements: 1.5–1.6, 4.1–4.3, 6.4, 6.6–6.7_
-    - DONE. A true flag selects a TKH3 event. Sizing, replay, repair, snapshots and wire output preserve both forms. Local and peer delivery verify the parent on the selected run and respect closed outcomes.
+  - [x] 8.1 Carry the child-only flag through both commands, two initiation variants, sizing, frozen fixtures, wire output, replay, repair and both delivery paths. Verify the parent at the destination and preserve closed-target precedence (5 h). _Requirements: 1.5–1.6, 4.1–4.3, 6.4, 6.6–6.7_
+    - DONE. A true flag selects an event of its own, which is stored as the ordinary one with the flag beside it. Sizing, replay, repair, snapshots and wire output preserve both forms. Local and peer delivery verify the parent on the selected run and respect closed outcomes.
   - [x] 8.2 Return all five fields from active entries or the closed parent's copy through the engine and edge. Update the Describe and history fixtures (2 h). _Requirements: 4.4, 4.7–4.9_
     - DONE. The engine and edge return all five fields from active entries or the closed copy, including a known empty list.
   - [x] 8.3 For a closed parent without a copy, fold paged history through close in Describe only. Test page boundaries, missing events and the absence of writes (2 h). _Requirements: 4.8–4.9, 6.1, 6.6_
     - DONE. Only Describe reads older closed histories. Tests check page boundaries, the first close, incomplete history and read-only access.
   - [x] 8.4 Preserve the external cancel reason on the command, initiation and target. Check empty and nonempty reasons, both child-only values, both delivery routes, replay, repair and frozen bytes (6 h). _Requirements: 4.10–4.11, 6.4, 6.6–6.7_
-    - DONE. A nonempty reason uses one TKH3 tag for either restriction. Both delivery routes use the stored text, including an empty reason. History, snapshot, replay and repair tests cover these layouts.
+    - DONE. A nonempty reason uses one event for either restriction, stored in the same way. Both delivery routes use the stored text, including an empty reason. History, snapshot, replay and repair tests cover these layouts.
   - _Requirements: 1.5–1.6, 4.1–4.4, 4.7–4.11, 6.1, 6.4, 6.6–6.7_
 
 - [x] 9. Implement Property 1 in kernel and runtime outbound tests (3 h)
@@ -88,7 +90,7 @@ The [design](design.md) names the test cases and the
   - _Requirements: 2.7, 4.1–4.11, 6.8_
 
 - [ ] 12. Implement Property 6 in runtime and storage upgrade tests (3 h)
-  - Use `proptest` for at least 100 cases with a controlled clock and delivery barriers. Check lowering of external restrictions and cancel reasons, failed completions and unrelated progress below the floor, a successful retry after refresh, replay under both settings, takeover, ambiguous commits and parent closure.
+  - Use `proptest` for at least 100 cases with a controlled clock and delivery barriers. Let an owner with release 0.9.1's decoder and derivation hold some child shards, and move those shards at any point. Check the older child's result, the wait and the single start of each younger child, unrelated progress meanwhile, replay, takeover, ambiguous commits and parent closure.
   - Tag `// Feature: v132-child-workflow-ids, Property 6`.
   - _Requirements: 2.5–2.7, 3.8, 6.6–6.10_
 
@@ -105,7 +107,7 @@ The [design](design.md) names the test cases and the
 - [x] 14. Checkpoint for delivery, compatibility and integration (1 h)
   - DONE. Workspace formatting, lint, compilation, doctests and documentation with warnings denied passed. Nextest reported 6,832 passed and 11 skipped. All socket tests passed. The following tests passed on live DSQL.
     - `external_live_local_retries_after_current_run_moves`, `external_live_peer_retries_after_current_run_moves` and `outbound_live_current_operation_serializes_external_delivery` for delivery and retry.
-    - `dsql_history_event_external_tags_survive_reset`, `outbound_live_repeated_children_and_close_copy_use_tkw6` and `child_describe_live_folds_across_closing_batch_pages` for stored history, child state and Describe.
+    - `dsql_history_event_external_tags_survive_reset` and `child_describe_live_folds_across_closing_batch_pages` for stored history and Describe. For child state, `outbound_live_repeated_children_and_close_copy_keep_their_envelope` has still to run on live DSQL with sections 18 and 19.
     - `child_replacement_live_race_reselects_independent_incumbent`, `child_replacement_live_retry_after_deletion_and_child_close`, `child_replacement_live_source_close_conflicts_with_guard_read` and `child_replacement_live_takeover_fences_both_writes` for replacement races.
     - `child_replacement_live_all_or_nothing`, `child_replacement_live_duplicate` and `child_replacement_live_moved_pointer` for atomic replacement, retries and changes to the current run.
     - `dsql_history_event_lookup_plan`, `dsql_history_event_read_from_batches_of_any_size`, `dsql_history_event_read_from_a_reset_successors_copied_batches` and `dsql_history_event_sequence_across_reset` for locating the transition that wrote an initiation.
@@ -119,7 +121,7 @@ The [design](design.md) names the test cases and the
 - [x] 15. Sweep deferrals and comments (1 h)
   - DONE. The comments distinguish the test retry model from production delivery and explain current execution fencing and history selection. No obsolete child deferral remains.
   - Verify the Describe read path in `crates/tokeira-engine/src/lib.rs:6020-6027`. Describe reads history only for pending children on a closed run without a copy. Statistics always come from state and the stats read.
-  - Search for `v132-child-workflow-ids`, these task numbers, `pending_child`, `refused_child_starts`, `waiting_children`, `reset_child_relationship`, `TKW6`, snapshot versions, `TODO`, “lands with”, “deferred to”, “until”, “once … lands” and “later change”. Explain actual selection and fencing, remove obsolete deferrals, name dependencies for any remaining ones and list uncovered gaps under Notes.
+  - Search for `v132-child-workflow-ids`, these task numbers, `pending_child`, `refused_child_starts`, `waiting_children`, `reset_child_relationship`, `YOUNGER_CHILDREN_SECTION`, `CHILDREN_AT_CLOSE_SECTION`, snapshot versions, `TODO`, “lands with”, “deferred to”, “until”, “once … lands” and “later change”. Explain actual selection and fencing, remove obsolete deferrals, name dependencies for any remaining ones and list uncovered gaps under Notes.
   - _Requirements: 1.1–1.6, 2.1–2.7, 3.1–3.9, 4.1–4.11, 5.1–5.9, 6.1–6.10_
 
 ## Task Dependency Graph
@@ -137,11 +139,11 @@ Each number maps to its direct prerequisites. Complete indented work in order.
 
 ## Notes
 
-The shared floor and cache in `.kiro/specs/online-upgrades/`
-are prerequisites for mixed-release writes and their upgrade tests.
-Until that integration, use a single release for stores with these shapes.
-A reader that accepts TKH3 but lacks one of the external initiation tags
-cannot read a batch containing that tag.
+Moving the shards of a store in use is the work of
+`.kiro/specs/online-upgrades/`. Until a parent's shard has moved, a node of
+release 0.9.1 handles its commands and rejects a repeated pending ID.
+Such a node reads a signal or a cancel for children only as an ordinary one.
+So the sender checks the relation itself before it leaves the rest to that node.
 
 The local checkpoint covers the in-memory workflow service and both
 delivery routes. Socket-based tests require loopback access. A live DSQL

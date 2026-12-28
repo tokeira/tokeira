@@ -11,6 +11,7 @@ use tokeira_proto::{
         WorkflowIdReusePolicy,
     },
     history::{HistoryEvent, history_event::Attributes as Event},
+    public::temporal::api::sdk::v1::UserMetadata,
     workflow::PendingChildExecutionInfo,
 };
 use tokeira_storage::{
@@ -190,6 +191,48 @@ fn started(events: &[HistoryEvent], init: i64, kind: &str) -> (i64, String) {
         .collect();
     assert_eq!(starts.len(), 1, "expected one Started for {init}");
     starts.into_iter().next().unwrap()
+}
+
+// The child's start event takes the metadata of the initiated event whenever that
+// has any, also an empty message, and Describe shows the start event's
+// (service/history/transfer_queue_active_task_executor.go,
+// service/history/historybuilder/history_builder.go and
+// service/history/api/describeworkflow/api.go @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_child_shows_the_summary_and_details_that_its_parent_set() {
+    let text = |text: &str| common::Payload {
+        metadata: [("encoding".into(), b"json/plain".to_vec())].into(),
+        data: text.into(),
+        ..Default::default()
+    };
+    for metadata in [
+        None,
+        Some(UserMetadata::default()),
+        Some(UserMetadata {
+            summary: Some(text(r#""Ship order 7""#)),
+            details: Some(text(r#""Two parcels""#)),
+        }),
+    ] {
+        let mut stack = stack(722).await;
+        start(&stack, "parent", 1000).await;
+        let mut command = child(
+            "Bill",
+            ParentClosePolicy::Abandon,
+            WorkflowIdReusePolicy::AllowDuplicate,
+        );
+        command.user_metadata = metadata.clone();
+        respond(&stack, "parent", vec![command]).await;
+        let events = history(&stack, "parent").await;
+        let init = initiations(&events)[0];
+        let initiated = events.iter().find(|event| event.event_id == init).unwrap();
+        assert_eq!(initiated.user_metadata, metadata);
+
+        outbound(&mut stack).await;
+        assert_eq!(history(&stack, "invoice").await[0].user_metadata, metadata);
+        let described = describe(&stack, "invoice", "").await;
+        assert_eq!(described.execution_config.unwrap().user_metadata, metadata);
+        stack.tasks.cancel_and_join().await;
+    }
 }
 
 #[tokio::test(start_paused = true)]

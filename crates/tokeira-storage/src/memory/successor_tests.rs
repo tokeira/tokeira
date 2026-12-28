@@ -207,6 +207,30 @@ async fn released_successor_intent_publishes_and_releases_the_reservation() {
     );
 }
 
+/// The row that 0.9.1 left of a run that it reset from a child names only an original run. The
+/// next run's start names that run as the chain's first, and no other.
+#[tokio::test]
+async fn a_reset_child_of_the_release_before_reserves_its_next_run() {
+    let (_, before, mut close, mut start, _) = fixture(1, 0).await;
+    let first = RunId::new();
+    close.next_state.first_execution_run_id = None;
+    close.next_state.original_execution_run_id = Some(first);
+    let reserve = |start: &StartRequest| {
+        crate::outbound::successor::freeze(
+            before.run_key,
+            &close,
+            Box::new(start.clone()),
+            ShardId(0),
+        )
+    };
+    for other in [Some(before.run_id), None] {
+        start.first_execution_run_id = other;
+        assert!(reserve(&start).is_err(), "{other:?}");
+    }
+    start.first_execution_run_id = Some(first);
+    reserve(&start).unwrap();
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 

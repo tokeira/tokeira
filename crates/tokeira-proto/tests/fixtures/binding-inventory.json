@@ -2038,6 +2038,27 @@
         ]
       },
       {
+        "enum": "tokeira.internal.controller.v1.LastTake",
+        "values": [
+          {
+            "name": "LAST_TAKE_UNSPECIFIED",
+            "number": 0
+          },
+          {
+            "name": "LAST_TAKE_NONE",
+            "number": 1
+          },
+          {
+            "name": "LAST_TAKE_SERVED",
+            "number": 2
+          },
+          {
+            "name": "LAST_TAKE_FAILED",
+            "number": 3
+          }
+        ]
+      },
+      {
         "enum": "tokeira.internal.controller.v1.NodeDrainState",
         "values": [
           {
@@ -2054,6 +2075,27 @@
           },
           {
             "name": "NODE_DRAIN_STATE_SAFE_TO_TERMINATE",
+            "number": 3
+          }
+        ]
+      },
+      {
+        "enum": "tokeira.internal.controller.v1.TakeResult",
+        "values": [
+          {
+            "name": "TAKE_RESULT_UNSPECIFIED",
+            "number": 0
+          },
+          {
+            "name": "TAKE_RESULT_SERVES",
+            "number": 1
+          },
+          {
+            "name": "TAKE_RESULT_FAILED",
+            "number": 2
+          },
+          {
+            "name": "TAKE_RESULT_REFUSED",
             "number": 3
           }
         ]
@@ -2113,6 +2155,48 @@
           {
             "name": "BATCH_TARGET_OUTCOME_NOT_WORKED",
             "number": 4
+          }
+        ]
+      },
+      {
+        "enum": "tokeira.internal.runtime.v1.NexusCompletionOutcome",
+        "values": [
+          {
+            "name": "NEXUS_COMPLETION_OUTCOME_UNSPECIFIED",
+            "number": 0
+          },
+          {
+            "name": "NEXUS_COMPLETION_OUTCOME_RECORDED",
+            "number": 1
+          },
+          {
+            "name": "NEXUS_COMPLETION_OUTCOME_NOT_FOUND",
+            "number": 2
+          },
+          {
+            "name": "NEXUS_COMPLETION_OUTCOME_BAD_REQUEST",
+            "number": 3
+          }
+        ]
+      },
+      {
+        "enum": "tokeira.internal.runtime.v1.NexusTaskUnanswered",
+        "values": [
+          {
+            "name": "NEXUS_TASK_UNANSWERED_UNSPECIFIED",
+            "number": 0
+          },
+          {
+            "name": "NEXUS_TASK_UNANSWERED_TIMED_OUT",
+            "number": 1
+          },
+          {
+            "name": "NEXUS_TASK_UNANSWERED_NOT_HOME",
+            "number": 2
+          },
+          {
+            "name": "NEXUS_TASK_UNANSWERED_MOVED",
+            "number": 3
           }
         ]
       },
@@ -2296,6 +2380,22 @@
           {
             "name": "OUTBOUND_DELIVERY_PHASE_SYSTEM_NEXUS",
             "number": 7
+          },
+          {
+            "name": "OUTBOUND_DELIVERY_PHASE_CHILD_START_EXACT",
+            "number": 8
+          },
+          {
+            "name": "OUTBOUND_DELIVERY_PHASE_CHILD_REPLACE_EXACT",
+            "number": 9
+          },
+          {
+            "name": "OUTBOUND_DELIVERY_PHASE_EXTERNAL_EXACT",
+            "number": 10
+          },
+          {
+            "name": "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT_EXACT",
+            "number": 11
           }
         ]
       },
@@ -3268,6 +3368,16 @@
         "type_name": ".temporal.api.common.v1.Payloads"
       },
       {
+        "field": "answer",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskResponse",
+        "number": 1,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.common.v1.Payloads"
+      },
+      {
         "field": "api_mode",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.DescribeTaskQueueRequest",
@@ -3838,6 +3948,16 @@
         "type_name": ".tokeira.internal.runtime.v1.PriorityBand"
       },
       {
+        "field": "barrier",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 8,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      {
         "field": "base_generation",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.controller.v1.RoutingDeltaMessage",
@@ -4056,6 +4176,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".google.protobuf.Any"
+      },
+      {
+        "field": "body",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 9,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
       },
       {
         "field": "bool_value",
@@ -4418,6 +4548,36 @@
         "type_name": ""
       },
       {
+        "field": "bundle_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.TakeOutcome",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
+        "field": "bundle_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
+        "field": "bundle_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
         "field": "bundle_updates",
         "label": "LABEL_REPEATED",
         "message": "tokeira.internal.controller.v1.RoutingDeltaMessage",
@@ -4516,6 +4676,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.workflow.v1.CallbackInfo"
+      },
+      {
+        "field": "caller_run_key",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
       },
       {
         "field": "cancel_activities_operation",
@@ -5208,6 +5378,16 @@
         "type_name": ".temporal.api.command.v1.CompleteWorkflowExecutionCommandAttributes"
       },
       {
+        "field": "completed",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskResponse",
+        "number": 1,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.nexus.v1.Response"
+      },
+      {
         "field": "completed_type",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.RespondQueryTaskCompletedRequest",
@@ -5538,6 +5718,16 @@
         "type_name": ""
       },
       {
+        "field": "content_headers",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 8,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.CompleteNexusOperationRequest.ContentHeadersEntry"
+      },
+      {
         "field": "continue_as_new_initial_versioning_behavior",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.deployment.v1.InheritedAutoUpgradeInfo",
@@ -5836,6 +6026,16 @@
         "proto3_optional": false,
         "type": "TYPE_BOOL",
         "type_name": ""
+      },
+      {
+        "field": "counted_as",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 8,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.deployment.v1.WorkerDeploymentVersion"
       },
       {
         "field": "create_time",
@@ -6366,6 +6566,36 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.workflowservice.v1.RegisterNamespaceRequest.DataEntry"
+      },
+      {
+        "field": "data_version",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.DescribeControllerResponse",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
+        "field": "data_version",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.DesiredPlacementDirective",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
+        "field": "data_version",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.RuntimeRegistration",
+        "number": 7,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
       },
       {
         "field": "day_of_month",
@@ -7218,6 +7448,16 @@
         "type_name": ""
       },
       {
+        "field": "detail",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationResponse",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "details",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.batch.v1.BatchOperationTermination",
@@ -7526,6 +7766,16 @@
         "proto3_optional": false,
         "type": "TYPE_ENUM",
         "type_name": ".temporal.api.enums.v1.VersionDrainageStatus"
+      },
+      {
+        "field": "drained_build",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskResponse",
+        "number": 5,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
       },
       {
         "field": "drivers",
@@ -7908,10 +8158,50 @@
         "type_name": ""
       },
       {
+        "field": "epoch",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT64",
+        "type_name": ""
+      },
+      {
+        "field": "epoch",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 5,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT64",
+        "type_name": ""
+      },
+      {
         "field": "error",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.RespondNexusTaskFailedRequest",
         "number": 4,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.nexus.v1.HandlerError"
+      },
+      {
+        "field": "error",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.TakeOutcome",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "error",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.NexusTaskFailure",
+        "number": 1,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
@@ -8648,6 +8938,26 @@
         "type_name": ".temporal.api.command.v1.FailWorkflowExecutionCommandAttributes"
       },
       {
+        "field": "failed",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskResponse",
+        "number": 2,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.NexusTaskFailure"
+      },
+      {
+        "field": "failed",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskResponse",
+        "number": 2,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.runtime.v1.QueryTaskFailure"
+      },
+      {
         "field": "failed_reason",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.PollWorkflowExecutionTimeSkippingResponse",
@@ -9006,6 +9316,26 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.failure.v1.Failure"
+      },
+      {
+        "field": "failure",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.NexusTaskFailure",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.failure.v1.Failure"
+      },
+      {
+        "field": "failure",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.QueryTaskFailure",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.common.v1.Payload"
       },
       {
         "field": "failure_operation_count",
@@ -12948,6 +13278,16 @@
         "type_name": ""
       },
       {
+        "field": "key",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest.ContentHeadersEntry",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "keys",
         "label": "LABEL_REPEATED",
         "message": "temporal.api.workflowservice.v1.GetSearchAttributesResponse",
@@ -13576,6 +13916,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".google.protobuf.Timestamp"
+      },
+      {
+        "field": "last_take",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.RuntimeHeartbeat",
+        "number": 13,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_ENUM",
+        "type_name": ".tokeira.internal.controller.v1.LastTake"
       },
       {
         "field": "last_update_time",
@@ -14502,6 +14852,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.BatchTargetRefusal",
         "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "message",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.QueryTaskFailure",
+        "number": 1,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -16550,6 +16910,36 @@
       {
         "field": "namespace_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 4,
+        "oneof": 0,
+        "proto3_optional": true,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "namespace_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
         "number": 1,
         "oneof": null,
@@ -17928,6 +18318,16 @@
         "type_name": ""
       },
       {
+        "field": "operation_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
         "field": "operation_info",
         "label": "LABEL_REPEATED",
         "message": "temporal.api.workflowservice.v1.ListBatchOperationsResponse",
@@ -17942,6 +18342,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.nexus.v1.UnsuccessfulOperationError",
         "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "operation_state",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 7,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -18012,6 +18422,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.PollNexusOperationExecutionResponse",
         "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "operation_token",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 6,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -18216,6 +18636,16 @@
         "proto3_optional": false,
         "type": "TYPE_ENUM",
         "type_name": ".tokeira.internal.runtime.v1.BatchTargetOutcome"
+      },
+      {
+        "field": "outcome",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationResponse",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_ENUM",
+        "type_name": ".tokeira.internal.runtime.v1.NexusCompletionOutcome"
       },
       {
         "field": "outcome",
@@ -19698,6 +20128,26 @@
         "type_name": ".temporal.api.command.v1.ProtocolMessageCommandAttributes"
       },
       {
+        "field": "protocol_version",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
+        "field": "protocol_version",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
         "field": "provider",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.compute.v1.ComputeConfigScalingGroup",
@@ -19898,6 +20348,16 @@
         "type_name": ".temporal.api.common.v1.Payloads"
       },
       {
+        "field": "query_args",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 11,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.common.v1.Payloads"
+      },
+      {
         "field": "query_reject_condition",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.QueryWorkflowRequest",
@@ -19952,6 +20412,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.query.v1.WorkflowQuery",
         "number": 1,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "query_type",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 10,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -20768,6 +21238,26 @@
         "type_name": ""
       },
       {
+        "field": "remaining",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 6,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".google.protobuf.Duration"
+      },
+      {
+        "field": "remaining",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 6,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".google.protobuf.Duration"
+      },
+      {
         "field": "remaining_actions",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.schedule.v1.ScheduleState",
@@ -20976,6 +21466,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.update.v1.Request"
+      },
+      {
+        "field": "request",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 7,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.nexus.v1.Request"
       },
       {
         "field": "request_cancel_activity_task_command_attributes",
@@ -22128,6 +22628,16 @@
         "type_name": ".temporal.api.common.v1.Payloads"
       },
       {
+        "field": "result",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.TakeOutcome",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_ENUM",
+        "type_name": ".tokeira.internal.controller.v1.TakeResult"
+      },
+      {
         "field": "result_type",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.query.v1.WorkflowQueryResult",
@@ -22136,6 +22646,16 @@
         "proto3_optional": false,
         "type": "TYPE_ENUM",
         "type_name": ".temporal.api.enums.v1.QueryResultType"
+      },
+      {
+        "field": "retry",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskResponse",
+        "number": 4,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_BOOL",
+        "type_name": ""
       },
       {
         "field": "retry_behavior",
@@ -23140,6 +23660,16 @@
       {
         "field": "run_key",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 7,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
+      },
+      {
+        "field": "run_key",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
         "number": 1,
         "oneof": null,
@@ -23968,6 +24498,16 @@
         "type_name": ""
       },
       {
+        "field": "scheduled_event_id",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_INT64",
+        "type_name": ""
+      },
+      {
         "field": "scheduled_time",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.nexus.v1.Request",
@@ -24728,6 +25268,16 @@
         "type_name": ""
       },
       {
+        "field": "serving_bundles",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.controller.v1.RuntimeHeartbeat",
+        "number": 10,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
+        "type_name": ""
+      },
+      {
         "field": "set_fairness_weight_overrides",
         "label": "LABEL_REPEATED",
         "message": "temporal.api.workflowservice.v1.UpdateTaskQueueConfigRequest",
@@ -25338,6 +25888,16 @@
         "type_name": ""
       },
       {
+        "field": "start_links",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 10,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".temporal.api.common.v1.Link"
+      },
+      {
         "field": "start_operation",
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.nexus.v1.Request",
@@ -25432,6 +25992,16 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.ListScheduleMatchingTimesRequest",
         "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".google.protobuf.Timestamp"
+      },
+      {
+        "field": "start_time",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 11,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
@@ -26390,6 +26960,16 @@
       {
         "field": "sticky",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 9,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BOOL",
+        "type_name": ""
+      },
+      {
+        "field": "sticky",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.StartWorkflowTaskRequest",
         "number": 8,
         "oneof": null,
@@ -26438,6 +27018,16 @@
         "type_name": ""
       },
       {
+        "field": "sticky_unavailable",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskResponse",
+        "number": 3,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_BOOL",
+        "type_name": ""
+      },
+      {
         "field": "sticky_unavailable_reason",
         "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferWorkflowTaskResponse",
@@ -26446,6 +27036,16 @@
         "proto3_optional": true,
         "type": "TYPE_ENUM",
         "type_name": ".tokeira.internal.runtime.v1.OfferStickyUnavailableReason"
+      },
+      {
+        "field": "stream",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.controller.v1.RuntimeRegistration",
+        "number": 8,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT64",
+        "type_name": ""
       },
       {
         "field": "string_value",
@@ -26605,6 +27205,26 @@
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_BOOL",
+        "type_name": ""
+      },
+      {
+        "field": "take_outcomes",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.controller.v1.RuntimeHeartbeat",
+        "number": 12,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_MESSAGE",
+        "type_name": ".tokeira.internal.controller.v1.TakeOutcome"
+      },
+      {
+        "field": "taking_bundles",
+        "label": "LABEL_REPEATED",
+        "message": "tokeira.internal.controller.v1.RuntimeHeartbeat",
+        "number": 11,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_UINT32",
         "type_name": ""
       },
       {
@@ -27072,6 +27692,26 @@
         "label": "LABEL_OPTIONAL",
         "message": "temporal.api.workflowservice.v1.UpdateWorkerVersioningRulesRequest",
         "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "task_queue",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "number": 3,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "task_queue",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "number": 3,
         "oneof": null,
         "proto3_optional": false,
         "type": "TYPE_STRING",
@@ -28096,6 +28736,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".temporal.api.taskqueue.v1.TaskQueueVersionInfo.TypesInfoEntry"
+      },
+      {
+        "field": "unanswered",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.DispatchNexusTaskResponse",
+        "number": 3,
+        "oneof": 0,
+        "proto3_optional": false,
+        "type": "TYPE_ENUM",
+        "type_name": ".tokeira.internal.runtime.v1.NexusTaskUnanswered"
       },
       {
         "field": "unowned",
@@ -29266,6 +29916,16 @@
         "proto3_optional": false,
         "type": "TYPE_MESSAGE",
         "type_name": ".tokeira.conformance.v1.DynamicConfigValue"
+      },
+      {
+        "field": "value",
+        "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest.ContentHeadersEntry",
+        "number": 2,
+        "oneof": null,
+        "proto3_optional": false,
+        "type": "TYPE_BYTES",
+        "type_name": ""
       },
       {
         "field": "verification_state",
@@ -31320,6 +31980,16 @@
       {
         "field": "workflow_id",
         "label": "LABEL_OPTIONAL",
+        "message": "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "number": 5,
+        "oneof": 1,
+        "proto3_optional": true,
+        "type": "TYPE_STRING",
+        "type_name": ""
+      },
+      {
+        "field": "workflow_id",
+        "label": "LABEL_OPTIONAL",
         "message": "tokeira.internal.runtime.v1.OfferWorkflowTaskRequest",
         "number": 13,
         "oneof": null,
@@ -32308,7 +32978,10 @@
       "tokeira/internal/runtime/v1/batch.proto",
       "tokeira/internal/runtime/v1/command.proto",
       "tokeira/internal/runtime/v1/dispatch.proto",
+      "tokeira/internal/runtime/v1/nexus_completion.proto",
+      "tokeira/internal/runtime/v1/nexus_dispatch.proto",
       "tokeira/internal/runtime/v1/projection.proto",
+      "tokeira/internal/runtime/v1/query_dispatch.proto",
       "tokeira/internal/runtime/v1/schedule.proto"
     ],
     "messages": [
@@ -32991,6 +33664,8 @@
       "tokeira.internal.controller.v1.BundleOwnershipEntry",
       "tokeira.internal.controller.v1.ConnectionBudgetDirective",
       "tokeira.internal.controller.v1.ControllerDirective",
+      "tokeira.internal.controller.v1.DescribeControllerRequest",
+      "tokeira.internal.controller.v1.DescribeControllerResponse",
       "tokeira.internal.controller.v1.DescribeNodeDrainRequest",
       "tokeira.internal.controller.v1.DescribeNodeDrainResponse",
       "tokeira.internal.controller.v1.DesiredPlacementDirective",
@@ -33013,14 +33688,23 @@
       "tokeira.internal.controller.v1.RuntimeRegistration",
       "tokeira.internal.controller.v1.ScaleInCandidate",
       "tokeira.internal.controller.v1.SubscribeRoutingRequest",
+      "tokeira.internal.controller.v1.TakeOutcome",
       "tokeira.internal.runtime.v1.ActivityStartOrigin",
       "tokeira.internal.runtime.v1.ApplyBatchTargetRequest",
       "tokeira.internal.runtime.v1.ApplyBatchTargetResponse",
       "tokeira.internal.runtime.v1.BatchTargetRefusal",
+      "tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+      "tokeira.internal.runtime.v1.CompleteNexusOperationRequest.ContentHeadersEntry",
+      "tokeira.internal.runtime.v1.CompleteNexusOperationResponse",
+      "tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+      "tokeira.internal.runtime.v1.DispatchNexusTaskResponse",
+      "tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+      "tokeira.internal.runtime.v1.DispatchQueryTaskResponse",
       "tokeira.internal.runtime.v1.FindPolledBuildsRequest",
       "tokeira.internal.runtime.v1.FindPolledBuildsResponse",
       "tokeira.internal.runtime.v1.FollowRoutingRequest",
       "tokeira.internal.runtime.v1.FollowRoutingResponse",
+      "tokeira.internal.runtime.v1.NexusTaskFailure",
       "tokeira.internal.runtime.v1.OfferActivityTaskRequest",
       "tokeira.internal.runtime.v1.OfferActivityTaskResponse",
       "tokeira.internal.runtime.v1.OfferPriority",
@@ -33035,6 +33719,7 @@
       "tokeira.internal.runtime.v1.OutboundIntentReference",
       "tokeira.internal.runtime.v1.OutboundOperationReference",
       "tokeira.internal.runtime.v1.PriorityBand",
+      "tokeira.internal.runtime.v1.QueryTaskFailure",
       "tokeira.internal.runtime.v1.ReadVersionQueuesRequest",
       "tokeira.internal.runtime.v1.ReadVersionQueuesResponse",
       "tokeira.internal.runtime.v1.ReleaseStickyQueueRequest",
@@ -33108,6 +33793,14 @@
       },
       {
         "client_streaming": false,
+        "input": ".tokeira.internal.controller.v1.DescribeControllerRequest",
+        "method": "DescribeController",
+        "output": ".tokeira.internal.controller.v1.DescribeControllerResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.controller.v1.PlacementController"
+      },
+      {
+        "client_streaming": false,
         "input": ".tokeira.internal.controller.v1.DescribeNodeDrainRequest",
         "method": "DescribeNodeDrain",
         "output": ".tokeira.internal.controller.v1.DescribeNodeDrainResponse",
@@ -33153,6 +33846,30 @@
         "output": ".tokeira.internal.runtime.v1.ApplyBatchTargetResponse",
         "server_streaming": false,
         "service": "tokeira.internal.runtime.v1.BatchDelivery"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.CompleteNexusOperationRequest",
+        "method": "CompleteNexusOperation",
+        "output": ".tokeira.internal.runtime.v1.CompleteNexusOperationResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.NexusCompletionDelivery"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.DispatchNexusTaskRequest",
+        "method": "DispatchNexusTask",
+        "output": ".tokeira.internal.runtime.v1.DispatchNexusTaskResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.NexusTaskDispatch"
+      },
+      {
+        "client_streaming": false,
+        "input": ".tokeira.internal.runtime.v1.DispatchQueryTaskRequest",
+        "method": "DispatchQueryTask",
+        "output": ".tokeira.internal.runtime.v1.DispatchQueryTaskResponse",
+        "server_streaming": false,
+        "service": "tokeira.internal.runtime.v1.QueryTaskDispatch"
       },
       {
         "client_streaming": false,

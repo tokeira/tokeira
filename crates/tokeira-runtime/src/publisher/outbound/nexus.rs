@@ -14,10 +14,11 @@ use tokeira_kernel::{
     Command, HistoryEventKind, Link, LinkWorkflowEventReference, NexusCancellationAttemptOutcome,
     NexusCancellationAttemptedRequest, NexusCancellationRetryRequest,
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
-    OperationKind, PendingNexusOperation, limits::SYSTEM_NEXUS_ENDPOINT,
+    OperationKind, PendingNexusOperation, WorkflowState, limits::SYSTEM_NEXUS_ENDPOINT,
 };
 use tokeira_proto::{conversions::common::failure_to_payload, enums::EventType};
 use tokeira_storage::{CommitResult, OperationRow, RecoveryError, RunRepository};
+use tokeira_types::NamespaceId;
 
 use super::super::{
     RuntimeDispatchPublisher, call_error_failure, cancellation_failure_outcome,
@@ -27,9 +28,9 @@ use crate::{
     circuit_breaker::{Destination, Permit},
     nexus::{
         EndpointTarget, NEXUS_MIN_REQUEST_TIMEOUT, NEXUS_REQUEST_TIMEOUT, NexusCancelResult,
-        NexusDeliveryAuthority, NexusRequestOptions, NexusStartCallback, NexusStartResult,
-        NexusTaskRequest, NexusTransportError, NexusWorkflowAttempt, evaluate_nexus_timeout,
-        nexus_backoff_at,
+        NexusDeliveryAuthority, NexusDeliveryState, NexusEndpointConfig, NexusRequestOptions,
+        NexusStartCallback, NexusStartResult, NexusTaskRequest, NexusTransportError,
+        NexusWindowEnd, NexusWorkflowAttempt, evaluate_nexus_timeout, nexus_backoff_at,
     },
     nexus_http::{
         HEADER_OPERATION_TIMEOUT, NexusResponseError, cancel_headers, http_headers, post_error,
@@ -38,6 +39,27 @@ use crate::{
     outbound::driver::Attempt,
     shard::ShardOwner,
 };
+
+/// What an operation's scheduled event says that the run's state doesn't.
+struct ScheduledCall {
+    headers: BTreeMap<String, String>,
+    /// `None` if the event has the endpoint's name once more, as 0.9.1 wrote it.
+    endpoint_id: Option<String>,
+}
+
+/// What becomes of an attempt before its call.
+enum Call {
+    /// It fails for good, because its endpoint doesn't exist.
+    NoEndpoint,
+    /// Its operation has less time left than a call needs.
+    TooLate(NexusTimeoutType),
+    Ready {
+        endpoint: NexusEndpointConfig,
+        headers: BTreeMap<String, String>,
+        /// With a place in the queue, if workers take the call.
+        attempt: Attempt,
+    },
+}
 
 fn remaining(limit: Option<Duration>, elapsed: Duration) -> Option<Duration> {
     limit
@@ -260,6 +282,37 @@ fn cancel_transport_failure(
 }
 
 impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
+    /// Take one of the endpoint's places for a call to its workers. The driver has one
+    /// already for a row that waited.
+    fn with_place(
+        &self,
+        acquisition: &Attempt,
+        caller: NamespaceId,
+        endpoint: &str,
+        cancel: bool,
+    ) -> Result<Attempt> {
+        let mut attempt = acquisition.clone();
+        if !attempt
+            .place
+            .as_ref()
+            .is_some_and(|place| place.is_for(caller, endpoint, cancel))
+        {
+            let place = self
+                .nexus_broker
+                .places
+                .take(caller, endpoint, cancel)
+                .inspect_err(|_| {
+                    crate::metrics::record_nexus_wait_for_place(if cancel {
+                        "CancelOperation"
+                    } else {
+                        "StartOperation"
+                    });
+                })?;
+            attempt.place = Some(Arc::new(place));
+        }
+        Ok(attempt)
+    }
+
     async fn stop_nexus_delivery(
         &self,
         row: &OperationRow,
@@ -291,13 +344,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         // Rediscovery can run many times while a worker has the task. The
         // disposable deadline may suppress a duplicate send, but only the
         // durable source can authorize a result, including a timeout.
-        let delivery = self.nexus_broker.workflow_delivery(&row).await;
-        if delivery
-            .as_ref()
-            .is_some_and(NexusDeliveryAuthority::active)
-        {
-            return Ok(());
-        }
+        let delivery = match self.nexus_broker.delivery_state(&row).await {
+            NexusDeliveryState::Open => return Ok(()),
+            NexusDeliveryState::Over(delivery, end) => Some((delivery, end)),
+            NexusDeliveryState::Unknown => None,
+        };
         let source = match self.operation_source(&row, &acquisition, owner).await {
             Err(error)
                 if matches!(
@@ -305,7 +356,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     Some(RecoveryError::Obsolete)
                 ) =>
             {
-                if let Some(delivery) = delivery {
+                if let Some((delivery, _)) = delivery {
                     self.nexus_broker.retire_delivery(&delivery).await;
                 }
                 return Err(error);
@@ -325,10 +376,24 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 .stop_nexus_delivery(&row, &pending, &acquisition, owner)
                 .await;
         }
-        if let Some(delivery) = delivery {
-            return self
-                .expire_worker_delivery(delivery, &pending, source.namespace_id, owner)
-                .await;
+        if let Some((delivery, end)) = delivery {
+            if let Some(error) = end.handler_error() {
+                return self
+                    .expire_worker_delivery(
+                        delivery,
+                        end,
+                        error,
+                        &pending,
+                        source.namespace_id,
+                        owner,
+                    )
+                    .await;
+            }
+            // The queue's node can't take the call before its upgrade. The backoff of a
+            // counted attempt would outlast that, so the same attempt begins again.
+            end.record();
+            delivery.release_destination();
+            self.nexus_broker.retire_delivery(&delivery).await;
         }
         let now = self.clock.now();
         // An already due timer takes priority over redispatch. Discovery
@@ -385,8 +450,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             return Ok(());
         }
         // Discovery learns the endpoint on the first source read. A held
-        // incarnation is recognized before the next slot or source read.
-        let permit = match acquisition.take_reservation() {
+        // incarnation is recognized before the next slot or source read. What
+        // it was held for says which of the two admissions it has got.
+        let (look, call) = match acquisition.take_reservation() {
+            Some(permit) if permit.is_look() => (Some(permit), None),
+            call => (None, call),
+        };
+        let permit = match call {
             Some(permit) => permit,
             None => self.nexus_broker.breakers.after_load(
                 &row,
@@ -400,11 +470,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         };
         match row.incarnation.key.kind {
             OperationKind::NexusStart => {
-                self.invoke_nexus_start(&row, &source, pending, &acquisition, owner, permit)
+                self.invoke_nexus_start(&row, &source, pending, &acquisition, owner, permit, look)
                     .await
             }
             OperationKind::NexusCancel => {
-                self.invoke_nexus_cancel(&row, pending, &acquisition, owner, permit)
+                self.invoke_nexus_cancel(&row, &source, pending, &acquisition, owner, permit, look)
                     .await
             }
             _ => Err(RecoveryError::InvalidIdentity {
@@ -422,6 +492,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     async fn expire_worker_delivery(
         &self,
         delivery: NexusDeliveryAuthority,
+        end: NexusWindowEnd,
+        (error_type, message): (&str, &str),
         pending: &PendingNexusOperation,
         namespace_id: tokeira_types::NamespaceId,
         owner: &Arc<RwLock<ShardOwner>>,
@@ -432,8 +504,12 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         // common/nexus/failure.go:231-250 @ v1.32.0).
         let row = &delivery.row;
         let now = delivery.deadline();
-        delivery.report_destination(true, now);
-        let failure = failure_to_payload(&handler_failure("UPSTREAM_TIMEOUT", "upstream timeout"));
+        if end.counts_against_endpoint() {
+            delivery.report_destination(true, now);
+        } else {
+            delivery.release_destination();
+        }
+        let failure = failure_to_payload(&handler_failure(error_type, message));
         let attempt = row.incarnation.attempt;
         let next_attempt_at = nexus_backoff_at(self.identities.as_ref(), attempt, now);
         let operation_id = pending.operation_id.clone();
@@ -478,12 +554,19 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             Ok(CommitResult::Applied { .. } | CommitResult::Duplicate)
         ) {
             self.nexus_broker.retire_delivery(&delivery).await;
+            end.record();
             if let Some(namespace) = self.resolve_namespace_name(namespace_id).await {
+                // Only a timeout is laid at the worker's door, also when no worker had the
+                // task (service/frontend/nexus_handler.go:450-455,483-486 @ v1.32.0).
+                let source = match end {
+                    NexusWindowEnd::Unanswered => "worker",
+                    _ => "_unknown_",
+                };
                 crate::metrics::record_nexus_outbound_request(
                     &namespace,
                     method,
-                    "worker",
-                    "handler-error:UPSTREAM_TIMEOUT",
+                    source,
+                    &format!("handler-error:{error_type}"),
                 );
                 crate::metrics::record_nexus_outbound_latency(
                     &namespace,
@@ -507,22 +590,28 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     }
 
     // Each admitted attempt reloads exactly one event. The pending
-    // projection carries durations and anchors but no headers. A failed read
-    // must leave the attempt pending rather than silently change its request
-    // (components/nexusoperations/executors.go:382-393,844-851 @ v1.32.0).
-    async fn scheduled_headers(
+    // projection carries durations and anchors but neither headers nor the
+    // endpoint's ID. A failed read must leave the attempt pending rather than
+    // silently change its request
+    // (components/nexusoperations/executors.go:366-393,820-851 @ v1.32.0).
+    async fn scheduled_call(
         &self,
         row: &OperationRow,
         pending: &PendingNexusOperation,
-    ) -> Result<BTreeMap<String, String>> {
+    ) -> Result<ScheduledCall> {
         let run = row.incarnation.key.source_run;
         let event = self.delivery_event(run, pending.scheduled_event_id).await?;
         match event.kind {
             HistoryEventKind::NexusOperationScheduled {
                 operation_id,
                 nexus_header,
+                endpoint,
+                endpoint_id,
                 ..
-            } if operation_id == pending.operation_id => Ok(nexus_header),
+            } if operation_id == pending.operation_id => Ok(ScheduledCall {
+                headers: nexus_header,
+                endpoint_id: Some(endpoint_id).filter(|id| !id.is_empty() && *id != endpoint),
+            }),
             _ => Err(RecoveryError::InvalidIdentity {
                 run,
                 detail: "Nexus scheduled event does not match pending operation",
@@ -560,16 +649,14 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     fn worker_request_error(
         &self,
         pending: &PendingNexusOperation,
+        endpoint: &NexusEndpointConfig,
         cancel: bool,
         error: NexusTransportError,
     ) -> NexusTransportError {
-        let Some(id) = self.nexus_registry.endpoint_id(&pending.endpoint) else {
-            return error;
-        };
         let mut segments = vec![
             "nexus",
             "endpoints",
-            &id,
+            &endpoint.id,
             "services",
             &pending.service,
             &pending.operation,
@@ -585,6 +672,170 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         )
     }
 
+    /// Where the call goes and what its event says.
+    ///
+    /// The endpoint is the one with the ID that the event has. If that one is gone, or
+    /// if 0.9.1 wrote the event, it is the one that has the name now
+    /// (components/nexusoperations/executors.go:929-942 @ v1.32.0). The name is looked
+    /// up first all the same. Nearly always that is the right endpoint already, and
+    /// lookups by name are shared by all who call it, so the ID costs a look only after
+    /// the name went to another endpoint or to none.
+    async fn nexus_call(
+        &self,
+        row: &OperationRow,
+        caller: NamespaceId,
+        pending: &PendingNexusOperation,
+        acquisition: &Attempt,
+        cancel: bool,
+        look: Option<Permit>,
+    ) -> Result<Call> {
+        let Some((mut endpoint, event)) = self.endpoint_of(row, pending, look).await? else {
+            return Ok(Call::NoEndpoint);
+        };
+        // The caller checks the time again, because the reads from here on spend it too.
+        let now = self.clock.now();
+        let budget = if cancel {
+            cancel_request_timeout(pending, now)
+        } else {
+            self.start_budget(row, pending, now).await
+        };
+        if let Err(timeout_type) = budget {
+            return Ok(Call::TooLate(timeout_type));
+        }
+        let mut attempt = acquisition.clone();
+        // Before the read of the history, which is the dear part of a refused look. The
+        // time to answer begins later, so a row that waits here loses nothing of it.
+        if matches!(endpoint.target, EndpointTarget::Worker { .. }) {
+            attempt = self.with_place(&attempt, caller, &pending.endpoint, cancel)?;
+        }
+        let event = match event {
+            Some(event) => event,
+            None => {
+                let event = self.scheduled_call(row, pending).await?;
+                if let Some(id) = event.endpoint_id.as_ref().filter(|id| **id != endpoint.id)
+                    && let Some(renamed) = self.nexus_registry.resolve_id(id).await?
+                {
+                    attempt = match renamed.target {
+                        EndpointTarget::Worker { .. } => {
+                            self.with_place(&attempt, caller, &pending.endpoint, cancel)?
+                        }
+                        EndpointTarget::External { .. } => acquisition.clone(),
+                    };
+                    endpoint = renamed;
+                }
+                event
+            }
+        };
+        Ok(Call::Ready {
+            endpoint,
+            headers: event.headers,
+            attempt,
+        })
+    }
+
+    /// The endpoint that an operation was scheduled at, though its name is missing now.
+    async fn renamed_endpoint(
+        &self,
+        row: &OperationRow,
+        pending: &PendingNexusOperation,
+    ) -> Result<Option<(NexusEndpointConfig, ScheduledCall)>> {
+        let event = self.scheduled_call(row, pending).await?;
+        let Some(id) = &event.endpoint_id else {
+            return Ok(None);
+        };
+        let endpoint = self.nexus_registry.resolve_id(id).await?;
+        Ok(endpoint.map(|endpoint| (endpoint, event)))
+    }
+
+    /// The endpoint that has the operation's name, or else the one that had it when the
+    /// operation was scheduled. Then the event comes with it. `None` means that the
+    /// operation fails for good.
+    ///
+    /// An operation that waits for its endpoint
+    /// ([`NexusEndpointRegistry::known_to_wait`](crate::nexus::NexusEndpointRegistry::known_to_wait))
+    /// is held like one whose destination is down. Nothing is written and no attempt
+    /// is counted, so any number of them can wait without load, and their backoff
+    /// doesn't grow. Of all that wait here for one name, one looks each 30 seconds.
+    /// `look` says that it is this one's turn.
+    async fn endpoint_of(
+        &self,
+        row: &OperationRow,
+        pending: &PendingNexusOperation,
+        mut look: Option<Permit>,
+    ) -> Result<Option<(NexusEndpointConfig, Option<ScheduledCall>)>> {
+        let registry = &self.nexus_registry;
+        let breakers = &self.nexus_broker.breakers;
+        let missing = Destination::missing_endpoint(&pending.endpoint);
+        // The time until the next look counts from here, however long the store takes.
+        let now = self.clock.now();
+        let hold = || breakers.after_load(row, missing.clone(), now);
+        if look.is_none() && registry.known_to_wait(pending.scheduled_at) {
+            look = match hold() {
+                Ok(look) => Some(look),
+                Err(blocked) => {
+                    // The name is missing, and others wait for it. This operation needn't:
+                    // its endpoint can have got another name since.
+                    let renamed = self.renamed_endpoint(row, pending).await;
+                    if !matches!(renamed, Ok(None)) {
+                        breakers.forget_row(row.incarnation);
+                    }
+                    return match renamed? {
+                        Some((endpoint, event)) => Ok(Some((endpoint, Some(event)))),
+                        None => Err(blocked.into()),
+                    };
+                }
+            };
+        }
+        let found = async {
+            if let Some(endpoint) = registry.resolve(&pending.endpoint).await? {
+                return Ok((Some((endpoint, None)), false));
+            }
+            if let Some((endpoint, event)) = self.renamed_endpoint(row, pending).await? {
+                return Ok((Some((endpoint, Some(event))), false));
+            }
+            if registry.waits_if_missing(pending.scheduled_at, now).await? {
+                return Ok((None, true));
+            }
+            // Before it fails for good, the name has the last word. The operation's own
+            // endpoint can have been renamed before the first look and deleted before the
+            // second, while another endpoint got its name. v1.32.0 looks for the ID first
+            // and then for the name, so it finds that one
+            // (components/nexusoperations/executors.go:933-942 @ v1.32.0).
+            let named = registry.resolve(&pending.endpoint).await?;
+            Ok::<_, anyhow::Error>((named.map(|endpoint| (endpoint, None)), false))
+        };
+        let (found, waits) = match found.await {
+            Ok(found) => found,
+            // Nobody knows whether the endpoint exists. The driver comes back to this
+            // operation. If others wait for the name, they wait on: otherwise each of
+            // them would ask the silent store in its turn.
+            Err(error) => {
+                if let Some(look) = look
+                    && breakers.blocked(&missing)
+                {
+                    look.finish(true, now);
+                }
+                return Err(error);
+            }
+        };
+        if !waits {
+            // If the name is missing all the same, those who wait for it look once more.
+            if let Some(look) = look {
+                look.finish(false, now);
+            }
+            return Ok(found);
+        }
+        let look = match look {
+            Some(look) => look,
+            None => hold()?,
+        };
+        look.finish(true, now);
+        hold()?;
+        // Another look has found the endpoint in the meantime, or there is no room to
+        // remember one more name. The driver comes back to the row by itself.
+        anyhow::bail!("endpoint not registered")
+    }
+
     async fn invoke_nexus_start(
         &self,
         row: &OperationRow,
@@ -593,6 +844,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
         permit: Permit,
+        look: Option<Permit>,
     ) -> Result<()> {
         let operation_id = pending.operation_id.clone();
         let endpoint_name = pending.endpoint.clone();
@@ -646,9 +898,23 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             self.invoke_system(row, source.namespace_id, &pending, acquisition, owner)
                 .await?
         } else {
-            match self.nexus_registry.resolve(&endpoint_name) {
-                Some(config) => 'start: {
-                    let callback = if matches!(config.target, EndpointTarget::External { .. }) {
+            // Without an answer from the store nobody knows whether the endpoint
+            // exists. The error leaves the operation as it is, and the driver comes
+            // back to it (components/nexusoperations/executors.go:183-191 @ v1.32.0).
+            let call =
+                self.nexus_call(row, source.namespace_id, &pending, acquisition, false, look);
+            match call.await? {
+                Call::TooLate(timeout_type) => {
+                    permit.finish(false, self.clock.now());
+                    NexusResolution::TimedOut { timeout_type }
+                }
+                Call::Ready {
+                    endpoint,
+                    mut headers,
+                    attempt,
+                } => 'start: {
+                    let acquisition = &attempt;
+                    let callback = if matches!(endpoint.target, EndpointTarget::External { .. }) {
                         // Missing configuration fails the invocation task before the call
                         // (components/nexusoperations/executors.go:143-146,194-197 @ v1.32.0).
                         // Returning an error leaves the operation intact and lets the
@@ -687,13 +953,6 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     } else {
                         None
                     };
-                    if let Err(timeout_type) =
-                        self.start_budget(row, &pending, self.clock.now()).await
-                    {
-                        permit.finish(false, self.clock.now());
-                        break 'start NexusResolution::TimedOut { timeout_type };
-                    }
-                    let mut headers = self.scheduled_headers(row, &pending).await?;
                     // Storage latency spends the same budget as queue time
                     // (components/nexusoperations/executors.go:220-247,387-393 @ v1.32.0).
                     let now = self.clock.now();
@@ -706,7 +965,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     };
                     set_operation_timeout(&pending, now, &mut headers);
                     let timeouts = NexusRequestOptions { request, headers };
-                    match &config.target {
+                    match &endpoint.target {
                         EndpointTarget::External { address } => {
                             let trace_headers = self.nexus_trace_headers();
                             let started_at = std::time::Instant::now();
@@ -766,7 +1025,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 .and_then(|_| validate_worker_content(&input))
                             {
                                 permit.finish(true, self.clock.now());
-                                let error = self.worker_request_error(&pending, false, error);
+                                let error =
+                                    self.worker_request_error(&pending, &endpoint, false, error);
                                 self.record_nexus_outbound_metric(
                                     originator_run_key,
                                     "StartOperation",
@@ -805,6 +1065,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 }
                             };
                             let request = NexusTaskRequest::StartOperation {
+                                endpoint: endpoint.name.clone(),
                                 service,
                                 operation,
                                 request_id: operation_id.clone(),
@@ -822,7 +1083,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 timeouts.request,
                                 &pending,
                             )
-                            .with_breaker(permit);
+                            .with_breaker(permit)
+                            .counted_as(source.effective_deployment());
                             self.nexus_broker
                                 .publish_recoverable_workflow(
                                     self.nexus_broker
@@ -842,8 +1104,9 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     }
                 }
                 // Deletion between admission and delivery is terminal
-                // (components/nexusoperations/executors.go:174-191 @ v1.32.0).
-                None => {
+                // (components/nexusoperations/executors.go:174-191 @ v1.32.0),
+                // except for an operation that an upgrade has brought along.
+                Call::NoEndpoint => {
                     permit.finish(false, self.clock.now());
                     terminal_nexus_failure(
                         &pending,
@@ -868,10 +1131,12 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     async fn invoke_nexus_cancel(
         &self,
         row: &OperationRow,
+        source: &WorkflowState,
         pending: PendingNexusOperation,
         acquisition: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
         permit: Permit,
+        look: Option<Permit>,
     ) -> Result<()> {
         let operation_id = pending.operation_id.clone();
         let endpoint_name = pending.endpoint.clone();
@@ -898,38 +1163,44 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             endpoint_name != SYSTEM_NEXUS_ENDPOINT,
             RecoveryError::Obsolete
         );
-        let Some(config) = self.nexus_registry.resolve(&endpoint_name) else {
-            permit.finish(false, self.clock.now());
-            // The cancellation records the handler failure directly
-            // (components/nexusoperations/executors.go:694-709,864-871 @ v1.32.0).
-            let failure = handler_failure("NOT_FOUND", "endpoint not registered");
-            self.persist_nexus_cancel(
-                row,
-                acquisition,
-                owner,
-                &pending,
-                requested_event_id,
-                NexusCancellationAttemptOutcome::NonRetryableFailure {
-                    failure: failure_to_payload(&failure),
-                },
-            )
-            .await?;
-            return Ok(());
-        };
-
-        // Skip history when the call cannot start, then charge the read
-        // against both clocks (components/nexusoperations/executors.go:715-736,844-851 @ v1.32.0).
-        let options = match cancel_request_timeout(&pending, self.clock.now()) {
-            Err(kind) => Err(kind),
-            Ok(_) => {
-                let headers = self.scheduled_headers(row, &pending).await?;
-                let now = self.clock.now();
-                cancel_request_timeout(&pending, now)
-                    .map(|request| (now, NexusRequestOptions { request, headers }))
+        // As for a start, a store that doesn't answer fails no attempt.
+        let call = self.nexus_call(row, source.namespace_id, &pending, acquisition, true, look);
+        let call = match call.await? {
+            Call::NoEndpoint => {
+                permit.finish(false, self.clock.now());
+                // The cancellation records the handler failure directly
+                // (components/nexusoperations/executors.go:694-709,864-871 @ v1.32.0).
+                let failure = handler_failure("NOT_FOUND", "endpoint not registered");
+                self.persist_nexus_cancel(
+                    row,
+                    acquisition,
+                    owner,
+                    &pending,
+                    requested_event_id,
+                    NexusCancellationAttemptOutcome::NonRetryableFailure {
+                        failure: failure_to_payload(&failure),
+                    },
+                )
+                .await?;
+                return Ok(());
+            }
+            Call::TooLate(timeout_type) => Err(timeout_type),
+            // The reads before the call count against both clocks
+            // (components/nexusoperations/executors.go:673-736,844-851 @ v1.32.0).
+            Call::Ready {
+                endpoint,
+                headers,
+                attempt,
+            } => {
+                let sent_at = self.clock.now();
+                cancel_request_timeout(&pending, sent_at).map(|request| {
+                    let timeouts = NexusRequestOptions { request, headers };
+                    (endpoint, attempt, sent_at, timeouts)
+                })
             }
         };
-        let (sent_at, timeouts) = match options {
-            Ok(request) => request,
+        let (endpoint, attempt, sent_at, timeouts) = match call {
+            Ok(call) => call,
             Err(timeout_type) => {
                 // A failed cancellation leaves the operation running. The
                 // operation timer or completion can still win the race
@@ -962,7 +1233,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     .await;
             }
         };
-        match &config.target {
+        let acquisition = &attempt;
+        match &endpoint.target {
             EndpointTarget::External { address } => {
                 let trace_headers = self.nexus_trace_headers();
                 let started_at = std::time::Instant::now();
@@ -1055,7 +1327,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 cancel_headers(&mut timeouts.headers, &pending.operation_token);
                 if let Err(error) = http_headers(&timeouts.headers) {
                     permit.finish(true, self.clock.now());
-                    let error = self.worker_request_error(&pending, true, error);
+                    let error = self.worker_request_error(&pending, &endpoint, true, error);
                     self.record_nexus_outbound_metric(
                         originator_run_key,
                         "CancelOperation",
@@ -1081,6 +1353,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         .await;
                 }
                 let request = NexusTaskRequest::CancelOperation {
+                    endpoint: endpoint.name.clone(),
                     service,
                     operation_id: operation_id.clone(),
                     operation: pending.operation.clone(),
@@ -1093,7 +1366,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     timeouts.request,
                     &pending,
                 )
-                .with_breaker(permit);
+                .with_breaker(permit)
+                .counted_as(source.effective_deployment());
                 self.nexus_broker
                     .publish_recoverable_workflow(
                         self.nexus_broker

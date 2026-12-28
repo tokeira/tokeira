@@ -18,9 +18,9 @@ use std::sync::atomic::Ordering;
 use time::macros::datetime;
 use tokeira_kernel::{
     BasicKernel, HistoryEvent, Kernel, Link, OfferedBuild, ReplayContext, RetryState,
-    StartWorkflowTaskRequest, VersioningBehavior, VersioningOverride, WorkerDeploymentVersionRef,
-    WorkerVersionStamp, WorkflowStartDelayElapsedRequest, WorkflowTaskWorkerVersion,
-    WorkflowVersioningInfo,
+    StartWorkflowTaskRequest, UserMetadata, VersioningBehavior, VersioningOverride,
+    WorkerDeploymentVersionRef, WorkerVersionStamp, WorkflowStartDelayElapsedRequest,
+    WorkflowTaskWorkerVersion, WorkflowVersioningInfo,
 };
 use tokeira_proto::failure::{ApplicationFailureInfo, Failure, failure::FailureInfo};
 use tokeira_storage::{InMemoryStore, WorkerDeploymentRepository, WriteFence};
@@ -74,12 +74,18 @@ fn request(bytes: Vec<u8>) -> StartRequest {
 }
 
 fn failure() -> Payload {
+    failure_asking(None)
+}
+
+fn failure_asking(delay: Option<i64>) -> Payload {
     Payload::new(
         Failure {
             message: "failed attempt".into(),
             failure_info: Some(FailureInfo::ApplicationFailureInfo(
                 ApplicationFailureInfo {
                     r#type: "retryable".into(),
+                    next_retry_delay: delay
+                        .map(|seconds| prost_types::Duration { seconds, nanos: 0 }),
                     ..Default::default()
                 },
             )),
@@ -309,6 +315,38 @@ async fn zero_timeout_retry_and_cron_copy_the_started_event() {
                 expected.1.filter(|d| d.is_positive())
             );
         }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn no_later_run_gets_the_summary_and_details_of_the_first() {
+    for kind in ["continue-as-new", "retry", "cron"] {
+        let runtime = runtime().await;
+        let mut start = request(vec![1]);
+        start.user_metadata = Some(UserMetadata {
+            summary: Some(Payload::new(b"Ship order 7".to_vec())),
+            details: None,
+        });
+        if kind == "cron" {
+            start.retry_policy = None;
+            start.cron_schedule = Some("@every 2s".into());
+        }
+        runtime.start_workflow(start.clone()).await.unwrap();
+        let mut task = completion(&runtime, &start).await;
+        if kind == "continue-as-new" {
+            task.commands = vec![continue_command(&start)];
+        }
+        runtime.complete_workflow_task(task).await.unwrap();
+        let first = load(&runtime.repo, &start).await;
+        assert_eq!(first.user_metadata, start.user_metadata, "{kind}");
+        let (state, event) = successor(&runtime, &start).await.unwrap();
+        assert_eq!(state.user_metadata, None, "{kind}");
+        let (HistoryEventKind::WorkflowExecutionStartedV2 { user_metadata, .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { user_metadata, .. }) = event.kind
+        else {
+            panic!("start")
+        };
+        assert_eq!(user_metadata, None, "{kind}");
     }
 }
 
@@ -732,6 +770,258 @@ async fn history_failure_preserves_close_and_update_waiter() {
             rx.await.unwrap(),
             UpdateResolution::Rejected { .. }
         ));
+    }
+}
+
+// From the second retry on, a factor that is not a number gives no interval. Without a
+// maximum to wait instead, the chain ends (service/history/workflow/retry.go:100-102 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_retry_without_an_interval_ends_the_chain() {
+    let run_timeout = Duration::seconds(10);
+    for times_out in [false, true] {
+        let runtime = runtime().await;
+        let mut first = request(vec![1]);
+        first.workflow_run_timeout = Some(run_timeout);
+        first.retry_policy.as_mut().unwrap().backoff_coefficient = f64::NAN;
+        runtime.start_workflow(first.clone()).await.unwrap();
+        let failed = completion(&runtime, &first).await;
+        runtime.complete_workflow_task(failed).await.unwrap();
+        let (retry, _) = successor(&runtime, &first).await.expect("the first retry");
+        let begins =
+            retry.started_at + retry.workflow_start_delay.expect("the first retry's delay");
+        release_delay(&runtime, retry.run_key, begins).await;
+        let mut second = first.clone();
+        second.run_key = retry.run_key;
+        second.run_id = retry.run_id;
+        second.now = begins;
+        if times_out {
+            let violation = WorkflowTimeoutViolation::RunTimeout;
+            timeout_at(&runtime, &second, begins + run_timeout, violation).await;
+        } else {
+            let failed = start_task(&runtime, &second).await;
+            runtime.complete_workflow_task(failed).await.unwrap();
+        }
+        assert!(successor(&runtime, &second).await.is_none());
+        let history = runtime
+            .repo
+            .read_history(second.run_key, 0, 64)
+            .await
+            .unwrap();
+        let closed = &history.last().unwrap().kind;
+        assert!(
+            matches!(
+                (times_out, closed),
+                (
+                    false,
+                    HistoryEventKind::WorkflowExecutionFailed {
+                        retry_state: RetryState::Timeout,
+                        ..
+                    }
+                ) | (
+                    true,
+                    HistoryEventKind::WorkflowExecutionTimedOut {
+                        retry_state: RetryState::Timeout,
+                        ..
+                    }
+                )
+            ),
+            "{closed:?}"
+        );
+    }
+}
+
+fn policy(maximum_attempts: u32, excluded: Option<&str>) -> RetryPolicy {
+    RetryPolicy {
+        initial_interval: Duration::milliseconds(100),
+        backoff_coefficient: 1.0,
+        maximum_interval: None,
+        maximum_attempts,
+        non_retryable_error_types: excluded.map(String::from).into_iter().collect(),
+    }
+}
+
+// How the run closed: the retry state that its last event records, and the next run.
+async fn close(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    start: &StartRequest,
+) -> (RetryState, Option<RunId>) {
+    let history = runtime
+        .repo
+        .read_history(start.run_key, 0, 64)
+        .await
+        .unwrap();
+    match &history.last().unwrap().kind {
+        HistoryEventKind::WorkflowExecutionFailed {
+            retry_state,
+            new_execution_run_id,
+            ..
+        }
+        | HistoryEventKind::WorkflowExecutionTimedOut {
+            retry_state,
+            new_execution_run_id,
+            ..
+        } => (retry_state.clone(), *new_execution_run_id),
+        other => panic!("{other:?}"),
+    }
+}
+
+// Feature: runtime-workflow-timeouts, Property 2: a run timeout is answered by the retry
+// policy as a failure is, and records the answer also when a cron run follows
+// (service/history/timer_queue_active_task_executor.go:680-719 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn a_run_timeout_records_what_the_retry_policy_says() {
+    let run_timeout = Duration::seconds(5);
+    // The last of the chain's time is shorter than the policy's interval.
+    let nearly_over = run_timeout + Duration::milliseconds(50);
+    for (retry_policy, execution_timeout, expected) in [
+        (None, None, RetryState::RetryPolicyNotSet),
+        (Some(policy(0, None)), None, RetryState::InProgress),
+        (
+            Some(policy(0, Some("TemporalTimeout:Heartbeat"))),
+            None,
+            RetryState::InProgress,
+        ),
+        (
+            Some(policy(1, None)),
+            None,
+            RetryState::MaximumAttemptsReached,
+        ),
+        (
+            Some(policy(0, Some("TemporalTimeout:StartToClose"))),
+            None,
+            RetryState::NonRetryableFailure,
+        ),
+        (
+            Some(policy(1, Some("TemporalTimeout:StartToClose"))),
+            None,
+            RetryState::NonRetryableFailure,
+        ),
+        (
+            Some(policy(0, None)),
+            Some(nearly_over),
+            RetryState::Timeout,
+        ),
+    ] {
+        for cron in [false, true] {
+            let case = format!("{retry_policy:?}, chain {execution_timeout:?}, cron {cron}");
+            let runtime = runtime().await;
+            let mut start = request(vec![1]);
+            start.retry_policy = retry_policy.clone();
+            start.workflow_run_timeout = Some(run_timeout);
+            start.workflow_execution_timeout = execution_timeout;
+            start.cron_schedule = cron.then(|| "@every 2s".into());
+            runtime.start_workflow(start.clone()).await.unwrap();
+            let violation = WorkflowTimeoutViolation::RunTimeout;
+            timeout_at(&runtime, &start, start.now + run_timeout, violation).await;
+
+            let (retry_state, next) = close(&runtime, &start).await;
+            assert_eq!(retry_state, expected, "{case}");
+            let retried = expected == RetryState::InProgress;
+            assert_eq!(next.is_some(), retried || cron, "{case}");
+            if let Some((next, _)) = successor(&runtime, &start).await {
+                // A cron run is a first attempt again.
+                assert_eq!(next.attempt, if retried { 2 } else { 1 }, "{case}");
+            }
+        }
+    }
+}
+
+// The chain's deadline is rounded to a millisecond, so it can come after that of a run
+// that has all of the chain's time. A scan between the two gives the same answer as a
+// later one (common/util.go:585-588 and service/history/timer_queue_active_task_executor.go:
+// 687-701,834 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn nothing_follows_a_run_that_had_all_of_the_chains_time() {
+    let timeout = Duration::seconds(5);
+    for (late, violation) in [
+        (
+            Duration::microseconds(1),
+            WorkflowTimeoutViolation::RunTimeout,
+        ),
+        (
+            Duration::milliseconds(1),
+            WorkflowTimeoutViolation::ExecutionTimeout,
+        ),
+    ] {
+        for retry_policy in [None, Some(policy(0, None))] {
+            for cron in [false, true] {
+                let runtime = runtime().await;
+                let mut start = request(vec![1]);
+                start.now += Duration::microseconds(600);
+                start.request.received_at = start.now;
+                start.retry_policy = retry_policy.clone();
+                start.workflow_run_timeout = Some(timeout);
+                start.workflow_execution_timeout = Some(timeout);
+                start.cron_schedule = cron.then(|| "@every 2s".into());
+                runtime.start_workflow(start.clone()).await.unwrap();
+                let now = start.now + timeout + late;
+                let entry = runtime.workflow_timeout_tracking.snapshot().remove(0);
+                assert_eq!(
+                    evaluate_workflow_timeout(&entry, now),
+                    Some(violation.clone())
+                );
+                timeout_at(&runtime, &start, now, violation.clone()).await;
+                assert_eq!(
+                    close(&runtime, &start).await,
+                    (RetryState::Timeout, None),
+                    "{late} late, {retry_policy:?}, cron {cron}"
+                );
+            }
+        }
+    }
+}
+
+// A failure's requested delay takes the place of the policy's interval in the decision
+// itself, after the failure's type and the attempts
+// (service/history/workflow/retry.go:42-52,95-111 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn the_delay_that_a_failure_asks_for_decides_the_retry() {
+    let day = Duration::days(1);
+    for (asked, maximum_interval, retry_policy, execution_timeout, expected) in [
+        (30, None, policy(0, None), day, Ok(30)),
+        (30, Some(10), policy(0, None), day, Ok(10)),
+        (0, Some(10), policy(0, None), day, Ok(10)),
+        (0, None, policy(0, None), day, Err(RetryState::Timeout)),
+        (
+            30,
+            None,
+            policy(0, None),
+            Duration::seconds(30),
+            Err(RetryState::Timeout),
+        ),
+        (
+            30,
+            None,
+            policy(1, None),
+            day,
+            Err(RetryState::MaximumAttemptsReached),
+        ),
+        (
+            30,
+            None,
+            policy(0, Some("retryable")),
+            day,
+            Err(RetryState::NonRetryableFailure),
+        ),
+    ] {
+        let case = format!("{asked} s up to {maximum_interval:?}, {retry_policy:?}");
+        let runtime = runtime().await;
+        let mut start = request(vec![1]);
+        start.workflow_execution_timeout = Some(execution_timeout);
+        start.retry_policy = Some(RetryPolicy {
+            maximum_interval: maximum_interval.map(Duration::seconds),
+            ..retry_policy
+        });
+        runtime.start_workflow(start.clone()).await.unwrap();
+        let mut failed = completion(&runtime, &start).await;
+        failed.commands = vec![WorkflowCommand::FailWorkflow {
+            failure: failure_asking(Some(asked)),
+        }];
+        runtime.complete_workflow_task(failed).await.unwrap();
+        let next = successor(&runtime, &start).await;
+        let delay = next.map(|(next, _)| next.workflow_start_delay.unwrap().whole_seconds());
+        let (retry_state, _) = close(&runtime, &start).await;
+        assert_eq!(delay.ok_or(retry_state), expected, "{case}");
     }
 }
 
@@ -1988,9 +2278,6 @@ async fn restart(
             .unwrap()
             .with_clock(clock.clone()),
     );
-    tokeira_storage::prepare_execution_placement(restored.as_ref())
-        .await
-        .unwrap();
     let restarted = timer_deadline_tests::fixture_on(restored.clone(), clock).await;
     restarted.ready().await.unwrap();
     (restored, restarted)
@@ -2122,11 +2409,10 @@ async fn unversioned_compatible_retry_records_no_offer_and_commits_nothing_when_
         due.activities["linked"].worker_versioning,
         Default::default()
     );
-    assert_eq!(
-        tokeira_storage::codec::workflow_state_envelope(
-            &tokeira_storage::codec::encode_workflow_state(&due).unwrap()
-        ),
-        tokeira_storage::codec::WORKFLOW_STATE_ENVELOPE_VERSION
+    let stored = tokeira_storage::codec::encode_workflow_state(&due).unwrap();
+    assert!(
+        !tokeira_storage::codec::workflow_state_sections(&stored)
+            .contains(&tokeira_storage::codec::BUILDS_SECTION)
     );
     take_offer(&runtime, &unversioned, 2).await;
     discovery_tests::stop(&runtime).await;

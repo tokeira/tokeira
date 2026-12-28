@@ -1243,9 +1243,9 @@ mod tests {
         assert_eq!(
             translated.command_annotations[&1],
             tokeira_kernel::CommandAnnotations {
-                nexus_header: Default::default(),
                 event_group_markers: vec![tokeira_kernel::EventGroupMarker::Unset],
                 user_metadata: Some(Default::default()),
+                ..Default::default()
             }
         );
         assert_eq!(translated.commands.len(), 3);

@@ -438,6 +438,26 @@ pub fn to_opt_proto_duration(value: Option<time::Duration>) -> Option<ProtoDurat
     value.map(to_proto_duration)
 }
 
+/// The length of a wire duration that Temporal takes as it is sent, without a check: a
+/// failure's requested retry delay, for example.
+///
+/// Every value has one, as Go's `AsDuration` gives it: what doesn't fit in 64 bits of
+/// nanoseconds becomes the longest or the shortest that does. The seconds are looked at
+/// first, so nanoseconds with the other sign don't bring an overflow back into range
+/// (types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.11).
+pub fn duration_value(value: &ProtoDuration) -> time::Duration {
+    let nanos = value
+        .seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|seconds| seconds.checked_add(i64::from(value.nanos)))
+        .unwrap_or(if value.seconds < 0 {
+            i64::MIN
+        } else {
+            i64::MAX
+        });
+    time::Duration::nanoseconds(nanos)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;

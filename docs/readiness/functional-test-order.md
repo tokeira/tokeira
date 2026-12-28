@@ -221,7 +221,7 @@ Reason in parentheses; see [`excluded.md`](../conformance/v1.31.0/excluded.md).
   `TestWorkflowTaskReportedProblemsReplicationSuite`, `TestVisibilityTestSuite` (all `tests/xdc/`, `tests/ndc/`).
 - **Admin / DLQ / internal task** (internal): `TestAddTasksSuite`,
   `TestAdminBatchRefreshWorkflowTasksTestSuite`, `TestDLQSuite`, `TestPurgeDLQTasksSuite`.
-- **Experimental / out** : `TestArchivalSuite` (experimental),
+- **Experimental / out** : `TestArchivalSuite` (needs an archive, which Tokeira doesn't have),
   `TestTLSFunctionalSuite` (transport/auth — TBD), `TestChasmSuite`,
   `TestChasmTestSuite` (framework internals).
 - **Harness self-tests** (test Temporal's own harness, not the API): `TestFunctionalTestBaseSuite`,

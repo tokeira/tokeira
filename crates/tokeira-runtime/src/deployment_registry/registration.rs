@@ -123,10 +123,20 @@ impl DeploymentRegistry {
         }
     }
 
+    /// End the waits of polls that register their queue, for a node that stops:
+    /// one that waits for a permit is answered as at its deadline, and a refusal
+    /// is told without its hold. There is no way back.
+    ///
+    /// A registration that is being written goes on. Its caller must not be let
+    /// go while the store may still commit it.
+    pub(crate) fn stop_polls(&self) {
+        self.polls_stopped.cancel();
+    }
+
     /// Admit an existing member immediately. A new member can wait for the
     /// physical queue's permit until matching's poll deadline. A refusal holds
-    /// the permit for five seconds unless the caller drops the future or the
-    /// runtime shuts down.
+    /// the permit for five seconds unless the caller drops the future, the
+    /// node stops its polls, or the runtime shuts down.
     ///
     /// `true` if the member is new. Its queue may then route tasks otherwise than
     /// before.
@@ -168,9 +178,17 @@ impl DeploymentRegistry {
         // its hold, expiry of that context cannot turn it into a timeout.
         // service/matching/physical_task_queue_manager.go:771-786,809-817,835-838 @ v1.32.0
         let _guard = self
-            .registration_wait(timeout_at(poll_deadline, queue.permits.acquire()))
+            .registration_wait(async {
+                tokio::select! {
+                    // First, so that the permits which ended holds give back don't
+                    // start one more write for each poll that queued for them.
+                    biased;
+                    () = self.polls_stopped.cancelled() => None,
+                    permit = timeout_at(poll_deadline, queue.permits.acquire()) => permit.ok(),
+                }
+            })
             .await?
-            .map_err(|_| RegistryError::RoutingTimedOut)?
+            .ok_or(RegistryError::RoutingTimedOut)?
             .expect("registration permits are never closed");
         let snapshot = self.routing_after_local_writes(cmd.namespace_id).await?;
         if registered(&snapshot) {
@@ -215,7 +233,13 @@ impl DeploymentRegistry {
         // Keep the registration permit through the delay.
         // Otherwise parallel polls could hammer storage throughout the backoff.
         // service/matching/physical_task_queue_manager.go:771-786,802-838 @ v1.32.0
-        self.registration_wait(sleep(REGISTRATION_BACKOFF)).await?;
+        self.registration_wait(async {
+            tokio::select! {
+                () = self.polls_stopped.cancelled() => {}
+                () = sleep(REGISTRATION_BACKOFF) => {}
+            }
+        })
+        .await?;
         Err(error)
     }
 }

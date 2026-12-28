@@ -19,6 +19,7 @@ use tokeira_proto::{
     common::{Payload, Payloads},
     operatorservice::{AddSearchAttributesRequest, operator_service_server::OperatorService as _},
 };
+use tokio_util::sync::CancellationToken;
 use tonic::Status;
 
 const WORKFLOW: &str = "temporal.api.workflowservice.v1.WorkflowService";
@@ -142,7 +143,7 @@ struct NoDeletion;
 
 #[async_trait]
 impl NamespaceDeletionApi for NoDeletion {
-    async fn reclaim_namespace_runs(&self, _: NamespaceId) -> Result<()> {
+    async fn reclaim_namespace_runs(&self, _: NamespaceId, _: &CancellationToken) -> Result<()> {
         panic!("invalid calls must never delete a namespace")
     }
 }
@@ -172,6 +173,12 @@ fn refusal(method: &str) -> Option<(Code, String)> {
                 Code::PermissionDenied,
                 "Worker versioning v0.2 (Rules-based, deprecated) is disabled on this namespace."
                     .into(),
+            ));
+        }
+        "ListArchivedWorkflowExecutions" => {
+            return Some((
+                Code::InvalidArgument,
+                "Cluster is not configured for visibility archival.".into(),
             ));
         }
         "DescribeDeployment"

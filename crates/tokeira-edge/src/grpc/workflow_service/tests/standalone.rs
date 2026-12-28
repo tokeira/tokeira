@@ -2,7 +2,9 @@
 
 mod cancellation;
 mod current_run;
+mod long_polls;
 mod operators;
+mod shared_forms;
 mod shared_poll;
 mod staged;
 mod surface;
@@ -105,6 +107,24 @@ impl Harness {
         store: Arc<dyn ChasmNodeRepository>,
         sink: Arc<dyn tokeira_runtime::chasm::VisibilitySink>,
     ) -> Self {
+        Self::routed(
+            config,
+            visibility,
+            runtime,
+            store,
+            sink,
+            Arc::new(LocalOnlyRouter),
+        )
+    }
+
+    fn routed(
+        config: ActivityConfig,
+        visibility: Arc<dyn crate::workflow_service::VisibilityApi>,
+        runtime: Arc<dyn WorkflowRuntimeApi>,
+        store: Arc<dyn ChasmNodeRepository>,
+        sink: Arc<dyn tokeira_runtime::chasm::VisibilitySink>,
+        router: Arc<dyn crate::routing::EdgeRouter>,
+    ) -> Self {
         let cache = Arc::new(StaticNamespaceCache);
         let service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
             runtime,
@@ -120,7 +140,7 @@ impl Harness {
             tokeira_runtime::InMemoryBroker::default(),
             // No jitter, so a test that waits a poll out knows when it ends.
             LongPollGate::new(None).with_pinned_poll_jitter(0.0),
-            Arc::new(LocalOnlyRouter),
+            router,
             HistoryWaitRegistry::default(),
         );
         let mut registry = Registry::builder();

@@ -63,11 +63,12 @@ and records the listener in a registry the engine owns. Data plane: every RPC ov
 listener runs the same handler future a daemon would run, on the same runtime the
 in-process endpoint pins handlers to.
 
-Shutdown: `Engine::shutdown` cancels every listener's child token and awaits its server
-task before draining in-process handlers, so the existing coordinator sequence (drain,
-task join, shard release, ownership release, storage close) starts only after no network
-handler can still be admitted. Long polls end because the runtime's shutdown signal
-already releases pollers on the daemon path; the listener relies on the same signal.
+Shutdown: `Engine::shutdown` first refuses new in-process calls and cancels every
+listener's child token, so that no listener takes another connection. Then it ends the
+calls in flight, in process and over the listeners at the same time (section 4). Only
+after that does it cancel the background work and await each listener's server task. The
+rest of the coordinator sequence (what is left of the drain, task join, shard release,
+ownership release, storage close) starts when no network handler can still be admitted.
 
 ## Components and Interfaces
 
@@ -151,6 +152,8 @@ layer for `tokeirad`.
 struct ListenerSlot {
     bound_addr: SocketAddr,
     stop: CancellationToken,                                     // child of background_cancel
+    ended: CancellationToken,                                    // the server and its connections
+    calls: OpenCalls,                                            // counted, and dropped on demand
     task: Arc<tokio::sync::Mutex<Option<JoinHandle<Result<()>>>>>, // taken by whoever drains first
 }
 
@@ -158,35 +161,45 @@ struct ListenerRegistry { slots: Arc<std::sync::Mutex<Vec<ListenerSlot>>> }
 ```
 
 - `Engine` gains a `listeners: ListenerRegistry` field.
-- `EngineListener::shutdown`: cancel `stop`, take and await the task under the listener
-  deadline (30 s), remove the slot, map join/serve errors to `Task` and the timeout to
-  `DrainTimeout`.
-- `Engine::shutdown`: before `coordinator.begin_shutdown()`, cancel every slot's `stop`,
-  then await every slot's task within the engine deadline; a timeout or task error pushes
+- `EngineListener::shutdown`: cancel `stop`, reset the open calls, take and await the task
+  under the listener deadline (30 s), remove the slot, map join/serve errors to `Task` and
+  the timeout to `DrainTimeout`.
+- `Engine::shutdown`: before `coordinator.begin_shutdown()`, cancel every slot's `stop` and
+  give the open calls their time (section 4). After it, reset the calls that are left and
+  await every slot's task within the engine deadline; a timeout or task error pushes
   `EmbeddedShutdownFailure::ListenerDrain` and shutdown continues. The existing sequence
   then runs unchanged.
 - `Drop for Engine`: the existing `background_cancel.cancel()` cancels every child token,
   so listeners stop without awaiting, matching today's drop semantics.
-- `Drop for EngineListener`: cancel `stop` only.
+- `Drop for EngineListener`: cancel `stop` and reset the open calls.
 
 Because the child token is derived from `background_cancel`, no listener can outlive the
 engine's cancellation even if the host forgets both `shutdown` calls.
 
-### 4. In-flight reset on stop
+### 4. In-flight calls on stop
 
 tonic's graceful shutdown closes the accept loop and then waits for every in-flight
-request to finish. A parked long poll finishes only when a task arrives or its 60 s
-timeout elapses (the broker's wait observes no shutdown signal,
-[broker.rs `poll_workflow_inner`](../../../crates/tokeira-runtime/src/broker.rs)), which
-would spend the engine's whole shutdown deadline on one idle worker. The in-process
-endpoint already treats caller cancellation as a server-side reset of the handler
-(`AbortOnDropHandler` in [in_process.rs](../../../crates/tokeira-edge/src/in_process.rs)).
-The listener gives the network path the same semantics on stop: a tower layer mounted
-under the routes races every handler future against the listener's stop token, and on
-stop the handler is dropped, its admission and RAII state are released, and the caller
-receives `UNAVAILABLE`, exactly what an h2 reset produces. Every engine mutation a dropped
-handler started is fenced and deduplicated by the runtime, so the reset is as safe as a
-worker dying mid-call. Property 5 holds an open long poll over the listener during
+request to finish. A parked long poll would finish only when a task arrives or its 60 s
+timeout elapses, which would spend the engine's whole shutdown deadline on one idle
+worker. How that is avoided depends on what stops.
+
+- **The engine** (`Engine::shutdown`) first has every listener take no more connections.
+  Then it ends the waits of all calls, in process and over a listener alike
+  (`CallWaits::end` in [server_stop.rs](../../../crates/tokeira-engine/src/server_stop.rs)):
+  a parked long poll gets the empty answer that it gives at the end of its own time.
+  Other calls get 5 s. A call in the middle of a commit therefore learns its result. The
+  calls that are left then are reset.
+- **One listener** (`EngineListener::shutdown`, or its drop) resets its calls at once. The
+  engine goes on, so nothing ends the waits of this listener's callers alone.
+
+A reset is the work of a tower layer mounted under the routes (`OpenCalls`). It counts the
+calls and races every handler future against a token of the listener. The handler is
+dropped, its admission and RAII state are released, and the caller receives `UNAVAILABLE`,
+exactly what an h2 reset produces. The in-process endpoint treats caller cancellation the
+same way (`AbortOnDropHandler` in
+[in_process.rs](../../../crates/tokeira-edge/src/in_process.rs)). Every engine mutation a
+dropped handler started is fenced and deduplicated by the runtime, so the reset is as safe
+as a worker dying mid-call. Property 5 holds an open long poll over the listener during
 `Engine::shutdown` and asserts completion well inside the deadline.
 
 ### 5. Documentation

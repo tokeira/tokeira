@@ -52,12 +52,12 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 - **Queue_Family**: Identified by `(namespace_id, task_queue, task_kind)`. A queue family contains multiple queue partitions.
 - **Queue_Home**: The placement preference for a queue family partition — determines where workers should poll and where workflow/activity tasks are dispatched. Queue-home is an optimisation for poll/task locality, not an execution correctness boundary. For this spec (MVP), queue-home always equals the bundle owner derived from `bundle_for_partition(partition, bundle_count)`. Independent queue-home placement is deferred to 037-dynamic-placement.
 - **Execution_Home**: The authoritative home of a workflow execution, determined by `hash(namespace_id, workflow_id) -> bundle_id -> owner_node_id`. Used for Start, Signal, Update, Query, Cancel, and exact-run operations. Execution-home is the correctness boundary.
-- **Routing_Snapshot**: A compact data structure published by the controller containing `execution_bundle_owners`, `node_endpoints`, `placement_config`, and a generation counter. Queue-home is derived on demand from `partition → bundle_for_partition → bundle owner` (not pre-materialized, since queue families are unbounded). Advertises only DSQL-confirmed actual ownership. Node endpoints are sourced from DSQL lease rows (the `node_endpoint` column on `shard_lease`), not from membership streams.
+- **Routing_Snapshot**: A compact data structure published by the controller containing `execution_bundle_owners`, `node_endpoints`, `placement_config`, and a generation counter. Queue-home is derived on demand from `partition → bundle_for_partition → bundle owner` (not pre-materialized, since queue families are unbounded). Names the DSQL-confirmed owner of every bundle that has one, and for a bundle between owners the node that is to own it next. A route is a hint and never confers ownership. An owner's endpoint comes from its DSQL lease row (the `node_endpoint` column on `shard_lease`). A next owner's comes from the row in which the controllers record the node (`node_sighting`), or from its registration until that row exists.
 - **Incarnation_Id**: A UUID identifying a runtime node incarnation. Assigned at startup and stable only for the lifetime of the process. Previously called `NodeId` — the name clarifies it is not a durable node identity. The UUID text representation of `IncarnationId` is the canonical owner identity string used in lease APIs (`shard_lease.owner`). All lease owner strings MUST be parseable as `IncarnationId` UUIDs.
-- **Generation_Counter**: A monotonically increasing counter on routing snapshots, persisted in DSQL with CAS protection. Edges and runtimes use it to detect stale snapshots.
+- **Generation_Counter**: A counter that grows by one with each update of a routing subscription. Each subscription counts its own updates, and the subscriber uses the numbers to notice a missing one. A counter of the same type is persisted in DSQL with CAS protection. The controllers go on advancing it, because controllers of 0.9.x count by it.
 - **NotShardOwner**: An error response returned by a runtime when it receives a request for a bundle it does not own. Contains optional `current_owner_node_id` hint and `current_epoch`. Triggers edge recovery (hint routing, controller refresh, or DSQL fallback).
 - **Desired_Placement**: The controller's computed target for which runtimes should own which bundles. Communicated via `DesiredPlacementDirective` on the membership stream.
-- **Actual_Ownership**: The DSQL-confirmed lease state. Only actual ownership is advertised in the RoutingSnapshot.
+- **Actual_Ownership**: The DSQL-confirmed lease state. It alone decides who may write.
 - **Drain_State**: A node lifecycle state indicating the node is being retired. The node stops acquiring new bundles and releases owned bundles.
 - **Placement_Key**: The key used to derive a queue partition. Prefers an explicit application affinity key, then `workflow_id`, then a deterministic fallback.
 - **Execution_Key**: The canonical key `(namespace_id, workflow_id)` used to derive execution-home bundle assignment. All operations on a workflow identity route through this key.
@@ -81,7 +81,7 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 3. THE Placement_Controller SHALL NOT use leader election or a control lease for computing or publishing placement.
 4. WHEN mutating the generation counter, THE Placement_Controller SHALL use a DSQL CAS operation scoped to the singleton row (`UPDATE ... WHERE id = 1 AND generation = $expected RETURNING generation`) so that only one controller succeeds per increment.
 5. THE Placement_Controller SHALL NOT budget DSQL connections, so it needs no controller leadership for them ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
-6. WHEN multiple controllers attempt to advance the generation counter simultaneously, exactly one SHALL succeed and the others SHALL retry with the new base generation.
+6. WHEN multiple controllers attempt to advance the generation counter simultaneously, exactly one SHALL succeed and the others SHALL go on from the generation that won.
 
 ### Requirement 1.2: Controller gRPC Service
 
@@ -110,15 +110,15 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 
 ### Requirement 1.4: Desired vs Actual Placement
 
-**User Story:** As a Tokeira developer, I want the controller to compute desired placement separately from actual ownership, so that the RoutingSnapshot only advertises DSQL-confirmed ownership and placement changes follow a safe convergence loop.
+**User Story:** As a Tokeira developer, I want the controller to compute desired placement separately from actual ownership, so that no route can make a node the owner of a bundle and placement changes follow a safe convergence loop.
 
 #### Acceptance Criteria
 
 1. THE Placement_Controller SHALL compute desired placement and communicate it to runtimes via `DesiredPlacementDirective` messages on the membership stream.
 2. THE Runtime_Node SHALL attempt to acquire or relinquish DSQL leases in response to placement directives.
 3. THE Placement_Controller SHALL observe actual ownership by reading DSQL lease rows.
-4. THE Routing_Snapshot SHALL advertise ONLY actual (DSQL-confirmed) ownership, never desired placement.
-5. THE safe convergence loop SHALL be: desired placement -> directive -> runtime -> CAS/lease -> DSQL -> controller reads actual -> snapshot -> edge routes to actual owner.
+4. WHILE a bundle has an owner, THE Routing_Snapshot SHALL name that actual (DSQL-confirmed) owner, whatever the desired placement says. WHILE a bundle is between owners, it SHALL name the node that is to own it next, because without a route an edge of this release answers UNAVAILABLE, and one of 0.9.x treats the bundle's runs as its own. IF nobody can be named, THEN the last route SHALL stay. A route SHALL NOT confer ownership: a node that is named before its lease is committed SHALL refuse the calls for the bundle ([online-upgrades](../online-upgrades/requirements.md) Requirement 7.5).
+5. THE safe convergence loop SHALL be: desired placement -> directive -> runtime -> CAS/lease -> DSQL -> controller reads actual -> snapshot -> edge routes to actual owner. The route to a next owner runs ahead of it and is confirmed or replaced by it.
 
 
 ---
@@ -172,8 +172,8 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 #### Acceptance Criteria
 
 1. THE LeaseRepository trait SHALL be extended with a `list_bundle_leases` method that returns all current bundle lease rows.
-2. THE `list_bundle_leases` method SHALL return each lease's `bundle_id`, `owner_node_id` (nullable — `None` when unowned), `epoch`, `lease_until` timestamp, and `node_endpoint` (nullable).
-3. THE DsqlRunRepository SHALL implement `list_bundle_leases` by querying `shard_lease` (columns: `shard_id UUID`, `owner TEXT NULL`, `epoch BIGINT`, `lease_expiry TIMESTAMPTZ`, `node_endpoint TEXT NULL`).
+2. THE `list_bundle_leases` method SHALL return each lease's `bundle_id`, `owner_node_id` (nullable), `epoch`, `lease_until` timestamp, `data_version` (0 for a lease that a 0.9.x node wrote), and `node_endpoint` (nullable). A lease SHALL count as free when it has no owner, or when its `lease_until` is the fixed past date that a release writes (3.2).
+3. THE DsqlRunRepository SHALL implement `list_bundle_leases` by querying `shard_lease` (columns: `shard_id UUID`, `owner TEXT NULL`, `epoch BIGINT`, `lease_expiry TIMESTAMPTZ`, `node_endpoint TEXT NULL`, `held_until TIMESTAMPTZ NULL`, `data_version INTEGER NULL`). `lease_until` SHALL be `held_until` where the row has one, and `lease_expiry` otherwise. BEFORE the last two columns exist, it SHALL read the row without them.
 4. THE InMemoryStore SHALL implement `list_bundle_leases` by iterating its `bundle_leases` HashMap. The `bundle_leases` map SHALL use `Option<String>` for the owner field to represent unowned bundles.
 
 ### Requirement 3.2: Lease Relinquish
@@ -183,12 +183,12 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 #### Acceptance Criteria
 
 1. THE LeaseRepository trait SHALL be extended with a `relinquish_bundle` method that releases ownership of a bundle.
-2. WHEN `relinquish_bundle` is called, THE LeaseRepository SHALL set `owner_node_id` to `NULL` (clearing ownership) and advance the epoch, making the bundle available for acquisition by another node.
+2. WHEN `relinquish_bundle` is called, THE LeaseRepository SHALL advance the epoch, clear the node's address, and write a release that every reader understands at once: the all-zero UUID as the owner, which no process has, and a fixed past date as the real expiry. It SHALL also write the rest of the mark ([online-upgrades](../online-upgrades/requirements.md) Requirement 2.3). A 0.9.x node would take a lease without an owner, so the owner SHALL NOT be `NULL`. The autoscaler's leader lease is the exception: its owner SHALL become `NULL`, because either release may lead.
 3. THE `relinquish_bundle` method SHALL validate that the caller's epoch matches the current epoch before releasing.
 4. IF the caller's epoch is stale, THEN THE `relinquish_bundle` method SHALL return a rejection indicating the lease was already transferred.
 5. THE `relinquish_bundle` SHALL use epoch-checked CAS to ensure safe concurrent relinquish.
-6. THE `try_acquire_bundle` method SHALL treat a lease row with `owner IS NULL` as immediately acquirable regardless of `lease_expiry`. The DSQL acquire predicate SHALL include `owner IS NULL` alongside the existing `owner = $caller` and `lease_expiry <= now` conditions.
-7. THE InMemoryStore `try_acquire_bundle` SHALL treat entries with `None` owner as acquirable (advance epoch, set new owner). Acquisition MAY still fail if the caller's epoch is stale or the bundle is in a transitional state unrelated to owner presence.
+6. THE `try_acquire_bundle` method SHALL treat a released lease as immediately acquirable: one with the fixed past date as its real expiry, and one with `owner IS NULL`, as a 0.9.x node releases it. The DSQL statement that takes a lease over SHALL ask for `owner IS NULL` or a real expiry that has passed, and for a data version at or below the caller's ([dsql-shard-leasing](../dsql-shard-leasing/requirements.md) Requirement 13.1).
+7. THE InMemoryStore `try_acquire_bundle` SHALL treat an entry with a `None` owner, which is how it keeps a released bundle, and an entry whose lease has lapsed as acquirable (advance epoch, set new owner). Acquisition MAY still fail if the caller's epoch is stale or the bundle is in a transitional state unrelated to owner presence.
 
 ### Requirement 3.2a: Lease Endpoint Write Path
 
@@ -222,10 +222,10 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 
 #### Acceptance Criteria
 
-1. THE Placement_Controller SHALL compute a Routing_Snapshot containing `execution_bundle_owners: HashMap<BundleId, BundleOwner>` for all owned bundles, where `BundleOwner` includes `node_id` and `epoch`.
+1. THE Placement_Controller SHALL compute a Routing_Snapshot containing `execution_bundle_owners: HashMap<BundleId, BundleOwner>` for all owned bundles, and for each bundle between owners its next owner, if there is one to name (1.4). `BundleOwner` includes `node_id` and `epoch`. For a next owner, the epoch is that of the lease row as it stands.
 2. THE Routing_Snapshot SHALL NOT contain a pre-materialized `queue_partition_homes` map for all queue families, since task queues and namespaces are unbounded. Instead, queue-home resolution SHALL be computed on demand: given a `QueuePartitionKey`, derive `partition -> bundle_for_partition(partition, bundle_count) -> bundle_id`, then look up `bundle_id -> BundleOwner` in `execution_bundle_owners`. The `QueuePartitionHome` is the bundle's owner.
-3. THE Routing_Snapshot SHALL contain a monotonically increasing Generation_Counter persisted in DSQL with CAS protection, so that any controller instance after restart starts from the last published generation.
-4. THE Routing_Snapshot SHALL contain a `node_endpoints: HashMap<Incarnation_Id, NodeEndpoint>` map so that edges can resolve node IDs to concrete network addresses. Node endpoints SHALL be sourced from the `node_endpoint` column on `shard_lease` rows in DSQL, not from membership streams. Membership streams carry pressure metrics only.
+3. THE Routing_Snapshot SHALL contain a Generation_Counter. Each subscription SHALL count its own updates: the snapshot is 1, and each delta adds one. A subscriber that connects again, to the same controller or another one, SHALL start afresh with a snapshot that replaces what it held.
+4. THE Routing_Snapshot SHALL contain a `node_endpoints: HashMap<Incarnation_Id, NodeEndpoint>` map so that edges can resolve node IDs to concrete network addresses. An owner's endpoint SHALL be sourced from the `node_endpoint` column on its `shard_lease` row in DSQL. A next owner may hold no lease yet, so its endpoint SHALL be sourced from its `node_sighting` row, in which the controllers record each node with its address, or from its registration on this controller until that row exists.
 5. THE Routing_Snapshot SHALL contain a `PlacementConfig` with `shard_count`, `bundle_count`, `partition_count`, and `hash_version` for deterministic hash/mapping versioning.
 6. WHEN bundle ownership changes (new acquisition, relinquish, or lease expiry), OR WHEN routing-relevant configuration changes (placement config update, node endpoint change), THE Placement_Controller SHALL recompute and publish an updated Routing_Snapshot.
 7. THE bundle routing entries SHALL include the lease epoch so that edges can include `observed_bundle_epoch` in requests and runtimes can fast-fail on epoch mismatch before attempting a DSQL transaction.
@@ -244,13 +244,13 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 
 ### Requirement 4.3: CAS-Based Generation Counter
 
-**User Story:** As a Tokeira developer, I want the generation counter to be persisted in DSQL with CAS protection, so that multiple active-active controllers produce monotonically ordered snapshots.
+**User Story:** As a Tokeira developer, I want the generation counter to be persisted in DSQL with CAS protection, so that controllers of 0.9.x, which count their snapshots by it, stay in order while they run beside newer ones.
 
 #### Acceptance Criteria
 
 1. THE generation counter SHALL be persisted in a dedicated singleton DSQL row with CAS protection: `UPDATE routing_generation SET generation = generation + 1 WHERE id = 1 AND generation = $expected_generation RETURNING generation`.
 2. THE RoutingDelta SHALL carry `base_generation` and `generation` fields so that subscribers can validate delta ordering.
-3. IF a CAS increment fails (another controller advanced the generation), THE controller SHALL re-read the current generation and retry.
+3. IF a CAS increment fails (another controller advanced the generation), THE controller SHALL go on from the generation that won. Its next increment reads the row again. No update for a subscriber SHALL wait for the increment, and its failure SHALL only be logged.
 
 ### Requirement 4.3a: Generation Storage Surface
 
@@ -343,6 +343,9 @@ The authoritative architecture documents are [035-placement-and-membership](../.
 1. THE Edge_Node SHALL resolve queue-home for a poll request by constructing a `QueuePartitionKey { namespace_id, task_queue, task_kind, queue_partition }` and calling `resolve_queue_home`, which derives the bundle on demand via `bundle_for_partition(partition, bundle_count)` and looks up the bundle owner in `execution_bundle_owners`.
 2. THE Edge_Node SHALL resolve queue-home for task dispatch by deriving the queue partition from the Placement_Key and looking up the derived bundle owner.
 3. WHEN the derived bundle has no current owner or no endpoint in the Routing_Snapshot, THE Edge_Node SHALL fall back to a default routing strategy (round-robin across available runtime nodes). This fallback is a transient availability path, not an independent queue-home preference.
+4. WHEN a node's Routing_Snapshot names another node as the home of a queue and still does so half a second later, THE node SHALL answer the workflow, activity and Nexus polls that wait there for the queue empty, so that their workers poll again. A sticky queue has a home of its own, by its own name, and its polls end in the same way. So do polls that came to the node by the fallback of criterion 3 and wait there when the queue gets its home. For example, a worker that has waited 5 seconds of its minute when its queue moves polls again within a second of the new route and reaches the new home (`service/matching/matching_engine.go:378-430`, `service/matching/pri_matcher.go:631-650` and `common/dynamicconfig/constants.go:1482-1487 @ v1.32.0`).
+5. WHILE the Routing_Snapshot names no home for a queue, or names the node itself, THE node SHALL keep the queue's polls waiting. For example, a queue that comes back within the half second loses no poll. Activity polls differ once the node has given up the queue's shard. THE node SHALL refuse a new one with UNAVAILABLE, which SDKs retry. One that has waited and looks for the queue's home again, for example because the task it was offered is gone, SHALL end empty.
+6. IF a waiting poll has already been given a task when its queue leaves, THEN THE node SHALL answer the poll with that task.
 
 ### Requirement 6.3: Execution-Home Resolution
 
@@ -506,7 +509,7 @@ loading, so that upgrading the controller needs no configuration change.
 2. THE binary SHALL validate the config at startup and fail with a clear error message if `dsql_endpoint` is empty (the controller requires DSQL — there is no in-memory fallback for multi-node coordination).
 3. THE binary SHALL construct a DSQL connection from the config to obtain `LeaseRepository` and `ControlRepository` implementations.
 4. THE binary SHALL start a gRPC server on `grpc_listen_addr` serving the `PlacementController` service (bidirectional streaming for runtime membership, server-streaming for routing subscriptions, unary RPCs for refresh, nominate, mark-draining, and describe-drain).
-5. THE binary SHALL run the placement loop on `placement_interval`: scan DSQL lease state → compute routing snapshot → advance generation via CAS → publish to subscribed edges and runtimes.
+5. THE binary SHALL run the placement loop on `placement_interval`: scan DSQL lease state → compute desired placement and send directives → compute the routing snapshot and publish it to subscribed edges and runtimes. Apart from this order, and at most every 5 seconds, it SHALL advance the persisted generation via CAS.
 6. THE binary SHALL NOT run a connection budget loop ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 1.5).
 7. THE binary SHALL shut down gracefully on SIGTERM or ctrl-c: stop accepting new streams, drain active streams, allow in-flight RPCs to complete.
 8. THE binary SHALL install structured tracing (JSON or text format, configurable via `RUST_LOG` env filter).
@@ -530,5 +533,5 @@ loading, so that upgrading the controller needs no configuration change.
 
 1. THE controller binary SHALL be deployable as an ECS REPLICA service with multiple instances running active-active.
 2. ALL controller instances SHALL independently serve routing snapshots and membership streams — no instance is special.
-3. THE controller SHALL NOT hold any DSQL lease for its own operation (unlike the autoscaler which uses a shard lease for leader election). The only DSQL mutation is CAS on the `routing_generation` singleton row.
+3. THE controller SHALL NOT hold any DSQL lease for its own operation (unlike the autoscaler which uses a shard lease for leader election). The only DSQL mutations are CAS on the `routing_generation` singleton row, the rows in which the controllers record the nodes they hear from (`node_sighting`), and the record that an upgrade's move of shards has ended (`store_upgrade`).
 4. THE controller SHALL expose a health check endpoint (gRPC health or HTTP `/health`) for ECS service health monitoring.

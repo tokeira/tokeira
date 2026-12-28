@@ -1,0 +1,5 @@
+kind: added
+body: Controllers move shards to a new release while both serve. They begin when as many new nodes as old ones have run for 30 seconds, or when an old one stops in that time.
+time: 2026-12-23T17:14:07+00:00
+custom:
+    Slice: daf7770a-fab7-478c-a7e5-469fdfdde388

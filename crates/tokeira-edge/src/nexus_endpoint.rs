@@ -1,22 +1,21 @@
 //! The Nexus endpoint admin: the OperatorService `*NexusEndpoint(s)` CRUD/list
 //! operations, ground-truthed to Temporal `v1.31.0` (`AGENTS §8`).
 //!
-//! This is the thin admission/translation seam over the neutral
-//! [`NexusEndpointStore`] (the table
-//! owner). It validates requests (the verbatim v1.31.0 issues), translates the
-//! public Nexus API spec to the stored form and back, and maps the table owner's
-//! outcomes to the exact gRPC codes. It owns no durable state and implements no
-//! dispatch — runtime dispatch reads the same store via the registry.
+//! This is the thin admission/translation seam over the stored endpoints. It
+//! validates requests (the verbatim v1.31.0 issues), translates the public Nexus
+//! API spec to the stored form and back, and maps the store's outcomes to the
+//! exact gRPC codes. It owns no durable state and implements no dispatch.
 //!
-//! ## Internal-topology deviation (observable contract preserved)
+//! ## Where the calls go
 //!
-//! v1.31.0 splits this work: the frontend validates and forwards create/update/
-//! delete to the matching service that owns the `nexus_endpoints` table, while
-//! get/list read straight from persistence for read-after-write consistency
-//! (`service/frontend/nexus_endpoint_client.go:30-34 @ v1.31.0`). Tokeira collapses
-//! the table owner into one `NexusEndpointStore`; the error codes, messages,
-//! server-authored id/version semantics, and read-after-write behaviour still match
-//! v1.31.0 (the deviation is internal only).
+//! v1.32.0 sends create, update and delete to the one matching host that owns the
+//! table, and reads get and list straight from persistence, so that a client sees
+//! what it wrote (`service/frontend/nexus_endpoint_client.go:30-34 @ v1.32.0`).
+//! Tokeira's table needs no owner: its rows settle a race themselves
+//! ([`NexusEndpointStore`](tokeira_runtime::nexus::NexusEndpointStore)). Get and
+//! list read the store too. A write goes through the node's
+//! [`NexusEndpointRegistry`], which then forgets what it had read, so a call that
+//! follows on the same node uses the new state.
 //!
 //! ## Authorization
 //!
@@ -32,7 +31,7 @@ use async_trait::async_trait;
 use prost::Message as _;
 use tokeira_proto::{common, operatorservice, public::temporal::api::nexus::v1 as nexus_v1};
 use tokeira_runtime::nexus::{
-    NexusEndpointRecord, NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore,
+    NexusEndpointRecord, NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget,
     NexusEndpointStoreError,
 };
 
@@ -59,6 +58,15 @@ fn endpoint_name_matches_regex(name: &str) -> bool {
         .iter()
         .all(|&b| is_alnum(b) || b == b'-')
 }
+
+/// How a description that is present and empty is stored: the payload's field `data` with a
+/// length of zero.
+///
+/// Its usual encoding has no bytes, and a stored description without bytes means that there
+/// is none. v1.32.0 keeps the two apart, because it stores the message with its presence
+/// (`service/frontend/nexus_endpoint_client.go:230-240,460-470 @ v1.32.0`). Any protobuf
+/// reader takes these bytes for an empty payload.
+const EMPTY_DESCRIPTION: &[u8] = &[0x12, 0];
 
 /// The six Nexus endpoint admin limits (the runtime values; the config surface that
 /// carries the v1.31.0-faithful defaults lives in `tokeira-config`, mapped in at the
@@ -130,9 +138,9 @@ impl NexusNamespaceResolver for CacheNamespaceResolver {
     }
 }
 
-/// The Nexus endpoint admin over a [`NexusEndpointStore`].
+/// The Nexus endpoint admin over the node's [`NexusEndpointRegistry`].
 pub struct NexusEndpointAdmin {
-    store: Arc<dyn NexusEndpointStore>,
+    endpoints: NexusEndpointRegistry,
     namespaces: Arc<dyn NexusNamespaceResolver>,
     limits: NexusEndpointLimits,
 }
@@ -145,15 +153,27 @@ impl std::fmt::Debug for NexusEndpointAdmin {
 }
 
 impl NexusEndpointAdmin {
+    /// Administer the endpoints through the registry that the node's dispatch
+    /// uses too, so that the node calls what a client has just written.
     pub fn new(
-        store: Arc<dyn NexusEndpointStore>,
+        endpoints: NexusEndpointRegistry,
         namespaces: Arc<dyn NexusNamespaceResolver>,
         limits: NexusEndpointLimits,
     ) -> Self {
+        // An operator can raise the limits. Over DSQL's own limit for one value its error
+        // would have the client try again without end. Two values of this size fit into
+        // one row. v1.32.0 has no upper bound (common/dynamicconfig/constants.go:615-640
+        // @ v1.32.0).
+        let most = |limit: usize| limit.min(tokeira_storage::value_parts::PART_BYTES);
         Self {
-            store,
+            endpoints,
             namespaces,
-            limits,
+            limits: NexusEndpointLimits {
+                external_url_max_length: most(limits.external_url_max_length),
+                description_max_size: most(limits.description_max_size),
+                task_queue_max_length: most(limits.task_queue_max_length),
+                ..limits
+            },
         }
     }
 
@@ -165,8 +185,9 @@ impl NexusEndpointAdmin {
     ) -> EdgeResult<operatorservice::CreateNexusEndpointResponse> {
         let spec = self.validate_and_translate_spec(req.spec).await?;
         let record = self
-            .store
+            .endpoints
             .create(spec, now_unix_nanos())
+            .await
             .map_err(|e| map_store_error(e, StoreOp::Create))?;
         Ok(operatorservice::CreateNexusEndpointResponse {
             endpoint: Some(self.record_to_proto(record)),
@@ -180,9 +201,11 @@ impl NexusEndpointAdmin {
     ) -> EdgeResult<operatorservice::GetNexusEndpointResponse> {
         validate_endpoint_id(&req.id)?;
         let record = self
-            .store
+            .endpoints
+            .store()
             .get(&req.id)
-            .map_err(|e| map_store_error(e, StoreOp::Get))?;
+            .await
+            .map_err(|e| map_store_error(e, StoreOp::Get(&req.id)))?;
         Ok(operatorservice::GetNexusEndpointResponse {
             endpoint: Some(self.record_to_proto(record)),
         })
@@ -196,8 +219,9 @@ impl NexusEndpointAdmin {
     ) -> EdgeResult<operatorservice::UpdateNexusEndpointResponse> {
         let spec = self.validate_and_translate_spec(req.spec).await?;
         let record = self
-            .store
+            .endpoints
             .update(&req.id, req.version, spec, now_unix_nanos())
+            .await
             .map_err(|e| map_store_error(e, StoreOp::Update))?;
         Ok(operatorservice::UpdateNexusEndpointResponse {
             endpoint: Some(self.record_to_proto(record)),
@@ -214,8 +238,9 @@ impl NexusEndpointAdmin {
         req: operatorservice::DeleteNexusEndpointRequest,
     ) -> EdgeResult<operatorservice::DeleteNexusEndpointResponse> {
         validate_delete_request(&req)?;
-        self.store
+        self.endpoints
             .delete(&req.id)
+            .await
             .map_err(|e| map_store_error(e, StoreOp::Delete))?;
         Ok(operatorservice::DeleteNexusEndpointResponse {})
     }
@@ -229,8 +254,11 @@ impl NexusEndpointAdmin {
     ) -> EdgeResult<operatorservice::ListNexusEndpointsResponse> {
         if !req.name.is_empty() {
             let endpoints = self
-                .store
+                .endpoints
+                .store()
                 .find_by_name(&req.name)
+                .await
+                .map_err(|e| map_store_error(e, StoreOp::List))?
                 .map(|record| vec![self.record_to_proto(record)])
                 .unwrap_or_default();
             return Ok(operatorservice::ListNexusEndpointsResponse {
@@ -250,16 +278,15 @@ impl NexusEndpointAdmin {
         let start_after = if req.next_page_token.is_empty() {
             None
         } else {
-            Some(String::from_utf8(req.next_page_token.clone()).map_err(|_| {
-                EdgeError::FailedPrecondition(
-                    "could not find endpoint indicated by nexus list endpoints next page token"
-                        .to_owned(),
-                )
+            Some(String::from_utf8(req.next_page_token).map_err(|_| {
+                map_store_error(NexusEndpointStoreError::MalformedPageToken, StoreOp::List)
             })?)
         };
         let page = self
-            .store
+            .endpoints
+            .store()
             .list(start_after.as_deref(), page_size)
+            .await
             .map_err(|e| map_store_error(e, StoreOp::List))?;
         Ok(operatorservice::ListNexusEndpointsResponse {
             next_page_token: page
@@ -278,15 +305,17 @@ impl NexusEndpointAdmin {
     /// namespace `namespace_id`, or `None`. `DeleteNamespace` refuses such a
     /// namespace, paging through the whole registry at the default page size
     /// (`service/worker/deletenamespace/activities.go:106-134 @ v1.31.0`).
-    pub fn endpoint_targeting_namespace(
+    pub async fn endpoint_targeting_namespace(
         &self,
         namespace_id: &str,
     ) -> Result<Option<String>, NexusEndpointStoreError> {
         let mut start_after: Option<String> = None;
         loop {
             let page = self
-                .store
-                .list(start_after.as_deref(), self.limits.list_default_page_size)?;
+                .endpoints
+                .store()
+                .list(start_after.as_deref(), self.limits.list_default_page_size)
+                .await?;
             for record in page.entries {
                 if matches!(
                     &record.spec.target,
@@ -403,12 +432,14 @@ impl NexusEndpointAdmin {
 
         // Description: opaque encoded Payload bytes; the size limit is the proto
         // `Size()` of the Payload (`spec.GetDescription().Size() @ v1.31.0`).
-        let description = spec
-            .description
-            .as_ref()
-            .map(|payload| payload.encode_to_vec())
-            .unwrap_or_default();
-        if description.len() > self.limits.description_max_size {
+        let given = spec.description.as_ref();
+        let size = given.map_or(0, |payload| payload.encoded_len());
+        let description = match given {
+            None => Vec::new(),
+            Some(_) if size == 0 => EMPTY_DESCRIPTION.to_vec(),
+            Some(payload) => payload.encode_to_vec(),
+        };
+        if size > self.limits.description_max_size {
             issues.push(format!(
                 "description size exceeds limit of {}",
                 self.limits.description_max_size
@@ -492,15 +523,25 @@ impl NexusEndpointAdmin {
 /// message, which differs between update and delete (`service/matching/
 /// nexus_endpoint_client.go:152,218 @ v1.31.0`).
 #[derive(Clone, Copy)]
-enum StoreOp {
+enum StoreOp<'a> {
     Create,
-    Get,
+    /// With the ID that the client asked for.
+    Get(&'a str),
     Update,
     Delete,
     List,
 }
 
-fn map_store_error(error: NexusEndpointStoreError, op: StoreOp) -> EdgeError {
+/// What a client is told when the store refuses a call or doesn't answer it.
+///
+/// v1.32.0 hides a failed read behind `INTERNAL` with a fixed text, and passes on
+/// what persistence says of a failed write, which is `UNAVAILABLE`
+/// (`service/frontend/nexus_endpoint_client.go:173-178,205-213,287-290`,
+/// `common/persistence/sql/common.go:52-80` and
+/// `common/persistence/sql/nexus_endpoint_store.go:200 @ v1.32.0`). A refusal
+/// that names its own status keeps it, as when the node is short of connections,
+/// closes, or meets an endpoint that a later release wrote.
+fn map_store_error(error: NexusEndpointStoreError, op: StoreOp<'_>) -> EdgeError {
     match error {
         NexusEndpointStoreError::DuplicateName(name) => EdgeError::AlreadyExists(format!(
             "error creating Nexus endpoint. Endpoint with name {name} already registered"
@@ -523,11 +564,33 @@ fn map_store_error(error: NexusEndpointStoreError, op: StoreOp) -> EdgeError {
                 "nexus endpoint version mismatch. received: {received} expected {expected}"
             ))
         }
-        NexusEndpointStoreError::PageTokenNotFound => EdgeError::FailedPrecondition(
-            "could not find endpoint indicated by nexus list endpoints next page token".to_owned(),
-        ),
+        // As for a name over the configured limit. An operator can set that one higher
+        // than what the store can keep.
+        NexusEndpointStoreError::NameTooLong { longest } => invalid_argument(vec![format!(
+            "endpoint name exceeds length limit of {longest}"
+        )]),
+        NexusEndpointStoreError::MalformedPageToken => EdgeError::Internal(LIST_FAILED.to_owned()),
+        NexusEndpointStoreError::Store(cause) => {
+            tracing::warn!(error = ?cause, "a call for Nexus endpoints failed in the store");
+            if let Some(closed) = cause.downcast_ref::<tokeira_storage::StorageClosed>() {
+                return EdgeError::StoreUnavailable(closed.to_string());
+            }
+            match (EdgeError::from(cause), op) {
+                (EdgeError::Internal(_) | EdgeError::StoreUnavailable(_), StoreOp::Get(id)) => {
+                    EdgeError::Internal(format!("error looking up Nexus endpoint with ID `{id}`"))
+                }
+                (EdgeError::Internal(_) | EdgeError::StoreUnavailable(_), StoreOp::List) => {
+                    EdgeError::Internal(LIST_FAILED.to_owned())
+                }
+                (EdgeError::Internal(message), _) => EdgeError::ServiceUnavailable(message),
+                (classified, _) => classified,
+            }
+        }
     }
 }
+
+/// `service/frontend/nexus_endpoint_client.go:212 @ v1.32.0`.
+const LIST_FAILED: &str = "error listing Nexus endpoints";
 
 /// `getEndpointIDIssues @ v1.31.0`: id non-empty and a parseable UUID.
 fn validate_endpoint_id(id: &str) -> EdgeResult<()> {
@@ -602,7 +665,10 @@ fn validate_external_url(url: &str, max_length: usize) -> Result<(), String> {
             "invalid target URL scheme: {scheme:?}, expected http or https"
         ));
     }
-    Ok(())
+    // Go's parser takes a NUL after the `#`, and so does v1.32.0
+    // (service/frontend/nexus_endpoint_client.go:357-362 @ v1.32.0). DSQL can't store one,
+    // and its error would have the client try again without end.
+    crate::text_admission::check_text("TargetUrl", url)
 }
 
 /// Join accumulated validation issues into one `INVALID_ARGUMENT`
@@ -627,8 +693,12 @@ fn unix_nanos_to_timestamp(nanos: i64) -> Option<prost_types::Timestamp> {
 }
 
 #[cfg(test)]
-mod tests {
-    use tokeira_runtime::nexus::InMemoryNexusEndpointStore;
+pub(crate) mod tests {
+    use tokeira_runtime::nexus::{NexusEndpointPage, NexusEndpointStore};
+    use tokeira_storage::{
+        InMemoryStore,
+        test_hooks::{StoreFault, repository::backend_fault},
+    };
 
     use super::*;
 
@@ -648,8 +718,15 @@ mod tests {
     }
 
     fn admin(existing_namespaces: &[&str]) -> NexusEndpointAdmin {
+        admin_over(Arc::new(InMemoryStore::default()), existing_namespaces)
+    }
+
+    fn admin_over(
+        store: Arc<dyn NexusEndpointStore>,
+        existing_namespaces: &[&str],
+    ) -> NexusEndpointAdmin {
         NexusEndpointAdmin::new(
-            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusEndpointRegistry::new(store),
             Arc::new(FakeResolver {
                 existing: existing_namespaces.iter().map(|s| s.to_string()).collect(),
             }),
@@ -727,6 +804,45 @@ mod tests {
             .expect("endpoint");
         assert_eq!(got.id, endpoint.id);
         assert_eq!(got.version, 1);
+    }
+
+    /// `Description` is the client's message, in both directions
+    /// (service/frontend/nexus_endpoint_client.go:237,466 @ v1.32.0).
+    #[tokio::test]
+    async fn an_empty_description_is_not_the_same_as_none() {
+        let row = format!("| `nexus_endpoint.rs EMPTY_DESCRIPTION = {EMPTY_DESCRIPTION:02x?}` | ");
+        assert!(
+            include_str!("../../../.kiro/specs/online-upgrades/design.md")
+                .lines()
+                .any(|line| line.starts_with(&row)),
+            "missing {row}"
+        );
+        let mut admin = admin(&[]);
+        // An empty payload has no size, so it passes the smallest limit.
+        admin.limits.description_max_size = 0;
+        let mut spec = external_spec("empty", "https://h");
+        let created = create(&admin, spec.clone()).await.unwrap();
+        assert_eq!(created.spec.as_ref(), Some(&spec));
+        let mut version = created.version;
+        for description in [Some(common::Payload::default()), None] {
+            spec.description = description;
+            let request = operatorservice::UpdateNexusEndpointRequest {
+                id: created.id.clone(),
+                version,
+                spec: Some(spec.clone()),
+            };
+            let updated = admin.update(request).await.unwrap().endpoint.unwrap();
+            assert_eq!(updated.spec.as_ref(), Some(&spec));
+            version = updated.version;
+            let id = created.id.clone();
+            let request = operatorservice::GetNexusEndpointRequest { id };
+            let got = admin.get(request).await.unwrap().endpoint.unwrap();
+            assert_eq!(got.spec.as_ref(), Some(&spec));
+        }
+        spec.name = "empty-at-first".to_owned();
+        spec.description = Some(common::Payload::default());
+        let created = create(&admin, spec.clone()).await.unwrap();
+        assert_eq!(created.spec, Some(spec));
     }
 
     // Worker target round-trips the namespace NAME (not the resolved id).
@@ -827,6 +943,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn external_url_refuses_a_nul_that_the_store_cannot_keep() {
+        let admin = admin(&[]);
+        let created = create(&admin, external_spec("ep", "https://h/#a"))
+            .await
+            .unwrap();
+        let spec = external_spec("ep", "https://h/#a\0");
+        let update = operatorservice::UpdateNexusEndpointRequest {
+            id: created.id,
+            version: created.version,
+            spec: Some(spec.clone()),
+        };
+        for refused in [
+            create(&admin, spec).await.unwrap_err(),
+            admin.update(update).await.unwrap_err(),
+        ] {
+            assert_eq!(
+                expect_bad_request(refused),
+                "TargetUrl must not contain the NUL character (U+0000)."
+            );
+        }
+        // Before the `#` Go's parser refuses it itself.
+        let refused = create(&admin, external_spec("ep", "https://h/a\0"));
+        let message = expect_bad_request(refused.await.unwrap_err());
+        assert!(
+            message.contains("invalid control character in URL"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
     async fn external_url_accepts_empty_host_at_creation() {
         let admin = admin(&[]);
         let spec = external_spec("ep", "http://");
@@ -896,6 +1042,49 @@ mod tests {
             .await
             .unwrap_err();
         assert!(expect_bad_request(err).contains("invalid target URL: parse"));
+    }
+
+    // However far an operator raises the limits, DSQL takes 1 MiB for one value.
+    #[tokio::test]
+    async fn no_limit_goes_beyond_what_the_store_can_keep() {
+        const LONGEST: usize = 983_040;
+        let admin = NexusEndpointAdmin::new(
+            NexusEndpointRegistry::new(Arc::new(InMemoryStore::default())),
+            Arc::new(FakeResolver {
+                existing: vec!["ns".to_owned()],
+            }),
+            NexusEndpointLimits {
+                external_url_max_length: usize::MAX,
+                description_max_size: usize::MAX,
+                task_queue_max_length: usize::MAX,
+                ..Default::default()
+            },
+        );
+        let spec = |more: usize| {
+            let start = "https://h/";
+            let url = start.to_owned() + &"x".repeat(LONGEST - start.len() + more);
+            // The rest of the payload's encoding is its key and its length.
+            let data = vec![b'd'; LONGEST - 4 + more];
+            let description = tokeira_proto::public::temporal::api::common::v1::Payload {
+                data,
+                ..Default::default()
+            };
+            assert_eq!(description.encoded_len(), LONGEST + more);
+            nexus_v1::EndpointSpec {
+                description: Some(description),
+                ..external_spec("ep", &url)
+            }
+        };
+        let refused = create(&admin, spec(1)).await.unwrap_err();
+        assert_eq!(
+            expect_bad_request(refused),
+            "target URL length exceeds limit of 983040, \
+             description size exceeds limit of 983040"
+        );
+        create(&admin, spec(0)).await.expect("the longest values");
+        let queue = "q".repeat(LONGEST + 1);
+        let refused = create(&admin, worker_spec("ep2", "ns", &queue)).await;
+        assert!(expect_bad_request(refused.unwrap_err()).contains("taskQueue length"));
     }
 
     // Feature: api-conformance-nexus-admin, Property 3: id validators.
@@ -1017,5 +1206,235 @@ mod tests {
             .await
             .unwrap_err();
         assert!(expect_bad_request(err).contains("page_size exceeds limit of"));
+    }
+
+    fn list(token: &[u8], name: &str) -> operatorservice::ListNexusEndpointsRequest {
+        operatorservice::ListNexusEndpointsRequest {
+            page_size: 0,
+            next_page_token: token.to_vec(),
+            name: name.to_owned(),
+        }
+    }
+
+    /// An administrator can ask any node, and each one sees at once what was done
+    /// through another.
+    #[tokio::test]
+    async fn two_nodes_administer_the_same_endpoints() {
+        let store = Arc::new(InMemoryStore::default());
+        let (one, other) = (
+            admin_over(store.clone(), &[]),
+            admin_over(store.clone(), &[]),
+        );
+        let made = create(&one, external_spec("ep", "https://a"))
+            .await
+            .unwrap();
+        let get = operatorservice::GetNexusEndpointRequest {
+            id: made.id.clone(),
+        };
+        assert_eq!(
+            other.get(get.clone()).await.unwrap().endpoint,
+            Some(made.clone())
+        );
+        assert!(matches!(
+            create(&other, external_spec("ep", "https://b")).await,
+            Err(EdgeError::AlreadyExists(_))
+        ));
+
+        let update = operatorservice::UpdateNexusEndpointRequest {
+            id: made.id.clone(),
+            version: made.version,
+            spec: Some(external_spec("ep", "https://b")),
+        };
+        let updated = other.update(update.clone()).await.unwrap().endpoint;
+        assert_eq!(one.get(get.clone()).await.unwrap().endpoint, updated);
+        // The first node's client has an old version now.
+        assert!(matches!(
+            one.update(update).await,
+            Err(EdgeError::FailedPrecondition(message))
+                if message == "nexus endpoint version mismatch. received: 1 expected 2"
+        ));
+
+        // A delete with the old version still deletes, as in v1.32.0
+        // (`service/matching/nexus_endpoint_client.go:202-235 @ v1.32.0`).
+        one.delete(operatorservice::DeleteNexusEndpointRequest {
+            id: made.id,
+            version: made.version,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(other.get(get).await, Err(EdgeError::NotFound(_))));
+        assert!(
+            other
+                .list(list(b"", ""))
+                .await
+                .unwrap()
+                .endpoints
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn a_token_that_no_listing_gave_is_an_internal_error() {
+        for token in [&b"not-an-id"[..], &[0xff]] {
+            let error = admin(&[]).list(list(token, "")).await.unwrap_err();
+            assert!(
+                matches!(&error, EdgeError::Internal(message)
+                    if message == "error listing Nexus endpoints"),
+                "{error:?}"
+            );
+        }
+    }
+
+    /// A store that fails each call in one way.
+    #[derive(Debug)]
+    pub(crate) struct Failing(pub(crate) fn() -> anyhow::Error);
+
+    #[async_trait]
+    impl NexusEndpointStore for Failing {
+        async fn create(
+            &self,
+            _: NexusEndpointSpec,
+            _: i64,
+        ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
+            Err((self.0)().into())
+        }
+        async fn get(&self, _: &str) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
+            Err((self.0)().into())
+        }
+        async fn update(
+            &self,
+            _: &str,
+            _: i64,
+            _: NexusEndpointSpec,
+            _: i64,
+        ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
+            Err((self.0)().into())
+        }
+        async fn delete(&self, _: &str) -> Result<(), NexusEndpointStoreError> {
+            Err((self.0)().into())
+        }
+        async fn list(
+            &self,
+            _: Option<&str>,
+            _: usize,
+        ) -> Result<NexusEndpointPage, NexusEndpointStoreError> {
+            Err((self.0)().into())
+        }
+        async fn find_by_name(
+            &self,
+            _: &str,
+        ) -> Result<Option<NexusEndpointRecord>, NexusEndpointStoreError> {
+            Err((self.0)().into())
+        }
+        async fn complete_since(
+            &self,
+        ) -> Result<Option<time::OffsetDateTime>, NexusEndpointStoreError> {
+            Err((self.0)().into())
+        }
+    }
+
+    /// The errors of each administration call, in the order create, update,
+    /// delete, get, list, list by name.
+    async fn failures(cause: fn() -> anyhow::Error) -> [EdgeError; 6] {
+        let admin = admin_over(Arc::new(Failing(cause)), &[]);
+        let id = "00000000-0000-0000-0000-000000000001".to_owned();
+        let spec = external_spec("ep", "https://a");
+        [
+            create(&admin, spec.clone()).await.unwrap_err(),
+            admin
+                .update(operatorservice::UpdateNexusEndpointRequest {
+                    id: id.clone(),
+                    version: 1,
+                    spec: Some(spec),
+                })
+                .await
+                .unwrap_err(),
+            admin
+                .delete(operatorservice::DeleteNexusEndpointRequest {
+                    id: id.clone(),
+                    version: 1,
+                })
+                .await
+                .unwrap_err(),
+            admin
+                .get(operatorservice::GetNexusEndpointRequest { id })
+                .await
+                .unwrap_err(),
+            admin.list(list(b"", "")).await.unwrap_err(),
+            admin.list(list(b"", "ep")).await.unwrap_err(),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_store_without_an_answer_is_unavailable_to_writes_and_internal_to_reads() {
+        // A database that is out of reach, and a fault that nobody has classified.
+        let causes: [(fn() -> anyhow::Error, &str); 2] = [
+            (
+                || backend_fault::<()>(StoreFault::TimeoutBeforeApply).unwrap_err(),
+                "store operation timed out",
+            ),
+            (|| anyhow::anyhow!("no such column"), "no such column"),
+        ];
+        for (cause, said) in causes {
+            let [create, update, delete, get, list, by_name] = failures(cause).await;
+            for write in [create, update, delete].map(tonic::Status::from) {
+                assert_eq!(write.code(), tonic::Code::Unavailable);
+                assert!(write.message().contains(said), "{write:?}");
+            }
+            for (read, expected) in [
+                (
+                    get,
+                    "error looking up Nexus endpoint with ID \
+                     `00000000-0000-0000-0000-000000000001`",
+                ),
+                (list, "error listing Nexus endpoints"),
+                (by_name, "error listing Nexus endpoints"),
+            ] {
+                let read = tonic::Status::from(read);
+                assert_eq!(read.code(), tonic::Code::Internal);
+                assert_eq!(read.message(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_too_long_for_the_store_is_refused_like_one_over_the_limit() {
+        let refused = NexusEndpointStoreError::NameTooLong { longest: 987 };
+        let refused = tonic::Status::from(map_store_error(refused, StoreOp::Create));
+        assert_eq!(refused.code(), tonic::Code::InvalidArgument);
+        let limit = "endpoint name exceeds length limit of 987";
+        assert!(refused.message().contains(limit), "{refused:?}");
+    }
+
+    #[tokio::test]
+    async fn a_node_short_of_connections_or_closing_says_so_on_each_call() {
+        for error in failures(|| tokeira_storage::PersistenceCapacityExhausted.into()).await {
+            assert!(
+                matches!(error, EdgeError::PersistenceLimitExceeded),
+                "{error:?}"
+            );
+        }
+        for error in failures(|| tokeira_storage::StorageClosed.into()).await {
+            assert!(matches!(error, EdgeError::StoreUnavailable(_)), "{error:?}");
+        }
+    }
+
+    // A node of the later release can answer the next try.
+    #[tokio::test]
+    async fn an_endpoint_of_a_later_release_is_unavailable_to_each_call() {
+        let unknown = || {
+            tokeira_storage::codec::UnknownStoredForm {
+                kind: "Nexus endpoint target",
+                found: 0,
+            }
+            .into()
+        };
+        for error in failures(unknown).await.map(tonic::Status::from) {
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+            assert_eq!(
+                error.message(),
+                "stored data is not readable by this node, please retry"
+            );
+        }
     }
 }

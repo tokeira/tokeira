@@ -474,6 +474,8 @@ pub(crate) fn control_loop_tick(
 
 ### Drain Loop Changes
 
+> For workflow tasks this is replaced by [workflow-dispatch](../workflow-dispatch/requirements.md#requirement-7-recoverable-sticky-dispatch), whose Requirement 7 also replaces `sticky_expires_at`: a sticky affinity has no expiry.
+
 The existing `drain_once` function in `backlog.rs` gains a `FairnessState` parameter:
 
 ```rust

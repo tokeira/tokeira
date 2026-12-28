@@ -37,6 +37,7 @@ use tokeira_storage::{
 };
 use tokeira_types::{DEFAULT_NAMESPACE_ID, NamespaceId};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tonic::Code;
 use tracing_subscriber::{layer::SubscriberExt as _, util::SubscriberInitExt as _};
 use uuid::Uuid;
@@ -626,6 +627,31 @@ async fn a_finished_batch_is_deleted_after_the_retention() {
     b.finish().await;
 }
 
+/// A stop waits for the look for old batches, which can find a thousand of them. It
+/// deletes no further one then, and leaves them to the next node.
+#[tokio::test(start_paused = true)]
+async fn a_node_that_stops_leaves_old_batches_to_the_next() {
+    let (cluster, targets) = Cluster::with_workflows(1).await;
+    let a = cluster.node("a", RecordingRuntime::default()).await;
+    a.start(listed("job", signal(), targets))
+        .await
+        .expect("start");
+    a.finish().await;
+    tokio::time::advance(ResolvedNamespace::default().retention.unsigned_abs()).await;
+
+    let b = cluster.node("b", RecordingRuntime::default()).await;
+    b.tasks.begin_shutdown();
+    let stopping = b.tasks.cancellation_token();
+    b.batches.clone().sweep(b.service.clone(), stopping).await;
+    assert!(cluster.stored("job").await.is_some());
+
+    let c = cluster.node("c", RecordingRuntime::default()).await;
+    c.sweep();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(cluster.stored("job").await, None);
+    c.finish().await;
+}
+
 /// A deleted namespace takes its batches with it, and the node that works one stops.
 #[tokio::test(start_paused = true)]
 async fn a_deleted_namespace_takes_its_batches_with_it() {
@@ -640,7 +666,7 @@ async fn a_deleted_namespace_takes_its_batches_with_it() {
     b.start(queried("two", signal())).await.expect("start");
     let began = Instant::now();
     b.service
-        .reclaim_namespace_runs(DEFAULT_NAMESPACE_ID)
+        .reclaim_namespace_runs(DEFAULT_NAMESPACE_ID, &CancellationToken::new())
         .await
         .expect("reclaim");
     a.finish().await;
@@ -649,6 +675,45 @@ async fn a_deleted_namespace_takes_its_batches_with_it() {
     for job_id in ["one", "two"] {
         assert_eq!(cluster.stored(job_id).await, None);
     }
+}
+
+/// The stack ends while a namespace's first run is being deleted. That deletion
+/// is finished, with its visibility record, and the second run is left.
+#[tokio::test(start_paused = true)]
+async fn a_stopped_reclaim_finishes_its_run_and_begins_no_other() {
+    let (cluster, _) = Cluster::with_workflows(2).await;
+    let node = cluster.node("a", RecordingRuntime::holding_after(0)).await;
+    let stopping = CancellationToken::new();
+    let reclaim = {
+        let (service, stopping) = (node.service.clone(), stopping.clone());
+        tokio::spawn(async move {
+            let namespace = DEFAULT_NAMESPACE_ID;
+            service.reclaim_namespace_runs(namespace, &stopping).await
+        })
+    };
+    node.runtime.arrived(1).await;
+    stopping.cancel();
+    node.runtime.open();
+    let ended = tokio::time::timeout(Duration::from_secs(1), reclaim).await;
+    ended.expect("it ends").expect("no panic").expect("reclaim");
+    assert_eq!(node.runtime.calls().len(), 1);
+    assert_eq!(cluster.visibility.deleted.load(Ordering::Relaxed), 1);
+}
+
+/// A reclaim that begins as the stack ends leaves the namespace's batches alone.
+#[tokio::test(start_paused = true)]
+async fn a_reclaim_after_the_stop_deletes_no_batch() {
+    let cluster = Cluster::new();
+    left_behind(&cluster, DEFAULT_NAMESPACE_ID, queried("job", signal())).await;
+    let node = cluster.node("a", RecordingRuntime::default()).await;
+    let stopping = CancellationToken::new();
+    stopping.cancel();
+    let reclaimed = node
+        .service
+        .reclaim_namespace_runs(DEFAULT_NAMESPACE_ID, &stopping)
+        .await;
+    reclaimed.expect("reclaim");
+    assert!(cluster.stored("job").await.is_some());
 }
 
 /// A batch that was started as its namespace went away is found and deleted.

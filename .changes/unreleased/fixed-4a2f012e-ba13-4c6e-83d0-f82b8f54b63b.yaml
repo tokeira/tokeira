@@ -1,0 +1,5 @@
+kind: fixed
+body: When a placement controller loses access to the store, nodes keep their routes and reconnect so they can learn about shards that moved.
+time: 2026-12-24T11:41:39+00:00
+custom:
+    Slice: 4a2f012e-ba13-4c6e-83d0-f82b8f54b63b

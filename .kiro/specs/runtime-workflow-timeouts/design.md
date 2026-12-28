@@ -49,7 +49,7 @@ flowchart TD
 
 **Runtime-local tracking state, not a storage query.** Unlike the timer scanner (which queries `list_due_timers`), there is no dedicated storage API for "runs approaching timeout." Scanning all open runs in storage would be expensive and wasteful. Instead, the runtime maintains an in-memory `WorkflowTimeoutTrackingState` populated from the `Start` command's committed transition. This is the same pattern used by the activity timeout scanner.
 
-**Tracking state is minimal.** The tracking state stores only what the scanner needs: `RunKey`, `workflow_execution_timeout`, `workflow_run_timeout`, `started_at`, and `has_retry_policy`. It does not duplicate the full `WorkflowState`. Timeout durations are captured at start time and do not change during the run's lifetime.
+**Tracking state is minimal.** The scanner needs `RunKey`, `workflow_execution_timeout`, `workflow_run_timeout` and `started_at` to find a timeout. An entry also has `has_retry_policy`, which decides nothing: what follows a run timeout is decided from the run itself (Property 2). The tracking state does not duplicate the full `WorkflowState`. Timeout durations are captured at start time and do not change during the run's lifetime.
 
 **Execution timeout takes precedence.** When both execution and run timeouts fire for the same run in the same scan cycle, only one `WorkflowExecutionTimedOut` command is submitted with `timeout_type: ExecutionTimeout`. This avoids redundant commands and matches Temporal's semantics where execution timeout is the outer bound.
 
@@ -287,11 +287,11 @@ WorkflowTimeoutScanner loop:
 
 **Validates: Requirements 1.1, 1.4, 2.1, 2.3, 2.4**
 
-### Property 2: Retry state derivation from retry policy presence
+### Property 2: A run timeout records the retry decision
 
-*For any* `WorkflowTimeoutEntry` where a timeout violation is detected, the scanner shall set `retry_state` to `RetryState::Timeout` if `has_retry_policy` is `true`, and `RetryState::RetryPolicyNotSet` if `has_retry_policy` is `false`.
+*For any* retry policy, attempt and cron schedule, a run timeout before the execution deadline shall record the retry state that `workflow_retry` gives for a start-to-close timeout, and shall start a retry exactly when that state is `InProgress`. At the execution deadline the scanner shall record `RetryState::Timeout` and start nothing, whether or not there is a policy or a schedule.
 
-**Validates: Requirements 1.2**
+**Validates: Requirements 1.2, 2.5**
 
 ### Property 3: All commands in a scan cycle share the same now timestamp
 
@@ -371,7 +371,7 @@ Each property test will:
 - Be tagged with a comment referencing the design property.
 - Tag format: `// Feature: runtime-workflow-timeouts, Property N: <title>`
 
-**Pure function properties (highest value):** Properties 1 and 2 test `evaluate_workflow_timeout` and the retry state derivation, which are pure functions with a rich input space (two optional timeout durations, a started_at timestamp, a now timestamp, and a boolean). Generators produce random `WorkflowTimeoutEntry` values with random timeout configurations and timestamps. These are the highest-value property tests because they cover the core timeout logic without any mocking.
+**Pure function properties (highest value):** Property 1 tests `evaluate_workflow_timeout`, a pure function with a rich input space (two optional timeout durations, a started_at timestamp and a now timestamp). Generators produce random `WorkflowTimeoutEntry` values with random timeout configurations and timestamps. It covers the core timeout logic without any mocking. Property 2 has few cases, so its tests go through all of them on a real runtime, and on the wire after a restart.
 
 **Timestamp consistency (Property 3):** A generator produces random sets of `WorkflowTimeoutEntry` values. A mock lane captures submitted commands. The test verifies that all `now` values in commands from a single scan cycle are identical.
 

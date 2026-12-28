@@ -1128,10 +1128,15 @@ provider rather than a system Workflow or in-process Firecracker actuation.
 
 Format version 2 keeps the positional record in `record_data` and appends
 the optional check as a separate postcard value. Version 1 and a version 2
-prefix with no suffix both mean no result. An older reader can read version
-2 and drops the check on rewrite. An unknown version fails by number.
-For example, the first sweep after an older writer drops a result checks
-the configuration again if it still has groups.
+prefix with no suffix both mean no result. An unknown version fails by
+number.
+
+While a store in use is upgraded (`.kiro/specs/online-upgrades/design.md`),
+nodes of release 0.9.1 and of this release read and write the same
+records. 0.9.1 reads version 2, ignores the check and drops it when it
+writes the record. Nothing else is lost. For example, a node of 0.9.1
+changes a controller that has a result. The next sweep of this release
+finds none and checks the configuration again if it still has groups.
 
 ```rust
 pub struct ControllerRecord {

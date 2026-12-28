@@ -339,8 +339,8 @@ has a required property-based test task. Corpus checkpoints run the named suites
   - [x] 3.10 Preserve SQL error status on workflow and activity visibility reads.
     - DONE. `keyword_nul_is_valid_for_lists_and_counts`
       checks both attribute types. `lists_convert_before_decoding_then_execute`
-      checks precedence. The `visibility_reads_` tests exercise List, Count,
-      Scan and archived List through gRPC. A failing store covers both
+      checks precedence. The `visibility_reads_` tests exercise List, Count
+      and Scan through gRPC. A failing store covers both
       activity reads, both grouped count paths, persistence limits and
       typed and unclassified registry failures. The batch list test checks
       capacity through the registry wrapper.

@@ -5,11 +5,12 @@
 use std::collections::BTreeMap;
 
 use anyhow::{Result, ensure};
-use tokeira_kernel::OperationKey;
-use tokeira_types::RunKey;
+use tokeira_kernel::{OperationKey, StartRequest, Transition, WorkflowState};
+use tokeira_types::{RunKey, ShardId};
 
 use crate::{
-    IntentKind, IntentPayload, IntentRow, OperationRow, RecoveryError, value_parts,
+    IntentKind, IntentPayload, IntentRow, OperationRow, RecoveryError, derive_close_intents,
+    value_parts,
     write_budget::{WriteBudget, WriteCost, pages},
 };
 
@@ -51,12 +52,7 @@ pub(crate) fn batch_close(rows: Vec<IntentRow>, budget: WriteBudget) -> Result<V
     if fits(intents_cost(&rows)?, budget) {
         return Ok(rows);
     }
-    let (children, mut direct): (Vec<_>, Vec<_>) = rows.into_iter().partition(|row| {
-        matches!(
-            row.key.kind,
-            IntentKind::ParentClose | IntentKind::ChildRelease
-        )
-    });
+    let (children, mut direct): (Vec<_>, Vec<_>) = rows.into_iter().partition(of_child);
     if let Some(first) = children.first() {
         let mut batch = first.clone();
         batch.key.kind = IntentKind::CloseBatch;
@@ -79,6 +75,41 @@ pub(crate) fn batch_close(rows: Vec<IntentRow>, budget: WriteBudget) -> Result<V
         direct.push(batch);
     }
     Ok(direct)
+}
+
+/// The rows that the commit of a closing `transition` writes for what its run owes.
+/// `successor` is the start of the next run where the store keeps it with the close.
+///
+/// All rows of the children become one if they don't fit into the commit. That depends on
+/// how large each payload is, not only on how many rows [`derive_close_intents`] gives, so
+/// whoever names the new rows without reading them asks here.
+pub fn written_close_intents(
+    before: Option<&WorkflowState>,
+    transition: &Transition,
+    home: ShardId,
+    successor: Option<&StartRequest>,
+) -> Result<Vec<IntentRow>> {
+    let mut rows = derive_close_intents(before, transition, home)?;
+    let any_child = rows.iter().any(of_child);
+    if let Some(start) = successor {
+        let run = transition.next_state.run_key;
+        let (_, row) = super::successor::freeze(run, transition, Box::new(start.clone()), home)?;
+        rows.push(row);
+    }
+    // The price of a row takes the encoding of its payload, and a child's result can be
+    // large. Without rows of children the price changes nothing.
+    if any_child {
+        batch_close(rows, WriteBudget::TRANSACTION)
+    } else {
+        Ok(rows)
+    }
+}
+
+fn of_child(row: &IntentRow) -> bool {
+    matches!(
+        row.key.kind,
+        IntentKind::ParentClose | IntentKind::ChildRelease
+    )
 }
 
 fn expand_row(batch: &IntentRow, ordinal: u32, payload: &IntentPayload) -> Result<IntentRow> {

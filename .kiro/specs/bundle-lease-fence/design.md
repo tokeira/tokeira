@@ -43,10 +43,10 @@ that shape, with three departures:
 1. **Conflicts at commit, not locks.** DSQL takes no locks. A fence read and a write of a key column conflict, and of
    the two transactions the one that commits last fails. A takeover therefore doesn't wait for writes in flight, as
    v1.31.0's exclusive lock waits for shared ones: it either aborts them or is aborted by them.
-2. **The owner stops itself.** Since a fenced write that lands first aborts a concurrent takeover, an owner that keeps
-   writing could starve every takeover. v1.31.0's locks can't starve the exclusive locker that way. So the owner stops
-   admitting writes at its local deadline (2.6). The model's `LapsedLeaseResolves` depends on exactly this; safety
-   doesn't.
+2. **The owner stops itself.** Since a fenced write that lands first aborts a concurrent takeover, and a takeover is
+   repeated only three times, an owner that keeps writing could starve every takeover. v1.31.0's locks can't starve the
+   exclusive locker that way. So the owner stops admitting writes at its local deadline (2.6). The model's
+   `LapsedLeaseResolves` depends on exactly this; safety doesn't.
 3. **Owner and epoch.** v1.31.0 compares the range id alone. The fence compares the owner and the epoch, as the model
    does. The epoch changes with every change of ownership, so the epoch decides; the owner is a second check that costs
    nothing, since the read returns the row.
@@ -178,23 +178,42 @@ changes. No statement of a refresh or a renewal SHALL write the epoch, and no re
 
 ### The lease repository (`leases.rs`, and the in-memory store's)
 
-- **Acquisition** is three statements, each of which writes the epoch only if ownership changes:
-  - the insert of a new row at epoch 1, as today;
-  - a refresh: `UPDATE … SET lease_expiry, node_endpoint WHERE shard_id = $1 AND owner = $2 AND lease_expiry > $now
-    RETURNING epoch`, which leaves the epoch alone;
-  - a takeover: `UPDATE … SET owner, epoch = epoch + 1, lease_expiry, node_endpoint WHERE shard_id = $1 AND (owner IS
-    NULL OR lease_expiry <= $now) RETURNING epoch`. That includes the same owner after expiry, as today.
+Below, "the mark" is what [online-upgrades](../online-upgrades/design.md) adds to a lease: `lease_expiry` in the year
+2200, which a 0.9.x node reads, the real expiry in `held_until`, and the data version. `expiry` stands for
+`COALESCE(held_until, lease_expiry)`. The autoscaler's leader lease carries no mark, and its statements go by
+`lease_expiry`.
+
+- **Acquisition** is one transaction with up to three conditional writes, each of which writes the epoch only if
+  ownership changes. It stops at the first that changes a row:
+  - the insert of a new row at epoch 1, with the mark;
+  - a refresh: `UPDATE … SET the mark, node_endpoint WHERE shard_id = $1 AND owner = $2 AND expiry > $now AND the data
+    version is not above the caller's RETURNING epoch`, which leaves the epoch alone;
+  - a takeover: `UPDATE … SET owner, epoch = epoch + 1, the mark, node_endpoint WHERE shard_id = $1 AND (owner IS NULL
+    OR expiry <= $now) AND the data version is not above the caller's RETURNING epoch`. That includes the same owner
+    after expiry, as today.
+
+  Before the takeover, a process without an ownership claim of its own reads both claims of the store in one more
+  statement, without a lock. It leaves the takeover out while another process holds one, and for five minutes after one
+  has expired without a release ([online-upgrades](../online-upgrades/requirements.md) 2.11). The leader lease's
+  acquisition doesn't read them.
 
   Otherwise the acquisition reads the holder and answers `Rejected`, as today.
-- **Renewal** is `UPDATE … SET lease_expiry, node_endpoint WHERE shard_id = $1 AND owner = $2 AND epoch = $3`. One
+- **Renewal** is `UPDATE … SET held_until, node_endpoint WHERE shard_id = $1 AND owner = $2 AND epoch = $3`. One
   changed row is `Renewed`. Otherwise it reads the row and answers `Rejected`, as today. Nothing reads the row
   `FOR UPDATE`.
-- **Release** stays an update that clears the owner and advances the epoch.
-- **The in-memory store** follows the same statements under its lock. Built with a lease duration
-  (`InMemoryStore::with_lease_duration`), it also expires a lease its owner hasn't renewed, judged on the store's
-  clock (`InMemoryStore::with_clock`), so tests can take a lapsed lease over; without one, a lease lasts until it is
-  released. A renewal of a lease it
-  doesn't hold is refused, as on DSQL.
+- **Release** advances the epoch, sets the all-zero UUID as the owner and a fixed past date as `held_until`, writes the
+  rest of the mark and clears the endpoint. The leader lease's release sets the owner to `NULL`.
+- **A conflict** with a competing commit repeats an acquisition up to three times, each time in a new transaction and
+  with a new `$now`. A takeover that lands after a fenced write of the old owner therefore aborts once and begins again:
+  - if the lease has still expired, it takes the lease at the next epoch. The new owner reads its runs only after that
+    commit, so it finds every write that landed first, and the old owner's next write fails with `LeaseFenceLost`;
+  - if the owner has renewed the lease meanwhile, it answers `Rejected`.
+
+  A release surfaces its conflict. The runtime makes up to three attempts in all.
+- **The in-memory store** follows the same writes under its lock. It has no ownership claims. Built with a lease
+  duration (`InMemoryStore::with_lease_duration`), it also expires a lease its owner hasn't renewed, judged on the
+  store's clock (`InMemoryStore::with_clock`), so tests can take a lapsed lease over; without one, a lease lasts until
+  it is released. A renewal of a lease it doesn't hold is refused, as on DSQL.
 - A renewal and a takeover update the same row, so DSQL commits at most one of them if they overlap. A renewal that
   loses answers a conflict, and the renewer's next attempt answers `Rejected`.
 
@@ -206,14 +225,20 @@ changes. No statement of a refresh or a renewal SHALL write the epoch, and no re
   - the lane's commits;
   - the activity paths that commit directly;
   - `delete_workflow`;
-  - a reset's materialization in the lane;
-  - the takeover's recovery switch.
+  - a reset's own transactions (`runtime/reset.rs`). It prepares the new run, publishes it and completes the
+    preparation. If the run has changed meanwhile, or an earlier try left a preparation behind, it abandons that one.
+    Each of them answers a lost lease as `NotShardOwner`;
+  - the delivery of outbound work: the same transactions for a run that follows another, the expansion of a close batch,
+    and the retirement of an intent that is settled;
+  - the takeover's recovery, with its switch and its repair of dispatch and outbound rows.
 
   A test audits every caller of the fenced write methods, so that none passes `Unfenced` under controller-managed
   placement. Every fence comes from `ShardOwner`, which builds the home's lease fence under controller-managed
   placement. The audit lists the runtime's writers file by file and fails on a new one, or on any
-  `WriteFence::Unfenced` outside `ShardOwner`. Behaviour tests refuse the lane's commit, a deletion and an activity
-  heartbeat under a lost fence.
+  `WriteFence::Unfenced` outside `ShardOwner`. Behaviour tests refuse the lane's commit, a deletion, an activity
+  heartbeat and a reset under a lost fence. The reset's test, `a_lost_fence_ends_a_reset_and_a_repeat_answers_with_the_one`,
+  loses the lease before each step in turn. The next owner answers the repeated request with one and the same run, also
+  if the first try had published it.
 - **A lost fence.** `LeaseFenceLost` maps to `NotShardOwner`, which the lane doesn't retry. The runtime then cancels
   the home's acquisition, as a lost renewal does, so the home admits nothing more. A serialization failure is still
   retried, and the retry's fence read finds the new owner (Property 4).
@@ -258,7 +283,8 @@ It covers:
 - a materialization stopped between transactions, whose next transaction is refused after a takeover;
 - a recovery switch under a lost lease, which switches nothing;
 - renewals and refreshes interleaved with the owner's fenced writes, none of which aborts another;
-- a fenced write that commits before a takeover, which aborts the takeover.
+- a fenced write that commits before a takeover. The takeover's first attempt aborts, and the next one takes the lease;
+- the same with a renewal before the next attempt, which is then refused.
 
 ### Property-Based Tests
 

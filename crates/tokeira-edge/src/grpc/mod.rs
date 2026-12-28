@@ -15,6 +15,8 @@ pub mod translate;
 pub(crate) mod worker_registry;
 pub mod workflow_service;
 
+pub mod nexus_completion;
+pub mod nexus_dispatch;
 pub mod outbound_delivery;
 mod routing_notice;
 mod sticky_release;
@@ -23,5 +25,6 @@ mod version_stats;
 pub mod workflow_dispatch;
 pub mod workflow_offer;
 
+mod peer_line;
 pub(crate) mod peer_transport;
 pub use peer_transport::{PeerChannel, PeerConnector};

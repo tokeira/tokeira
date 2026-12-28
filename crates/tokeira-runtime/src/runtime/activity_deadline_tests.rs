@@ -898,22 +898,23 @@ async fn nexus_scanner_fixture() -> (
     QueueKey,
 ) {
     let store = Arc::new(tokeira_storage::InMemoryStore::default());
-    let endpoints = Arc::new(crate::InMemoryNexusEndpointStore::new());
+    let endpoints = crate::NexusEndpointRegistry::default();
     let start = tests::sample_start_request(None, None);
-    crate::NexusEndpointStore::create(
-        endpoints.as_ref(),
-        crate::NexusEndpointSpec {
-            name: "missing".into(),
-            description: vec![],
-            target: crate::NexusEndpointSpecTarget::Worker {
-                namespace_name: String::new(),
-                namespace_id: start.namespace_id.0.to_string(),
-                task_queue: "nexus".into(),
+    endpoints
+        .create(
+            crate::NexusEndpointSpec {
+                name: "missing".into(),
+                description: vec![],
+                target: crate::NexusEndpointSpecTarget::Worker {
+                    namespace_name: String::new(),
+                    namespace_id: start.namespace_id.0.to_string(),
+                    task_queue: "nexus".into(),
+                },
             },
-        },
-        0,
-    )
-    .unwrap();
+            0,
+        )
+        .await
+        .unwrap();
     let mut runtime = TokeiraRuntime::new_with_nexus(
         store.clone(),
         1,
@@ -922,7 +923,7 @@ async fn nexus_scanner_fixture() -> (
         WorkflowTimeoutScannerConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
-        crate::NexusEndpointRegistry::new(endpoints),
+        endpoints,
         Arc::new(crate::NoopNexusHttpClient),
         crate::NexusCompletionDeps::default(),
     );

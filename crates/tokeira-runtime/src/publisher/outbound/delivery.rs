@@ -53,7 +53,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         );
         ensure!(home == reference.destination_home, RecoveryError::Obsolete);
         attempt.validate(owner)?;
-        self.pick_lane(reference.destination)
+        self.pick_lane(reference.destination)?
             .submit_outbound(
                 reference.destination,
                 command,
@@ -316,6 +316,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                             RecoveryError::Obsolete
                         );
                         let child = self.delivery_state(target).await?;
+                        let first = first_child_run.ok_or(RecoveryError::Obsolete)?;
                         ensure!(
                             !source.is_open()
                                 && child.namespace_id == *namespace_id
@@ -323,9 +324,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                                 && self
                                     .child_belongs_to(&source, &child, *initiating_event)
                                     .await?
-                                && first_child_run.is_some()
-                                && Some(child.first_execution_run_id.unwrap_or(child.run_id))
-                                    == *first_child_run,
+                                && self.began_chain(first, &child).await?,
                             RecoveryError::Obsolete
                         );
                         guard = DeliveryGuard::CurrentIntent {
@@ -373,14 +372,14 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         },
                         DeliveryPhase::ChildResult,
                     ) => {
-                        let parent = self
+                        let (parent, identity) = self
                             .result_parent(&source, *parent_run, *identity)
                             .await?
-                            .filter(|parent| parent.run_key == target)
+                            .filter(|(parent, _)| parent.run_key == target)
                             .ok_or(RecoveryError::Obsolete)?;
                         let event = self.delivery_event(source.run_key, *terminal_event).await?;
                         (
-                            child_result_command(&source, *identity, &event, now)?,
+                            child_result_command(&source, identity, &event, now)?,
                             parent.namespace_id,
                             parent.workflow_id,
                         )

@@ -211,22 +211,7 @@ pub(crate) fn proto_duration_to_time(
 pub(crate) fn proto_duration_value(
     value: Option<&prost_types::Duration>,
 ) -> Option<time::Duration> {
-    value.map(|value| {
-        // AsDuration detects seconds overflow before adding nanos, even when
-        // opposite-sign nanos would bring the exact sum back into range
-        // (types/known/durationpb/duration.pb.go:171-187
-        // @ google.golang.org/protobuf v1.36.10, pinned by v1.31.0).
-        let nanos = value
-            .seconds
-            .checked_mul(1_000_000_000)
-            .and_then(|seconds| seconds.checked_add(i64::from(value.nanos)))
-            .unwrap_or(if value.seconds < 0 {
-                i64::MIN
-            } else {
-                i64::MAX
-            });
-        time::Duration::nanoseconds(nanos)
-    })
+    value.map(tokeira_proto::conversions::common::duration_value)
 }
 
 /// Frontend start validation is also used by schedule actions and multi-operation
@@ -340,21 +325,32 @@ pub(crate) fn standalone_start_delay(
 /// The frontend checks options before any request metadata. A missing id or type
 /// precedes retry validation, but a long one follows it
 /// (chasm/lib/activity/validator.go:91-129,367-410 @ v1.32.0).
+///
+/// Returns the four durations of [`standalone_activity_durations`], and the retry policy
+/// that the activity keeps and describes. That is the one that was checked, with what the
+/// check filled in and cut, and never a second calculation of it
+/// (chasm/lib/activity/frontend.go:379-404 @ v1.32.0).
 pub(crate) fn standalone_activity_options(
     request: &workflowservice::StartActivityExecutionRequest,
     max_id_length: usize,
-) -> Result<[i64; 4], ProtoConversionError> {
+) -> Result<([i64; 4], proto_common::RetryPolicy), ProtoConversionError> {
     let activity_type = request
         .activity_type
         .as_ref()
         .map_or("", |value| value.name.as_str());
-    validate_activity_attributes(
+    let (checked, _) = validate_activity_attributes(
         &request.activity_id,
         activity_type,
         request.retry_policy.as_ref(),
         request.priority.as_ref(),
         max_id_length,
     )?;
+    let retry_policy = if checked.maximum_attempts == 1 {
+        // Nothing of it was judged, so describe returns even an odd duration as it was sent.
+        activity_retry_policy_with_defaults(request.retry_policy.as_ref())
+    } else {
+        retry_policy_from_domain(&checked)
+    };
     let durations = standalone_activity_durations(request)?;
     if durations[0] == 0 && durations[2] == 0 {
         return Err(ProtoConversionError::InvalidArgument(
@@ -367,7 +363,7 @@ pub(crate) fn standalone_activity_options(
     check_text("ActivityId", &request.activity_id)
         .map_err(ProtoConversionError::InvalidArgument)?;
     check_text("ActivityType", activity_type).map_err(ProtoConversionError::InvalidArgument)?;
-    Ok(durations)
+    Ok((durations, retry_policy))
 }
 
 // Embedded and standalone activities share the same order between queue
@@ -4089,6 +4085,9 @@ pub(crate) struct CompletionRequestFields {
     /// event, only the sticky queue and the identity Tokeira binds to it
     /// (service/history/api/respondworkflowtaskcompleted/api.go:304-365 @ v1.32.0).
     pub(crate) timeout_refusal: Option<String>,
+    /// The ID of the endpoint that a command names, at the command's index. The
+    /// check of the commands finds them.
+    pub(crate) nexus_endpoint_ids: BTreeMap<usize, String>,
 }
 
 /// Use the options validated by [`completion_deployment_options`] before
@@ -4147,6 +4146,7 @@ pub(crate) fn completion_request_fields(
         sticky,
         receipt_refusal,
         timeout_refusal,
+        nexus_endpoint_ids: BTreeMap::new(),
     })
 }
 
@@ -4530,14 +4530,17 @@ pub(crate) fn translate_checked_completion(
             }
             _ => BTreeMap::new(),
         };
+        let nexus_endpoint_id = fields.nexus_endpoint_ids.remove(&index).unwrap_or_default();
         let annotations = if cmd.event_group_markers.is_empty()
             && cmd.user_metadata.is_none()
             && nexus_header.is_empty()
+            && nexus_endpoint_id.is_empty()
         {
             None
         } else {
             Some(CommandAnnotations {
                 nexus_header,
+                nexus_endpoint_id,
                 event_group_markers: std::mem::take(&mut cmd.event_group_markers)
                     .into_iter()
                     .map(marker_to_domain)
@@ -4663,6 +4666,7 @@ pub(crate) fn translate_checked_completion(
         sticky,
         receipt_refusal: _,
         timeout_refusal: _,
+        nexus_endpoint_ids: _,
     } = fields;
 
     Ok(RespondWorkflowTaskCompletedRequest {
@@ -5041,18 +5045,6 @@ pub fn list_closed_request_to_edge(
     )
 }
 
-/// Translates archived listing as a compatibility wrapper over modern visibility.
-pub fn list_archived_request_to_edge(
-    req: workflowservice::ListArchivedWorkflowExecutionsRequest,
-) -> Result<ListWorkflowExecutionsRequest, ProtoConversionError> {
-    Ok(ListWorkflowExecutionsRequest {
-        namespace: req.namespace,
-        query: non_empty(req.query),
-        page_size: req.page_size.max(0) as usize,
-        next_page_token: bytes_page_token(req.next_page_token),
-    })
-}
-
 /// Translates deprecated scan listing as a compatibility wrapper over modern visibility.
 pub fn scan_request_to_edge(
     req: workflowservice::ScanWorkflowExecutionsRequest,
@@ -5204,7 +5196,7 @@ fn visibility_status_name(status: enums::WorkflowExecutionStatus) -> Option<&'st
     }
 }
 
-fn proto_timestamp_to_offset(
+pub(super) fn proto_timestamp_to_offset(
     value: &prost_types::Timestamp,
 ) -> Result<OffsetDateTime, ProtoConversionError> {
     OffsetDateTime::from_unix_timestamp(value.seconds)
@@ -5504,7 +5496,7 @@ pub fn poll_response_to_proto(
         task_token: resp.task_token,
         workflow_execution,
         workflow_type: Some(tokeira_proto::common::WorkflowType {
-            name: workflow_type_name,
+            name: resp.payload.query_workflow_type.unwrap_or(workflow_type_name),
         }),
         previous_started_event_id: resp.previous_started_event_id,
         started_event_id: resp.started_event_id,
@@ -5653,10 +5645,19 @@ pub(crate) fn describe_response_to_proto_at(
 }
 
 // Delivery uses callback.invoke and scheme plus host, while Describe checks
-// callbacks.Invocation and the full URL. A held callback therefore stays
-// scheduled (chasm/lib/callback/library.go:46-51, chasm/registrable_task.go:169-175,
+// callbacks.Invocation and the full URL. A callback that the breaker holds
+// therefore stays scheduled (chasm/lib/callback/library.go:46-51, chasm/registrable_task.go:169-175,
 // service/history/api/describeworkflow/api.go:583-592,633-639 @ v1.32.0).
+//
+// Only a callback that waits for an upgrade of Tokeira is shown as blocked. It
+// has no next attempt, whatever it had before it waited: Temporal blocks only a
+// scheduled callback, and scheduling one again clears that time
+// (chasm/lib/callback/statemachine.go:35-39 @ v1.32.0). What is known of the
+// attempts made stays.
 fn workflow_callback_info_to_proto(callback: &KernelCompletionCallback) -> workflow::CallbackInfo {
+    const WAITS_FOR_UPGRADE: &str =
+        "The callback waits for the upgrade, because an older node would alter or refuse it.";
+    let blocked = callback.state == KernelCallbackState::Blocked;
     workflow::CallbackInfo {
         callback: Some(kernel_callback_to_proto(callback)),
         trigger: Some(workflow_callback_trigger_to_proto(&callback.trigger)),
@@ -5671,8 +5672,15 @@ fn workflow_callback_info_to_proto(callback: &KernelCompletionCallback) -> workf
         // When the callback is backing off, the kernel records when its next delivery is
         // due (`CompletionCallback.next_attempt_at`); surface it as v1.31.0 does for a
         // `BackingOff` callback (`CallbackInfo.next_attempt_schedule_time`).
-        next_attempt_schedule_time: callback.next_attempt_at.map(to_proto_timestamp),
-        blocked_reason: String::new(),
+        next_attempt_schedule_time: callback
+            .next_attempt_at
+            .filter(|_| !blocked)
+            .map(to_proto_timestamp),
+        blocked_reason: if blocked {
+            WAITS_FOR_UPGRADE.to_owned()
+        } else {
+            String::new()
+        },
     }
 }
 
@@ -5970,9 +5978,8 @@ fn pending_wft_to_proto(
 pub(crate) fn pending_nexus_operation_to_proto(
     op: &crate::translate::PendingNexusOperationDescription,
 ) -> workflow::PendingNexusOperationInfo {
-    // Only scheduled deliveries expose the host-local breaker. Start and
-    // cancellation have independent keys (service/history/api/describeworkflow/api.go:724-735,784-796 @ v1.32.0).
-    const BLOCKED: &str = "The circuit breaker is open.";
+    // Only a scheduled delivery shows that this host holds it back. Start and
+    // cancellation are held separately (service/history/api/describeworkflow/api.go:724-735,784-796 @ v1.32.0).
     let operation_token = op.operation_token.clone().unwrap_or_default();
     // A retry can be scheduled with a prior failure. Only the deadline
     // indicates backoff (components/nexusoperations/statemachine.go:259-288 @ v1.32.0).
@@ -5980,7 +5987,7 @@ pub(crate) fn pending_nexus_operation_to_proto(
         enums::PendingNexusOperationState::Started
     } else if op.next_attempt_at.is_some() {
         enums::PendingNexusOperationState::BackingOff
-    } else if op.blocked {
+    } else if op.blocked.is_some() {
         enums::PendingNexusOperationState::Blocked
     } else {
         enums::PendingNexusOperationState::Scheduled
@@ -5993,11 +6000,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
         schedule_to_close_timeout: op.schedule_to_close_timeout.map(to_proto_duration),
         scheduled_time: Some(to_proto_timestamp(op.scheduled_time)),
         state: state as i32,
-        blocked_reason: if state == enums::PendingNexusOperationState::Blocked {
-            BLOCKED.into()
-        } else {
-            String::new()
-        },
+        blocked_reason: op
+            .blocked
+            .filter(|_| state == enums::PendingNexusOperationState::Blocked)
+            .unwrap_or_default()
+            .to_owned(),
         attempt: op.attempt as i32,
         // Independent of the retry deadline, even after rescheduling
         // (service/history/api/describeworkflow/api.go:759-765 @ v1.32.0).
@@ -6014,7 +6021,7 @@ pub(crate) fn pending_nexus_operation_to_proto(
                     enums::NexusOperationCancellationState::Unspecified
                 }
                 tokeira_kernel::NexusOperationCancellationState::Scheduled
-                    if cancellation.blocked =>
+                    if cancellation.blocked.is_some() =>
                 {
                     enums::NexusOperationCancellationState::Blocked
                 }
@@ -6034,11 +6041,11 @@ pub(crate) fn pending_nexus_operation_to_proto(
             workflow::NexusOperationCancellationInfo {
                 requested_time: cancellation.requested_time.map(to_proto_timestamp),
                 state: state as i32,
-                blocked_reason: if state == enums::NexusOperationCancellationState::Blocked {
-                    BLOCKED.into()
-                } else {
-                    String::new()
-                },
+                blocked_reason: cancellation
+                    .blocked
+                    .filter(|_| state == enums::NexusOperationCancellationState::Blocked)
+                    .unwrap_or_default()
+                    .to_owned(),
                 attempt: cancellation.attempt as i32,
                 last_attempt_complete_time: cancellation
                     .last_attempt_complete_time
@@ -6091,23 +6098,6 @@ pub fn list_closed_response_to_proto(
     resp: ListWorkflowExecutionsResponse,
 ) -> workflowservice::ListClosedWorkflowExecutionsResponse {
     workflowservice::ListClosedWorkflowExecutionsResponse {
-        executions: resp
-            .executions
-            .into_iter()
-            .map(workflow_execution_info_from_summary)
-            .collect(),
-        next_page_token: resp
-            .next_page_token
-            .map(|token| token.into_bytes())
-            .unwrap_or_default(),
-    }
-}
-
-/// Renders modern visibility results into the archived-list compatibility response.
-pub fn list_archived_response_to_proto(
-    resp: ListWorkflowExecutionsResponse,
-) -> workflowservice::ListArchivedWorkflowExecutionsResponse {
-    workflowservice::ListArchivedWorkflowExecutionsResponse {
         executions: resp
             .executions
             .into_iter()
@@ -9144,7 +9134,11 @@ fn non_empty(value: String) -> Option<String> {
 
 // ── Activity endpoint translations ──
 
-const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+// History caps the frontend context at 30 seconds. Matching inherits
+// it with a longer one-minute cap (client/client_bean.go:60,242,
+// client/history/client.go:34,287-289, client/history/client_gen.go:747-756,
+// client/matching/client.go:31,326-329,457-459 @ v1.32.0).
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub fn serialize_activity_token(token: &ActivityTaskToken) -> Vec<u8> {
@@ -10045,6 +10039,7 @@ pub fn query_request_to_edge(
     )?;
 
     Ok(crate::translate::QueryWorkflowRequest {
+        reject_condition: req.query_reject_condition(),
         namespace: req.namespace,
         workflow_id: execution.workflow_id.clone(),
         run_id,
@@ -11823,7 +11818,7 @@ mod tests {
         let scheduled = time::OffsetDateTime::UNIX_EPOCH;
         let next = scheduled + time::Duration::milliseconds(9850);
         let mut op = crate::translate::PendingNexusOperationDescription {
-            blocked: false,
+            blocked: None,
             last_attempt_complete_time: Some(scheduled + time::Duration::seconds(9)),
             endpoint: "endpoint".into(),
             service: "service".into(),
@@ -11868,13 +11863,19 @@ mod tests {
             retry.last_attempt_complete_time,
             info.last_attempt_complete_time
         );
-        op.blocked = true;
-        let blocked = pending_nexus_operation_to_proto(&op);
-        assert_eq!(
-            blocked.state,
-            enums::PendingNexusOperationState::Blocked as i32
-        );
-        assert_eq!(blocked.blocked_reason, "The circuit breaker is open.");
+        for reason in [
+            crate::translate::BREAKER_OPEN,
+            crate::translate::ENDPOINT_MISSING,
+        ] {
+            op.blocked = Some(reason);
+            let blocked = pending_nexus_operation_to_proto(&op);
+            assert_eq!(
+                blocked.state,
+                enums::PendingNexusOperationState::Blocked as i32
+            );
+            assert_eq!(blocked.blocked_reason, reason);
+            assert_eq!(blocked.attempt, info.attempt);
+        }
         op.started = true;
         op.last_attempt_failure = None;
         let started = pending_nexus_operation_to_proto(&op);
@@ -11899,7 +11900,7 @@ mod tests {
     #[test]
     fn breaker_reports_only_scheduled_cancellations() {
         let mut op = crate::translate::PendingNexusOperationDescription {
-            blocked: false,
+            blocked: None,
             last_attempt_complete_time: None,
             endpoint: "endpoint".into(),
             service: "service".into(),
@@ -11915,7 +11916,7 @@ mod tests {
             last_attempt_failure: None,
             next_attempt_at: None,
             cancellation: Some(crate::translate::NexusOperationCancellationDescription {
-                blocked: false,
+                blocked: None,
                 requested_time: None,
                 state: tokeira_kernel::NexusOperationCancellationState::Scheduled,
                 attempt: 0,
@@ -11932,15 +11933,20 @@ mod tests {
             enums::NexusOperationCancellationState::Scheduled as i32
         );
         assert!(scheduled.blocked_reason.is_empty());
-        op.cancellation.as_mut().unwrap().blocked = true;
-        let blocked = pending_nexus_operation_to_proto(&op)
-            .cancellation_info
-            .unwrap();
-        assert_eq!(
-            blocked.state,
-            enums::NexusOperationCancellationState::Blocked as i32
-        );
-        assert_eq!(blocked.blocked_reason, "The circuit breaker is open.");
+        for reason in [
+            crate::translate::BREAKER_OPEN,
+            crate::translate::ENDPOINT_MISSING,
+        ] {
+            op.cancellation.as_mut().unwrap().blocked = Some(reason);
+            let blocked = pending_nexus_operation_to_proto(&op)
+                .cancellation_info
+                .unwrap();
+            assert_eq!(
+                blocked.state,
+                enums::NexusOperationCancellationState::Blocked as i32
+            );
+            assert_eq!(blocked.blocked_reason, reason);
+        }
         op.cancellation.as_mut().unwrap().state =
             tokeira_kernel::NexusOperationCancellationState::BackingOff;
         let retry = pending_nexus_operation_to_proto(&op)
@@ -11977,13 +11983,31 @@ mod tests {
         };
 
         let info = workflow_callback_info_to_proto(&callback);
-        let scheduled = workflow_callback_info_to_proto(&KernelCompletionCallback {
+        let blocked = workflow_callback_info_to_proto(&KernelCompletionCallback {
+            state: KernelCallbackState::Blocked,
+            ..callback.clone()
+        });
+        assert_eq!(blocked.state, enums::CallbackState::Blocked as i32);
+        assert_eq!(
+            blocked.blocked_reason,
+            "The callback waits for the upgrade, because an older node would alter or refuse it."
+        );
+        assert_eq!(blocked.next_attempt_schedule_time, None);
+        assert_eq!(blocked.attempt, info.attempt);
+        assert_eq!(blocked.last_attempt_failure, info.last_attempt_failure);
+        assert_eq!(
+            blocked.last_attempt_complete_time,
+            info.last_attempt_complete_time
+        );
+        let scheduled = KernelCompletionCallback {
             state: KernelCallbackState::Scheduled,
             next_attempt_at: None,
             ..callback
-        });
+        };
+        let scheduled = workflow_callback_info_to_proto(&scheduled);
         assert_eq!(scheduled.state, enums::CallbackState::Scheduled as i32);
         assert!(scheduled.blocked_reason.is_empty());
+        assert!(info.blocked_reason.is_empty());
 
         assert_eq!(info.state, enums::CallbackState::BackingOff as i32);
         assert_eq!(info.attempt, 2);
@@ -13538,15 +13562,7 @@ mod tests {
     }
 
     #[test]
-    fn archived_and_scan_visibility_wrap_modern_queries() {
-        let archived =
-            list_archived_request_to_edge(workflowservice::ListArchivedWorkflowExecutionsRequest {
-                namespace: "default".to_string(),
-                page_size: 12,
-                next_page_token: b"archived-page".to_vec(),
-                query: "WorkflowType = 'A'".to_string(),
-            })
-            .expect("archived wrapper");
+    fn scan_visibility_wraps_the_modern_query() {
         let scanned = scan_request_to_edge(workflowservice::ScanWorkflowExecutionsRequest {
             namespace: "default".to_string(),
             page_size: 13,
@@ -13555,8 +13571,6 @@ mod tests {
         })
         .expect("scan wrapper");
 
-        assert_eq!(archived.query.as_deref(), Some("WorkflowType = 'A'"));
-        assert_eq!(archived.next_page_token.as_deref(), Some("archived-page"));
         assert_eq!(scanned.query.as_deref(), Some("WorkflowType = 'B'"));
         assert_eq!(scanned.next_page_token.as_deref(), Some("scan-page"));
     }
@@ -15053,6 +15067,7 @@ mod tests {
             scheduled_time: None,
             started_time: None,
             payload: crate::translate::WorkflowTaskPayloadDto {
+                query_workflow_type: None,
                 workflow_id: "workflow-a".to_string(),
                 run_key: RunKey(Uuid::from_u128(1)),
                 run_id: RunId(Uuid::from_u128(1)),
@@ -15379,7 +15394,7 @@ mod tests {
             ..Default::default()
         };
         let edge = query_request_to_edge(req).unwrap();
-        assert_eq!(edge.timeout, Duration::from_secs(10));
+        assert_eq!(edge.timeout, Duration::from_secs(30));
     }
 
     #[test]

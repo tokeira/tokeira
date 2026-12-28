@@ -20,9 +20,9 @@ use tokeira_kernel::{
 };
 use tokeira_proto::public::temporal::api::workflow::v1::versioning_override::PinnedOverrideBehavior;
 use tokeira_runtime::{
-    DeleteWorkflowRequest, ImpliedPin, KernelRejected, QueryTimedOut, ResetActivitiesRequest,
-    UnpauseActivitiesRequest, UpdateActivitiesOptionsRequest, UpdateLifecycleError,
-    UpdateWaitPolicy, VersionReactivation,
+    DeleteWorkflowRequest, ImpliedPin, KernelRejected, QueriedRunNotFound, QueryTimedOut,
+    ResetActivitiesRequest, UnpauseActivitiesRequest, UpdateActivitiesOptionsRequest,
+    UpdateLifecycleError, UpdateWaitPolicy, VersionReactivation,
 };
 
 /// A call that answers NOT_FOUND for a run that isn't there.
@@ -316,7 +316,14 @@ async fn make(
 }
 
 /// Whether the edge answers `error` with NOT_FOUND.
-fn is_not_found(error: &anyhow::Error) -> bool {
+fn is_not_found(error: &anyhow::Error, call: Call, run_id: RunId) -> bool {
+    // Once admitted, a query names the run it first read, even if the
+    // deletion wins the recheck on another node
+    // (service/history/api/queryworkflow/api.go:52-73,
+    // common/persistence/execution_manager.go:474-481 @ v1.32.0).
+    if let Some(missing) = error.downcast_ref::<QueriedRunNotFound>() {
+        return call == Call::Query && missing.0 == run_id;
+    }
     matches!(
         error.downcast_ref::<KernelRejected>(),
         Some(KernelRejected(tokeira_kernel::Reject::MissingRun))
@@ -358,10 +365,11 @@ async fn run_deleted_before_any_read_of_a_call_is_not_found() -> Result<()> {
                     Box::pin(other.delete_workflow(key, request)).await?;
                     Ok(())
                 });
+                let run_id = existing(&store, key).await?.run_id;
                 let execution = ExecutionRef {
                     namespace_id: start.namespace_id,
                     workflow_id: start.workflow_id.clone(),
-                    run_id: Some(existing(&store, key).await?.run_id),
+                    run_id: Some(run_id),
                 };
                 let caller = runtime(repo.clone());
                 let answer = Box::pin(make(&caller, call, execution, key, now)).await;
@@ -386,7 +394,7 @@ async fn run_deleted_before_any_read_of_a_call_is_not_found() -> Result<()> {
                             "{case}: {before:?} then {after:?}"
                         );
                     }
-                    Err(error) => assert!(is_not_found(&error), "{case}: {error:#}"),
+                    Err(error) => assert!(is_not_found(&error, call, run_id), "{case}: {error:#}"),
                 }
                 deleted += 1;
             }

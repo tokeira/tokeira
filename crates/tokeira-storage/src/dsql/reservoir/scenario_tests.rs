@@ -22,6 +22,7 @@ use proptest::prelude::*;
 use sqlx::PgConnection;
 use tokio::{task::JoinSet, time::Instant};
 use tracing::debug_span;
+use tracing_subscriber::layer::SubscriberExt;
 
 use super::{fake_server::FakeServer, *};
 use crate::{
@@ -30,7 +31,14 @@ use crate::{
         ConnectionFactoryError, DsqlConnectionDirector,
         connection_factory::{CONNECT_TIMEOUT, SQLSTATE_CONNECTION_RATE_EXCEEDED},
         in_operation,
-        ledger::policy::rate::{PAUSE_LONGEST_US, Pace},
+        ledger::{
+            clock::VirtualWallClock,
+            policy::rate::{PAUSE_LONGEST_US, Pace},
+            store::InProcessLedgerStore,
+            tests::Warnings,
+        },
+        process_limits::{CLOSE_AFTER, Host},
+        quota::PublishedQuota,
     },
 };
 
@@ -68,6 +76,8 @@ enum Attempt {
     /// DSQL refusing a connection past its connection rate (SQLSTATE
     /// 53400).
     Refuse,
+    /// A connect that fails at once, before it reaches DSQL.
+    Fail,
     Hang,
 }
 
@@ -162,6 +172,9 @@ impl PhysicalConnectionFactory for ScriptedFactory {
                     detail: "connection rate exceeded".to_owned(),
                 })
             }
+            Attempt::Fail => Err(ConnectionFactoryError::Connection(
+                "failed to lookup address information".to_owned(),
+            )),
             Attempt::Hang => std::future::pending().await,
         }
     }
@@ -280,6 +293,32 @@ async fn a_burst_of_admitted_operations_never_finds_the_reservoir_empty() {
     // A connection in use is still live, so none was retired or remade, and
     // the node never held more than it may.
     assert!(factory.attempts() <= most, "{}", factory.attempts());
+}
+
+/// The caller gets the reservoir, so it can take the node out of the ledger.
+#[tokio::test]
+async fn a_stop_ends_the_warmup_with_the_connections_held_by_then() {
+    let factory = ScriptedFactory::new(
+        fake_connections(2).await,
+        [Attempt::Connect, Attempt::Connect],
+        Attempt::Hang,
+    );
+    tokio::time::pause();
+    let stopped_after = Duration::from_secs(3);
+    let started = Instant::now();
+    let reservoir = Reservoir::start_until(
+        ReservoirConfig::default(),
+        factory as Arc<dyn PhysicalConnectionFactory>,
+        Ledger::alone_for_tests("reservoir.dsql.test").await,
+        Arc::new(ProcessLimits::capped(10)),
+        WarmupDeadline::new(std::time::Instant::now() + WARMUP_TIMEOUT),
+        tokio::time::sleep(stopped_after),
+    )
+    .await
+    .unwrap();
+    assert!(started.elapsed() <= stopped_after + TIMER_TICK);
+    assert_eq!(reservoir.held(), 2);
+    reservoir.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -419,44 +458,382 @@ async fn a_checkout_that_finds_the_reservoir_empty_takes_the_connection_the_refi
 
 #[tokio::test]
 async fn a_lowered_allowance_retires_idle_connections_now_and_the_rest_as_they_return() {
-    let factory = ScriptedFactory::new(fake_connections(12).await, [], Attempt::Connect);
+    let factory = ScriptedFactory::new(fake_connections(75).await, [], Attempt::Connect);
     tokio::time::pause();
-    let limits = Arc::new(ProcessLimits::capped(10));
-    let reservoir = Reservoir::start(
-        ReservoirConfig::default(),
-        Arc::clone(&factory) as Arc<dyn PhysicalConnectionFactory>,
-        Ledger::alone_for_tests("reservoir.dsql.test").await,
-        Arc::clone(&limits),
-        WarmupDeadline::new(std::time::Instant::now() + WARMUP_TIMEOUT),
-    )
-    .await
-    .unwrap();
-    let director = director(reservoir);
-    until(|| director.ready_connections() == 9).await;
-    // Hold seven connections.
+    let limits = Arc::new(ProcessLimits::on_host(HOST));
+    let director = director(start_within(&limits, &factory).await);
+    until(|| director.ready_connections() == 69).await;
     let mut held = Vec::new();
     for (class, count) in [
-        (DbClass::Commit, 3),
-        (DbClass::Read, 2),
+        (DbClass::Commit, 26),
+        (DbClass::Read, 24),
         (DbClass::Maintenance, 2),
     ] {
         for _ in 0..count {
             held.push(director.acquire(class).await.unwrap());
         }
     }
-    assert_eq!(director.ready_connections(), 2);
+    assert_eq!(director.ready_connections(), 17);
 
-    // The host's other use grows: the sizer reads the lower allowance on its
-    // next report, and the scanner retires the idle two on its next pass.
-    limits.set_cap_for_tests(5);
-    until(|| director.reservoir_target() == 5 && director.ready_connections() == 0).await;
+    // The host leaves less room: the sizer reads the lower allowance on its next
+    // report and opens nothing more. Once it has read it for long enough, the
+    // scanner retires the idle ones on its next pass.
+    limits.change_host(|host| FILES(host, 50));
+    until(|| director.reservoir_target() == 50).await;
+    tokio::time::sleep(CLOSE_AFTER - Duration::from_secs(1)).await;
+    assert_eq!(director.ready_connections(), 17);
+    until(|| director.ready_connections() == 0).await;
 
-    // Seven come back: the first two retire, the other five are kept.
+    // Fifty-two come back: the first two retire, the others are kept.
     held.clear();
-    until(|| director.ready_connections() == 5).await;
+    until(|| director.ready_connections() == 50).await;
     tokio::time::sleep(Duration::from_secs(1)).await;
-    assert_eq!(director.ready_connections(), 5);
-    assert_eq!(factory.attempts(), 9, "nothing was replaced or added");
+    assert_eq!(director.ready_connections(), 50);
+    assert_eq!(factory.attempts(), 69, "nothing was replaced or added");
+}
+
+const MIB: u64 = 1_024 * 1_024;
+
+/// A host whose open files and whose memory each leave a node room for seventy
+/// connections beside everything else.
+const HOST: Host = Host {
+    file_limit: 1_000,
+    other_files: 465,
+    memory_limit: Some(2_048 * MIB),
+    other_memory: 989 * MIB,
+    connection_memory: MIB,
+    nothing_readable: false,
+};
+
+/// Have everything but the connections take `percent` of one of a host's limits.
+type TakeUp = fn(&mut Host, u64);
+
+const FILES: TakeUp = |host, percent| host.other_files = host.file_limit * percent / 100;
+const MEMORY: TakeUp = |host, percent| host.other_memory = 2_048 * MIB * percent / 100;
+
+/// A reservoir within `limits`, alone on a cluster that allows it far more.
+async fn start_within(limits: &Arc<ProcessLimits>, factory: &Arc<ScriptedFactory>) -> Reservoir {
+    let ledger = Ledger::start(
+        "reservoir.dsql.test",
+        Arc::new(InProcessLedgerStore::default()),
+        Arc::new(VirtualWallClock::at(1_800_000_000_000_000)),
+        Arc::new(PublishedQuota),
+    )
+    .await;
+    Reservoir::start(
+        ReservoirConfig::default(),
+        Arc::clone(factory) as Arc<dyn PhysicalConnectionFactory>,
+        ledger,
+        Arc::clone(limits),
+        WarmupDeadline::new(std::time::Instant::now() + WARMUP_TIMEOUT),
+    )
+    .await
+    .unwrap()
+}
+
+/// A hundred callers that each hold a connection for a fifth of a second and
+/// ask again, so that a node with fewer connections always has some waiting.
+fn keep_busy(director: &Arc<DsqlConnectionDirector>) -> JoinSet<()> {
+    let mut callers = JoinSet::new();
+    for caller in 0..100 {
+        let director = Arc::clone(director);
+        // Every class but control, whose work a node must do in time.
+        let class = CLASSES[1 + caller % 4];
+        callers.spawn(async move {
+            loop {
+                let permit = director.acquire(class).await.expect("a caller's turn");
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                drop(permit);
+            }
+        });
+    }
+    callers
+}
+
+/// The node renews its owner claim and a shard's lease, and commits, within ten
+/// seconds, while callers wait.
+async fn assert_serves(director: &DsqlConnectionDirector) {
+    assert!(director.waiting_operations() > 0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let claim = director.acquire_shutdown_control(deadline).await;
+    drop(claim.expect("a connection to renew the claim"));
+    let lease = director.acquire_control(deadline).await;
+    drop(lease.expect("a connection to renew a lease"));
+    let commit = tokio::time::timeout_at(deadline, director.acquire(DbClass::Commit)).await;
+    drop(commit.expect("a commit's turn").expect("a connection"));
+}
+
+/// The longest until a node has closed the idle connections that a reading takes
+/// away: the next reading and the scanner's next pass each come within a second.
+/// One that a caller holds goes as it comes back.
+const NEXT_PASS: Duration = Duration::from_millis(2_010);
+
+/// While callers wait for the connections of a full pool, everything else in the
+/// process comes to use half of a limit, then nine tenths, then all of it, when
+/// the node keeps `at_last`.
+async fn a_loaded_node_serves_on(take_up: TakeUp, limit: &str, remedy: &str, at_last: usize) {
+    let factory = ScriptedFactory::new(fake_connections(75).await, [], Attempt::Connect);
+    tokio::time::pause();
+    let warnings = Warnings::default();
+    let _subscriber =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(warnings.clone()));
+    let closings = || {
+        let mut messages = warnings.messages();
+        messages.retain(|message| message.contains("the node closes"));
+        messages
+    };
+    let limits = Arc::new(ProcessLimits::on_host(HOST));
+    let director = Arc::new(director(start_within(&limits, &factory).await));
+    let mut callers = keep_busy(&director);
+    until(|| director.held_connections() == 70).await;
+    assert_serves(&director).await;
+
+    limits.change_host(|host| take_up(host, 50));
+    tokio::time::sleep(CLOSE_AFTER - Duration::from_secs(1)).await;
+    assert_eq!(director.held_connections(), 70, "a passing peak costs none");
+    assert_eq!(closings(), Vec::<String>::new());
+    until(|| director.held_connections() == 50).await;
+    assert_serves(&director).await;
+    let [closing] = closings().try_into().expect("one warning");
+    for part in [limit, "closes 20 of the 70", "keeps 50", remedy] {
+        assert!(closing.contains(part), "{closing}");
+    }
+
+    limits.change_host(|host| take_up(host, 90));
+    tokio::time::sleep(2 * CLOSE_AFTER).await;
+    assert_eq!(director.held_connections(), 50, "they still fit");
+    assert_serves(&director).await;
+
+    limits.change_host(|host| take_up(host, 100));
+    let took = until(|| director.held_connections() == at_last).await;
+    // Two passes: a process never sees more in use than its limit, so the first
+    // reading doesn't tell all that is missing.
+    assert!(
+        took <= NEXT_PASS + Duration::from_millis(1_200),
+        "it waits for nothing once a limit is reached: {took:?}"
+    );
+    tokio::time::sleep(2 * CLOSE_AFTER).await;
+    assert_eq!(director.held_connections(), at_last);
+    assert_serves(&director).await;
+
+    assert!(
+        callers.try_join_next().is_none(),
+        "no caller was turned away"
+    );
+}
+
+#[tokio::test]
+async fn a_loaded_node_serves_on_however_many_files_everything_else_opens() {
+    a_loaded_node_serves_on(
+        FILES,
+        "the open-file limit of 1000",
+        "raise the process's hard open-file limit",
+        // They have their files, whoever holds the others.
+        50,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_loaded_node_serves_on_however_much_memory_everything_else_takes() {
+    a_loaded_node_serves_on(
+        MEMORY,
+        "the memory limit of 2048 MiB",
+        "give the process more memory",
+        MIN_TARGET,
+    )
+    .await;
+}
+
+/// Clients take every file, so that the node soon can't even count them. It
+/// opens again once there are files for it.
+#[tokio::test]
+async fn a_node_without_a_free_file_keeps_its_connections_and_opens_no_more() {
+    let factory = ScriptedFactory::new(fake_connections(60).await, [], Attempt::Connect);
+    tokio::time::pause();
+    let mut host = HOST;
+    // Of the forty files left, sixteen stay free: room for twenty-four.
+    FILES(&mut host, 96);
+    let limits = Arc::new(ProcessLimits::on_host(host));
+    let reservoir = start_within(&limits, &factory).await;
+    // While no caller waits, one place stays free for a replacement.
+    until(|| reservoir.ready_count() == 23).await;
+
+    limits.change_host(|host| FILES(host, 100));
+    tokio::time::sleep(2 * CLOSE_AFTER).await;
+    assert_eq!((reservoir.ready_count(), factory.attempts()), (23, 23));
+    limits.change_host(|host| host.nothing_readable = true);
+    tokio::time::sleep(2 * CLOSE_AFTER).await;
+    assert_eq!((reservoir.ready_count(), factory.attempts()), (23, 23));
+
+    limits.change_host(|host| {
+        host.nothing_readable = false;
+        FILES(host, 90);
+    });
+    until(|| reservoir.ready_count() == 49).await;
+    assert_eq!(reservoir.retire_ready_for_tests(40), 9);
+    until(|| reservoir.ready_count() == 49).await;
+}
+
+/// Connections wear out within the hour, so a node that only stopped closing
+/// them would still end with none.
+#[tokio::test]
+async fn a_node_short_of_memory_opens_again_what_it_keeps() {
+    let factory = ScriptedFactory::new(fake_connections(120).await, [], Attempt::Connect);
+    tokio::time::pause();
+    // Files for fifty connections too: a node knows what memory one takes only
+    // once it holds ten.
+    let mut host = Host {
+        other_files: 475,
+        ..HOST
+    };
+    MEMORY(&mut host, 90);
+    let limits = Arc::new(ProcessLimits::on_host(host));
+    let reservoir = start_within(&limits, &factory).await;
+    // While no caller waits, one place stays free for a replacement.
+    until(|| reservoir.ready_count() == 49).await;
+    assert_eq!(reservoir.retire_ready_for_tests(40), 9);
+    until(|| reservoir.ready_count() == 49).await;
+
+    limits.change_host(|host| MEMORY(host, 100));
+    until(|| reservoir.live_count() == MIN_TARGET).await;
+    assert_eq!(reservoir.retire_ready_for_tests(0), MIN_TARGET);
+    until(|| reservoir.ready_count() == MIN_TARGET).await;
+
+    // The room comes back, and the pool with it.
+    limits.change_host(|host| MEMORY(host, 90));
+    until(|| reservoir.ready_count() == 49).await;
+}
+
+/// A peak that leaves an eighth of the limit free beside the connections.
+async fn a_passing_peak_costs_no_connection(take_up: TakeUp) {
+    let factory = ScriptedFactory::new(fake_connections(75).await, [], Attempt::Connect);
+    tokio::time::pause();
+    let limits = Arc::new(ProcessLimits::on_host(HOST));
+    let reservoir = start_within(&limits, &factory).await;
+    until(|| reservoir.ready_count() == 69).await;
+
+    // Two peaks with a moment between them, each shorter than the node waits.
+    for _ in 0..2 {
+        limits.change_host(|host| take_up(host, 80));
+        tokio::time::sleep(CLOSE_AFTER - Duration::from_secs(2)).await;
+        assert!(reservoir.target() <= 50, "it would open none");
+        limits.change_host(|host| *host = HOST);
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    }
+    tokio::time::sleep(CLOSE_AFTER).await;
+    assert_eq!(reservoir.ready_count(), 69);
+    assert_eq!(reservoir.target(), 70, "the fleet took nothing back either");
+    assert_eq!(factory.attempts(), 69, "nothing was replaced or added");
+}
+
+#[tokio::test]
+async fn a_passing_peak_of_open_files_costs_no_connection() {
+    a_passing_peak_costs_no_connection(FILES).await;
+}
+
+#[tokio::test]
+async fn a_passing_peak_of_memory_costs_no_connection() {
+    a_passing_peak_costs_no_connection(MEMORY).await;
+}
+
+/// Everything else comes to use so much that an eighth of the limit stays free
+/// beside sixty connections and not beside the sixty-nine held.
+async fn what_leaves_too_little_free_closes_at_the_next_pass(take_up: fn(&mut Host)) {
+    let factory = ScriptedFactory::new(fake_connections(75).await, [], Attempt::Connect);
+    tokio::time::pause();
+    let limits = Arc::new(ProcessLimits::on_host(HOST));
+    let reservoir = start_within(&limits, &factory).await;
+    until(|| reservoir.ready_count() == 69).await;
+    // A reading of the full pool, so that what everything else takes next doesn't
+    // count as the cost of the last connections opened.
+    tokio::time::sleep(Duration::from_secs(1) + TIMER_TICK).await;
+
+    limits.change_host(take_up);
+    let closing = until(|| reservoir.ready_count() == 60).await;
+    assert!(closing <= NEXT_PASS, "{closing:?}");
+    // The others have the time that a peak gets, and go down to fifty.
+    tokio::time::sleep(CLOSE_AFTER - Duration::from_secs(3)).await;
+    assert_eq!(reservoir.ready_count(), 60);
+    let rest = until(|| reservoir.ready_count() < 60).await;
+    assert!(rest <= Duration::from_secs(3) + NEXT_PASS, "{rest:?}");
+    assert_eq!(reservoir.ready_count(), 50);
+    assert_eq!(factory.attempts(), 69, "nothing was replaced or added");
+}
+
+#[tokio::test]
+async fn open_files_past_the_usable_part_close_at_the_next_pass() {
+    what_leaves_too_little_free_closes_at_the_next_pass(|host| host.other_files = 815).await;
+}
+
+#[tokio::test]
+async fn memory_past_the_usable_part_closes_at_the_next_pass() {
+    what_leaves_too_little_free_closes_at_the_next_pass(|host| host.other_memory = 1_732 * MIB)
+        .await;
+}
+
+/// A hundred clients come to a node whose pool has every file but sixteen. Each
+/// takes one as soon as it is free.
+#[tokio::test]
+async fn clients_that_wait_for_a_file_are_let_in_within_seconds() {
+    let factory = ScriptedFactory::new(fake_connections(145).await, [], Attempt::Connect);
+    tokio::time::pause();
+    let limits = Arc::new(ProcessLimits::on_host(Host {
+        file_limit: 170,
+        other_files: 15,
+        ..Host::default()
+    }));
+    let reservoir = start_within(&limits, &factory).await;
+    until(|| reservoir.ready_count() == 139).await;
+
+    let mut waiting = 100;
+    let all_in = until(|| {
+        let held = u64::try_from(reservoir.live_count()).unwrap();
+        limits.change_host(|host| {
+            let enter = waiting.min(host.file_limit - host.other_files - held);
+            host.other_files += enter;
+            waiting -= enter;
+        });
+        waiting == 0
+    })
+    .await;
+    // Four passes a second apart, each with an eighth of the files. If the node
+    // waited, the last client would too, for more than twenty seconds.
+    assert!(
+        all_in <= NEXT_PASS + 3 * Duration::from_secs(1),
+        "{all_in:?}"
+    );
+    assert!(reservoir.ready_count() >= 50);
+    until(|| reservoir.ready_count() == 50).await;
+    assert_eq!(factory.attempts(), 139, "nothing was replaced or added");
+}
+
+/// The node lost its connections while clients hold every file. Each try would
+/// fail at once, so the fleet's rate alone would allow ninety a second.
+#[tokio::test]
+async fn a_node_without_connections_or_a_free_file_tries_a_few_times_a_second() {
+    let factory = ScriptedFactory::new(fake_connections(140).await, [], Attempt::Connect);
+    tokio::time::pause();
+    let limits = Arc::new(ProcessLimits::on_host(HOST));
+    let reservoir = start_within(&limits, &factory).await;
+    until(|| reservoir.ready_count() == 69).await;
+
+    limits.change_host(|host| FILES(host, 100));
+    until(|| reservoir.ready_count() == 50).await;
+    factory.set_otherwise(Attempt::Fail);
+    assert_eq!(reservoir.retire_ready_for_tests(0), 50);
+    let before = factory.attempts();
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    let tries = factory.attempts() - before;
+    assert!(
+        (15..=20 * MIN_TARGET + MIN_TARGET).contains(&tries),
+        "{tries}"
+    );
+
+    // Files come free, and the pool fills again.
+    factory.set_otherwise(Attempt::Connect);
+    limits.change_host(|host| *host = HOST);
+    until(|| reservoir.ready_count() == 69).await;
 }
 
 proptest! {

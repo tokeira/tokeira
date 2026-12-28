@@ -67,7 +67,7 @@ pub(super) async fn release(
         .await
         .unwrap()
         .into_iter()
-        .find(|lease| lease.bundle_id == home && lease.owner_node_id.is_some())
+        .find(|lease| lease.bundle_id == home && !lease.is_free())
     {
         repo.relinquish_bundle(home, lease.owner_node_id.unwrap(), lease.epoch)
             .await

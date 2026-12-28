@@ -1,0 +1,60 @@
+syntax = "proto3";
+package tokeira.internal.runtime.v1;
+
+import "google/protobuf/duration.proto";
+import "temporal/api/deployment/v1/message.proto";
+import "temporal/api/failure/v1/message.proto";
+import "temporal/api/nexus/v1/message.proto";
+
+// Takes a Nexus task to the node where the workers of its queue poll. The call stays
+// open until a worker has answered or the time is over. Whoever ends it early takes
+// the task back. The home never passes the task on.
+service NexusTaskDispatch {
+  rpc DispatchNexusTask(DispatchNexusTaskRequest) returns (DispatchNexusTaskResponse);
+}
+
+message DispatchNexusTaskRequest {
+  // 1. A home refuses versions that it doesn't know.
+  uint32 protocol_version = 1;
+  bytes namespace_id = 2;
+  string task_queue = 3;
+  // The queue's home as the sender's routes name it. The home works out the bundle
+  // again from the queue.
+  uint32 bundle_id = 4;
+  uint64 epoch = 5;
+  // What is left of the time to answer, more than zero and two minutes at most. It is
+  // a duration because the clocks of two nodes differ.
+  google.protobuf.Duration remaining = 6;
+  // The request that a worker gets, apart from the timeouts in its headers, which the
+  // home brings up to date when a worker takes the task.
+  temporal.api.nexus.v1.Request request = 7;
+  // The version under which the sender itself reports this task as demand for workers,
+  // and nothing if it doesn't. The home leaves the task out of its own report while the
+  // task waits for a worker of this version.
+  temporal.api.deployment.v1.WorkerDeploymentVersion counted_as = 8;
+}
+
+message DispatchNexusTaskResponse {
+  oneof result {
+    // The worker's answers to `RespondNexusTaskCompleted` and `RespondNexusTaskFailed`.
+    temporal.api.nexus.v1.Response completed = 1;
+    NexusTaskFailure failed = 2;
+    NexusTaskUnanswered unanswered = 3;
+  }
+}
+
+// Newer workers send a failure, older ones a handler error.
+message NexusTaskFailure {
+  temporal.api.nexus.v1.HandlerError error = 1;
+  temporal.api.failure.v1.Failure failure = 2;
+}
+
+enum NexusTaskUnanswered {
+  NEXUS_TASK_UNANSWERED_UNSPECIFIED = 0;
+  // The time ran out by the home's clock.
+  NEXUS_TASK_UNANSWERED_TIMED_OUT = 1;
+  // The receiver doesn't hold the bundle at this epoch.
+  NEXUS_TASK_UNANSWERED_NOT_HOME = 2;
+  // The receiver gave the queue up before a worker had the task.
+  NEXUS_TASK_UNANSWERED_MOVED = 3;
+}

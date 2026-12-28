@@ -14,10 +14,12 @@ The implementation landed but the checkboxes below were never reconciled. Verifi
 current tree on 2026-06-22 (code read end-to-end + `cargo test -p tokeira-edge --lib nexus_endpoint`
 → **13/13 pass**). Loci:
 
-- **Store + live registry** — `crates/tokeira-runtime/src/nexus.rs`: `NexusEndpointStore` trait +
-  `InMemoryNexusEndpointStore` (server-authored UUID id, version-1-on-create, monotonic CAS,
-  unique-name index, id-ordered pagination, `find_by_name`/`resolve_by_name`); `NexusEndpointRegistry`
-  is store-backed with an **owned** `resolve` (the old static `Arc<HashMap>` is gone).
+- **Store + live registry** — `crates/tokeira-storage/src/nexus_endpoint.rs`: the asynchronous
+  `NexusEndpointStore` trait, with `DsqlNexusEndpointStore` and `InMemoryStore` behind it
+  (server-authored UUID id, version-1-on-create, monotonic CAS, unique name, id-ordered pagination,
+  `find_by_name`). `crates/tokeira-runtime/src/nexus/endpoints.rs`: `NexusEndpointRegistry` is
+  store-backed with an **owned** `resolve` (the old static `Arc<HashMap>` is gone). `v132-nexus`
+  group 9 put the endpoints into DSQL.
 - **Admin/validation/translation** — `crates/tokeira-edge/src/nexus_endpoint.rs`: `NexusEndpointAdmin`,
   `validate_upsert_spec` (verbatim v1.31.0 issue messages), API↔store translation, and
   store-error→gRPC mapping (`map_store_error`: version mismatch → `FAILED_PRECONDITION`, never
@@ -26,19 +28,18 @@ current tree on 2026-06-22 (code read end-to-end + `cargo test -p tokeira-edge -
   delegate to the admin (no `UNIMPLEMENTED` stubs).
 - **Config knobs** — `crates/tokeira-config/src/lib.rs`: `NexusEndpointLimitsConfig` (6 knobs +
   v1.31.0 defaults).
-- **Shared-store wiring** — `apps/tokeirad/src/lib.rs`: one `nexus_store` →
-  `NexusEndpointRegistry::new(store.clone())` for dispatch **and** `NexusEndpointAdmin::new(store.clone(), …)`
-  for CRUD, then `new_with_nexus_and_shards_and_endpoint(… nexus_registry …)`. A runtime
+- **Shared-store wiring** — `crates/tokeira-engine/src/lib.rs`: one `NexusEndpointRegistry` over the
+  node's store serves dispatch **and** `NexusEndpointAdmin` for CRUD. A runtime
   `CreateNexusEndpoint` is immediately resolvable for dispatch (Odori's per-session worker endpoint).
 
-Remaining: the dedicated property tests P1–P4 were **not** authored as `proptest` blocks — the
+Remaining: the dedicated property tests P1–P3 were **not** authored as `proptest` blocks — the
 behaviour is covered by 13 example-based unit tests (`nexus_endpoint::tests::*`) plus the store/registry
 tests in `nexus.rs`/`lib.rs`. Tier 7.35 measured `TestNexusEndpointsFunctionalSuite` against the
 v1.31.0 corpus on 2026-07-16: **42 active leaves / 0 fail / 0 skip**, with **54 passing runner outcomes
 including parents**, twice consecutively in fresh processes. Tokeira's existing OperatorService
 implementation passed without a product change; the Temporal Shape-2 seam needed an adapter from the
 corpus's private MatchingService/persistence views to Tokeira's public endpoint registry. Tier 7.36
-still needs to measure `TestNexusAPIValidationTestSuite`; the P1–P4 proptest work also remains open.
+still needs to measure `TestNexusAPIValidationTestSuite`; the P1–P3 proptest work also remains open.
 
 ## Tasks
 
@@ -50,7 +51,7 @@ still needs to measure `TestNexusAPIValidationTestSuite`; the P1–P4 proptest w
 
 - [x] 2. Endpoint store model
   - [x] 2.1 Define `NexusEndpointStore` trait + in-memory implementation
-    - Server-authored UUID id, unique-name index, monotonic version, `(name, id)` list ordering.
+    - Server-authored UUID id, unique-name index, monotonic version, list ordering by id.
     - Place the trait at a neutral boundary to avoid an edge↔runtime cycle.
     - _Requirements: 1.1, 1.2, 1.5, 3.3_
   - [x] 2.2 Version/conflict CAS on update/delete
@@ -99,9 +100,9 @@ still needs to measure `TestNexusAPIValidationTestSuite`; the P1–P4 proptest w
     - Covered example-based (the name/target/url/id/delete-version validation tests assert exact code +
       message); dedicated proptest not authored.
     - _Requirements: 2.1-2.8_
-  - [-] 5.4 Property: Runtime Visibility (P4)
-    - Covered example-based (`build_nexus_endpoint_store_resolves_worker_namespace_names` resolves a
-      created endpoint via the live registry); a created/deleted proptest pair not authored.
+  - [x] 5.4 Property: Runtime Visibility (P4)
+    - Covered by Property 22 of `v132-nexus`, which creates, changes and deletes an endpoint through
+      two nodes (`crates/tokeira-runtime/src/nexus/endpoints/tests.rs`).
     - _Requirements: 3.2, 3.3_
 
 - [x] 6. Checkpoint

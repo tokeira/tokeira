@@ -34,14 +34,14 @@ mod authorization_order;
 const NAMESPACE: &str = "default";
 const IDENTITY: &str = "operator";
 const DEPLOYMENT: &str = "deployment-a";
-const DENIED: &str = "Request unauthorized.";
+pub(super) const DENIED: &str = "Request unauthorized.";
 const NEXUS_DISABLED: &str = "Standalone Nexus operation is disabled";
 
 /// What the policy under test decides; `Configured` is the stock role
 /// authorizer behind a configured JWT issuer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Mode {
+pub(super) enum Mode {
     Allow = 0,
     Deny = 1,
     Configured = 2,
@@ -49,13 +49,13 @@ enum Mode {
 
 /// Records every decision the edge asks for, then decides by [`Mode`].
 #[derive(Debug, Default)]
-struct RecordingAuthorizer {
+pub(super) struct RecordingAuthorizer {
     mode: AtomicU8,
     calls: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl RecordingAuthorizer {
-    fn set(&self, mode: Mode) {
+    pub(super) fn set(&self, mode: Mode) {
         self.mode.store(mode as u8, Ordering::SeqCst);
     }
 
@@ -93,7 +93,7 @@ impl Authorizer for RecordingAuthorizer {
 
 /// The JWT mapper `tokeirad` builds for a configured issuer. Its key set is
 /// empty: no caller in this test presents a verifiable token.
-fn configured_jwt_issuer() -> Arc<dyn ClaimMapper> {
+pub(super) fn configured_jwt_issuer() -> Arc<dyn ClaimMapper> {
     let keys = JwksKeyProvider::from_jwks("https://issuer.test/keys".to_owned(), br#"{"keys":[]}"#)
         .unwrap();
     Arc::new(JwtAuthenticator::new(vec![JwtIssuerProfile::new(

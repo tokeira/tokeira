@@ -1,0 +1,5 @@
+kind: fixed
+body: A stop no longer waits for ever for the last in-memory snapshot. It gets 30 seconds, and if the disk is slower, the snapshot before it stays in place.
+time: 2026-12-24T18:48:24+00:00
+custom:
+    Slice: dd8323f3-f313-4c6c-9e6a-992533af3167

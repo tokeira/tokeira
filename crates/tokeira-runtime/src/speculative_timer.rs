@@ -16,29 +16,36 @@
 //! so a late timer is harmless. Arming replaces any prior timer for the run
 //! (stale-timer guard, the analogue of v1.31.0's
 //! `CheckSpeculativeWorkflowTaskTimeoutTask` pointer identity); a completion,
-//! failure, or conversion-to-normal disarms it. The set is volatile: on shard
-//! handoff the new owner re-derives timers from persisted pending state during
-//! its sweep (owner amendment F2).
+//! failure, or conversion-to-normal disarms it.
+//!
+//! The set is volatile, and a shard's next owner starts with an empty one. It
+//! needs no timer for a task that no worker has started: the task's updates went
+//! with the last owner's memory, and the next command on the run drops the task
+//! with them ([`tokeira_kernel::forget_lost_updates`]). When an update is sent
+//! again first, the commit that admits it keeps the stored task and arms its
+//! timer for the stored deadline. The start-to-close deadline of a started task
+//! is watched by the [`crate::wft_timeout`] scanner, which the sweep tells of it.
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 
 use time::OffsetDateTime;
 use tokeira_clock::Clock;
 use tokeira_kernel::{Command, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType};
 use tokeira_types::{LogicalTaskSeq, RunKey, ShardId};
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{lane::LaneHandle, scanner::pick_lane_for_run_key, wft_timeout::WftTimeoutKind};
 
-/// A live speculative timer: the deadline task plus the identity it targets so a
-/// re-arm for a superseding task cancels the old one.
+/// A live speculative timer. Its task stops waiting when this is dropped: when a
+/// timer for a superseding task replaces it, when it is disarmed, and when the
+/// whole set goes with the last of its holders.
 #[derive(Debug)]
 struct SpeculativeTimer {
     shard_id: ShardId,
-    cancel: CancellationToken,
+    _cancel: DropGuard,
 }
 
 /// Set of precise in-memory speculative-task timers, keyed by run (one
@@ -51,7 +58,10 @@ pub struct SpeculativeTimerSet {
     /// runtime's `shared_lanes` slot, which is backfilled once the lanes are
     /// spawned (construction-order cycle), so it may be empty at construction
     /// and populated by the time any timer actually fires.
-    lanes: Arc<Mutex<Vec<LaneHandle>>>,
+    ///
+    /// Weak, because each lane keeps this set and ends only once nobody holds a
+    /// handle to it.
+    lanes: Weak<Mutex<Vec<LaneHandle>>>,
     lane_count: usize,
     /// The clock the speculative deadlines were stamped with.
     clock: Arc<dyn Clock>,
@@ -60,7 +70,7 @@ pub struct SpeculativeTimerSet {
 
 impl SpeculativeTimerSet {
     pub fn new(
-        lanes: Arc<Mutex<Vec<LaneHandle>>>,
+        lanes: Weak<Mutex<Vec<LaneHandle>>>,
         lane_count: usize,
         clock: Arc<dyn Clock>,
     ) -> Self {
@@ -115,6 +125,11 @@ impl SpeculativeTimerSet {
                 WftTimeoutKind::ScheduleToStart => WorkflowTaskTimeoutType::ScheduleToStart,
             };
             let lane = {
+                // Without a runtime there is no lane, and the deadline is the
+                // next owner's.
+                let Some(lanes) = lanes.upgrade() else {
+                    return;
+                };
                 let lanes = lanes.lock().expect("lanes lock poisoned");
                 if lanes.is_empty() {
                     return;
@@ -146,40 +161,66 @@ impl SpeculativeTimerSet {
         } else {
             tokio::spawn(task);
         }
-        if let Some(prev) = self
-            .inner
+        let timer = SpeculativeTimer {
+            shard_id,
+            _cancel: cancel.drop_guard(),
+        };
+        self.inner
             .lock()
             .expect("inner lock poisoned")
-            .insert(run_key, SpeculativeTimer { shard_id, cancel })
-        {
-            prev.cancel.cancel();
-        }
+            .insert(run_key, timer);
     }
 
     /// Disarm the run's speculative timer, if any (completion / failure /
     /// conversion-to-normal / a non-speculative pending task).
     pub fn disarm(&self, run_key: RunKey) {
-        if let Some(timer) = self
-            .inner
+        self.inner
             .lock()
             .expect("inner lock poisoned")
-            .remove(&run_key)
-        {
-            timer.cancel.cancel();
-        }
+            .remove(&run_key);
     }
 
-    /// Drop every timer for a shard on handoff; the new owner re-derives them
-    /// from persisted pending speculative state during its sweep (F2).
+    /// Drop every timer for a shard on handoff. The module's docs say what its
+    /// next owner does.
     pub fn remove_all_for_shard(&self, shard_id: ShardId) {
         let mut map = self.inner.lock().expect("inner lock poisoned");
-        map.retain(|_, timer| {
-            if timer.shard_id == shard_id {
-                timer.cancel.cancel();
-                false
-            } else {
-                true
-            }
-        });
+        map.retain(|_, timer| timer.shard_id != shard_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tokeira_clock::system_clock;
+    use tokio::runtime::Handle;
+
+    use super::*;
+
+    /// The deadline of a timer can be minutes away. A set that has gone leaves no
+    /// task that waits for one.
+    #[tokio::test(start_paused = true)]
+    async fn the_timers_of_a_set_end_with_it() {
+        let tasks = || Handle::current().metrics().num_alive_tasks();
+        let set = SpeculativeTimerSet::new(Weak::new(), 1, system_clock());
+        let deadline = OffsetDateTime::now_utc() + time::Duration::hours(1);
+        let kind = WftTimeoutKind::StartToClose;
+        for run in 0..3 {
+            set.arm(
+                RunKey::new(),
+                ShardId(run),
+                LogicalTaskSeq(1),
+                0,
+                deadline,
+                kind,
+            );
+        }
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tasks(), 3, "the timers wait");
+        drop(set);
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(tasks(), 0);
     }
 }

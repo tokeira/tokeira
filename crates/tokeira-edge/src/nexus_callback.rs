@@ -3,20 +3,29 @@
 //! Its token, links and start time then supply the missing start in the
 //! same transition as the terminal event
 //! (components/nexusoperations/completion.go:138-163,211-223 @ v1.32.0).
+//!
+//! In a fleet a completion can reach a node that doesn't own the caller's shard.
+//! That node asks the owner once and passes its answer on.
 
 use tokeira_kernel::{NexusCompletionOutcome, NexusResolution};
 use tokeira_runtime::{
-    NexusCompletionToken, NexusContentHeaders, body_to_payloads, parse_media_type,
+    NexusCompletionToken, NexusContentHeaders, NotShardOwner, body_to_payloads,
+    go_quote::{go_quote, go_quote_bytes},
+    parse_media_type,
 };
 
-use crate::{client_version::check_user_agent, workflow_service::WorkflowRuntimeApi};
+use crate::{
+    client_version::check_user_agent, grpc::nexus_completion::completion_request,
+    workflow_service::WorkflowRuntimeApi,
+};
 
 /// Transport-agnostic result of handling a completion `POST`. The caller (the hyper
 /// listener) writes `status` as the HTTP status and `body`, if any, as the response body.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CallbackResponse {
     /// HTTP status code: `200` accepted, `400` malformed request, `404` no such pending
-    /// operation (absent or already resolved — idempotent), `503` transient internal error.
+    /// operation (absent or already resolved — idempotent), `413` too large for now (see
+    /// [`oversized_body`]), `503` transient internal error.
     pub status: u16,
     /// Optional response body (a short diagnostic for non-2xx; the firing client keys off
     /// the status, not the body).
@@ -24,21 +33,22 @@ pub struct CallbackResponse {
 }
 
 impl CallbackResponse {
-    fn accepted() -> Self {
+    pub(crate) fn accepted() -> Self {
         Self {
             status: 200,
             body: None,
         }
     }
 
-    fn bad_request(detail: impl Into<String>) -> Self {
+    /// A completion that can't be read. The sender gives up on it.
+    pub fn bad_request(detail: impl Into<String>) -> Self {
         Self {
             status: 400,
             body: Some(detail.into().into_bytes()),
         }
     }
 
-    fn not_found() -> Self {
+    pub(crate) fn not_found() -> Self {
         Self {
             status: 404,
             body: Some(b"operation not found".to_vec()),
@@ -83,7 +93,7 @@ pub async fn handle_nexus_callback(
 
 /// The operation handler can supply the missing start's event metadata on
 /// any terminal outcome (components/nexusoperations/completion.go:138-163 @ v1.32.0).
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct CallbackStart {
     /// Links returned by the backing workflow or activity.
     pub links: Vec<tokeira_kernel::Link>,
@@ -139,6 +149,57 @@ pub async fn handle_nexus_callback_with_start(
     .await
 }
 
+/// The refusal of a completion whose links cannot be read
+/// (common/nexus/nexusrpc/completion.go:251-255 @ v1.32.0).
+pub const INVALID_LINKS: &str = "failed to decode links from request headers";
+
+// service/frontend/nexus_completion_http_handler.go:223 @ v1.32.0.
+const INVALID_RESULT: &str = "invalid result content";
+
+/// The refusal of a completion whose body is over the limit.
+///
+/// It is [`unreadable_body`]'s, and only during an upgrade a 413 for a failure or a
+/// cancellation. 0.9.1 writes these in a form that can be several times as large as the one
+/// this release writes afterwards. It gives up on a 400 and tries again after a 413, so its
+/// callback can still arrive, once a node of this release sends it. A result has the same
+/// form in both, so trying again can't help it.
+pub fn oversized_body(
+    runtime: &dyn WorkflowRuntimeApi,
+    operation_state_header: Option<&str>,
+) -> CallbackResponse {
+    let mut refusal = unreadable_body(operation_state_header);
+    if matches!(operation_state_header, Some("failed" | "canceled")) && runtime.upgrade_unfinished()
+    {
+        refusal.status = 413;
+    }
+    refusal
+}
+
+/// The refusal of a completion whose body broke off. [`oversized_body`] is for one over the
+/// limit.
+///
+/// v1.32.0 limits the body with `http.MaxBytesReader`, so both are the same failed read to
+/// it. A sender gives up on a 400. It would try a 413 again and again, although the same
+/// body can never pass (common/nexus/nexusrpc/completion.go:262-267 and
+/// service/frontend/nexus_completion_http_handler.go:219-224,468-472 @ v1.32.0).
+pub fn unreadable_body(operation_state_header: Option<&str>) -> CallbackResponse {
+    match operation_state_header.unwrap_or_default() {
+        "failed" | "canceled" => {
+            CallbackResponse::bad_request("failed to read Failure from request body")
+        }
+        "succeeded" => CallbackResponse::bad_request(INVALID_RESULT),
+        other => unknown_state(other),
+    }
+}
+
+// common/nexus/nexusrpc/completion.go:300-302 @ v1.32.0.
+fn unknown_state(state: &str) -> CallbackResponse {
+    CallbackResponse::bad_request(format!(
+        "invalid request operation state: {}",
+        go_quote(state)
+    ))
+}
+
 // The callback and the start response share the namespace's byte limit
 // (components/nexusoperations/config.go:61-66 @ v1.32.0).
 pub(crate) fn operation_token_error(header: Option<&str>) -> Option<String> {
@@ -161,14 +222,7 @@ pub(crate) async fn resolve_callback(
     }
     let operation_token = operation_token_header.unwrap_or_default().to_owned();
 
-    // The operation state selects the resolution shape; it is mandatory.
-    let Some(state) = operation_state_header
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return CallbackResponse::bad_request("missing nexus-operation-state header");
-    };
-
+    let state = operation_state_header.unwrap_or_default();
     let outcome = match state {
         "succeeded" => NexusCompletionOutcome::Succeeded {
             // Reject the body before resolving anything. The sender sees
@@ -176,15 +230,17 @@ pub(crate) async fn resolve_callback(
             // (service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0).
             result: match body_to_payloads(body, content_headers) {
                 Ok(result) => result,
-                Err(_) => return CallbackResponse::bad_request("invalid result content"),
+                Err(_) => return CallbackResponse::bad_request(INVALID_RESULT),
             },
         },
         "failed" | "canceled" => {
             // Both states require a decodable JSON failure, even when the
             // cancellation carries no result (common/nexus/nexusrpc/completion.go:257-276 @ v1.32.0).
             if !content_type_is_json(content_headers) {
+                let given = content_headers.get("type").map_or(&[][..], Vec::as_slice);
                 return CallbackResponse::bad_request(format!(
-                    "{state} completion requires Content-Type: application/json"
+                    "invalid request content type: {}",
+                    go_quote_bytes(given)
                 ));
             }
             let Ok(failure) = tokeira_runtime::admit_nexus_completion_failure(body) else {
@@ -196,25 +252,21 @@ pub(crate) async fn resolve_callback(
                 NexusCompletionOutcome::Canceled { failure }
             }
         }
-        other => {
-            return CallbackResponse::bad_request(format!(
-                "unsupported nexus-operation-state: {other}"
-            ));
-        }
+        other => return unknown_state(other),
     };
     let resolution = NexusResolution::CompletionReceived {
         namespace_id: token.namespace_id,
-        workflow_id: token.workflow_id,
-        start_links: start.links,
+        workflow_id: token.workflow_id.clone(),
+        start_links: start.links.clone(),
         start_time: start.time,
-        operation_token,
+        operation_token: operation_token.clone(),
         outcome,
     };
 
     match runtime
         .resolve_nexus_operation(
             token.originator_run_key,
-            token.operation_id,
+            token.operation_id.clone(),
             token.scheduled_event_id,
             None,
             resolution,
@@ -233,8 +285,28 @@ pub(crate) async fn resolve_callback(
         Err(error) if error.is::<tokeira_runtime::InvalidNexusCompletion>() => {
             CallbackResponse::bad_request("bad request")
         }
-        // A transient internal failure (lane submit / load); the firing client retries.
-        Err(_) => CallbackResponse::internal(),
+        Err(error) => {
+            // The refusal comes before anything is written, so the owner can judge the
+            // same completion as if it had come there first.
+            let answer = if let Some(refused) = error.downcast_ref::<NotShardOwner>() {
+                let completion = completion_request(
+                    &token,
+                    &operation_token,
+                    state,
+                    content_headers,
+                    body,
+                    &start,
+                );
+                runtime
+                    .complete_at_owner(refused.bundle_id, completion)
+                    .await
+            } else {
+                None
+            };
+            // Nobody has judged it: the shard is on its way to another node, or the
+            // store failed. The firing client retries.
+            answer.unwrap_or_else(CallbackResponse::internal)
+        }
     }
 }
 

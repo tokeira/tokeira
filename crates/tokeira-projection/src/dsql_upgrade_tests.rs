@@ -1,16 +1,17 @@
-//! Model the released layouts with the writer's real row builders. The live
-//! cutover test additionally checks cursors and state reads against DSQL.
+//! The released layouts are modelled with the writer's own row builders. The tests of
+//! the pass run the same checks between other writers.
 
-#[cfg(feature = "dsql-integration")]
-use super::super::bounded_apply_tests::Live;
+use std::sync::Arc;
+
+use tokeira_types::{ArchetypeId, ExecutionStatus, RunKey, TransitionSeq};
+
 use super::{super::tests::test_projection_context, *};
 use crate::{
-    AttrId, ComponentQuery, ComponentVisibility, InMemoryVisibilityStore, VisibilitySink,
-    VisibilityStore,
+    AttrId, ComponentQuery, ComponentVisibility, InMemoryVisibilityStore, ProjectionSink,
+    VisibilitySink, VisibilityStore,
 };
-use std::sync::Arc;
-use tokeira_types::{ExecutionStatus, TransitionSeq};
 
+/// A run published at 7, its row, and an image of it at 8.
 fn fixture() -> (CurrentRun, Published, ProjectionRecord) {
     let context = test_projection_context(ExecutionStatus::Running);
     let version = Version { epoch: 0, seq: 7 };
@@ -20,11 +21,13 @@ fn fixture() -> (CurrentRun, Published, ProjectionRecord) {
         run_key: Uuid::new_v4(),
         version,
     };
-    let published = Published {
-        id: context.business_id.clone(),
+    let row = Published {
+        business_id: context.business_id.clone(),
         run_id: context.run_id.0,
-        deleted: false,
+        lifecycle: VisibilityLifecycleState::Open.to_db_smallint(),
         version,
+        stored: Stored::default(),
+        recorded: false,
     };
     let image = ProjectionRecord {
         run_key: RunKey(run.run_key),
@@ -33,180 +36,332 @@ fn fixture() -> (CurrentRun, Published, ProjectionRecord) {
         partition_id: 0,
         fanout: 1,
     };
-    (run, published, image)
+    (run, row, image)
 }
 
-fn registry() -> Registry {
-    [(
-        "Notes".to_owned(),
-        AttrDescriptor {
-            attr_id: AttrId(7),
-            attr_type: SearchAttrType::Text,
-        },
-    )]
-    .into()
+fn at(image: &ProjectionRecord, seq: u64) -> ProjectionRecord {
+    ProjectionRecord {
+        transition_seq: TransitionSeq(seq),
+        ..image.clone()
+    }
+}
+
+const NOTES: AttrDescriptor = AttrDescriptor {
+    attr_id: AttrId(7),
+    attr_type: SearchAttrType::Text,
+};
+
+fn text(value: &str) -> SearchAttrValue {
+    SearchAttrValue::Text(value.into())
 }
 
 fn notes(value: Option<&str>) -> SearchAttributes {
     SearchAttributes(
         value
-            .map(|s| ("Notes".to_owned(), SearchAttrValue::Text(s.to_owned())))
+            .map(|value| ("Notes".to_owned(), text(value)))
             .into_iter()
             .collect(),
     )
 }
 
-#[test]
-fn review_refuses_missing_confirmation_live_writers_changes_and_unresolved_keys() {
-    let mut plan = VisibilityUpgradePlan {
-        digest: "reviewed".into(),
-        ..Default::default()
-    };
-    assert!(!plan.completed());
-    assert_eq!(serde_json::to_value(&plan).unwrap()["completed"], false);
-    assert!(plan.approve("reviewed", true).is_ok());
-    assert!(plan.approve("reviewed", false).is_err());
-    assert!(plan.approve("changed", true).is_err());
-    plan.live_leases = 1;
-    assert!(plan.approve("reviewed", true).is_err());
-    plan.completed = true;
-    assert!(plan.completed());
-    assert_eq!(serde_json::to_value(&plan).unwrap()["completed"], true);
-    assert_eq!(plan.approve("reviewed", true).unwrap(), None);
-    plan.completed = false;
-    plan.live_leases = 0;
-    let (run, _, _) = fixture();
-    for _ in 0..110 {
-        plan.record(Entry::new(&run), true);
+/// What a run whose only possible Text attribute is `Notes` lacks.
+fn lacks(value: Option<&str>, stored: &Stored) -> Result<Missing, Fault> {
+    let values: Vec<_> = value
+        .map(|value| (NOTES, text(value)))
+        .into_iter()
+        .collect();
+    missing_rows(&values, stored)
+}
+
+/// Store `missing` as an insert does: what is there stays.
+fn install(stored: &mut Stored, missing: &Missing) {
+    for value in &missing.values.values {
+        stored
+            .originals
+            .entry(value.attr_id)
+            .or_insert_with(|| value.value_data.clone());
     }
-    assert_eq!((plan.unresolved_count, plan.unresolved.len()), (110, 100));
-    for case in ["restore_workflow", "publish_activity", "rebuild_component"] {
-        for _ in 0..250 {
-            plan.record(
-                Entry {
-                    case,
-                    ..Entry::new(&run)
-                },
-                false,
-            );
+    for cell in missing.values.cells.iter().chain(&missing.ordered) {
+        let token = cell.cell.text_token.clone();
+        if cell.cell.discriminator == ORDERED {
+            stored.ordered.entry(cell.attr_id).or_insert(token);
+        } else {
+            let key = (cell.attr_id, cell.cell.discriminator.clone());
+            stored.words.entry(key).or_insert(token);
         }
-        assert_eq!(plan.case_counts[case], 250);
-        assert_eq!(
-            plan.cases.iter().filter(|entry| entry.case == case).count(),
-            100
-        );
     }
-    assert_eq!(plan.cases.len(), 400);
-    let refusal = plan.approve("reviewed", true).unwrap_err().to_string();
-    assert!(refusal.contains(&run.run_key.to_string()) && refusal.contains("v0.1.x"));
+}
+
+/// The rows of a run whose `Notes` is `value`, all of them.
+fn complete(value: &str) -> Stored {
+    let mut stored = Stored::default();
+    let missing = lacks(Some(value), &stored).unwrap();
+    install(&mut stored, &missing);
+    stored
+}
+
+#[track_caller]
+fn assert_finding<T>(result: Result<T, Fault>, expected: &str) {
+    match result {
+        Err(Fault::Finding(reason)) => assert_eq!(reason, expected),
+        Err(Fault::Failed(error)) => panic!("a failed call, not a finding: {error:#}"),
+        Ok(_) => panic!("no finding, where {expected} was expected"),
+    }
 }
 
 #[test]
-fn newer_images_require_consistent_identity_and_deletion_evidence() {
+fn a_run_that_has_gone_on_is_published_from_its_newest_image() {
     let (run, row, state) = fixture();
-    let mut entry = Entry::new(&run);
-    let check =
-        |state, pending, entry: &mut Entry| choose_workflow(&run, &row, state, pending, entry);
-    assert_eq!(check(Some(state.clone()), None, &mut entry).unwrap(), state);
-    assert_eq!(entry.case, "publish_state");
+    let choose = |state, pending| choose_workflow(&run, &row, state, pending);
+    assert_eq!(choose(Some(state.clone()), None).unwrap(), state);
+    let exact = at(&state, 7);
+    assert_eq!(choose(Some(exact.clone()), None).unwrap(), exact);
+
     let mut pending = state.clone();
     pending.context.history_size_bytes = 234;
     assert_eq!(
-        check(Some(state.clone()), Some(pending.clone()), &mut entry).unwrap(),
-        pending
+        choose(Some(state.clone()), Some(pending.clone())).unwrap(),
+        pending,
+        "at one version the projector's image is the one"
     );
-    assert_eq!(entry.case, "publish_pending");
-    let mut inconsistent = pending.clone();
-    inconsistent.context.search_attributes = notes(Some("other"));
-    assert!(check(Some(state.clone()), Some(inconsistent), &mut entry).is_err());
-    let mut old = state.clone();
-    old.transition_seq = TransitionSeq(6);
-    assert!(check(Some(old.clone()), None, &mut entry).is_err());
-    assert!(check(None, None, &mut entry).is_err());
-    assert!(check(None, Some(pending.clone()), &mut entry).is_err());
-    old.context.lifecycle_state = VisibilityLifecycleState::Deleted;
-    assert!(check(None, Some(old), &mut entry).is_err());
-    pending.context.lifecycle_state = VisibilityLifecycleState::Deleted;
+    let waited_too_long = at(&pending, 7);
     assert_eq!(
-        check(None, Some(pending.clone()), &mut entry).unwrap(),
-        pending
+        choose(Some(state.clone()), Some(waited_too_long)).unwrap(),
+        state
     );
-    assert_eq!(entry.case, "publish_deletion");
-    for bad in 0..6 {
-        let mut wrong = pending.clone();
-        match bad {
-            0 => wrong.run_key = RunKey(Uuid::new_v4()),
-            1 => wrong.context.run_id.0 = Uuid::new_v4(),
-            2 => wrong.context.namespace_id = NamespaceId::new(),
-            3 => wrong.context.business_id.push('x'),
-            4 => wrong.context.authority_epoch = 2,
-            _ => wrong.context.archetype_id.0 = 1,
+
+    // The run went on after its state was read, and changed its attributes.
+    let mut newer = at(&state, 9);
+    newer.context.search_attributes = notes(Some("later"));
+    assert_eq!(
+        choose(Some(state.clone()), Some(newer.clone())).unwrap(),
+        newer
+    );
+
+    let mut inconsistent = at(&newer, 8);
+    inconsistent.context.search_attributes = notes(Some("other"));
+    assert_finding(
+        choose(Some(state.clone()), Some(inconsistent)),
+        reason::INCONSISTENT_PENDING,
+    );
+    assert_finding(choose(Some(at(&state, 6)), None), reason::STATE_OLDER);
+}
+
+#[test]
+fn a_run_without_state_needs_a_newer_deletion() {
+    let (run, row, image) = fixture();
+    let choose = |pending| choose_workflow(&run, &row, None, pending);
+    assert_finding(choose(None), reason::ABSENT);
+    assert_finding(choose(Some(image.clone())), reason::ABSENT);
+    let mut deletion = image;
+    deletion.context.lifecycle_state = VisibilityLifecycleState::Deleted;
+    assert_eq!(choose(Some(deletion.clone())).unwrap(), deletion);
+    assert_finding(choose(Some(at(&deletion, 7))), reason::ABSENT);
+    deletion.context.search_attributes = notes(Some("kept"));
+    assert_finding(choose(Some(deletion)), reason::ABSENT);
+}
+
+#[test]
+fn an_image_of_another_run_is_never_used() {
+    let (run, row, image) = fixture();
+    for wrong in 0..7 {
+        let mut other = image.clone();
+        match wrong {
+            0 => other.run_key = RunKey(Uuid::new_v4()),
+            1 => other.context.run_id.0 = Uuid::new_v4(),
+            2 => other.context.namespace_id = NamespaceId::new(),
+            3 => other.context.business_id.push('x'),
+            4 => other.context.workflow_id.0.push('x'),
+            5 => other.context.authority_epoch = 2,
+            _ => other.context.archetype_id.0 = 1,
         }
-        assert!(check(None, Some(wrong), &mut entry).is_err());
-        assert_eq!(entry.case, "identity_mismatch");
+        for (state, pending) in [
+            (Some(other.clone()), None),
+            (Some(image.clone()), Some(other.clone())),
+            (None, Some(other)),
+        ] {
+            assert_finding(
+                choose_workflow(&run, &row, state, pending),
+                reason::IDENTITY_MISMATCH,
+            );
+        }
+    }
+    for (epoch, seq) in [(1, 7), (0, -1)] {
+        let mut run = run.clone();
+        run.version = Version { epoch, seq };
+        assert_finding(
+            choose_workflow(&run, &row, Some(image.clone()), None),
+            reason::INVALID_PUBLICATION,
+        );
     }
 }
 
 #[test]
-fn internal_tokens_must_match_the_writer_including_the_tokenless_sentinel() {
+fn an_unknown_lifecycle_is_no_deletion_and_no_failed_read() {
+    let (_, mut row, _) = fixture();
+    assert!(!row.deleted().unwrap());
+    row.lifecycle = VisibilityLifecycleState::Deleted.to_db_smallint();
+    assert!(row.deleted().unwrap());
+    row.lifecycle = 99;
+    assert_finding(row.deleted(), reason::INVALID_PUBLICATION);
+}
+
+#[test]
+fn stored_words_must_be_the_writers_down_to_a_value_without_words() {
     for value in ["hello world hello", "東京", ""] {
-        let attrs = notes(Some(value));
-        let mut stored = Stored::default();
-        let original = exact(&registry(), &attrs, &stored).unwrap();
-        install(&mut stored, &original);
-        assert!(exact(&registry(), &attrs, &stored).is_ok());
-        let (key, token) = stored.internal.pop_first().unwrap();
-        assert!(exact(&registry(), &attrs, &stored).is_err());
-        stored.internal.insert(key.clone(), Some("other".into()));
-        assert!(exact(&registry(), &attrs, &stored).is_err());
-        stored.internal.insert(key, token);
-        stored
-            .internal
+        let stored = complete(value);
+        assert!(lacks(Some(value), &stored).unwrap().is_empty());
+        let (key, token) = stored.words.first_key_value().unwrap();
+
+        let mut lost = stored.clone();
+        lost.words.remove(key);
+        let mut changed = stored.clone();
+        changed.words.insert(key.clone(), Some("other".into()));
+        let mut added = stored.clone();
+        added
+            .words
             .insert((7, "extra".into()), Some("extra".into()));
-        assert!(exact(&registry(), &attrs, &stored).is_err());
-        stored.originals.clear();
-        assert!(stored.verify_internal(&original.repair, true).is_err());
+        let mut of_another = stored.clone();
+        of_another.words.insert((8, key.1.clone()), token.clone());
+        for damaged in [lost, changed, added, of_another] {
+            assert_finding(lacks(Some(value), &damaged), reason::INVALID_TEXT_DATA);
+        }
     }
 }
 
 #[test]
-fn extension_rebuild_needs_only_the_stored_original() {
-    let mut stored = Stored::default();
-    stored.include_cells(vec![(7, String::new(), None)]);
-    stored.originals.insert(
-        7,
-        codec::encode(&SearchAttrValue::Text("東京".into())).unwrap(),
+fn values_that_disagree_are_a_finding_and_stay_as_they_are() {
+    let words_alone = Stored {
+        words: [((7, "hello".into()), Some("hello".into()))].into(),
+        ..Default::default()
+    };
+    // A restoration that was interrupted leaves these.
+    let rest = lacks(Some("hello"), &words_alone).unwrap();
+    assert_eq!(rest.values.values.len(), 1);
+    assert_finding(lacks(None, &words_alone), reason::INVALID_TEXT_DATA);
+
+    let mut with_more = codec::encode(&text("東京")).unwrap();
+    with_more.push(0);
+    for bytes in [
+        vec![255],
+        with_more,
+        codec::encode(&SearchAttrValue::Int(7)).unwrap(),
+        codec::encode(&text("wrong")).unwrap(),
+    ] {
+        let mut stored = complete("東京");
+        stored.originals.insert(7, bytes);
+        assert_finding(lacks(Some("東京"), &stored), reason::INVALID_TEXT_DATA);
+    }
+    let stored = complete("東京");
+    assert_finding(lacks(None, &stored), reason::INVALID_TEXT_DATA);
+    for token in [None, Some("/".to_owned())] {
+        let mut stored = stored.clone();
+        stored.ordered.insert(7, token);
+        assert_finding(lacks(Some("東京"), &stored), reason::INVALID_TEXT_DATA);
+        assert_finding(stored.missing_ordered(), reason::INVALID_TEXT_DATA);
+    }
+    let mut ordered_alone = stored;
+    ordered_alone.originals.clear();
+    assert_finding(ordered_alone.missing_ordered(), reason::INVALID_TEXT_DATA);
+}
+
+#[test]
+fn a_stored_value_is_enough_for_its_ordered_words() {
+    let mut stored = complete("東京");
+    stored.ordered.clear();
+    let missing = Missing {
+        ordered: stored.missing_ordered().unwrap(),
+        ..Missing::default()
+    };
+    assert!(!missing.is_empty());
+    install(&mut stored, &missing);
+    assert_eq!(stored, complete("東京"));
+}
+
+#[test]
+fn a_value_is_stored_under_the_type_and_id_it_was_published_with() {
+    let namespace = NamespaceId::new();
+    let derived = deterministic_attr_id(namespace, "Notes");
+    let id = i64::try_from(derived.0).unwrap();
+    let attributes = notes(Some("東京"));
+    let named = |registered: &Registry, stored: &Stored| {
+        text_values(namespace, registered, &attributes, stored).unwrap()
+    };
+    let expected = vec![(
+        AttrDescriptor {
+            attr_id: derived,
+            attr_type: SearchAttrType::Text,
+        },
+        text("東京"),
+    )];
+    // Not registered: the projector derives the ID from the name.
+    assert_eq!(named(&Registry::new(), &Stored::default()), expected);
+
+    let keyword = Registry::from([(
+        "Notes".to_owned(),
+        AttrDescriptor {
+            attr_id: derived,
+            attr_type: SearchAttrType::Keyword,
+        },
+    )]);
+    assert!(
+        named(&keyword, &Stored::default()).is_empty(),
+        "a value of another type isn't this pass's work"
     );
-    let mut work = Work::default();
-    stored.rebuild(&mut work).unwrap();
-    install(&mut stored, &work);
-    assert_eq!(stored.ordered[&7], Some(text::sequence("東京")));
-    assert!(work.publish.is_none() && work.repair.cells.is_empty());
+    let published_as_text = Stored::new([(id, codec::encode(&text("東京")).unwrap())], []);
+    assert_eq!(named(&keyword, &published_as_text), expected);
+}
+
+#[test]
+fn only_what_was_read_and_is_unusable_is_a_finding() {
+    let failed = || anyhow::Error::from(sqlx::Error::PoolTimedOut).context("load the run");
+    let damaged = || codec::decode::<SearchAttrValue>(&[255]).unwrap_err();
+    // The envelope of a release after this one, and bytes with no envelope at all.
+    let of_another_release = codec::encode(&u32::from_be_bytes(*b"TKW9")).unwrap();
+    let without_envelope = vec![0x10];
+
+    assert!(matches!(unreadable_state(failed()), Fault::Failed(_)));
+    assert!(matches!(
+        unreadable(failed(), reason::UNDECODABLE_PENDING),
+        Fault::Failed(_)
+    ));
+    assert_finding::<()>(
+        Err(unreadable(damaged(), reason::UNDECODABLE_PENDING)),
+        reason::UNDECODABLE_PENDING,
+    );
+    assert_finding::<()>(
+        Err(unreadable_state(damaged().context("load the run"))),
+        reason::UNDECODABLE_STATE,
+    );
+    for (data, reason) in [
+        (of_another_release, reason::UNSUPPORTED_STATE),
+        (without_envelope, reason::UNDECODABLE_STATE),
+    ] {
+        let error = codec::decode_workflow_state(RunKey(Uuid::nil()), &data).unwrap_err();
+        assert_finding::<()>(Err(unreadable_state(error)), reason);
+    }
 }
 
 #[tokio::test]
-async fn activity_root_advances_the_guarded_sink_only_when_newer() {
+async fn an_activity_root_is_used_at_the_published_version_or_newer() {
     let (mut run, row, mut root) = fixture();
     run.archetype_id = 21;
     run.run_key = row.run_id;
     root.run_key = RunKey(run.run_key);
-    root.context.archetype_id.0 = 21;
-    let mut entry = Entry::new(&run);
-    let mut previous = root.clone();
-    previous.transition_seq = TransitionSeq(7);
-    choose_activity(&run, &row, Some(previous.clone()), &mut entry).unwrap();
-    assert_eq!(entry.case, "exact_activity");
-    let mut older = previous.clone();
-    older.transition_seq = TransitionSeq(6);
-    assert!(choose_activity(&run, &row, Some(older.clone()), &mut entry).is_err());
-    assert_eq!(entry.case, "activity_version_mismatch");
-    older.context.authority_epoch = 1;
-    choose_activity(&run, &row, Some(older), &mut entry).unwrap();
-    assert_eq!(entry.case, "publish_activity");
+    root.context.archetype_id = ArchetypeId(21);
+    let published = at(&root, 7);
+    let choose = |root| choose_activity(&run, &row, root);
+    assert_eq!(choose(Some(published.clone())).unwrap(), published);
+    assert_finding(choose(Some(at(&root, 6))), reason::ACTIVITY_OLDER);
+    assert_finding(choose(None), reason::MISSING_ACTIVITY);
+    // A new owner counts its transitions from the start.
+    let mut taken_over = at(&root, 1);
+    taken_over.context.authority_epoch = 1;
+    assert_eq!(choose(Some(taken_over.clone())).unwrap(), taken_over);
     let mut wrong = root.clone();
     wrong.context.business_id.push('x');
-    assert!(choose_activity(&run, &row, Some(wrong), &mut entry).is_err());
-    assert!(choose_activity(&run, &row, None, &mut entry).is_err());
+    assert_finding(choose(Some(wrong)), reason::IDENTITY_MISMATCH);
+
     let ns = NamespaceId(run.namespace_id);
     let store = InMemoryVisibilityStore::default();
     store
@@ -215,168 +370,29 @@ async fn activity_root_advances_the_guarded_sink_only_when_newer() {
         .unwrap();
     let sink = VisibilitySink::new(store.clone());
     let handle = ComponentVisibility::new(Arc::new(store), ns, root.context.archetype_id);
-    sink.apply(&previous, 0).await.unwrap();
+    sink.apply(&published, 0).await.unwrap();
     root.context.search_attributes = notes(Some("東京"));
-    let publish = choose_activity(&run, &row, Some(root), &mut entry).unwrap();
-    assert_eq!(entry.case, "publish_activity");
-    for image in [&publish, &publish, &previous] {
+    let newer = choose(Some(root)).unwrap();
+    for image in [&newer, &newer, &published] {
         sink.apply(image, 0).await.unwrap();
         assert_eq!(handle.count(Some("Notes = '東京'")).await.unwrap(), 1);
     }
 }
 
-#[cfg(feature = "dsql-integration")]
 #[tokio::test]
-async fn dsql_upgrade_hashes_the_whole_registry_and_resolves_only_image_names() -> Result<()> {
-    let Some(live) = Live::connect().await? else {
-        return Ok(());
-    };
-    let checked = async {
-        let attrs = live.register_text("Notes", COPY_RUN_PAGE).await?;
-        let mut before = String::new();
-        let ns = live.namespace_id;
-        let registry = live.visibility.registry(ns.0, Some(&mut before)).await?;
-        ensure!(
-            registry.has_text && registry.cached.is_none(),
-            "unbounded registry"
-        );
-        let last = live.register_text("Tail", 1).await?.remove(0);
-        let mut after = String::new();
-        live.visibility.registry(ns.0, Some(&mut after)).await?;
-        ensure!(before != after, "last page missing from inventory");
-        let image = live.image(
-            RunKey(Uuid::new_v4()),
-            1,
-            vec![
-                (attrs[0].0.clone(), SearchAttrValue::Text("hello".into())),
-                (last.0.clone(), SearchAttrValue::Text("東京".into())),
-            ],
-        );
-        let selected = live.visibility.image_registry(&image).await?;
-        assert_eq!(selected.len(), 2);
-        assert_eq!(selected[&last.0].attr_id, last.1.attr_id);
-        Ok(())
-    }
-    .await;
-    live.finish().await?;
-    checked
-}
-
-#[cfg(feature = "dsql-integration")]
-#[tokio::test]
-async fn dsql_upgrade_batch_conflicts_with_a_newer_publication() -> Result<()> {
-    let Some(live) = Live::connect().await? else {
-        return Ok(());
-    };
-    let checked = async {
-        let key = RunKey(Uuid::new_v4());
-        let mut image = live.image(key, 1, vec![]);
-        live.visibility.apply(&image, 0).await?;
-        let run = CurrentRun {
-            namespace_id: live.namespace_id.0,
-            archetype_id: 0,
-            run_key: key.0,
-            version: Version {
-                epoch: image.context.authority_epoch,
-                seq: 1,
-            },
-        };
-        let mut tx = live.pool.begin().await?;
-        guard_publication(&mut tx, &run).await?;
-        let cells = exact(&registry(), &notes(Some("東京")), &Stored::default())?
-            .repair
-            .cells;
-        insert_cells(&mut tx, live.namespace_id, key, run.version, &cells).await?;
-        image.transition_seq = TransitionSeq(2);
-        live.visibility.apply(&image, 0).await?;
-        let error = tx.commit().await.expect_err("publication advanced").into();
-        ensure!(DsqlVisibilityStore::is_occ_conflict(&error), "{error}");
-        ensure!(
-            live.cells_at(key, run.version).await? == 0,
-            "conflicted batch committed"
-        );
-        Ok(())
-    }
-    .await;
-    live.finish().await?;
-    checked
-}
-
-#[test]
-fn incompatible_values_fail_without_replacing_the_original() {
-    let orphan = Stored {
-        internal: [((7, "hello".into()), Some("hello".into()))].into(),
-        ..Default::default()
-    };
-    assert!(exact(&registry(), &notes(None), &orphan).is_err());
-    assert!(exact(&registry(), &notes(Some("hello")), &orphan).is_ok());
-    for bytes in [
-        vec![255],
-        codec::encode(&SearchAttrValue::Int(7)).unwrap(),
-        codec::encode(&SearchAttrValue::Text("wrong".into())).unwrap(),
-    ] {
-        let stored = Stored {
-            originals: [(7, bytes)].into(),
-            ..Default::default()
-        };
-        assert!(exact(&registry(), &notes(Some("東京")), &stored).is_err());
-    }
-    let mut stored = Stored {
-        internal: [((7, String::new()), None)].into(),
-        originals: [(
-            7,
-            codec::encode(&SearchAttrValue::Text("東京".into())).unwrap(),
-        )]
-        .into(),
-        ..Default::default()
-    };
-    assert!(exact(&registry(), &notes(None), &stored).is_err());
-    for token in [None, Some("/".to_owned())] {
-        stored.ordered.insert(7, token);
-        assert!(exact(&registry(), &notes(Some("東京")), &stored).is_err());
-    }
-}
-
-fn install(stored: &mut Stored, work: &Work) {
-    for v in &work.repair.values {
-        stored
-            .originals
-            .entry(v.attr_id)
-            .or_insert_with(|| v.value_data.clone());
-    }
-    for c in work.repair.cells.iter().chain(work.rebuild.cells.iter()) {
-        if c.cell.discriminator == text::ORDERED {
-            stored
-                .ordered
-                .entry(c.attr_id)
-                .or_insert_with(|| c.cell.text_token.clone());
-        } else {
-            stored.internal.insert(
-                (c.attr_id, c.cell.discriminator.clone()),
-                c.cell.text_token.clone(),
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn released_workflows_and_activity_roots_repair_once_and_answer_list_and_count() {
+async fn every_released_layout_is_completed_once_and_then_answers_queries() {
     for layout in ["early", "component_sentinel", "versioned"] {
         for activity in [false, true] {
-            for (index, value) in [
+            for value in [
                 Some("東京"),
                 Some("!!!"),
                 Some(""),
                 Some("hello world"),
                 None,
-                None,
-            ]
-            .into_iter()
-            .enumerate()
-            {
+            ] {
                 let (run, _, mut record) = fixture();
                 if activity {
-                    record.context.archetype_id.0 = 21;
+                    record.context.archetype_id = ArchetypeId(21);
                 }
                 let store = InMemoryVisibilityStore::default();
                 let ns = NamespaceId(run.namespace_id);
@@ -387,127 +403,57 @@ async fn released_workflows_and_activity_roots_repair_once_and_answer_list_and_c
                     .unwrap();
                 let handle =
                     ComponentVisibility::new(Arc::new(store), ns, record.context.archetype_id);
-                let mut stored = Stored::default();
-                let retained = value.filter(|v| {
-                    !crate::types::text_search_tokens(v).is_empty()
+                let retained = value.filter(|value| {
+                    !crate::types::text_search_tokens(value).is_empty()
                         || (activity && layout != "early")
                 });
-                if let Some(s) = retained {
-                    let original = exact(&registry(), &notes(Some(s)), &stored).unwrap();
-                    install(&mut stored, &original);
-                    stored.ordered.clear();
-                }
-                if index == 5 {
-                    record.transition_seq = TransitionSeq(6);
-                    record.context.search_attributes = notes(Some("東京"));
-                    sink.apply(&record, 0).await.unwrap();
-                }
+                let mut stored = retained.map(complete).unwrap_or_default();
+                stored.ordered.clear();
                 for (seq, current) in [(7, retained), (8, value)] {
                     if seq == 8 {
-                        let work = exact(&registry(), &notes(value), &stored).unwrap();
-                        assert_eq!(work.repair.values.len(), usize::from(retained != value));
-                        assert_eq!(work.rebuild.cells.len(), usize::from(retained.is_some()));
-                        install(&mut stored, &work);
-                        let replay = exact(&registry(), &notes(value), &stored).unwrap();
-                        assert!(replay.repair.values.is_empty() && replay.rebuild.cells.is_empty());
+                        let missing = lacks(value, &stored).unwrap();
                         assert_eq!(
-                            stored.ordered.get(&7),
-                            value.map(|s| Some(text::sequence(s))).as_ref()
+                            missing.values.values.len(),
+                            usize::from(retained != value),
+                            "{layout} {activity} {value:?}"
                         );
+                        assert_eq!(missing.ordered.len(), usize::from(retained.is_some()));
+                        install(&mut stored, &missing);
+                        assert!(lacks(value, &stored).unwrap().is_empty());
+                        assert_eq!(stored, value.map(complete).unwrap_or_default());
                     }
                     record.transition_seq = TransitionSeq(seq);
-                    record.context.search_attributes = SearchAttributes(
+                    record.context.search_attributes = notes(
                         stored
                             .decoded()
                             .unwrap()
-                            .into_values()
-                            .map(|v| ("Notes".into(), v))
-                            .collect(),
+                            .values()
+                            .next()
+                            .map(String::as_str),
                     );
                     sink.apply(&record, 0).await.unwrap();
-                    for (q, want) in [
+                    for (query, matches) in [
                         ("Notes = '東京'", current == Some("東京")),
                         ("Notes != 'x'", current.is_some()),
                         ("Notes IS NULL", current.is_none()),
                     ] {
                         let rows = handle
                             .list(ComponentQuery {
-                                query: Some(q.into()),
+                                query: Some(query.into()),
                                 ..Default::default()
                             })
                             .await
                             .unwrap();
                         assert_eq!(
                             rows.executions.len(),
-                            usize::from(want),
-                            "{q} {layout} {activity} {value:?}"
+                            usize::from(matches),
+                            "{query} {layout} {activity} {value:?}"
                         );
-                        assert_eq!(handle.count(Some(q)).await.unwrap(), i64::from(want));
+                        assert_eq!(handle.count(Some(query)).await.unwrap(), i64::from(matches));
                     }
                 }
             }
         }
-    }
-}
-
-#[test]
-fn interrupted_repairs_replay_each_committed_prefix_with_the_same_cursor() {
-    let (run, _, _) = fixture();
-    let progress = Progress {
-        digest: "digest".into(),
-        inventory: "inventory".into(),
-        after: Some(run.after()),
-    };
-    let checkpoint = codec::encode(&progress).unwrap();
-    let mut attrs = SearchAttributes::default();
-    let mut registry = Registry::new();
-    for id in 1..=270 {
-        let name = format!("text{id}");
-        registry.insert(
-            name.clone(),
-            AttrDescriptor {
-                attr_id: AttrId(id),
-                attr_type: SearchAttrType::Text,
-            },
-        );
-        attrs.0.insert(name, SearchAttrValue::Text("東京".into()));
-    }
-    for rebuild in [false, true] {
-        let mut stored = Stored::default();
-        let mut initial = exact(&registry, &attrs, &stored).unwrap();
-        initial
-            .repair
-            .cells
-            .retain(|c| c.cell.discriminator != text::ORDERED);
-        if !rebuild {
-            initial.repair.values.clear();
-        }
-        install(&mut stored, &initial);
-        let mut left = 270;
-        while left > 0 {
-            assert_eq!(codec::decode::<Progress>(&checkpoint).unwrap(), progress);
-            let work = exact(&registry, &attrs, &stored).unwrap();
-            let mut image = if rebuild { work.rebuild } else { work.repair };
-            image
-                .cells
-                .retain(|c| c.cell.discriminator == text::ORDERED);
-            assert_eq!(image.cells.len(), left);
-            let range = batch_ranges(&image.cells, &image.values).next().unwrap();
-            assert_eq!(range.len(), ROWS_PER_STATEMENT.min(left));
-            left -= range.len();
-            image.cells.truncate(range.len());
-            image.values.truncate(range.len());
-            install(
-                &mut stored,
-                &Work {
-                    repair: image,
-                    ..Default::default()
-                },
-            );
-        }
-        let done = exact(&registry, &attrs, &stored).unwrap();
-        assert!(done.repair.values.is_empty() && done.rebuild.cells.is_empty());
-        assert_eq!(done.reused, 270);
     }
 }
 
@@ -522,16 +468,13 @@ async fn advancing_then_deleting_a_workflow_fences_replayed_images() {
         .await
         .unwrap();
     let handle = ComponentVisibility::new(Arc::new(store), ns, state.context.archetype_id);
-    let mut previous = state.clone();
-    previous.transition_seq = TransitionSeq(7);
+    let previous = at(&state, 7);
     sink.apply(&previous, 0).await.unwrap();
     assert_eq!(handle.count(Some("Notes IS NULL")).await.unwrap(), 1);
 
     state.context.search_attributes = notes(Some("東京"));
-    state.context.history_size_bytes = 123;
-    let mut entry = Entry::new(&run);
-    let publish = choose_workflow(&run, &row, Some(state), None, &mut entry).unwrap();
-    sink.apply(&publish, 0).await.unwrap();
+    let newer = choose_workflow(&run, &row, Some(state), None).unwrap();
+    sink.apply(&newer, 0).await.unwrap();
     sink.apply(&previous, 0).await.unwrap();
     assert_eq!(handle.count(Some("Notes = '東京'")).await.unwrap(), 1);
     assert_eq!(handle.count(Some("Notes != 'x'")).await.unwrap(), 1);
@@ -539,15 +482,25 @@ async fn advancing_then_deleting_a_workflow_fences_replayed_images() {
 
     row.version.seq = 8;
     run.version = row.version;
-    let mut deletion = publish.clone();
-    deletion.transition_seq = TransitionSeq(9);
+    let mut deletion = at(&newer, 9);
     deletion.context.search_attributes = SearchAttributes::default();
     deletion.context.lifecycle_state = VisibilityLifecycleState::Deleted;
-    let delete = choose_workflow(&run, &row, None, Some(deletion), &mut entry).unwrap();
-    for image in [&delete, &delete, &publish] {
+    let deletion = choose_workflow(&run, &row, None, Some(deletion)).unwrap();
+    for image in [&deletion, &deletion, &newer] {
         sink.apply(image, 0).await.unwrap();
-        assert_eq!(handle.count(Some("Notes = '東京'")).await.unwrap(), 0);
-        assert_eq!(handle.count(Some("Notes != 'x'")).await.unwrap(), 0);
-        assert_eq!(handle.count(Some("Notes IS NULL")).await.unwrap(), 0);
+        for query in ["Notes = '東京'", "Notes != 'x'", "Notes IS NULL"] {
+            assert_eq!(handle.count(Some(query)).await.unwrap(), 0, "{query}");
+        }
+    }
+}
+
+#[test]
+fn the_operators_page_explains_every_reason() {
+    let page = include_str!("../../../docs/operations/visibility-upgrade.md");
+    for reason in reason::ALL {
+        assert!(
+            page.contains(&format!("| `{reason}` |")),
+            "the page doesn't explain {reason}"
+        );
     }
 }

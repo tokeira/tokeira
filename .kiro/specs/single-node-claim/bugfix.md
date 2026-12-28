@@ -17,10 +17,10 @@ republishes the work it finds, so both can offer the same workflow task. The sch
 ([distributed-schema-startup-check](../distributed-schema-startup-check/bugfix.md)): both nodes run on a schema they
 can run on.
 
-Upgrades depend on there being one node. A release upgrades with every node of the old release stopped before the new
-one starts ("Upgrade with every node stopped.", `CHANGELOG.md`), and the schema check keeps a node of a release that
-has it off a schema it can't read when the node starts. A node that is already running is stopped by nothing, and no
-lease records the release of the node that holds it.
+Upgrades depend on there being one node too. The new release's process may be started beside the old one, and must not
+serve before the old one has stopped or handed over ([online-upgrades](../online-upgrades/requirements.md)
+Requirements 15 and 16). Without a claim, it can't tell whether that has happened. The schema check keeps a process off
+a schema that it can't read, but only when the process starts. It doesn't stop one that is already running.
 
 The managed embedded engine already guards its cluster this way. Before it assigns itself every home, it takes the
 `embedded-owner` claim in `tokeira_control_lease` (V067): a row held on the database's clock for 60 s and renewed every
@@ -63,9 +63,11 @@ released it, THEN the node SHALL go on at once.
 confirmed one, THEN the node SHALL start no more DSQL work, other than the claim's own, and SHALL drain and exit with
 an error.
 
-2.7 WHEN the node shuts down cleanly THEN, once it has stopped serving and cancelled its background work, it SHALL
-start no more DSQL work, wait up to 30 s for the work already started, and then release the claim. IF that work hasn't
-finished by then THEN the node SHALL leave the claim to expire.
+2.7 WHEN the node shuts down cleanly THEN, once it has stopped serving, it SHALL start no more DSQL work, wait up to
+30 s for the work already started, and then release the claim. It SHALL cancel its background work only after that. IF
+the work already started hasn't finished by then THEN the node SHALL leave the claim to expire. IF the release fails
+THEN the node SHALL try it again until the earlier of the claim's expiry and 40 s after the last checkout
+returns. A confirmed renewal can extend the expiry, but the 40 s limit stays fixed.
 
 2.8 IF the node fails to start after it acquired the claim THEN it SHALL release the claim as 2.7 says, unless it is
 still in 2.4's wait, in which case it SHALL leave the claim to expire.
@@ -88,8 +90,10 @@ criterion 3.1 specify.
 
 ### Out of Scope
 
-- **Nodes of releases before this change.** They take no claim, so a node of this release can't see one. The release
-  note's "Upgrade with every node stopped." stays the only guard against them.
+- **Nodes of releases before 0.7.0.** They take no claim, so no other node can see one. A store that they serve is
+  upgraded to 0.9.1 first, and with every node stopped, as the notes of those releases say.
+- **An upgrade that keeps the gap short.** A process started as a successor waits for the claim as long as it takes,
+  where criterion 2.2 gives up after 80 s. online-upgrades Requirements 15 and 16 own that wait and the handover.
 - **Nodes with a controller.** Their peers renew leases every second, so a refusal based on live leases would refuse
   every node that joins. Multi-node placement keeps its own leases and failover.
 - **An embedded engine and a `tokeirad` on one cluster.** They take different claims, so neither sees the other. The

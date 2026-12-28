@@ -347,3 +347,29 @@ async fn a_task_that_its_owner_says_has_moved_is_offered_to_the_new_version_at_o
     blue.abort();
     stop([home, owner]).await;
 }
+
+// While an upgrade goes on, a node of 0.9.1 can store the change, and such a node
+// tells nobody. The offers of the waiting tasks end on their own, and discovery
+// then offers the tasks by the new routing.
+#[tokio::test(start_paused = true)]
+async fn waiting_tasks_follow_a_change_that_no_node_tells_of_within_seconds() {
+    let [home, other] = nodes().await;
+    home.register("green", ACTIVITY).await;
+    let activity_run = independent_activity(&home, "pinned").await;
+    let activity = park_activity(&home, Some("green"));
+    let task_run = home.start(home.request("waiting")).await;
+    let task = home.park(Some("green")).await;
+    settle().await;
+    other.set_current(Some("green")).await;
+    let changed = Instant::now();
+    settle().await;
+    assert!(!task.is_finished() && !activity.is_finished());
+
+    let task = delivered(task).await;
+    assert_eq!((task.run_key, build_of(&task)), (task_run, Some("green")));
+    let on = started_on(&home, activity_run, activity).await;
+    assert_eq!(on, "green");
+    let bound = crate::workflow_offers::READY_RETENTION + crate::discovery::DISCOVERY_PERIOD * 2;
+    assert!(changed.elapsed() <= bound, "after {:?}", changed.elapsed());
+    stop([home, other]).await;
+}

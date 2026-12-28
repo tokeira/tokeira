@@ -15,7 +15,13 @@ use tokeira_storage::{
 };
 
 use super::*;
-use crate::{lane::DispatchPublisher, outbound::driver::Attempt};
+use crate::{
+    lane::DispatchPublisher,
+    outbound::{
+        announced::added_by,
+        driver::{Attempt, Work},
+    },
+};
 
 impl<R: RunRepository + 'static> TokeiraRuntime<R> {
     /// Return only after the complete reset branch and every affected current/base
@@ -27,6 +33,11 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
     /// makes the new run current, and the base still records the reset run
     /// (`service/history/api/resetworkflow/api.go:93-106, 218-231`,
     /// `service/history/ndc/workflow_resetter.go:379-420 @ v1.32.0`).
+    ///
+    /// A node that gives a shard up releases its lease first, so any of a
+    /// reset's transactions can find the lease lost. The reset then ends as
+    /// [`NotShardOwner`], also once it is published: a repeat with the same
+    /// request ID answers with the run that was published.
     pub async fn reset_workflow(
         &self,
         execution: ExecutionRef,
@@ -148,6 +159,10 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             )
             .map_err(crate::KernelRejected)?;
         state.original_execution_run_id = base.original_execution_run_id.or(Some(base.run_id));
+        // The copied start names the first run of the chain, unless 0.9.1 started a
+        // child with it. A 0.9.1 node beside this one knows the new run as that
+        // child, and takes its result, only if the row has the first run.
+        state.first_execution_run_id = Some(state.first_run());
         let mut participants = Vec::new();
         let mut base_mutation =
             reset_participant(base.clone(), &request, current_key == Some(base_key), true)?;
@@ -258,7 +273,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 },
             )
             .map_err(crate::KernelRejected)?;
-        let mut full_history: SmallVec<[_; 8]> = prefix.into_iter().collect();
+        let mut full_history: SmallVec<[_; 1]> = prefix.into_iter().collect();
         full_history.extend(successor.history_events);
         successor.history_events = full_history;
         let mut principals = prefix_principals;
@@ -288,7 +303,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             if !self
                 .repo
                 .abandon_prepared_run(previous.clone(), attempt.fence.clone())
-                .await?
+                .await
+                .map_err(|error| crate::errors::lease_loss(error, &self.shard_owner))?
             {
                 if let LoadedRun::Existing(published) =
                     self.repo.load_run(previous.target_run).await?
@@ -303,6 +319,18 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 return Err(crate::ResetPublicationConflict.into());
             }
         }
+        // No lane commits these runs, so what they owe is named here. The base owes
+        // nothing: its children belong to the new run now.
+        let mut added = added_by(None, &successor, None, home, &self.shard_owner);
+        if let [_, terminated] = participants.as_slice() {
+            added.extend(added_by(
+                current.as_ref(),
+                terminated,
+                None,
+                home,
+                &self.shard_owner,
+            ));
+        }
         let preparation = RunPreparation {
             request_key,
             expected_current: current_key,
@@ -314,8 +342,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let token = self
             .repo
             .prepare_run_publication(Box::new(preparation), attempt.fence.clone())
-            .await?;
-        self.publish_reset(token, attempt).await
+            .await
+            .map_err(|error| crate::errors::lease_loss(error, &self.shard_owner))?;
+        self.publish_reset(token, attempt, added).await
     }
 
     async fn reset_state(&self, key: RunKey) -> Result<WorkflowState> {
@@ -361,6 +390,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         &self,
         token: PreparationToken,
         attempt: Attempt,
+        added: Vec<Work>,
     ) -> Result<ResetWorkflowResult> {
         let exclusive =
             crate::serving_gate::quiesce(&self.shard_owner, &attempt.acquisition).await?;
@@ -384,7 +414,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     .invalidate_published_states();
                 let result = repo
                     .publish_prepared_run(token.clone(), attempt.fence.clone())
-                    .await;
+                    .await
+                    .map_err(|error| crate::errors::lease_loss(error, &owner));
                 owner
                     .write()
                     .expect("shard owner lock poisoned")
@@ -397,7 +428,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     PublicationResult::AlreadyPublished { new_run } => (Vec::new(), new_run),
                     PublicationResult::Conflict { .. } => {
                         drop(exclusive);
-                        repo.abandon_prepared_run(token, attempt.fence).await?;
+                        repo.abandon_prepared_run(token, attempt.fence)
+                            .await
+                            .map_err(|error| crate::errors::lease_loss(error, &owner))?;
                         return Err(crate::ResetPublicationConflict.into());
                     }
                 };
@@ -429,9 +462,11 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 crate::lane::track_committed_run(&state, &[], token.home, &workflow, &wft);
                 publisher.track_prepared_outbound(&state, &attempt);
                 drop(exclusive);
+                publisher.announce_outbound(state.run_key, token.home, added);
                 publisher.track_visible_activity_eligibility(&state, &attempt);
                 repo.complete_run_preparation(token.clone(), attempt.fence)
-                    .await?;
+                    .await
+                    .map_err(|error| crate::errors::lease_loss(error, &owner))?;
                 owner
                     .read()
                     .expect("shard owner lock poisoned")

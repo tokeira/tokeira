@@ -1,0 +1,5 @@
+kind: fixed
+body: If a worker goes away before its workflow task has started, a worker that may take the task now gets it at once. If the start was already saved, the task returns when it times out.
+time: 2026-12-25T22:37:42+00:00
+custom:
+    Slice: f6fd4d72-e714-44c3-b7f9-2a2d26db5803

@@ -222,7 +222,7 @@ is hand-rolled on `hyper` (no new dependency); the lockfile is bumped to `hyper 
       `handle_nexus_callback(runtime, callback_token_header, operation_state_header,
       content_type_header, body) -> CallbackResponse{status,body}`. `succeeded` → `body_to_payloads`
       (the firing path's serializer, now `pub`) → `Completed`; `failed`/`canceled` require
-      `application/json` + a decodable `NexusCompletionFailureBody` (matching v1.31.0's
+      `application/json` + a decodable failure body (matching v1.31.0's
       `isMediaTypeJSON` + `json.Unmarshal` for *both* states, completion.go:257-268) → `Failed{failure}`
       (the body's `failure` is already a kernel `Payload`, so no proto re-wrap) / `Canceled`. Status
       taxonomy: decode failures (missing/bad/wrong-version token, missing/unknown state, non-JSON or

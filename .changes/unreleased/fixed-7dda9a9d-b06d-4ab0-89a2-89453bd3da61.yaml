@@ -1,0 +1,5 @@
+kind: fixed
+body: ListArchivedWorkflowExecutions now refuses every request, as Temporal does without visibility archival. It used to answer with records of the visibility store.
+time: 2026-12-26T21:38:14+00:00
+custom:
+    Slice: 7dda9a9d-b06d-4ab0-89a2-89453bd3da61

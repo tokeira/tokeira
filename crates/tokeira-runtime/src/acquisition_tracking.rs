@@ -107,8 +107,18 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
 
     /// Start a periodic reconciliation without rearming failed entries on every deadline wake.
     pub(crate) fn begin_full_pass(&self, refresh: bool) {
+        self.begin_full_pass_where(refresh, |_| true);
+    }
+
+    /// As [`Self::begin_full_pass`], but only for the values that `due` accepts.
+    /// The others cost this one question and nothing else: no read, and no wake.
+    pub(crate) fn begin_full_pass_where(&self, refresh: bool, due: impl Fn(&V) -> bool) {
         let mut entries = self.entries.lock().expect("tracking lock poisoned");
-        for entry in entries.values.values_mut() {
+        for entry in entries
+            .values
+            .values_mut()
+            .filter(|entry| due(&entry.value))
+        {
             entry.deadline_pending = true;
             entry.refresh_pending = refresh;
         }
@@ -255,6 +265,25 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
 
     pub(crate) fn set_owner(&self, owner: Arc<RwLock<ShardOwner>>) {
         let _ = self.owner.set(owner);
+    }
+
+    /// Out of how many shards this node takes its own.
+    pub(crate) fn shard_count(&self) -> Option<u32> {
+        let owner = self.owner.get()?;
+        Some(
+            owner
+                .read()
+                .expect("shard owner lock poisoned")
+                .shard_count(),
+        )
+    }
+
+    /// Whether this node serves the shard that `home` names out of so many.
+    pub(crate) fn serves(&self, home: impl FnOnce(u32) -> ShardId) -> bool {
+        self.owner.get().is_some_and(|owner| {
+            let owner = owner.read().expect("shard owner lock poisoned");
+            owner.is_active(home(owner.shard_count()))
+        })
     }
 
     pub(crate) fn for_acquisition(&self, acquisition: ShardAcquisition) -> Self {
@@ -611,6 +640,7 @@ impl<K: Clone + Eq + Hash, V: Clone> AcquisitionEntries<K, V> {
         }
         Some(crate::outbound::driver::Attempt {
             nexus_retry: None,
+            place: None,
             fence: owner.fence_at(entry.home, acquisition.epoch),
             acquisition,
         })

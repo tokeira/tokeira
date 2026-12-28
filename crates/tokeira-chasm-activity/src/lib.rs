@@ -46,6 +46,8 @@ pub mod backoff;
 pub mod callbacks;
 pub mod component;
 pub mod config;
+#[cfg(test)]
+mod previous_release;
 pub mod retry;
 pub mod state;
 pub mod statemachine;
@@ -63,7 +65,7 @@ pub use config::ActivityConfig;
 pub use retry::{RetryOutcome, retry_decision};
 pub use state::{
     ActivityCallback, ActivityState, ActivityStatus, InternalTarget, NexusTarget,
-    activity_callback, lifecycle_for, lifecycle_of,
+    activity_callback, lifecycle_for, lifecycle_for_start, lifecycle_of,
 };
 pub use statemachine::{ActivityEvent, TimeoutType, legal_target};
 pub use tasks::{

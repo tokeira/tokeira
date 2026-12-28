@@ -21,7 +21,10 @@ use tonic::{
 use tokeira_storage::NamespaceState;
 
 use super::resource_exhausted::{CAUSE_HEADER, SCOPE_HEADER, SYSTEM_SCOPE};
-use crate::errors::{EdgeError, namespace_invalid_state_message};
+use crate::{
+    errors::{EdgeError, namespace_invalid_state_message},
+    routing::SHARD_UNAVAILABLE,
+};
 
 impl From<EdgeError> for Status {
     fn from(err: EdgeError) -> Self {
@@ -142,9 +145,9 @@ impl From<EdgeError> for Status {
                 ResourceExhaustedScope::Namespace,
                 error.to_string(),
             ),
-            EdgeError::RemoteRouteUnsupported { target } => Status::unavailable(format!(
-                "request routed to remote target `{target}` but forwarding is not wired yet"
-            )),
+            // The caller retries, and reaches the owner by its own route. The
+            // owner's address stays in this process.
+            EdgeError::RemoteRouteUnsupported { .. } => Status::unavailable(SHARD_UNAVAILABLE),
             EdgeError::ServiceUnavailable(message) | EdgeError::StoreUnavailable(message) => {
                 Status::unavailable(message)
             }
@@ -153,11 +156,11 @@ impl From<EdgeError> for Status {
                 current_epoch,
                 current_owner_node_id,
             } => {
-                // v1.32.0's frontend answers a history shard that has moved
-                // with this status and text
-                // (common/rpc/interceptor/frontend_service_error.go:41-42 @ v1.32.0).
-                // The metadata names the home for an operator.
-                let mut status = Status::unavailable("shard unavailable, please backoff and retry");
+                // History answers its frontend with ABORTED here, and v1.32.0's
+                // frontend turns that into UNAVAILABLE for the client
+                // (common/rpc/interceptor/frontend_service_error.go:39-44
+                // @ v1.32.0). The metadata names the home for an operator.
+                let mut status = Status::unavailable(SHARD_UNAVAILABLE);
                 insert_metadata_value(
                     &mut status,
                     "tokeira-bundle-id",
@@ -887,6 +890,40 @@ mod tests {
             let detail = PermissionDeniedFailure::decode(rpc.details[0].value.as_slice())
                 .expect("PermissionDeniedFailure");
             assert_eq!(detail.reason, expected);
+        }
+    }
+
+    /// A lost shard, a run routed elsewhere and a run with no known owner get one
+    /// answer, and it names no node.
+    #[test]
+    fn every_unavailable_shard_gives_one_retryable_answer() {
+        for error in [
+            EdgeError::NotShardOwner {
+                bundle_id: tokeira_types::ShardId(4),
+                current_epoch: tokeira_types::ShardEpoch(11),
+                current_owner_node_id: Some(tokeira_types::IncarnationId::new()),
+            },
+            EdgeError::RemoteRouteUnsupported {
+                target: "10.0.0.7:7233".to_string(),
+            },
+            EdgeError::ServiceUnavailable(SHARD_UNAVAILABLE.to_string()),
+        ] {
+            assert_eq!(
+                error.status_code(),
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "{error}"
+            );
+            assert_eq!(
+                crate::workflow_service::grpc_error_code(&error),
+                "unavailable",
+                "{error}"
+            );
+            let status = Status::from(error);
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(
+                status.message(),
+                "shard unavailable, please backoff and retry"
+            );
         }
     }
 

@@ -8,6 +8,8 @@
 //! the takeover wrote the epoch, a key column, after the write read it
 //! `FOR KEY SHARE`, and the write's retry finds the new owner.
 
+mod marked;
+
 use std::path::Path;
 
 use proptest::{
@@ -80,7 +82,8 @@ impl Fixture {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
+        store.migration_runner().apply(&pool, SHARD_COUNT).await?;
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         let fixture = Self { pool, store };
         fixture.clear_lease().await?;
         Ok(Some(fixture))
@@ -113,20 +116,49 @@ impl Fixture {
     /// Another node takes the lease over once it has expired. The expiry is
     /// forced, so the case doesn't wait out a lease.
     async fn take_over(&self) -> anyhow::Result<ShardEpoch> {
-        sqlx::query(
-            "UPDATE shard_lease SET lease_expiry = now() - interval '1 second' WHERE shard_id = $1",
-        )
-        .bind(DsqlRunRepository::shard_id_to_uuid(HOME))
-        .execute(&self.pool)
-        .await?;
-        match self
-            .repo()
-            .try_acquire_bundle(HOME, NEW_OWNER.to_owned(), ENDPOINT.to_owned())
-            .await?
-        {
-            LeaseOutcome::Acquired { epoch } => Ok(epoch),
-            other => anyhow::bail!("the takeover answered {other:?}"),
+        self.take_over_at(HOME, NEW_OWNER).await
+    }
+
+    /// The takeover, for a driver that holds each of its attempts at its pause
+    /// point. Once it has answered no further attempt comes, and a driver that
+    /// still waits for one fails.
+    async fn held_takeover(&self) -> anyhow::Result<LeaseOutcome> {
+        let answer = async {
+            self.expire_lease_at(HOME).await?;
+            self.repo()
+                .try_acquire_bundle(HOME, NEW_OWNER.to_owned(), ENDPOINT.to_owned())
+                .await
         }
+        .await;
+        pause_point::disarm(PauseKey::Acquisition(HOME));
+        answer
+    }
+
+    /// Let a held takeover go on, now that a write has committed that it
+    /// conflicts with. Where `event` says so, the owner renews its lease first.
+    async fn let_takeover_lose(
+        &self,
+        event: LeaseEvent,
+        epoch: ShardEpoch,
+        resume: oneshot::Sender<()>,
+    ) {
+        if matches!(event, LeaseEvent::TakeoverMeetingRenewal) {
+            let renewed = self
+                .repo()
+                .renew_bundle(HOME, OLD_OWNER.to_owned(), epoch, ENDPOINT.to_owned(), None)
+                .await
+                .expect("the owner renews its lease");
+            assert_eq!(renewed, LeaseOutcome::Renewed { epoch });
+            let _ = resume.send(());
+            return;
+        }
+        // Armed before the first attempt goes on, so the second can't slip by.
+        let (began_again, go_on) = pause_point::arm(PauseKey::Acquisition(HOME));
+        let _ = resume.send(());
+        began_again
+            .await
+            .expect("a takeover that lands last aborts and begins again");
+        let _ = go_on.send(());
     }
 
     /// The takeover, run while a write waits at its pause point.
@@ -146,9 +178,13 @@ impl Fixture {
 
 /// The old owner's fence at `epoch`.
 fn old_fence(epoch: ShardEpoch) -> WriteFence {
+    fence_of(OLD_OWNER, epoch)
+}
+
+fn fence_of(owner: &str, epoch: ShardEpoch) -> WriteFence {
     WriteFence::Lease(ExecutionHomeFence {
         home: HOME,
-        owner: OLD_OWNER.to_owned(),
+        owner: owner.to_owned(),
         epoch,
     })
 }
@@ -323,7 +359,7 @@ impl Fixture {
     /// update conflicts with no fence read.
     async fn expire_lease_at(&self, home: ShardId) -> anyhow::Result<()> {
         sqlx::query(
-            "UPDATE shard_lease SET lease_expiry = now() - interval '1 second' WHERE shard_id = $1",
+            "UPDATE shard_lease SET held_until = now() - interval '1 second' WHERE shard_id = $1",
         )
         .bind(DsqlRunRepository::shard_id_to_uuid(home))
         .execute(&self.pool)
@@ -384,6 +420,17 @@ impl LeaseBackend for Fixture {
         self.lease_at(HOME).await
     }
 
+    async fn seed_previous(&self, owner: &str, lapsed: bool) -> anyhow::Result<()> {
+        sqlx::query(crate::dsql::previous_release::INSERT_LEASE)
+            .bind(DsqlRunRepository::shard_id_to_uuid(HOME))
+            .bind(owner)
+            .bind(OffsetDateTime::now_utc() + time::Duration::hours(if lapsed { -1 } else { 1 }))
+            .bind(ENDPOINT)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     async fn expire_lease(&self) -> anyhow::Result<()> {
         self.expire_lease_at(HOME).await
     }
@@ -437,6 +484,54 @@ fn live_property<S: Strategy>(
         .block_on(fixture.clear_lease())
         .expect("the lease clears");
     result.expect("the property holds on every generated case");
+}
+
+// Feature: online-upgrades, Property 2: No commit from an old node lands on a moved run
+#[test]
+fn dsql_old_epoch_commits_only_before_the_move() {
+    live_property(
+        (0..6usize, 1..6usize, any::<bool>()),
+        100,
+        |runtime, fixture, (before, after, release)| {
+            runtime.block_on(crate::lease_fence_tests::commits_across_move(
+                fixture, before, after, release,
+            ));
+            Ok(())
+        },
+    );
+}
+
+#[tokio::test]
+async fn dsql_marked_take_aborts_paused_unmarked_commit() -> anyhow::Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    fixture.seed_previous(OLD_OWNER, true).await?;
+    let epoch = ShardEpoch(1);
+    let state = started(&fixture, epoch).await?;
+    let (reached, resume) = pause_point::arm(PauseKey::Write(state.run_key));
+    let (written, taken) = tokio::join!(
+        fixture.repo().commit_transition_for_bundle(
+            state.run_key,
+            HOME,
+            following(&state),
+            old_fence(epoch)
+        ),
+        async {
+            reached.await?;
+            let result = fixture.acquire_at(HOME, NEW_OWNER).await;
+            let _ = resume.send(());
+            result
+        },
+    );
+    assert_eq!(taken?, ShardEpoch(2));
+    assert!(matches!(written?, CommitResult::Conflict { .. }));
+    let retry = fixture
+        .repo()
+        .commit_transition_for_bundle(state.run_key, HOME, following(&state), old_fence(epoch))
+        .await;
+    assert!(is_lease_lost(&retry));
+    fixture.clear_lease().await
 }
 
 // Feature: bundle-lease-fence, Property 5: Only a change of ownership writes the epoch
@@ -623,12 +718,31 @@ enum LeaseEvent {
     Release,
     /// Another node's takeover, held before its commit while the writes commit.
     TakeoverLandingLast,
+    /// The same, and the owner renews too before the takeover goes on.
+    TakeoverMeetingRenewal,
 }
 
 impl LeaseEvent {
     /// Whether ownership changes before the writes commit.
     fn changes_ownership_first(self) -> bool {
         matches!(self, Self::Takeover | Self::Reacquire | Self::Release)
+    }
+
+    /// What a takeover answers that is held while the writes of the owner at
+    /// `epoch` commit. Its first attempt aborts, and it judges the lease again
+    /// in a new transaction: the lease has still lapsed, or the owner has
+    /// renewed it.
+    fn held_takeover_answer(self, epoch: ShardEpoch) -> Option<LeaseOutcome> {
+        match self {
+            Self::TakeoverLandingLast => Some(LeaseOutcome::Acquired {
+                epoch: epoch.next(),
+            }),
+            Self::TakeoverMeetingRenewal => Some(LeaseOutcome::Rejected {
+                current_owner: OLD_OWNER.to_owned(),
+                current_epoch: epoch,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -641,6 +755,7 @@ fn lease_event() -> impl Strategy<Value = LeaseEvent> {
         Just(LeaseEvent::Reacquire),
         Just(LeaseEvent::Release),
         Just(LeaseEvent::TakeoverLandingLast),
+        Just(LeaseEvent::TakeoverMeetingRenewal),
     ]
 }
 
@@ -648,7 +763,9 @@ fn lease_event() -> impl Strategy<Value = LeaseEvent> {
 /// fence reads; let `event` happen; then let the writes commit one at a time in
 /// `order`. A write commits exactly when the lease still names its owner at its
 /// epoch at its commit, and the owner's writes, renewals and refreshes never
-/// abort one another. A takeover that would commit after the writes is aborted.
+/// abort one another. A takeover that would commit after the writes aborts and
+/// begins again. Whoever holds the lease in the end goes on from the writes
+/// that landed, and nobody else does.
 async fn interleaving(fixture: &Fixture, writers: usize, event: LeaseEvent, order: &[usize]) {
     fixture
         .clear_lease()
@@ -702,11 +819,10 @@ async fn interleaving(fixture: &Fixture, writers: usize, event: LeaseEvent, orde
     let (writes0, writes1, writes2) = (write(0), write(1), write(2));
     let (go, went) = oneshot::channel::<()>();
     let takeover = async {
-        if !matches!(event, LeaseEvent::TakeoverLandingLast) {
-            return None;
-        }
+        // Every other event leaves nothing to do here.
+        event.held_takeover_answer(epoch)?;
         went.await.ok()?;
-        Some(fixture.take_over().await)
+        Some(fixture.held_takeover().await)
     };
     let driver = async {
         for at_pause in reached {
@@ -755,7 +871,7 @@ async fn interleaving(fixture: &Fixture, writers: usize, event: LeaseEvent, orde
                     "{released:?}"
                 );
             }
-            LeaseEvent::TakeoverLandingLast => {
+            LeaseEvent::TakeoverLandingLast | LeaseEvent::TakeoverMeetingRenewal => {
                 let (takeover_reached, takeover_resume) =
                     pause_point::arm(PauseKey::Acquisition(HOME));
                 go.send(()).expect("the interleaving's step succeeds");
@@ -777,7 +893,7 @@ async fn interleaving(fixture: &Fixture, writers: usize, event: LeaseEvent, orde
                 .expect("the interleaving's step succeeds");
         }
         if let Some(resume) = held_takeover {
-            let _ = resume.send(());
+            fixture.let_takeover_lose(event, epoch, resume).await;
         }
     };
     let (result0, result1, result2, taken, ()) =
@@ -805,27 +921,53 @@ async fn interleaving(fixture: &Fixture, writers: usize, event: LeaseEvent, orde
             assert!(is_lease_lost(&retried), "{event:?}: {retried:?}");
         }
     } else {
-        for result in &results {
-            assert!(
-                matches!(result, Ok(CommitResult::Applied { .. })),
-                "{event:?}: the owner's write was refused: {result:?}"
-            );
-        }
-        if matches!(event, LeaseEvent::TakeoverLandingLast) {
-            let taken = taken.expect("the takeover ran");
-            assert!(
-                taken.is_err(),
-                "a takeover that lands last committed: {taken:?}"
-            );
-        }
+        let answer = event.held_takeover_answer(epoch);
+        let taken = taken.map(|taken| taken.expect("the takeover is answered"));
+        assert_eq!(taken, answer, "{event:?}");
+        let (owner, at) = match answer {
+            Some(LeaseOutcome::Acquired { epoch }) => (NEW_OWNER, epoch),
+            _ => (OLD_OWNER, epoch),
+        };
         assert_eq!(
             fixture
                 .lease_at(HOME)
                 .await
                 .expect("the interleaving's step succeeds"),
-            Some((Some(OLD_OWNER.to_owned()), epoch)),
+            Some((Some(owner.to_owned()), at)),
             "{event:?}"
         );
+        for result in results {
+            let landed = match result {
+                Ok(CommitResult::Applied { new_state }) => new_state,
+                refused => panic!("{event:?}: the owner's write was refused: {refused:?}"),
+            };
+            assert_eq!(
+                fixture
+                    .repo()
+                    .load_run(landed.run_key)
+                    .await
+                    .expect("the interleaving's step succeeds"),
+                LoadedRun::Existing(landed.clone()),
+                "{event:?}"
+            );
+            let write = |fence| {
+                fixture.repo().commit_transition_for_bundle(
+                    landed.run_key,
+                    HOME,
+                    following(&landed),
+                    fence,
+                )
+            };
+            if owner != OLD_OWNER {
+                let late = write(old_fence(epoch)).await;
+                assert!(is_lease_lost(&late), "{event:?}: {late:?}");
+            }
+            let next = write(fence_of(owner, at)).await;
+            assert!(
+                matches!(next, Ok(CommitResult::Applied { .. })),
+                "{event:?}: the lease's owner can't write on: {next:?}"
+            );
+        }
     }
     fixture
         .clear_lease()
@@ -864,14 +1006,50 @@ async fn dsql_lease_fence_renewals_and_refreshes_beside_writes() -> anyhow::Resu
     Ok(())
 }
 
-/// A fenced write that commits before a takeover aborts the takeover.
+/// A fenced write that commits before a takeover aborts the takeover's first
+/// attempt. The next one takes the lapsed lease, and the write is there for the
+/// new owner.
 #[tokio::test]
-async fn dsql_lease_fence_a_write_landing_first_aborts_a_takeover() -> anyhow::Result<()> {
+async fn dsql_lease_fence_a_takeover_that_lands_last_begins_again() -> anyhow::Result<()> {
     let Some(fixture) = Fixture::connect().await? else {
         return Ok(());
     };
     interleaving(&fixture, 1, LeaseEvent::TakeoverLandingLast, &[0, 1, 2]).await;
     Ok(())
+}
+
+/// A takeover that begins again judges the lease anew: one that its owner has
+/// renewed meanwhile is refused.
+#[tokio::test]
+async fn dsql_lease_fence_a_renewal_between_its_attempts_refuses_a_takeover() -> anyhow::Result<()>
+{
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    interleaving(&fixture, 1, LeaseEvent::TakeoverMeetingRenewal, &[0, 1, 2]).await;
+    Ok(())
+}
+
+/// What the held takeovers rely on. Needs no cluster.
+#[tokio::test]
+async fn a_pause_point_holds_one_attempt_after_the_other() {
+    let key = PauseKey::Acquisition(ShardId(1));
+    let (first, go_on) = pause_point::arm(key);
+    let attempts = async {
+        pause_point::reached(key).await;
+        pause_point::reached(key).await;
+        pause_point::disarm(key);
+    };
+    let driver = async {
+        first.await.expect("the first attempt is held");
+        let (second, go_on_again) = pause_point::arm(key);
+        let _ = go_on.send(());
+        second.await.expect("the second attempt is held");
+        let (third, _never) = pause_point::arm(key);
+        let _ = go_on_again.send(());
+        assert!(third.await.is_err(), "there is no third attempt");
+    };
+    tokio::join!(attempts, driver);
 }
 
 #[path = "workflow_dispatch_fence_tests.rs"]

@@ -1,0 +1,56 @@
+{"at":"2026-01-01T00:00:00Z","stage":"serve","event":"stage_started","pid":40}
+{"at":"2026-01-01T00:00:00Z","stage":"serve","event":"program_started","program":"node-1-previous","pid":41,"starts":1}
+{"at":"2026-01-01T00:00:00.5Z","stage":"watch","event":"stage_started","pid":43}
+{"at":"2026-01-01T00:00:00.6Z","stage":"watch","event":"no_program_listed"}
+{"at":"2026-01-01T00:00:01Z","stage":"watch","event":"ready","program":"node-1-previous","text":"ready"}
+{"at":"2026-01-01T00:00:02Z","stage":"watch","event":"connections","program":"node-1-previous","held":20.0,"in_use":7.0,"fleet":null}
+{"at":"2026-01-01T00:00:02Z","stage":"watch","event":"row","table":"shard_lease","key":0,"before":null,"row":{"shard_id":0,"owner":"a","data_version":null},"first_look":true}
+{"at":"2026-01-01T00:00:02Z","stage":"watch","event":"row","table":"shard_lease","key":1,"before":null,"row":{"shard_id":1,"owner":"b","data_version":1},"first_look":true}
+{"at":"2026-01-01T00:00:03Z","stage":"serve","event":"program_started","program":"node-2-current","pid":42,"starts":1}
+{"at":"2026-01-01T00:00:03.5Z","stage":"probe","event":"stage_started","pid":44}
+{"at":"2026-01-01T00:00:03.6Z","stage":"probe","event":"node_unreachable","node":"127.0.0.1:3","error":"gave up"}
+{"at":"2026-01-01T00:00:03.65Z","stage":"probe","event":"nodes","nodes":["127.0.0.1:1","127.0.0.1:2"]}
+{"at":"2026-01-01T00:00:03.7Z","stage":"probe","event":"probe_started","name":"probe-1","shards":3}
+{"at":"2026-01-01T00:00:04Z","stage":"watch","event":"connections","program":"node-2-current","held":30.0,"in_use":2.0,"fleet":50}
+{"at":"2026-01-01T00:00:04.1Z","stage":"serve","event":"program_admitted","program":"node-2-current"}
+{"at":"2026-01-01T00:00:05Z","stage":"watch","event":"connections","program":"node-1-previous","held":10.0,"in_use":9.0,"fleet":null}
+{"at":"2026-01-01T00:00:05.1Z","stage":"watch","event":"row","table":"prepared_migration","key":137,"before":null,"row":{"version":137,"name":"one","checksum":"c","prepared_at":"2026-01-01T00:00:04.9Z"},"first_look":true}
+{"at":"2026-01-01T00:00:05.2Z","stage":"probe","event":"probe_failed","name":"probe-1","workflow_id":"probe-1-1","node":"127.0.0.1:1","status":"Internal","message":"m"}
+{"at":"2026-01-01T00:00:05.4Z","stage":"probe","event":"probe_failed","name":"probe-1","workflow_id":"probe-1-0","node":"127.0.0.1:1","status":"Internal","message":"schema has been updated by another transaction (OC001)"}
+{"at":"2026-01-01T00:00:05.5Z","stage":"watch","event":"store_unreadable","error":"gave up"}
+{"at":"2026-01-01T00:00:06Z","stage":"watch","event":"row","table":"prepared_migration","key":138,"before":null,"row":{"version":138,"name":"two","checksum":"c","prepared_at":"2026-01-01T00:00:05.8Z"},"first_look":false}
+{"at":"2026-01-01T00:00:06Z","stage":"watch","event":"row","table":"shard_lease","key":0,"before":{"shard_id":0,"owner":"a","data_version":null},"row":{"shard_id":0,"owner":"c","data_version":1},"first_look":false}
+{"at":"2026-01-01T00:00:06.5Z","stage":"watch","event":"store_unreadable","error":"gave up"}
+{"at":"2026-01-01T00:00:08.5Z","stage":"watch","event":"row","table":"shard_lease","key":2,"before":{"shard_id":2,"owner":"b"},"row":{"shard_id":2,"owner":"c","data_version":1},"first_look":false}
+{"at":"2026-01-01T00:00:09Z","stage":"watch","event":"row","table":"shard_lease","key":0,"before":{"shard_id":0,"owner":"c","data_version":1},"row":{"shard_id":0,"owner":"d","data_version":1},"first_look":false}
+{"at":"2026-01-01T00:00:09.1Z","stage":"watch","event":"upgrade","program":"controller-3-current","shards":2,"moved":0,"finished":false}
+{"at":"2026-01-01T00:00:09.2Z","stage":"watch","event":"upgrade","program":"node-2-current","shards":2,"moved":1,"finished":false}
+{"at":"2026-01-01T00:00:09.3Z","stage":"watch","event":"upgrade","program":"controller-3-current","shards":2,"moved":1,"finished":false}
+{"at":"2026-01-01T00:00:09.4Z","stage":"watch","event":"upgrade","program":"controller-3-current","shards":2,"moved":2,"finished":false}
+{"at":"2026-01-01T00:00:09.5Z","stage":"watch","event":"upgrade","program":"controller-3-current","shards":2,"moved":2,"finished":true}
+{"at":"2026-01-01T00:00:10Z","stage":"probe","event":"gap","name":"probe-1","shard":7,"last":"2026-01-01T00:00:06Z","first":"2026-01-01T00:00:08Z","silent_ms":2000,"refused_ms":1800,"refusals":12,"refusal":"Unavailable: a | b","from":"127.0.0.1:1","to":"127.0.0.1:2"}
+{"at":"2026-01-01T00:00:11Z","stage":"probe","event":"probed","name":"probe-1","shard":5,"workflow_id":"probe-1-2","taken":0,"longest_ms":0,"gaps":0}
+{"at":"2026-01-01T00:00:11Z","stage":"probe","event":"probed","name":"probe-1","shard":6,"workflow_id":"probe-1-0","taken":40,"longest_ms":260,"gaps":0}
+{"at":"2026-01-01T00:00:11Z","stage":"probe","event":"probed","name":"probe-1","shard":7,"workflow_id":"probe-1-1","taken":33,"longest_ms":2000,"gaps":1}
+{"at":"2026-01-01T00:00:11.5Z","stage":"probe","event":"probe_ended","name":"probe-1","calls":{}}
+{"at":"2026-01-01T00:00:11.6Z","stage":"probe","event":"stage_ended","error":null}
+{"at":"2026-01-01T00:00:11.7Z","stage":"load","event":"stage_started","pid":45}
+{"at":"2026-01-01T00:00:12Z","stage":"load","event":"call_failed","rpc":"StartWorkflowExecution","status":"Internal","message":"m","node":"127.0.0.1:1","attempts":1,"after_ms":3}
+{"at":"2026-01-01T00:00:12.5Z","stage":"load","event":"call_failed","rpc":"StartWorkflowExecution","status":"Internal","message":"lane OCC retry exhausted after 6 conflicts for RunKey(r)","node":"127.0.0.1:1","attempts":1,"after_ms":3}
+{"at":"2026-01-01T00:00:13Z","stage":"load","event":"load","name":"load-1","started":5,"calls":{"StartWorkflowExecution":{"calls":5,"failed":0,"answers":{"Ok":5},"attempts":{"1":5},"median_ms":3,"p99_ms":4,"longest_ms":4}}}
+{"at":"2026-01-01T00:00:14Z","stage":"load","event":"loaded","name":"load-1","rate":5.0,"started":9,"signalled":8,"failed":2,"unsent":0,"open":1,"calls":{"StartWorkflowExecution":{"calls":10,"failed":1,"answers":{"Internal":1,"Ok":9,"Unavailable":4},"attempts":{"1":5,"2":4},"median_ms":3,"p99_ms":90,"longest_ms":90}}}
+{"at":"2026-01-01T00:00:14.5Z","stage":"load","event":"load","name":"load-2","started":0,"calls":{}}
+{"at":"2026-01-01T00:00:14.6Z","stage":"load","event":"stage_ended","error":"an address"}
+{"at":"2026-01-01T00:00:15Z","stage":"summary","event":"parts","claim_wait_ms":250,"quiescence_ms":0,"build_ms":120,"record_ms":40,"first_shard_ms":15,"last_shard_ms":700,"log":"alone-0-current","line":12}
+{"at":"2026-01-01T00:00:15.1Z","stage":"summary","event":"upgrade_said","said_at":"2026-01-01T00:00:09.000003Z","warning":true,"text":"moving: 1 of 2 shards on this release; shard 1 answers nothing: node n failed to take it: an address","log":"controller-3-current","line":5}
+{"at":"2026-01-01T00:00:15.1Z","stage":"summary","event":"upgrade_said","said_at":"2026-01-01T00:00:09.500000Z","warning":false,"text":"upgrade is finished","log":"controller-3-current","line":9}
+{"at":"2026-01-01T00:00:15.2Z","stage":"summary","event":"upgrade_said","said_at":"2026-01-01T00:00:08.000001Z","warning":false,"text":"the shard move has begun shards=2","log":"controller-4-current","line":3}
+{"at":"2026-01-01T00:00:15.3Z","stage":"summary","event":"upgrade_said","said_at":"2026-01-01T00:00:09.600000Z","warning":false,"text":"the upgrade is finished; shared data now has its new form","log":"node-2-current","line":30}
+{"at":"2026-01-01T00:00:15.5Z","stage":"serve","event":"order","number":1,"text":"stop 120 node-1-previous"}
+{"at":"2026-01-01T00:00:16Z","stage":"serve","event":"program_ended","program":"node-1-previous","exit":"exit status: 0","ran_ms":16000,"supervised":false}
+{"at":"2026-01-01T00:00:16.1Z","stage":"serve","event":"order_carried_out","number":1,"done":true,"text":"node-1-previous: exit status: 0 after 500 ms"}
+{"at":"2026-01-01T00:00:16.2Z","stage":"serve","event":"order","number":2,"text":"kill node-1-previous"}
+{"at":"2026-01-01T00:00:16.3Z","stage":"serve","event":"order_carried_out","number":2,"done":false,"text":"node-1-previous isn't running"}
+{"at":"2026-01-01T00:00:16.5Z","stage":"compare","event":"stage_started","pid":46}
+{"at":"2026-01-01T00:00:16.6Z","stage":"finish","event":"healing","run":"n w","found":{"same_version":true,"rows":0,"unresolved":null},"error":null}
+{"at":"2026-01-01T00:00:17Z","stage":"compare","event":"compared","runs":2000,"answers":73,"differences":0}

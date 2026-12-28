@@ -946,7 +946,7 @@ typed failure through `ComponentQueryError::Store`
 (`common/persistence/visibility/store/sql/visibility_store.go:97-102,291-299,383-423,644-650,704-707 @ v1.32.0`).
 
 The workflow and activity endpoints apply the SQL prefix only to an
-unclassified failure executing the query. Scan and archived List share List's prefix.
+unclassified failure executing the query. Scan shares List's prefix.
 Both grouped counts carry `CountExecutions` as context so the original
 cause remains available. For workflows, a lone division absence test uses
 the status rollup inside the store. The service can read the rollup

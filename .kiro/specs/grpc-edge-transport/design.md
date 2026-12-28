@@ -1418,7 +1418,7 @@ fn deserialize_activity_token(bytes: &[u8]) -> Result<ActivityTaskToken, ProtoCo
 
 // --- Constants ---
 
-const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_UPDATE_TIMEOUT: Duration = Duration::from_secs(30);
 ```
 

@@ -1,0 +1,5 @@
+kind: changed
+body: Nodes and tkr schema setup add the new schema while 0.9.1 serves and can restart. Just before the first shard moves, a new node records it, and 0.9.1 can't start any more.
+time: 2026-12-22T11:12:44+00:00
+custom:
+    Slice: 3eb2f035-2aaf-419d-8439-a8847d6bef96

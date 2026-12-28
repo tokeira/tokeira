@@ -46,6 +46,7 @@ use pace::BatchPace;
 
 use crate::{
     errors::{EdgeError, EdgeResult},
+    routing::SHARD_UNAVAILABLE,
     translate::batch::StartBatchOperationRequest,
     workflow_service::{BatchDispatchContext, BatchResetItem, WorkflowService},
 };
@@ -200,7 +201,7 @@ impl BatchClient {
 
 impl EdgeError {
     /// Whether nothing answered for a batch's target: its shard has no owner, its owner
-    /// can't be reached, or the database didn't answer.
+    /// can't be reached or has closed its store, or the database didn't answer.
     ///
     /// When a node dies, its shards belong to nobody until their leases lapse, 30 seconds
     /// after the last renewal, and a database that changes over is away for seconds. The
@@ -210,12 +211,14 @@ impl EdgeError {
     /// call longer: its history client, its frontend and the batcher's client each repeat
     /// it (`common/util.go:42-53, 338-374 @ v1.32.0`).
     pub(crate) fn is_passing_outage(&self) -> bool {
-        matches!(
-            self,
+        match self {
             EdgeError::RemoteRouteUnsupported { .. }
-                | EdgeError::NotShardOwner { .. }
-                | EdgeError::StoreUnavailable(_)
-        )
+            | EdgeError::NotShardOwner { .. }
+            | EdgeError::StoreUnavailable(_) => true,
+            // The router's answer while no node is known to hold the shard.
+            EdgeError::ServiceUnavailable(message) => message == SHARD_UNAVAILABLE,
+            _ => false,
+        }
     }
 }
 

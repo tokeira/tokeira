@@ -9,7 +9,7 @@ use tokeira_types::{
 use uuid::Uuid;
 
 use super::{
-    tests::{layout_state, unhex},
+    tests::{encoded, layout_state, stored, unchecked, unhex},
     *,
 };
 
@@ -51,14 +51,23 @@ const FOUR: &str = concat!(
     "000000000000000000000101780178100000000000000000000000000000000b000462696c6c",
     "00000a000200000000000000000000ce1fbe02160d140000000000000000000000",
 );
-const FIVE: &str = concat!(
-    "b5aeada205100000000000000000000000000000000710000000000000000000000000000000",
-    "0b08776f726b666c6f77100000000000000000000000000000000c0277660571756575650000",
-    "000000040e00000102010104ce1fbe02160d1400000000010601ce1fbe02160d1480cab5ee01",
-    "0000000100000000000000000601000000000001000001a0380001901c001400000100000000",
-    "000000000000000000000101780178100000000000000000000000000000000b000462696c6c",
-    "00000a000200000000000000000000ce1fbe02160d1400000000000000000000000001016200",
+// The section alone, tag and length included: one child, as a pair holds it.
+const YOUNGER: &str = concat!(
+    "131f01",
+    "017810000000000000000000000000000000",
+    "0b000462696c6c00000c0002",
 );
+const AT_CLOSE: &str = concat!(
+    "122a02",
+    "0178011000000000000000000000000000000020",
+    "06747970652d300a02",
+    "01780006747970652d310c02",
+);
+
+/// One section as the whole extension of a state.
+fn extension(section: &str) -> String {
+    format!("d8aeada20501{section}")
+}
 
 #[test]
 fn child_state_frozen_bytes() {
@@ -82,11 +91,14 @@ fn child_state_frozen_bytes() {
     let four = encode_workflow_state(&run).unwrap();
     assert_eq!(hex(&four), FOUR);
     run.inherited_build_id = Some(BuildId("b".into()));
-    let five = encode_workflow_state(&run).unwrap();
-    assert_eq!(hex(&five), FIVE);
+    let with_build = encode_workflow_state(&run).unwrap();
+    assert_eq!(
+        hex(&with_build),
+        format!("{FOUR}{}", extension("110401016200"))
+    );
     run.inherited_build_id = None;
     run.children.insert(6, child(6, "x"));
-    let six = encode_workflow_state(&run).unwrap();
+    let repeated = encode_workflow_state(&run).unwrap();
     for version in [
         PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION,
         PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION,
@@ -95,72 +107,62 @@ fn child_state_frozen_bytes() {
     ] {
         assert!(decode_workflow_state(run.run_key, &encode(&(version, &run)).unwrap()).is_err());
     }
-    let five_duplicate = encode(&(
-        WORKFLOW_STATE_V5,
-        &run,
-        false,
-        Some(BuildId("b".into())),
-        ActivityBuilds::capture(&run),
-    ))
-    .unwrap();
-    assert!(decode_workflow_state(run.run_key, &five_duplicate).is_err());
     run.children.clear();
     run.status = ExecutionStatus::Completed;
     run.closed_children_for_describe = Some(rows(2));
     let closed = encode_workflow_state(&run).unwrap();
-    assert_eq!(
-        hex(&six),
-        concat!(
-            "b6aeada205100000000000000000000000000000000710000000000000000000000000000000",
-            "0b08776f726b666c6f77100000000000000000000000000000000c0277660571756575650000",
-            "000000040e00000102010104ce1fbe02160d1400000000010601ce1fbe02160d1480cab5ee01",
-            "0000000100000000000000000601000000000001000001a0380001901c001400000100000000",
-            "000000000000000000000201780178100000000000000000000000000000000b000462696c6c",
-            "00000a000201780178100000000000000000000000000000000b000462696c6c00000c000200",
-            "000000000000000000ce1fbe02160d14000000000000000000000000000000",
-        )
-    );
+    // The positional part is the one with the older child alone.
+    assert_eq!(hex(&repeated), format!("{FOUR}{}", extension(YOUNGER)));
     assert_eq!(
         hex(&closed),
-        concat!(
-            "b6aeada205100000000000000000000000000000000710000000000000000000000000000000",
+        [
+            "b4aeada205100000000000000000000000000000000710000000000000000000000000000000",
             "0b08776f726b666c6f77100000000000000000000000000000000c0277660571756575650000",
             "000002040e00000102010104ce1fbe02160d1400000000010601ce1fbe02160d1480cab5ee01",
             "0000000100000000000000000601000000000001000001a0380001901c001400000100000000",
             "000000000000000000000000000000000000000000ce1fbe02160d1400000000000000000000",
-            "000000000102017801100000000000000000000000000000002006747970652d300a02017800",
-            "06747970652d310c02",
-        )
+            "00",
+            &extension(AT_CLOSE),
+        ]
+        .concat()
     );
 }
 
-fn check_state(run: &WorkflowState, version: u32) {
+/// The run's round trip, and the section that its children need, if any.
+fn check_state(run: &WorkflowState, children: Option<u32>) {
     let bytes = encode_workflow_state(run).unwrap();
-    assert_eq!(workflow_state_envelope(&bytes), version);
+    assert_eq!(
+        workflow_state_envelope(&bytes),
+        WORKFLOW_STATE_ENVELOPE_VERSION
+    );
     assert_eq!(workflow_state_encoded_len(run).unwrap(), bytes.len());
+    let sections = workflow_state_sections(&bytes);
+    let mut expected = Vec::new();
+    if has_nexus_attempt_extension(run) {
+        expected.push(NEXUS_ATTEMPTS_SECTION);
+    }
+    if run.inherited_build_id.is_some() || has_activity_builds(run) {
+        expected.push(BUILDS_SECTION);
+    }
+    expected.extend(children);
+    assert!(sections.ends_with(&expected), "{sections:?}");
+    assert!(
+        sections
+            .iter()
+            .all(|tag| *tag < BUILDS_SECTION || expected.contains(tag))
+    );
     let decoded = decode_workflow_state(run.run_key, &bytes).unwrap();
     assert_eq!(&decoded, run);
     assert_eq!(
         crate::derive_operations(&decoded, ShardId(0)).unwrap(),
         crate::derive_operations(run, ShardId(0)).unwrap()
     );
-    if version == WORKFLOW_STATE_V6 {
-        let old = [
-            WORKFLOW_STATE_V5,
-            WORKFLOW_STATE_ENVELOPE_VERSION,
+    if children.is_some() {
+        for old_version in [
             PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION,
             PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION,
             PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION,
-        ];
-        for input in [&bytes[..5], &bytes] {
-            let error =
-                envelope_payload(WORKFLOW_STATE_KIND, &old, run.run_key, input).unwrap_err();
-            assert_eq!(
-                error.downcast_ref::<BlobFormatError>().unwrap().observed,
-                WORKFLOW_STATE_V6
-            );
-        }
-        for old_version in old {
+        ] {
             let mut changed = bytes.clone();
             changed[..5].copy_from_slice(&encode(&old_version).unwrap());
             assert!(decode_workflow_state(run.run_key, &changed).is_err());
@@ -168,26 +170,15 @@ fn check_state(run: &WorkflowState, version: u32) {
     }
 }
 
-fn unchecked_six(run: &WorkflowState) -> Vec<u8> {
-    encode(&(
-        WORKFLOW_STATE_V6,
-        run,
-        false,
-        None::<BuildId>,
-        ActivityBuilds::capture(run),
-        &run.closed_children_for_describe,
-    ))
-    .unwrap()
-}
-
 fn check_invalid_pairs(run: &WorkflowState) {
     let mut invalid = run.clone();
     invalid.children.clear();
     invalid.children.insert(5, child(5, "x"));
-    invalid.children.insert(6, child(6, "x"));
-    let valid = unchecked_six(&invalid);
+    invalid.children.insert(6, child(6, "y"));
+    let valid = stored(&invalid, &[]);
+    assert_eq!(decode_workflow_state(run.run_key, &valid).unwrap(), invalid);
     let pair = |id, name: &str| (WorkflowId(name.into()), child(id, name));
-    let original = encode(&[pair(5, "x"), pair(6, "x")]).unwrap();
+    let original = encode(&[pair(5, "x"), pair(6, "y")]).unwrap();
     let offset = valid
         .windows(original.len())
         .position(|w| w == original)
@@ -202,13 +193,14 @@ fn check_invalid_pairs(run: &WorkflowState) {
         [pair(6, "x"), pair(5, "x")],
         [pair(5, "y"), pair(6, "x")],
         [pair(5, "x"), pair(5, "y")],
+        // Both are in order, but the younger one belongs in its section.
+        [pair(5, "x"), pair(6, "x")],
     ] {
         let mut bytes = valid.clone();
         bytes[offset..offset + original.len()].copy_from_slice(&encode(&bad).unwrap());
         assert!(decode_workflow_state(run.run_key, &bytes).is_err());
     }
     invalid.children.remove(&6);
-    assert!(decode_workflow_state(run.run_key, &unchecked_six(&invalid)).is_err());
     invalid.children.get_mut(&5).unwrap().initiated_event_id = 7;
     assert!(encode_workflow_state(&invalid).is_err());
     assert!(workflow_state_encoded_len(&invalid).is_err());
@@ -240,11 +232,6 @@ fn check_formats(
         run.pending_nexus_operations
             .insert(op.operation_id.clone(), op);
     }
-    let legacy = if inherited || activity || nexus {
-        WORKFLOW_STATE_V5
-    } else {
-        WORKFLOW_STATE_ENVELOPE_VERSION
-    };
     let mut entries = names
         .iter()
         .enumerate()
@@ -266,23 +253,23 @@ fn check_formats(
             .enumerate()
             .any(|(i, id)| names[..i].contains(id))
         {
-            WORKFLOW_STATE_V6
+            Some(YOUNGER_CHILDREN_SECTION)
         } else {
-            legacy
+            None
         },
     );
     run.children.clear();
     run.children.insert(5, child(5, "x"));
     run.children.insert(6, child(6, "x"));
-    check_state(&run, WORKFLOW_STATE_V6);
+    check_state(&run, Some(YOUNGER_CHILDREN_SECTION));
     run.children.remove(&6);
-    check_state(&run, legacy);
+    check_state(&run, None);
     run.children.clear();
     run.status = ExecutionStatus::Completed;
-    check_state(&run, legacy);
+    check_state(&run, None);
     for count in [0, 1, 2, copy_size] {
         run.closed_children_for_describe = Some(rows(count));
-        check_state(&run, WORKFLOW_STATE_V6);
+        check_state(&run, Some(CHILDREN_AT_CLOSE_SECTION));
     }
     for id in [bad_id, 5, 4] {
         let mut copy = rows(2);
@@ -294,23 +281,23 @@ fn check_formats(
         run.closed_children_for_describe = Some(copy);
         assert!(encode_workflow_state(&run).is_err());
         assert!(workflow_state_encoded_len(&run).is_err());
-        assert!(decode_workflow_state(run.run_key, &unchecked_six(&run)).is_err());
+        assert!(decode_workflow_state(run.run_key, &unchecked(&run, &[])).is_err());
     }
     run.closed_children_for_describe = Some(rows(1));
     run.children.insert(5, child(5, "x"));
     assert!(encode_workflow_state(&run).is_err());
-    assert!(decode_workflow_state(run.run_key, &unchecked_six(&run)).is_err());
+    assert!(decode_workflow_state(run.run_key, &unchecked(&run, &[])).is_err());
     run.status = ExecutionStatus::Running;
     run.children.clear();
     assert!(encode_workflow_state(&run).is_err());
-    assert!(decode_workflow_state(run.run_key, &unchecked_six(&run)).is_err());
+    assert!(decode_workflow_state(run.run_key, &unchecked(&run, &[])).is_err());
     check_invalid_pairs(&layout_state());
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
     // Feature: v132-child-workflow-ids, Property 4
-    // Only active collisions or the presence of the close projection require TKW6.
+    // Only active collisions or the close projection need a section for children.
     #[test]
     fn child_formats_preserve_every_initiation(
         names in prop::collection::vec("[a-d]", 0..10),
@@ -369,6 +356,13 @@ pub(crate) fn reason_event(child_workflow_only: bool) -> HistoryEvent {
     }
 }
 
+// The two requests to another workflow as 0.9.1 stores them: a signal and a
+// cancel request, whatever else they say.
+const OLDER_SIGNAL: &str =
+    "0ae41e01000000000000001f08100000000000000000000000000000000000017800017300000163";
+const OLDER_CANCEL: &str =
+    "0ce41e010000000000000022081000000000000000000000000000000000000178000163";
+
 // Worked out from postcard's rules and the variant's field order, not copied
 // from the encoder. The tag is 74 because the external request kinds before
 // it hold 71 to 73.
@@ -387,6 +381,20 @@ const DEADLINE_START: &str = concat!(
     "0000",                                   // no markers or annotation
 );
 
+// The same event as 0.9.1 stores it: of the kind without a deadline (55), and
+// without the fields that this release added.
+const OLDER_DEADLINE_START: &str = concat!(
+    "02e41e0100000000000000",
+    "37",
+    "01770171",
+    "00000000000000000000",
+    "01",
+    "012600",
+    "00",
+    "1400",
+    "00000000000000000000000000000000000000",
+);
+
 /// A start that records its execution deadline, decoded from fixed bytes.
 pub(crate) fn deadline_start() -> HistoryEvent {
     let bytes = unhex(&format!("b390ada20501{DEADLINE_START}"));
@@ -395,9 +403,10 @@ pub(crate) fn deadline_start() -> HistoryEvent {
     batch.remove(0)
 }
 
-// Deadlines and external requests each need the live history layout, alone
-// or in one batch. Moving a tag or a field of either would shift the next
-// event. Their run needs the newest envelope and a skippable section at once.
+// Deadlines and external requests each have a detail behind the batch, alone or
+// with others. Moving a tag or a field of an event would shift the next one, and
+// moving one of a detail the next entry. Their run needs a saved retry limit and
+// a younger child at once.
 #[test]
 fn deadlines_and_external_requests_share_one_layout() {
     let start = deadline_start();
@@ -411,34 +420,37 @@ fn deadlines_and_external_requests_share_one_layout() {
         external_event(false, true),
         reason_event(false),
     ];
-    let bytes = encode_history_events(&batch).unwrap();
+    let development = [
+        "b390ada20504",
+        DEADLINE_START,
+        "0ae41e010000000000000047081000000000000000000000000000000000000178000173000001630000",
+        "0ce41e0100000000000000480810000000000000000000000000000000000001780001630000",
+        "0ce41e010000000000000049081000000000000000000000000000000000000178000163000873746f7020e29c930000",
+    ]
+    .concat();
     assert_eq!(
-        hex(&bytes),
+        decode_history_events(RunKey::new(), &unhex(&development)).unwrap(),
+        batch
+    );
+    assert_eq!(
+        hex(&encoded(&batch)),
         [
-            "b390ada20504",
-            DEADLINE_START,
-            "0ae41e010000000000000047081000000000000000000000000000000000000178000173000001630000",
-            "0ce41e0100000000000000480810000000000000000000000000000000000001780001630000",
-            "0ce41e010000000000000049081000000000000000000000000000000000000178000163000873746f7020e29c930000",
+            "b290ada20504",
+            OLDER_DEADLINE_START,
+            OLDER_SIGNAL,
+            OLDER_CANCEL,
+            OLDER_CANCEL,
+            "d8aeada205011b2a04",
+            "00010300000101e41e0100001300000000", // no build, no stamp, the deadline
+            "01010a0100",                         // for children only
+            "02010a0100",
+            "03010a00010873746f7020e29c93", // the reason
         ]
         .concat()
     );
-    assert_eq!(
-        history_batch_encoded_len(&batch).unwrap(),
-        bytes.len() as i64
-    );
-    assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), batch);
     for event in batch {
-        assert!(requires_v3(&event));
-        let bytes = encode_history_events(std::slice::from_ref(&event)).unwrap();
-        assert_eq!(
-            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
-            HISTORY_BATCH_V3
-        );
-        assert_eq!(
-            decode_history_events(RunKey::new(), &bytes).unwrap(),
-            [event]
-        );
+        assert!(exceeds_snapshot_v8(&event));
+        encoded(&[event]);
     }
 
     let mut run = layout_state();
@@ -448,91 +460,83 @@ fn deadlines_and_external_requests_share_one_layout() {
         .unwrap()
         .kept_retry_expiration = Some(None);
     run.children.insert(5, child(5, "x"));
-    check_state(&run, WORKFLOW_STATE_ENVELOPE_VERSION);
+    check_state(&run, None);
     run.children.insert(6, child(6, "x"));
-    check_state(&run, WORKFLOW_STATE_V6);
+    check_state(&run, Some(YOUNGER_CHILDREN_SECTION));
 }
 
 #[test]
 fn external_cancel_reason_has_frozen_layouts() {
-    let mut layouts = Vec::new();
-    for flag in [false, true] {
-        let event = reason_event(flag);
-        assert!(requires_v3(&event));
-        let batch = [event];
-        let bytes = encode_history_events(&batch).unwrap();
-        assert_eq!(
-            postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
-            HISTORY_BATCH_V3
-        );
-        assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            bytes.len() as i64
-        );
-        assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), batch);
-        layouts.push(hex(&bytes));
-    }
-    assert_eq!(
-        layouts,
-        [
+    for (flag, development, detail) in [
+        (
+            false,
             "b390ada205010ce41e010000000000000049081000000000000000000000000000000000000178000163000873746f7020e29c930000",
+            "00010873746f7020e29c93",
+        ),
+        (
+            true,
             "b390ada205010ce41e010000000000000049081000000000000000000000000000000000000178000163010873746f7020e29c930000",
-        ]
-    );
+            "01010873746f7020e29c93",
+        ),
+    ] {
+        let batch = [reason_event(flag)];
+        assert!(exceeds_snapshot_v8(&batch[0]));
+        assert_eq!(
+            hex(&encoded(&batch)),
+            [
+                "b290ada20501",
+                OLDER_CANCEL,
+                "d8aeada205011b0f0100010a",
+                detail
+            ]
+            .concat()
+        );
+        let development = unhex(development);
+        assert_eq!(
+            decode_history_events(RunKey::new(), &development).unwrap(),
+            batch
+        );
+    }
 }
 
 #[test]
 fn external_initiations_have_frozen_layouts() {
-    let mut layouts = Vec::new();
-    for signal in [true, false] {
-        for flag in [false, true] {
-            let event = external_event(signal, flag);
-            assert_eq!(requires_v3(&event), flag);
-            let batch = [event];
-            let bytes = encode_history_events(&batch).unwrap();
-            let version = if flag {
-                HISTORY_BATCH_V3
-            } else {
-                HISTORY_BATCH_ENVELOPE_VERSION
-            };
-            assert_eq!(postcard::take_from_bytes::<u32>(&bytes).unwrap().0, version);
-            assert_eq!(
-                history_batch_encoded_len(&batch).unwrap(),
-                bytes.len() as i64
-            );
-            assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), batch);
-            if flag {
-                assert!(
-                    envelope_payload(
-                        "history_batch.events_data",
-                        &[
-                            HISTORY_BATCH_ENVELOPE_VERSION,
-                            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION
-                        ],
-                        RunKey::new(),
-                        &bytes
-                    )
-                    .is_err()
-                );
-            }
-            layouts.push(hex(&bytes));
-        }
-    }
-    assert_eq!(
-        layouts,
-        [
-            "b290ada205010ae41e01000000000000001f08100000000000000000000000000000000000017800017300000163",
+    for (signal, older, development) in [
+        (
+            true,
+            OLDER_SIGNAL,
             "b390ada205010ae41e010000000000000047081000000000000000000000000000000000000178000173000001630000",
-            "b290ada205010ce41e010000000000000022081000000000000000000000000000000000000178000163",
-            "b390ada205010ce41e0100000000000000480810000000000000000000000000000000000001780001630000"
-        ]
-    );
+        ),
+        (
+            false,
+            OLDER_CANCEL,
+            "b390ada205010ce41e0100000000000000480810000000000000000000000000000000000001780001630000",
+        ),
+    ] {
+        let plain = [external_event(signal, false)];
+        assert!(!exceeds_snapshot_v8(&plain[0]));
+        let bytes = ["b290ada20501", older].concat();
+        assert_eq!(hex(&encoded(&plain)), bytes);
+
+        // The same event for 0.9.1, which has no such restriction.
+        let child_only = [external_event(signal, true)];
+        assert!(exceeds_snapshot_v8(&child_only[0]));
+        assert_eq!(
+            hex(&encoded(&child_only)),
+            bytes + "d8aeada205011b060100010a0100"
+        );
+        let development = unhex(development);
+        assert_eq!(
+            decode_history_events(RunKey::new(), &development).unwrap(),
+            child_only
+        );
+    }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
     // Feature: v132-child-workflow-ids, Property 5
-    // A later child-only request promotes the batch without changing earlier requests.
+    // A child-only request adds an entry behind its batch without changing the other requests.
     #[test]
     fn mixed_external_history_sizes_and_flags(
         flags in prop::collection::vec((any::<bool>(), any::<bool>()), 1..20),
@@ -548,13 +552,18 @@ proptest! {
         for range in ranges {
             assert_eq!(range.start, cursor);
             cursor = range.end;
-            let bytes = encode_history_events(&events[range.clone()]).unwrap();
+            let bytes = encoded(&events[range.clone()]);
             assert!(bytes.len() <= limit || range.len() == 1);
             if cursor < events.len() {
                 assert!(encode_history_events(&events[range.start..=cursor]).unwrap().len() > limit);
             }
-            assert_eq!(postcard::take_from_bytes::<u32>(&bytes).unwrap().0 == HISTORY_BATCH_V3, flags[range.clone()].iter().any(|f| f.1));
-            assert_eq!(decode_history_events(RunKey::new(), &bytes).unwrap(), events[range]);
+            let mut plain = events[range.clone()].to_vec();
+            for (event, (signal, _)) in plain.iter_mut().zip(&flags[range.clone()]) {
+                event.kind = external_event(*signal, false).kind;
+            }
+            let plain = encoded(&plain);
+            assert!(bytes.starts_with(&plain));
+            assert_eq!(bytes.len() > plain.len(), flags[range].iter().any(|f| f.1));
         }
         assert_eq!(cursor, events.len());
     }

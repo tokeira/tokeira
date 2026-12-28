@@ -203,6 +203,24 @@ fn reads(store: &DsqlVisibilityStore) -> Vec<(&'static str, Work<'_>)> {
             )),
         ),
         (
+            "whether a query may match Text in order",
+            work(async move {
+                let filter = CompiledFilter {
+                    expr: Some(FilterExpr::Compare {
+                        field: FieldRef::Custom {
+                            name: "Notes".to_owned(),
+                            attr_id: AttrId(2),
+                            attr_type: SearchAttrType::Text,
+                        },
+                        op: CompareOp::Eq,
+                        value: FilterValue::String("word".to_owned()),
+                    }),
+                    ..CompiledFilter::default()
+                };
+                store.count_executions(namespace(), &filter, None).await
+            }),
+        ),
+        (
             "a namespace's registrations",
             work(store.registered_attrs(namespace())),
         ),

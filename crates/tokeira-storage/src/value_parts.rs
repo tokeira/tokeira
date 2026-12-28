@@ -162,6 +162,28 @@ pub fn join(
     Ok(joined)
 }
 
+/// [`join`] for a value whose own column can be NULL, which means that there is no
+/// value. A count or another part beside NULL is refused like parts that don't fit
+/// together: the first part is gone, and the caller mustn't take the value for absent.
+pub fn join_optional(
+    value: impl FnOnce() -> String,
+    first: Option<Vec<u8>>,
+    count: Option<i32>,
+    rest: Vec<(i32, Vec<u8>)>,
+) -> Result<Option<Vec<u8>>, ValuePartsError> {
+    match first {
+        Some(first) => join(value, first, count, rest).map(Some),
+        None if count.is_none() && rest.is_empty() => Ok(None),
+        None => Err(ValuePartsError {
+            value: value(),
+            defect: match count {
+                Some(count) => format!("its count is {count}, but it has no first part"),
+                None => format!("it has no first part, but {} other parts", rest.len()),
+            },
+        }),
+    }
+}
+
 /// The parts of a value that has none of its bytes in a row of its own, numbered from
 /// 1. An empty value has no part.
 pub(crate) fn numbered_parts(value: &[u8]) -> impl Iterator<Item = (i32, &[u8])> {
@@ -279,6 +301,28 @@ mod tests {
             error.to_string(),
             "workflow_hot.state_data of run r is stored in parts that don't fit together: its \
              count is 1"
+        );
+    }
+
+    #[test]
+    fn an_absent_value_has_neither_a_count_nor_a_part() {
+        let joined = |first, count, rest| {
+            join_optional(|| "the test value".to_owned(), first, count, rest)
+                .map_err(|error| error.defect)
+        };
+        assert_eq!(joined(None, None, Vec::new()), Ok(None));
+        assert_eq!(joined(Some(vec![1]), None, Vec::new()), Ok(Some(vec![1])));
+        assert_eq!(
+            joined(None, Some(2), vec![(1, vec![1])]),
+            Err("its count is 2, but it has no first part".to_owned())
+        );
+        assert_eq!(
+            joined(None, None, vec![(1, vec![1])]),
+            Err("it has no first part, but 1 other parts".to_owned())
+        );
+        assert_eq!(
+            joined(Some(vec![1]), Some(1), Vec::new()),
+            Err("its count is 1".to_owned())
         );
     }
 

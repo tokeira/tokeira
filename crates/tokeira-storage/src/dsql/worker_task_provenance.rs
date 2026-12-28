@@ -4,11 +4,11 @@
 //! can only gate an edge response; they can never start, complete, or dispatch
 //! work without the runtime's existing token fence or correlation.
 
-use crate::dsql::in_operation;
+use crate::dsql::{in_operation, run_repository::repeat_read};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow};
 use time::OffsetDateTime;
 use tokeira_types::{
     BuildId, DeploymentId, NamespaceId, TaskQueueName, WorkerTaskClass, WorkerTaskOrigin,
@@ -19,7 +19,10 @@ use crate::{
     WorkerTaskProvenanceStore,
 };
 
-use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, key_codec, operation};
+use super::{
+    DsqlConnectionAcquirer, DsqlConnectionDirector, key_codec, operation,
+    run_repository::retry_on_conflict,
+};
 
 /// DSQL-backed Worker task-provenance repository.
 #[derive(Debug)]
@@ -38,7 +41,7 @@ impl DsqlWorkerTaskProvenanceStore {
 
     fn decode_row(
         token_digest: [u8; 32],
-        row: &sqlx::postgres::PgRow,
+        row: &PgRow,
     ) -> Result<WorkerTaskProvenance, WorkerTaskProvenanceError> {
         let task_class: i16 = row
             .try_get("task_class")
@@ -80,22 +83,23 @@ impl DsqlWorkerTaskProvenanceStore {
         token_digest: [u8; 32],
     ) -> Result<Option<WorkerTaskProvenance>, WorkerTaskProvenanceError> {
         let token_digest_key = key_codec::encode(&token_digest);
-        let mut permit = self
-            .director
-            .acquire(DbClass::Read)
-            .await
-            .map_err(unavailable)?;
-        let row = sqlx::query(
-            "SELECT namespace_id, normal_task_queue, task_class, deployment_name, build_id,
+        // The typed error keeps no SQLSTATE, so the read is repeated under it.
+        let row: anyhow::Result<Option<PgRow>> = async {
+            repeat_read!(self.director, |permit| {
+                Ok(sqlx::query(
+                    "SELECT namespace_id, normal_task_queue, task_class, deployment_name, build_id,
                     expires_at, created_at
              FROM worker_task_provenance
              WHERE token_digest = $1",
-        )
-        .bind(token_digest_key)
-        .fetch_optional(permit.connection().map_err(unavailable)?)
-        .await
-        .map_err(unavailable)?;
-        row.as_ref()
+                )
+                .bind(&token_digest_key)
+                .fetch_optional(permit.connection()?)
+                .await?)
+            })
+        }
+        .await;
+        row.map_err(unavailable)?
+            .as_ref()
             .map(|row| Self::decode_row(token_digest, row))
             .transpose()
     }
@@ -114,30 +118,29 @@ impl WorkerTaskProvenanceStore for DsqlWorkerTaskProvenanceStore {
             tracing::debug_span!("dsql.worker_task_provenance.put"),
             async move {
                 let token_digest_key = key_codec::encode(&record.token_digest);
-                let mut permit = self
-                    .director
-                    .acquire(DbClass::Commit)
-                    .await
-                    .map_err(unavailable)?;
-                let result = sqlx::query(
-                    "INSERT INTO worker_task_provenance
+                // The typed error keeps no SQLSTATE, so the write is repeated under it.
+                let result = retry_on_conflict(|| async {
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    Ok(sqlx::query(
+                        "INSERT INTO worker_task_provenance
                  (token_digest, namespace_id, normal_task_queue, task_class, deployment_name,
                   build_id, expires_at, created_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
                  ON CONFLICT (token_digest) DO NOTHING",
-                )
-                .bind(token_digest_key)
-                .bind(record.origin.namespace_id.0)
-                .bind(&record.origin.normal_task_queue.0)
-                .bind(record.origin.task_class.to_db_smallint())
-                .bind(&record.origin.deployment.0)
-                .bind(&record.origin.build_id.0)
-                .bind(record.expires_at)
-                .bind(record.created_at)
-                .execute(permit.connection().map_err(unavailable)?)
+                    )
+                    .bind(&token_digest_key)
+                    .bind(record.origin.namespace_id.0)
+                    .bind(&record.origin.normal_task_queue.0)
+                    .bind(record.origin.task_class.to_db_smallint())
+                    .bind(&record.origin.deployment.0)
+                    .bind(&record.origin.build_id.0)
+                    .bind(record.expires_at)
+                    .bind(record.created_at)
+                    .execute(permit.connection()?)
+                    .await?)
+                })
                 .await
                 .map_err(unavailable)?;
-                drop(permit);
                 if result.rows_affected() == 1 {
                     return Ok(ProvenancePut::Inserted);
                 }
@@ -171,17 +174,16 @@ impl WorkerTaskProvenanceStore for DsqlWorkerTaskProvenanceStore {
             tracing::debug_span!("dsql.worker_task_provenance.delete"),
             async move {
                 let token_digest_key = key_codec::encode(&token_digest);
-                let mut permit = self
-                    .director
-                    .acquire(DbClass::Commit)
-                    .await
-                    .map_err(unavailable)?;
-                sqlx::query("DELETE FROM worker_task_provenance WHERE token_digest = $1")
-                    .bind(token_digest_key)
-                    .execute(permit.connection().map_err(unavailable)?)
-                    .await
-                    .map_err(unavailable)?;
-                Ok(())
+                retry_on_conflict(|| async {
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    sqlx::query("DELETE FROM worker_task_provenance WHERE token_digest = $1")
+                        .bind(&token_digest_key)
+                        .execute(permit.connection()?)
+                        .await?;
+                    Ok(())
+                })
+                .await
+                .map_err(unavailable)
             },
         )
         .await

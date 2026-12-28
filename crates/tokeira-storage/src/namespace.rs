@@ -7,10 +7,12 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokeira_types::NamespaceId;
+
+use crate::{SharedForms, UpgradeNotFinished};
 
 /// Namespace lifecycle state, one of v1.31.0's three
 /// (`temporal/api/enums/v1/namespace.proto`; allowed moves in
@@ -80,10 +82,15 @@ pub struct StoredNamespace {
 
 /// The version [`encode_namespace_document`] writes.
 ///
-/// Version 1 held one `deleted` flag for both the state and the deletion.
-/// Version 2 holds them apart. An upgrade stops every node of the earlier
-/// release first, so no reader of version 1 alone ever meets a version 2 record.
+/// Version 1 holds one `deleted` flag for both the state and the deletion.
+/// Version 2 holds them apart. Release 0.9.1 reads version 1 alone, and one
+/// version 2 row fails its whole listing, and with it a node's start and its
+/// refresh. A repository therefore writes version 1 until the upgrade is
+/// finished (`encode_namespace_for`). Both versions are always read.
 pub const NAMESPACE_DOCUMENT_VERSION: u32 = 2;
+
+/// The version that 0.9.1 reads and writes.
+const PREVIOUS_NAMESPACE_DOCUMENT_VERSION: u32 = 1;
 
 /// The fields of a version 1 document after its version, in their stored order.
 #[derive(Clone, Serialize, Deserialize)]
@@ -163,12 +170,93 @@ fn has_deleted_name_suffix(name: &str, id: NamespaceId) -> bool {
     (5..=id.len()).any(|len| name.ends_with(&format!("-deleted-{}", &id[..len])))
 }
 
-/// A version 1 document's bytes, as the earlier release wrote them.
-#[cfg(test)]
-pub(crate) fn encode_namespace_document_v1(document: &NamespaceDocumentV1) -> Vec<u8> {
-    let mut bytes = postcard::to_allocvec(&1_u32).expect("version encodes");
-    bytes.extend(postcard::to_allocvec(document).expect("document encodes"));
-    bytes
+impl NamespaceDocumentV1 {
+    /// The version 1 fields of `record`, with the state as the `deleted` flag.
+    /// They can say less than the record does: see [`Self::of`].
+    fn fields(record: &StoredNamespace) -> Self {
+        let deletion = record.deletion;
+        Self {
+            namespace_id: record.namespace_id,
+            name: record.name.clone(),
+            description: record.description.clone(),
+            owner_email: record.owner_email.clone(),
+            data: record.data.clone(),
+            is_global: record.is_global,
+            visibility_enabled: record.visibility_enabled,
+            deleted: record.state == NamespaceState::Deleted,
+            // 0.9.1 writes an empty delay for a namespace without a deletion.
+            delete_delay: deletion.map_or(time::Duration::ZERO, |deletion| deletion.delay),
+            remove_after: deletion.and_then(|deletion| deletion.remove_after),
+            retention: record.retention,
+            revision: record.revision,
+        }
+    }
+
+    /// The document that means `record` to both releases, if there is one.
+    ///
+    /// Version 1 has no deprecated state. A deleted namespace without a deletion
+    /// has none either: at its start 0.9.1 resumes the deletion of every
+    /// namespace with the flag, and deletes all its runs
+    /// (`resume_namespace_deletions`,
+    /// `crates/tokeira-edge/src/operator_service.rs @ v0.9.1`). The last check
+    /// keeps a deletion that this release couldn't find again in the document.
+    fn of(record: &StoredNamespace) -> Option<Self> {
+        match (record.state, record.deletion) {
+            (NamespaceState::Registered, None) | (NamespaceState::Deleted, Some(_)) => {}
+            _ => return None,
+        }
+        let document = Self::fields(record);
+        (StoredNamespace::from(document.clone()) == *record).then_some(document)
+    }
+}
+
+/// Serialize the fields of a version 1 document, byte for byte as 0.9.1 does.
+pub(crate) fn encode_namespace_document_v1(document: &NamespaceDocumentV1) -> Result<Vec<u8>> {
+    ensure!(
+        document.revision > 0,
+        "stored namespace revision must be positive"
+    );
+    let mut bytes = postcard::to_allocvec(&PREVIOUS_NAMESPACE_DOCUMENT_VERSION)?;
+    bytes.extend(postcard::to_allocvec(document)?);
+    Ok(bytes)
+}
+
+/// Serialize `record` for a repository, in the version that `forms` allows.
+///
+/// Every repository write goes through here, so none can store a document that
+/// stops the nodes of the release before. `stored` is the document that the
+/// write replaces, read at the revision that the write expects.
+///
+/// # Errors
+///
+/// [`UpgradeNotFinished`] when `record` has no version 1 document while an
+/// earlier node may be left, unless `stored` has the same state and deletion.
+/// Then the write changes neither, and it keeps the version it found: a version
+/// 2 document proves that another node has seen the end of the upgrade, and a
+/// version 1 document already means to 0.9.1 what it will mean after the write.
+pub(crate) fn encode_namespace_for(
+    forms: SharedForms,
+    record: &StoredNamespace,
+    stored: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    if forms == SharedForms::Current {
+        return encode_namespace_document(record);
+    }
+    if let Some(document) = NamespaceDocumentV1::of(record) {
+        return encode_namespace_document_v1(&document);
+    }
+    if let Some(stored) = stored {
+        let before = decode_namespace_document(stored)?;
+        if (before.state, before.deletion) == (record.state, record.deletion) {
+            return match postcard::take_from_bytes::<u32>(stored)?.0 {
+                PREVIOUS_NAMESPACE_DOCUMENT_VERSION => {
+                    encode_namespace_document_v1(&NamespaceDocumentV1::fields(record))
+                }
+                _ => encode_namespace_document(record),
+            };
+        }
+    }
+    Err(UpgradeNotFinished.into())
 }
 
 /// Serialize one complete namespace record as the current document version.
@@ -194,11 +282,31 @@ pub fn encode_namespace_document(record: &StoredNamespace) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Namespace metadata decodes in the frontend. Keep the cause distinct from
+/// history failures so the public status survives repository context.
+#[derive(Debug, thiserror::Error)]
+#[error("error deserializing using postcard encoding: {0}")]
+pub struct NamespaceDecodeError(#[source] anyhow::Error);
+
 /// Deserialize and validate one namespace record of either document version.
 pub fn decode_namespace_document(bytes: &[u8]) -> Result<StoredNamespace> {
+    // Version zero and a missing revision also make the document invalid.
+    // Preserve the typed retry for a version that a newer reader understands.
+    read_namespace_document(bytes).map_err(|error| {
+        if crate::codec::UnknownStoredForm::in_chain(&error).is_some() {
+            error
+        } else {
+            NamespaceDecodeError(error).into()
+        }
+    })
+}
+
+fn read_namespace_document(bytes: &[u8]) -> Result<StoredNamespace> {
     let (version, body) = postcard::take_from_bytes::<u32>(bytes)?;
     let record = match version {
-        1 => postcard::from_bytes::<NamespaceDocumentV1>(body)?.into(),
+        PREVIOUS_NAMESPACE_DOCUMENT_VERSION => {
+            postcard::from_bytes::<NamespaceDocumentV1>(body)?.into()
+        }
         NAMESPACE_DOCUMENT_VERSION => {
             let document: NamespaceDocumentV2 = postcard::from_bytes(body)?;
             StoredNamespace {
@@ -215,7 +323,13 @@ pub fn decode_namespace_document(bytes: &[u8]) -> Result<StoredNamespace> {
                 revision: document.revision,
             }
         }
-        other => bail!("unsupported namespace document version {other}"),
+        other => {
+            return Err(crate::codec::unsupported_version(
+                "namespace document",
+                other,
+                NAMESPACE_DOCUMENT_VERSION,
+            ));
+        }
     };
     ensure!(
         record.revision > 0,
@@ -262,8 +376,17 @@ pub trait NamespaceRepository: Send + Sync {
         record: StoredNamespace,
         expected_revision: u64,
     ) -> Result<StoredNamespace>;
-    /// Remove by immutable ID after reclaim; return whether a record existed.
-    async fn delete_namespace(&self, id: NamespaceId) -> Result<bool>;
+    /// Remove `record` after its reclaim, only while it is stored exactly as the caller
+    /// read it. Return whether it was there.
+    ///
+    /// The ID and the revision alone don't identify what was read. A start registers
+    /// `default` again under its fixed ID once the deleted one is gone, and its
+    /// revisions begin at one again.
+    ///
+    /// # Errors
+    ///
+    /// [`NamespaceWriteError::Conflict`] when another record has the ID, which stays.
+    async fn delete_namespace(&self, record: &StoredNamespace) -> Result<bool>;
 }
 
 #[cfg(test)]

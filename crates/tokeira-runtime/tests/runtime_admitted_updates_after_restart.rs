@@ -954,7 +954,7 @@ async fn a_query_behind_a_forgotten_task_is_answered() -> Result<()> {
             for query in after.buffered_queries().drain_all(run_key) {
                 query
                     .response_tx
-                    .send(query_answer())
+                    .send(Ok(query_answer()))
                     .map_err(|_| anyhow::anyhow!("the caller is gone"))?;
             }
             Ok(())

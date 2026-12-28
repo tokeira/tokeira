@@ -105,8 +105,22 @@ fn reference(seed: u128, phase: u8) -> OutboundDeliveryReference {
             },
             _ => DeliveryPhase::ChildResult,
         },
+        exact: false,
     }
 }
+
+/// The references of [`reference`] by number, with the exact number of each
+/// phase that has one.
+const PHASES: [(u8, i32, Option<i32>); 8] = [
+    (0, 1, Some(8)),
+    (1, 2, Some(9)),
+    (2, 3, None),
+    (3, 4, Some(10)),
+    (4, 4, Some(10)),
+    (5, 5, None),
+    (6, 6, Some(11)),
+    (7, 7, None),
+];
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
@@ -155,8 +169,9 @@ proptest! {
 
     // Feature: outbound-dispatch-recovery, Property 18: Remote delivery grants no extra authority.
     #[test]
-    fn references_round_trip_and_reject_unknown_authority(seed in any::<u128>(), phase in 0u8..8, mutation in 0u8..7) {
-        let reference = reference(seed, phase);
+    fn references_round_trip_and_reject_unknown_authority(seed in any::<u128>(), phase in 0u8..8, exact in any::<bool>(), mutation in 0u8..7) {
+        let mut reference = reference(seed, phase);
+        reference.exact = exact && PHASES[usize::from(phase)].2.is_some();
         let mut encoded = encode_reference(&reference).unwrap();
         prop_assert_eq!(decode_reference(encoded.clone()).unwrap(), reference.clone());
         match mutation {
@@ -193,27 +208,21 @@ fn system_nexus_distinguishes_unknown_phase_transport_and_service_refusals() {
     assert_eq!(status.code(), tonic::Code::InvalidArgument);
     assert_eq!(status.message(), "malformed outbound reference");
     assert_eq!(
-        peer_refusal(status, reference.phase).unwrap(),
+        peer_refusal(status, &reference).unwrap(),
         OutboundDeliveryOutcome::Retryable
     );
-    assert!(peer_refusal(invalid(), DeliveryPhase::External).is_err());
+    assert!(peer_refusal(invalid(), &self::reference(12, 3)).is_err());
     for message in [
         "malformed outbound reference ",
         "different refusal",
         &"a".repeat(5_000),
     ] {
-        let error = peer_refusal(Status::invalid_argument(message), reference.phase).unwrap_err();
+        let error = peer_refusal(Status::invalid_argument(message), &reference).unwrap_err();
         let status = error.downcast::<Status>().unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(status.message().len(), message.len().min(4_000));
     }
-    assert!(
-        peer_refusal(
-            Status::internal("malformed outbound reference"),
-            reference.phase
-        )
-        .is_err()
-    );
+    assert!(peer_refusal(Status::internal("malformed outbound reference"), &reference).is_err());
     for outcome in [
         OutboundDeliveryOutcome::DuplicateVerified {
             run_id: RunId::new(),
@@ -241,6 +250,74 @@ fn system_nexus_distinguishes_unknown_phase_transport_and_service_refusals() {
             outcome
         );
         assert!(decode_outcome(response, &self::reference(12, 3)).is_err());
+    }
+}
+
+#[test]
+fn exact_phases_round_trip_and_old_numbers_stay() {
+    for (phase, plain, exact) in PHASES {
+        let mut reference = reference(12, phase);
+        let encoded = encode_reference(&reference).unwrap();
+        assert_eq!(encoded.phase, plain);
+        assert_eq!(decode_reference(encoded.clone()).unwrap(), reference);
+        reference.exact = true;
+        let Some(number) = exact else {
+            let error = encode_reference(&reference).unwrap_err();
+            assert!(error.to_string().contains("no exact phase"), "{error}");
+            continue;
+        };
+        let marked = encode_reference(&reference).unwrap();
+        assert_eq!(marked.phase, number);
+        assert_eq!(decode_reference(marked.clone()).unwrap(), reference);
+        // The number is the only difference on the wire.
+        assert_eq!(
+            wire::OutboundDeliveryRequest {
+                phase: plain,
+                ..marked
+            },
+            encoded
+        );
+    }
+}
+
+// The plain numbers are the ones that 0.9.1 knows. It refuses every other one.
+#[test]
+fn an_older_receiver_declines_an_exact_phase() {
+    for (phase, plain, exact) in PHASES {
+        let mut reference = reference(12, phase);
+        if exact.is_none() {
+            continue;
+        }
+        assert!((1..=6).contains(&plain));
+        // Without the flag the text says that the reference is damaged.
+        assert!(peer_refusal(invalid(), &reference).is_err());
+        reference.exact = true;
+        assert!(encode_reference(&reference).unwrap().phase > 6);
+        assert_eq!(
+            peer_refusal(
+                Status::invalid_argument("malformed outbound reference"),
+                &reference
+            )
+            .unwrap(),
+            OutboundDeliveryOutcome::OlderReceiver
+        );
+        for status in [
+            Status::invalid_argument("malformed outbound reference "),
+            Status::invalid_argument("invalid request at proxy"),
+            Status::internal("malformed outbound reference"),
+        ] {
+            let error = peer_refusal(status.clone(), &reference).unwrap_err();
+            let kept = error.downcast::<Status>().unwrap();
+            assert_eq!(
+                (kept.code(), kept.message()),
+                (status.code(), status.message())
+            );
+        }
+        let response = encode_outcome(OutboundDeliveryOutcome::OlderReceiver);
+        assert_eq!(
+            decode_outcome(response, &reference).unwrap(),
+            OutboundDeliveryOutcome::Retryable
+        );
     }
 }
 
@@ -297,11 +374,49 @@ pub(crate) mod channel {
             &self,
             request: Request<wire::OutboundDeliveryRequest>,
         ) -> Result<Response<wire::OutboundDeliveryResponse>, Status> {
-            assert_eq!(request.get_ref().phase, 7);
+            // 0.9.1 knows the phases 1 to 6.
+            assert!(request.get_ref().phase > 6);
             match self {
                 Self::Legacy => Err(Status::invalid_argument("malformed outbound reference")),
                 Self::Intermediary => Err(Status::invalid_argument("invalid request at proxy")),
             }
+        }
+    }
+
+    // The sender's transport tells an older owner from a proxy and from an
+    // owner of this release, which knows the number and answers for itself.
+    #[tokio::test]
+    async fn an_exact_phase_reaches_each_kind_of_owner() {
+        let runtime = Arc::new(TokeiraRuntime::new(
+            Arc::new(tokeira_storage::InMemoryStore::default()),
+            1,
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        ));
+        for (phase, _, exact) in PHASES {
+            if exact.is_none() {
+                continue;
+            }
+            let reference = OutboundDeliveryReference {
+                exact: true,
+                ..reference(12, phase)
+            };
+            let send = async |refusal| {
+                system_peer(runtime.clone(), refusal)
+                    .deliver(reference.clone(), None)
+                    .await
+            };
+            assert_eq!(
+                send(Some(Refusal::Legacy)).await.unwrap(),
+                OutboundDeliveryOutcome::OlderReceiver
+            );
+            let error = send(Some(Refusal::Intermediary)).await.unwrap_err();
+            assert_eq!(
+                error.downcast::<Status>().unwrap().message(),
+                "invalid request at proxy"
+            );
+            assert_eq!(send(None).await.unwrap(), OutboundDeliveryOutcome::NotOwner);
         }
     }
 

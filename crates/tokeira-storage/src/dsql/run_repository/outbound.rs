@@ -8,20 +8,22 @@ use std::collections::BTreeMap;
 use sqlx::{Row, postgres::PgRow};
 use tokeira_kernel::{OperationIncarnation, OperationKey, OperationKind};
 
-use super::*;
+use super::{unreadable_rows::Scan, *};
 use crate::{
     DeliveryGuard, IntentDescriptor, IntentKey, IntentKind, IntentPayload, IntentRetirement,
-    IntentRow, OperationRow, OutboundPage, RecoveryError, ScanBound, dsql::value_parts,
-};
-
-pub(super) use crate::outbound::close_batch::same_index_entry;
-use crate::{
+    IntentRow, OperationRow, OutboundPage, RecoveryError, ScanBound,
+    codec::RunDecodeError,
+    dsql::value_parts,
     outbound::close_batch,
     write_budget::{WriteBudget, WriteCost},
 };
 
-const OPERATION_SELECT: &str = "SELECT source_run_key, kind, initiating_event_id, source_home,
-    requested_event_id, attempt, due_at, target_namespace, target_workflow_id FROM run_operation";
+#[cfg(all(test, feature = "dsql-integration"))]
+mod scan_plan_live_tests;
+
+const OPERATION_ROWS: &str = "SELECT source_run_key, kind, initiating_event_id, source_home,
+    requested_event_id, attempt, due_at, target_namespace, target_workflow_id
+    FROM page JOIN run_operation AS operation USING (source_run_key, kind, initiating_event_id)";
 
 /// Only published sources participate in the bound or its pages. Consume the
 /// non-null sequence for each source so the recovery index cannot cover this
@@ -31,8 +33,8 @@ pub(super) const OPERATION_BOUND: &str =
      WHERE source_home = $1 AND kind = $2
        AND (SELECT transition_seq FROM workflow_hot WHERE run_key = run_operation.source_run_key) IS NOT NULL
      ORDER BY source_run_key DESC, initiating_event_id DESC LIMIT 1";
-const INTENT_SELECT: &str = "SELECT source_run_key, intent_id, source_home, close_seq, kind,
-    created_at FROM run_intent";
+const INTENT_ROWS: &str = "SELECT source_run_key, intent_id, source_home, close_seq, kind,
+    created_at FROM page JOIN run_intent AS intent USING (source_run_key, intent_id)";
 
 pub(super) fn operation_kind(kind: i16) -> Result<OperationKind> {
     Ok(match kind {
@@ -42,6 +44,14 @@ pub(super) fn operation_kind(kind: i16) -> Result<OperationKind> {
         4 => OperationKind::ExternalCancel,
         5 => OperationKind::NexusStart,
         6 => OperationKind::NexusCancel,
+        // The kinds count up from one, so a later release's is above these.
+        7.. => {
+            return Err(codec::UnknownStoredForm {
+                kind: "outbound operation kind",
+                found: kind.unsigned_abs().into(),
+            }
+            .into());
+        }
         _ => bail!("unknown outbound operation kind {kind}"),
     })
 }
@@ -78,6 +88,14 @@ fn decode_descriptor(row: &PgRow) -> Result<IntentDescriptor> {
         3 => IntentKind::Successor,
         4 => IntentKind::ChildRelease,
         5 => IntentKind::CloseBatch,
+        // As for the operations' kinds above.
+        kind @ 6.. => {
+            return Err(codec::UnknownStoredForm {
+                kind: "outbound intent kind",
+                found: kind.unsigned_abs().into(),
+            }
+            .into());
+        }
         kind => bail!("unknown outbound intent kind {kind}"),
     };
     let ordinal = storage_id
@@ -301,7 +319,14 @@ pub(super) async fn maintain_operations(
         sqlx::query("SELECT source_run_key, kind, initiating_event_id, source_home, requested_event_id, attempt, due_at, target_namespace, target_workflow_id FROM run_operation WHERE source_run_key=$1")
             .bind(state.run_key.0).fetch_all(&mut **tx).await?
             .into_iter()
-            .map(decode_operation)
+            // The rows are read, so one that can't be decoded is this run's damage. A
+            // take then passes over the run and leaves its rows as they are.
+            .map(|row| {
+                decode_operation(row).with_context(|| RunDecodeError {
+                    run_key: state.run_key,
+                    kind: OPERATIONS.row,
+                })
+            })
             .collect::<Result<Vec<_>>>()?
             .into_iter()
             .map(|row| (row.incarnation.key, row))
@@ -393,6 +418,88 @@ pub(super) async fn maintain(
     )
 }
 
+/// Rows of one home that a page of a scan by run and key asks for.
+enum PageRange<K> {
+    /// Those of one run, after one key and up to another.
+    Run(RunKey, Option<K>, Option<K>),
+    /// All of the runs after one and before another.
+    RunsBetween(Option<RunKey>, RunKey),
+}
+
+/// The ranges that together have the rows after one place and up to another.
+///
+/// DSQL takes `(run, key) > (…)` only for a filter, so a page that named its place in this
+/// way would read every earlier row of the home again. It seeks to each of these ranges,
+/// as they bound one column of the index at a time.
+fn page_ranges<K>(after: Option<(RunKey, K)>, (end, last): (RunKey, K)) -> Vec<PageRange<K>> {
+    match after {
+        Some((run, key)) if run == end => vec![PageRange::Run(run, Some(key), Some(last))],
+        // The place is behind the end, and no run is in this range.
+        Some((run, _)) if run > end => vec![PageRange::RunsBetween(Some(run), end)],
+        Some((run, key)) => vec![
+            PageRange::Run(run, Some(key), None),
+            PageRange::RunsBetween(Some(run), end),
+            PageRange::Run(end, None, Some(last)),
+        ],
+        None => vec![
+            PageRange::RunsBetween(None, end),
+            PageRange::Run(end, None, Some(last)),
+        ],
+    }
+}
+
+/// The first `limit` rows of `ranges` by their run and their `key`.
+///
+/// Each range has the whole limit, so a page is short only if all of them together have
+/// fewer rows, and never because the run where it begins is finished. As for a page of a
+/// queue (`workflow_dispatch::queue_page_query`), the ranges read what the index has, and
+/// only the page's own rows are then looked up by their primary key. If the ranges read
+/// whole rows, the planner could prefer the primary key, which leads over the rows of
+/// other homes.
+///
+/// `keys` begins a range: it selects the columns of the primary key, and ends in a
+/// condition. `rows` selects the whole rows of `page`.
+fn page_query<K>(
+    ranges: Vec<PageRange<K>>,
+    key: &str,
+    limit: i64,
+    keys: impl Fn(&mut sqlx::QueryBuilder<sqlx::Postgres>),
+    rows: &str,
+) -> sqlx::QueryBuilder<sqlx::Postgres>
+where
+    K: for<'q> sqlx::Encode<'q, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>,
+{
+    let order = format!(" ORDER BY source_run_key,{key}");
+    let mut query = sqlx::QueryBuilder::new("WITH page AS MATERIALIZED (SELECT * FROM (");
+    for (at, range) in ranges.into_iter().enumerate() {
+        query.push(if at == 0 { "(" } else { " UNION ALL (" });
+        keys(&mut query);
+        match range {
+            PageRange::Run(run, after, last) => {
+                query.push(" AND source_run_key=").push_bind(run.0);
+                for (comparison, bound) in [(">", after), ("<=", last)] {
+                    if let Some(bound) = bound {
+                        query.push(format_args!(" AND {key}{comparison}"));
+                        query.push_bind(bound);
+                    }
+                }
+            }
+            PageRange::RunsBetween(after, end) => {
+                if let Some(after) = after {
+                    query.push(" AND source_run_key>").push_bind(after.0);
+                }
+                query.push(" AND source_run_key<").push_bind(end.0);
+            }
+        }
+        query.push(&order).push(" LIMIT ").push_bind(limit);
+        query.push(")");
+    }
+    query.push(") AS ranges").push(&order);
+    query.push(" LIMIT ").push_bind(limit).push(") ");
+    query.push(rows).push(&order);
+    query
+}
+
 /// Keep the source check in the same snapshot as the operation and apply
 /// it before the page limit so unpublished sources cannot truncate a page.
 pub(super) fn operation_page_query(
@@ -402,29 +509,71 @@ pub(super) fn operation_page_query(
     end: OperationKey,
     limit: i64,
 ) -> sqlx::QueryBuilder<sqlx::Postgres> {
-    let mut query = sqlx::QueryBuilder::new(OPERATION_SELECT);
-    query
-        .push(" WHERE source_home=")
-        .push_bind(DsqlRunRepository::shard_id_to_uuid(home))
-        .push(" AND kind=")
-        .push_bind(kind as i16)
-        .push(" AND (SELECT transition_seq FROM workflow_hot WHERE run_key = run_operation.source_run_key) IS NOT NULL");
-    if let Some(after) = after {
+    let place = |key: OperationKey| (key.source_run, key.initiating_event);
+    let ranges = page_ranges(after.map(place), place(end));
+    let keys = |query: &mut sqlx::QueryBuilder<sqlx::Postgres>| {
         query
-            .push(" AND (source_run_key,initiating_event_id)>(")
-            .push_bind(after.source_run.0)
-            .push(",")
-            .push_bind(after.initiating_event)
-            .push(")");
+            .push("SELECT source_run_key,kind,initiating_event_id FROM run_operation WHERE source_home=")
+            .push_bind(DsqlRunRepository::shard_id_to_uuid(home))
+            .push(" AND kind=")
+            .push_bind(kind as i16)
+            .push(" AND (SELECT transition_seq FROM workflow_hot WHERE run_key = run_operation.source_run_key) IS NOT NULL");
+    };
+    page_query(ranges, "initiating_event_id", limit, keys, OPERATION_ROWS)
+}
+
+/// The intents of `home` by their stored key, after one place and up to another.
+fn intent_page_query(
+    home: ShardId,
+    after: Option<(RunKey, String)>,
+    end: IntentKey,
+    limit: i64,
+) -> sqlx::QueryBuilder<sqlx::Postgres> {
+    let ranges = page_ranges(after, (end.source_run, end.storage_id()));
+    let keys = |query: &mut sqlx::QueryBuilder<sqlx::Postgres>| {
+        query
+            .push("SELECT source_run_key,intent_id FROM run_intent WHERE source_home=")
+            .push_bind(DsqlRunRepository::shard_id_to_uuid(home));
+    };
+    page_query(ranges, "intent_id", limit, keys, INTENT_ROWS)
+}
+
+const OPERATIONS: Scan<OperationKey, OperationRow> = Scan {
+    name: "outbound operations",
+    row: "run_operation row",
+    run_column: "source_run_key",
+    place: |row| {
+        Ok(OperationKey {
+            source_run: RunKey(row.try_get("source_run_key")?),
+            kind: operation_kind(row.try_get("kind")?)?,
+            initiating_event: row.try_get("initiating_event_id")?,
+        })
+    },
+    decode: decode_operation,
+};
+
+/// Its place is the stored key: an intent that can't be decoded has no [`IntentKey`].
+const INTENTS: Scan<(RunKey, String), IntentDescriptor> = Scan {
+    name: "close intents",
+    row: "run_intent row",
+    run_column: "source_run_key",
+    place: |row| {
+        Ok((
+            RunKey(row.try_get("source_run_key")?),
+            row.try_get("intent_id")?,
+        ))
+    },
+    decode: |row| decode_descriptor(&row),
+};
+
+/// A key after every intent of `run` that can be decoded, for the bound of a scan.
+fn after_intents_of(run: RunKey) -> IntentKey {
+    IntentKey {
+        source_run: run,
+        close_seq: TransitionSeq(u64::MAX),
+        kind: IntentKind::CloseBatch,
+        ordinal: u32::MAX,
     }
-    query
-        .push(" AND (source_run_key,initiating_event_id)<=(")
-        .push_bind(end.source_run.0)
-        .push(",")
-        .push_bind(end.initiating_event)
-        .push(") ORDER BY source_run_key,initiating_event_id LIMIT ")
-        .push_bind(limit);
-    query
 }
 
 impl DsqlRunRepository {
@@ -459,13 +608,9 @@ impl DsqlRunRepository {
                 rows: Vec::new(),
             });
         };
-        let rows = operation_page_query(home, kind, after, end, i64::try_from(limit)?)
-            .build()
-            .fetch_all(&mut *tx)
-            .await?
-            .into_iter()
-            .map(decode_operation)
-            .collect::<Result<_>>()?;
+        let query = |after, limit| operation_page_query(home, kind, after, end, limit);
+        let page = self.filled_page(&mut tx, &OPERATIONS, after, limit, query);
+        let rows = page.await?;
         tx.commit().await?;
         Ok(OutboundPage { through, rows })
     }
@@ -483,7 +628,14 @@ impl DsqlRunRepository {
         let through = match bound {
             ScanBound::Through(key) => Some(key),
             ScanBound::Capture => sqlx::query("SELECT source_run_key,intent_id,source_home,close_seq,kind,created_at FROM run_intent WHERE source_home=$1 ORDER BY source_run_key DESC,intent_id DESC LIMIT 1")
-                .bind(Self::shard_id_to_uuid(home)).fetch_optional(&mut *tx).await?.as_ref().map(decode_descriptor).transpose()?.map(|row| row.key),
+                .bind(Self::shard_id_to_uuid(home)).fetch_optional(&mut *tx).await?
+                .map(|last| {
+                    let (source_run, _) = (INTENTS.place)(&last)?;
+                    let last = self.readable_rows(&INTENTS, vec![last])?;
+                    // An intent that can't be decoded names no key. Its run may still have others.
+                    anyhow::Ok(last.first().map_or_else(|| after_intents_of(source_run), |row| row.key))
+                })
+                .transpose()?,
         };
         let Some(end) = through else {
             tx.commit().await?;
@@ -492,32 +644,10 @@ impl DsqlRunRepository {
                 rows: Vec::new(),
             });
         };
-        let mut query = sqlx::QueryBuilder::new(INTENT_SELECT);
-        query
-            .push(" WHERE source_home=")
-            .push_bind(Self::shard_id_to_uuid(home));
-        if let Some(after) = after {
-            query
-                .push(" AND (source_run_key,intent_id)>(")
-                .push_bind(after.source_run.0)
-                .push(",")
-                .push_bind(after.storage_id())
-                .push(")");
-        }
-        query
-            .push(" AND (source_run_key,intent_id)<=(")
-            .push_bind(end.source_run.0)
-            .push(",")
-            .push_bind(end.storage_id())
-            .push(") ORDER BY source_run_key,intent_id LIMIT ")
-            .push_bind(i64::try_from(limit)?);
-        let rows = query
-            .build()
-            .fetch_all(&mut *tx)
-            .await?
-            .iter()
-            .map(decode_descriptor)
-            .collect::<Result<_>>()?;
+        let after = after.map(|key| (key.source_run, key.storage_id()));
+        let query = |after, limit| intent_page_query(home, after, end, limit);
+        let page = self.filled_page(&mut tx, &INTENTS, after, limit, query);
+        let rows = page.await?;
         tx.commit().await?;
         Ok(OutboundPage { through, rows })
     }
@@ -543,14 +673,7 @@ impl DsqlRunRepository {
             return Err(lost.into());
         }
         if let Some(state) = read_source(&mut tx, run).await? {
-            anyhow::ensure!(
-                tokeira_types::execution_home_bundle(
-                    state.namespace_id.0.as_bytes(),
-                    state.workflow_id.0.as_bytes(),
-                    self.shard_count
-                ) == home,
-                "outbound repair home mismatch"
-            );
+            self.check_repaired_state(&state, home)?;
             // The source read doesn't bring back the derived-row record, so an
             // upsert forgets it whatever it says. Reconciliation upserts only
             // rows that differ from what the stored state wants, which a commit
@@ -578,7 +701,10 @@ impl DsqlRunRepository {
                 .map(|(kind, initiating_event)| {
                     Ok(OperationKey {
                         source_run: run,
-                        kind: operation_kind(kind)?,
+                        kind: operation_kind(kind).with_context(|| RunDecodeError {
+                            run_key: run,
+                            kind: OPERATIONS.row,
+                        })?,
                         initiating_event,
                     })
                 })

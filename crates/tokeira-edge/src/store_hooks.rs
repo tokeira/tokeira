@@ -177,15 +177,15 @@ impl<S: NamespaceCache + ?Sized> NamespaceCache for HookedControlPlane<S> {
             )
             .await
     }
-    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
+    async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
         let call = self.boundary.call(
             "NamespaceCache",
-            "remove_by_id",
+            "remove_unchanged",
             StoreAccess::Write(vec![WriteDomain::ControlPlane]),
-            vec![named("namespace-id", namespace_id.0.to_string())],
+            vec![named("namespace-id", namespace.namespace_id.0.to_string())],
         )?;
         self.boundary
-            .observe(call, self.inner.remove_by_id(namespace_id), applied)
+            .observe(call, self.inner.remove_unchanged(namespace), applied)
             .await
     }
     async fn remove(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
@@ -390,15 +390,15 @@ impl<S: NamespaceRepository + ?Sized> NamespaceRepository for HookedControlPlane
             )
             .await
     }
-    async fn delete_namespace(&self, id: NamespaceId) -> Result<bool> {
+    async fn delete_namespace(&self, record: &StoredNamespace) -> Result<bool> {
         let call = self.boundary.call(
             "NamespaceRepository",
             "delete_namespace",
             StoreAccess::Write(vec![WriteDomain::ControlPlane]),
-            vec![named("namespace-id", id.0.to_string())],
+            vec![named("namespace-id", record.namespace_id.0.to_string())],
         )?;
         self.boundary
-            .observe(call, self.inner.delete_namespace(id), applied)
+            .observe(call, self.inner.delete_namespace(record), applied)
             .await
     }
 }

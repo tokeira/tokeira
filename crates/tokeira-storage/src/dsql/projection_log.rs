@@ -580,7 +580,10 @@ mod tests {
                 },
             )
             .await?;
-            store.migration_runner().apply(&pool).await?;
+            store
+                .migration_runner()
+                .apply(&pool, DsqlPoolConfig::default().shard_count)
+                .await?;
             let log = store.projection_log().clone();
             // A partition no other suite writes, so the pages hold only these images.
             let partition_id = ((Uuid::new_v4().as_u128() as u32) & 0x3fff_ffff) | 0x4000_0000;

@@ -121,7 +121,7 @@ _For any_ sender, target and delivery history, the target SHALL record a signal 
 ### Storing the count (`crates/tokeira-storage/src/codec.rs`)
 
 - A new state-extension section, `SIGNAL_COUNT_SECTION`, tag 2, holds the count as a postcard `u64`, a layout frozen from its first release. The encoder writes it only when the count isn't zero, after the heartbeat section, so that tags stay in ascending order and a state with no signals encodes to the bytes it encodes to today (criterion 3.5). The decoder applies it; a second tag-2 section is a malformed extension, as a repeated tag is today.
-- A state stored before this change has no section, and its count reads zero (criterion 2.8). An older release reading a newer state ignores the section and drops it when it rewrites the run, after which the count restarts from zero. That is how a reader without the count already behaves, as the section rules require.
+- A state stored before this change has no section, and its count reads zero (criterion 2.8). No release without the count can rewrite such a run: the section came with 0.6.0, together with a new envelope version that the releases before it refuse.
 - Both stores encode a run's state with `encode_workflow_state`, and the in-memory store's snapshot carries each run's state extension, so neither store needs other changes. No table changes.
 
 ### Signal paths (`crates/tokeira-runtime`)

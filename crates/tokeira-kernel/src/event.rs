@@ -604,6 +604,8 @@ pub enum HistoryEventKind {
         workflow_task_completed_event_id: i64,
         operation_id: String,
         endpoint: String,
+        /// The endpoint's ID, or its name once more if nobody had looked it up, as
+        /// in each event that 0.9.1 wrote. Empty for the reserved endpoint.
         endpoint_id: String,
         service: String,
         operation: String,
@@ -1305,6 +1307,26 @@ impl HistoryEventKind {
                 workflow_execution_expiration_time,
                 ..
             } => *workflow_execution_expiration_time,
+            _ => None,
+        }
+    }
+
+    /// The run that a start event continues, always one of the same chain. A run's
+    /// state doesn't keep it. A run made by a reset has the start event of its base.
+    pub fn continued_run(&self) -> Option<RunId> {
+        match self {
+            Self::WorkflowExecutionStarted {
+                continued_execution_run_id,
+                ..
+            }
+            | Self::WorkflowExecutionStartedV2 {
+                continued_execution_run_id,
+                ..
+            }
+            | Self::WorkflowExecutionStartedV3 {
+                continued_execution_run_id,
+                ..
+            } => *continued_execution_run_id,
             _ => None,
         }
     }

@@ -68,7 +68,7 @@ async fn restart_delivers_a_committed_terminal_outcome_without_a_request() {
     drop(stack);
     assert!(weak.upgrade().is_none());
     let rebuilt = Stack::new(store, &clock, true);
-    rebuilt.rebuild.rebuild_once().await.unwrap();
+    rebuilt.rebuild().await;
     let view = commands::read(&rebuilt.handle(), &reference(key()))
         .await
         .unwrap();
@@ -93,13 +93,13 @@ async fn restart_rearms_retry_and_fires_only_at_its_deadline() {
     assert_eq!(deadline, 101 * SECOND);
     drop(stack);
     let rebuilt = Stack::new(store, &clock, true);
-    rebuilt.rebuild.rebuild_once().await.unwrap();
+    rebuilt.rebuild().await;
     assert_eq!(rebuilt.engine.armed_timer(&key()), Some(deadline));
     clock.set(deadline - 1);
-    assert_eq!(rebuilt.sweeper.sweep_once().await, 0);
+    assert_eq!(rebuilt.sweep().await, 0);
     assert!(rebuilt.queue.snapshot().is_empty());
     clock.set(deadline);
-    assert_eq!(rebuilt.sweeper.sweep_once().await, 1);
+    assert_eq!(rebuilt.sweep().await, 1);
     let queued = rebuilt.queue.snapshot();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].key.business_id, "resource/gen-2/try-2");
@@ -248,11 +248,11 @@ async fn delivery_case(failed: bool, crash: u8, deleted: bool, start_time: i64) 
         ));
     }
     if deleted {
-        store.delete_execution(&key()).await.unwrap();
+        store.delete_execution(&key(), None).await.unwrap();
     }
     drop(stack);
     let rebuilt = Stack::new(store.clone(), &clock, true);
-    rebuilt.rebuild.rebuild_once().await.unwrap();
+    rebuilt.rebuild().await;
     let state = rebuilt.activity_state(&task).await;
     let callback = &state.callbacks[0];
     if deleted && crash < 2 {
@@ -287,7 +287,7 @@ async fn delivery_case(failed: bool, crash: u8, deleted: bool, start_time: i64) 
         );
         assert_eq!(view.observed_generation, if failed { 1 } else { 2 });
         let before = rebuilt.engine.root_node(&key()).await.unwrap();
-        rebuilt.rebuild.rebuild_once().await.unwrap();
+        rebuilt.rebuild().await;
         assert_eq!(rebuilt.engine.root_node(&key()).await.unwrap(), before);
     }
     let activity_key = ExecutionKey::new(

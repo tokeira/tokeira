@@ -24,6 +24,9 @@ spec/
     30_bundle_lease.tla
     30_bundle_lease.cfg
     30_bundle_lease_for_update.cfg
+    31_one_way_lease.tla
+    31_one_way_lease.cfg
+    31_one_way_lease_next.cfg
     40_dispatch_handoff.tla
     40_dispatch_handoff.cfg
     40_dispatch_handoff_order.cfg
@@ -51,6 +54,7 @@ spec/
     52_connection_line_short.cfg
     negative/
       30_bundle_lease_*.cfg
+      31_one_way_lease_*.cfg
       40_dispatch_handoff_*.cfg
       41_dispatch_repair_restart_slices.cfg
       41_dispatch_repair_retained_retry.cfg
@@ -106,7 +110,7 @@ The protocol it checks:
 
 - `epoch` is a key column, through a unique index on `(shard_id, epoch)`;
 - every run commit, creation and deletion reads the lease row `FOR KEY SHARE` in its own transaction and checks owner and epoch;
-- only an acquisition or a release writes `epoch`, and renewal updates only the expiry, without `FOR UPDATE`;
+- only an acquisition or a release writes `epoch`. Renewal updates the real expiry and the address without `FOR UPDATE`;
 - an owner whose lease has expired by its own clock stops starting commits.
 
 It checks that no run write commits unless its node owns the lease at the epoch it checked (`NoStaleOwnerCommit`).
@@ -128,7 +132,7 @@ Safety never depends on the owner stopping; failover does.
 | `negative/30_bundle_lease_commit_for_update.cfg` | run writes that read the lease `FOR UPDATE` | `NoSpuriousAbort` fails |
 | `negative/30_bundle_lease_no_self_fence.cfg` | an owner that keeps committing after its lease expires | `LapsedLeaseResolves` fails |
 
-The first four negative controls are today's code, so the model also shows what has to change: the in-transaction read and the controller-mode check are plain reads, `shard_lease` is keyed on `shard_id` alone, and renewal reads `FOR UPDATE`.
+The address is outside the model. Like the real expiry it is outside the unique key, so renewing it cannot change the fence.
 
 The conflict rules the model takes from AWS's documentation are also checked on a real cluster, through Tokeira's own SQLx client, by `crates/tokeira-storage/tests/dsql_lease_fence.rs`.
 Each of its ten cases runs two transactions on one lease row in a fixed interleaving and checks which commit DSQL refuses.
@@ -145,6 +149,100 @@ Each of its ten cases runs two transactions on one lease row in a fixed interlea
 
 The `FOR UPDATE` cases are the live counterpart of `negative/30_bundle_lease_renew_for_update.cfg`, the lease keyed on `shard_id` of `negative/30_bundle_lease_epoch_not_key.cfg`, and the plain read of `negative/30_bundle_lease_plain_read.cfg`.
 The suite creates its own probe tables and needs no migrations; run it under the `dsql-live` profile ([docs/testing/dsql-live-suites.md](../docs/testing/dsql-live-suites.md)).
+
+### `tla/31_one_way_lease.tla`
+
+This models how a shard moves to a new release once and never back, while processes of 0.9.1 still run on the same store.
+0.9.1 can't read everything that the new release stores.
+So once a node of the new release has held a shard, no process of 0.9.1 may take the shard or write to its runs again.
+0.9.1 can't be changed, so the rows that it reads have to keep it out.
+
+The protocol it checks:
+
+- the new release writes a lease in a marked form: the expiry that 0.9.1 reads never passes, and the real one sits in a column of its own;
+- a release leaves an owner name that no process has, so 0.9.1 sees neither a free lease nor one of its own;
+- a lease is marked only once the ledger of migrations is complete, and from then on 0.9.1 refuses to start;
+- the step that completes the ledger also marks both ownership claims, so a process of 0.9.1 that checked the ledger earlier never gets one;
+- that step is refused while another process holds a claim, and for 5 minutes after a claim expired without a release;
+- a process that takes over such a claim doesn't release its own during those 5 minutes, but leaves it to expire if it stops, so the next process waits as well;
+- a renewal of a claim keeps the form that the row has when it is written.
+
+The mark on the lease isn't enough alone.
+A process of 0.9.1 without a controller releases every lease under the owner and epoch that it reads, and writes to runs without a fence.
+Only its claim keeps it out.
+
+It checks that no process of 0.9.1 changes a marked lease or claim (`NoOldChangeOfMark`), and that none of its writes lands on a run while the shard's lease is marked (`NoOldWriteAfterMove`).
+It checks that a mark means a complete ledger (`LedgerBeforeMark`), and that no process of 0.9.1 gets a claim once the ledger is complete (`NoOldStartAfterRecord`).
+And it checks that a marked lease that is free or has lapsed is taken in the end, while a process of the new release runs (`MovedShardIsServed`).
+
+The last property needs weak fairness for the new release's attempts to take the lease.
+For a process that runs alone it also needs its attempts at the claim, and time that passes for a claim that nobody renews.
+It asks nothing of 0.9.1.
+
+The model has one shard, its two claims and one process of each kind.
+Processes crash and start again without limit, and the number of epochs has no bound; the module says how that stays finite.
+Two processes of any one kind break none of the invariants either.
+Two processes of the new release that run alone want the same claim, though: if new ones keep starting for ever, and each takes the claim and ends before it serves, the shard can stay unserved.
+It takes the 5 minutes as given: that long after its claim expired, a process of 0.9.1 has no write left to land.
+DSQL's conflicts, which `30_bundle_lease.tla` covers, are outside the model, and so is what two processes of the new release do to each other.
+
+The upgrade after that begins with a release that writes the marked form itself, under a lower version.
+Its own statements then keep it from a shard that has moved: it takes a lease or a claim only at or below its version.
+`31_one_way_lease_next.cfg` checks the same rules for that pair.
+
+| Configuration | What it exercises | Expected |
+|---|---|---|
+| `31_one_way_lease.cfg` | the protocol above | pass |
+| `31_one_way_lease_next.cfg` | the upgrade after that, from a release that marks its own takes with a lower version | pass |
+| `negative/31_one_way_lease_release_clears_owner.cfg` | a release that clears the owner | `NoOldChangeOfMark` fails |
+| `negative/31_one_way_lease_expiry_passes.cfg` | a marked lease whose expiry 0.9.1 sees pass | `NoOldChangeOfMark` fails |
+| `negative/31_one_way_lease_mark_before_ledger.cfg` | a take that marks the lease before the ledger is complete | `LedgerBeforeMark` fails |
+| `negative/31_one_way_lease_claims_unmarked.cfg` | a complete ledger with the claims left unmarked | `NoOldStartAfterRecord` fails |
+| `negative/31_one_way_lease_beside_held_claim.cfg` | the ledger completed while another process holds its claim | `NoOldWriteAfterMove` fails |
+| `negative/31_one_way_lease_no_settling.cfg` | the ledger completed as soon as such a claim has expired | `NoOldWriteAfterMove` fails |
+| `negative/31_one_way_lease_early_release.cfg` | a claim taken over from an expired one and released before its 5 minutes are over | `NoOldWriteAfterMove` fails |
+| `negative/31_one_way_lease_old_form_renewal.cfg` | a claim's renewal that writes 0.9.1's form after the marks | `NoOldStartAfterRecord` fails |
+| `negative/31_one_way_lease_release_keeps_name.cfg` | a lease of 0.9.1 freed under its owner's name | `NoOldChangeOfMark` fails |
+| `negative/31_one_way_lease_next_takes_higher.cfg` | in the upgrade after that, the release before takes a free lease of a higher version | `NoOldChangeOfMark` fails |
+
+A broken rule can fail other properties too, so each negative lists only its target.
+
+The steps of 0.9.1 are its code at tag `v0.9.1`.
+For the new release, the table names the functions that take each step; the marked form is what the protocol adds to them.
+Code anchors below are in `crates/tokeira-storage/src/dsql/` and, where stated, in `crates/tokeira-engine/src/`.
+
+| Action | Code |
+|---|---|
+| `OldNodeStarts`, `OldAloneChecks` | engine `lib.rs`: `check_distributed_schema`, and `apply_embedded_schema` for an embedded engine |
+| `OldNodeTakes`, `OldNodeRefreshes`, `OldNodeRenews`, `OldNodeReleases` | `run_repository/leases.rs`: `INSERT_LEASE` and `TAKE_OVER_LEASE`, `REFRESH_LEASE`, `RENEW_LEASE`, `RELEASE_LEASE` |
+| `OldNodeWrites` | `run_repository/mod.rs`: `check_fence`, in the write's own transaction |
+| `OldAloneTakesClaim`, `OldAloneTakesExpiredClaim` | engine `lib.rs`: `take_node_claim`, and `acquire_embedded_ownership` for an embedded engine; `control_lease.rs`: `acquisition_outcome` |
+| `OldAloneSettles`, `ClaimSettles` | `control_lease.rs`: `EXPIRED_TAKEOVER_QUIESCENCE`; engine `node_claim.rs`: `after_attempt` |
+| `OldAloneRenewsClaim`, `OldAloneReleasesClaim` | `control_lease.rs`: `RENEW_CLAIM_SQL`, `RELEASE_CLAIM_SQL`; engine `node_claim.rs`: `Hold::stop` and `Hold::drained` |
+| `OldAloneReadsLease`, `OldAloneReleasesLease`, `OldAloneTakesLease` | engine `lib.rs`: `self_assign_dsql_shards`, and `self_assigned_shard_cleanup` when an embedded engine stops |
+| `NewNodeRecords`, `NewAloneRecords` | `migration/online.rs`: `record_prepared`; `control_lease/ownership.rs`: `decide_marks` |
+| `NewTakesLease`, `NewNodeRenewsLease`, `NewReleasesLease` | `run_repository/leases.rs`: `try_acquire_bundle`, `renew_bundle`, `relinquish_bundle` |
+| `NewAloneFreesLease` | engine `alone.rs` chooses the lease in `take`. Runtime `runtime/membership.rs` checks the version in `take_self_assigned_shard` before release. The model allows a release under another owner's name too, so its safety checks cover more releases than DSQL permits. It cannot establish when a fleet lease becomes available to a process running alone. |
+| `NewAloneTakesClaim`, `NewAloneTakesExpiredClaim`, `NewAloneSettles` | engine `lib.rs`: `take_node_claim`, `acquire_embedded_ownership`; `control_lease/ownership.rs`: `decide_take` and `TAKE` |
+| `NewAloneRenewsClaim`, `NewAloneReleasesClaim` | `control_lease/ownership.rs`: `RENEW` and `RELEASE`; engine `node_claim.rs`: `Hold::stop` and `Hold::drained` |
+| `Marking...` | the functions of the `New...` action with the same ending, in a release with a lower data version |
+
+TLC 1.8.0 and tla-rs 0.24.12 agree on every configuration.
+
+| Configuration | Both checkers |
+|---|---|
+| `31_one_way_lease.cfg` | Pass; 53,400 distinct states |
+| `31_one_way_lease_next.cfg` | Pass; 66,908 distinct states |
+| `negative/31_one_way_lease_release_clears_owner.cfg` | `NoOldChangeOfMark` fails |
+| `negative/31_one_way_lease_expiry_passes.cfg` | `NoOldChangeOfMark` fails |
+| `negative/31_one_way_lease_mark_before_ledger.cfg` | `LedgerBeforeMark` fails |
+| `negative/31_one_way_lease_claims_unmarked.cfg` | `NoOldStartAfterRecord` fails |
+| `negative/31_one_way_lease_beside_held_claim.cfg` | `NoOldWriteAfterMove` fails |
+| `negative/31_one_way_lease_no_settling.cfg` | `NoOldWriteAfterMove` fails |
+| `negative/31_one_way_lease_early_release.cfg` | `NoOldWriteAfterMove` fails |
+| `negative/31_one_way_lease_old_form_renewal.cfg` | `NoOldStartAfterRecord` fails |
+| `negative/31_one_way_lease_release_keeps_name.cfg` | `NoOldChangeOfMark` fails |
+| `negative/31_one_way_lease_next_takes_higher.cfg` | `NoOldChangeOfMark` fails |
 
 ### `tla/40_dispatch_handoff.tla`
 
@@ -208,7 +306,7 @@ It does not model competing durable owners or replace the deferred lease fence.
 | `Repair`, `NextWalk`, both row invariants | `recovery.rs::sweep_shard_inner` and `reconcile_workflow_dispatch_run`; `workflow_dispatch_generated_complete_repair` on both stores |
 | `Fault`, `Activate`, `EventuallyServing`, `NonServingStutters` | `serving_gate.rs`, acquisition cleanup and `runtime::repair_tests`; no partial acquisition serves |
 
-TLC 1.7.4 and tla-rs 0.21.2 agreed on 2026-10-08. Every positive configuration
+TLC 1.8.0 and tla-rs 0.24.12 agreed on 2026-12-22. Every positive configuration
 of both `40_dispatch_handoff` and `41_dispatch_repair` passed. Every negative
 configuration failed on its target. The existing stale-rows positive configuration
 still omits `RowsAreWanted`; its weaker result does not establish complete repair.
@@ -225,13 +323,13 @@ Run from `spec/tla`, with `TLC_JAR` pointing to the installed TLC jar. Substitut
 each module's positive and negative configuration for `CONFIG`:
 
 ```sh
-java -cp "$TLC_JAR" tlc2.TLC -workers 2 -metadir /tmp/tlc-dispatch -config CONFIG MODULE.tla
+java -cp "$TLC_JAR" tlc2.TLC -workers 2 -noGenerateSpecTE -metadir /tmp/tlc-dispatch -config CONFIG MODULE.tla
 tla MODULE.tla --config CONFIG --max-states 20000000 --max-depth 10000
 ```
 
-For TLC's liveness negatives, which report a generic temporal violation, the run
-also repeated each negative with only its target in `PROPERTIES`. All four target
-checks failed: bare limit, durable cursor and restart-every-slice on
+TLC 1.8.0 names the temporal property that fails. The run also repeated each
+liveness negative with only its target in `PROPERTIES`. All four target checks
+failed: bare limit, durable cursor and restart-every-slice on
 `EventuallyResolved`, and disabled sticky timeouts on `StickyConverts`.
 
 ### `tla/42_outbound_discovery.tla`
@@ -290,9 +388,8 @@ Code anchors below are in `crates/tokeira-runtime/src/outbound/` unless stated o
 | `FirstPickRotates` | `discovery_rotates_each_homes_starting_kind`, `backlogged_first_kind_cannot_starve_another_kind`: 32 homes, 128 first-kind rows and one cancellation, delivered within four home visits |
 | `EventuallyOffered` (not guaranteed) | Shared home admission in `driver.rs::run`; the starvation regression checks immediate completions, not all possible interleavings |
 
-TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
-Each liveness negative lists only its target in `PROPERTIES`, so TLC's generic
-temporal violation identifies that property.
+TLC 1.8.0 and tla-rs 0.24.12 agree on every configuration.
+Each liveness negative lists only its target in `PROPERTIES`, and TLC names it.
 
 | Configuration | Both checkers |
 |---|---|
@@ -370,7 +467,7 @@ Code anchors below are in `crates/tokeira-runtime/src/` unless stated otherwise.
 | `LaneLoad`, `LaneCommit`, `LaneConflict`, `TimeoutForObservedAttempt`, `TimeoutStillDue` | `ActivityTimeoutCheck::validate` on every image the lane loads; `final_timeout_rechecks_*` |
 | `RetryLoad`, `RetryCommit`, `RetryConflict`, `RetryWrongAttempt` | `runtime/activity.rs::commit_activity_retry`, which validates every load; `timeout_retry_rechecks_heartbeat_after_*` |
 
-TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
+TLC 1.8.0 and tla-rs 0.24.12 agree on every configuration.
 
 | Configuration | Both checkers |
 |---|---|
@@ -430,7 +527,7 @@ Code anchors below are in `crates/tokeira-storage/src/dsql/` unless stated other
 | `TurnsTaken` | `ledger/policy_tests.rs::nodes_waiting_at_one_priority_take_turns` (two to five nodes); `reservoir/fleet_tests.rs::nodes_asking_at_one_priority_take_turns` (10 and 100 nodes) |
 | `next_ask`, `aging` | Rules the ledger does not use |
 
-TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
+TLC 1.8.0 and tla-rs 0.24.12 agree on every configuration.
 
 | Configuration | Both checkers |
 |---|---|
@@ -480,7 +577,7 @@ Code anchors below are in `crates/tokeira-storage/src/dsql/ledger/`.
 | `RegisterCount`, `RegisterEntry` | `mod.rs::Shared::register`, `policy/count.rs::plan_register` |
 | `PlanSweep`, `Sweep`, `Leave` | `policy/count.rs::plan_sweeps` and `EntryUpdate::Remove`; `store.rs`, a transaction in both stores; `mod.rs::Shared::leave`; `store_tests.rs::a_lapse_sweep_releases_the_allocation_once_and_only_for_the_expiry_it_read` |
 
-TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
+TLC 1.8.0 and tla-rs 0.24.12 agree on every configuration.
 
 | Configuration | Both checkers |
 |---|---|
@@ -552,7 +649,7 @@ Code anchors below are in `crates/tokeira-storage/src/dsql/ledger/`.
 | `Crash`, `Quit`, `Return` | `mod.rs::Shared::admit`, which forgets a place older than the item's idle expiry |
 | `NoLiveSkip`, `TurnsTaken`, `EveryWaitEnds` | `policy_tests.rs::nodes_waiting_at_one_priority_take_turns`; `a_refusal_pauses_the_fleet_and_one_probe_ends_the_pause` for the probe's success; `a_front_waiting_on_a_spent_burst_asks_again_within_half_a_grace`, `a_step_that_only_a_booking_would_open_does_not_lapse_the_front` and `a_level_that_has_just_fallen_does_not_lapse_the_front` for the pace |
 
-TLC 1.7.4 and tla-rs 0.24.11 agree on every configuration.
+TLC 1.8.0 and tla-rs 0.24.12 agree on every configuration.
 
 | Configuration | Both checkers |
 |---|---|
@@ -682,18 +779,18 @@ java -cp /path/to/tla2tools.jar tla2sany.SANY 00_execution_contract.tla
 ### Checking the protocol models with TLC
 
 Run every configuration of a module. Those at the top level must pass, and each one under `negative/` must report a violation.
-`-metadir` keeps TLC's working files out of the tree.
+`-metadir` keeps TLC's working files out of the tree, and `-noGenerateSpecTE` stops it from writing a trace module beside the spec for each violation.
 
 ```bash
 cd spec/tla
-for module in 30_bundle_lease 40_dispatch_handoff 41_dispatch_repair 42_outbound_discovery 43_activity_timeouts; do
+for module in 30_bundle_lease 31_one_way_lease 40_dispatch_handoff 41_dispatch_repair 42_outbound_discovery 43_activity_timeouts; do
   for cfg in "$module"*.cfg negative/"$module"_*.cfg; do
-    java -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -metadir /tmp/tlc -config "$cfg" "$module.tla"
+    java -cp /path/to/tla2tools.jar tlc2.TLC -workers auto -noGenerateSpecTE -metadir /tmp/tlc -config "$cfg" "$module.tla"
   done
 done
 ```
 
-The slowest configurations, `40_dispatch_handoff.cfg` and `30_bundle_lease_for_update.cfg`, explore about 240,000 and 285,000 distinct states and take about a minute each.
+The slowest configurations, `40_dispatch_handoff.cfg` and `30_bundle_lease_for_update.cfg`, explore about 240,000 and 284,000 distinct states and take about a minute each.
 The largest, `43_activity_timeouts.cfg` and `43_activity_timeouts_schedule_to_start.cfg`, explore about 1.4 and 1.5 million distinct states and take about 20 seconds each; the others take seconds.
 
 ### Option C: tla-rs
@@ -703,15 +800,17 @@ It is useful for fast feedback and for its interactive explorer (`-i`).
 Treat TLC as the reference, and record a result only when both agree.
 
 ```bash
-cargo install tla-checker --version 0.24.11 --locked
+cargo install tla-checker --version 0.24.12 --locked
 cd spec/tla
 tla 40_dispatch_handoff.tla --config 40_dispatch_handoff.cfg --max-states 20000000 --max-depth 10000
 ```
 
-With 0.24.11, tla-rs and TLC 1.7.4 agree on every configuration of every module here: each positive configuration passes with the same number of distinct states, and each negative fails on its target.
+Run the install inside the repository, where the pinned Rust toolchain applies.
+
+With 0.24.12, tla-rs and TLC 1.8.0 agree on every configuration of every module here: each positive configuration passes with the same number of distinct states, and each negative fails on its target.
 
 Its default limits (1,000,000 states and depth 100) are smaller than models like this may need, so set them explicitly.
-It runs on one thread, so the largest configurations take several minutes.
+It runs on one thread, so the larger configurations take several minutes, and `52_connection_line.cfg` takes close to an hour.
 
 If the two checkers disagree, TLC is the reference.
 Write each action as a flat conjunction, one action per outcome, rather than branching with `CASE` or `IF` over primed assignments.
@@ -738,11 +837,12 @@ As Tokeira evolves, the intended spec sequence is:
 2. `10_history_authority.tla`
 3. `20_current_execution.tla`
 4. `30_bundle_lease.tla`, written.
-5. `40_dispatch_handoff.tla`, written. It replaces the planned `40_broker_reservations.tla`: claiming a task writes nothing, so there are no broker reservations to model.
-6. `41_dispatch_repair.tla`, written.
-7. `42_outbound_discovery.tla`, written.
-8. `43_activity_timeouts.tla`, written.
-9. `70_projection_prefix.tla`
+5. `31_one_way_lease.tla`, written.
+6. `40_dispatch_handoff.tla`, written. It replaces the planned `40_broker_reservations.tla`: claiming a task writes nothing, so there are no broker reservations to model.
+7. `41_dispatch_repair.tla`, written.
+8. `42_outbound_discovery.tla`, written.
+9. `43_activity_timeouts.tla`, written.
+10. `70_projection_prefix.tla`
 
 Each later spec should either:
 

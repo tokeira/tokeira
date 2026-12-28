@@ -1353,7 +1353,14 @@ async fn a_deleted_namespace_leaves_no_schedule_and_no_driver() {
         let (kept, deleted) = (entry.namespace_id, cluster.key.0);
         cluster.pass(1, &[]).await;
         let other = cluster.idle_node("other");
-        let done = other.schedules.delete_namespace(deleted).await;
+        // A process that stops begins none of it, and whoever goes on finds all of them.
+        let stopping = CancellationToken::new();
+        stopping.cancel();
+        let none = other.schedules.delete_namespace(deleted, &stopping).await;
+        assert_eq!(none.expect("nothing to do"), 0);
+        assert_eq!(cluster.front.count(deleted, None).await, Ok(121));
+        let stopping = CancellationToken::new();
+        let done = other.schedules.delete_namespace(deleted, &stopping).await;
         done.expect("delete the namespace");
         assert_eq!(cluster.front.count(deleted, None).await, Ok(0));
         assert_eq!(cluster.front.count(kept, None).await, Ok(1));

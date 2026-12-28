@@ -20,9 +20,15 @@ use crate::{
     VisibilityStore,
 };
 
+/// An image whose memo has this much data, and metadata that isn't text, so that
+/// the stored memo ends with the exact bytes of it.
 fn image(live: &Live, run: RunKey, seq: u64, len: usize) -> ProjectionRecord {
     let mut image = live.image(run, seq, Vec::new());
-    image.context.memo = Memo([("large".to_owned(), Payload::new(noise(len, seq)))].into());
+    let mut large = Payload::new(noise(len, seq));
+    large
+        .metadata
+        .insert("binary".to_owned(), vec![0xff, 0xfe, seq.to_le_bytes()[0]]);
+    image.context.memo = Memo([("large".to_owned(), large)].into());
     image
 }
 
@@ -45,7 +51,7 @@ async fn exact(live: &Live, image: &ProjectionRecord) -> Result<()> {
     .bind(image.run_key.0)
     .fetch_all(&live.pool)
     .await?;
-    let expected = codec::encode(&image.context.memo)?;
+    let expected = codec::encode_memo(&image.context.memo)?;
     ensure!(
         (count.is_none() && rest.is_empty()) == (expected.len() <= PART_BYTES),
         "whole memos have no count or parts"

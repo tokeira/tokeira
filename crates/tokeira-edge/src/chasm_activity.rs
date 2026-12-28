@@ -53,14 +53,16 @@ use tokeira_proto::{
 use tokeira_runtime::{
     StartLimit, StartRefusedForLoad,
     admission::StartCall,
-    chasm::{ChasmEngine, Engine, PollOutcome, PollRequest, TimeoutEvaluator, TypedEngine},
+    chasm::{CallbackSender, ChasmEngine, Engine, PollRequest, TimeoutEvaluator, TypedEngine},
     nexus::NexusNamespaceResolver,
 };
+use tokeira_storage::{SharedForms, SharedFormsHandle, UpgradeNotFinished};
 use tokeira_types::{ArchetypeId, NamespaceId};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     chasm_executors::ActivityDispatchExecutor,
-    errors::{EdgeError, EdgeResult},
+    errors::{CONFLICTS_EXHAUSTED, EdgeError, EdgeResult},
 };
 
 /// A standalone activity's run ID, as v1.32.0's history reads it before it
@@ -759,6 +761,9 @@ impl ActivityDispatchQueue {
     }
 }
 
+/// How many executions the deletion of a namespace lists at a time.
+pub(crate) const DELETION_PAGE: usize = 100;
+
 /// The standalone-activity bridge over a CHASM engine.
 pub struct ActivityBridge {
     engine: Arc<ChasmEngine>,
@@ -766,11 +771,15 @@ pub struct ActivityBridge {
     max_id_length: usize,
     archetype_id: u32,
     dispatch_executor: Option<Arc<ActivityDispatchExecutor>>,
+    callback_sender: Option<CallbackSender>,
     namespace_resolver: Option<Arc<dyn NexusNamespaceResolver>>,
     /// Start admission that follows load, asked by a client's
     /// `StartActivityExecution` that is about to create an execution. `None`
     /// when `emergency.start_admission` is `off`.
     start_limit: Option<Arc<StartLimit>>,
+    /// Nodes of both releases work on every activity until an upgrade is
+    /// finished, so a start asks what it may store.
+    shared_forms: SharedFormsHandle,
 }
 
 impl std::fmt::Debug for ActivityBridge {
@@ -796,9 +805,19 @@ impl ActivityBridge {
             max_id_length,
             archetype_id,
             dispatch_executor: None,
+            callback_sender: None,
             namespace_resolver: None,
             start_limit: None,
+            shared_forms: SharedFormsHandle::new(SharedForms::Current),
         }
+    }
+
+    /// Follow the process's answer about an upgrade. Without it the bridge
+    /// takes the store for one that no earlier release shares, so a node that
+    /// serves a durable store always gives its own.
+    pub fn with_shared_forms(mut self, shared_forms: SharedFormsHandle) -> Self {
+        self.shared_forms = shared_forms;
+        self
     }
 
     /// Share the workflow scanner's live namespace lookup so a rename also
@@ -830,6 +849,13 @@ impl ActivityBridge {
         self
     }
 
+    /// Attach the sender that this engine's callbacks are handed to. A deletion lets
+    /// it read the activity first.
+    pub fn with_callback_sender(mut self, sender: CallbackSender) -> Self {
+        self.callback_sender = Some(sender);
+        self
+    }
+
     /// Whether the v1.32.0 completion callback wire surface is exposed.
     pub fn callbacks_enabled(&self) -> bool {
         self.config.enable_callbacks
@@ -847,15 +873,15 @@ impl ActivityBridge {
         self.max_id_length
     }
 
-    /// Server-side describe/poll long-poll timeout (`activity.longPollTimeout`,
-    /// default 20s @ v1.31.0). The wait returns an empty response when it elapses.
+    /// The longest that a call waits for an activity's outcome or next state before it
+    /// answers empty ([`ActivityConfig::long_poll_timeout`]). The only place that says
+    /// so: the engine's own wait has no end.
     pub fn long_poll_timeout(&self) -> std::time::Duration {
         activity_long_poll_timeout(self.config.long_poll_timeout)
     }
 
-    /// Slack subtracted from the caller's deadline so an empty long-poll response
-    /// is sent before the caller times out (`activity.longPollBuffer`, default 1s
-    /// @ v1.31.0).
+    /// How long before the caller's deadline such a call answers empty
+    /// ([`ActivityConfig::long_poll_buffer`]).
     pub fn long_poll_buffer(&self) -> std::time::Duration {
         activity_long_poll_buffer(self.config.long_poll_buffer)
     }
@@ -913,6 +939,7 @@ impl ActivityBridge {
             &self.config,
             self.max_id_length,
             self.start_limit.as_deref(),
+            self.shared_forms.get(),
             req,
         )
         .await
@@ -937,58 +964,38 @@ impl ActivityBridge {
         Ok(description)
     }
 
-    /// Monotonic long-poll: resolve when the activity's VT advances past `since`,
-    /// else `None` on deadline (Requirement 11.8, 6.5).
+    /// Monotonic long-poll: resolve when the activity's VT advances past `since`
+    /// (Requirement 11.8, 6.5). The caller ends the wait by dropping it.
     pub async fn poll(
         &self,
         key: ExecutionKey,
         since: VersionedTransition,
-    ) -> EdgeResult<Option<ActivityDescription>> {
+    ) -> EdgeResult<ActivityDescription> {
         self.ensure_enabled()?;
-        match self
+        let read = self
             .engine
             .poll_component(PollRequest {
                 key: key.clone(),
                 since,
             })
             .await
-            .map_err(|error| map_activity_not_found(error, &key))?
-        {
-            PollOutcome::Advanced(read) => {
-                let description =
-                    description_from(read.data, read.execution_vt, read.state_size_bytes)?;
-                if description.status.is_terminal() {
-                    self.forget_dispatch(&key);
-                }
-                Ok(Some(description))
-            }
-            PollOutcome::Empty => Ok(None),
+            .map_err(|error| map_activity_not_found(error, &key))?;
+        let description = description_from(read.data, read.execution_vt, read.state_size_bytes)?;
+        if description.status.is_terminal() {
+            self.forget_dispatch(&key);
         }
+        Ok(description)
     }
 
-    /// Long-poll for the terminal outcome (`PollActivityExecution`, which
-    /// "long-polls for activity outcome" — `chasm/lib/activity/frontend.go @
-    /// v1.31.0`). Blocks across VT advances until the activity reaches a terminal
-    /// status, then returns its description. If the long-poll budget elapses before
-    /// a terminal status is reached, returns the current (non-terminal) description
-    /// so the caller re-polls — mirroring the workflow long-poll "empty then
-    /// resubmit" contract.
+    /// Resolve once the activity has closed, whatever else happens to it before
+    /// (`PollActivityExecution`, `chasm/lib/activity/handler.go:275-285 @ v1.32.0`).
+    /// The caller ends the wait by dropping it.
     pub async fn poll_outcome(&self, key: ExecutionKey) -> EdgeResult<ActivityDescription> {
-        self.ensure_enabled()?;
-        loop {
-            let current = self.describe(key.clone()).await?;
-            if current.status.is_terminal() {
-                return Ok(current);
-            }
-            match self.poll(key.clone(), current.execution_vt).await? {
-                // Advanced to a terminal status: done.
-                Some(advanced) if advanced.status.is_terminal() => return Ok(advanced),
-                // Advanced but still running (e.g. Scheduled → Started): keep waiting.
-                Some(_) => continue,
-                // Budget elapsed without a terminal status; let the caller re-poll.
-                None => return Ok(current),
-            }
+        let mut seen = self.describe(key.clone()).await?;
+        while !seen.status.is_terminal() {
+            seen = self.poll(key.clone(), seen.execution_vt).await?;
         }
+        Ok(seen)
     }
 
     /// Request cancellation of an activity (Requirement 11.8), deciding as
@@ -1133,20 +1140,15 @@ impl ActivityBridge {
             .map(|current| current.run_id))
     }
 
-    /// Delete an activity execution's node subtree (Requirement 11.8). A missing
-    /// activity is `NotFound`. An open one is terminated first, so whoever waits for
-    /// it gets its outcome or `NotFound` (`chasm/lib/activity/handler.go:296-317`,
+    /// Delete an activity execution, its visibility record first. A missing activity
+    /// is `NotFound`. An open one is terminated before that, so whoever waits for it
+    /// gets its outcome or `NotFound` (`chasm/lib/activity/handler.go:296-317`,
     /// `service/history/chasm_engine.go:583-611 @ v1.32.0`).
     ///
     /// v1.32.0 commits the termination together with a task that deletes later.
     /// Here they are two commits. If the second one fails, so does the call, and its
     /// repeat finds a closed activity and deletes it.
     pub async fn delete(&self, key: ExecutionKey) -> EdgeResult<()> {
-        // The commit also makes the first attempt at each completion callback before
-        // it returns. A callback that would need a second attempt is lost with the
-        // activity, as it is when v1.32.0's delete task runs before the retry. A
-        // repeated delete doesn't wait for the first one's attempts, so a callback
-        // that was never tried can go with the activity too.
         let terminated = self
             .client_command(&key, |activity, ctx| {
                 let state = activity
@@ -1174,12 +1176,87 @@ impl ActivityBridge {
             // gets `NotFound` at once, as it does when v1.32.0's delete task wins.
             tokio::task::yield_now().await;
         }
+        // In v1.32.0 the task that deletes and those that send the callbacks run side by
+        // side. A callback that has read the activity goes out once, and its result is
+        // kept nowhere. One that comes too late, or is due again later, is lost
+        // (chasm/lib/callback/tasks.go:118-150,
+        // service/history/transfer_queue_task_executor_base.go:213-289 @ v1.32.0). It is
+        // the same here, but a callback that can go out at once gets the time to read:
+        // a Nexus operation whose callback is lost waits until its own timeout.
+        if let Some(callbacks) = &self.callback_sender {
+            callbacks.taken_up(&key).await;
+        }
         self.engine
             .delete_execution(&key)
             .await
             .map_err(map_chasm_err)?;
         self.forget_dispatch(&key);
         Ok(())
+    }
+
+    /// Delete the executions of a namespace that is being deleted, open and closed and
+    /// of every archetype, and say how many this pass has deleted. The switch for
+    /// standalone activities doesn't matter: one from before it was turned off goes too.
+    ///
+    /// Each execution goes at once. An open one isn't terminated first, and nothing
+    /// waits for a callback: one that hasn't been sent is lost with its execution. It is
+    /// the same in v1.32.0, which removes what it has stored of the execution and starts
+    /// no task (`service/worker/deletenamespace/deleteexecutions/activities.go:189-215`,
+    /// `service/history/api/forcedeleteworkflowexecution/api.go`,
+    /// `common/dynamicconfig/constants.go:1175 @ v1.32.0`).
+    ///
+    /// One that can't be deleted doesn't keep the others, but the pass then fails, so
+    /// the namespace stays until it is gone. Once `stopping` is cancelled no further one
+    /// is begun, and the answer comes early.
+    pub async fn delete_namespace(
+        &self,
+        namespace_id: NamespaceId,
+        stopping: &CancellationToken,
+    ) -> anyhow::Result<usize> {
+        let namespace_id = namespace_id.0.to_string();
+        let (mut deleted, mut failure) = (0, None);
+        let mut after: Option<ExecutionKey> = None;
+        loop {
+            let listing =
+                self.engine
+                    .namespace_executions(&namespace_id, after.as_ref(), DELETION_PAGE);
+            let Some(page) = stopping.run_until_cancelled(listing).await else {
+                return Ok(deleted);
+            };
+            let page = page?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.clone());
+            for key in &page {
+                // Only between two executions: a write that was cut off could still
+                // commit after this node has given up its claim on the store.
+                if stopping.is_cancelled() {
+                    return Ok(deleted);
+                }
+                match self.engine.delete_execution(key).await {
+                    Ok(()) => {
+                        self.forget_dispatch(key);
+                        deleted += 1;
+                    }
+                    Err(error) => {
+                        // The caller only knows the namespace.
+                        tracing::warn!(
+                            %error,
+                            namespace_id,
+                            business_id = %key.business_id,
+                            run_id = %key.run_id,
+                            "an execution could not be deleted, and its namespace stays until it is"
+                        );
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error.into()),
+            None => Ok(deleted),
+        }
     }
 
     /// Worker-facing: record that a worker started the activity attempt. Used by
@@ -1351,9 +1428,7 @@ impl ActivityBridge {
                 Ok(state) => state,
                 Err(error) => {
                     queue.retry_pickup(task_queue, entry);
-                    return Err(EdgeError::Internal(format!(
-                        "decode activity state: {error}"
-                    )));
+                    return Err(EdgeError::history_data_loss(&error));
                 }
             };
             // Only dispatch the exact attempt the task was scheduled for, and only
@@ -1925,7 +2000,7 @@ impl ActivityBridge {
             Ok(snapshot) => match snapshot.data {
                 Some(bytes) => {
                     let state = ActivityState::decode(bytes.as_slice())
-                        .map_err(|e| EdgeError::Internal(format!("decode activity state: {e}")))?;
+                        .map_err(|e| EdgeError::history_data_loss(&e))?;
                     if state.status().is_terminal() {
                         self.forget_dispatch(key);
                     }
@@ -2023,9 +2098,14 @@ impl ActivityBridge {
     }
 }
 
-/// Return the normalized standalone-activity retry policy that v1.31.0 persists and
-/// exposes through Describe. Tokeira uses the release defaults as constants rather
-/// than dynamic configuration (`chasm/lib/activity/frontend.go:362-419 @ v1.31.0`).
+/// The retry policy of an activity that a component starts, with its gaps filled. For no
+/// policy it is the default one, which Describe also shows for an execution without one.
+/// Tokeira uses the release defaults as constants rather than dynamic configuration
+/// (`common/retrypolicy/retry_policy.go:74-100 @ v1.32.0`).
+///
+/// Nothing checks such a policy. So the default maximum saturates here. A client's start
+/// lets the product wrap and then refuses a negative one, and unchecked that one would
+/// retry at once, without end (`crate::grpc::translate::standalone_activity_options`).
 pub(crate) fn defaulted_retry_policy(
     policy: Option<&tokeira_proto::common::RetryPolicy>,
 ) -> tokeira_proto::common::RetryPolicy {
@@ -2096,6 +2176,7 @@ pub(crate) async fn start_activity(
     config: &ActivityConfig,
     max_id_length: usize,
     start_limit: Option<&StartLimit>,
+    shared_forms: SharedForms,
     req: StartActivity,
 ) -> EdgeResult<StartActivityOutcome> {
     let normalized = validate_and_normalize(&ActivityRequest {
@@ -2112,6 +2193,16 @@ pub(crate) async fn start_activity(
         max_id_length,
     })
     .map_err(map_chasm_err)?;
+    // 0.9.1 waits for the delay, but counts the schedule-to-close timeout from
+    // the request (`crates/tokeira-chasm-activity/src/timeouts.rs @ v0.9.1`).
+    // On a node of 0.9.1, and on every node once one has written the activity
+    // back without its delay, the timeout is short by the delay. One that isn't
+    // longer than the delay is over before the activity could start. Checked
+    // here, next to the write, so that no start misses it.
+    if shared_forms == SharedForms::Previous && req.start_delay_nanos.is_some_and(|delay| delay > 0)
+    {
+        return Err(UpgradeNotFinished.into());
+    }
 
     let key = ExecutionKey::new(
         req.namespace_id.clone(),
@@ -2250,8 +2341,8 @@ fn description_from(
 ) -> EdgeResult<ActivityDescription> {
     let bytes =
         data.ok_or_else(|| EdgeError::NotFound("activity execution not found".to_owned()))?;
-    let state = ActivityState::decode(bytes.as_slice())
-        .map_err(|e| EdgeError::Internal(format!("decode activity state: {e}")))?;
+    let state =
+        ActivityState::decode(bytes.as_slice()).map_err(|e| EdgeError::history_data_loss(&e))?;
     Ok(ActivityDescription {
         state_size_bytes,
         total_heartbeat_count: state.total_heartbeat_count,
@@ -2376,12 +2467,20 @@ fn map_chasm_err(error: ChasmError) -> EdgeError {
         ChasmError::StaleReference => {
             EdgeError::FailedPrecondition("stale activity reference".to_owned())
         }
-        ChasmError::RetriesExhausted { attempts } => EdgeError::Internal(format!(
-            "activity transition retries exhausted after {attempts} conflicts"
-        )),
+        // v1.32.0 answers a failed write condition with UNAVAILABLE
+        // (service/history/chasm_engine.go:1314-1325 @ v1.32.0).
+        ChasmError::RetriesExhausted { .. } | ChasmError::StoreConflict(_) => {
+            tracing::warn!(%error, "a standalone activity's call met a conflict in all of its tries");
+            EdgeError::ServiceUnavailable(CONFLICTS_EXHAUSTED.to_owned())
+        }
+        // The engine classifies decode failures before erasing their types.
+        // Other internal failures can name a run too and must stay masked.
+        ChasmError::Internal(message) => {
+            crate::workflow_service::masked_internal_error(&message, "standalone activity")
+        }
+        ChasmError::Unavailable(message) => EdgeError::ServiceUnavailable(message),
         ChasmError::StoreUnavailable(message) => EdgeError::StoreUnavailable(message),
         ChasmError::StoreAtCapacity => EdgeError::PersistenceLimitExceeded,
-        ChasmError::Internal(message) => EdgeError::Internal(message),
         // `ChasmError` is `#[non_exhaustive]`; surface any future variant safely.
         other => EdgeError::Internal(format!("unexpected chasm error: {other}")),
     }
@@ -2496,6 +2595,27 @@ mod tests {
     use tokeira_chasm::{Library, Registry};
 
     #[test]
+    fn a_damaged_activity_fails_the_call_without_naming_the_run() {
+        let error = description_from(Some(vec![0xff]), VersionedTransition::default(), 1)
+            .expect_err("truncated activity");
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "internal history service error");
+    }
+
+    #[test]
+    fn a_transition_that_lost_every_try_is_unavailable() {
+        for error in [
+            ChasmError::RetriesExhausted { attempts: 16 },
+            ChasmError::StoreConflict("load execution: run-7".to_owned()),
+        ] {
+            let status = tonic::Status::from(map_chasm_err(error));
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(status.message(), CONFLICTS_EXHAUSTED);
+        }
+    }
+
+    #[test]
     fn dispatch_queue_dedupes_until_forget_and_preserves_failed_pickups() {
         let queue = ActivityDispatchQueue::new();
         let entry = DispatchEntry {
@@ -2527,8 +2647,13 @@ mod tests {
     }
 
     use tokeira_chasm_activity::ActivityLibrary;
+    use tokeira_projection::{
+        CountActivityExecutionsRequest, InMemoryVisibilityStore, ListActivityExecutionsRequest,
+        VisibilityApi, VisibilityQueryService, VisibilitySink as ProjStoreSink,
+    };
     use tokeira_runtime::chasm::{
         ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink, DispatchMultiplexer,
+        ProjectionVisibilitySink,
     };
     use tokeira_storage::{
         ChasmNodeRepository, InMemoryChasmNodeStore,
@@ -2584,7 +2709,6 @@ mod tests {
                 bridge.poll(key, reference.execution_versioned_transition),
             )
             .await
-            .unwrap()
             .unwrap()
             .unwrap();
             assert_eq!(result.status, ActivityStatus::TimedOut);
@@ -2918,7 +3042,10 @@ mod tests {
                 assert!(answer.expect("the call holds its place").started, "{lost}");
             } else {
                 let error = answer.expect_err("the last attempt is lost too");
-                assert!(matches!(error, EdgeError::Internal(_)), "got {error:?}");
+                assert!(
+                    matches!(error, EdgeError::ServiceUnavailable(_)),
+                    "got {error:?}"
+                );
             }
             let next = start("act-next").await.expect_err("no place is left");
             assert!(
@@ -3055,7 +3182,7 @@ mod tests {
         assert!(!bridge.is_enabled());
         assert_eq!(
             bridge.long_poll_timeout(),
-            std::time::Duration::from_secs(20)
+            std::time::Duration::from_secs(29)
         );
         assert_eq!(bridge.long_poll_buffer(), std::time::Duration::from_secs(1));
 
@@ -3105,20 +3232,12 @@ mod tests {
         assert_eq!(described.attempt, 1);
     }
 
-    #[tokio::test]
-    async fn start_indexes_activity_for_count_by_activity_id() {
-        // Repro for TestCountActivityExecutions/CountByActivityId: a started activity
-        // must be queryable by `ActivityId = '<id>'` (the chasm business-id alias,
-        // `WithBusinessIDAlias("ActivityId")`, `chasm/lib/activity/library.go:66 @
-        // v1.31.0`). Wires the engine's post-commit ProjectionVisibilitySink to the
-        // same Arc-shared InMemoryVisibilityStore a VisibilityQueryService reads,
-        // mirroring the tokeirad bootstrap (apps/tokeirad/src/lib.rs).
-        use tokeira_projection::{
-            CountActivityExecutionsRequest, InMemoryVisibilityStore, VisibilityApi,
-            VisibilityQueryService, VisibilitySink as ProjStoreSink,
-        };
-        use tokeira_runtime::chasm::ProjectionVisibilitySink;
-
+    /// A bridge whose engine publishes to the store that the returned query service
+    /// reads, as in the tokeirad bootstrap (apps/tokeirad/src/lib.rs).
+    fn listed_bridge() -> (
+        ActivityBridge,
+        VisibilityQueryService<InMemoryVisibilityStore>,
+    ) {
         let store = InMemoryVisibilityStore::default();
         let chasm_sink = Arc::new(ProjectionVisibilitySink::new(
             Arc::new(ProjStoreSink::new(store.clone())),
@@ -3141,14 +3260,76 @@ mod tests {
             },
             1000,
         );
+        (bridge, VisibilityQueryService::new(store))
+    }
 
+    // DeleteActivityExecution removes the visibility record too, whether the activity
+    // is running or closed (service/history/visibility_queue_task_executor.go:319 @
+    // v1.32.0).
+    #[tokio::test]
+    async fn a_deleted_activity_leaves_lists_and_counts() {
+        let (bridge, query) = listed_bridge();
+        let namespace = uuid::Uuid::new_v4().to_string();
+        let mut keys = Vec::new();
+        for id in ["running", "closed", "kept"] {
+            let start = start_with(&namespace, id, id, BusinessIdPolicy::default());
+            keys.push(key_of(&start));
+            bridge.start(start).await.expect("start");
+        }
+        let worker = || "worker-1".to_owned();
+        let closed = &keys[1];
+        bridge
+            .record_started(closed.clone(), SEC, worker())
+            .await
+            .expect("started");
+        bridge
+            .record_completed(closed.clone(), Vec::new(), worker())
+            .await
+            .expect("completed");
+
+        let shown = async || {
+            let list = ListActivityExecutionsRequest {
+                namespace: namespace.clone(),
+                query: None,
+                page_size: 10,
+                next_page_token: None,
+            };
+            let count = CountActivityExecutionsRequest {
+                namespace: namespace.clone(),
+                query: None,
+            };
+            let archetype = bridge.archetype_id();
+            let list = query.list_activities(archetype, list).await.expect("list");
+            let count = query
+                .count_activities(archetype, count)
+                .await
+                .expect("count");
+            (list.executions.len(), count.total_count)
+        };
+        assert_eq!(shown().await, (3, 3));
+        bridge.delete(keys[0].clone()).await.expect("delete");
+        assert_eq!(shown().await, (2, 2));
+        bridge.delete(keys[1].clone()).await.expect("delete");
+        assert_eq!(shown().await, (1, 1));
+        assert!(matches!(
+            bridge.delete(keys[1].clone()).await,
+            Err(EdgeError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn start_indexes_activity_for_count_by_activity_id() {
+        // Repro for TestCountActivityExecutions/CountByActivityId: a started activity
+        // must be queryable by `ActivityId = '<id>'` (the chasm business-id alias,
+        // `WithBusinessIDAlias("ActivityId")`, `chasm/lib/activity/library.go:66 @
+        // v1.31.0`).
+        let (bridge, query) = listed_bridge();
         let namespace_id = uuid::Uuid::new_v4().to_string();
         let mut req = start_request();
         req.namespace_id = namespace_id.clone();
         req.activity_id = "count-act".to_owned();
         bridge.start(req).await.expect("start");
 
-        let query = VisibilityQueryService::new(store.clone());
         let resp = query
             .count_activities(
                 bridge.archetype_id(),
@@ -3358,8 +3539,7 @@ mod tests {
             .await
             .expect("started");
         let polled = bridge.poll(key.clone(), since).await.expect("poll");
-        assert!(polled.is_some());
-        assert_eq!(polled.unwrap().status, ActivityStatus::Started);
+        assert_eq!(polled.status, ActivityStatus::Started);
 
         bridge.delete(key.clone()).await.expect("delete");
         // Describe and a repeat delete on the now-missing activity both surface the

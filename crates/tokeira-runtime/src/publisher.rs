@@ -6,15 +6,15 @@
 //! operation scheduling.
 
 #[cfg(any(test, feature = "test-support"))]
-use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
+use tokeira_storage::test_hooks::{Hint, HintGate, Rediscovery, ResourceKey};
 
 use tokeira_kernel::deadline_after;
 
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::BTreeMap,
     future::Future,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, Mutex, RwLock, Weak},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -42,6 +42,7 @@ use tokeira_proto::{
 };
 use tokeira_storage::{
     CommitResult, DispatchableActivityTask, DispatchableWorkflowTask, RunRepository,
+    codec::holds_binary_metadata,
 };
 use tokeira_types::{NamespaceId, Payload, Payloads, QueueKey, RunKey, ShardId, TaskQueueName};
 use tokio_util::sync::CancellationToken;
@@ -56,13 +57,15 @@ use crate::{
     metrics as runtime_metrics,
     nexus::{
         CompletionCallbackScannerConfig, CompletionCallbackTrackingEntry,
-        CompletionCallbackTrackingState, CompletionDeliveryOutcome, NEXUS_OPERATION_TOKEN_HEADER,
-        NexusCompletion, NexusCompletionClient, NexusCompletionFailureBody,
-        NexusCompletionRuntimeConfig, NexusEndpointRegistry, NexusHttpClient, NexusHttpFailureBody,
-        NexusNamespaceResolver, NexusTaskBroker, NexusTimeoutEntry, NexusTimeoutTrackingState,
-        SYSTEM_CALLBACK_URL, TEMPORAL_CALLBACK_TOKEN_HEADER, nexus_backoff_at,
-        nexus_completion_backoff,
+        CompletionCallbackTrackingState, CompletionContext, CompletionDeliveryOutcome,
+        NEXUS_OPERATION_TOKEN_HEADER, NexusCompletion, NexusCompletionClient,
+        NexusCompletionRuntimeConfig, NexusCompletionToken, NexusEndpointRegistry, NexusHttpClient,
+        NexusHttpFailureBody, NexusNamespaceResolver, NexusTaskBroker, NexusTimeoutEntry,
+        NexusTimeoutTrackingState, SYSTEM_CALLBACK_URL, TEMPORAL_CALLBACK_TOKEN_HEADER,
+        nexus_backoff_at, nexus_completion_backoff,
     },
+    nexus_http::{completion_failure_body, only_this_release_takes},
+    outbound::{announced::Announced, delivery::UpgradeWait, driver::Work},
     poller_scaling::TaskSource,
     runtime::DirectQueries,
     scanner::pick_lane_for_run_key,
@@ -83,25 +86,8 @@ pub async fn invoke_nexus_callback(
     client: &dyn NexusCompletionClient,
     config: &NexusCompletionRuntimeConfig,
     url: &str,
-    header: &HashMap<String, String>,
     completion: NexusCompletion,
-    links: &[Link],
-) -> Result<CompletionDeliveryOutcome> {
-    invoke_nexus_callback_with_start_time(client, config, url, header, completion, links, None)
-        .await
-}
-
-/// Carry the workflow start or activity schedule time so a completion
-/// delivered before the start reply can date the caller's start event
-/// (common/nexus/nexusrpc/completion.go:166-177 @ v1.32.0).
-pub async fn invoke_nexus_callback_with_start_time(
-    client: &dyn NexusCompletionClient,
-    config: &NexusCompletionRuntimeConfig,
-    url: &str,
-    header: &HashMap<String, String>,
-    completion: NexusCompletion,
-    links: &[Link],
-    start_time: Option<OffsetDateTime>,
+    context: &CompletionContext<'_>,
 ) -> Result<CompletionDeliveryOutcome> {
     // Look the token header up case-INSENSITIVELY. HTTP header names are
     // case-insensitive, and the inbound `StartWorkflowExecution` path lowercases
@@ -112,30 +98,20 @@ pub async fn invoke_nexus_callback_with_start_time(
     // const. A case-sensitive `get` would miss the lowercased form and fire with an
     // empty token, which the inbound listener then rejects (400) — silently breaking
     // the loopback.
-    // Preserve the workflow BTreeMap's lexical tie-break if differently cased
-    // duplicate keys reach this helper through a HashMap.
-    let token = header
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(TEMPORAL_CALLBACK_TOKEN_HEADER))
-        .min_by_key(|(key, _)| *key)
-        .map(|(_, value)| value.clone())
-        .unwrap_or_default();
+    let header = |name: &str| {
+        let mut header = context.header.iter();
+        header
+            .find(|(key, _)| key.eq_ignore_ascii_case(name))
+            .map(|(_, value)| value.as_str())
+    };
+    let token = header(TEMPORAL_CALLBACK_TOKEN_HEADER).unwrap_or_default();
     // WorkflowRunOperation stores its handler-issued operation token in the backing
     // workflow's callback headers. Forward it on the completion POST so the receiver
     // can fabricate Started when completion beats the async-start response. The SDK
     // also writes the deprecated operation-id header for pre-1.27 servers; accept it
     // as a fallback while always emitting the canonical header.
-    let operation_token = header
-        .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case(NEXUS_OPERATION_TOKEN_HEADER))
-        .min_by_key(|(key, _)| *key)
-        .or_else(|| {
-            header
-                .iter()
-                .filter(|(key, _)| key.eq_ignore_ascii_case("nexus-operation-id"))
-                .min_by_key(|(key, _)| *key)
-        })
-        .map(|(_, value)| value.clone())
+    let operation_token = header(NEXUS_OPERATION_TOKEN_HEADER)
+        .or_else(|| header("nexus-operation-id"))
         .unwrap_or_default();
 
     // Only the exact system URL selects the local listener. A caller-supplied
@@ -148,14 +124,7 @@ pub async fn invoke_nexus_callback_with_start_time(
     };
 
     client
-        .complete_with_start_time(
-            &target,
-            &token,
-            &operation_token,
-            completion,
-            links,
-            start_time,
-        )
+        .complete_with_context(&target, token, operation_token, completion, context)
         .await
 }
 
@@ -214,11 +183,20 @@ pub struct RuntimeDispatchPublisher<R> {
     broker: InMemoryBroker,
     activity_broker: InMemoryActivityBroker,
     repo: Arc<R>,
-    lanes: Arc<Mutex<Vec<LaneHandle>>>,
+    /// Every lane of the runtime, where a callback's outcome or an outbound
+    /// delivery is committed.
+    lanes: Weak<Mutex<Vec<LaneHandle>>>,
+    /// Keeps `lanes`, except in a publisher that a lane owns: see
+    /// [`Self::owned_by_lane`].
+    kept_lanes: Option<Arc<Mutex<Vec<LaneHandle>>>>,
     lane_count: usize,
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) hint_gate: Option<Arc<dyn HintGate>>,
     pub(crate) outbound_wake: Arc<tokio::sync::Notify>,
+    /// What the lanes have committed for the outbound driver to try at once.
+    pub(crate) announced: Arc<Announced>,
+    /// The set of the callback tracking, which all publishers of a runtime share.
+    pub(crate) unmoved_shards: crate::UnmovedShards,
     pub(crate) outbound_transport: Arc<RwLock<Option<Arc<dyn crate::OutboundDeliveryTransport>>>>,
     nexus_client: Arc<dyn NexusHttpClient>,
     nexus_completion_client: Arc<dyn NexusCompletionClient>,
@@ -264,10 +242,13 @@ impl<R> Clone for RuntimeDispatchPublisher<R> {
             activity_broker: self.activity_broker.clone(),
             repo: self.repo.clone(),
             lanes: self.lanes.clone(),
+            kept_lanes: self.kept_lanes.clone(),
             lane_count: self.lane_count,
             #[cfg(any(test, feature = "test-support"))]
             hint_gate: self.hint_gate.clone(),
             outbound_wake: self.outbound_wake.clone(),
+            announced: self.announced.clone(),
+            unmoved_shards: self.unmoved_shards.clone(),
             outbound_transport: self.outbound_transport.clone(),
             nexus_client: self.nexus_client.clone(),
             nexus_completion_client: self.nexus_completion_client.clone(),
@@ -316,11 +297,14 @@ where
             broker,
             activity_broker,
             repo,
-            lanes,
+            lanes: Arc::downgrade(&lanes),
+            kept_lanes: Some(lanes),
             lane_count,
             #[cfg(any(test, feature = "test-support"))]
             hint_gate: None,
             outbound_wake: Arc::new(tokio::sync::Notify::new()),
+            announced: Arc::default(),
+            unmoved_shards: completion_callback_tracking.unmoved.clone(),
             outbound_transport: Arc::new(RwLock::new(None)),
             nexus_client,
             nexus_completion_client,
@@ -336,6 +320,15 @@ where
             waiting_queries: None,
             clock: system_clock(),
         }
+    }
+
+    /// Let the lanes go when the runtime does. A lane ends once nobody holds a
+    /// handle to it, so lanes whose own publishers held one would never end, and
+    /// would keep the store with them. Publishing needs no lane; only what
+    /// becomes of a callback is committed on one.
+    pub(crate) fn owned_by_lane(mut self) -> Self {
+        self.kept_lanes = None;
+        self
     }
 
     #[cfg(test)]
@@ -374,9 +367,8 @@ where
     }
 
     /// Settle the queries in `waiting` after each commit. The tasks that send them on
-    /// are spawned through `shutdown`, but in production they are plain tasks that a
-    /// stop doesn't wait for. One can take as long as the read of its run's route, up
-    /// to a minute, and a stop must not take that long.
+    /// end with `shutdown`. One can take as long as the read of its run's route, up to a
+    /// minute, and a stop must not take that long.
     pub(crate) fn with_waiting_queries(
         mut self,
         waiting: BufferedQueryRegistry,
@@ -526,6 +518,12 @@ where
         self
     }
 
+    /// Share the list that the runtime's outbound driver takes from.
+    pub(crate) fn with_announced(mut self, announced: Arc<Announced>) -> Self {
+        self.announced = announced;
+        self
+    }
+
     /// Share child-run allocation with the request-serving runtime.
     pub(crate) fn with_identity_source(
         mut self,
@@ -541,9 +539,11 @@ where
         self
     }
 
-    fn pick_lane(&self, run_key: RunKey) -> LaneHandle {
-        let lanes = self.lanes.lock().expect("lanes lock poisoned");
-        pick_lane_for_run_key(&lanes, self.lane_count, run_key).clone()
+    /// The lane of `run_key`. There is none left once the runtime has gone.
+    fn pick_lane(&self, run_key: RunKey) -> Result<LaneHandle> {
+        let lanes = self.lanes.upgrade().context("the runtime has ended")?;
+        let lanes = lanes.lock().expect("lanes lock poisoned");
+        Ok(pick_lane_for_run_key(&lanes, self.lane_count, run_key).clone())
     }
 
     fn nexus_trace_headers(&self) -> Vec<KeyValue> {
@@ -791,11 +791,85 @@ where
                                 CallbackState::Blocked
                             },
                             next_attempt_at: blocked.0,
+                            waits: None,
                         });
                     });
                 None
             }
         }
+    }
+
+    /// What a callback has to wait for so that no node of 0.9.1 gets it.
+    ///
+    /// Such a node makes text of a result's metadata before it stores the result
+    /// with the caller, and answers success. The caller could then never decode
+    /// it, and nobody would send it again. The address can lead to any node of the
+    /// cluster, but only the one that serves the caller stores anything, so the
+    /// wait ends when that shard has moved. A token of 0.9.1 doesn't name the
+    /// caller's workflow, so its callback waits for the end of the upgrade.
+    ///
+    /// A failure and a cancellation travel as protobuf bytes, which 0.9.1 keeps. It
+    /// refuses them for good if they fit into a body only in the form that it can't
+    /// read ([`only_this_release_takes`]). Any node behind the address does that, so
+    /// they wait for the end of the upgrade too.
+    ///
+    /// A callback that another cluster gave out goes at once if its caller shows
+    /// that, because nothing here says how far that cluster is.
+    async fn callback_wait(
+        &self,
+        url: &str,
+        header: &BTreeMap<String, String>,
+        outcome: &CallbackCompletionOutcome,
+    ) -> Result<Option<UpgradeWait>> {
+        if !self.unmoved_shards.awaits(UpgradeWait::Finish) {
+            return Ok(None);
+        }
+        let refused = match nexus_completion(outcome, url, true) {
+            NexusCompletion::Succeeded(result) => {
+                if !result.0.first().map_or(Ok(false), holds_binary_metadata)? {
+                    return Ok(None);
+                }
+                false
+            }
+            NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
+                if !only_this_release_takes(&body) {
+                    return Ok(None);
+                }
+                true
+            }
+        };
+        let Some(token) = NexusCompletionToken::of_callback(header) else {
+            return Ok(None);
+        };
+        let caller = token.namespace_id.zip(token.workflow_id);
+        // The system address is always this cluster's. At any other, only the
+        // caller tells: the IDs of another cluster aren't in this store, except
+        // that of the namespace `default`, which is the same in every cluster. A
+        // callback for another cluster's `default` may therefore wait needlessly,
+        // and only that. Asking for the caller's run instead would send too much:
+        // a deleted run would look foreign while one reset from it lives on.
+        let ours = url == SYSTEM_CALLBACK_URL
+            || match (&caller, &self.namespace_resolver) {
+                (Some((namespace, _)), Some(resolver)) => {
+                    resolver.name_for_id(*namespace).await?.is_some()
+                }
+                (Some(_), None) => true,
+                (None, _) => {
+                    let caller = self.repo.load_run_identity(token.originator_run_key);
+                    caller.await?.is_some()
+                }
+            };
+        if !ours {
+            return Ok(None);
+        }
+        let wait = caller
+            .filter(|_| !refused)
+            .and_then(|(namespace, workflow)| {
+                self.completion_callback_tracking
+                    .home_of(namespace, &workflow)
+            })
+            .map_or(UpgradeWait::Finish, UpgradeWait::Shard);
+        Ok(self.unmoved_shards.awaits(wait).then_some(wait))
     }
 
     /// Fire one completion callback: build the Nexus completion from the terminal
@@ -812,6 +886,40 @@ where
         outcome: &CallbackCompletionOutcome,
         reservation: Option<crate::circuit_breaker::Permit>,
     ) {
+        let CallbackSpec::Nexus { url, header } = &callback.spec;
+        // Before the attempt begins: one held back must leave no trace.
+        if self.completion_callback_tracking.holds(url, header) {
+            return;
+        }
+        match self.callback_wait(url, header, outcome).await {
+            Ok(None) => {}
+            Ok(Some(wait)) => {
+                tracing::info!(
+                    ?run_key,
+                    callback_index,
+                    waits_for = ?wait,
+                    "a Nexus callback waits for the upgrade; an older node would alter or refuse it"
+                );
+                self.completion_callback_tracking.wait_for_upgrade(
+                    run_key,
+                    callback_index,
+                    callback,
+                    wait,
+                );
+                return;
+            }
+            // Sent unasked, it could be lost for good. The entry stays, and the
+            // next full pass asks again.
+            Err(error) => {
+                tracing::warn!(
+                    ?error,
+                    ?run_key,
+                    callback_index,
+                    "cannot tell yet whether a Nexus callback has to wait for the upgrade"
+                );
+                return;
+            }
+        }
         let Some((attempt, _permit)) = self
             .completion_callback_tracking
             .begin_attempt(run_key, callback_index)
@@ -843,39 +951,9 @@ where
         }) else {
             return;
         };
-        let CallbackSpec::Nexus { url, header } = &callback.spec;
-        // Map the kernel outcome onto the wire completion, synthesizing the Nexus
-        // failure body for the non-success kinds (the kernel forwards bare variants; the
-        // runtime owns failure synthesis — kernel `transition.rs` `CallbackCompletionOutcome`
-        // doc). Mirrors `GetNexusCompletion @ v1.31.0`.
-        let completion = match outcome {
-            CallbackCompletionOutcome::Success { result } => {
-                NexusCompletion::Succeeded(Payloads(result.iter().cloned().collect()))
-            }
-            CallbackCompletionOutcome::Failed { failure } => NexusCompletion::Failed(
-                completion_failure_body("operation failed", failure.clone()),
-            ),
-            CallbackCompletionOutcome::Canceled { details } => NexusCompletion::Canceled(
-                completion_failure_body("operation canceled", synth_canceled_failure(details)),
-            ),
-            CallbackCompletionOutcome::Terminated => NexusCompletion::Failed(
-                completion_failure_body("operation terminated", synth_terminated_failure()),
-            ),
-            CallbackCompletionOutcome::TimedOut => NexusCompletion::Failed(
-                completion_failure_body("operation timed out", synth_timed_out_failure()),
-            ),
-            CallbackCompletionOutcome::ContinuedAsNew => {
-                NexusCompletion::Failed(completion_failure_body(
-                    "operation continued as new",
-                    synth_continued_as_new_failure(),
-                ))
-            }
-        };
+        let upgrade_unfinished = self.completion_callback_tracking.upgrade_unfinished();
+        let completion = nexus_completion(outcome, url, upgrade_unfinished);
 
-        let headers = header
-            .iter()
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect();
         let links = match self.callback_link(&state, callback_index).await {
             Ok(Some(link)) => vec![link],
             // Registration links name the caller. Echoing them would make
@@ -886,17 +964,22 @@ where
                 return;
             }
         };
+        let context = CompletionContext {
+            header,
+            links: &links,
+            start_time: Some(state.started_at),
+            close_time: state.closed_at,
+        };
         let delivery = tokio::select! {
             biased;
             _ = shutdown.cancelled() => return,
             _ = attempt.acquisition.cancel.cancelled() => return,
-            result = tokio::time::timeout(std::time::Duration::from_secs(60), invoke_nexus_callback_with_start_time(
+            result = tokio::time::timeout(crate::nexus::CALLBACK_ATTEMPT_TIMEOUT, invoke_nexus_callback(
             self.nexus_completion_client.as_ref(),
             &self.nexus_completion_config,
             url,
-            &headers,
             completion,
-            &links, Some(state.started_at),
+            &context,
         )) => result.unwrap_or_else(|_| Err(anyhow::anyhow!("callback delivery timed out"))),
         };
 
@@ -973,8 +1056,11 @@ where
             ) else {
                 return;
             };
-            match self
-                .pick_lane(run_key)
+            // The run still owes the callback, so its next owner tries again.
+            let Ok(lane) = self.pick_lane(run_key) else {
+                return;
+            };
+            match lane
                 .commit_outbound_metadata(Box::new(transition), attempt.clone())
                 .await
             {
@@ -1276,15 +1362,6 @@ pub fn cancellation_failure_outcome(
     NexusCancellationAttemptOutcome::NonRetryableFailure { failure }
 }
 
-/// Wrap an originating failure `Payload` into the completion failure body bytes.
-fn completion_failure_body(message: &str, failure: Payload) -> Vec<u8> {
-    NexusCompletionFailureBody {
-        message: message.to_string(),
-        failure,
-    }
-    .encode()
-}
-
 /// A small application failure recording why a delivery attempt failed (carried on the
 /// callback's `last_attempt_failure` for the Describe surface; not the operation outcome).
 fn attempt_failure_payload(detail: &str, non_retryable: bool) -> Payload {
@@ -1300,6 +1377,42 @@ fn attempt_failure_payload(detail: &str, non_retryable: bool) -> Payload {
         )),
         ..Default::default()
     })
+}
+
+/// Map the kernel outcome onto the wire completion, synthesizing the Nexus failure body for
+/// the non-success kinds (the kernel forwards bare variants; the runtime owns failure
+/// synthesis — kernel `transition.rs` `CallbackCompletionOutcome` doc). Mirrors
+/// `GetNexusCompletion @ v1.31.0`. See [`completion_failure_body`] for `url` and
+/// `upgrade_unfinished`.
+fn nexus_completion(
+    outcome: &CallbackCompletionOutcome,
+    url: &str,
+    upgrade_unfinished: bool,
+) -> NexusCompletion {
+    let body = |message: &str, failure: &Payload| {
+        completion_failure_body(message, failure, url, upgrade_unfinished)
+    };
+    match outcome {
+        CallbackCompletionOutcome::Success { result } => {
+            NexusCompletion::Succeeded(Payloads(result.iter().cloned().collect()))
+        }
+        CallbackCompletionOutcome::Failed { failure } => {
+            NexusCompletion::Failed(body("operation failed", failure))
+        }
+        CallbackCompletionOutcome::Canceled { details } => {
+            NexusCompletion::Canceled(body("operation canceled", &synth_canceled_failure(details)))
+        }
+        CallbackCompletionOutcome::Terminated => {
+            NexusCompletion::Failed(body("operation terminated", &synth_terminated_failure()))
+        }
+        CallbackCompletionOutcome::TimedOut => {
+            NexusCompletion::Failed(body("operation timed out", &synth_timed_out_failure()))
+        }
+        CallbackCompletionOutcome::ContinuedAsNew => NexusCompletion::Failed(body(
+            "operation continued as new",
+            &synth_continued_as_new_failure(),
+        )),
+    }
 }
 
 /// Synthesize the failure `Payload` for a canceled handler workflow
@@ -1390,6 +1503,41 @@ where
             .await
     }
 
+    #[cfg_attr(
+        not(any(test, feature = "test-support")),
+        expect(
+            unused_variables,
+            reason = "only a test's gate asks what the hint names"
+        )
+    )]
+    fn announce_outbound(&self, run_key: RunKey, execution_home: ShardId, work: Vec<Work>) {
+        if work.is_empty() {
+            return;
+        }
+        tokeira_storage::send_hint!(
+            self.hint_gate.as_ref(),
+            Hint::new(
+                "outbound_announcement",
+                ResourceKey::Named {
+                    domain: "component".into(),
+                    key: "outbound".into()
+                },
+                vec![
+                    ResourceKey::Run(run_key),
+                    ResourceKey::Shard(execution_home)
+                ],
+                Rediscovery::Pass("OutboundPass::run_once".into())
+            ),
+            {
+                let announced = self.announced.clone();
+                move || announced.add(work)
+            },
+            {
+                self.announced.add(work);
+            },
+        );
+    }
+
     fn settle_queries(&self, committed: &WorkflowState, answers: Option<&QueryAnswers>) {
         let Some((waiting, shutdown)) = &self.waiting_queries else {
             return;
@@ -1399,15 +1547,19 @@ where
             return;
         }
         // The read of the run's route can take long, just after a restart for example.
-        // Neither the lane nor the caller of the command waits for it.
+        // The lane must be free to process a cache reset while the caller
+        // waits for a normal worker. Shutdown can abandon the read itself.
         let direct = DirectQueries::new(
+            self.nexus_broker.query_fleet(),
             self.broker.clone(),
             self.deployment_registry(),
             self.clock.clone(),
+            self.pick_lane(committed.run_key)
+                .ok()
+                .map(|lane| (lane, shutdown.clone())),
         );
         let committed = committed.clone();
-        let _sending =
-            shutdown.spawn_request(async move { direct.release(&committed, released).await });
+        shutdown.spawn_until_shutdown(async move { direct.release(committed, released).await });
     }
 
     async fn metric_namespace(&self, namespace_id: NamespaceId) -> Option<String> {
@@ -1415,7 +1567,7 @@ where
     }
 
     async fn submit_to_run(&self, run_key: RunKey, command: Command) -> Result<CommitResult> {
-        self.pick_lane(run_key).submit(run_key, command).await
+        self.pick_lane(run_key)?.submit(run_key, command).await
     }
 
     async fn reserve_start_poller(
@@ -2056,7 +2208,7 @@ pub async fn run_completion_callback_scanner<R>(
         let now = publisher.clock.now();
         tracking.wake.start_scan(now);
         if full.start(now) {
-            tracking.inner.begin_full_pass(true);
+            tracking.begin_full_pass();
         }
 
         let active_shards: Vec<_> = shard_owner

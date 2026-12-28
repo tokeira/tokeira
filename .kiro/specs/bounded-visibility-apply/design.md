@@ -11,8 +11,9 @@ The fix returns the DSQL attribute index to the schema decision's generation pat
   transaction, as now. When they don't, each step takes transactions of at most 2,500 rows.
 - **Values once.** A second new table, `execution_visibility_attr_value`, holds each attribute's encoded value once
   per image. The component List hydration and the load's used-versions seed read it.
-- **Upgrade.** The operator copies the index, restores missing Text and builds ordered words
-  with all writers stopped. Both engines require the final completion marker.
+- **Stores from earlier releases.** The releases from 0.7.0 to 0.9.1 copy the old index when they start. Later ones
+  have no copy, and refuse a store on which it isn't complete. Missing Text values and ordered words are restored in
+  the background while nodes serve.
 
 ## Glossary
 
@@ -28,8 +29,9 @@ The fix returns the DSQL attribute index to the schema decision's generation pat
 - **Orphan**: a cell written at a version the run's row never takes. This happens when an apply is interrupted after
   writing some cells, or its image is superseded before its flip.
 - **Budget**: 2,500 rows written per transaction, under DSQL's 3,000.
-- **The copy**: the one-time move of the old index's rows into the new tables, with its position and completion in
-  a progress row of its own.
+- **The copy**: the one-time copy of the old index's rows into the new tables, which only the releases from 0.7.0 to
+  0.9.1 have. Its completion is recorded in a row of its own.
+- **The pass**: the background work that restores Text values and ordered words (`online-upgrades`, component 12).
 
 ## Bug Details
 
@@ -110,13 +112,13 @@ _For any_ such interleaving, no cleanup deletes a cell or value at or above the 
 _For any_ image, the hydrated attributes and the seeded used-versions list read from the value table equal those read
 from today's index.
 
-**Validates: Requirements 2.5, 2.7**
+**Validates: Requirement 2.5**
 
-### Property 5: The copy keeps every answer
+### Property 5: What the copy left is completed, and nothing is invented
 
-_For any_ legacy index, the copy preserves the encoded values and internal cells at the published
-version, including across interruptions and concurrent copies. Public Text comparisons use
-the ordered cells after the full upgrade.
+_For any_ rows that the copy has left for a run, with any of its Text values or ordered words missing, the pass ends
+with the run complete at its published version, or with the run recorded as unresolved. This is Property 14 of
+[online-upgrades](../online-upgrades/design.md), which has its test.
 
 **Validates: Requirements 2.6, 2.7**
 
@@ -180,8 +182,9 @@ What each piece is for:
 - **The index** is V053's, with the version after the run key. An equality on a keyword then returns the run and the
   version it matches against, from the index alone.
 - **The value table** holds one row per attribute per image.
-- **The copy's progress** is the row named `visibility_attr_cell_copy` in `execution_visibility_attr_copy`: the
-  position the copy has reached, and when it finished.
+- **The copy's marker** is the row named `visibility_attr_cell_copy` in `execution_visibility_attr_copy`. Its
+  `completed_at` says that an earlier release has copied every run, or that the store was created with the new tables.
+  The pass has a row of its own there, `visibility_text_unicode61_d2_v1`, with its position and its end.
 - **The old table.** `execution_visibility_attr_index` and V053's index stay, unread, until a later migration drops
   them.
 
@@ -276,32 +279,13 @@ The scan metric labels the new table.
 
 ### The copy
 
-`tokeirad storage visibility-upgrade apply` runs `copy_legacy_attributes` first.
-Its `visibility_attr_cell_copy` position and completion belong only to this copy.
-For example, an operator with a complete copy proceeds directly to Text recovery.
-No engine invokes the copy.
+The releases from 0.7.0 to 0.9.1 copy the old index when they start. Each old row becomes a cell at its run's published
+version, and each attribute gets one value. Then they record the copy as complete.
 
-Each copy transaction:
-1. Reads the progress row `FOR UPDATE`, and stops if `completed_at` is set.
-2. Takes the position from `position_data`: the last `execution_visibility_current` key it finished,
-   `(namespace_id, archetype_id, run_key)`, and the old table's key within that run while the run is split across
-   transactions. A split run finishes first.
-3. Reads the next page of runs after the position, with each run's version. Each statement fixes a key prefix and
-   takes a range on the next column, which the primary key serves as a seek, so paging moves past runs that have no
-   attributes without rereading the table.
-4. Copies each run's old rows into cells at the run's version, and one value per `(attr_id, attr_type)`, on the server.
-   The old layout puts the whole value on every row of an attribute, so its first row in key order gives it. The old
-   table's key prefix `(namespace_id, run_key)` serves each run's read.
-5. Stops adding runs before its writes, the progress row's update included, would pass 2,500 rows. A run that
-   doesn't fit is split: a chunk takes half the room left, and each value goes with the chunk that holds its
-   attribute's first row, so a chunk of n rows writes at most 2n.
-6. Writes the new position in the same transaction, with `ON CONFLICT DO NOTHING` on every row it copies.
-
-An empty page completes the copy. Concurrent copiers serialize on the progress
-row and retry conflicts with backoff. Writers stay stopped and publication by
-the repair step waits for copy completion. Thus an unfinished copy sees exactly
-the version to which each old row belongs. A committed position remains valid
-across restarts. No step clears a marker or writes the legacy table.
+A later release has no copy and reads nothing from `execution_visibility_attr_index`. A run whose rows weren't copied
+would have no attributes there, and filters would miss it. So such a release refuses a store without the copy's marker,
+and says to upgrade it through 0.9.1 first (`online-upgrades`, component 14). An empty old index doesn't stand in for
+the marker, because it doesn't show that 0.9.1 has served the store.
 
 ### Budget
 
@@ -316,111 +300,43 @@ a storage part per batch and isolating an exceptionally large pair. A transactio
 with 128 ordered cells and their originals writes at most 256 rows. Publication
 uses the normal staged or single-transaction path.
 
-### Upgrade
+### Restoring Text values and ordered words
 
-Stop all writers, apply the release's forward migrations and complete required
-outbound preparation. Review `tokeirad storage visibility-upgrade plan` and run
-`apply --plan-digest <digest> --confirm-stopped-writers` with the same configuration.
-The [operations page](../../../docs/operations/visibility-upgrade.md) gives the commands.
-The normal DSQL connection director serves maintenance without starting a runtime,
-claiming a node or opening a listener.
+The pass does this in the background while nodes serve, with no command and no stop. `online-upgrades`, component 12,
+says when it starts, who runs it, what it takes from the connection pool and how it goes on after an interruption. The
+[operations page](../../../docs/operations/visibility-upgrade.md) has the operator's side, the `status` and the
+`repair` of single runs. What follows is how the pass and a repair judge one run and write its rows.
 
-The read-only plan counts every case and shows the first 100 keys and versions
-per case, plus the first 100 unresolved keys overall and the full unresolved
-count. It reports row estimates and hashes every key in order, including keys
-outside the samples. For example, changing the version of the 101st activity
-changes the digest without changing the sample. The plan reads publications and
-registry names in pages of 256. For a registry that fills a page, each image
-looks up only its own names.
+**Where a value comes from.** Only a source of the same run, workflow and component counts:
+- **A workflow run whose state is at the published version** has the state's values. For example, if both are at
+  sequence seven and the state contains `東京`, a missing value is restored at seven, with its sentinel and its ordered
+  cell.
+- **A workflow run whose state is newer** gets its newest image published through the normal guarded sink, rollups and
+  cleanup included. That is the image that waits to be published if it is as new as the state, and otherwise one built
+  from the state.
+- **A workflow run without a state** is retired only by a newer deletion that waits to be published.
+- **A standalone activity** has the values of its stored root. A root that is newer than what is published is published.
+  Versions compare by epoch first and then by transition count, because a new owner may start at a lower count.
+- **Another component** has stored every value since its first release, a value without words included. Only ordered
+  words are added, from the stored values.
+- **A run that is published as deleted** needs nothing.
 
-Apply checks the digest, confirmation, writer leases and unresolved count before
-reserving progress. It saves the approval in the repair marker before the copy
-moves. The target inventory hashes the schema, registry, identities, target
-versions, deletion status and encoded Text values incrementally. This stays
-stable as the command completes its own writes. A changed target blocks resumption.
+**What has to agree.** Every stored value, cell and ordered sequence is compared with the run's values, down to the
+sentinel of a value without words. Words may be missing only while the value itself is, because the words are written
+first and the value last. Anything else that differs is a finding.
 
-1. Copy the index as above.
-2. Under `visibility_text_original_repair_v1`, check published live runs in namespaces
-   with registered Text against authoritative state. For example, if state and publication
-   both have sequence seven and state contains `東京`, restore a missing original at
-   seven with the writer's builder, including its sentinel and ordered cell.
-   Compare the discriminator and token of every internal cell with the writer's
-   distinct words or tokenless sentinel. Model the copy by keeping versioned cells
-   on conflict and the first legacy discriminator's original when absent. A stored
-   original requires all its internal cells. A missing original or a publication
-   in progress can have a partial set. Every existing cell must agree.
+**A finding never becomes a blank or a default.** An older state, a missing root, a source of another run, damaged bytes
+or rows that disagree make the run unresolved, with a reason from a fixed list. The pass goes on with the next run.
 
-   For standalone activities verify identity and decode the root's attributes
-   strictly. At equal versions use the same comparison and restoration as for a
-   workflow. If the root is newer, publish its complete image through the repair
-   scanner's adapter. For example, a root at (0, 8) advances visibility at (0, 7).
-   Compare epoch first, then transition count. An older root blocks apply.
-   A component UUID never identifies a workflow for this purpose. Other registered
-   components preserve tokenless values with a sentinel in every supported layout.
-   Rebuild their ordered words from stored originals without loading the library.
+**The writes.** Each batch locks the run's published row and writes nothing if that has moved. It only inserts rows that
+are missing. A value and its ordered cell are written in one transaction, after the words. So a page can be repeated
+after a crash, and no rollup counts twice.
 
-   For newer workflow state prefer a matching pending image. Otherwise build the full
-   projection at the state's sequence with its history statistics and seeded deployment
-   accumulator. If the state is absent, only a newer matching pending deletion can
-   retire a live publication. Use the normal guarded sink for these images, including
-   rollups and cleanup, and verify the published identity, version and deletion status.
-   Skip published deletion fences. Missing evidence, older state, inconsistent identities,
-   undecodable bytes and incompatible values block apply. The supported state envelope
-   boundary is v0.2.0. Raw v0.1.x databases require recreation.
-3. Under `visibility_text_unicode61_d2_v1`, read the published originals and insert
-   missing ordered cells. Verify every existing sequence, including those the second
-   step supplies. This completion marker admits both engines.
-
-Each of the last two steps records its own last complete key after a page of at most
-256 publications. Internal tokens precede the atomic original and ordered-cell pair.
-A crash before the checkpoint replays the page with insert-only writes and guarded
-publication, so no rollup repeats. Each batch reads the publication under
-`FOR UPDATE` so a concurrent advance conflicts even when the batch writes only
-attribute rows. The cursor update checks the prior progress row under
-`FOR UPDATE` and retries conflicts. A repeated apply checks completion before
-writer leases can block it. It reports completion without writes even after restart.
-
-A normal engine start reads the final marker before ownership. Without it, fixed
-first-key probes distinguish an empty store from published, pending or unprojected
-work. Only an empty store may establish completion at startup. This keeps startup
-independent of the number of executions. Memory needs no migration.
-
-An embedded host receives a specific refusal when maintenance is required.
-For example, a publication without the final marker gives
-`EmbeddedEngineStartError::VisibilityUpgradeRequired` with instructions to
-complete any required outbound recovery before reviewing and applying the plan
-through `tokeira_engine::visibility_maintenance`. Startup checks visibility first,
-but outbound recovery can advance workflow state beyond the published version.
-An outbound preparation refusal gives `EmbeddedEngineStartError::OutboundRecoveryRequired`
-with the action for the observed state. Both messages use fixed text so a host
-can display them safely. A failed database probe still gives a redacted phase error.
-
-An embedded host can prepare a stopped DSQL store without DynamoDB. Stop every
-engine before planning and run only one maintenance process.
-`tokeira_engine::embedded_maintenance_store(&config)` opens the configured
-cluster with a process-local connection ledger. A managed cluster requires
-its ready descriptor so an inspection cannot create a cluster. The opener
-checks the schema without migrating it and returns the same typed schema
-refusals as embedded startup. It never retires DSQL leases. A live owner
-claim or shard lease gives `OutboundPreparationError::LiveLeases` because
-another engine may still be writing. The opener takes no ownership claim.
-Connection, schema read and lease read failures give the host a phase error
-without a database error chain. The engine logs the redacted outer cause once.
-It shuts down on refusal and preserves the refusal if shutdown also fails.
-
-The host calls `plan_outbound_recovery` and `apply_outbound_recovery` on the
-run repository before `visibility_maintenance` on the store. It checks
-`complete` for outbound recovery and `completed()` for visibility and shuts
-the store down before restart.
-
-An in-memory snapshot records lease owners without expiry times. An owned
-lease therefore never expires in a restored copy and blocks outbound apply.
-Both startup and maintenance use `restore_maintenance_snapshot(&bytes)` to
-retire the previous engine's leases in a private copy. Invalid snapshots
-give the host a `tokeira_engine::SnapshotError`. The host uses the same
-outbound calls on the copy. There is no file lock. Every
-process that writes the snapshot must stay stopped until the host replaces
-the file with the completed snapshot.
+**From an embedded host.** `tokeira_engine::embedded_maintenance_store(&config)` opens the configured cluster for the
+status and a repair, without a runtime, a claim or a listener. It counts only its own connections, so every engine must
+be stopped: a live claim or shard lease gives a refusal. It checks the schema without migrating it, and a managed
+cluster needs its ready descriptor, so that an inspection can't create one. A failure gives the host the phase and no
+database error chain.
 
 ### Specs this changes
 
@@ -439,7 +355,8 @@ The code PR aligns these:
 - **`docs/testing/dsql-live-suites.md`**: the new live tests.
 - **`docs/diagrams/projection-plane.svg`**: it names the attribute index.
 - **`crates/tokeira-storage/AGENTS.md`**: the list of migrations.
-- **The crate docs** in `dsql_store.rs` and its `dsql_attributes.rs` module: the apply, cleanup and copy.
+- **The crate docs** in `dsql_store.rs` and its `dsql_attributes.rs` module: the apply and the cleanup, and which
+  releases have the copy.
 
 ## Testing Strategy
 
@@ -463,16 +380,14 @@ Tagged `// Feature: bounded-visibility-apply, Property N: <title>`.
   with a query check after every step.
 - **Property 4**: for generated images, the values decoded from the value table equal those decoded from today's
   index rows.
-- **Property 5**: the copy's decisions over a model of the old index, with generated budgets and page sizes. Every
-  step writes at most the budget, the copy always progresses, and it ends with every old row at its run's version and
-  one value per attribute. A restart, or a second copier taking turns, runs the same steps from the stored position.
+- **Property 5**: the test of Property 14 of `online-upgrades`, over generated runs, publications and interruptions.
 
 ### Unit Tests
 
 - Every query shape from the compiler names the version match.
 - The cleanup's predicate is strictly below the version.
 - Cells are written by statements of at most 128 rows.
-- Both engines check completion before claiming ownership. Neither starts the copy.
+- Both engines refuse a store without the copy's marker before they claim ownership.
 
 ### Live Tests
 
@@ -483,22 +398,18 @@ On an ephemeral cluster:
    failed cell batch, leaves the previous image matching, and its retry applies the image whole.
 3. **Cleanup and orphans**: no cells or values are left below the current version after cleanup. Cells of an
    interrupted apply match nothing, and the run's next newer image removes them.
-4. **The copy**: an old index written with V052's statements is copied with a small budget, so runs split.
-   - A copy stopped part-way resumes from its stored position, not the head, and every filter and value then matches
-     the old index.
-   - Two copies at once both finish without an error.
-   - A copy after completion writes nothing.
-   - An incomplete store refuses embedded startup with the maintenance command. The
-     read-only plan and resumed apply restore released layouts, publish newer state
-     and deletion evidence, then admit the engine. A second apply changes nothing.
+4. **Rows as the copy left them**: runs with the rows that 0.9.1's copy gave them, without the values and the ordered
+   words that it didn't store.
+   - The pass doesn't start without the copy's marker, also when the old index is empty.
+   - With the marker, an embedded engine starts, and the pass restores the values, writes the ordered words, publishes
+     newer states and deletions, and records its end. A second pass changes nothing.
 5. **The seed**: projection-passes' seed tests, through the value table.
 6. **EXPLAIN**:
    - equality on a keyword uses the lookup index;
    - the version-correlated probes read the cell table through one of its indexes with an index condition, never a
      full scan;
    - the cleanup's delete uses the cell table's primary key;
-   - the copy's per-run read uses the old table's key prefix;
-   - the copy's pages of runs seek the current table's primary key.
+   - the pass's pages of runs seek the current table's primary key.
 
 ### Negative controls
 
@@ -508,9 +419,7 @@ Each is patched in alone, and each must fail its test:
 3. The single-transaction check leaves out the older rows: exploration test 2 fails with DSQL's limit.
 4. The flip before the cells are written: the interrupted apply in live test 2 fails, because the run matches neither
    image.
-5. The copy writes cells one version above the row's: live test 4 fails, because old runs match nothing.
-6. The seed reads no value at the row's version: live test 5 fails, because the list is missing.
-7. The copy keeps its position in memory: live test 4's resume fails, because the restarted copy starts from the head.
+5. The seed reads no value at the row's version: live test 5 fails, because the list is missing.
 
 ### Preservation Checking
 

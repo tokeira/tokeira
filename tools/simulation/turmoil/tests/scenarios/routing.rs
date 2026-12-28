@@ -14,7 +14,8 @@ use crate::{logs, seed};
 fn a_workflow_completes_when_its_tasks_start_across_nodes() {
     logs();
     let mut run = topology::cluster(seed()).expect("the cluster builds");
-    run.worker(|trace| workload::one_activity_across_nodes(trace, QueuePlacement::Any));
+    let store = run.store();
+    run.worker(|trace| workload::one_activity_across_nodes(trace, store, QueuePlacement::Any));
     let trace = run.drive([]).expect("the simulation runs to the end");
     assert!(
         trace.completed("workflow"),
@@ -31,7 +32,10 @@ fn a_workflow_completes_when_its_tasks_start_across_nodes() {
 fn an_activity_poll_is_served_on_the_node_the_edge_sends_it_to() {
     logs();
     let mut run = topology::cluster(seed()).expect("the cluster builds");
-    run.worker(|trace| workload::one_activity_across_nodes(trace, QueuePlacement::AwayFromNameKey));
+    let store = run.store();
+    run.worker(|trace| {
+        workload::one_activity_across_nodes(trace, store, QueuePlacement::AwayFromNameKey)
+    });
     let trace = run.drive([]).expect("the simulation runs to the end");
     assert!(
         trace.completed("workflow"),

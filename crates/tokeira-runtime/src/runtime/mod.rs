@@ -30,7 +30,7 @@ use tokeira_kernel::{
 use tokeira_storage::{
     CommitResult, DeleteRunRequest, DeleteRunResult, DeploymentName, DispatchableActivityTask,
     DispatchableWorkflowTask, LeaseOutcome, LeaseRepository, ProjectionRecord, RunRepository,
-    VersionTaskQueue, WorkerDeploymentRepository,
+    SharedForms, SharedFormsHandle, VersionTaskQueue, WorkerDeploymentRepository,
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, Headers,
@@ -39,7 +39,7 @@ use tokeira_types::{
     TransitionSeq, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin, WorkflowTaskToken,
     execution_home_bundle,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -62,8 +62,8 @@ use crate::{
     heartbeat::{InMemoryHeartbeatStore, spawn_heartbeat_maintenance},
     lane::{LaneConfig, LaneHandle, SubmitReservation},
     membership::{
-        ConnectionHeadroom, HeartbeatInputs, MembershipClient, MembershipConfig,
-        MembershipShardLifecycle,
+        ConnectionHeadroom, ControllerRelease, HeartbeatInputs, MembershipClient, MembershipConfig,
+        MembershipEnd, MembershipShardLifecycle, TakeEnd,
     },
     metrics as runtime_metrics,
     nexus::{
@@ -119,7 +119,11 @@ mod activity_timeout_read_tests;
 #[cfg(test)]
 mod activity_tracking_order_tests;
 #[cfg(test)]
+mod backlog_drain_tests;
+#[cfg(test)]
 mod buffered_force_close_tests;
+#[cfg(test)]
+mod callback_upgrade_tests;
 mod commit;
 #[cfg(test)]
 mod completion_eager_tests;
@@ -128,16 +132,24 @@ mod completion_heartbeat_tests;
 #[cfg(test)]
 mod completion_inline_tests;
 #[cfg(test)]
+mod departed_poll_tests;
+#[cfg(test)]
 mod discovery_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod dsql_tests;
 #[cfg(test)]
+mod lane_end_tests;
+#[cfg(test)]
 mod lease_fence_tests;
 mod lifecycle;
-pub(crate) use lifecycle::{replacement_termination, run_records_request, signaled};
+pub(crate) use lifecycle::{
+    DeletionProgress, replacement_termination, run_records_request, signaled,
+};
 #[cfg(test)]
 mod lost_publication_tests;
 mod membership;
+#[cfg(test)]
+mod moving_shard_tests;
 mod outbound_delivery;
 #[cfg(test)]
 mod outbound_tests;
@@ -145,6 +157,8 @@ mod outbound_tests;
 mod paused_workflow_task_tests;
 #[cfg(test)]
 mod poll_start_budget_tests;
+#[cfg(test)]
+mod previous_release_routing_tests;
 mod query;
 #[cfg(test)]
 mod queue_home_delivery_exploration_tests;
@@ -155,6 +169,8 @@ mod ramp;
 #[cfg(test)]
 mod ramp_tests;
 #[cfg(test)]
+mod recovery_wait_tests;
+#[cfg(test)]
 mod released_query_tests;
 #[cfg(test)]
 pub(crate) mod repair_tests;
@@ -163,7 +179,11 @@ mod reply_after_move_tests;
 mod reset;
 mod routing_change;
 #[cfg(test)]
+mod run_home_tests;
+#[cfg(test)]
 mod signal_admission_tests;
+#[cfg(test)]
+mod speculative_move_tests;
 #[cfg(test)]
 mod start_admission_tests;
 #[cfg(test)]
@@ -350,6 +370,9 @@ pub struct TokeiraRuntime<R> {
     pub(crate) schedule_watchers: crate::schedule::ScheduleWatchers,
     /// In-memory update caller registry.
     update_registry: UpdateRegistry,
+    /// Cancelled by [`Self::stop_polls`]: a caller that waits for an update's
+    /// stage gets the answer of its own timeout.
+    update_waits_stopped: CancellationToken,
     /// Run-local buffered consistent queries.
     buffered_queries: BufferedQueryRegistry,
     /// Observational registry of worker version metadata.
@@ -386,9 +409,17 @@ pub struct TokeiraRuntime<R> {
     /// Cancellation token for worker-heartbeat maintenance.
     heartbeat_maintenance_cancel: CancellationToken,
     /// Runtime-local shard ownership view.
+    ///
+    /// No guard may live across a call on the runtime, because many of its methods take
+    /// this lock themselves. `std::sync::RwLock` lets a waiting writer go before new
+    /// readers, so a thread that reads twice waits for a writer that waits for its first
+    /// guard, and every later reader waits with them. Code that also needs a tracker's
+    /// lock takes this one first.
     shard_owner: Arc<RwLock<ShardOwner>>,
     /// Shared runtime drain state used by membership and admission.
     runtime_drain: Arc<RuntimeDrain>,
+    /// What the membership client learns of its controllers' release.
+    controller_release: watch::Sender<ControllerRelease>,
     /// Stable owner identity for lease operations.
     owner_identity: String,
     /// Endpoint persisted with lease rows for controller-sourced routing.
@@ -758,11 +789,6 @@ where
     /// ownership, node endpoint) and delegates inward, so all paths
     /// converge on `new_with_nexus_and_shards_and_endpoint`, the single place
     /// that actually wires brokers, lanes, and scanners.
-    /// # Panics
-    ///
-    /// The repository must report completed execution-placement preparation.
-    /// Fresh memory stores are ready immediately; restored memory and DSQL
-    /// repositories require [`tokeira_storage::prepare_execution_placement`].
     pub fn new(
         repo: Arc<R>,
         lane_count: usize,
@@ -785,10 +811,6 @@ where
     }
 
     /// Construct using runtime configuration and the defaults of [`Self::new`].
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_config(repo: Arc<R>, runtime_config: RuntimeConfig) -> Self {
         Self::new(
             repo,
@@ -800,10 +822,6 @@ where
     }
 
     /// Construct with explicit Nexus dependencies and a single seeded shard.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus(
         repo: Arc<R>,
         lane_count: usize,
@@ -834,10 +852,6 @@ where
     }
 
     /// Construct from runtime configuration and explicit Nexus dependencies.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus_config(
         repo: Arc<R>,
         runtime_config: RuntimeConfig,
@@ -860,10 +874,6 @@ where
     }
 
     /// Construct with explicit shard ownership configuration.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus_and_shards(
         repo: Arc<R>,
         lane_count: usize,
@@ -900,10 +910,6 @@ where
     }
 
     /// Construct with explicit ownership, endpoint and namespace resolution.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus_and_shards_and_endpoint(
         repo: Arc<R>,
         lane_count: usize,
@@ -948,7 +954,6 @@ where
     }
 
     /// Construct the same serving graph with an explicit startup policy.
-    /// Placement preparation must complete before this call, as with [`Self::new`].
     pub fn new_with_construction(
         repo: Arc<R>,
         lane_count: usize,
@@ -972,10 +977,6 @@ where
         clock: Arc<dyn Clock>,
         construction: crate::construction::RuntimeConstruction,
     ) -> Self {
-        assert!(
-            repo.placement_ready() && repo.outbound_ready(),
-            "prepare_execution_placement and outbound-recovery preparation must complete before runtime construction"
-        );
         #[cfg(feature = "test-support")]
         let hint_gate = construction.hint_gate().cloned();
         let identities = construction.identities;
@@ -1048,7 +1049,7 @@ where
         } = nexus_completion;
         let update_registry = UpdateRegistry::new();
         let schedule_watchers = crate::schedule::ScheduleWatchers::default();
-        let buffered_queries = BufferedQueryRegistry::default();
+        let buffered_queries = BufferedQueryRegistry::new(clock.clone());
         let worker_registry = WorkerRegistry::default();
         let worker_deployment_registry = Arc::new(RwLock::new(None));
         let runtime_shutdown = construction.tasks;
@@ -1107,7 +1108,9 @@ where
         // The publisher needs lane handles to route follow-up work (child
         // resolutions, continue-as-new starts), but the lanes don't exist yet.
         // Share a slot the publisher captures now and we backfill once the
-        // lanes are spawned, breaking the construction-order cycle.
+        // lanes are spawned, breaking the construction-order cycle. Whatever a
+        // lane owns holds the slot weakly: the handles in it keep every lane
+        // alive. The outbound publisher below keeps it for the runtime.
         let shared_lanes = Arc::new(Mutex::new(Vec::with_capacity(lane_count)));
         // Precise in-memory timers for speculative workflow tasks share the
         // `shared_lanes` slot (backfilled below) to submit timeouts, and are
@@ -1116,7 +1119,7 @@ where
         // speculative-wft R.2).
         wft_timeout_tracking.set_speculative(
             crate::speculative_timer::SpeculativeTimerSet::new(
-                shared_lanes.clone(),
+                Arc::downgrade(&shared_lanes),
                 lane_count,
                 clock.clone(),
             )
@@ -1125,6 +1128,7 @@ where
         #[cfg(test)]
         let publication_failure = Arc::new(Mutex::new(None));
         let outbound_wake = Arc::new(tokio::sync::Notify::new());
+        let announced = Arc::<crate::outbound::announced::Announced>::default();
         // One set of activation slots for every lane on the node, so a busy
         // lane can use slots idle lanes leave free; see
         // `node_activation_bound` for why `N` is what it is.
@@ -1150,10 +1154,12 @@ where
                     activity_tracking.clone(),
                     delivery_metrics.clone(),
                 )
+                .owned_by_lane()
                 .with_workflow_delivery(workflow_delivery.clone())
                 .with_activity_delivery(activity_delivery.clone())
                 .with_identity_source(identities.clone())
                 .with_outbound_wake(outbound_wake.clone())
+                .with_announced(announced.clone())
                 .with_namespace_resolver(namespace_resolver.clone())
                 .with_worker_deployment_registry(worker_deployment_registry.clone())
                 .with_waiting_queries(buffered_queries.clone(), runtime_shutdown.clone())
@@ -1336,6 +1342,7 @@ where
         .with_activity_delivery(activity_delivery.clone())
         .with_identity_source(identities.clone())
         .with_outbound_wake(outbound_wake.clone())
+        .with_announced(announced)
         .with_namespace_resolver(namespace_resolver.clone())
         .with_worker_deployment_registry(worker_deployment_registry.clone())
         .with_waiting_queries(buffered_queries.clone(), runtime_shutdown.clone())
@@ -1452,6 +1459,7 @@ where
             nexus_task_broker,
             nexus_registry,
             update_registry,
+            update_waits_stopped: CancellationToken::new(),
             schedule_watchers,
             buffered_queries,
             worker_registry,
@@ -1471,6 +1479,7 @@ where
             heartbeat_maintenance_cancel,
             shard_owner,
             runtime_drain,
+            controller_release: watch::Sender::default(),
             owner_identity,
             node_endpoint,
             runtime_shutdown,
@@ -1562,6 +1571,22 @@ where
         self
     }
 
+    /// Whether this node holds the execution home, in any state from acquisition
+    /// until it lets go.
+    ///
+    /// The edge asks this before it reads a run (`online-upgrades` criterion
+    /// 11.1). It is this node's own record, so it answers during a handover, when
+    /// a published route can already name the next owner. It admits no write: a
+    /// home that is still sweeping, or whose lease has run out, is held here and
+    /// the runtime refuses the command.
+    pub fn holds_execution_home(&self, home: ShardId) -> bool {
+        self.shard_owner
+            .read()
+            .expect("shard_owner lock poisoned")
+            .epoch_of(home)
+            .is_some()
+    }
+
     /// This node's acquisition of the home bundle of projection partition
     /// `partition`, `bundle_for_partition(partition, bundle_count)`, while the
     /// acquisition is active. It is the home that serves the partition's task queues,
@@ -1611,6 +1636,24 @@ where
         crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), &queue).is_some()
     }
 
+    /// Let Nexus tasks reach workers that poll at other nodes. Call it once, before this
+    /// node serves. A node that belongs to no fleet leaves it out.
+    pub fn join_nexus_fleet(&self, peers: Arc<dyn crate::nexus::NexusTaskPeers>) {
+        self.nexus_task_broker.join_fleet(crate::nexus::Fleet {
+            homes: self.discovery.1.clone(),
+            peers,
+        });
+    }
+
+    /// This node's hold on the bundle of a Nexus task queue, if it has one.
+    pub fn nexus_queue_hold(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+    ) -> Option<crate::nexus::NexusQueueHold> {
+        self.discovery.1.nexus_home(namespace_id, task_queue).1
+    }
+
     /// Wait for seeded startup reconstruction. A failure leaves the home
     /// non-serving and returns its diagnostic; no partially repaired state serves.
     pub async fn ready(&self) -> Result<()> {
@@ -1634,9 +1677,22 @@ where
     /// Attach a durable Worker Deployment registry, enabling version-aware
     /// (v2) task routing. Without it traffic is dispatched unversioned;
     /// routing must not depend on this being present.
+    ///
+    /// The registry writes every form of this release. A process on a store that
+    /// nodes of the release before may share uses [`Self::with_worker_deployments`].
     pub fn with_worker_deployment_repository(
         self,
         repository: Arc<dyn WorkerDeploymentRepository>,
+    ) -> Self {
+        self.with_worker_deployments(repository, SharedFormsHandle::new(SharedForms::Current))
+    }
+
+    /// Attach a durable Worker Deployment registry that writes only the forms
+    /// that `shared_forms` allows, the handle that the process read at its start.
+    pub fn with_worker_deployments(
+        self,
+        repository: Arc<dyn WorkerDeploymentRepository>,
+        shared_forms: SharedFormsHandle,
     ) -> Self {
         *self
             .worker_deployment_registry
@@ -1648,6 +1704,7 @@ where
                 self.worker_registry.clone(),
                 self.clock.clone(),
             )
+            .with_shared_forms(shared_forms)
             .with_shutdown(self.runtime_shutdown.clone())
             .with_identity_source(self.identities.clone()),
         );
@@ -1772,7 +1829,7 @@ where
                         .list_workflow_dispatch_for_home(ShardId(id), after, limit)
                         .await?;
                     for key in &keys {
-                        let LoadedRun::Existing(state) = self.repo.load_run(*key).await? else {
+                        let Some(state) = self.load_counted(*key).await? else {
                             continue;
                         };
                         if let Some(row) =
@@ -1780,7 +1837,7 @@ where
                             && row.sticky
                             && row.namespace_id == queue.namespace_id
                             && row.queue_name == queue.task_queue
-                            && let Some((task, _)) = source.resolve(&row).await?
+                            && let Ok((task, _)) = source.resolve(&row).await?
                             && task.queue == *queue
                         {
                             add_dispatch_stat(&mut stats, &row, self.clock.now());
@@ -1833,6 +1890,34 @@ where
                 .await;
         }
         true
+    }
+
+    /// End every wait of a caller that this node can end for it: the open
+    /// workflow, activity and Nexus polls answer empty, a poll that waits to
+    /// register its queue gives up, and a caller that waits for an update's
+    /// stage gets the stage reached so far. Each is the answer that the call
+    /// gives at the end of its own time.
+    ///
+    /// For a node that stops, so there is no way back: a later poll gets no task
+    /// either. It answers empty at once, so whoever still lets polls in has to
+    /// refuse them first, or their workers ask again without a pause.
+    ///
+    /// No call is dropped. One that has taken a task goes on to start it and
+    /// deliver it. A query isn't ended: it has no empty answer, and its worker
+    /// may be about to answer.
+    pub async fn stop_polls(&self) {
+        let deployments = self
+            .worker_deployment_registry
+            .read()
+            .expect("worker deployment registry lock poisoned")
+            .clone();
+        if let Some(deployments) = deployments {
+            deployments.stop_polls();
+        }
+        self.broker.stop_polls().await;
+        self.activity_broker.stop_polls().await;
+        self.nexus_task_broker.stop_polls().await;
+        self.update_waits_stopped.cancel();
     }
 
     pub fn buffered_queries(&self) -> BufferedQueryRegistry {
@@ -1945,6 +2030,13 @@ where
         self.runtime_drain.clone()
     }
 
+    /// What this node knows of its placement controllers' release, now and as it
+    /// changes. A node that takes no shard because its controllers are older says
+    /// so here. It stays `Unknown` on a node without a controller.
+    pub fn controller_release(&self) -> watch::Receiver<ControllerRelease> {
+        self.controller_release.subscribe()
+    }
+
     /// Snapshot this node's load for a membership heartbeat: owned shards,
     /// per-lane queue pressure, outstanding workflow-task replies, and the
     /// caller-supplied connection headroom.
@@ -1997,6 +2089,24 @@ where
     #[cfg(test)]
     pub(super) fn lane_index(&self, run_key: RunKey) -> usize {
         crate::scanner::lane_index_for_run_key(run_key, self.lanes.len())
+    }
+
+    /// Leave all new work between workflows to the outbound driver's round.
+    #[cfg(test)]
+    pub(crate) fn lose_announced_work(&self) {
+        self.outbound_publisher.announced.lose();
+    }
+
+    /// The new work that the outbound driver hasn't heard of since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_lost_work(&self) -> Vec<crate::outbound::driver::Work> {
+        self.outbound_publisher.announced.take_lost()
+    }
+
+    /// The other hint of a commit: it brings the outbound driver's next pass forward.
+    #[cfg(test)]
+    pub(crate) fn outbound_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.outbound_publisher.outbound_wake.clone()
     }
 
     /// Cancel the background timer scanner and wait for
@@ -2584,13 +2694,12 @@ pub(crate) mod tests {
         timeout::{
             WorkflowTimeoutEntry, WorkflowTimeoutScannerConfig, WorkflowTimeoutTrackingState,
             WorkflowTimeoutViolation, evaluate_workflow_timeout, scan_workflow_timeouts_once,
-            workflow_timeout_retry_state,
         },
     };
     use tokeira_kernel::{
         CallbackSpec, CallbackState, CallbackTrigger, CompletionCallback, Link, OnConflictOptions,
-        Reject, RetryState, VersioningBehavior, WorkerDeploymentVersionRef,
-        WorkflowTaskFailedCause, WorkflowVersioningInfo,
+        Reject, VersioningBehavior, WorkerDeploymentVersionRef, WorkflowTaskFailedCause,
+        WorkflowVersioningInfo,
     };
     use tokeira_storage::{
         BacklogEntry, BuildId as StoredBuildId, CommitResult, DeploymentName,
@@ -3932,16 +4041,11 @@ pub(crate) mod tests {
         assert_eq!(config.max_timeouts_per_scan, 100);
     }
 
-    #[test]
-    fn endpoint_registry_lookup_returns_registered_address() {
-        use crate::nexus::{
-            InMemoryNexusEndpointStore, NexusEndpointSpec, NexusEndpointSpecTarget,
-            NexusEndpointStore,
-        };
-        // The registry now resolves against the live store; seed an endpoint through
-        // the store's create path (server-authored id/version) and resolve by name.
-        let store = std::sync::Arc::new(InMemoryNexusEndpointStore::new());
-        store
+    #[tokio::test]
+    async fn endpoint_registry_lookup_returns_registered_address() {
+        use crate::nexus::{NexusEndpointSpec, NexusEndpointSpecTarget};
+        let registry = NexusEndpointRegistry::default();
+        registry
             .create(
                 NexusEndpointSpec {
                     name: "payments".to_string(),
@@ -3952,11 +4056,13 @@ pub(crate) mod tests {
                 },
                 0,
             )
+            .await
             .expect("create endpoint");
-        let registry = NexusEndpointRegistry::new(store);
         assert_eq!(
             registry
                 .resolve("payments")
+                .await
+                .expect("lookup")
                 .and_then(|config| match &config.target {
                     EndpointTarget::External { address } => Some(address.clone()),
                     EndpointTarget::Worker { .. } => None,
@@ -3964,7 +4070,7 @@ pub(crate) mod tests {
                 .as_deref(),
             Some("http://payments")
         );
-        assert!(registry.resolve("missing").is_none());
+        assert!(registry.resolve("missing").await.expect("lookup").is_none());
     }
 
     #[test]
@@ -4126,29 +4232,6 @@ pub(crate) mod tests {
                     return Ok(());
                 }
             prop_assert_eq!(result, None);
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn property_workflow_timeout_retry_state_derivation(has_retry_policy in any::<bool>()) {
-            let entry = WorkflowTimeoutEntry {
-                recorded_execution_expiration: None,
-                run_key: RunKey::new(),
-            shard_id: ShardId(0),
-                workflow_execution_timeout: Some(Duration::seconds(1)),
-                workflow_run_timeout: None,
-                workflow_start_delay: None,
-                started_at: OffsetDateTime::now_utc() - Duration::seconds(10),
-                first_run_started_at: None,
-                has_retry_policy,
-            };
-            let expected = if has_retry_policy {
-                RetryState::Timeout
-            } else {
-                RetryState::RetryPolicyNotSet
-            };
-            prop_assert_eq!(workflow_timeout_retry_state(&entry), expected);
         }
     }
 
@@ -4817,6 +4900,13 @@ pub(crate) mod tests {
         }
 
         async fn load_run(&self, _run_key: RunKey) -> Result<LoadedRun> {
+            panic!("unused in timer scanner tests")
+        }
+
+        async fn load_run_identity(
+            &self,
+            _run_key: RunKey,
+        ) -> Result<Option<(tokeira_types::NamespaceId, tokeira_types::WorkflowId)>> {
             panic!("unused in timer scanner tests")
         }
 

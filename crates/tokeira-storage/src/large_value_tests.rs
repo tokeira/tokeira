@@ -362,7 +362,7 @@ pub(crate) async fn nodes_over_the_part_size_read_back(repo: &dyn ChasmNodeRepos
         );
         assert_reads(repo, &key, &nodes, &child).await;
     }
-    repo.delete_execution(&key)
+    repo.delete_execution(&key, None)
         .await
         .expect("deletes the execution");
     assert_eq!(

@@ -21,17 +21,16 @@ checked against its source.
 - [Outbound recovery](../outbound-dispatch-recovery/design.md) owns
   fencing, target verification, first-task gates, retention and close
   intents. Keep one delivery path for local and remote targets.
-- `.kiro/specs/online-upgrades/requirements.md` and
-  `.kiro/specs/online-upgrades/design.md` supply the store floor, cache
-  and shape selection. They are a prerequisite for enabling writes in a
-  mixed deployment. No feature switch, SQL migration, bulk rewrite,
-  new queue, target reservation or compatibility claim is needed.
+- `.kiro/specs/online-upgrades/design.md` moves the shards of a store in
+  use from nodes of release 0.9.1 to nodes of this release. It says what
+  0.9.1 makes of a run that this release wrote.
+- No feature switch, SQL migration, bulk rewrite, new queue, target
+  reservation or compatibility claim is needed.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
-    Floor[Cached release floor] --> Apply
     Command[Complete workflow task] --> Apply[Validate and apply in the parent lane]
     Apply --> Commit[Commit parent history and pending entries]
     Commit --> Reply[Return completion]
@@ -236,8 +235,8 @@ ordinary signal, but fails the child-only check.
    cancel with reason `invoice paid`, return that text in the sender's
    history and use it as the target's `WorkflowExecutionCancelRequested`
    cause. The receiving node reads the committed event on either route.
-   A reason absent from a stored initiation means the empty string at
-   Current. A closed target or a repeated cancellation adds no event
+   A reason absent from a stored initiation means the empty string.
+   A closed target or a repeated cancellation adds no event
    and cannot overwrite an earlier cause
    (`service/history/historybuilder/event_factory.go:588-594,623-635 @ v1.32.0`,
    `service/history/transfer_queue_active_task_executor.go:1620-1635 @ v1.32.0`,
@@ -517,13 +516,14 @@ contains only the [five Describe fields](#describe-after-close), in
 wire field order, using the existing domain types and an optional run
 ID. No namespace, header, seed or delivery metadata travels with it.
 Bound the copy by the number of active entries at close. An open run
-has no copy. At Current a closing run records even an empty list so
+has no copy. A closing run records even an empty list so
 Describe can distinguish a known empty result from a missing copy.
 This saves a history scan when no children are pending. The list adds
-a few bytes to every run closed at Current, plus the rows themselves.
-Every run closed at Current uses TKW6 because every close keeps its Describe fields.
+a few bytes to every closed run, plus the rows themselves.
+Every run that this release closes has section 18, because every close
+keeps its Describe fields.
 
-For a closed run encoded without a copy, Describe alone folds the
+For a run that release 0.9.1 closed, without a copy, Describe alone folds the
 selected run's committed child events through close by initiation. Read
 in `HISTORY_READ_PAGE` pages and retain only the outstanding rows. Stop
 at that run's close, fail on missing required history and never write
@@ -544,60 +544,76 @@ initiation. Read them as a sequence, inserting by the value's
 initiation **before** any collection by workflow ID could discard a
 pair. Validate ID agreement, positive unique initiations and ordering.
 For unique workflow IDs these are precisely the frozen sorted map bytes.
-For repeated IDs this sequence requires an explicit version. Compute
-`has_repeated_child_id(state: &WorkflowState) -> bool` over all
-active entries, including unstarted children and different target
-namespaces. Use the existing pending count to bound scratch space.
-Share `needs_tkw6 = has_repeated_child_id(state) ||
-state.closed_children_for_describe.is_some()` between measurement,
-writing, reading and snapshot selection.
+
+A run's stored state keeps the `TKW4` envelope, which release 0.9.1 reads.
+Its pairs hold only the oldest child of each workflow ID, so their bytes
+always have the frozen form. `younger_children(state: &WorkflowState)`
+gives the others. It looks at all active entries, including unstarted
+children and different target namespaces. Use the existing pending count
+to bound scratch space. Measurement and writing share one function that
+divides a run into its positional state and its sections. A snapshot of
+version 10 holds all pairs. Its selection asks one question of each run:
+does it have a younger child or a Describe copy?
 
 | Content at the write | Encoding and checks |
 |---|---|
-| Unique active workflow IDs and no Describe copy | Keep the TKW4 body or TKW5 when inherited build, activity builds or required Nexus attempt data select it. Re-evaluate every write, including after a failure or removal. Replay overlap, seeds, old history and buffered answers alone never select TKW6. |
-| Repeated active workflow ID or a Describe copy | Prefix `TKW6` (`0x544B5736`). Follow the TKW5 field order through the Nexus-required flag, inherited build and activity builds. Append the required positional option for the copy before the existing extension. Permit empty routing and Nexus data. The same envelope covers both cases. |
-| Read TKWS, TKW2, TKW3, TKW4 or TKW5 | Decode the frozen pairs, verify each key and reject any repetition. Preserve legacy outbound preparation, receipts, extension checks and the TKW5 data requirement. Never downgrade an in-memory duplicate by keeping one value. |
-| Any live run needs TKW6 or any retained source is TKW6 | Write version 10. Append the same positional option to each version 9 run tuple. Keep the checked pair reader, history, audit, intents and mandatory framed extension. A retained encoded source counts even after logical deletion. |
-| Other snapshots | Preserve versions 8 and 9 and their readers. Check live runs, retained TKW5, buffered starts, revisions, builds, Nexus, both history copies and embedded intent versions exactly as `snapshot_version` does. Equal IDs in different parent runs alone never select 10. |
+| Unique active workflow IDs and no Describe copy | Write neither section. The bytes are those of a run without this feature. Re-evaluate every write, including after a failure or removal. Replay overlap, seeds, old history and buffered answers alone never write a section. |
+| Repeated active workflow ID | Keep the oldest child of each workflow ID in the pairs. Write the younger ones in section 19, `YOUNGER_CHILDREN_SECTION`, as a postcard `Vec<ChildWorkflowState>` in order of initiation. |
+| Describe copy | Write section 18, `CHILDREN_AT_CLOSE_SECTION`, as a postcard `Vec<ChildAtClose>` in order of initiation, also for an empty list. |
+| Read TKWS, TKW2, TKW3 or TKW4 | Decode the frozen pairs, verify each key and reject any repetition. Only TKW4 can have sections 18 and 19. Add their children and their copy after that check. Preserve legacy outbound preparation, receipts and extension checks. Never downgrade an in-memory duplicate by keeping one value. |
+| Read the words `TKW5` and `TKW6` | Refuse them. Development builds wrote them and no release did. They are never used again, because a store may still hold them. |
+| Any live or retained run has a repeated ID or a copy | Write version 10. Append the copy as a positional option to each version 9 run tuple. Keep the checked pair reader, history, audit, intents and mandatory framed extension. A retained run counts for what it holds, even after logical deletion. |
+| Other snapshots | Preserve versions 8 and 9 and their readers. Check live and retained runs, buffered starts, revisions, builds, Nexus, both history copies and embedded intent versions exactly as `snapshot_version` does. Equal IDs in different parent runs alone never select 10. |
 
 Reject a copy on an open run, a copy alongside active entries, or rows
-with nonpositive, repeated or unordered initiated IDs. A TKW6 run must
-satisfy `needs_tkw6`. Never populate active entries from a copy. Keep
+with nonpositive, repeated or unordered initiated IDs. Reject a section
+19 that is empty or unordered, or that holds a child without an older one
+of its workflow ID. Never populate active entries from a copy. Keep
 explicit version 9 branches in capture, restore, extension framing
 and trailer tests. On restore validate all retained sources and reject
 a version inconsistent with its contents before publishing a store.
-An older reader rejects the TKW6 prefix with `BlobFormatError` or
-snapshot 10 with `SnapshotError::VersionMismatch` before decoding
-the body. Unknown extension sections can be dropped on rewrite, so they
-cannot protect a second pending entry or the Describe copy. See
-`crates/tokeira-storage/src/codec.rs:39-77,312-319,424-443,625-667,692-768,1555-1578`
-and `crates/tokeira-storage/src/memory.rs:840-864,898-953,1031-1077,1184-1255,1420-1426`.
+
+Release 0.9.1 reads such a run and skips both sections. It sees one child
+for each workflow ID. That has to be the oldest, whose result 0.9.1 may
+have to deliver. If it saw a younger one instead, it would take that result
+for obsolete and drop it
+(`crates/tokeira-runtime/src/publisher/outbound/close.rs @ v0.9.1`). It
+can't start a child that it doesn't see, and the sender tries again.
+A rewrite by 0.9.1 would lose the sections. It never writes such a run,
+because a run gets a section only on a shard that has moved to this release,
+and such a shard never goes back. An older reader rejects snapshot 10 with
+`SnapshotError::VersionMismatch` before decoding the body. See
+`crates/tokeira-storage/src/codec.rs`, its module `older_view` and
+`crates/tokeira-storage/src/memory.rs`.
 
 The child map requires no change to persisted history. External commands
 store the restriction and cancel reason in the initiating event. Postcard
 has no field boundary where a reader could detect an appended string.
-Use the existing TKH3 envelope with these append-only tags.
+So the live events have these append-only kinds.
 
-| Event | Tag | Payload after the ordinary initiation fields |
+| Event | Tag | Fields after those of the ordinary initiation |
 |---|---|---|
 | Child-only signal | `0x47` | None. The tag means true. |
 | Child-only cancel with empty reason | `0x48` | None. The tag means true. |
 | Cancel with a nonempty reason | `0x49` | The child-only boolean followed by the reason string. |
 
-An unrestricted signal or unrestricted cancel with no reason keeps its
-original tag and bytes. The target's cancellation event already has a
-string for the cause. No other event layout changes.
-Include the variants in `requires_v3`, history sizes, replay, outbound
+A stored batch doesn't hold these kinds. It holds the ordinary initiation,
+and beside it, in section 27, the flag and the reason (`External` in
+`crates/tokeira-storage/src/codec/history_details.rs`). An unrestricted
+signal or unrestricted cancel with no reason has no such detail and keeps
+its bytes. The target's cancellation event already has a string for the
+cause. No other event changes.
+Include the variants in history sizes, replay, outbound
 repair, both snapshot history copies and wire conversion. These
 commands are never buffered (`service/history/historybuilder/event_store.go:319-336 @ v1.32.0`).
 They require no new hot-state or pending-operation field. A true flag
-or a nonempty reason selects TKH3 for the batch and at least snapshot 9
-for either history copy. A run requiring TKW6 takes precedence for
-snapshot 10. Release 0.9.1 accepts only TKHB and TKH2 and rejects TKH3
-with `BlobFormatError` before reading any event. It accepts only snapshot
+or a nonempty reason selects at least snapshot 9 for either history copy.
+A run with a repeated workflow ID or a Describe copy takes precedence for
+snapshot 10. Release 0.9.1 reads the ordinary initiation, without the flag
+and the reason. What the sender does about that is in
+`.kiro/specs/online-upgrades/design.md`. 0.9.1 accepts only snapshot
 8 and rejects 9 and 10 with `SnapshotError::VersionMismatch` before
-reading the body (`crates/tokeira-storage/src/codec.rs:107-111,694-704,791-814 @ v0.9.1`
-and `crates/tokeira-storage/src/memory.rs:879-889,1004 @ v0.9.1`).
+reading the body (`crates/tokeira-storage/src/memory.rs:879-889,1004 @ v0.9.1`).
 
 No SQL migration is needed. `run_operation` already conflicts on
 `(source_run_key, kind, initiating_event_id)`. Seeds, release records
@@ -607,65 +623,53 @@ existing sorted close ordinals and bounded close batches
 `crates/tokeira-storage/src/outbound.rs:313-366,594-632`,
 `crates/tokeira-kernel/src/outbound.rs:115-157`).
 
-### Release floor
+### While both releases serve
 
-A binary's ability to decode the new shape does not authorize a write.
-Read all supported formats throughout. Use the same cached shape level
-for admission, reset, event encoding, derivation and publication of
-each transition. No floor query on the request path.
+A store in use goes from release 0.9.1 to this release shard by shard
+(`.kiro/specs/online-upgrades/design.md`). One node owns a shard at a
+time, and a shard that has moved never goes back. This contract holds for
+a run as soon as its shard has moved. No code asks which releases are
+running, and the operator gives no command.
 
-**Extension to the online upgrade rule.** The lane normally lowers
-state and events after the kernel returns, without changing the kernel
-(`.kiro/specs/online-upgrades/design.md:192-206`). An accepted duplicate
-already owns an initiation and a start. Lowering cannot remove either
-without losing a command. For live completion only, `lane.rs::apply_attempt`
-therefore passes `child_admission: ChildStartAdmission` to a pure
-`Kernel::apply_with_child_admission(loaded, command, child_admission)`.
-The ordinary `apply` entry point uses `ByInitiation`. Pass the choice
-through `apply_workflow_task_completed` to `apply_workflow_command` for
-`WorkflowTaskCompleted`, `WorkflowTaskCompletedWithCron` and
-`WorkflowTaskCompletedWithRetry`. The kernel never reads the cache.
-The choice is neither persisted nor supplied by the worker. Replay,
-including reset prefix replay, never reads it or revalidates admission
-(`crates/tokeira-runtime/src/lane.rs:2572-2592`,
-`crates/tokeira-kernel/src/kernel.rs:286-290,404-416,2653-2661`).
+What happens to a second start of `invoice` while the first is pending
+depends on who owns the two shards:
 
-- **Below the introducing release**, `ShapeLevel::V091` selects
-  `RejectPendingId`. Reject a duplicate before recording its initiation as
-  `Reject::DuplicateChildWorkflowId` in
-  `crates/tokeira-kernel/src/kernel.rs:6295-6297 @ v0.9.1`. Keep the
-  previous external-command semantics, TKH2, TKW4 and previous
-  derivation. Lower tags `0x47`, `0x48` and `0x49` to the ordinary
-  unrestricted initiation, omitting the reason and keeping the target
-  and control. Use the released reason `cancel requested by external
-  workflow <sender workflow ID>` for the dispatch record and delivery
-  at that floor (`crates/tokeira-kernel/src/kernel.rs:6596 @ v0.9.1`,
-  `crates/tokeira-runtime/src/publisher/outbound/delivery.rs:475-479 @ v0.9.1`).
-  Omit the Describe copy when lowering a close, before
-  deriving work or populating caches. If an incompatible
-  input reaches a writer with a lagging cache, refresh the floor and
-  retry off the lane. Refuse an impossible combination without writes.
-- **At the introducing release**, `ShapeLevel::Current` selects
-  `ByInitiation` on refresh, within five seconds of the raise. Only
-  then admit repeated starts and store Describe copies. A store with no mixed
-  binaries uses Current for embedded snapshots. Existing compatible
-  runs derive the same operation keys, so rekeying alone needs no
-  derivation bump or takeover scan.
-- A floor-aware older node refuses startup above its release. A lease
-  or claim take below the floor fails with `BelowReleaseFloor` and
-  the node stops serving. A forced offline read still fails on the
-  unknown envelope. Going back after raising the floor requires a
-  pre-raise restore.
+| Parent's shard | Child's shard | Second start |
+|---|---|---|
+| 0.9.1 | Either | 0.9.1 rejects the completion with `Reject::DuplicateChildWorkflowId` and records nothing of it (`crates/tokeira-kernel/src/kernel.rs:6295-6297 @ v0.9.1`). The workflow task is tried again. The next try after the move succeeds. |
+| This release | This release | Accepted and delivered. |
+| This release | 0.9.1 | Accepted. A failure under the [start decision](#start-decision) is recorded at once, because the sender decides it. A start or a replacement can wait for the child's shard to move. |
 
-See `.kiro/specs/online-upgrades/requirements.md:219-227,261-304,354-365`
-and `.kiro/specs/online-upgrades/design.md:171-206,235-243`.
+**Nothing is lost in the last case.** Suppose initiations 7 and 12 both
+name `invoice` and a node of 0.9.1 owns the child's shard.
+
+- That node reads the parent's run from the store and sees only 7, the
+  oldest. It accepts and delivers work for 7 as before.
+- It finds no operation for 12 in the run and answers `Obsolete`. For
+  the sender that isn't the end of the work. Its own run still derives the
+  operation, so it records no answer, finds the operation again and sends
+  it again after a second (`crates/tokeira-runtime/src/outbound/driver.rs`).
+  The parent and its other work go on.
+- 12 has no result that 0.9.1 could drop, because 0.9.1 can't start it
+  while 7 is pending. Once 7 has finished, 12 is the oldest child of its
+  workflow ID and 0.9.1 sees it.
+
+The kernel has one admission rule, with no choice for the caller. Replay
+rebuilds the children from history, whichever release wrote it. A run that
+0.9.1 wrote derives the same operation keys, so it needs no rewrite and no
+extra scan when its shard moves.
+
+The upgrade design's part on work between shards says what a node of 0.9.1
+does with a cancel or a signal that carries a reason or is for children
+only. After the upgrade's migrations are recorded, only a backup from
+before it leads back to 0.9.1.
 
 ## Feature interactions
 
 | Feature | Effect |
 |---|---|
 | Workflow pause | Accept external answers while paused. Coalesce the wakeup on resume. Avoid scheduling during pause (`service/history/workflow/util.go:53-69 @ v1.32.0`, `service/history/api/update_workflow_util.go:79-90 @ v1.32.0`). |
-| Activity pause and reset | Activity identity, timers and pause state do not select children. Preserve their fields across every envelope. |
+| Activity pause and reset | Activity identity, timers and pause state do not select children. Preserve their fields whatever sections the run has. |
 | Sticky queues | Existing routing and sticky fallback select the worker. Both carry identical event links. |
 | Transient and speculative tasks | Use the committed initiation ID after task materialization. An abandoned completion leaves no work to deliver. |
 | Buffered events | Confirm or retire in state on receipt. Flush once, including inline delivery, with the real Started IDs. |
@@ -693,9 +697,7 @@ with the exact payload and identity.
 *For any* interleaving of starts, confirmations, retries and the five
 outcomes with inline and ordinary task boundaries, replay of each
 committed prefix plus its durable buffer SHALL agree with live child
-state and links. Before comparing with stored state, lower replay output
-as the live lane did at close. For a close below the floor, drop the
-replayed Describe copy. For a close at Current, compare the copy too,
+state and links. Compare the Describe copy of a close too,
 even when empty. Compare derived work after restoring the same private
 metadata. Check missing Started, mismatched identities, both event
 orders, coalesced tasks and at most one verified release per initiation.
@@ -724,11 +726,13 @@ both the event number and workflow ID after a fork to test refusal.
 routing data, Nexus data, history, audit, intents and retained runs,
 encoding and decoding SHALL preserve the state, measured length and
 derived work. Compare unique maps without a copy with frozen bytes.
-Check the exact envelope and snapshot predicates before and after
+Check the exact section and snapshot predicates before and after
 removal and close, including an empty copy, one row, repeated IDs
-and a retained source as the only reason to select version 10. Frozen older
-readers refuse TKW6 and snapshot 10 before reading a body, even a
-truncated one. Reject malformed pairs or a mismatched version.
+and a retained source as the only reason to select version 10. The frozen
+reader of release 0.9.1 reads every encoded run, with the oldest child of
+each workflow ID and no other. Frozen older readers refuse snapshot 10
+before reading a body, even a truncated one. Reject malformed pairs or
+sections and a mismatched version.
 
 **Validates: Requirements 6.1–6.5, 6.8**
 
@@ -747,7 +751,7 @@ only the copy and require identical derived work and reset behaviour.
 Explicit and current cancels and signals with either child-only value
 SHALL affect at most the selected execution. For any cancel reason,
 including empty and non-ASCII text, the initiation and the target's
-first cancellation cause SHALL agree with the command at Current.
+first cancellation cause SHALL agree with the command.
 Exercise both routes and duplicate delivery. Each close intent can
 affect only its proven chain, including after redelivery.
 
@@ -756,19 +760,20 @@ affect only its proven chain, including after redelivery.
 ### Property 6: Retry and upgrade safety
 
 *For any* sequence of delivery failures, lost replies, parent closes,
-ownership changes and floor refreshes, each attempt SHALL release its
+ownership changes and shard moves, each attempt SHALL release its
 slot and preserve one verified outcome or retryable operation until
 obsolete. While one delivery is held, another parent command and
-unrelated work on that shard can complete. Below the floor the
-reference is the previous release's acceptance, bytes and derivation.
-Reject a duplicate completion without partial effects, raise the floor
-and admit the retry on refresh. Replaying the same committed events
-under either cache value gives identical child state, including the
-Describe copy derived from the prefix. Before comparing with stored
-state, lower the replay result using the cached floor at close. For
-example, if the floor rose after close, drop the replayed copy even
-after the cache refreshes. Above the floor, no accepted child is lost
-on a cache miss or restart.
+unrelated work on that shard can complete.
+
+Let some child shards belong to an owner that reads the parent with
+release 0.9.1's decoder and derives its work as 0.9.1 does. That owner
+SHALL see the oldest pending child of each workflow ID and no other. Its
+result for that child SHALL be recorded once. It SHALL start no younger
+child, and each younger child SHALL start once its shard has moved or it
+has become the oldest, exactly once. Replaying the same committed events
+SHALL give identical child state, including the Describe copy derived
+from the prefix, whichever releases own the shards. No accepted child is
+lost on a restart.
 
 **Validates: Requirements 2.5–2.7, 3.8, 6.6–6.10**
 
@@ -776,7 +781,8 @@ on a cache miss or restart.
 
 | Condition | Internal result | Visible result |
 |---|---|---|
-| Duplicate child ID below the release floor | `Reject::DuplicateChildWorkflowId` before initiation | The completion fails. While the ID remains pending the SDK retries the workflow task until the floor rises. This can last indefinitely if the floor stays low. Refresh takes at most five seconds after the raise, then the next retry can proceed. No other work on the parent or shard is held. |
+| Pending child ID repeated on a shard that release 0.9.1 still owns | 0.9.1's `Reject::DuplicateChildWorkflowId` before initiation | The completion fails. While the ID remains pending, the workflow task is tried again and fails, until the shard has moved. No other work on the parent or shard is held. |
+| Start of a younger child sent to a node of release 0.9.1 | The peer answers `Obsolete` | None. The start stays pending and is sent again until the child's shard has moved or the older child has finished. |
 | Invalid same-completion cancel or child limit | Command rejection with the corresponding workflow-task failure cause | No partial child effects. The task fails with the cause in the requirements. |
 | Definitive conflict or reuse refusal | `ChildStartResult::Failed` | Start failure on this initiation. The completion that issued the start succeeds. |
 | Missing or mismatched confirmation | `StaleChildConfirmation` for exactly one other candidate with that workflow ID, otherwise `UnknownChild` | No new history. Use a sole candidate only to report the expected ID. |
@@ -836,9 +842,10 @@ keys and replacement races.
   engine. In storage extend `property_hot_state_blobs_round_trip_with_their_times`,
   `property_snapshot_malformed_input_refused`,
   `snapshot_9_run_layout_has_stable_bytes` and
-  `retained_inherited_run_alone_selects_snapshot_9`. Test retained-only
-  TKW6, both history copies, true and false external flags and a
-  previous reader that cannot reach the body. Cover malformed Describe
+  `retained_inherited_run_alone_selects_snapshot_9`. Test a retained run
+  as the only one with a repeated ID or a copy, both history copies, true
+  and false external flags and a previous reader that cannot reach the
+  snapshot's body. Cover malformed sections 18 and 19, malformed Describe
   rows, an empty copy and a closed run without one. Verify a paged
   Describe of that run makes no writes and a stored copy needs no
   history read.

@@ -13,11 +13,11 @@ use tokeira_chasm::{
     EngineComponent, ExecutionKey, FieldRegistry, Lifecycle, LifecycleState, MutableContext,
     PureTaskHandler, Registry, RootComponent, SearchAttributeProvider, SearchAttributes,
     SideEffectTaskHandler, Task, TaskKind, TaskOutcome, TaskValidity, TerminateReason,
-    VisibilityContributor, VisibilitySnapshot, task_type_id_for_fqn,
+    VersionedTransition, VisibilityContributor, VisibilitySnapshot, task_type_id_for_fqn,
 };
 use tokeira_storage::{
     ChasmNodeRepository, CurrentExecution, CurrentExecutionCursor, CurrentRun,
-    InMemoryChasmNodeStore, NodePersistOutcome, NodeWrite,
+    InMemoryChasmNodeStore, NodePersistOutcome, NodeWrite, PersistenceCapacityExhausted,
 };
 
 use super::{
@@ -296,6 +296,20 @@ pub(super) struct ConflictingStore {
     pub inner: InMemoryChasmNodeStore,
     pub conflicts: AtomicUsize,
     pub create_conflicts: AtomicUsize,
+    /// A run whose nodes are gone while its row is there, as after a deletion by a node
+    /// that knows no rows of replaced runs.
+    pub gone: Mutex<Option<ExecutionKey>>,
+    pub reads: Mutex<Reads>,
+}
+
+/// What [`ConflictingStore`] does with a read of an execution.
+#[derive(Clone, Copy, Default)]
+pub(super) enum Reads {
+    #[default]
+    Answered,
+    /// As when this node has no connection to spare.
+    Refused,
+    Unanswered,
 }
 #[async_trait]
 impl ChasmNodeRepository for ConflictingStore {
@@ -360,28 +374,31 @@ impl ChasmNodeRepository for ConflictingStore {
             .scan_current_executions(status, after, limit)
             .await
     }
-    async fn backfill_current_executions(
+    async fn forget_replaced_execution(
         &self,
+        key: &ExecutionKey,
         archetype_id: u32,
-        batch: usize,
-    ) -> anyhow::Result<usize> {
+    ) -> anyhow::Result<()> {
         self.inner
-            .backfill_current_executions(archetype_id, batch)
+            .forget_replaced_execution(key, archetype_id)
             .await
     }
     async fn distinct_archetypes(&self) -> anyhow::Result<Vec<(u32, u64)>> {
         self.inner.distinct_archetypes().await
     }
-    async fn backfill_marker_set(&self, name: &str) -> anyhow::Result<bool> {
-        self.inner.backfill_marker_set(name).await
-    }
-    async fn set_backfill_marker(&self, name: &str) -> anyhow::Result<()> {
-        self.inner.set_backfill_marker(name).await
-    }
     async fn load_execution(
         &self,
         key: &ExecutionKey,
     ) -> anyhow::Result<Vec<(Vec<u8>, ChasmNode)>> {
+        if self.gone.lock().unwrap().as_ref() == Some(key) {
+            return Ok(Vec::new());
+        }
+        let reads = *self.reads.lock().unwrap();
+        match reads {
+            Reads::Answered => {}
+            Reads::Refused => return Err(PersistenceCapacityExhausted.into()),
+            Reads::Unanswered => std::future::pending().await,
+        }
         self.inner.load_execution(key).await
     }
     async fn load_subtree(
@@ -391,10 +408,24 @@ impl ChasmNodeRepository for ConflictingStore {
     ) -> anyhow::Result<Vec<(Vec<u8>, ChasmNode)>> {
         self.inner.load_subtree(key, prefix).await
     }
-    async fn delete_execution(&self, key: &ExecutionKey) -> anyhow::Result<()> {
-        self.inner.delete_execution(key).await
+    async fn delete_execution(
+        &self,
+        key: &ExecutionKey,
+        root: Option<VersionedTransition>,
+    ) -> anyhow::Result<NodePersistOutcome> {
+        self.inner.delete_execution(key, root).await
     }
     async fn scan_executions(&self) -> anyhow::Result<Vec<(ExecutionKey, ChasmNode)>> {
         self.inner.scan_executions().await
+    }
+    async fn namespace_executions(
+        &self,
+        namespace_id: &str,
+        after: Option<&ExecutionKey>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<ExecutionKey>> {
+        self.inner
+            .namespace_executions(namespace_id, after, limit)
+            .await
     }
 }

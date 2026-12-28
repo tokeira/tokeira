@@ -7,34 +7,31 @@
 //! rows current. Rows below the run's version are deleted afterwards. No transaction
 //! here writes more than [`TRANSACTION_ROW_BUDGET`] rows.
 //!
-//! The copy moves the earlier `execution_visibility_attr_index` into this layout once,
-//! before anything can apply an image. Its position and completion live in
-//! `execution_visibility_attr_copy`, read `FOR UPDATE` by each of its transactions.
+//! Releases before 0.7.0 wrote `execution_visibility_attr_index` instead, which 0.7.0
+//! to 0.9.1 copied into this layout when they started. Nothing reads that table any
+//! more, so a run whose rows weren't copied has no attributes here.
 
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    future::Future,
-    ops::Range,
-    time::Duration,
-};
+use std::{collections::BTreeSet, future::Future, ops::Range, time::Duration};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Postgres, QueryBuilder};
-use time::OffsetDateTime;
-use tokeira_storage::{ConnectionDirector, DbClass, dsql::codec};
+use tokeira_storage::{
+    ProjectionRecord,
+    dsql::{VISIBILITY_ATTR_COPY, codec},
+};
 use tokeira_types::{NamespaceId, RunKey, SearchAttrValue};
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
 
 use super::{AttrCell, DsqlVisibilityStore, i64_from_u64, stored_attr_cells};
 use crate::types::{AttrDescriptor, ExecutionRow};
 
-/// Rows one transaction of the apply, its cleanup or the copy may write: under DSQL's
-/// 3,000, with room for the run's row and its rollup deltas.
+/// Rows one transaction of the apply or its cleanup may write: under DSQL's 3,000, with
+/// room for the run's row and its rollup deltas.
 pub(super) const TRANSACTION_ROW_BUDGET: usize = 2_500;
 
-/// Rows one statement writing cells, values or copies carries.
+/// Rows one statement writing cells or values carries.
 pub(super) const ROWS_PER_STATEMENT: usize = 128;
 
 /// The versioned index rows: one per value, element or token.
@@ -43,14 +40,13 @@ pub(super) const ATTR_CELL_TABLE: &str = "execution_visibility_attr_cell";
 /// The encoded values, one per attribute per image.
 pub(super) const ATTR_VALUE_TABLE: &str = "execution_visibility_attr_value";
 
-/// The copy's progress row in `execution_visibility_attr_copy`.
-pub(super) const ATTR_COPY_NAME: &str = "visibility_attr_cell_copy";
+/// The row of `execution_visibility_attr_copy` that an earlier release completed when it
+/// had copied every run into this layout, and that creation completes in a new store.
+pub(super) const ATTR_COPY_NAME: &str = VISIBILITY_ATTR_COPY;
 
-/// Runs one copy transaction reads from `execution_visibility_current`.
-pub(super) const COPY_RUN_PAGE: usize = 256;
-
-/// Copy transactions between progress logs.
-const COPY_LOG_EVERY: usize = 100;
+/// Rows the visibility pass reads at once: of the runs, of its records of runs that it
+/// can't restore, and of a namespace's registrations.
+pub(super) const RUN_PAGE: usize = 256;
 
 /// Conflicts a cleanup transaction retries before the cleanup gives up; what it leaves
 /// matches nothing and goes at the run's next cleanup.
@@ -70,6 +66,14 @@ impl Version {
         Self {
             epoch: row.authority_epoch,
             seq: row.source_transition_seq.0 as i64,
+        }
+    }
+
+    /// The version the sink publishes `image` at.
+    pub(super) fn of_image(image: &ProjectionRecord) -> Self {
+        Self {
+            epoch: image.context.authority_epoch,
+            seq: image.transition_seq.0 as i64,
         }
     }
 }
@@ -133,6 +137,9 @@ pub(super) struct ApplyRows {
     pub(super) deltas: usize,
     /// Memo overflow rows inserted, rewritten or removed in the guarded transaction.
     pub(super) memo_parts: usize,
+    /// The run's row in `visibility_unresolved`: one or none. The guarded transaction
+    /// deletes it, because the image it installs has all its values.
+    pub(super) unresolved: usize,
 }
 
 /// How an apply commits an image.
@@ -155,6 +162,7 @@ impl ApplyRows {
             + self.older_values
             + self.deltas
             + self.memo_parts
+            + self.unresolved
     }
 
     pub(super) fn plan(self) -> ApplyPlan {
@@ -168,13 +176,16 @@ impl ApplyRows {
     /// The flip writes the row, the values and the deltas. It also deletes the values
     /// below the version when they fit; otherwise cleanup does.
     pub(super) fn flip_deletes_older_values(self) -> bool {
-        1 + self.new_values + self.older_values + self.deltas + self.memo_parts
-            <= TRANSACTION_ROW_BUDGET
+        self.flip() + self.older_values <= TRANSACTION_ROW_BUDGET
     }
 
     /// Whether the flip alone fits, which the search-attribute limits always allow.
     pub(super) fn flip_fits(self) -> bool {
-        1 + self.new_values + self.deltas + self.memo_parts <= TRANSACTION_ROW_BUDGET
+        self.flip() <= TRANSACTION_ROW_BUDGET
+    }
+
+    fn flip(self) -> usize {
+        1 + self.new_values + self.deltas + self.memo_parts + self.unresolved
     }
 }
 
@@ -193,20 +204,23 @@ const CELL_COLUMNS: &str = "namespace_id, run_key, authority_epoch, source_trans
 
 /// Write `cells` at `version`, at most [`ROWS_PER_STATEMENT`] rows a statement. A
 /// cell already there, from a retried or concurrent apply of the same image, is left.
+/// Answers how many cells weren't there.
 pub(super) async fn insert_cells(
     connection: &mut PgConnection,
     namespace_id: NamespaceId,
     run_key: RunKey,
     version: Version,
     cells: &[ImageCell],
-) -> Result<()> {
+) -> Result<u64> {
+    let mut added = 0;
     for chunk in cells.chunks(ROWS_PER_STATEMENT) {
-        cell_insert(namespace_id, run_key, version, chunk)
+        added += cell_insert(namespace_id, run_key, version, chunk)
             .build()
             .execute(&mut *connection)
-            .await?;
+            .await?
+            .rows_affected();
     }
-    Ok(())
+    Ok(added)
 }
 
 /// The statement that writes `chunk` at `version`.
@@ -242,13 +256,15 @@ fn cell_insert(
 }
 
 /// Write `values` at `version`, at most [`ROWS_PER_STATEMENT`] rows a statement.
+/// Answers how many weren't there.
 pub(super) async fn insert_values(
     connection: &mut PgConnection,
     namespace_id: NamespaceId,
     run_key: RunKey,
     version: Version,
     values: &[ImageValue],
-) -> Result<()> {
+) -> Result<u64> {
+    let mut added = 0;
     for chunk in values.chunks(ROWS_PER_STATEMENT) {
         let mut insert = QueryBuilder::<Postgres>::new("INSERT INTO ");
         insert.push(ATTR_VALUE_TABLE).push(
@@ -265,33 +281,43 @@ pub(super) async fn insert_values(
                 .push_bind(value.value_data.as_slice());
         });
         insert.push(" ON CONFLICT DO NOTHING");
-        insert.build().execute(&mut *connection).await?;
+        added += insert
+            .build()
+            .execute(&mut *connection)
+            .await?
+            .rows_affected();
     }
-    Ok(())
+    Ok(added)
 }
 
-/// A run's cells and values below a version.
+/// What a run leaves for its next image to remove.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct BelowCounts {
     pub(super) cells: usize,
     pub(super) values: usize,
+    /// The run's row in `visibility_unresolved`, which has at most one a run.
+    pub(super) unresolved: usize,
 }
 
-/// Count the run's cells and values below `version`, over the run's key prefix.
+/// Count the run's cells and values below `version`, over the run's key prefix, and
+/// its record of an unrestored value. The record is counted here so that a publication
+/// that has none to remove, nearly every one, runs no statement for it.
 pub(super) async fn count_below(
     connection: &mut PgConnection,
     namespace_id: NamespaceId,
     run_key: RunKey,
     version: Version,
 ) -> Result<BelowCounts> {
-    let (cells, values): (i64, i64) = sqlx::query_as(
+    let (cells, values, unresolved): (i64, i64, i64) = sqlx::query_as(
         "SELECT \
            (SELECT COUNT(*) FROM execution_visibility_attr_cell \
             WHERE namespace_id = $1 AND run_key = $2 \
               AND (authority_epoch, source_transition_seq) < ($3, $4)), \
            (SELECT COUNT(*) FROM execution_visibility_attr_value \
             WHERE namespace_id = $1 AND run_key = $2 \
-              AND (authority_epoch, source_transition_seq) < ($3, $4))",
+              AND (authority_epoch, source_transition_seq) < ($3, $4)), \
+           (SELECT COUNT(*) FROM visibility_unresolved \
+            WHERE namespace_id = $1 AND run_key = $2)",
     )
     .bind(namespace_id.0)
     .bind(run_key.0)
@@ -302,7 +328,24 @@ pub(super) async fn count_below(
     Ok(BelowCounts {
         cells: usize::try_from(cells)?,
         values: usize::try_from(values)?,
+        unresolved: usize::try_from(unresolved)?,
     })
+}
+
+/// Delete the run's row in `visibility_unresolved`, in the caller's transaction, which
+/// has locked or written the run's publication. The pass locks it too before it records
+/// a run, so DSQL lets only one of the two commit and no record outlives its version.
+pub(super) async fn delete_unresolved(
+    connection: &mut PgConnection,
+    namespace_id: NamespaceId,
+    run_key: RunKey,
+) -> Result<()> {
+    sqlx::query("DELETE FROM visibility_unresolved WHERE namespace_id = $1 AND run_key = $2")
+        .bind(namespace_id.0)
+        .bind(run_key.0)
+        .execute(connection)
+        .await?;
+    Ok(())
 }
 
 /// Push the cleanup's predicate: the run's rows strictly below `version`. Rows at or
@@ -521,77 +564,13 @@ pub(super) fn conflict_backoff(attempt: u32, random: u64) -> Duration {
     Duration::from_millis(floor + random % (ceiling - floor + 1))
 }
 
-/// Where the copy has reached: the last `execution_visibility_current` key it
-/// finished, and the old table's last copied key within that run while the run is
-/// split across transactions.
+/// Where the visibility pass has reached: the last `execution_visibility_current` key
+/// that it finished. The store keeps it in Postcard, so the fields' order must stay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CopyPosition {
-    pub namespace_id: Uuid,
-    pub archetype_id: i64,
-    pub run_key: Uuid,
-    /// The last old-table key copied within `run_key`, while the run is unfinished.
-    pub within: Option<LegacyCellKey>,
-}
-
-/// An `execution_visibility_attr_index` row's key within its run.
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, sqlx::FromRow)]
-pub struct LegacyCellKey {
-    pub attr_id: i64,
-    pub attr_type: i16,
-    pub value_discriminator: String,
-}
-
-/// What one call of the copy did.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CopyReport {
-    /// Copy transactions this call committed, the final one included: none when the
-    /// copy had already finished.
-    pub transactions: usize,
-    /// Runs whose old rows this call copied, in full or in part.
-    pub runs: usize,
-    /// Cells and values this call copied.
-    pub cells: u64,
-    pub values: u64,
-    /// The position this call's first transaction started from: none at the head.
-    pub started_from: Option<CopyPosition>,
-    /// Whether the copy is complete.
-    pub completed: bool,
-}
-
-/// Which copy runs and over what: production copies every namespace under
-/// [`ATTR_COPY_NAME`]; a live test copies its own namespace under its own name.
-#[derive(Clone, Debug)]
-pub(crate) struct CopyScope {
-    pub(crate) name: String,
-    pub(crate) namespace: Option<NamespaceId>,
-}
-
-impl CopyScope {
-    pub(crate) fn cluster() -> Self {
-        Self {
-            name: ATTR_COPY_NAME.to_owned(),
-            namespace: None,
-        }
-    }
-}
-
-/// The copy's sizes. Tests shrink them to split runs and stop part-way.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct CopyLimits {
-    pub(crate) budget: usize,
-    pub(crate) run_page: usize,
-    /// Stop after this many committed transactions, as an interrupted copy would.
-    pub(crate) max_transactions: Option<usize>,
-}
-
-impl Default for CopyLimits {
-    fn default() -> Self {
-        Self {
-            budget: TRANSACTION_ROW_BUDGET,
-            run_page: COPY_RUN_PAGE,
-            max_transactions: None,
-        }
-    }
+pub(super) struct RunPosition {
+    pub(super) namespace_id: Uuid,
+    pub(super) archetype_id: i64,
+    pub(super) run_key: Uuid,
 }
 
 /// A run of `execution_visibility_current` with its version.
@@ -604,41 +583,20 @@ pub(super) struct CurrentRun {
 }
 
 impl CurrentRun {
-    pub(super) fn after(&self) -> CopyPosition {
-        CopyPosition {
+    pub(super) fn after(&self) -> RunPosition {
+        RunPosition {
             namespace_id: self.namespace_id,
             archetype_id: self.archetype_id,
             run_key: self.run_key,
-            within: None,
-        }
-    }
-
-    fn within(&self, key: LegacyCellKey) -> CopyPosition {
-        CopyPosition {
-            within: Some(key),
-            ..self.after()
         }
     }
 }
 
-/// What one copy transaction did.
-#[derive(Default)]
-struct CopyStep {
-    started_from: Option<CopyPosition>,
-    runs: usize,
-    cells: u64,
-    values: u64,
-    completed: bool,
-}
-
-/// The copy's pages of `execution_visibility_current`. Each fixes a key prefix and takes
+/// The pages of `execution_visibility_current`. Each fixes a key prefix and takes
 /// a range on the next column, which the primary key serves as a seek; a row comparison
 /// over the whole key would be filtered, not sought.
-pub(super) const RUNS_FROM_HEAD: &str = "SELECT namespace_id, archetype_id, run_key, authority_epoch, source_transition_seq \
+const RUNS_FROM_HEAD: &str = "SELECT namespace_id, archetype_id, run_key, authority_epoch, source_transition_seq \
      FROM execution_visibility_current ORDER BY namespace_id, archetype_id, run_key LIMIT $1";
-pub(super) const RUNS_IN_NAMESPACE: &str = "SELECT namespace_id, archetype_id, run_key, authority_epoch, source_transition_seq \
-     FROM execution_visibility_current WHERE namespace_id = $1 \
-     ORDER BY archetype_id, run_key LIMIT $2";
 pub(super) const RUNS_AFTER_IN_ARCHETYPE: &str = "SELECT namespace_id, archetype_id, run_key, authority_epoch, source_transition_seq \
      FROM execution_visibility_current WHERE namespace_id = $1 AND archetype_id = $2 \
      AND run_key > $3 ORDER BY run_key LIMIT $4";
@@ -648,10 +606,6 @@ pub(super) const RUNS_AFTER_ARCHETYPE: &str = "SELECT namespace_id, archetype_id
 pub(super) const RUNS_AFTER_NAMESPACE: &str = "SELECT namespace_id, archetype_id, run_key, authority_epoch, source_transition_seq \
      FROM execution_visibility_current WHERE namespace_id > $1 \
      ORDER BY namespace_id, archetype_id, run_key LIMIT $2";
-
-/// The old rows of a page of runs in one namespace.
-pub(super) const LEGACY_CELL_COUNTS: &str = "SELECT run_key, COUNT(*) FROM execution_visibility_attr_index \
-     WHERE namespace_id = $1 AND run_key = ANY($2) GROUP BY run_key";
 
 type CurrentRunRow = (Uuid, i64, Uuid, i64, i64);
 
@@ -672,495 +626,47 @@ fn current_runs(rows: Vec<CurrentRunRow>) -> Vec<CurrentRun> {
 /// `limit`.
 pub(super) async fn next_runs(
     connection: &mut PgConnection,
-    scope: &CopyScope,
-    after: Option<&CopyPosition>,
+    after: Option<&RunPosition>,
     limit: usize,
 ) -> Result<Vec<CurrentRun>> {
-    let mut runs = Vec::new();
+    let Some(position) = after else {
+        return Ok(current_runs(
+            sqlx::query_as(RUNS_FROM_HEAD)
+                .bind(i64::try_from(limit)?)
+                .fetch_all(connection)
+                .await?,
+        ));
+    };
     let take = |runs: &Vec<CurrentRun>| i64::try_from(limit - runs.len());
-    match (scope.namespace, after) {
-        (Some(namespace_id), None) => {
-            runs.extend(current_runs(
-                sqlx::query_as(RUNS_IN_NAMESPACE)
-                    .bind(namespace_id.0)
-                    .bind(take(&runs)?)
-                    .fetch_all(&mut *connection)
-                    .await?,
-            ));
-        }
-        (None, None) => {
-            runs.extend(current_runs(
-                sqlx::query_as(RUNS_FROM_HEAD)
-                    .bind(take(&runs)?)
-                    .fetch_all(&mut *connection)
-                    .await?,
-            ));
-        }
-        (namespace, Some(position)) => {
-            runs.extend(current_runs(
-                sqlx::query_as(RUNS_AFTER_IN_ARCHETYPE)
-                    .bind(position.namespace_id)
-                    .bind(position.archetype_id)
-                    .bind(position.run_key)
-                    .bind(take(&runs)?)
-                    .fetch_all(&mut *connection)
-                    .await?,
-            ));
-            if runs.len() < limit {
-                runs.extend(current_runs(
-                    sqlx::query_as(RUNS_AFTER_ARCHETYPE)
-                        .bind(position.namespace_id)
-                        .bind(position.archetype_id)
-                        .bind(take(&runs)?)
-                        .fetch_all(&mut *connection)
-                        .await?,
-                ));
-            }
-            if runs.len() < limit && namespace.is_none() {
-                runs.extend(current_runs(
-                    sqlx::query_as(RUNS_AFTER_NAMESPACE)
-                        .bind(position.namespace_id)
-                        .bind(take(&runs)?)
-                        .fetch_all(&mut *connection)
-                        .await?,
-                ));
-            }
-        }
+    let mut runs = current_runs(
+        sqlx::query_as(RUNS_AFTER_IN_ARCHETYPE)
+            .bind(position.namespace_id)
+            .bind(position.archetype_id)
+            .bind(position.run_key)
+            .bind(i64::try_from(limit)?)
+            .fetch_all(&mut *connection)
+            .await?,
+    );
+    if runs.len() < limit {
+        runs.extend(current_runs(
+            sqlx::query_as(RUNS_AFTER_ARCHETYPE)
+                .bind(position.namespace_id)
+                .bind(position.archetype_id)
+                .bind(take(&runs)?)
+                .fetch_all(&mut *connection)
+                .await?,
+        ));
+    }
+    if runs.len() < limit {
+        runs.extend(current_runs(
+            sqlx::query_as(RUNS_AFTER_NAMESPACE)
+                .bind(position.namespace_id)
+                .bind(take(&runs)?)
+                .fetch_all(&mut *connection)
+                .await?,
+        ));
     }
     Ok(runs)
-}
-
-/// The old rows and distinct attributes of each of `runs` that has any, by
-/// `(namespace_id, run_key)`.
-async fn legacy_counts(
-    connection: &mut PgConnection,
-    runs: &[CurrentRun],
-) -> Result<BTreeMap<(Uuid, Uuid), (usize, usize)>> {
-    let mut by_namespace: BTreeMap<Uuid, Vec<Uuid>> = BTreeMap::new();
-    for run in runs {
-        by_namespace
-            .entry(run.namespace_id)
-            .or_default()
-            .push(run.run_key);
-    }
-    let mut counts = BTreeMap::new();
-    for (namespace_id, run_keys) in by_namespace {
-        let cells: Vec<(Uuid, i64)> = sqlx::query_as(LEGACY_CELL_COUNTS)
-            .bind(namespace_id)
-            .bind(&run_keys)
-            .fetch_all(&mut *connection)
-            .await?;
-        let attrs: Vec<(Uuid, i64)> = sqlx::query_as(
-            "SELECT run_key, COUNT(*) FROM (SELECT DISTINCT run_key, attr_id, attr_type \
-             FROM execution_visibility_attr_index WHERE namespace_id = $1 AND run_key = ANY($2)) d \
-             GROUP BY run_key",
-        )
-        .bind(namespace_id)
-        .bind(&run_keys)
-        .fetch_all(&mut *connection)
-        .await?;
-        let attrs: BTreeMap<Uuid, i64> = attrs.into_iter().collect();
-        for (run_key, count) in cells {
-            let distinct = attrs.get(&run_key).copied().unwrap_or(0);
-            counts.insert(
-                (namespace_id, run_key),
-                (usize::try_from(count)?, usize::try_from(distinct)?),
-            );
-        }
-    }
-    Ok(counts)
-}
-
-/// Push `AND (attr_id, attr_type, value_discriminator) <op> (key)` onto a statement
-/// over the old table, unqualified or aliased `a`.
-fn push_legacy_bound(query: &mut QueryBuilder<Postgres>, op: &str, key: &LegacyCellKey) {
-    query
-        .push(" AND (attr_id, attr_type, value_discriminator) ")
-        .push(op)
-        .push(" (")
-        .push_bind(key.attr_id)
-        .push(", ")
-        .push_bind(key.attr_type)
-        .push(", ")
-        .push_bind(key.value_discriminator.clone())
-        .push(")");
-}
-
-/// The `limit`-th old-table key of `run` after `after`, or none when fewer remain.
-async fn legacy_boundary(
-    connection: &mut PgConnection,
-    run: &CurrentRun,
-    after: Option<&LegacyCellKey>,
-    limit: usize,
-) -> Result<Option<LegacyCellKey>> {
-    let mut select = QueryBuilder::<Postgres>::new(
-        "SELECT attr_id, attr_type, value_discriminator FROM execution_visibility_attr_index \
-         WHERE namespace_id = ",
-    );
-    select
-        .push_bind(run.namespace_id)
-        .push(" AND run_key = ")
-        .push_bind(run.run_key);
-    if let Some(after) = after {
-        push_legacy_bound(&mut select, ">", after);
-    }
-    select
-        .push(" ORDER BY attr_id, attr_type, value_discriminator OFFSET ")
-        .push_bind(i64::try_from(limit.saturating_sub(1))?)
-        .push(" LIMIT 1");
-    Ok(select
-        .build_query_as()
-        .fetch_optional(&mut *connection)
-        .await?)
-}
-
-/// The old rows of `run` after `after`.
-async fn legacy_count_after(
-    connection: &mut PgConnection,
-    run: &CurrentRun,
-    after: &LegacyCellKey,
-) -> Result<usize> {
-    let mut select = QueryBuilder::<Postgres>::new(
-        "SELECT COUNT(*) FROM execution_visibility_attr_index WHERE namespace_id = ",
-    );
-    select
-        .push_bind(run.namespace_id)
-        .push(" AND run_key = ")
-        .push_bind(run.run_key);
-    push_legacy_bound(&mut select, ">", after);
-    let (count,): (i64,) = select.build_query_as().fetch_one(&mut *connection).await?;
-    Ok(usize::try_from(count)?)
-}
-
-/// Copy `run`'s old rows in `(after, upto]` into cells at the run's version, on the
-/// server.
-async fn copy_run_cells(
-    connection: &mut PgConnection,
-    run: &CurrentRun,
-    after: Option<&LegacyCellKey>,
-    upto: Option<&LegacyCellKey>,
-) -> Result<u64> {
-    let mut insert = QueryBuilder::<Postgres>::new("INSERT INTO ");
-    insert
-        .push(ATTR_CELL_TABLE)
-        .push(" (")
-        .push(CELL_COLUMNS)
-        .push(") SELECT namespace_id, run_key, ")
-        .push_bind(run.version.epoch)
-        .push(", ")
-        .push_bind(run.version.seq)
-        .push(
-            ", attr_id, attr_type, value_discriminator, keyword_value, int_value, bool_value, \
-             double_value, datetime_value, text_token FROM execution_visibility_attr_index \
-             WHERE namespace_id = ",
-        )
-        .push_bind(run.namespace_id)
-        .push(" AND run_key = ")
-        .push_bind(run.run_key);
-    if let Some(after) = after {
-        push_legacy_bound(&mut insert, ">", after);
-    }
-    if let Some(upto) = upto {
-        push_legacy_bound(&mut insert, "<=", upto);
-    }
-    insert.push(" ON CONFLICT DO NOTHING");
-    Ok(insert
-        .build()
-        .execute(&mut *connection)
-        .await?
-        .rows_affected())
-}
-
-/// Copy the value of each attribute of `run` whose first old row is in `(after, upto]`,
-/// at the run's version. The old index put the whole value on each of an attribute's
-/// rows, so its first row in key order gives it, and a run split across transactions
-/// copies each value once, with the chunk that holds the attribute's first row.
-async fn copy_run_values(
-    connection: &mut PgConnection,
-    run: &CurrentRun,
-    after: Option<&LegacyCellKey>,
-    upto: Option<&LegacyCellKey>,
-) -> Result<u64> {
-    let mut insert = QueryBuilder::<Postgres>::new("INSERT INTO ");
-    insert
-        .push(ATTR_VALUE_TABLE)
-        .push(
-            " (namespace_id, run_key, authority_epoch, source_transition_seq, attr_id, attr_type, \
-             value_data) SELECT a.namespace_id, a.run_key, ",
-        )
-        .push_bind(run.version.epoch)
-        .push(", ")
-        .push_bind(run.version.seq)
-        .push(
-            ", a.attr_id, a.attr_type, a.value_data FROM execution_visibility_attr_index a \
-             WHERE a.namespace_id = ",
-        )
-        .push_bind(run.namespace_id)
-        .push(" AND a.run_key = ")
-        .push_bind(run.run_key)
-        .push(
-            " AND a.value_discriminator = (SELECT MIN(b.value_discriminator) \
-             FROM execution_visibility_attr_index b WHERE b.namespace_id = a.namespace_id \
-             AND b.run_key = a.run_key AND b.attr_id = a.attr_id AND b.attr_type = a.attr_type)",
-        );
-    if let Some(after) = after {
-        push_legacy_bound(&mut insert, ">", after);
-    }
-    if let Some(upto) = upto {
-        push_legacy_bound(&mut insert, "<=", upto);
-    }
-    insert.push(" ON CONFLICT DO NOTHING");
-    Ok(insert
-        .build()
-        .execute(&mut *connection)
-        .await?
-        .rows_affected())
-}
-
-/// `run`'s version, read by its whole key, when its row exists.
-async fn current_run(
-    connection: &mut PgConnection,
-    position: &CopyPosition,
-) -> Result<Option<CurrentRun>> {
-    let row: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT authority_epoch, source_transition_seq FROM execution_visibility_current \
-         WHERE namespace_id = $1 AND archetype_id = $2 AND run_key = $3",
-    )
-    .bind(position.namespace_id)
-    .bind(position.archetype_id)
-    .bind(position.run_key)
-    .fetch_optional(connection)
-    .await?;
-    Ok(row.map(|(epoch, seq)| CurrentRun {
-        namespace_id: position.namespace_id,
-        archetype_id: position.archetype_id,
-        run_key: position.run_key,
-        version: Version { epoch, seq },
-    }))
-}
-
-impl DsqlVisibilityStore {
-    /// Copy `execution_visibility_attr_index` into the versioned cells and values,
-    /// unless the copy has finished. Call it before anything can apply an image: a
-    /// copy transaction that reads the completion unset then reads every run's row as
-    /// the earlier release left it, which is the version its old rows belong to.
-    ///
-    /// Each transaction reads the progress row `FOR UPDATE`, copies at most 2,500 rows
-    /// from the stored position, and writes the new position, so a restarted copy
-    /// resumes where it stopped and two copiers take turns. A transaction refused with
-    /// a write conflict runs again. One whose snapshot predates completion on another
-    /// node can still write rows at a run's old version: at most one straggling
-    /// transaction per node, matching nothing, gone at that run's next cleanup or
-    /// deletion. A finished copy answers from a plain read of its completion, so
-    /// nodes that start together take no lock on it.
-    pub async fn copy_legacy_attributes(&self) -> Result<CopyReport> {
-        self.copy_legacy_attributes_with(&CopyScope::cluster(), CopyLimits::default())
-            .await
-    }
-
-    pub(crate) async fn copy_legacy_attributes_with(
-        &self,
-        scope: &CopyScope,
-        limits: CopyLimits,
-    ) -> Result<CopyReport> {
-        anyhow::ensure!(
-            limits.budget > 2 && limits.run_page > 0,
-            "the copy needs room for its progress row and at least one run"
-        );
-        // Completion is never undone, so a completion this read sees is final.
-        let completed_at: Option<Option<OffsetDateTime>> = {
-            let mut permit = self.director.acquire(DbClass::Projection).await?;
-            sqlx::query_scalar(
-                "SELECT completed_at FROM execution_visibility_attr_copy WHERE name = $1",
-            )
-            .bind(&scope.name)
-            .fetch_optional(permit.connection()?)
-            .await
-            .context("read the visibility attribute copy's completion")?
-        };
-        if completed_at.flatten().is_some() {
-            return Ok(CopyReport {
-                completed: true,
-                ..CopyReport::default()
-            });
-        }
-        retry_conflicts(None, || async {
-            let mut permit = self.director.acquire(DbClass::Projection).await?;
-            sqlx::query(
-                "INSERT INTO execution_visibility_attr_copy (name) VALUES ($1) \
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(&scope.name)
-            .execute(permit.connection()?)
-            .await?;
-            Ok(())
-        })
-        .await
-        .context("create the visibility attribute copy's progress row")?;
-        let mut report = CopyReport::default();
-        loop {
-            if limits
-                .max_transactions
-                .is_some_and(|max| report.transactions >= max)
-            {
-                return Ok(report);
-            }
-            let step = retry_conflicts(None, || self.copy_step(scope, limits))
-                .await
-                .context("copy the visibility attribute index")?;
-            if report.transactions == 0 {
-                report.started_from = step.started_from.clone();
-            }
-            report.transactions += 1;
-            report.runs += step.runs;
-            report.cells += step.cells;
-            report.values += step.values;
-            if step.completed {
-                report.completed = true;
-                if report.cells + report.values > 0 {
-                    info!(
-                        runs = report.runs,
-                        cells = report.cells,
-                        values = report.values,
-                        transactions = report.transactions,
-                        "copied the visibility attribute index into its versioned layout"
-                    );
-                }
-                return Ok(report);
-            }
-            if report.transactions.is_multiple_of(COPY_LOG_EVERY) {
-                info!(
-                    runs = report.runs,
-                    cells = report.cells,
-                    transactions = report.transactions,
-                    "copying the visibility attribute index"
-                );
-            }
-        }
-    }
-
-    /// One copy transaction.
-    async fn copy_step(&self, scope: &CopyScope, limits: CopyLimits) -> Result<CopyStep> {
-        let mut permit = self.director.acquire(DbClass::Projection).await?;
-        let mut tx = permit.begin().await?;
-        let (position_data, completed_at): (Option<Vec<u8>>, Option<OffsetDateTime>) =
-            sqlx::query_as(
-                "SELECT position_data, completed_at FROM execution_visibility_attr_copy \
-                 WHERE name = $1 FOR UPDATE",
-            )
-            .bind(&scope.name)
-            .fetch_one(&mut *tx)
-            .await?;
-        let position: Option<CopyPosition> = position_data
-            .as_deref()
-            .map(codec::decode)
-            .transpose()
-            .context("decode the visibility attribute copy's position")?;
-        let mut step = CopyStep {
-            started_from: position.clone(),
-            ..CopyStep::default()
-        };
-        if completed_at.is_some() {
-            tx.commit().await?;
-            step.completed = true;
-            return Ok(step);
-        }
-        // The progress row's update takes one row of the budget.
-        let mut room = limits.budget - 1;
-        let mut next = position.clone();
-        // A run split across transactions finishes first.
-        if let Some(
-            position @ CopyPosition {
-                within: Some(after),
-                ..
-            },
-        ) = &position
-        {
-            match current_run(&mut tx, position).await? {
-                Some(run) => {
-                    // Each remaining row writes its cell and, for an attribute's first
-                    // row, the attribute's value: at most two rows.
-                    let remaining = legacy_count_after(&mut tx, &run, after).await?;
-                    if 2 * remaining <= room {
-                        step.cells += copy_run_cells(&mut tx, &run, Some(after), None).await?;
-                        step.values += copy_run_values(&mut tx, &run, Some(after), None).await?;
-                        room -= 2 * remaining;
-                        next = Some(run.after());
-                    } else {
-                        let upto = legacy_boundary(&mut tx, &run, Some(after), room / 2)
-                            .await?
-                            .context("a split run's boundary exists while rows remain")?;
-                        step.cells +=
-                            copy_run_cells(&mut tx, &run, Some(after), Some(&upto)).await?;
-                        step.values +=
-                            copy_run_values(&mut tx, &run, Some(after), Some(&upto)).await?;
-                        room = 0;
-                        next = Some(run.within(upto));
-                    }
-                    step.runs += 1;
-                }
-                None => {
-                    next = Some(CopyPosition {
-                        within: None,
-                        ..position.clone()
-                    });
-                }
-            }
-        }
-        if room > 0 {
-            let runs = next_runs(&mut tx, scope, next.as_ref(), limits.run_page).await?;
-            if runs.is_empty() {
-                sqlx::query(
-                    "UPDATE execution_visibility_attr_copy \
-                     SET position_data = $2, completed_at = COALESCE(completed_at, now()) \
-                     WHERE name = $1",
-                )
-                .bind(&scope.name)
-                .bind(next.as_ref().map(codec::encode).transpose()?)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                step.completed = true;
-                return Ok(step);
-            }
-            let counts = legacy_counts(&mut tx, &runs).await?;
-            for run in runs {
-                let Some(&(cells, attrs)) = counts.get(&(run.namespace_id, run.run_key)) else {
-                    next = Some(run.after());
-                    continue;
-                };
-                if cells + attrs <= room {
-                    step.cells += copy_run_cells(&mut tx, &run, None, None).await?;
-                    step.values += copy_run_values(&mut tx, &run, None, None).await?;
-                    step.runs += 1;
-                    room -= cells + attrs;
-                    next = Some(run.after());
-                } else if room >= 2 {
-                    // Copy the run's first rows, each with its attribute's value when
-                    // it is the attribute's first row; the rest go in later
-                    // transactions, from the position's key within the run. Every
-                    // attribute has a row, so the run has more than `room / 2` rows.
-                    let upto = legacy_boundary(&mut tx, &run, None, room / 2)
-                        .await?
-                        .context("a split run's boundary exists while rows remain")?;
-                    step.cells += copy_run_cells(&mut tx, &run, None, Some(&upto)).await?;
-                    step.values += copy_run_values(&mut tx, &run, None, Some(&upto)).await?;
-                    step.runs += 1;
-                    next = Some(run.within(upto));
-                    break;
-                } else {
-                    break;
-                }
-            }
-        }
-        sqlx::query("UPDATE execution_visibility_attr_copy SET position_data = $2 WHERE name = $1")
-            .bind(&scope.name)
-            .bind(next.as_ref().map(codec::encode).transpose()?)
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        Ok(step)
-    }
 }
 
 /// Note a cleanup that gave up; what it left matches nothing.
@@ -1271,6 +777,7 @@ mod tests {
             older_values: 0,
             deltas: 1,
             memo_parts: 0,
+            unresolved: 0,
         };
         assert_eq!(rows.plan(), ApplyPlan::Single);
         rows.memo_parts = 1;
@@ -1281,6 +788,27 @@ mod tests {
         assert!(!rows.flip_deletes_older_values());
         rows.memo_parts = 2499;
         assert!(!rows.flip_fits());
+    }
+
+    #[test]
+    fn the_removal_of_an_unresolved_record_counts_against_the_budget() {
+        let full = ApplyRows {
+            new_cells: 0,
+            new_values: 2499,
+            older_cells: 0,
+            older_values: 0,
+            deltas: 0,
+            memo_parts: 0,
+            unresolved: 0,
+        };
+        assert_eq!(full.plan(), ApplyPlan::Single);
+        assert!(full.flip_fits() && full.flip_deletes_older_values());
+        let recorded = ApplyRows {
+            unresolved: 1,
+            ..full
+        };
+        assert_eq!(recorded.plan(), ApplyPlan::Staged);
+        assert!(!recorded.flip_fits() && !recorded.flip_deletes_older_values());
     }
 
     proptest! {
@@ -1309,6 +837,7 @@ mod tests {
                 older_values,
                 deltas,
                 memo_parts: 2,
+                unresolved: 1,
             };
             match rows.plan() {
                 ApplyPlan::Single => prop_assert!(rows.single_transaction() <= TRANSACTION_ROW_BUDGET),
@@ -1538,168 +1067,6 @@ mod tests {
                     .unwrap_or_default();
                 prop_assert_eq!(store.matched(), expected, "at version {:?}", store.current);
             }
-        }
-    }
-
-    /// The copy over a model of the earlier index: the decisions `copy_step` takes,
-    /// on runs in key order, each with its old cells in key order and its attributes.
-    #[derive(Debug)]
-    struct LegacyRun {
-        version: u8,
-        cells: Vec<(u8, u16)>,
-    }
-
-    #[derive(Default)]
-    struct Copied {
-        cells: BTreeSet<(usize, u8, u8, u16)>,
-        values: BTreeSet<(usize, u8, u8)>,
-        position: Option<(usize, Option<(u8, u16)>)>,
-        completed: bool,
-    }
-
-    impl Copied {
-        fn copy_cells(&mut self, runs: &[LegacyRun], run: usize, cells: &[(u8, u16)]) -> usize {
-            for &(attr, cell) in cells {
-                self.cells.insert((run, runs[run].version, attr, cell));
-            }
-            cells.len()
-        }
-
-        /// The values of the attributes whose first cell is among `cells`.
-        fn copy_values(&mut self, runs: &[LegacyRun], run: usize, cells: &[(u8, u16)]) -> usize {
-            let firsts: BTreeSet<u8> = cells
-                .iter()
-                .filter(|&&(attr, cell)| {
-                    runs[run].cells.iter().find(|&&(first, _)| first == attr) == Some(&(attr, cell))
-                })
-                .map(|&(attr, _)| attr)
-                .collect();
-            for &attr in &firsts {
-                self.values.insert((run, runs[run].version, attr));
-            }
-            firsts.len()
-        }
-
-        /// One copy transaction; answers the rows it wrote, the progress row included.
-        fn step(&mut self, runs: &[LegacyRun], budget: usize, run_page: usize) -> usize {
-            if self.completed {
-                return 0;
-            }
-            let mut room = budget - 1;
-            let mut written = 1;
-            let mut next = self.position;
-            if let Some((run, Some(after))) = self.position {
-                let remaining: Vec<(u8, u16)> = runs[run]
-                    .cells
-                    .iter()
-                    .copied()
-                    .filter(|cell| *cell > after)
-                    .collect();
-                if 2 * remaining.len() <= room {
-                    written += self.copy_cells(runs, run, &remaining);
-                    written += self.copy_values(runs, run, &remaining);
-                    room -= 2 * remaining.len();
-                    next = Some((run, None));
-                } else {
-                    let chunk = &remaining[..room / 2];
-                    written += self.copy_cells(runs, run, chunk);
-                    written += self.copy_values(runs, run, chunk);
-                    next = Some((run, Some(chunk[chunk.len() - 1])));
-                    room = 0;
-                }
-            }
-            if room > 0 {
-                let start = next.map_or(0, |(run, _)| run + 1);
-                let page: Vec<usize> = (start..runs.len()).take(run_page).collect();
-                if page.is_empty() {
-                    self.position = next;
-                    self.completed = true;
-                    return written;
-                }
-                for run in page {
-                    let cells = runs[run].cells.len();
-                    if cells == 0 {
-                        next = Some((run, None));
-                        continue;
-                    }
-                    let attrs: BTreeSet<u8> =
-                        runs[run].cells.iter().map(|&(attr, _)| attr).collect();
-                    if cells + attrs.len() <= room {
-                        written += self.copy_cells(runs, run, &runs[run].cells);
-                        written += self.copy_values(runs, run, &runs[run].cells);
-                        room -= cells + attrs.len();
-                        next = Some((run, None));
-                    } else if room >= 2 {
-                        let chunk = &runs[run].cells[..room / 2];
-                        written += self.copy_cells(runs, run, chunk);
-                        written += self.copy_values(runs, run, chunk);
-                        next = Some((run, Some(chunk[chunk.len() - 1])));
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-            }
-            self.position = next;
-            written
-        }
-    }
-
-    fn arb_legacy() -> impl Strategy<Value = Vec<LegacyRun>> {
-        prop::collection::vec(
-            (
-                any::<u8>(),
-                prop::collection::btree_set((0u8..4, 0u16..30), 0..40),
-            ),
-            0..20,
-        )
-        .prop_map(|runs| {
-            runs.into_iter()
-                .map(|(version, cells)| LegacyRun {
-                    version,
-                    cells: cells.into_iter().collect(),
-                })
-                .collect()
-        })
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(200))]
-
-        // Feature: bounded-visibility-apply, Property 5: The copy keeps every answer
-        #[test]
-        fn the_copy_keeps_every_answer(
-            runs in arb_legacy(),
-            budget in 3usize..20,
-            run_page in 1usize..6,
-        ) {
-            // Every step reads and writes the one progress row, so a call that stops
-            // part-way, a later call resuming from the stored position and two copiers
-            // taking turns all run this same sequence of steps.
-            let mut copied = Copied::default();
-            let mut steps = 0;
-            while !copied.completed {
-                let written = copied.step(&runs, budget, run_page);
-                prop_assert!(written <= budget, "a step wrote {written} rows");
-                steps += 1;
-                prop_assert!(steps < 10_000, "the copy makes progress");
-            }
-            let expected_cells: BTreeSet<_> = runs
-                .iter()
-                .enumerate()
-                .flat_map(|(run, legacy)| legacy.cells.iter().map(move |&(attr, cell)| (run, legacy.version, attr, cell)))
-                .collect();
-            let expected_values: BTreeSet<_> = runs
-                .iter()
-                .enumerate()
-                .flat_map(|(run, legacy)| {
-                    legacy.cells.iter().map(|&(attr, _)| attr).collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .map(move |attr| (run, legacy.version, attr))
-                })
-                .collect();
-            prop_assert_eq!(copied.cells, expected_cells, "every old row at its run's version");
-            prop_assert_eq!(copied.values, expected_values, "one value per attribute");
         }
     }
 

@@ -19,9 +19,10 @@ use tokeira_engine::chasm::{Component, ComponentRef, DeploymentVersionTarget, Ty
 use tokeira_projection::{InMemoryVisibilityStore, VisibilityApi, VisibilityQueryService};
 use tokeira_proto::failure::{ApplicationFailureInfo, Failure, failure::FailureInfo};
 use tokeira_runtime::{
+    RuntimeShutdownHandle,
     chasm::{
-        ChasmEngine, ChasmTimerSweeper, CollectingVisibilitySink, DispatchMultiplexer, Engine,
-        OutboxRebuildScanner, VisibilitySink,
+        CallbackSender, ChasmEngine, ChasmTimerSweeper, CollectingVisibilitySink,
+        DispatchMultiplexer, Engine, OutboxRebuildScanner, VisibilitySink,
     },
     nexus::{NexusCompletionRuntimeConfig, NoopNexusCompletionClient},
 };
@@ -91,8 +92,9 @@ pub(crate) struct Stack {
     pub(crate) engine: Arc<ChasmEngine>,
     pub(crate) bridge: Arc<ActivityBridge>,
     pub(crate) queue: Arc<ActivityDispatchQueue>,
-    pub(crate) sweeper: ChasmTimerSweeper,
-    pub(crate) rebuild: OutboxRebuildScanner,
+    sweeper: ChasmTimerSweeper,
+    scanner: OutboxRebuildScanner,
+    callbacks: RuntimeShutdownHandle,
 }
 
 impl Stack {
@@ -150,12 +152,14 @@ impl Stack {
                 .with_visibility(visibility_api),
         ))
         .unwrap();
+        let callbacks = RuntimeShutdownHandle::new();
         if deliver_callbacks {
             mux.register(Arc::new(DeliverCallbackExecutor::new(
                 Arc::downgrade(&engine),
                 Arc::new(NoopNexusCompletionClient),
                 NexusCompletionRuntimeConfig::default(),
                 Arc::new(InMemoryNamespaceCache::new()),
+                CallbackSender::new(callbacks.clone(), Arc::default(), clock.source()),
             )))
             .unwrap();
         }
@@ -164,13 +168,33 @@ impl Stack {
         );
         let sweeper = ChasmTimerSweeper::new(engine.clone())
             .with_evaluator(archetype_id_for_fqn(ActivityExecution::FQN), bridge.clone());
-        let rebuild = OutboxRebuildScanner::new(store, engine.clone(), mux.clone());
+        let scanner = OutboxRebuildScanner::new(store, engine.clone(), mux.clone());
         Self {
             engine,
             bridge,
             queue,
             sweeper,
-            rebuild,
+            scanner,
+            callbacks,
+        }
+    }
+
+    /// Scan the outboxes, and wait for what goes out in the background.
+    pub(crate) async fn rebuild(&self) {
+        self.scanner.rebuild_once().await.unwrap();
+        self.delivered().await;
+    }
+
+    /// Fire the due timers, and wait for what goes out in the background.
+    pub(crate) async fn sweep(&self) -> usize {
+        let fired = self.sweeper.sweep_once().await;
+        self.delivered().await;
+        fired
+    }
+
+    async fn delivered(&self) {
+        while self.callbacks.remaining_tasks() > 0 {
+            tokio::task::yield_now().await;
         }
     }
 
@@ -210,6 +234,7 @@ impl Stack {
                 .await
                 .unwrap();
         }
+        self.delivered().await;
     }
 
     pub(crate) async fn activity_state(&self, task: &PolledActivityTask) -> ActivityState {

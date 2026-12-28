@@ -3,7 +3,7 @@
 use std::{
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -22,13 +22,13 @@ use tokeira_kernel::{
 };
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, COMPLETION_TOKEN_VERSION, CompletionCallbackScannerConfig,
-    CompletionDeliveryOutcome, EndpointTarget, InMemoryNexusEndpointStore, LaneConfig,
-    NexusCancelResult, NexusCompletion, NexusCompletionClient, NexusCompletionDeps,
-    NexusCompletionRuntimeConfig, NexusCompletionToken, NexusEndpointRegistry, NexusEndpointSpec,
-    NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient, NexusRequestOptions,
-    NexusStartCallback, NexusStartResult, NexusTaskCorrelation, NexusTaskRequest,
-    NexusTimeoutScannerConfig, SYSTEM_CALLBACK_URL, TimerScannerConfig, TokeiraRuntime,
-    WorkflowTimeoutScannerConfig,
+    CompletionContext, CompletionDeliveryOutcome, EndpointTarget, LaneConfig, NexusCancelResult,
+    NexusCompletion, NexusCompletionClient, NexusCompletionDeps, NexusCompletionRuntimeConfig,
+    NexusCompletionToken, NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget,
+    NexusHttpClient, NexusRequestOptions, NexusStartCallback, NexusStartResult,
+    NexusTaskCorrelation, NexusTaskRequest, NexusTimeoutScannerConfig, SYSTEM_CALLBACK_URL,
+    TimerScannerConfig, TokeiraRuntime, WorkflowTimeoutScannerConfig,
+    nexus::{NexusEndpointPage, NexusEndpointRecord, NexusEndpointStore, NexusEndpointStoreError},
 };
 use tokeira_storage::{CommitResult, InMemoryStore, LeaseRepository, RunRepository, ScanBound};
 use tokeira_types::{
@@ -40,18 +40,21 @@ use tokio::{runtime::Runtime, sync::Barrier};
 use tracing_subscriber::layer::SubscriberExt as _;
 use uuid::Uuid;
 
+#[path = "runtime_nexus/missing_endpoint.rs"]
+mod missing_endpoint;
+
 /// How long a test waits for a Worker-target Nexus task. The outbound driver
 /// publishes it to the broker after the completing call has returned, so on a
 /// busy machine it can arrive well after that call. A poll returns as soon as
 /// the task arrives, so a passing test never waits this long.
 const NEXUS_TASK_WAIT: tokio::time::Duration = tokio::time::Duration::from_secs(2);
 
-/// Build a store-backed [`NexusEndpointRegistry`] seeded with `(name, target)` pairs.
-/// Mirrors how the live endpoint admin populates the shared store, so dispatch tests
-/// resolve endpoints exactly as production does. The Worker target's namespace name
-/// is irrelevant to dispatch (only the id + task queue route), so it is left empty.
-fn seed_registry(endpoints: Vec<(&str, EndpointTarget)>) -> NexusEndpointRegistry {
-    let store = Arc::new(InMemoryNexusEndpointStore::new());
+/// Build a [`NexusEndpointRegistry`] seeded with `(name, target)` pairs, as the
+/// endpoint administration fills it, so dispatch tests resolve endpoints exactly as
+/// production does. The Worker target's namespace name is irrelevant to dispatch
+/// (only the id + task queue route), so it is left empty.
+async fn seed_registry(endpoints: Vec<(&str, EndpointTarget)>) -> NexusEndpointRegistry {
+    let registry = NexusEndpointRegistry::default();
     for (name, target) in endpoints {
         let spec_target = match target {
             EndpointTarget::External { address } => {
@@ -66,7 +69,7 @@ fn seed_registry(endpoints: Vec<(&str, EndpointTarget)>) -> NexusEndpointRegistr
                 task_queue: task_queue.0,
             },
         };
-        store
+        registry
             .create(
                 NexusEndpointSpec {
                     name: name.to_string(),
@@ -75,9 +78,10 @@ fn seed_registry(endpoints: Vec<(&str, EndpointTarget)>) -> NexusEndpointRegistr
                 },
                 0,
             )
+            .await
             .expect("seed nexus endpoint");
     }
-    NexusEndpointRegistry::new(store)
+    registry
 }
 
 #[derive(Clone)]
@@ -249,7 +253,7 @@ async fn nexus_schedule_sync_complete_delivers_completed_resolution() -> Result<
         },
         true,
     ));
-    let mut runtime = runtime_with_nexus(store.clone(), client.clone());
+    let mut runtime = runtime_with_nexus(store.clone(), client.clone()).await;
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("nexus-complete".to_string());
 
@@ -386,7 +390,8 @@ async fn unset_external_callback_retries_with_backoff_without_an_operation_attem
         client.clone(),
         None,
         tokeira_clock::system_clock(),
-    );
+    )
+    .await;
     let ns = NamespaceId::new();
     let run = applied_state(
         &runtime
@@ -447,6 +452,206 @@ async fn unset_external_callback_retries_with_backoff_without_an_operation_attem
                 | tokeira_runtime::metrics::NEXUS_OUTBOUND_LATENCY_SECONDS
         ));
     }
+    Ok(())
+}
+
+/// Endpoints in a store that can stop answering. It says when it is asked for one.
+#[derive(Debug)]
+struct SometimesSilent {
+    endpoints: InMemoryStore,
+    silent: AtomicBool,
+    /// It answers, but not the question since when the endpoints are complete.
+    silent_on_the_end: AtomicBool,
+    /// Once a name isn't found, the endpoint with this ID goes and this one is made.
+    after_a_miss: Mutex<Option<(String, NexusEndpointSpec)>>,
+    asked: tokio::sync::mpsc::UnboundedSender<(String, tokio::time::Instant)>,
+}
+
+#[async_trait]
+impl NexusEndpointStore for SometimesSilent {
+    async fn find_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<NexusEndpointRecord>, NexusEndpointStoreError> {
+        let ask = (name.to_owned(), tokio::time::Instant::now());
+        self.asked.send(ask).unwrap();
+        if self.silent.load(Ordering::SeqCst) {
+            return Err(anyhow!("connection reset").into());
+        }
+        let found = self.endpoints.find_by_name(name).await?;
+        if found.is_none() {
+            let change = self.after_a_miss.lock().unwrap().take();
+            if let Some((id, spec)) = change {
+                self.endpoints.delete(&id).await?;
+                self.endpoints.create(spec, 3).await?;
+            }
+        }
+        Ok(found)
+    }
+    async fn complete_since(&self) -> Result<Option<OffsetDateTime>, NexusEndpointStoreError> {
+        if self.silent.load(Ordering::SeqCst) || self.silent_on_the_end.load(Ordering::SeqCst) {
+            return Err(anyhow!("connection reset").into());
+        }
+        self.endpoints.complete_since().await
+    }
+    async fn create(
+        &self,
+        _: NexusEndpointSpec,
+        _: i64,
+    ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
+        unreachable!("the dispatch only looks endpoints up")
+    }
+    async fn get(&self, id: &str) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
+        let ask = (format!("ID {id}"), tokio::time::Instant::now());
+        self.asked.send(ask).unwrap();
+        if self.silent.load(Ordering::SeqCst) {
+            return Err(anyhow!("connection reset").into());
+        }
+        self.endpoints.get(id).await
+    }
+    async fn update(
+        &self,
+        _: &str,
+        _: i64,
+        _: NexusEndpointSpec,
+        _: i64,
+    ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
+        unreachable!("the dispatch only looks endpoints up")
+    }
+    async fn delete(&self, _: &str) -> Result<(), NexusEndpointStoreError> {
+        unreachable!("the dispatch only looks endpoints up")
+    }
+    async fn list(
+        &self,
+        _: Option<&str>,
+        _: usize,
+    ) -> Result<NexusEndpointPage, NexusEndpointStoreError> {
+        unreachable!("the dispatch only looks endpoints up")
+    }
+}
+
+// v1.32.0 returns such an error from the task, which runs again, and records
+// nothing (components/nexusoperations/executors.go:183-191,703-712 @ v1.32.0).
+#[tokio::test(start_paused = true)]
+async fn an_endpoint_lookup_without_an_answer_fails_no_attempt() -> Result<()> {
+    let (asked, mut lookups) = tokio::sync::mpsc::unbounded_channel();
+    let endpoints = Arc::new(SometimesSilent {
+        endpoints: InMemoryStore::default(),
+        silent: AtomicBool::new(true),
+        silent_on_the_end: AtomicBool::new(false),
+        after_a_miss: Mutex::default(),
+        asked,
+    });
+    let spec = NexusEndpointSpec {
+        name: "payments".into(),
+        description: Vec::new(),
+        target: NexusEndpointSpecTarget::External {
+            url: "http://payments".into(),
+        },
+    };
+    endpoints.endpoints.create(spec, 1).await?;
+    let store = Arc::new(InMemoryStore::default());
+    let client = Arc::new(MockNexusClient::new(
+        NexusStartResult::AsyncAccepted {
+            operation_token: "handler".into(),
+            links: vec![],
+        },
+        true,
+    ));
+    let runtime = runtime_with_external_registry(
+        store.clone(),
+        client.clone(),
+        Some(CALLBACK_TEMPLATE),
+        NexusEndpointRegistry::new(endpoints.clone()),
+        tokeira_clock::system_clock(),
+    );
+    let ns = NamespaceId::new();
+    let workflow = WorkflowId("silent-endpoints".into());
+    let run = applied_state(
+        &runtime
+            .start_workflow(start_request(ns, workflow, "start"))
+            .await?,
+    )
+    .run_key;
+    let state = async || match store.load_run(run).await.unwrap() {
+        tokeira_kernel::LoadedRun::Existing(state) => state,
+        tokeira_kernel::LoadedRun::Absent => panic!("missing caller"),
+    };
+    // Three lookups that begin from now on, so that two of them have had their effect.
+    let mut three_lookups = async || {
+        while lookups.try_recv().is_ok() {}
+        let waits = tokio::time::Duration::from_secs(60);
+        for _ in 0..3 {
+            tokio::time::timeout(waits, lookups.recv()).await.unwrap();
+        }
+    };
+
+    finish_task(
+        &runtime,
+        ns,
+        vec![WorkflowCommand::ScheduleNexusOperation {
+            operation_id: "op".into(),
+            endpoint: "payments".into(),
+            service: "charge".into(),
+            operation: "authorize".into(),
+            input: payloads("input"),
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+        }],
+    )
+    .await?;
+    let scheduled = state().await;
+    three_lookups().await;
+    let after = state().await;
+    assert_eq!(after.transition_seq, scheduled.transition_seq);
+    let pending = &after.pending_nexus_operations["op"];
+    assert_eq!(pending, &scheduled.pending_nexus_operations["op"]);
+    assert_eq!(pending.attempt, 0);
+    assert!(pending.last_attempt_failure.is_none());
+    assert_eq!(client.snapshot(), (0, 0));
+
+    endpoints.silent.store(false, Ordering::SeqCst);
+    wait_for_history(&store, run, |history| {
+        let mut kinds = history.iter().map(|event| &event.kind);
+        kinds.any(|kind| matches!(kind, HistoryEventKind::NexusOperationStarted { .. }))
+    })
+    .await?;
+    assert_eq!(client.snapshot(), (1, 0));
+
+    // The entry that the start has read ends first. Then the cancellation asks.
+    let task = poll_wft(&runtime, ns, "workflow-q").await?;
+    endpoints.silent.store(true, Ordering::SeqCst);
+    tokio::time::advance(tokio::time::Duration::from_secs(2)).await;
+    let scheduled_event_id = after.pending_nexus_operations["op"].scheduled_event_id;
+    finish_polled_task(
+        &runtime,
+        task,
+        vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+    )
+    .await?;
+    let requested = state().await;
+    three_lookups().await;
+    let after = state().await;
+    assert_eq!(after.transition_seq, requested.transition_seq);
+    let cancellation = after.pending_nexus_operations["op"].cancellation.as_ref();
+    let cancellation = cancellation.expect("the cancellation is still wanted");
+    assert_eq!(cancellation.attempt, 0);
+    assert!(cancellation.last_attempt_failure.is_none());
+    assert_eq!(client.snapshot(), (1, 0));
+
+    endpoints.silent.store(false, Ordering::SeqCst);
+    wait_for_history(&store, run, |history| {
+        let mut kinds = history.iter().map(|event| &event.kind);
+        kinds.any(|kind| {
+            matches!(
+                kind,
+                HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
+            )
+        })
+    })
+    .await?;
+    assert_eq!(client.snapshot(), (1, 1));
     Ok(())
 }
 
@@ -512,7 +717,7 @@ async fn synchronous_canceled_start_retains_the_handler_cause_after_history_relo
         },
         true,
     ));
-    let runtime = runtime_with_nexus(store.clone(), client);
+    let runtime = runtime_with_nexus(store.clone(), client).await;
     let ns = NamespaceId::new();
     let run = applied_state(
         &runtime
@@ -569,7 +774,7 @@ async fn http_start_below_minimum_commits_typed_timeout_without_sending() -> Res
             },
             true,
         ));
-        let runtime = runtime_with_nexus(store.clone(), client.clone());
+        let runtime = runtime_with_nexus(store.clone(), client.clone()).await;
         let ns = NamespaceId::new();
         let mut request = start_request(ns, WorkflowId("short-run".into()), "start");
         request.workflow_run_timeout = Some(time::Duration::seconds(1));
@@ -606,7 +811,7 @@ async fn http_cancel_below_minimum_fails_only_the_cancellation_without_sending()
         },
         true,
     ));
-    let runtime = runtime_with_nexus(store.clone(), client.clone());
+    let runtime = runtime_with_nexus(store.clone(), client.clone()).await;
     let ns = NamespaceId::new();
     let run = applied_state(
         &runtime
@@ -684,7 +889,7 @@ async fn http_deadline_retries_start_and_cancel_without_terminal_history() -> Re
             true,
         ));
         client.state.lock().unwrap().deadline = Some(method);
-        let runtime = runtime_with_nexus(store.clone(), client);
+        let runtime = runtime_with_nexus(store.clone(), client).await;
         let ns = NamespaceId::new();
         let run = applied_state(
             &runtime
@@ -769,7 +974,7 @@ async fn http_deadline_retries_start_and_cancel_without_terminal_history() -> Re
     Ok(())
 }
 
-fn worker_registry(namespace_id: NamespaceId) -> NexusEndpointRegistry {
+async fn worker_registry(namespace_id: NamespaceId) -> NexusEndpointRegistry {
     seed_registry(vec![(
         "payments",
         EndpointTarget::Worker {
@@ -777,6 +982,7 @@ fn worker_registry(namespace_id: NamespaceId) -> NexusEndpointRegistry {
             task_queue: TaskQueueName("nexus-q".into()),
         },
     )])
+    .await
 }
 
 #[tokio::test]
@@ -786,9 +992,9 @@ async fn invalid_http_value_backs_off_before_external_or_worker_delivery() -> Re
         let client = Arc::new(tokeira_runtime::HttpNexusClient::new());
         let ns = NamespaceId::new();
         let runtime = if worker {
-            runtime_with_registry(store.clone(), client, worker_registry(ns))
+            runtime_with_registry(store.clone(), client, worker_registry(ns).await)
         } else {
-            runtime_with_nexus(store.clone(), client)
+            runtime_with_nexus(store.clone(), client).await
         };
         let run = applied_state(
             &runtime
@@ -871,7 +1077,7 @@ impl tokeira_clock::Clock for NexusClock {
     }
 }
 
-fn nexus_owner(
+async fn nexus_owner(
     store: Arc<InMemoryStore>,
     ns: NamespaceId,
     owner: &str,
@@ -888,7 +1094,7 @@ fn nexus_owner(
         WorkflowTimeoutScannerConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
-        worker_registry(ns),
+        worker_registry(ns).await,
         Arc::new(tokeira_runtime::NoopNexusHttpClient),
         NexusCompletionDeps::default(),
         1,
@@ -944,7 +1150,7 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
     let store = Arc::new(InMemoryStore::with_shard_count(1).with_clock(clock.clone()));
     let ns = NamespaceId::new();
     let home = ShardId(0);
-    let first = nexus_owner(store.clone(), ns, "first", clock.clone());
+    let first = nexus_owner(store.clone(), ns, "first", clock.clone()).await;
     let epoch = first.acquire_shard(home).await?;
     let run = applied_state(
         &first
@@ -959,7 +1165,7 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
     first.relinquish_shard(home).await;
     store.relinquish_bundle(home, "first".into(), epoch).await?;
 
-    let second = nexus_owner(store.clone(), ns, "second", clock.clone());
+    let second = nexus_owner(store.clone(), ns, "second", clock.clone()).await;
     let epoch = second.acquire_shard(home).await?;
     fail_worker_conversions(&second, ns, 1..=69).await?;
     assert_eq!(
@@ -1013,9 +1219,8 @@ async fn nexus_stop_survives_renewal_takeover_and_snapshot_recovery() -> Result<
 
     let restored =
         Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await?)?.with_clock(clock.clone()));
-    tokeira_storage::prepare_execution_placement(restored.as_ref()).await?;
     for (storage, restart) in [(store.clone(), false), (restored, true)] {
-        let next = nexus_owner(storage.clone(), ns, "next", clock.clone());
+        let next = nexus_owner(storage.clone(), ns, "next", clock.clone()).await;
         next.acquire_shard(home).await?;
         assert!(
             storage
@@ -1138,7 +1343,7 @@ async fn nexus_stop_counts_and_logs_only_when_the_write_retry_commits() -> Resul
     let clock = Arc::new(NexusClock(Mutex::new(OffsetDateTime::now_utc())));
     let store = Arc::new(InMemoryStore::with_shard_count(1).with_clock(clock.clone()));
     let ns = NamespaceId::new();
-    let runtime = nexus_owner(store.clone(), ns, "owner", clock.clone());
+    let runtime = nexus_owner(store.clone(), ns, "owner", clock.clone()).await;
     runtime.acquire_shard(ShardId(0)).await?;
     let run = applied_state(
         &runtime
@@ -1224,8 +1429,9 @@ async fn stop_http_delivery(
             Some(CALLBACK_TEMPLATE),
             clock.clone(),
         )
+        .await
     } else {
-        runtime_with_nexus(store.clone(), client.clone())
+        runtime_with_nexus(store.clone(), client.clone()).await
     };
     let mut request = start_request(ns, WorkflowId("http-conversion".into()), "start");
     request.run_key = RunKey::derive(ns, &request.workflow_id, request.run_id);
@@ -1469,7 +1675,7 @@ async fn worker_below_minimum_skips_start_and_cancel_dispatch() -> Result<()> {
         let runtime = runtime_with_registry(
             store.clone(),
             Arc::new(tokeira_runtime::NoopNexusHttpClient),
-            worker_registry(ns),
+            worker_registry(ns).await,
         );
         let run = applied_state(
             &runtime
@@ -1556,7 +1762,7 @@ async fn nexus_async_started_times_out_via_scanner() -> Result<()> {
         },
         true,
     ));
-    let mut runtime = runtime_with_nexus(store.clone(), client);
+    let mut runtime = runtime_with_nexus(store.clone(), client).await;
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("nexus-timeout".to_string());
 
@@ -1638,7 +1844,7 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
         },
         true,
     ));
-    let mut runtime = runtime_with_nexus(store.clone(), client.clone());
+    let mut runtime = runtime_with_nexus(store.clone(), client.clone()).await;
     let namespace_id = NamespaceId::new();
     let workflow_id = WorkflowId("nexus-cancel".to_string());
 
@@ -1882,7 +2088,8 @@ async fn nexus_schedule_to_start_times_out_via_scanner() -> Result<()> {
             namespace_id,
             task_queue: TaskQueueName("unreachable-nexus-q".to_string()),
         },
-    )]);
+    )])
+    .await;
     let mut runtime = runtime_with_registry(store.clone(), client, registry);
     let workflow_id = WorkflowId("nexus-s2s-timeout".to_string());
 
@@ -1949,7 +2156,7 @@ async fn nexus_schedule_to_start_times_out_via_scanner() -> Result<()> {
 const CALLBACK_TEMPLATE: &str =
     "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback?id={{.NamespaceID}}";
 
-fn runtime_with_nexus(
+async fn runtime_with_nexus(
     store: Arc<InMemoryStore>,
     client: Arc<dyn NexusHttpClient>,
 ) -> TokeiraRuntime<InMemoryStore> {
@@ -1959,12 +2166,30 @@ fn runtime_with_nexus(
         Some(CALLBACK_TEMPLATE),
         tokeira_clock::system_clock(),
     )
+    .await
 }
 
-fn runtime_with_external_template(
+async fn runtime_with_external_template(
     store: Arc<InMemoryStore>,
     client: Arc<dyn NexusHttpClient>,
     template: Option<&str>,
+    clock: Arc<dyn tokeira_clock::Clock>,
+) -> TokeiraRuntime<InMemoryStore> {
+    let registry = seed_registry(vec![(
+        "payments",
+        EndpointTarget::External {
+            address: "http://payments".to_string(),
+        },
+    )])
+    .await;
+    runtime_with_external_registry(store, client, template, registry, clock)
+}
+
+fn runtime_with_external_registry(
+    store: Arc<InMemoryStore>,
+    client: Arc<dyn NexusHttpClient>,
+    template: Option<&str>,
+    registry: NexusEndpointRegistry,
     clock: Arc<dyn tokeira_clock::Clock>,
 ) -> TokeiraRuntime<InMemoryStore> {
     TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
@@ -1978,12 +2203,7 @@ fn runtime_with_external_template(
             scan_interval: tokio::time::Duration::from_millis(10),
             max_timeouts_per_scan: 100,
         },
-        seed_registry(vec![(
-            "payments",
-            EndpointTarget::External {
-                address: "http://payments".to_string(),
-            },
-        )]),
+        registry,
         client,
         NexusCompletionDeps {
             config: NexusCompletionRuntimeConfig {
@@ -2055,7 +2275,8 @@ async fn worker_targeted_nexus_schedule_publishes_to_broker() -> Result<()> {
             namespace_id,
             task_queue: TaskQueueName("nexus-q".to_string()),
         },
-    )]);
+    )])
+    .await;
     let mut runtime = runtime_with_registry(store.clone(), client.clone(), registry);
     let workflow_id = WorkflowId("nexus-worker-schedule".to_string());
 
@@ -2123,6 +2344,7 @@ async fn worker_targeted_nexus_schedule_publishes_to_broker() -> Result<()> {
     ));
     match broker_task.request {
         NexusTaskRequest::StartOperation {
+            endpoint,
             service,
             operation,
             request_id,
@@ -2131,6 +2353,7 @@ async fn worker_targeted_nexus_schedule_publishes_to_broker() -> Result<()> {
             callback_token,
             ..
         } => {
+            assert_eq!(endpoint, "payments");
             assert_eq!(callback_url.as_deref(), Some(SYSTEM_CALLBACK_URL));
             assert!(callback_token.is_some());
             assert_eq!(service, "charge");
@@ -2182,7 +2405,8 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
             namespace_id,
             task_queue: TaskQueueName("nexus-q".to_string()),
         },
-    )]);
+    )])
+    .await;
     let mut runtime = runtime_with_registry(store.clone(), client.clone(), registry);
     let workflow_id = WorkflowId("nexus-worker-cancel".to_string());
 
@@ -2381,11 +2605,13 @@ async fn worker_targeted_nexus_cancel_publishes_to_broker() -> Result<()> {
     ));
     match broker_task.request {
         NexusTaskRequest::CancelOperation {
+            endpoint,
             service,
             operation,
             operation_id,
             operation_token,
         } => {
+            assert_eq!(endpoint, "payments");
             assert_eq!(service, "charge");
             assert_eq!(operation, "authorize");
             assert_eq!(operation_id, "op-1");
@@ -2417,7 +2643,8 @@ async fn worker_targeted_cancel_before_start_is_delivered_after_started_resoluti
             namespace_id,
             task_queue: TaskQueueName("nexus-q".to_string()),
         },
-    )]);
+    )])
+    .await;
     let mut runtime = runtime_with_registry(store.clone(), client, registry);
     let workflow_id = WorkflowId("nexus-worker-cancel-before-start".to_string());
     let run_key = applied_state(
@@ -2627,7 +2854,7 @@ proptest! {
                     namespace_id,
                     task_queue: TaskQueueName("nexus-q".to_string()),
                 },
-            )]);
+            )]).await;
             let mut runtime = runtime_with_registry(store.clone(), client, registry);
             let workflow_id = WorkflowId(format!("wf-{operation_id}"));
             let input = Payloads(vec![Payload::new(input_bytes.clone())]);
@@ -2720,6 +2947,7 @@ proptest! {
             };
             match start_task.request {
                 NexusTaskRequest::StartOperation {
+                    endpoint,
                     service: actual_service,
                     operation: actual_operation,
                     request_id,
@@ -2728,6 +2956,7 @@ proptest! {
                     callback_url,
                     callback_token,
                 } => {
+                    prop_assert_eq!(endpoint, "payments");
                     prop_assert_eq!(actual_service, expected_service.clone());
                     prop_assert_eq!(actual_operation, expected_operation.clone());
                     prop_assert_eq!(request_id, expected_operation_id.clone());
@@ -2864,11 +3093,13 @@ proptest! {
             prop_assert!(correlation_matches);
             match cancel_task.request {
                 NexusTaskRequest::CancelOperation {
+                    endpoint,
                     service: actual_service,
                     operation: actual_operation,
                     operation_id: actual_operation_id,
                     operation_token,
                 } => {
+                    prop_assert_eq!(endpoint, "payments");
                     prop_assert_eq!(actual_service, expected_service);
                     prop_assert_eq!(actual_operation, expected_operation);
                     prop_assert_eq!(actual_operation_id, expected_operation_id);
@@ -3022,7 +3253,8 @@ async fn cross_namespace_async_nexus_completes_back_to_originator() -> Result<()
             namespace_id: ns_agents,
             task_queue: TaskQueueName("odori-agent-nexus-q".to_string()),
         },
-    )]);
+    )])
+    .await;
     let mut runtime = runtime_with_registry(store.clone(), client.clone(), registry);
 
     // Parent ("RunWorkflow") in the control namespace.
@@ -3460,7 +3692,9 @@ struct RecordedCompletion {
     operation_token: String,
     state: String,
     links: Vec<Link>,
+    header: std::collections::BTreeMap<String, String>,
     start_time: Option<OffsetDateTime>,
+    close_time: Option<OffsetDateTime>,
 }
 
 impl RecordingCompletionClient {
@@ -3490,26 +3724,33 @@ impl NexusCompletionClient for RecordingCompletionClient {
         completion: NexusCompletion,
         links: &[Link],
     ) -> Result<CompletionDeliveryOutcome> {
-        self.complete_with_start_time(url, token, operation_token, completion, links, None)
+        let context = CompletionContext {
+            header: &Default::default(),
+            links,
+            start_time: None,
+            close_time: None,
+        };
+        self.complete_with_context(url, token, operation_token, completion, &context)
             .await
     }
 
-    async fn complete_with_start_time(
+    async fn complete_with_context(
         &self,
         url: &str,
         token: &str,
         operation_token: &str,
         completion: NexusCompletion,
-        links: &[Link],
-        start_time: Option<OffsetDateTime>,
+        context: &CompletionContext<'_>,
     ) -> Result<CompletionDeliveryOutcome> {
         self.calls.lock().unwrap().push(RecordedCompletion {
             url: url.to_string(),
             token: token.to_string(),
             operation_token: operation_token.to_string(),
             state: completion.operation_state().to_string(),
-            links: links.to_vec(),
-            start_time,
+            links: context.links.to_vec(),
+            header: context.header.clone(),
+            start_time: context.start_time,
+            close_time: context.close_time,
         });
         Ok(self
             .outcomes
@@ -3742,6 +3983,24 @@ async fn finish_with_headers(
             },
         );
     }
+    finish_at(
+        runtime,
+        task,
+        commands,
+        annotations,
+        OffsetDateTime::now_utc(),
+    )
+    .await
+}
+
+/// `now` is when the operations of `commands` count as scheduled.
+async fn finish_at(
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    task: tokeira_runtime::StartedWorkflowTask,
+    commands: Vec<WorkflowCommand>,
+    annotations: std::collections::BTreeMap<usize, tokeira_kernel::CommandAnnotations>,
+    now: OffsetDateTime,
+) -> Result<()> {
     runtime
         .complete_workflow_task(WorkflowTaskCompletedRequest {
             client_discards_speculative_with_events: false,
@@ -3762,7 +4021,7 @@ async fn finish_with_headers(
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
-            now: OffsetDateTime::now_utc(),
+            now,
             command_annotations: annotations,
             command_sizes: Vec::new(),
         })
@@ -3792,7 +4051,8 @@ async fn callback_after_reset(delete: bool) -> Result<()> {
             },
             true,
         )),
-    );
+    )
+    .await;
     let ns = NamespaceId::new();
     let workflow = WorkflowId("reset-caller".into());
     let mut start = start_request(ns, workflow.clone(), "start");
@@ -3946,7 +4206,7 @@ impl ResetCaller {
         let runtime = runtime_with_clock(
             store.clone(),
             Arc::new(tokeira_runtime::NoopNexusHttpClient),
-            worker_registry(ns),
+            worker_registry(ns).await,
             clock.clone(),
         );
         let workflow_id = WorkflowId("reset-caller".into());
@@ -4466,6 +4726,8 @@ async fn nexus_callbacks_identify_start_and_buffered_attachment_by_request() -> 
     })
     .await?;
     assert!(store.read_history_event(state.run_key, 1).await.is_err());
+    let closed = wait_for_run(&store, state.run_key, |run| run.closed_at.is_some()).await?;
+    let CallbackSpec::Nexus { header, .. } = &registration.spec;
     let calls = client.calls();
     assert_eq!(calls.len(), 8);
     for attempts in calls.as_chunks::<4>().0 {
@@ -4473,6 +4735,8 @@ async fn nexus_callbacks_identify_start_and_buffered_attachment_by_request() -> 
         for call in attempts {
             assert_eq!(call.token, "identical");
             assert_eq!(call.start_time, Some(state.started_at));
+            assert_eq!(call.close_time, closed.closed_at);
+            assert_eq!(&call.header, header);
             let [
                 Link::WorkflowEvent {
                     namespace,
@@ -4526,9 +4790,13 @@ async fn legacy_source_header_cannot_redirect_an_external_callback() -> Result<(
         &client,
         &NexusCompletionRuntimeConfig::default(),
         url,
-        &[("source".to_owned(), "local".to_owned())].into(),
         NexusCompletion::Succeeded(Payloads::default()),
-        &[],
+        &CompletionContext {
+            header: &[("source".to_owned(), "local".to_owned())].into(),
+            links: &[],
+            start_time: None,
+            close_time: None,
+        },
     )
     .await?;
     assert_eq!(client.calls()[0].url, url);
@@ -4539,7 +4807,7 @@ async fn legacy_source_header_cannot_redirect_an_external_callback() -> Result<(
 async fn completion_callback_delivered_on_close_succeeds() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
     let namespace_id = NamespaceId::new();
-    let registry = seed_registry(vec![]);
+    let registry = NexusEndpointRegistry::default();
     let client = Arc::new(RecordingCompletionClient::new(
         Vec::new(),
         CompletionDeliveryOutcome::Delivered,
@@ -4611,7 +4879,7 @@ async fn completion_callback_delivered_on_close_succeeds() -> Result<()> {
 async fn completion_callback_fires_with_lowercased_token_header() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
     let namespace_id = NamespaceId::new();
-    let registry = seed_registry(vec![]);
+    let registry = NexusEndpointRegistry::default();
     let client = Arc::new(RecordingCompletionClient::new(
         Vec::new(),
         CompletionDeliveryOutcome::Delivered,
@@ -4696,8 +4964,11 @@ async fn completion_callback_failed_close_delivers_failed_state() -> Result<()> 
         Vec::new(),
         CompletionDeliveryOutcome::Delivered,
     ));
-    let runtime =
-        runtime_with_completion_client(store.clone(), seed_registry(vec![]), client.clone());
+    let runtime = runtime_with_completion_client(
+        store.clone(),
+        NexusEndpointRegistry::default(),
+        client.clone(),
+    );
 
     let token = NexusCompletionToken {
         namespace_id: None,
@@ -4751,8 +5022,11 @@ async fn completion_callback_retryable_backs_off_then_scanner_refires() -> Resul
         }],
         CompletionDeliveryOutcome::Delivered,
     ));
-    let runtime =
-        runtime_with_completion_client(store.clone(), seed_registry(vec![]), client.clone());
+    let runtime = runtime_with_completion_client(
+        store.clone(),
+        NexusEndpointRegistry::default(),
+        client.clone(),
+    );
 
     let token = NexusCompletionToken {
         namespace_id: None,
@@ -4813,8 +5087,11 @@ async fn completion_callback_scanner_dispatches_due_retries_concurrently() -> Re
     let store = Arc::new(InMemoryStore::default());
     let namespace_id = NamespaceId::new();
     let client = Arc::new(ConcurrentRetryCompletionClient::new());
-    let runtime =
-        runtime_with_completion_client(store.clone(), seed_registry(vec![]), client.clone());
+    let runtime = runtime_with_completion_client(
+        store.clone(),
+        NexusEndpointRegistry::default(),
+        client.clone(),
+    );
 
     let callbacks = [45u128, 46]
         .into_iter()
@@ -4892,7 +5169,8 @@ async fn sweep_rebuilds_backing_off_completion_callbacks() -> Result<()> {
             detail: "stuck".to_string(),
         },
     ));
-    let runtime = runtime_with_completion_client(store.clone(), seed_registry(vec![]), client);
+    let runtime =
+        runtime_with_completion_client(store.clone(), NexusEndpointRegistry::default(), client);
 
     let token = NexusCompletionToken {
         namespace_id: None,
@@ -4957,8 +5235,11 @@ async fn completion_callback_non_retryable_delivery_fails_terminally() -> Result
         }],
         CompletionDeliveryOutcome::Delivered,
     ));
-    let runtime =
-        runtime_with_completion_client(store.clone(), seed_registry(vec![]), client.clone());
+    let runtime = runtime_with_completion_client(
+        store.clone(),
+        NexusEndpointRegistry::default(),
+        client.clone(),
+    );
 
     let token = NexusCompletionToken {
         namespace_id: None,
@@ -5022,7 +5303,7 @@ async fn completion_callback_exhausts_max_attempts_to_failed() -> Result<()> {
         WorkflowTimeoutScannerConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
-        seed_registry(vec![]),
+        NexusEndpointRegistry::default(),
         Arc::new(MockNexusClient::new(
             NexusStartResult::AsyncAccepted {
                 operation_token: "tok".to_string(),

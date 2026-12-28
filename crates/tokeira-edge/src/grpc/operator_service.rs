@@ -371,13 +371,16 @@ mod tests {
     use anyhow::Result;
     use async_trait::async_trait;
     use proptest::prelude::*;
+    use tokeira_runtime::RuntimeShutdownHandle;
     use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
 
     use super::*;
     use crate::{
         interceptors::EdgeInterceptors,
         namespace_cache::{
-            InMemoryNamespaceCache, NamespaceCache, NamespaceState, ResolvedNamespace,
+            InMemoryNamespaceCache, NamespaceCache, NamespaceDeletion, NamespaceState,
+            ResolvedNamespace,
         },
         operator_service::{InMemoryOperatorApi, NamespaceDeletionApi, OperatorApi},
     };
@@ -575,6 +578,7 @@ mod tests {
         async fn reclaim_namespace_runs(
             &self,
             _namespace_id: tokeira_types::NamespaceId,
+            _stopping: &CancellationToken,
         ) -> Result<()> {
             self.called.notify_one();
             Ok(())
@@ -697,15 +701,144 @@ mod tests {
         assert!(namespaces.get("delete-me").await.unwrap().is_none());
 
         deletion.called.notified().await;
+        tokio::time::advance(std::time::Duration::from_millis(3_900)).await;
+        settle().await;
+        assert!(stored(&namespaces).await.is_some());
         tokio::time::advance(std::time::Duration::from_millis(100)).await;
-        tokio::task::yield_now().await;
-        assert!(
-            namespaces
-                .get_by_id(&namespace_id.to_string())
+        settle().await;
+        assert!(stored(&namespaces).await.is_none());
+    }
+
+    /// A node of 0.9.1 chooses a deadline that comes before every node has noticed the
+    /// deletion. The node that takes over from it can't tell when the deletion began.
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_that_is_taken_over_waits_for_the_other_nodes_too() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        let marked = ResolvedNamespace {
+            namespace_id: delete_namespace_id(),
+            state: NamespaceState::Deleted,
+            deletion: Some(NamespaceDeletion {
+                delay: time::Duration::ZERO,
+                remove_after: Some(time::OffsetDateTime::UNIX_EPOCH),
+            }),
+            ..ResolvedNamespace::active("taken-over-deleted-12345")
+        };
+        namespaces.insert(marked.clone()).await.unwrap();
+        let deletion = Arc::new(CountingNamespaceDeletion::default());
+        let service = deletion_operator(&namespaces, deletion.clone());
+        let resumed = tokio::spawn(async move {
+            service
+                .resume_namespace_deletions(CancellationToken::new())
                 .await
-                .unwrap()
-                .is_none()
-        );
+        });
+        settle().await;
+        tokio::time::advance(std::time::Duration::from_millis(3_900)).await;
+        settle().await;
+        assert_eq!(stored(&namespaces).await, Some(marked));
+        let before = deletion.calls.load(std::sync::atomic::Ordering::SeqCst);
+        tokio::time::advance(std::time::Duration::from_millis(100)).await;
+        resumed.await.unwrap().expect("the deletion ends");
+        assert_eq!(stored(&namespaces).await, None);
+        // What was started meanwhile goes in a pass of its own.
+        let passes = deletion.calls.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(passes, before + 1);
+    }
+
+    /// Has an execution that can't be deleted.
+    #[derive(Default)]
+    struct NeverEmpty {
+        tried: Notify,
+    }
+
+    #[async_trait]
+    impl NamespaceDeletionApi for NeverEmpty {
+        async fn reclaim_namespace_runs(
+            &self,
+            _: tokeira_types::NamespaceId,
+            _: &CancellationToken,
+        ) -> Result<()> {
+            self.tried.notify_one();
+            anyhow::bail!("an execution stays")
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_that_goes_on_failing_is_tried_less_often() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        namespaces
+            .insert(ResolvedNamespace {
+                namespace_id: delete_namespace_id(),
+                ..ResolvedNamespace::active("damaged")
+            })
+            .await
+            .unwrap();
+        let deletion = Arc::new(NeverEmpty::default());
+        let grpc = OperatorServiceGrpc::new(deletion_operator(&namespaces, deletion.clone()));
+        let began = tokio::time::Instant::now();
+        grpc.delete_namespace(delete_by_name("damaged", 0))
+            .await
+            .expect("delete namespace");
+        for second in [0, 2, 6, 14, 30, 62, 122, 182] {
+            deletion.tried.notified().await;
+            assert_eq!(began.elapsed().as_secs(), second);
+        }
+        assert!(stored(&namespaces).await.is_some());
+    }
+
+    /// Another node accepts a second delete during the last pass over the namespace.
+    struct RepeatedMeanwhile {
+        namespaces: Arc<InMemoryNamespaceCache>,
+        passes: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl NamespaceDeletionApi for RepeatedMeanwhile {
+        async fn reclaim_namespace_runs(
+            &self,
+            _: tokeira_types::NamespaceId,
+            _: &CancellationToken,
+        ) -> Result<()> {
+            let passes = &self.passes;
+            if passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 1 {
+                let mut namespace = stored(&self.namespaces).await.expect("the record");
+                namespace.deletion = Some(NamespaceDeletion {
+                    delay: time::Duration::seconds(60),
+                    remove_after: None,
+                });
+                let revision = namespace.revision;
+                self.namespaces.replace(namespace, revision).await?;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_repeated_delete_during_the_last_pass_keeps_its_own_delay() {
+        let namespaces = Arc::new(InMemoryNamespaceCache::new());
+        namespaces
+            .insert(ResolvedNamespace {
+                namespace_id: delete_namespace_id(),
+                ..ResolvedNamespace::active("repeat")
+            })
+            .await
+            .unwrap();
+        let deletion = Arc::new(RepeatedMeanwhile {
+            namespaces: namespaces.clone(),
+            passes: Default::default(),
+        });
+        let grpc = OperatorServiceGrpc::new(deletion_operator(&namespaces, deletion));
+        grpc.delete_namespace(delete_by_name("repeat", 5))
+            .await
+            .expect("delete namespace");
+        let first = removal_deadline(&namespaces, None).await;
+        tokio::time::advance(std::time::Duration::from_secs(6)).await;
+        removal_deadline(&namespaces, Some(first)).await;
+        tokio::time::advance(std::time::Duration::from_secs(58)).await;
+        settle().await;
+        assert!(stored(&namespaces).await.is_some());
+        tokio::time::advance(std::time::Duration::from_secs(4)).await;
+        settle().await;
+        assert!(stored(&namespaces).await.is_none());
     }
 
     #[derive(Debug, Default)]
@@ -718,6 +851,7 @@ mod tests {
         async fn reclaim_namespace_runs(
             &self,
             _namespace_id: tokeira_types::NamespaceId,
+            _stopping: &CancellationToken,
         ) -> Result<()> {
             self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
@@ -801,7 +935,7 @@ mod tests {
 
         // Startup resumes nothing for it, however long it waits.
         service
-            .resume_namespace_deletions(tokio_util::sync::CancellationToken::new())
+            .resume_namespace_deletions(CancellationToken::new())
             .await
             .expect("resume deletions");
         tokio::time::advance(std::time::Duration::from_secs(3600)).await;
@@ -911,7 +1045,7 @@ mod tests {
             .await
             .unwrap();
         let admin = Arc::new(crate::nexus_endpoint::NexusEndpointAdmin::new(
-            Arc::new(tokeira_runtime::nexus::InMemoryNexusEndpointStore::new()),
+            tokeira_runtime::nexus::NexusEndpointRegistry::default(),
             Arc::new(crate::nexus_endpoint::CacheNamespaceResolver::new(
                 namespaces.clone(),
             )),
@@ -996,6 +1130,90 @@ mod tests {
         assert_eq!(response.deleted_namespace, "target-deleted-12345");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn delete_without_a_look_at_the_endpoints_says_whether_to_try_again() {
+        let causes: [(fn() -> anyhow::Error, _, _); 5] = [
+            (
+                || tokeira_storage::PersistenceCapacityExhausted.into(),
+                tonic::Code::ResourceExhausted,
+                "",
+            ),
+            (
+                || tokeira_storage::StorageClosed.into(),
+                tonic::Code::Unavailable,
+                "",
+            ),
+            (
+                || {
+                    tokeira_storage::test_hooks::repository::backend_fault::<()>(
+                        tokeira_storage::test_hooks::StoreFault::TimeoutBeforeApply,
+                    )
+                    .unwrap_err()
+                },
+                tonic::Code::Unavailable,
+                "timed out",
+            ),
+            (
+                || {
+                    tokeira_storage::codec::UnknownStoredForm {
+                        kind: "Nexus endpoint target",
+                        found: 0,
+                    }
+                    .into()
+                },
+                tonic::Code::Unavailable,
+                "stored data is not readable by this node, please retry",
+            ),
+            (
+                || anyhow::anyhow!("no such column"),
+                tonic::Code::Internal,
+                "unable to list Nexus endpoints for namespace target",
+            ),
+        ];
+        for (cause, code, said) in causes {
+            let namespaces = Arc::new(InMemoryNamespaceCache::new());
+            let target = ResolvedNamespace {
+                namespace_id: delete_namespace_id(),
+                ..ResolvedNamespace::active("target")
+            };
+            namespaces.insert(target.clone()).await.unwrap();
+            let admin = crate::nexus_endpoint::NexusEndpointAdmin::new(
+                tokeira_runtime::nexus::NexusEndpointRegistry::new(Arc::new(
+                    crate::nexus_endpoint::tests::Failing(cause),
+                )),
+                Arc::new(crate::nexus_endpoint::CacheNamespaceResolver::new(
+                    namespaces.clone(),
+                )),
+                Default::default(),
+            );
+            let deletion = Arc::new(CountingNamespaceDeletion::default());
+            let grpc = OperatorServiceGrpc::new(
+                deletion_operator(&namespaces, deletion.clone())
+                    .with_nexus_endpoints(Arc::new(admin)),
+            );
+            let lines = crate::workflow_service::LogLines::default();
+            let refused = {
+                let _collecting = lines.collect();
+                grpc.delete_namespace(delete_by_name("target", 0)).await
+            }
+            .unwrap_err();
+
+            assert_eq!(refused.code(), code, "{refused:?}");
+            assert!(refused.message().contains(said), "{refused:?}");
+            let cause = cause().to_string();
+            assert!(
+                lines
+                    .take()
+                    .iter()
+                    .any(|line| line.contains("target") && line.contains(&cause)),
+                "the log doesn't say {cause}"
+            );
+            settle().await;
+            assert_eq!(stored(&namespaces).await, Some(target));
+            assert_eq!(deletion.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        }
+    }
+
     #[tokio::test]
     async fn delete_namespace_rejects_both_selectors_without_mutation() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
@@ -1025,5 +1243,344 @@ mod tests {
             "Only one of namespace name or Id should be set on request."
         );
         assert!(namespaces.get("keep-me").await.unwrap().is_some());
+    }
+
+    /// What a deletion is at when its stack ends.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum At {
+        Read,
+        /// The wait after a read that failed.
+        Retry,
+        Reclaim,
+        Deadline,
+        Delay,
+        Removal,
+    }
+
+    /// A store that keeps a deletion waiting at one step, until `answer`.
+    struct SlowNamespaces {
+        inner: InMemoryNamespaceCache,
+        at: At,
+        reached: Notify,
+        answer: Notify,
+    }
+
+    impl SlowNamespaces {
+        async fn hold(&self, at: At) {
+            if self.at == at {
+                self.reached.notify_one();
+                self.answer.notified().await;
+            }
+        }
+    }
+
+    #[async_trait]
+    impl NamespaceCache for SlowNamespaces {
+        async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+            self.inner.get(name).await
+        }
+
+        async fn load_by_id(&self, id: &str) -> Result<Option<ResolvedNamespace>> {
+            self.hold(At::Read).await;
+            if self.at == At::Retry {
+                self.reached.notify_one();
+                anyhow::bail!("the store fails");
+            }
+            self.inner.load_by_id(id).await
+        }
+
+        async fn list_all(&self) -> Result<Vec<ResolvedNamespace>> {
+            self.inner.list_all().await
+        }
+
+        async fn insert(&self, namespace: ResolvedNamespace) -> Result<()> {
+            self.inner.insert(namespace).await
+        }
+
+        async fn replace(
+            &self,
+            namespace: ResolvedNamespace,
+            revision: u64,
+        ) -> Result<ResolvedNamespace> {
+            let deletion = namespace.deletion.expect("only a deletion writes");
+            // The call itself writes one without a deadline.
+            if deletion.remove_after.is_some() {
+                self.hold(At::Deadline).await;
+            }
+            self.inner.replace(namespace, revision).await
+        }
+
+        async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
+            self.hold(At::Removal).await;
+            self.inner.remove_unchanged(namespace).await
+        }
+    }
+
+    #[async_trait]
+    impl NamespaceDeletionApi for SlowNamespaces {
+        async fn reclaim_namespace_runs(
+            &self,
+            _: tokeira_types::NamespaceId,
+            stopping: &CancellationToken,
+        ) -> Result<()> {
+            if self.at == At::Reclaim {
+                self.reached.notify_one();
+                // It leaves the rest of the runs, as the real one does.
+                stopping.cancelled().await;
+            }
+            Ok(())
+        }
+    }
+
+    /// Between the last read of a record and its removal, its deletion can be repeated.
+    /// Or another node finishes it, and a start registers the ID again.
+    #[tokio::test(start_paused = true)]
+    async fn a_record_that_changes_just_before_its_removal_stays() {
+        for repeated in [true, false] {
+            let namespaces = Arc::new(SlowNamespaces {
+                inner: InMemoryNamespaceCache::new(),
+                at: At::Removal,
+                reached: Notify::new(),
+                answer: Notify::new(),
+            });
+            let registered = ResolvedNamespace {
+                namespace_id: delete_namespace_id(),
+                ..ResolvedNamespace::active("changes")
+            };
+            namespaces.insert(registered.clone()).await.unwrap();
+            let service = OperatorService::new(
+                Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
+                Arc::new(EdgeInterceptors::permissive(namespaces.clone())),
+            )
+            .with_namespace_deletion(namespaces.clone(), namespaces.clone());
+            let grpc = OperatorServiceGrpc::new(service);
+            let first = grpc.delete_namespace(delete_by_name("changes", 0)).await;
+            first.expect("delete namespace");
+            namespaces.reached.notified().await;
+
+            let read = stored(&namespaces.inner).await.expect("it is still there");
+            if repeated {
+                let second = grpc
+                    .delete_namespace(delete_by_name(&read.name, 3600))
+                    .await;
+                second.expect("repeat delete");
+                let waited_for = read.deletion.expect("a deletion").remove_after;
+                removal_deadline(&namespaces.inner, waited_for).await;
+            } else {
+                namespaces.inner.remove(&read.name).await.unwrap();
+                let again = ResolvedNamespace {
+                    revision: read.revision,
+                    ..registered
+                };
+                namespaces.insert(again).await.unwrap();
+            }
+            let expected = stored(&namespaces.inner).await;
+            namespaces.answer.notify_one();
+            settle().await;
+            tokio::time::advance(std::time::Duration::from_secs(3500)).await;
+            settle().await;
+            assert!(expected.is_some());
+            assert_eq!(stored(&namespaces.inner).await, expected, "{repeated}");
+
+            tokio::time::advance(std::time::Duration::from_secs(200)).await;
+            settle().await;
+            namespaces.answer.notify_one();
+            settle().await;
+            let left = stored(&namespaces.inner).await;
+            assert_eq!(left, expected.filter(|_| !repeated), "{repeated}");
+        }
+    }
+
+    /// The record of an ID's next deletion, beside the record that a pass began with.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Again {
+        Other,
+        /// Only its name is another one.
+        SameDeadline,
+        /// As with `default`: a fixed ID, so the same name, and as many changes since its
+        /// registration.
+        Equal,
+    }
+
+    /// At the end of one pass over the namespace, another node has finished its deletion, and
+    /// the ID has been registered and deleted again.
+    struct DeletedAgainMeanwhile {
+        namespaces: Arc<InMemoryNamespaceCache>,
+        passes: std::sync::atomic::AtomicUsize,
+        during: usize,
+        takes: std::time::Duration,
+        fails: bool,
+        delay: time::Duration,
+        again: Again,
+    }
+
+    #[async_trait]
+    impl NamespaceDeletionApi for DeletedAgainMeanwhile {
+        async fn reclaim_namespace_runs(
+            &self,
+            _: tokeira_types::NamespaceId,
+            _: &CancellationToken,
+        ) -> Result<()> {
+            let passes = &self.passes;
+            if passes.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == self.during {
+                tokio::time::sleep(self.takes).await;
+                let done = stored(&self.namespaces).await.expect("the record");
+                self.namespaces.remove(&done.name).await?;
+                let deadline = done.deletion.expect("a deletion").remove_after;
+                let again = match self.again {
+                    Again::Equal => done,
+                    other => ResolvedNamespace {
+                        name: "again".into(),
+                        deletion: Some(NamespaceDeletion {
+                            delay: self.delay,
+                            remove_after: deadline.filter(|_| other == Again::SameDeadline),
+                        }),
+                        // The revision can be the same.
+                        ..done
+                    },
+                };
+                self.namespaces.insert(again).await?;
+                anyhow::ensure!(!self.fails, "an execution stays");
+            }
+            Ok(())
+        }
+    }
+
+    /// Its delay is its own, and without one the other nodes still need the time to notice it,
+    /// also after a pass that took longer than that or failed.
+    #[tokio::test(start_paused = true)]
+    async fn the_next_deletion_of_an_id_keeps_its_own_times() {
+        let mut wrong = Vec::new();
+        for (during, takes, fails, delay, stays, again) in [
+            (0, 0, false, 3600, 3500, Again::Other),
+            (1, 0, false, 0, 3, Again::Other),
+            (0, 5, false, 0, 3, Again::Other),
+            (0, 5, true, 0, 3, Again::Other),
+            (1, 0, false, 0, 3, Again::SameDeadline),
+            (0, 5, false, 0, 3, Again::Equal),
+        ] {
+            let namespaces = Arc::new(InMemoryNamespaceCache::new());
+            let registered = ResolvedNamespace {
+                namespace_id: delete_namespace_id(),
+                ..ResolvedNamespace::active("first")
+            };
+            namespaces.insert(registered).await.unwrap();
+            let deletion = Arc::new(DeletedAgainMeanwhile {
+                namespaces: namespaces.clone(),
+                passes: Default::default(),
+                during,
+                takes: std::time::Duration::from_secs(takes),
+                fails,
+                delay: time::Duration::seconds(delay),
+                again,
+            });
+            let grpc = OperatorServiceGrpc::new(deletion_operator(&namespaces, deletion));
+            let deleted = grpc.delete_namespace(delete_by_name("first", 0)).await;
+            let first = deleted.expect("delete namespace").into_inner();
+            settle().await;
+            // The last pass over the first deletion is due after four seconds, and the next
+            // try two seconds after a failure.
+            for seconds in [6, stays] {
+                tokio::time::advance(std::time::Duration::from_secs(seconds)).await;
+                settle().await;
+            }
+            let left = stored(&namespaces).await.map(|namespace| namespace.name);
+            tokio::time::advance(std::time::Duration::from_secs(200)).await;
+            settle().await;
+            let at_last = stored(&namespaces).await;
+            let name = match again {
+                Again::Equal => first.deleted_namespace,
+                _ => "again".into(),
+            };
+            if left != Some(name) || at_last.is_some() {
+                let pass = format!("pass {during}, {takes} s, failure {fails}, {again:?}");
+                wrong.push((pass, left, at_last));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Whichever began it, a call or a start.
+    #[tokio::test(start_paused = true)]
+    async fn a_deletion_ends_with_its_stack_and_finishes_only_its_write() {
+        let steps = [
+            At::Read,
+            At::Retry,
+            At::Reclaim,
+            At::Deadline,
+            At::Delay,
+            At::Removal,
+        ];
+        for (at, resumed) in steps.into_iter().flat_map(|at| [(at, false), (at, true)]) {
+            let namespaces = Arc::new(SlowNamespaces {
+                inner: InMemoryNamespaceCache::new(),
+                at,
+                reached: Notify::new(),
+                answer: Notify::new(),
+            });
+            let delay = if at == At::Removal { 0 } else { 3600 };
+            let mut namespace = ResolvedNamespace {
+                namespace_id: delete_namespace_id(),
+                ..ResolvedNamespace::active("ends")
+            };
+            if resumed {
+                namespace.state = NamespaceState::Deleted;
+                namespace.deletion = Some(NamespaceDeletion {
+                    delay: time::Duration::seconds(delay),
+                    remove_after: None,
+                });
+            }
+            namespaces.insert(namespace).await.unwrap();
+
+            let tasks = RuntimeShutdownHandle::new();
+            let service = OperatorService::new(
+                Arc::new(InMemoryOperatorApi::new("tokeira-local", "0.1.0+test0001")),
+                Arc::new(
+                    EdgeInterceptors::permissive(namespaces.clone()).with_task_owner(tasks.clone()),
+                ),
+            )
+            .with_namespace_deletion(namespaces.clone(), namespaces.clone());
+            if resumed {
+                let stopping = tasks.cancellation_token();
+                let _resumed = tasks.spawn(async move {
+                    let ended = service.resume_namespace_deletions(stopping).await;
+                    ended.expect("the deletion ends by itself");
+                });
+            } else {
+                let request = delete_by_name("ends", delay);
+                let answer = OperatorServiceGrpc::new(service)
+                    .delete_namespace(request)
+                    .await;
+                answer.expect("the namespace is marked");
+            }
+            if at == At::Delay {
+                removal_deadline(&namespaces.inner, None).await;
+            } else {
+                namespaces.reached.notified().await;
+            }
+            settle().await;
+            assert_eq!(tasks.remaining_tasks(), 1, "{at:?}, {resumed}");
+
+            tasks.begin_shutdown();
+            settle().await;
+            let writes = matches!(at, At::Deadline | At::Removal);
+            let left = tasks.remaining_tasks();
+            assert_eq!(left, usize::from(writes), "{at:?}, {resumed}");
+            namespaces.answer.notify_one();
+            settle().await;
+            assert_eq!(tasks.remaining_tasks(), 0, "{at:?}, {resumed}");
+
+            // The next start goes on from what the record says.
+            let deletion = stored(&namespaces.inner)
+                .await
+                .map(|namespace| namespace.deletion.expect("the intent stays"));
+            let deadline = deletion.map(|deletion| deletion.remove_after.is_some());
+            let expected = match at {
+                At::Read | At::Retry | At::Reclaim => Some(false),
+                At::Deadline | At::Delay => Some(true),
+                At::Removal => None,
+            };
+            assert_eq!(deadline, expected, "{at:?}, {resumed}");
+        }
     }
 }

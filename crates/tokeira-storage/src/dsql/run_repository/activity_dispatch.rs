@@ -318,9 +318,12 @@ impl DsqlRunRepository {
         after: Option<ActivityDispatchPosition>,
         limit: NonZeroU32,
     ) -> Result<ActivityDispatchPage> {
-        let mut query = due_query(range, cutoff, after, limit);
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        let rows = query.build().fetch_all(permit.connection()?).await?;
+        // DescribeTaskQueue reads this page as well as discovery, and a refused
+        // page would leave its tasks out of the answer's backlog.
+        let rows: Vec<PgRow> = repeat_read!(self.director, |permit| {
+            let mut query = due_query(range, cutoff, after, limit);
+            Ok(query.build().fetch_all(permit.connection()?).await?)
+        })?;
         metrics::record_dsql_rows_read("list_activity_dispatch_page", rows.len());
         let exhausted = rows.len() < limit.get().min(ACTIVITY_DISPATCH_PAGE_LIMIT) as usize;
         let mut candidates = Vec::with_capacity(rows.len());

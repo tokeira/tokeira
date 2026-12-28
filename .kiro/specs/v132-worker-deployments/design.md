@@ -43,10 +43,10 @@ stated so it is not mistaken for an oversight.
 4. **Storage** (`crates/tokeira-storage/AGENTS.md`). Run state, history batches and
    the deployment document are postcard blobs, which are positional
    (`crates/tokeira-storage/src/codec.rs:1-45`; `crates/tokeira-storage/src/dsql/codec.rs:58-72`).
-   Routing revisions use state section 13. History uses TKH3 for activity
+   Routing revisions use state section 13. A history batch has section 27 for activity
    build flags set to true, task start stamps, nonzero redirect counters,
    child overrides, legacy build inheritance and nonzero routing revisions. Command annotations and
-   Nexus cancellation failures share that layout. The shared
+   Nexus cancellation failures share that section. The shared
    encoding rules are in `.kiro/specs/temporal-v1.32-compatibility/design.md`
    under Stored history across the delta specs. The worker-compute
    controller record, which is not run state, gains the provider check result as a
@@ -254,7 +254,11 @@ target fails the workflow task with
 The runtime sends the target and its routing revision together. A workflow
 pinned to b1 can receive a task on b1 and learn that the queue routes to b2 at
 revision 7. The selected current or ramping answer supplies its own revision.
-Absent and legacy answers keep zero even if another target has advanced.
+An absent answer keeps zero even if another target has advanced. A
+deployment without stored routes answers with its own revision, because no
+change of it can still be on its way to a queue. With the revision of the
+version that it names, a run that a ramp had taken would stay on the
+ramp's build after the ramp has ended or moved.
 Legacy assigned-build dispatch also uses zero. A modern directive takes
 precedence over a retained build assignment
 (`common/worker_versioning/worker_versioning.go:268-295,844-870,899-907,917-934,1039-1066`,
@@ -558,15 +562,18 @@ DSQL suffix version 2 holds eight token bytes and an optional version 1
 routing table. Only an unreleased intermediate build requires an exact
 version 1 payload. A separate token selects version 2. Without a separate
 token, routes select version 1 and a record without routes has no suffix.
-An earlier build
-ignores the entire unknown suffix, reconstructs routing from deployment
-fields and drops the token and any retained deliveries on rewrite.
 Embedded snapshots keep the tokens in a separate section 7 keyed by
-deployment, so a reader of section 6 can keep the deliveries. An earlier
-writer drops section 7 on rewrite. In either store the public token then
-defaults to the record generation. During a rolling upgrade, nodes can
-return different tokens for the same record and reject mismatches, so
-finish the rollout before relying on tokens and Describe again before retrying.
+deployment, so a reader of section 6 can keep the deliveries.
+Without the suffix or the section, the public token is the record
+generation.
+
+Release 0.9.1 ignores the entire suffix, reconstructs routing from
+deployment fields and drops the suffix when it writes the record. While a
+store in use is upgraded, nodes of both releases write these records. This
+release therefore writes no suffix until the upgrade is finished
+(`.kiro/specs/online-upgrades/design.md`, shared data). Until then
+nodes of both releases return the record generation as the token, and
+every write of the record changes it.
 
 #### Version routing times
 
@@ -975,8 +982,8 @@ write. It accepts exactly the limit. Above it the transaction fails with
 the deployment name, size, limit and advice to reduce metadata or split
 queues across deployments.
 
-The first write after upgrade records routing for every existing queue
-membership. A deployment close to the limit can still be read but a write
+The first write after the upgrade is finished records routing for every
+existing queue membership. A deployment close to the limit can still be read but a write
 that no longer fits fails with `FAILED_PRECONDITION`, including poll
 registration and drainage refresh. For example, with a 38,151-byte suffix
 a prefix of 1,010,425 bytes fits exactly and one more byte exceeds the
@@ -985,14 +992,14 @@ Tokeira rejects the whole write because omitting deliveries to fit would
 change routing on queues that retained a different ramp. Reduce metadata
 or split queues before upgrade when a deployment is near the limit.
 
-**Upgrade and rollback.** Stop every writer before upgrading a nonempty
-database. Even without routing changes, ordinary task starts can prevent
-rollback (see Data models).
-Once routing changes, do not roll back past this build. Earlier readers
-ignore the extra data and use deployment fields, so answers can change
-and pinned workflows can be notified again. Earlier writers drop the
-records even on a registration or a drainage refresh triggered by describe
-or list. The 10% ramp retained by a skipped queue is then lost.
+**While a store in use is upgraded from release 0.9.1,** nodes of both
+releases read and write deployment records. A registration or a drainage
+refresh triggered by describe or list is a write too. No record has the
+suffix in that time, so both releases take a queue's answer from the
+deployment fields. A routing change that those fields can't hold is refused
+with `UNAVAILABLE` (`.kiro/specs/online-upgrades/design.md`, shared data).
+After the upgrade no node of 0.9.1 is left to drop a suffix, and only a
+backup from before it leads back to 0.9.1.
 
 An unknown suffix version warns once per process for each namespace
 and deployment. The reader uses the same fallback as for absent data,
@@ -1003,17 +1010,24 @@ namespace listing or snapshot restore and identifies the deployment when
 the key is readable. Failing loudly avoids dispatching from a partial set
 of deployments or silently changing a named target to unversioned.
 
-Without a map, one eligible target keeps its own revision, two active
-targets with nonzero revisions share the deployment revision, and an
-unversioned ramp applies on current's queues. A write freezes these
-answers before changing membership or routing. A successful write that
-rebuilds missing records for a deployment with queues and a positive
-revision increments `tokeira_runtime_queue_routing_reseeds_total` once.
-Expect one warning per routed deployment on upgrade. The warning names
-the namespace, deployment and queue count. A queue may have lost a
-retained ramp, but the missing data cannot establish whether it had one.
-Another write by an earlier build can cause another warning on recovery.
-A failed compare-and-swap counts nothing.
+Without a map, a queue that a version serves gets the deployment's own
+configuration with the deployment's revision, as if every change had
+reached every queue. An unversioned ramp applies on current's queues only.
+One case differs from a map: a change isn't delivered to a queue that no
+version in it serves. With a map, an activity on such a queue stays on the
+build of its run. Without one it follows its queue.
+
+The first write that stores a map freezes these answers before it changes
+membership or routing. For a deployment with queues and a positive
+revision that is expected once, at its first write after the upgrade is
+finished, and an info line names the namespace, the deployment and the
+number of queues. If a listing in this process has shown the deployment
+with a map before, the map has been lost. Then the line is a warning, and
+`tokeira_runtime_queue_routing_reseeds_total` rises by one. A queue may
+have lost a retained ramp, but the missing data cannot establish whether
+it had one. A process that has never listed the map can't tell a loss from
+the expected change, so the info line says when it is expected.
+A failed compare-and-swap logs and counts nothing.
 
 For example, C is current at revision 5 and the first ramp to R starts at
 10% at revision 6. With the default asynchronous propagation, R sends the
@@ -1056,7 +1070,7 @@ has a revision even though its deployment version is absent
 A task start records its revision only when using zero instead would change
 either lineage entry or the started flag. For example, an on-target answer
 at revision 7 with no prior observations needs no revision. An inline or
-synthetic reset start on that pin writes TKH3. For example, a signal arrives
+synthetic reset start on that pin records one. For example, a signal arrives
 while a worker on current build b1 is running a task pinned to b1. Taking the
 next task inline records `-1` because zero would notify the workflow of an
 unversioned target. A started task keeps that operand until its event can
@@ -1309,10 +1323,11 @@ The decoder treats version 1 as unchecked. For version 2 a present suffix
 must decode fully. An unknown version fails with an error naming it. The
 in-memory repository holds the record itself. The schema stays unchanged.
 
-**Rollback.** An older release uses `postcard::from_bytes` and ignores
-the suffix. Rewriting the record drops the result. A version 2 record
-without a suffix therefore means unchecked. On return to this release,
-the next sweep checks each nonempty configuration missing a result.
+**While a store in use is upgraded,** a node of release 0.9.1 reads the
+record with `postcard::from_bytes` and ignores the suffix. When it writes
+the record, the result is gone. A version 2 record without a suffix
+therefore means unchecked. The next sweep of this release checks each
+nonempty configuration missing a result.
 
 **Architecture.** `1.32.0` runs the check in a per-version controller workflow, signals
 the version workflow with the result, and copies it into the deployment workflow's
@@ -1491,10 +1506,10 @@ a commit could silently lose the move. Tag 11 is reserved for Nexus workflow sta
 The positional version stays optional. An empty workflow-state section 12
 marks a pending move to unversioned workers. A nonempty marker, a marker
 without versioning information or a marker beside a named transition is
-invalid. Earlier builds ignore the marker, see no pending move and drop the
-marker on rewrite. They can start activities during the move. If the run
-still reports v1, the next unversioned start on a build that understands
-the marker can start the move again. The workflow-state envelope, history
+invalid. A node of release 0.9.1 ignores the marker and sees no pending
+move. It can't lose the marker or start one of the run's activities during
+the move, because the run's shard has moved to this release
+(`.kiro/specs/online-upgrades/`). The workflow-state envelope, history
 bytes and database schema stay unchanged.
 
 ## Existing criteria this spec changes
@@ -2116,12 +2131,12 @@ commit anyway, and would change every event time the completion writes.
 Neither delivery nor recovery writes anything for an offer. In an
 unversioned run a retry costs the commit that schedules it, as before.
 When the retry becomes due, the execution owner reads the run and the
-workflow rules and publishes it without a write, and the run keeps TKW4.
+workflow rules and publishes it without a write.
 A run with legacy versioning pays the same. A recorded offer adds a few
 bytes to the state write of the transition that moves the build, which
-the run commits anyway, and keeps the run in TKW5 until the attempt
+the run commits anyway. It stays in the run's section 17 until the attempt
 starts or is replaced. An attempt recorded on build b that starts there
-records b as the activity's own build, which keeps TKW5 until the
+records b as the activity's own build, which stays in section 17 until the
 activity closes. A run that moves from no build to a build records
 unversioned workers this way, and it has an opted-in stamp from then on.
 A workflow rule that pauses a due attempt still commits the pause.
@@ -2131,12 +2146,13 @@ follows the workflow's build or of an unversioned one
 `service/history/worker_versioning_util.go:31-34,235-236 @ v1.32.0`).
 
 An unversioned workflow whose activity a Worker Deployment version
-starts is written as TKW5 by the commit that records that start, because
-the activity's positional data notes the deployment. That commit writes
+starts gets a section 17 in the commit that records that start, because
+the activity's entry there notes the deployment. That commit writes
 the run's state anyway, so the record costs a few bytes and no extra
 write. It keeps a later transient start's stamp and Describe right if
-section 14 is lost, and a release that reads only TKW4 refuses the run
-instead of dropping the record.
+section 14 is lost. Release 0.9.1 skips section 17 and would drop it on a
+rewrite. It never writes such a run, because a run gets the section only on
+a shard that has moved to this release, and such a shard never goes back.
 
 A pending workflow task needs no such record. Its build follows the
 assignment, inherited build and most recent stamp, which change only when
@@ -2178,66 +2194,76 @@ build only when the activity has no workflow assignment
 
 ## Data models
 
-| Stored data | Change | How existing blobs read | How an older release reads new blobs |
-|-------------|--------|-------------------------|--------------------------------------|
-| Unversioned transition | Empty workflow-state section 12 | The positional version determines whether a transition exists | Sees no transition and drops the marker on rewrite |
-| Deployment conflict token | Optional generation in DSQL suffix version 2 or snapshot section 7 | Use the record generation | Ignores and drops the extension on rewrite. DSQL readers also skip the routing table in version 2. |
-| Task queue routing | Versioned map by name and type after the deployment record or in a snapshot extension | Start from the deployment fields and membership | Ignores the map and drops it on rewrite |
-| Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | No old blob holds them. | Rejects a run that holds either variant. |
-| `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
-| `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2 before publication. |
-| Embedded snapshot | Version 9 covers inherited builds, activity builds, retained TKW5 sources, TKH3 events in history or the audit, buffered stamped activity starts, successor recipes, routing revisions and Nexus attempt data. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch` even before a stamped activity start flushes. |
-| Execution starts, continue-as-new closes and child initiations | A source stamp, a present inherited ID or either true inheritance flag selects TKH3. | TKHB and TKH2 supply no stamp, an empty ID and false flags. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
-| Child seed and successor request | The existing worker stamp carries the selected source. A bare build uses the seed's empty deployment name or the request's build without a deployment. | Absent values give no legacy inheritance. | An older reader can decode a child seed but the initiation requires TKH3. It rejects a version 2 successor request. |
-| Activity schedules and task starts | A true build flag, a worker stamp or a nonzero redirect counter selects TKH3 for the batch. The Go SDK defaults make this common even without versioning. | TKHB and TKH2 supply false, no stamp and zero. | A release without TKH3 rejects the batch with `BlobFormatError`. |
-| Buffered activity start | A stamped start uses an appended discriminant in workflow state until it flushes. | Unstamped starts retain their bytes. | A previous release rejects the unknown discriminant with a postcard decode error. |
-| Inherited build | TKW5 and snapshot version 9 store the original build beside the positional run state. | Hot state through TKW4 and snapshots through version 8 have no inherited build. | A reader limited to TKW4 or snapshot version 8 rejects the newer version. |
-| Pending activity builds | TKW5 and snapshot version 9 keep the workflow or independent assignment, whether a deployment has started the activity and where a pending offer stays after the run's build moved, a build or an explicit unversioned marker, in activity ID order. Each entry names its schedule event. A run with none of these has no entries and keeps TKW4. Both stores refuse an offer on a started, independent or workflow-arm attempt before a commit as well as on read. | An absent entry means no assignment, deployment start or recorded offer. | A reader limited to TKW4 or snapshot version 8 rejects the newer version. |
-| Pending activity deployments | Section 14 supplies deployment identities for Describe, with an entry only for an activity a deployment worker started. | Missing observations omit the deployment version and dotted string. The assignment and history stamp survive. | Older readers skip section 14 and drop it on rewrite. |
-| Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Ignores section 13 and drops it on rewrite. |
-| Workflow task build | Section 15 holds the legacy build the current workflow task last started on and that start's redirect counter, written only when either is set. | No build and a zero counter. | Ignores section 15 and drops it on rewrite. A retry on the same build then gets its own Scheduled event, a retry that moves from a build to unversioned workers stays transient, and a Started event written later records zero. Each effect touches only the workflow task in flight at the rollback, and the history still replays: a retry that stays transient writes its events at completion, as any transient retry does, and reports its running attempt count instead of 1. A missing section cannot mean "unknown", because the writer omits it whenever the build and counter are empty, as on every unversioned run. |
-| Workflow task start, execution start and continue-as-new close | TKH3 carries the replay revision on a task start and lineage revisions with execution versioning information. | TKHB and TKH2 supply zero. A recorded notification at zero survives replay even after a different decline at zero. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
-| `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in TKH3 | TKHB and TKH2 supply no override. | A reader without TKH3 rejects the batch with `BlobFormatError`. |
-| `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | The event's rollback rule applies. |
-| `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | reads the record and ignores the trailing result; drops it on rewrite |
+The last column is about release 0.9.1, whose nodes serve beside this
+release while a store in use is upgraded (`.kiro/specs/online-upgrades/`).
+They read runs that this release wrote and never write one back, because
+such a run's shard has moved and never goes back. So nothing that they skip
+in a run is lost. Deployment and controller records belong to no shard, and
+nodes of both releases write them.
 
-A batch needs TKH3 for a true build inheritance or activity build flag,
-a present inherited build, a source stamp, a task start stamp, a nonzero
-redirect counter, a nonzero lineage or task revision, an explicit child override, a
-command marker, command metadata or a Nexus cancellation with a recorded
-failure. All other batches keep TKH2 bytes and History Size.
+| Stored data | Change | How existing blobs read | How release 0.9.1 reads new blobs |
+|-------------|--------|-------------------------|--------------------------------------|
+| Unversioned transition | Empty workflow-state section 12 | The positional version determines whether a transition exists | Skips section 12 and sees no transition |
+| Deployment conflict token | Optional generation in DSQL suffix version 2 or snapshot section 7 | Use the record generation | Ignores the extension and drops it when it writes the record. So this release writes none until the upgrade is finished. |
+| Task queue routing | Versioned map by name and type after the deployment record or in a snapshot extension | Start from the deployment fields and membership | As for the conflict token |
+| Kernel `VersioningOverride` | variants `OneTime`, `PinnedUnrecognised` appended | No old blob holds them. | Reads a run with a substitute that routes in the same way: a pin to the one-time target, or for an unrecognised pin a pin to the version that the run is on. Section 20 holds the exact override, and section 23 that of an options event that waits in the buffer. |
+| `PendingWorkflowTask.target_deployment_version` | an empty deployment name records the legacy build that received the attempt, independently of the run's assignment | an older task with `None` compares against the empty build ID | the same optional version field decodes unchanged |
+| `run_intent.payload` | Only successor recipes use version 2 for the start notification setting and inherited revisions. Parent close, child result, child release and close batches keep their version 1 bytes. | The frozen v0.9.1 reader supplies enabled notifications and zero lineage revisions for a version 1 successor. | Accepts version 1 and refuses version 2. It never meets one, because only the owner of the run's shard reads the run's intents. |
+| Embedded snapshot | Version 9 covers inherited builds, activity builds, buffered stamped activity starts, routing revisions and Nexus attempt data in live and retained runs, events in history or the audit with something that version 8 has no place for, and successor recipes. | Version 8 uses three-field events for history and the transition audit. Successors have enabled notifications and zero revisions. | A reader limited to version 8 rejects version 9 with `VersionMismatch` even before a stamped activity start flushes. |
+| Execution starts, continue-as-new closes and child initiations | A source stamp, a present inherited ID and either true inheritance flag stand in section 27 of the batch. | Without the section there is no stamp, an empty ID and false flags. | Reads the event without them. |
+| Child seed and successor request | The existing worker stamp carries the selected source. A bare build uses the seed's empty deployment name or the request's build without a deployment. | Absent values give no legacy inheritance. | Reads a child seed and its initiation. It would take a bare build for a deployment without a name, so the sender keeps such a start back until the child's shard has moved. It rejects a version 2 successor request. |
+| Activity schedules and task starts | A true build flag, a worker stamp and a nonzero redirect counter stand in section 27 of the batch. The Go SDK defaults make this common even without versioning. | Without the section they are false, absent and zero. | Reads the event without them. |
+| Buffered activity start | The state holds the start without its stamp, and section 25 the stamp and the counter, until it flushes. | Unstamped starts retain their bytes. | Reads the start without the stamp. |
+| Inherited build | Section 17 and snapshot version 9 store the original build beside the positional run state. | Hot state without section 17 and snapshots through version 8 have no inherited build. | Reads the run and skips section 17. A reader limited to snapshot version 8 rejects version 9. |
+| Own builds of a run without a deployment | Section 24 holds the run's legacy build, and the own build of each activity that is routed to another one. The positional state then has no build for the run, and for each such activity the build that it is routed to. | Without section 24 the positional builds are the own ones. | Derives the same work rows from the positional builds as this release, and skips section 24. |
+| Pending activity builds | Section 17 and snapshot version 9 keep the workflow or independent assignment, whether a deployment has started the activity and where a pending offer stays after the run's build moved, a build or an explicit unversioned marker, in activity ID order. Each entry names its schedule event. A run with none of these has no entries. Section 17 is absent if the run has no inherited build either. Both stores refuse an offer on a started, independent or workflow-arm attempt before a commit as well as on read. | An absent entry means no assignment, deployment start or recorded offer. | Reads the run and skips section 17. A reader limited to snapshot version 8 rejects version 9. |
+| Pending activity deployments | Section 14 supplies deployment identities for Describe, with an entry only for an activity a deployment worker started. | Missing observations omit the deployment version and dotted string. The assignment and history stamp survive. | Skips section 14. |
+| Notification revisions | Section 13 holds the last notification, decline and pending start revisions. | A missing section means zero for each revision. Sections 10 and 11 hold update callbacks and Nexus attempts respectively. | Skips section 13. |
+| Workflow task build | Section 15 holds the legacy build the current workflow task last started on and that start's redirect counter, written only when either is set. | No build and a zero counter. The workflow task in flight when a shard moves can have started on a build that release 0.9.1 didn't record. A retry on that build then gets its own Scheduled event, a retry that moves from a build to unversioned workers stays transient, and a Started event written later records zero. The history still replays: a retry that stays transient writes its events at completion, as any transient retry does, and reports its running attempt count instead of 1. A missing section cannot mean "unknown", because the writer omits it whenever the build and counter are empty, as on every unversioned run. | Skips section 15. |
+| Workflow task start, execution start and continue-as-new close | Section 27 of the batch carries a task start's replay revision and the lineage revisions of execution versioning information. | Without the section they are zero. A recorded notification at zero survives replay even after a different decline at zero. | Reads the event without the revisions. |
+| `StartChildWorkflowExecutionInitiatedV2` | Optional `versioning_override` in section 27 of the batch | Without the section there is no override. | Reads the event without the override. The sender keeps such a start back until the child's shard has moved. |
+| `StartChildWorkflow` command | Optional override or validation error | Only the event is stored. | As for the event |
+| `WorkerComputeControllerRecord` | `provider_check` written after the record; `format_version` `2` | version `1`: no result, so the check is due at once | Ignores the trailing result and drops it when it writes the record. The next sweep repeats the check. |
+
+Of worker versioning, a batch has section 27 for a true build inheritance or
+activity build flag, a present inherited build, a source stamp, a task start
+stamp, a nonzero redirect counter, a nonzero lineage or task revision, an
+explicit child override or an override of a kind that release 0.9.1 doesn't
+have. The section also holds what other features add to an event, such as
+command metadata, an update's request or payload metadata that isn't UTF-8
+(`split` in `crates/tokeira-storage/src/codec/history_details.rs`).
+A batch without a section keeps the bytes and the History Size that release
+0.9.1 gives it.
 The writer preserves even an explicitly empty inherited ID. For example,
-a start with an empty ID round-trips through TKH3 without assigning a build
+a start with an empty ID round-trips through the section without assigning a build
 (`service/history/workflow/mutable_state_impl.go:3176-3182 @ v1.32.0`).
 
-Each TKH3 V2 execution start includes two optional fields for the inherited
-build and source stamp. Each continue-as-new close and V2 child initiation
-includes its command flag. Each TKH3 task start includes a revision.
-Each present execution versioning value on a start or continue-as-new
-close includes two revisions. Each V2 child
-initiation includes an option tag for the override. For example, a task start
-at revision 9 and a Nexus cancellation failure share a single TKH3 batch.
+The section names an event by its place in the batch and holds only what
+that event has. For example, one section can hold the revision of a task
+start and say of another event in the batch that its Nexus operation was
+cancelled.
 
 A run keeps its inherited build separately from its current assignment.
 A poll can change the assignment without changing what the start event
 recorded (`service/history/workflow/mutable_state_impl.go:3176-3180` and
 `service/history/workflow/workflow_task_state_machine.go:224-243 @ v1.32.0`).
-An inherited build, pending activity build data or Nexus attempt data
-selects TKW5. The shared run fields are followed by the flag requiring
-section 11, the optional inherited build and the activity build records.
-For example, a run that inherits b and has a stopped Nexus delivery still
-requires section 11. Snapshot version 9 places the inherited build and
+Every run keeps the TKW4 envelope, which release 0.9.1 reads. An inherited
+build or pending activity build data adds section 17, with the optional
+inherited build and then the activity build records. Nexus attempt data adds
+section 11. For example, a run that inherits b and has a stopped Nexus
+delivery has both. A reader refuses either section if it is empty or doesn't
+fit the run. Snapshot version 9 places the inherited build and
 activity build records after each run's shared fields.
 
 A memory snapshot uses version 9 if any run has an inherited build or
 activity build data, needs section 11 or 13 or buffers an activity start
-with a stamp. A deleted run retained during purge also selects version 9
-if its envelope is TKW5. A TKH3
-event in either history or the transition audit also selects version 9,
+with a stamp. A deleted run retained during purge selects version 9 for the
+same data as a live one. An event in either history or the transition audit
+with something that version 8 has no place for also selects version 9,
 as does a successor recipe in an intent. Other snapshots use version 8.
 Both event collections use the same layout. For example, a plain task start in a version 8 snapshot
 has no annotation or revision fields. With a pending successor, the same
-start uses the TKH3 layout in version 9. The successor embeds its notification
+start has those fields in version 9. The successor embeds its notification
 setting and inherited revisions without a separate version tag. Version 9
 always includes the snapshot extension frame, even if empty, so a truncated
 snapshot cannot silently lose a Nexus delivery stop.
@@ -2257,17 +2283,18 @@ once per affected load. Run identifiers stay in the warning to keep metric
 cardinality bounded. Invalid extension framing still fails the load because
 the reader cannot safely isolate the other sections.
 
-**Rollback.** The previous release cannot read the history of most runs
-that execute a workflow or activity task after the upgrade. The Go SDK
+**History and release 0.9.1.** Most runs that execute a workflow or activity
+task on this release hold something that release 0.9.1 doesn't have. The Go SDK
 reports a build on both polls and defaults `use_workflow_build_id` to true
 on the workflow's own queue (`internal/internal_task_pollers.go:1150-1154,1407-1411`,
 `internal/internal_event_handlers.go:780-784` and
 `internal/worker_version_sets.go:365-377` in Go SDK v1.44.0).
 For example, a first workflow task polled by build b with versioning off
-already selects TKH3. The previous release refuses the batch with
-`BlobFormatError`. It cannot silently misread the events. There is no write
-gate because the visibility upgrade on a nonempty database already
-requires all writers to stop before the new release starts.
+already does. While a store in use is upgraded, a node of 0.9.1 needs the
+history of a moved run when it is home to the run's task queue. So it can
+read every batch, and sees the events without what it doesn't have
+(`.kiro/specs/online-upgrades/design.md`). Only a backup from before the upgrade
+leads back to 0.9.1.
 
 A pending activity without its observations loses its last deployment
 version and dotted string until its next deployment start. The positional
@@ -2278,19 +2305,12 @@ workflow arm in the first case and records an independent build in the
 second (`service/history/workflow/mutable_state_impl.go:4262-4272,4455-4472`
 and `service/history/workflow/activity.go:106-112 @ v1.32.0`).
 
-TKH3 also covers routine inline and synthetic reset starts on a pinned
-run when zero would notify
-the workflow of an unversioned target. Even a pin to the current build can
-therefore leave history an older node cannot read.
-A reader unaware of section 13 ignores it and drops its revisions on rewrite.
-For example, a decline at revision 7 then reads at zero. A release without a
-one-time or unrecognised pinned override variant rejects it in state or history.
+Routine inline and synthetic reset starts on a pinned run record a revision
+too, when zero would notify the workflow of an unversioned target. Release
+0.9.1 doesn't see it. In place of a one-time or unrecognised pinned override
+it reads a pin, in history to the version that the override names, and in
+state the substitute that routes in the same way.
 
-A v0.9.1 node can still process parent close, child result, child release
-and close batch intents. It refuses version 2 successor intents on decode
-or version validation. Drain those successors before rollback. Otherwise a
-closed predecessor can retain its successor reservation until a compatible
-node publishes the run.
 A reader limited to version 8 cannot restore a version 9 snapshot. A controller
-record keeps its provider check until the previous release rewrites it. The
+record keeps its provider check until a node of release 0.9.1 writes it. The
 summary then reports `compute_status` unset until the next check.

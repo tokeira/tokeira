@@ -405,7 +405,7 @@ async fn batch_list_handles_nul_and_preserves_persistence_limits_during_attribut
     assert!(matches!(error, crate::EdgeError::PersistenceLimitExceeded));
 }
 
-async fn read_errors(service: &WorkflowServiceGrpc, query: &str, token: &[u8]) -> [Status; 4] {
+async fn read_errors(service: &WorkflowServiceGrpc, query: &str, token: &[u8]) -> [Status; 3] {
     let list = service
         .list_workflow_executions(Request::new(
             workflowservice::ListWorkflowExecutionsRequest {
@@ -428,17 +428,6 @@ async fn read_errors(service: &WorkflowServiceGrpc, query: &str, token: &[u8]) -
         ))
         .await
         .unwrap_err();
-    let archived = service
-        .list_archived_workflow_executions(Request::new(
-            workflowservice::ListArchivedWorkflowExecutionsRequest {
-                namespace: "default".into(),
-                page_size: 10,
-                next_page_token: token.into(),
-                query: query.into(),
-            },
-        ))
-        .await
-        .unwrap_err();
     let count = service
         .count_workflow_executions(Request::new(
             workflowservice::CountWorkflowExecutionsRequest {
@@ -448,7 +437,7 @@ async fn read_errors(service: &WorkflowServiceGrpc, query: &str, token: &[u8]) -
         ))
         .await
         .unwrap_err();
-    [list, scan, archived, count]
+    [list, scan, count]
 }
 
 #[tokio::test]
@@ -456,7 +445,7 @@ async fn visibility_reads_report_database_failures_as_unavailable() {
     let offline = FailingStore::Offline.service();
     for query in ["", r"WorkflowId = 'a\0b'"] {
         for (index, error) in read_errors(&offline, query, &[]).await.iter().enumerate() {
-            let op = if index == 3 { "Count" } else { "List" };
+            let op = if index == 2 { "Count" } else { "List" };
             assert_eq!(error.code(), Code::Unavailable, "{error}");
             assert_eq!(
                 error.message(),
@@ -475,10 +464,52 @@ async fn visibility_reads_preserve_query_and_cursor_refusals() {
         assert_eq!(error.code(), Code::InvalidArgument);
         assert!(error.message().starts_with("invalid query: "));
     }
-    let [list, scan, archived, count] =
-        read_errors(&service, "WorkflowId = ('x','y')", b"garbage").await;
-    for error in [list, scan, archived] {
+    let [list, scan, count] = read_errors(&service, "WorkflowId = ('x','y')", b"garbage").await;
+    for error in [list, scan] {
         assert_eq!(error.code(), Code::InvalidArgument);
     }
     assert_eq!(count.code(), Code::Unavailable);
+}
+
+// The order is the namespace, the page size, the cluster's archival state. The
+// query, the token and the store are never looked at
+// (service/frontend/workflow_handler.go:2768-2784 @ v1.32.0).
+#[tokio::test]
+async fn archived_listing_is_refused_without_reading_the_store() {
+    const TOO_BIG: &str = "PageSize is larger than allowed 10000.";
+    const NO_ARCHIVAL: &str = "Cluster is not configured for visibility archival.";
+    let service = FailingStore::Offline.service();
+    for (namespace, page_size, code, message) in [
+        ("default", -1, Code::InvalidArgument, NO_ARCHIVAL),
+        ("default", 0, Code::InvalidArgument, NO_ARCHIVAL),
+        ("default", 10_000, Code::InvalidArgument, NO_ARCHIVAL),
+        ("default", 10_001, Code::InvalidArgument, TOO_BIG),
+        ("default", i32::MAX, Code::InvalidArgument, TOO_BIG),
+        ("", 10_001, Code::InvalidArgument, "Namespace is empty."),
+        (
+            "unknown",
+            10_001,
+            Code::NotFound,
+            "Namespace unknown is not found.",
+        ),
+    ] {
+        for (query, token) in [("", &b""[..]), ("WorkflowId =", b"garbage")] {
+            let error = service
+                .list_archived_workflow_executions(Request::new(
+                    workflowservice::ListArchivedWorkflowExecutionsRequest {
+                        namespace: namespace.into(),
+                        page_size,
+                        next_page_token: token.into(),
+                        query: query.into(),
+                    },
+                ))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (error.code(), error.message()),
+                (code, message),
+                "namespace={namespace:?} page_size={page_size} query={query:?}"
+            );
+        }
+    }
 }

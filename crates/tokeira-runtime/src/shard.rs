@@ -8,7 +8,7 @@
 //! node owns, their epochs, and their lifecycle state.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -77,7 +77,10 @@ impl OwnedShard {
 #[derive(Debug)]
 pub struct ShardOwner {
     pub(crate) timer_wake: crate::scanner::TimerWake,
-    shards: HashMap<ShardId, OwnedShard>,
+    /// Ordered, because every sweep of the node goes through its shards in this
+    /// order and a simulation replays a run from its seed. A node usually has at
+    /// most a few hundred, so a lookup costs no more than a hash.
+    shards: BTreeMap<ShardId, OwnedShard>,
     shard_count: u32,
     next_generation: u64,
     cache_generation: u64,
@@ -116,6 +119,12 @@ impl ShardOwner {
     /// unfenced.
     pub(crate) fn fence_writes(&mut self, owner_identity: String) {
         self.lease_owner = Some(owner_identity);
+    }
+
+    /// Whether other nodes can hold the homes this one doesn't: placement is
+    /// controller-managed. A node that assigns itself every home serves them all.
+    pub(crate) fn shares_homes(&self) -> bool {
+        self.lease_owner.is_some()
     }
 
     /// The fence of a write at `home` under the acquisition at `epoch`: the
@@ -167,7 +176,7 @@ impl ShardOwner {
         assert!(shard_count > 0, "shard_count must be > 0");
         Self {
             timer_wake: crate::scanner::TimerWake::default(),
-            shards: HashMap::new(),
+            shards: BTreeMap::new(),
             shard_count,
             next_generation: 0,
             cache_generation: 0,

@@ -1,0 +1,5 @@
+kind: fixed
+body: The placement controller declares a node lost when its heartbeats stop, even on an open connection, and moves a stopped node's bundles to a live node once their leases lapse.
+time: 2026-12-18T12:40:00.000000+00:00
+custom:
+    Slice: 364c3445-eb17-45ff-a831-d23ce345ee6e

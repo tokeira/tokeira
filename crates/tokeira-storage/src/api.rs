@@ -27,16 +27,22 @@ use tokeira_kernel::{
 };
 use tokeira_types::{
     ArchetypeId, BuildId as RuntimeBuildId, DeploymentId, EventPrincipal, ExecutionRef,
-    ExecutionStatus, GenerationCounter, Memo, NamespaceId, Payload, Payloads, QueueKey, RequestId,
-    RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch, ShardId, TaskKind, TaskQueueName,
-    TransitionSeq, VisibilityLifecycleState, WorkerIdentity, WorkerTaskOrigin, WorkflowId,
-    WorkflowRuleRecord, WorkflowType,
+    ExecutionStatus, GenerationCounter, IncarnationId, Memo, NamespaceId, Payload, Payloads,
+    QueueKey, RequestId, RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch, ShardId,
+    TaskKind, TaskQueueName, TransitionSeq, VisibilityLifecycleState, WorkerIdentity,
+    WorkerTaskOrigin, WorkflowId, WorkflowRuleRecord, WorkflowType, data_version::DataVersion,
 };
 use uuid::Uuid;
 
 use crate::{
+    ClaimHolder, FailedTake, NodeSighting, SightingWrite, UpgradeRows,
     recovery_index::{RecoveryCursor, RecoveryPage},
     workflow_dispatch::{WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition},
+};
+#[cfg(any(feature = "dsql", feature = "test-support"))]
+use crate::{
+    codec::{RunDecodeError, skip_unreadable_run},
+    recovery_index::row_state,
 };
 
 const WORKER_TASK_PROVENANCE_DIGEST_DOMAIN: &[u8] = b"tokeira-worker-task-provenance-v1\0";
@@ -295,8 +301,8 @@ pub struct LeaseFenceLost {
     pub home: ShardId,
     /// The epoch the write was admitted under.
     pub epoch: ShardEpoch,
-    /// The lease's owner (empty once released) and epoch, or `None` when the
-    /// home has no lease.
+    /// The stored owner and epoch, or `None` for a missing row. A marked
+    /// release names [`crate::lease::RELEASED_OWNER`].
     pub found: Option<(String, ShardEpoch)>,
 }
 
@@ -312,6 +318,59 @@ pub struct LeaseFenceLost {
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("no database connection is free for this operation; retry after a backoff")]
 pub struct PersistenceCapacityExhausted;
+
+/// A write gave up because the store refused each of its tries. Another write to
+/// the same data came first, or the schema changed under it, as while a new
+/// release adds a table. It changed nothing, so its caller may send it again.
+///
+/// Temporal answers a write whose condition fails with UNAVAILABLE, which an SDK
+/// sends again (`service/history/handler.go:2291-2294` and
+/// `service/history/chasm_engine.go:1314-1325 @ v1.32.0`). The edge maps this
+/// error to the same status.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("{write} OCC retry exhausted")]
+pub struct ConflictsExhausted {
+    /// The write that gave up, as the log names it.
+    pub write: &'static str,
+}
+
+impl ConflictsExhausted {
+    /// Whether `error` says that a write lost every try, also below the context
+    /// that outer layers add.
+    ///
+    /// DSQL's own refusal counts too (SQLSTATE 40001). A write that the store
+    /// repeats passes it on after the last try, and so does a single statement
+    /// that nobody repeats. In both cases the transaction was aborted.
+    #[must_use]
+    pub fn in_chain(error: &anyhow::Error) -> bool {
+        error
+            .chain()
+            .any(|cause| cause.is::<Self>() || is_dsql_conflict(cause))
+    }
+}
+
+#[cfg(feature = "dsql")]
+fn is_dsql_conflict(cause: &(dyn std::error::Error + 'static)) -> bool {
+    cause
+        .downcast_ref()
+        .is_some_and(crate::dsql::DsqlRunRepository::is_serialization_failure)
+}
+
+#[cfg(not(feature = "dsql"))]
+fn is_dsql_conflict(_cause: &(dyn std::error::Error + 'static)) -> bool {
+    false
+}
+
+/// This node lets nothing more reach its store: it is stopping, or it no longer
+/// holds the claim to the store. The operation did not run and changed nothing,
+/// and another node, or the next process, can serve it.
+///
+/// The edge answers it with UNAVAILABLE, on which a client tries again. An
+/// untyped error would end as INTERNAL, which tells the caller of a call that
+/// arrived during a stop that something is broken.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("this node has closed its connection to the store; try again")]
+pub struct StorageClosed;
 
 /// What a run's bulk-write record says is happening to the run's rows.
 ///
@@ -906,6 +965,12 @@ impl QueueRoutingTable {
     }
 }
 
+/// A deployment that has outgrown one stored value. The caller can change that, for
+/// example with less metadata, whereas a record that can't be read is the server's fault.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct DeploymentTooLarge(pub(crate) String);
+
 /// Stored Worker Deployment registry record. Its positional layout is frozen
 /// because earlier readers also decode it inside a sequence in snapshots.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1121,6 +1186,8 @@ pub trait RunRepository: Send + Sync {
 
     /// Discover published generations still owed local timeout reconstruction.
     /// This durable handoff covers a lost publication reply after intent retirement.
+    /// Rows that can't be decoded are left out as in
+    /// [`read_operation_page`](Self::read_operation_page).
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,
@@ -1206,6 +1273,10 @@ pub trait RunRepository: Send + Sync {
     /// Bounded source-operation discovery within one home and kind. `Capture`
     /// fixes a finite upper key; subsequent pages retain it despite new inserts.
     /// An absent implementation is an error, never an empty successful sweep.
+    ///
+    /// A page with fewer rows than `limit` is the scan's last. A row that can't be
+    /// decoded is logged and left out, and the page is filled from the rows behind
+    /// it, so that it stops no other run's work.
     async fn read_operation_page(
         &self,
         home: ShardId,
@@ -1219,6 +1290,8 @@ pub trait RunRepository: Send + Sync {
     }
 
     /// Bounded immutable-intent discovery. Retired intents are never recreated.
+    /// Rows that can't be decoded are left out as in
+    /// [`read_operation_page`](Self::read_operation_page).
     async fn read_intent_page(
         &self,
         home: ShardId,
@@ -1336,68 +1409,12 @@ pub trait RunRepository: Send + Sync {
             "guarded atomic successor commits are not implemented by this repository"
         ))
     }
-    /// Required outbound-format gate, checked before runtime construction.
-    fn outbound_ready(&self) -> bool {
-        true
-    }
-
-    /// Accept a completed preparation, or initialize an empty database only.
-    /// Existing unprepared data requires explicit maintenance plan/apply.
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Read the exclusive maintenance revision and live-lease count.
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
-        Err(anyhow!("outbound upgrade status is not implemented"))
-    }
-
-    /// Read the next hot source in UUID order, including closed and legacy rows.
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        let _ = after;
-        Err(anyhow!("outbound upgrade scan is not implemented"))
-    }
-
-    /// Commit one stopped-cluster metadata page and its exclusive continuation.
-    /// Validate marker, source fingerprint, live leases and sequential cursor in
-    /// the same transaction; never reconstruct old close intents here.
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
-        next: crate::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        let _ = (expected, next, write);
-        Err(anyhow!("outbound upgrade apply is not implemented"))
-    }
-
-    /// Whether startup preparation has completed for this repository handle.
-    /// Runtime construction must check this before spawning any tasks. Defaults
-    /// serve test doubles; authoritative stores and wrappers implement it.
-    fn placement_ready(&self) -> bool {
-        true
-    }
 
     /// Whether an empty repository can activate a seeded home without any
     /// reconstruction. False is the conservative answer for persistent stores
     /// and wrappers; true requires checking all recovery and dispatch state.
     fn recovery_is_empty(&self) -> bool {
         false
-    }
-
-    /// Commit one bounded placement-upgrade page before runtime construction.
-    /// Wrappers must forward this method. The default represents an already
-    /// prepared test double and performs no persistence.
-    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
-        Ok(crate::PlacementPage::Committed(crate::PlacementProgress {
-            phase: crate::PlacementPhase::Complete,
-            ..Default::default()
-        }))
     }
 
     /// Resolve an execution reference to a concrete durable run key.
@@ -1451,6 +1468,20 @@ pub trait RunRepository: Send + Sync {
     /// require reading its whole history in the same snapshot to recover those
     /// ids. Recovery changes only the returned state until its next commit.
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun>;
+
+    /// The namespace and workflow id a stored run belongs to, or `None` for an
+    /// unknown key.
+    ///
+    /// A task token carries only its run's key, but the run's shard follows from
+    /// these two values. This read is how a node learns whether a run is its own
+    /// before it reads the run: it neither fetches nor decodes state or history,
+    /// so it works for a stored form this build doesn't know, and a run's
+    /// identity never changes, so its answer can't be out of date.
+    ///
+    /// Every implementation provides it. A default built on
+    /// [`load_run`](Self::load_run) would let a wrapper load the run unnoticed.
+    async fn load_run_identity(&self, run_key: RunKey)
+    -> Result<Option<(NamespaceId, WorkflowId)>>;
 
     /// Validate a same-request activity start replay without another transition.
     ///
@@ -1629,7 +1660,8 @@ pub trait RunRepository: Send + Sync {
     async fn read_transition_audit(&self, run_key: RunKey) -> Result<Vec<TransitionAuditRecord>>;
 
     /// Return whether any open execution is pinned to the given Worker
-    /// Deployment Version.
+    /// Deployment Version, or may be, because a run of the namespace can't be read.
+    /// One damaged run then keeps the version from being drained, and fails no call.
     async fn has_open_pinned_workflows(
         &self,
         _namespace_id: NamespaceId,
@@ -1647,6 +1679,10 @@ pub trait RunRepository: Send + Sync {
     /// derives both signals from durable dispatch state rather than its disposable
     /// brokers: currently dispatchable tasks are backlog, while recently committed
     /// enqueue effects are the add-rate window.
+    ///
+    /// The workflow scan skips runs this node cannot read. A task in a later
+    /// form can therefore hide a backlog from the current or ramping version
+    /// check once its enqueue has fallen outside the rate window.
     async fn has_deployment_task_queue_pressure(
         &self,
         namespace_id: NamespaceId,
@@ -1901,7 +1937,8 @@ pub trait RunRepository: Send + Sync {
     /// Read a bounded normal-queue range across every execution home.
     ///
     /// This never claims or deletes rows. The continuation is the last examined
-    /// position, including rows later rejected by raw-coordinate matching.
+    /// position, including rows later rejected by raw-coordinate matching and rows
+    /// that can't be decoded, which the page leaves out.
     async fn list_workflow_dispatch_page(
         &self,
         range: &WorkflowDiscoveryRange,
@@ -1914,7 +1951,8 @@ pub trait RunRepository: Send + Sync {
     /// At most 64 keys and their payloads are read from one snapshot. This
     /// neither claims rows nor changes ordinary non-sticky discovery. Advance
     /// from `last_examined` even when all candidates are refused; restart from
-    /// the head after exhaustion to revisit inserts behind the cursor.
+    /// the head after exhaustion to revisit inserts behind the cursor. A row that
+    /// can't be decoded is left out.
     async fn list_sticky_workflow_dispatch(
         &self,
         _home: ShardId,
@@ -2715,6 +2753,46 @@ pub fn workflow_is_open_and_pinned_to_version(
         })
 }
 
+/// Whether a drainage check must take the run in a row for one that is open and pinned
+/// to `version`. `state_data` is what the row holds, or `None` if the run was deleted
+/// since the check read the row.
+///
+/// A run that can't be read may be such a run, and a version is never called drained in
+/// doubt. So the version stays DRAINING, and the log names the run that keeps it there.
+/// The same holds for a state of another namespace than its row's, `namespace_id`: a run
+/// never changes its namespace, so the state isn't the one that this run had.
+/// v1.32.0 also logs a failed check and leaves the version as it is
+/// (`refreshDrainageInfo` in
+/// `service/worker/workerdeployment/version_workflow.go @ v1.32.0`).
+#[cfg(any(feature = "dsql", feature = "test-support"))]
+pub(crate) fn may_be_open_and_pinned_to_version(
+    run_key: RunKey,
+    state_data: Result<Option<Vec<u8>>>,
+    namespace_id: NamespaceId,
+    version: &WorkerDeploymentVersionKey,
+) -> Result<bool> {
+    let pinned = row_state(run_key, state_data).and_then(|state| {
+        let Some(state) = state else {
+            return Ok(false);
+        };
+        RunDecodeError::unless(
+            state.namespace_id == namespace_id,
+            run_key,
+            "its state belongs to another namespace",
+        )?;
+        Ok(workflow_is_open_and_pinned_to_version(
+            &state,
+            namespace_id,
+            version,
+        ))
+    });
+    match pinned {
+        Ok(pinned) => Ok(pinned),
+        Err(error) if skip_unreadable_run(run_key, "drainage check", &error) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
 /// The projection log as projectors see it (`projection-passes`).
 ///
 /// Every commit adds a complete post-transition visibility image of its run, and
@@ -3288,6 +3366,10 @@ pub struct ProjectionPage {
 /// the fenced-lease model.
 #[async_trait]
 pub trait LeaseRepository: Send + Sync {
+    /// Publish prepared migrations before the first shard moves. A wrapper
+    /// must forward this step so a backend can fence previous writers.
+    async fn prepare_to_take(&self) -> Result<()>;
+
     /// Duration granted by a successful acquire or renewal. `None` denotes a
     /// non-expiring local lease, as in the memory backend. Runtime admission may
     /// use the request start plus this duration as a conservative local deadline.
@@ -3318,9 +3400,15 @@ pub trait LeaseRepository: Send + Sync {
     /// `deadline` is when the lease the caller holds ends. A backend that
     /// shares a pool of connections waits for one until then, because giving
     /// up earlier would lose the shard while there was still time to keep it.
+    /// Once the store has been asked, it has
+    /// [`RENEWAL_ANSWER`](crate::lease::RENEWAL_ANSWER) to answer, and a
+    /// renewal without an answer fails with
+    /// [`RenewalUnanswered`](crate::lease::RenewalUnanswered), so that the
+    /// caller can ask again while the lease lasts.
+    ///
     /// `None` states no deadline, and the renewal then gives up as soon as the
     /// backend's other operations would. A backend without connections has
-    /// nothing to wait for and ignores it.
+    /// none to wait for.
     async fn renew_bundle(
         &self,
         bundle: ShardId,
@@ -3345,16 +3433,85 @@ pub trait LeaseRepository: Send + Sync {
 /// Current persisted bundle lease row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleLease {
+    /// The shard whose writes this lease fences.
     pub bundle_id: ShardId,
+    /// Even a free lease can name an owner. Use [`Self::is_free`] for placement.
     pub owner_node_id: Option<String>,
+    /// Changes of ownership invalidate writes under earlier epochs.
     pub epoch: ShardEpoch,
+    /// Real expiry, from `held_until` when present and `lease_expiry` otherwise.
     pub lease_until: OffsetDateTime,
+    /// Minimum data version for a take. Unversioned rows read as zero.
+    pub data_version: DataVersion,
+    /// A missing endpoint never supplies a route.
     pub node_endpoint: Option<String>,
 }
 
+impl BundleLease {
+    /// Whether the lease records a version that excludes unversioned nodes.
+    pub fn is_marked(&self) -> bool {
+        self.data_version != DataVersion::default()
+    }
+
+    /// A release is explicit. A lapsed holder can still renew until a take
+    /// changes its epoch, so placement must not infer release from its clock.
+    pub fn is_free(&self) -> bool {
+        self.owner_node_id.is_none() || self.lease_until == crate::lease::FREE_SINCE
+    }
+}
+
+/// What an attempt to record the finished upgrade found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishWrite {
+    /// This caller's write set the time.
+    Recorded,
+    /// It was set before, and stays as it was.
+    AlreadyFinished,
+}
+
 /// Repository for controller coordination state.
+///
+/// Check [`UpgradeRows::prepared`] with [`Self::upgrade_rows`] before
+/// calling [`Self::record_sighting`], [`Self::clear_take_failures`] or
+/// [`Self::forget_old_sightings`]. All three need the prepared tables.
 #[async_trait]
 pub trait ControlRepository: Send + Sync {
+    /// Read leases and upgrade progress at one store time, including before preparation.
+    async fn upgrade_rows(&self) -> Result<UpgradeRows>;
+
+    /// The same exclusion as the placement snapshot, including the wait
+    /// after expiry. A node needs only these two rows after an upgrade.
+    async fn placement_claim(&self) -> Result<Option<ClaimHolder>> {
+        Ok(self.upgrade_rows().await?.claim)
+    }
+
+    /// Record the end of the upgrade to this release's data version once.
+    /// A controller must first satisfy [`crate::finish_wait`], its startup
+    /// delay, a minute of uninterrupted shard service and its local contact check. A process running alone must hold
+    /// its claim and have every shard marked and serving. Retrying after
+    /// a lost reply preserves the first time, whoever recorded it.
+    async fn record_upgrade_finished(&self) -> Result<FinishWrite>;
+
+    /// Replace absolute capacity and commit failures even when a newer stream won.
+    /// Serialize each stream's reports in order, including retries. Within a
+    /// stream the latest heartbeat time survives, but the last write replaces
+    /// the offers and free places even when it carries an older heartbeat.
+    /// An older node has no stream number. Allow 500 ms of variation when
+    /// dating one heartbeat. Further behind the latest contact, a close
+    /// is refused and a refresh preserves the stored stream flag.
+    async fn record_sighting(
+        &self,
+        sighting: &NodeSighting,
+        failures: &[FailedTake],
+    ) -> Result<SightingWrite>;
+
+    /// A report of service clears failures only while the reporting node owns the lease.
+    /// Repeat if a concurrent failure still appears in the next snapshot.
+    async fn clear_take_failures(&self, shard: ShardId, owner: IncarnationId) -> Result<()>;
+
+    /// Retire silent nodes separately so competing cleanups cannot abort an offer.
+    async fn forget_old_sightings(&self) -> Result<()>;
+
     /// Advance the singleton routing generation row with CAS protection.
     async fn advance_generation(
         &self,
@@ -3674,42 +3831,8 @@ where
             fence,
         )
     }
-    fn placement_ready(&self) -> bool {
-        (**self).placement_ready()
-    }
     fn recovery_is_empty(&self) -> bool {
         (**self).recovery_is_empty()
-    }
-    fn outbound_ready(&self) -> bool {
-        (**self).outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        (**self).ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
-        (**self).outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        (**self).read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
-        next: crate::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        (**self)
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
-        (**self).prepare_placement_page().await
     }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
@@ -3739,6 +3862,13 @@ where
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
         (**self).load_run(run_key).await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        (**self).load_run_identity(run_key).await
     }
 
     async fn validate_activity_start_observation(
@@ -4203,6 +4333,10 @@ impl<T> LeaseRepository for std::sync::Arc<T>
 where
     T: LeaseRepository + ?Sized,
 {
+    async fn prepare_to_take(&self) -> Result<()> {
+        self.as_ref().prepare_to_take().await
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         self.as_ref().bundle_lease_duration()
     }
@@ -4250,6 +4384,34 @@ impl<T> ControlRepository for std::sync::Arc<T>
 where
     T: ControlRepository + ?Sized,
 {
+    async fn upgrade_rows(&self) -> Result<UpgradeRows> {
+        (**self).upgrade_rows().await
+    }
+
+    async fn placement_claim(&self) -> Result<Option<ClaimHolder>> {
+        (**self).placement_claim().await
+    }
+
+    async fn record_upgrade_finished(&self) -> Result<FinishWrite> {
+        (**self).record_upgrade_finished().await
+    }
+
+    async fn record_sighting(
+        &self,
+        sighting: &NodeSighting,
+        failures: &[FailedTake],
+    ) -> Result<SightingWrite> {
+        (**self).record_sighting(sighting, failures).await
+    }
+
+    async fn clear_take_failures(&self, shard: ShardId, owner: IncarnationId) -> Result<()> {
+        (**self).clear_take_failures(shard, owner).await
+    }
+
+    async fn forget_old_sightings(&self) -> Result<()> {
+        (**self).forget_old_sightings().await
+    }
+
     async fn advance_generation(
         &self,
         expected: GenerationCounter,

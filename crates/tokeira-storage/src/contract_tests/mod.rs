@@ -23,6 +23,7 @@ pub(crate) mod commits;
 pub(crate) mod history;
 pub(crate) mod projection;
 pub(crate) mod recovery;
+pub(crate) mod upgrade;
 
 pub(crate) const HOMES: [ShardId; 2] = [ShardId(4094), ShardId(4095)];
 pub(crate) const SHARD_COUNT: u32 = 4096;

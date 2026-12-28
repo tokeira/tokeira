@@ -12,6 +12,47 @@ use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use time::OffsetDateTime;
 use tokeira_observability::{ErrorBiasedSamplingReason, OutcomeLabel, mark_error_biased_sample};
 
+// Recreate the future on the same session after a catalog change.
+// Never retry a statement inside an aborted transaction. The caller must
+// pass a standalone read or the entire idempotent metadata operation.
+macro_rules! retry_schema {
+    ($operation:expr) => {{
+        let mut remaining = $crate::dsql::migration::DEFAULT_MIGRATION_OCC_RETRIES;
+        retry_schema!(remaining, $operation)
+    }};
+    ($remaining:expr, $operation:expr) => {{
+        loop {
+            let result = $operation
+                .await
+                .map_err($crate::dsql::migration::SchemaCompatibilityError::from);
+            if let Err(error) = &result
+                && let Some(source) = error.database_error()
+                && $crate::dsql::migration::wait_for_schema_retry(source, &mut $remaining).await
+            {
+                continue;
+            }
+            break result;
+        }
+    }};
+}
+#[cfg(any(test, feature = "dsql-integration"))]
+pub(in crate::dsql) use retry_schema;
+
+mod creation;
+#[cfg(test)]
+mod index_wait_tests;
+
+mod builds;
+use builds::{BuildLease, IndexBuilds, plain_batches};
+mod online;
+#[cfg(test)]
+mod online_ddl_tests;
+#[cfg(any(test, feature = "dsql-integration"))]
+pub(super) use creation::complete_markers;
+use creation::finish_creation;
+pub use creation::{VISIBILITY_ATTR_COPY, VISIBILITY_ORDERED_WORDS};
+pub use online::{Prepared, PreparedStatement, Recorded};
+
 use super::{
     ConnectionControlLeaseRepository, ControlLeaseError, ControlLeaseGuard, MigrationConfig,
     OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
@@ -20,10 +61,12 @@ use super::{
         SchemaIncompatibility, SchemaMigrationPolicy, SchemaObservation,
         assess_schema_compatibility,
     },
+    store_upgrade::ReadStore as _,
     validation::DdlValidator,
 };
 use crate::{
     metrics as storage_metrics,
+    outage::ends_session,
     schema_contract::{MigrationIdentity, SchemaContract, migration_set_digest, sha256_hex},
 };
 
@@ -61,14 +104,21 @@ pub struct MigrationRunner {
 pub struct MigrationReport {
     /// Number of migration files applied during this invocation.
     pub applied: usize,
+    /// The version the store stays at because a node began to serve it before its
+    /// creation had finished. The rest is prepared, and the first shard to move records
+    /// it. `None` when the creation finished.
+    pub prepared_at: Option<u32>,
 }
 
 /// Failures while observing or changing the versioned DSQL schema.
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaCompatibilityError {
     /// A database query failed.
-    #[error("schema compatibility database operation failed")]
+    #[error("schema compatibility database operation failed (SQLSTATE {})", sqlstate(.0).as_deref().unwrap_or("unknown"))]
     Database(#[from] sqlx::Error),
+    /// A creation decision must never publish versions on a served store.
+    #[error("schema preparation requires a served store, creation requires an empty store")]
+    WrongStoreKind,
     /// Local migration discovery or contract data is invalid.
     #[error("schema compatibility metadata is invalid: {0}")]
     InvalidMetadata(String),
@@ -83,7 +133,23 @@ pub enum SchemaCompatibilityError {
     /// The schema failed checksum, digest, or readable-version validation.
     #[error("schema is incompatible: {0:?}")]
     Incompatible(SchemaIncompatibility),
-    /// The supplied guard is not the active schema-migration owner.
+    /// A live or recently expired writer can still commit unfenced work.
+    #[error(
+        "ownership claim {claim_name} (owner {owner_id}, expiry {expires_at}) prevents recording migrations until {wait_until}"
+    )]
+    ClaimHeld {
+        /// Which of the two standalone owners prevents the move.
+        claim_name: &'static str,
+        /// Process incarnation holding the claim at its last renewal.
+        owner_id: String,
+        /// Real database expiry, even on a marked row.
+        expires_at: OffsetDateTime,
+        /// Earliest retry after expiry, or the next expiry of a live claim.
+        wait_until: OffsetDateTime,
+        /// Use this clock for retry delays to avoid local clock skew.
+        database_now: OffsetDateTime,
+    },
+    /// The supplied guard no longer owns its migration, preparation or ownership lease.
     #[error("schema migration ownership fence was lost")]
     Fenced,
     /// The schema-migration claim could not be renewed safely.
@@ -114,6 +180,43 @@ pub enum SchemaCompatibilityError {
     /// V068 would run against hot state this release cannot read.
     #[error("{PRE_ENVELOPE_HOT_STATE_MESSAGE}")]
     PreEnvelopeHotState,
+}
+
+impl SchemaCompatibilityError {
+    /// Check both SQLSTATE 40001 and the conflict text fallback for
+    /// schema operations, including lease renewal.
+    pub fn is_schema_conflict(&self) -> bool {
+        self.database_error().is_some_and(schema_conflict)
+    }
+
+    /// Whether the connection that this error came from is gone, or can't be
+    /// used any more.
+    ///
+    /// What ran on it may have taken effect all the same. Only another look at
+    /// the schema, on another connection, tells.
+    pub fn lost_connection(&self) -> bool {
+        self.database_error().is_some_and(ends_session)
+    }
+
+    /// This error and its causes in one line, for a log. The error by itself
+    /// names only a SQLSTATE, and a lost connection has none.
+    pub fn with_causes(&self) -> String {
+        std::iter::successors(Some(self as &dyn std::error::Error), |&error| {
+            error.source()
+        })
+        .map(|error| error.to_string())
+        .collect::<Vec<_>>()
+        .join(": ")
+    }
+
+    pub(super) fn database_error(&self) -> Option<&sqlx::Error> {
+        match self {
+            Self::Database(error) | Self::ControlLease(ControlLeaseError::Database(error)) => {
+                Some(error)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// The migration that introduced the hot-state and history-batch envelopes.
@@ -162,6 +265,8 @@ pub struct MigrationPlan {
 pub struct SchemaStatus {
     /// Highest applied version known to the target database.
     pub current_version: Option<u32>,
+    /// Prepared versions above the ledger that this release recognizes.
+    pub prepared: usize,
     /// Wall-clock time at which the status query completed.
     pub checked_at: OffsetDateTime,
 }
@@ -297,7 +402,8 @@ impl MigrationRunner {
         contract: &SchemaCompatibilityContract,
         policy: SchemaMigrationPolicy,
     ) -> Result<SchemaDecision, SchemaCompatibilityError> {
-        let observation = read_schema_observation(connection).await?;
+        let observation =
+            retry_schema!(read_schema_observation(connection, contract.target_version))?;
         let recognized = self
             .recognized_identities()
             .map_err(|error| SchemaCompatibilityError::InvalidMetadata(error.to_string()))?;
@@ -321,96 +427,123 @@ impl MigrationRunner {
         decision: &SchemaDecision,
     ) -> Result<(), SchemaCompatibilityError> {
         for statement in bootstrap_statements_for_decision(decision)?.iter().copied() {
-            sqlx::query(statement).execute(&mut *connection).await?;
+            execute_bootstrap(connection, statement, DEFAULT_MIGRATION_OCC_RETRIES).await?;
         }
         Ok(())
     }
 
-    /// Apply every unapplied migration in strict version order.
+    /// Create an empty store, resuming from any verified prefix. Never use
+    /// this on a served store because each recorded version can prevent
+    /// the older release from restarting. Use [`Self::prepare`] there.
     ///
-    /// Each migration statement is executed in its own transaction, then the
-    /// checksum is recorded. If a previously applied migration has different
-    /// contents, application fails before any later migration is attempted.
-    pub async fn apply(&self, pool: &PgPool) -> Result<MigrationReport> {
+    /// The store keeps `shard_count` and refuses a start with another. Pass the
+    /// count that its servers route by, after their storage defaults.
+    pub async fn apply(&self, pool: &PgPool, shard_count: u32) -> Result<MigrationReport> {
         self.ensure_schema_version(pool).await?;
-        let mut applied = 0;
-        for migration in self.discover()? {
-            if self.is_applied(pool, &migration).await? {
-                continue;
+        let mut report = MigrationReport::default();
+        let migrations = self.discover()?;
+        for batch in plain_batches(&migrations) {
+            // A batch needs only one connection, even while several jobs run.
+            let mut connection = pool.acquire().await?;
+            self.apply_batch(&mut *connection, batch, shard_count, &mut report)
+                .await?;
+            if report.prepared_at.is_some() {
+                break;
             }
-            if migration.version == ENVELOPE_MIGRATION_VERSION {
-                let mut guard_connection = pool.acquire().await?;
-                ensure_no_pre_envelope_hot_state(&mut guard_connection).await?;
-            }
-            let started_at = Instant::now();
-            {
-                // One session per migration, so a retry after a schema conflict
-                // refreshes that session's cached catalog. It goes back to the
-                // pool before the migration is recorded, so this path still
-                // holds one connection at a time.
-                let mut connection = pool.acquire().await?;
-                apply_plain_migration(&mut connection, &migration, started_at).await?;
-            }
-
-            if let Err(error) = sqlx::query(
-                "INSERT INTO schema_version (version, name, checksum, applied_at) VALUES ($1, $2, $3, now())",
-            )
-            .bind(i32::try_from(migration.version)?)
-            .bind(&migration.name)
-            .bind(&migration.checksum)
-            .execute(pool)
-            .await
-            {
-                record_migration_failure(&migration, started_at.elapsed(), &error);
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to record migration V{:03}__{}",
-                        migration.version, migration.name
-                    )
-                });
-            }
-            record_migration_success(&migration, started_at.elapsed());
-            applied += 1;
         }
-        Ok(MigrationReport { applied })
+        Ok(report)
     }
 
-    pub async fn apply_connection(&self, connection: &mut PgConnection) -> Result<MigrationReport> {
-        // Schema CLI paths use one raw connection so migrations do not require
-        // the runtime reservoir or DynamoDB coordination to be online.
+    /// Create an empty store on one caller-owned connection. Never run
+    /// this on a served store because it publishes the new version to
+    /// older readers. Use [`Self::prepare`] there. `shard_count` is as for
+    /// [`Self::apply`].
+    pub async fn apply_connection(
+        &self,
+        connection: &mut PgConnection,
+        shard_count: u32,
+    ) -> Result<MigrationReport> {
         self.ensure_schema_version_connection(connection).await?;
-        let mut applied = 0;
-        for migration in self.discover()? {
-            if self.is_applied_connection(connection, &migration).await? {
+        let mut report = MigrationReport::default();
+        let migrations = self.discover()?;
+        for batch in plain_batches(&migrations) {
+            self.apply_batch(connection, batch, shard_count, &mut report)
+                .await?;
+            if report.prepared_at.is_some() {
+                break;
+            }
+        }
+        Ok(report)
+    }
+
+    async fn apply_batch(
+        &self,
+        connection: &mut impl BatchSession,
+        batch: &[MigrationFile],
+        shard_count: u32,
+        report: &mut MigrationReport,
+    ) -> Result<()> {
+        let mut builds = IndexBuilds::default();
+        let mut pending = Vec::new();
+        for migration in batch {
+            if connection.applied(migration).await? {
                 continue;
             }
-            if migration.version == ENVELOPE_MIGRATION_VERSION {
-                ensure_no_pre_envelope_hot_state(connection).await?;
-            }
             let started_at = Instant::now();
-            apply_plain_migration(connection, &migration, started_at).await?;
-
-            if let Err(error) = sqlx::query(
-                "INSERT INTO schema_version (version, name, checksum, applied_at) VALUES ($1, $2, $3, now())",
-            )
-            .bind(i32::try_from(migration.version)?)
-            .bind(&migration.name)
-            .bind(&migration.checksum)
-            .execute(&mut *connection)
-            .await
-            {
-                record_migration_failure(&migration, started_at.elapsed(), &error);
+            if let Err(error) = builds.submit(connection, migration, &mut ()).await {
+                if let Some(source) = error.database_error() {
+                    record_migration_failure(migration, started_at.elapsed(), source);
+                }
                 return Err(error).with_context(|| {
                     format!(
-                        "failed to record migration V{:03}__{}",
+                        "failed to apply migration V{:03}__{}",
                         migration.version, migration.name
                     )
                 });
             }
-            record_migration_success(&migration, started_at.elapsed());
-            applied += 1;
+            pending.push((migration, started_at));
         }
-        Ok(MigrationReport { applied })
+        // A reader can start on any prefix. Neither the version of a
+        // building index nor a higher one may appear before validation.
+        builds.finish(connection).await?;
+        for (migration, started_at) in pending {
+            match connection.record(migration, shard_count).await {
+                Ok(true) => {
+                    record_migration_success(migration, started_at.elapsed());
+                    report.applied += 1;
+                }
+                Ok(false) => {
+                    report.prepared_at = connection.prepare_remaining(self).await?;
+                    break;
+                }
+                Err(error) => {
+                    if let SchemaCompatibilityError::Database(source) = &error {
+                        record_migration_failure(migration, started_at.elapsed(), source);
+                    }
+                    return Err(error).with_context(|| {
+                        format!(
+                            "failed to record migration V{:03}__{}",
+                            migration.version, migration.name
+                        )
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Take the served store's path from here on. A node took a shard while the store
+    /// was still being created, so recording the target could strand it. `None` when
+    /// another process has recorded the target in the meantime.
+    async fn prepare_after_all(
+        &self,
+        connection: &mut PgConnection,
+    ) -> Result<Option<u32>, SchemaCompatibilityError> {
+        tracing::warn!(
+            "a node began to serve this store before its creation had finished, so the rest is prepared for the first shard to move"
+        );
+        let current = self.prepare(connection).await?.current;
+        Ok((current < EMBEDDED_SCHEMA_CONTRACT.target_version).then_some(current))
     }
 
     /// Apply an approved automatic decision under the schema-migration fence.
@@ -419,10 +552,12 @@ impl MigrationRunner {
     /// a separate transaction. The fence and complete applied ledger are
     /// revalidated before each new migration statement, so a crash or takeover
     /// can replay only idempotent work and never advance metadata speculatively.
+    /// `shard_count` is as for [`Self::apply`].
     pub async fn apply_decision(
         &self,
         connection: &mut PgConnection,
         decision: &SchemaDecision,
+        shard_count: u32,
         leases: &ConnectionControlLeaseRepository,
         migration_lease: &mut ControlLeaseGuard,
         migration_gate: &OwnershipAdmissionGate,
@@ -439,21 +574,27 @@ impl MigrationRunner {
                 legacy_backfill: true,
             } => {
                 renew_migration_lease(connection, leases, migration_lease, migration_gate).await?;
-                ensure_migration_fence(connection, migration_lease).await?;
+                retry_schema!(ensure_migration_fence(connection, migration_lease))?;
                 let recognized = self.recognized_identities().map_err(|error| {
                     SchemaCompatibilityError::InvalidMetadata(error.to_string())
                 })?;
-                let observed = read_applied_migrations(connection).await?;
+                let observed = retry_schema!(read_applied_migrations(connection))?;
                 validate_applied_prefix(&recognized, &observed)?;
-                sqlx::query(schema_compatibility_bootstrap_sql())
-                    .execute(&mut *connection)
-                    .await?;
-                ensure_migration_fence(connection, migration_lease).await?;
+                execute_bootstrap(
+                    connection,
+                    schema_compatibility_bootstrap_sql(),
+                    DEFAULT_MIGRATION_OCC_RETRIES,
+                )
+                .await?;
+                retry_schema!(ensure_migration_fence(connection, migration_lease))?;
                 self.persist_compatibility(connection, *current, migration_lease)
                     .await?;
-                return Ok(MigrationReport { applied: 0 });
+                return Ok(MigrationReport::default());
             }
-            SchemaDecision::Compatible { .. } => return Ok(MigrationReport { applied: 0 }),
+            SchemaDecision::Compatible { .. } | SchemaDecision::Prepared { .. } => {
+                return Ok(MigrationReport::default());
+            }
+            SchemaDecision::Prepare { .. } => return Err(SchemaCompatibilityError::WrongStoreKind),
             SchemaDecision::MigrationRequired { current, target } => {
                 return Err(SchemaCompatibilityError::MigrationRequired {
                     current: *current,
@@ -479,11 +620,11 @@ impl MigrationRunner {
         // records all three exact migration identities in version order.
         for statement in post_claim_bootstrap_statements().iter().copied() {
             renew_migration_lease(connection, leases, migration_lease, migration_gate).await?;
-            sqlx::query(statement).execute(&mut *connection).await?;
+            execute_bootstrap(connection, statement, DEFAULT_MIGRATION_OCC_RETRIES).await?;
         }
         // Fence the interval after the final bootstrap; otherwise takeover
         // could occur after V066 and before the migration loop's first read.
-        ensure_migration_fence(connection, migration_lease).await?;
+        retry_schema!(ensure_migration_fence(connection, migration_lease))?;
 
         let migrations = self
             .discover()
@@ -502,8 +643,8 @@ impl MigrationRunner {
             // could wait forever on itself. Each DSQL async-index wait, which may
             // block for long, begins with a fresh schema lease.
             renew_migration_lease(connection, leases, migration_lease, migration_gate).await?;
-            ensure_migration_fence(connection, migration_lease).await?;
-            let observed = read_applied_migrations(connection).await?;
+            retry_schema!(ensure_migration_fence(connection, migration_lease))?;
+            let observed = retry_schema!(read_applied_migrations(connection))?;
             validate_applied_prefix(&recognized, &observed)?;
             if observed
                 .iter()
@@ -512,19 +653,34 @@ impl MigrationRunner {
                 continue;
             }
             if migration.version == ENVELOPE_MIGRATION_VERSION {
-                ensure_no_pre_envelope_hot_state(connection).await?;
+                retry_schema!(ensure_no_pre_envelope_hot_state(connection))?;
             }
-            execute_migration_step(connection, migration).await?;
+            // This path rechecks a published prefix under the migration
+            // fence before each statement, so it cannot defer that prefix.
+            let mut builds = IndexBuilds::default();
+            execute_migration_step(connection, migration, &mut builds, &mut ()).await?;
+            if builds.pending() {
+                renew_migration_lease(connection, leases, migration_lease, migration_gate).await?;
+            }
+            builds.finish(connection).await?;
 
             renew_migration_lease(connection, leases, migration_lease, migration_gate).await?;
-            record_applied_migration(connection, migration).await?;
-            ensure_migration_fence(connection, migration_lease).await?;
+            if !record_creation_step(connection, migration, shard_count).await? {
+                return Ok(MigrationReport {
+                    applied,
+                    prepared_at: self.prepare_after_all(connection).await?,
+                });
+            }
+            retry_schema!(ensure_migration_fence(connection, migration_lease))?;
             self.persist_compatibility(connection, migration.version, migration_lease)
                 .await?;
             record_migration_success(migration, std::time::Duration::ZERO);
             applied += 1;
         }
-        Ok(MigrationReport { applied })
+        Ok(MigrationReport {
+            applied,
+            prepared_at: None,
+        })
     }
 
     async fn persist_compatibility(
@@ -533,53 +689,14 @@ impl MigrationRunner {
         version: u32,
         migration_lease: &ControlLeaseGuard,
     ) -> Result<(), SchemaCompatibilityError> {
-        ensure_migration_fence(connection, migration_lease).await?;
+        retry_schema!(ensure_migration_fence(connection, migration_lease))?;
         let recognized = self
             .recognized_identities()
             .map_err(|error| SchemaCompatibilityError::InvalidMetadata(error.to_string()))?;
         let digest = migration_set_digest(&recognized, version)
             .map_err(SchemaCompatibilityError::InvalidMetadata)?;
         let contract = Self::compatibility_contract();
-        sqlx::query(
-            "INSERT INTO schema_compatibility \
-             (schema_version, tokeira_release, migration_set_digest, recorded_at) \
-             VALUES ($1, $2, $3, now()) ON CONFLICT (schema_version) DO NOTHING",
-        )
-        .bind(i32::try_from(version).map_err(|error| {
-            SchemaCompatibilityError::InvalidMetadata(format!(
-                "schema version does not fit DSQL integer: {error}"
-            ))
-        })?)
-        .bind(&contract.tokeira_release)
-        .bind(&digest)
-        .execute(&mut *connection)
-        .await?;
-        let stored = sqlx::query_as::<_, (String,)>(
-            "SELECT migration_set_digest FROM schema_compatibility WHERE schema_version = $1",
-        )
-        .bind(i32::try_from(version).map_err(|error| {
-            SchemaCompatibilityError::InvalidMetadata(format!(
-                "schema version does not fit DSQL integer: {error}"
-            ))
-        })?)
-        .fetch_one(&mut *connection)
-        .await?;
-        if stored.0 != digest {
-            return Err(SchemaCompatibilityError::Incompatible(
-                SchemaIncompatibility {
-                    observed_version: Some(version),
-                    minimum_supported_version: contract.minimum_supported_version,
-                    target_version: contract.target_version,
-                    maximum_readable_version: contract.maximum_readable_version,
-                    category: super::SchemaIncompatibilityCategory::DigestMismatch {
-                        version,
-                        expected: digest,
-                        observed: stored.0,
-                    },
-                },
-            ));
-        }
-        Ok(())
+        retry_schema!(write_compatibility(connection, version, &contract, &digest))
     }
 
     /// Return the ordered migration plan without touching the database.
@@ -622,21 +739,11 @@ impl MigrationRunner {
 
     /// Read the highest applied schema version from the target database.
     pub async fn status(&self, pool: &PgPool) -> Result<SchemaStatus> {
-        let current_version =
-            match sqlx::query_scalar::<_, Option<i32>>("SELECT max(version) FROM schema_version")
-                .fetch_optional(pool)
-                .await
-            {
-                Ok(version) => version.flatten().map(u32::try_from).transpose()?,
-                Err(error) if is_missing_schema_version(&error) => None,
-                Err(error) => return Err(error.into()),
-            };
-        Ok(SchemaStatus {
-            current_version,
-            checked_at: OffsetDateTime::now_utc(),
-        })
+        let mut connection = pool.acquire().await?;
+        self.status_connection(&mut connection).await
     }
 
+    /// Report prepared work separately, so operators can see what older releases read.
     pub async fn status_connection(&self, connection: &mut PgConnection) -> Result<SchemaStatus> {
         // Mirrors `status(&PgPool)` for administrative commands that open a
         // single raw DSQL connection through the IAM connector.
@@ -649,8 +756,16 @@ impl MigrationRunner {
                 Err(error) if is_missing_schema_version(&error) => None,
                 Err(error) => return Err(error.into()),
             };
+        let prepared = read_prepared_migrations(
+            connection,
+            current_version.unwrap_or(0),
+            EMBEDDED_SCHEMA_CONTRACT.target_version,
+        )
+        .await?
+        .len();
         Ok(SchemaStatus {
             current_version,
+            prepared,
             checked_at: OffsetDateTime::now_utc(),
         })
     }
@@ -685,48 +800,85 @@ impl MigrationRunner {
     /// This statement is intentionally embedded instead of represented as a
     /// normal migration so a brand-new database can record V001 immediately.
     async fn ensure_schema_version(&self, pool: &PgPool) -> Result<()> {
-        sqlx::query(SCHEMA_VERSION_BOOTSTRAP_SQL)
-            .execute(pool)
-            .await?;
-        Ok(())
+        self.ensure_schema_version_connection(&mut *pool.acquire().await?)
+            .await
     }
 
     async fn ensure_schema_version_connection(&self, connection: &mut PgConnection) -> Result<()> {
-        sqlx::query(SCHEMA_VERSION_BOOTSTRAP_SQL)
-            .execute(connection)
-            .await?;
+        execute_bootstrap(
+            connection,
+            SCHEMA_VERSION_BOOTSTRAP_SQL,
+            DEFAULT_MIGRATION_OCC_RETRIES,
+        )
+        .await
+        .map_err(SchemaCompatibilityError::from)?;
         Ok(())
     }
+}
 
-    /// Check whether one migration has already been applied and still matches
-    /// its recorded checksum.
-    async fn is_applied(&self, pool: &PgPool, migration: &MigrationFile) -> Result<bool> {
-        let row = sqlx::query_as::<_, (String,)>(
-            "SELECT checksum FROM schema_version WHERE version = $1",
-        )
-        .bind(i32::try_from(migration.version)?)
-        .fetch_optional(pool)
-        .await?;
-        match row {
-            Some((stored,)) => verify_checksum(migration.version, &stored, &migration.checksum),
-            None => Ok(false),
-        }
+// Keep the real batch ordering testable without a database. The connection
+// that submits the builds also checks the prefix and records validated work.
+trait BatchSession: MigrationSession<Error = sqlx::Error> + IndexSession {
+    async fn applied(&mut self, migration: &MigrationFile) -> Result<bool>;
+    async fn record(
+        &mut self,
+        migration: &MigrationFile,
+        shard_count: u32,
+    ) -> Result<bool, SchemaCompatibilityError>;
+    async fn prepare_remaining(
+        &mut self,
+        runner: &MigrationRunner,
+    ) -> Result<Option<u32>, SchemaCompatibilityError>;
+}
+
+impl BatchSession for PgConnection {
+    async fn record(
+        &mut self,
+        migration: &MigrationFile,
+        shard_count: u32,
+    ) -> Result<bool, SchemaCompatibilityError> {
+        record_creation_step(self, migration, shard_count).await
     }
 
-    async fn is_applied_connection(
-        &self,
-        connection: &mut PgConnection,
-        migration: &MigrationFile,
-    ) -> Result<bool> {
-        let row = sqlx::query_as::<_, (String,)>(
-            "SELECT checksum FROM schema_version WHERE version = $1",
-        )
-        .bind(i32::try_from(migration.version)?)
-        .fetch_optional(connection)
-        .await?;
+    async fn prepare_remaining(
+        &mut self,
+        runner: &MigrationRunner,
+    ) -> Result<Option<u32>, SchemaCompatibilityError> {
+        runner.prepare_after_all(self).await
+    }
+
+    async fn applied(&mut self, migration: &MigrationFile) -> Result<bool> {
+        let version = i32::try_from(migration.version)?;
+        let row = retry_schema!(
+            sqlx::query_as::<_, (String,)>(
+                "SELECT checksum FROM schema_version WHERE version = $1",
+            )
+            .bind(version)
+            .fetch_optional(&mut *self)
+        )?;
         match row {
             Some((stored,)) => verify_checksum(migration.version, &stored, &migration.checksum),
-            None => Ok(false),
+            None => {
+                if migration.version == ENVELOPE_MIGRATION_VERSION {
+                    retry_schema!(ensure_no_pre_envelope_hot_state(self))?;
+                }
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Repeat only this standalone `CREATE TABLE IF NOT EXISTS` on the session
+/// whose catalog DSQL refreshed. Each table has its own retry budget.
+pub(super) async fn execute_bootstrap(
+    connection: &mut PgConnection,
+    statement: &'static str,
+    mut remaining: u32,
+) -> Result<(), sqlx::Error> {
+    loop {
+        match sqlx::query(statement).execute(&mut *connection).await {
+            Err(ref error) if wait_for_schema_retry(error, &mut remaining).await => {}
+            result => return result.map(|_| ()),
         }
     }
 }
@@ -740,7 +892,9 @@ fn bootstrap_statements_for_decision(
         SchemaDecision::Initialize { .. } | SchemaDecision::Migrate { .. } => {
             Ok(COORDINATION_BOOTSTRAP)
         }
-        SchemaDecision::Compatible { .. } => Ok(&[]),
+        SchemaDecision::Compatible { .. }
+        | SchemaDecision::Prepared { .. }
+        | SchemaDecision::Prepare { .. } => Ok(&[]),
         SchemaDecision::MigrationRequired { current, target } => {
             Err(SchemaCompatibilityError::MigrationRequired {
                 current: *current,
@@ -764,8 +918,12 @@ fn post_claim_bootstrap_statements() -> &'static [&'static str] {
 
 pub(crate) async fn read_schema_observation(
     connection: &mut PgConnection,
+    target: u32,
 ) -> Result<SchemaObservation, SchemaCompatibilityError> {
-    let applied_migrations = read_applied_migrations(connection).await?;
+    // Read the digest first. A concurrent recorder can advance both tables
+    // between reads. Lagging metadata is valid, metadata ahead of the ledger
+    // would look like corruption.
+
     let compatibility = match sqlx::query_as::<_, (i32, String, String)>(
         "SELECT schema_version, tokeira_release, migration_set_digest \
          FROM schema_compatibility ORDER BY schema_version DESC LIMIT 1",
@@ -791,10 +949,53 @@ pub(crate) async fn read_schema_observation(
         Err(error) if is_missing_schema_version(&error) => None,
         Err(error) => return Err(error.into()),
     };
-    Ok(SchemaObservation {
+    let applied_migrations = read_applied_migrations(connection).await?;
+    let current = applied_migrations.last().map_or(0, |row| row.version);
+    let mut observed = SchemaObservation {
         applied_migrations,
         compatibility,
-    })
+        ..Default::default()
+    };
+    if current < target {
+        observed.served = match connection.served().await {
+            Ok(served) => served,
+            Err(error) if is_missing_schema_version(&error) => false,
+            Err(error) => return Err(error.into()),
+        };
+        if observed.served {
+            observed.prepared_migrations =
+                read_prepared_migrations(connection, current, target).await?;
+        }
+    }
+    Ok(observed)
+}
+
+async fn read_prepared_migrations(
+    connection: &mut PgConnection,
+    current: u32,
+    target: u32,
+) -> Result<Vec<AppliedMigration>, SchemaCompatibilityError> {
+    if current >= target {
+        return Ok(Vec::new());
+    }
+    let rows = match sqlx::query_as::<_, (i32, String, String)>(
+        "SELECT version, name, checksum FROM prepared_migration WHERE version > $1 AND version <= $2 ORDER BY version",
+    )
+    .bind(i64::from(current))
+    .bind(i64::from(target))
+    .fetch_all(&mut *connection).await {
+        Ok(rows) => rows,
+        Err(error) if is_missing_schema_version(&error) => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(rows
+        .into_iter()
+        .map(|(version, name, checksum)| AppliedMigration {
+            version: version as u32,
+            name,
+            checksum,
+        })
+        .collect())
 }
 
 async fn read_applied_migrations(
@@ -902,6 +1103,16 @@ async fn renew_migration_lease(
     guard: &mut ControlLeaseGuard,
     gate: &OwnershipAdmissionGate,
 ) -> Result<(), SchemaCompatibilityError> {
+    retry_schema!(renew_migration_lease_once(connection, leases, guard, gate))
+}
+
+// A note also uses this renewal, but must restart its enclosing transaction.
+async fn renew_migration_lease_once(
+    connection: &mut PgConnection,
+    leases: &ConnectionControlLeaseRepository,
+    guard: &mut ControlLeaseGuard,
+    gate: &OwnershipAdmissionGate,
+) -> Result<(), SchemaCompatibilityError> {
     match leases
         .renew(
             connection,
@@ -912,7 +1123,7 @@ async fn renew_migration_lease(
         )
         .await
     {
-        Ok(()) => Ok(()),
+        Ok(_) => Ok(()),
         Err(ControlLeaseError::Fenced) => Err(SchemaCompatibilityError::Fenced),
         Err(error) => Err(SchemaCompatibilityError::ControlLease(error)),
     }
@@ -940,6 +1151,70 @@ async fn ensure_migration_fence(
     Ok(())
 }
 
+async fn write_compatibility(
+    connection: &mut PgConnection,
+    version: u32,
+    contract: &SchemaCompatibilityContract,
+    digest: &str,
+) -> Result<(), SchemaCompatibilityError> {
+    sqlx::query(
+        "INSERT INTO schema_compatibility \
+             (schema_version, tokeira_release, migration_set_digest, recorded_at) \
+             VALUES ($1, $2, $3, now()) ON CONFLICT (schema_version) DO NOTHING",
+    )
+    .bind(i32::try_from(version).map_err(|error| {
+        SchemaCompatibilityError::InvalidMetadata(format!(
+            "schema version does not fit DSQL integer: {error}"
+        ))
+    })?)
+    .bind(&contract.tokeira_release)
+    .bind(digest)
+    .execute(&mut *connection)
+    .await?;
+    let stored = sqlx::query_as::<_, (String,)>(
+        "SELECT migration_set_digest FROM schema_compatibility WHERE schema_version = $1",
+    )
+    .bind(i32::try_from(version).map_err(|error| {
+        SchemaCompatibilityError::InvalidMetadata(format!(
+            "schema version does not fit DSQL integer: {error}"
+        ))
+    })?)
+    .fetch_one(&mut *connection)
+    .await?;
+    if stored.0 != digest {
+        return Err(SchemaCompatibilityError::Incompatible(
+            SchemaIncompatibility {
+                observed_version: Some(version),
+                minimum_supported_version: contract.minimum_supported_version,
+                target_version: contract.target_version,
+                maximum_readable_version: contract.maximum_readable_version,
+                category: super::SchemaIncompatibilityCategory::DigestMismatch {
+                    version,
+                    expected: digest.to_owned(),
+                    observed: stored.0,
+                },
+            },
+        ));
+    }
+    Ok(())
+}
+
+/// Record one migration of a store under creation. `false` means that a node serves
+/// the store by now and nothing was written: see [`finish_creation`]. Only the last
+/// migration asks, because only it completes what a served store has yet to do. A
+/// directory runner that stops at an earlier version has no `store_upgrade` table yet.
+async fn record_creation_step(
+    connection: &mut PgConnection,
+    migration: &MigrationFile,
+    shard_count: u32,
+) -> Result<bool, SchemaCompatibilityError> {
+    if migration.version == EMBEDDED_SCHEMA_CONTRACT.target_version {
+        return finish_creation(connection, migration, shard_count).await;
+    }
+    retry_schema!(record_applied_migration(connection, migration))?;
+    Ok(true)
+}
+
 async fn record_applied_migration(
     connection: &mut PgConnection,
     migration: &MigrationFile,
@@ -964,6 +1239,13 @@ async fn record_applied_migration(
     .bind(version)
     .fetch_one(&mut *connection)
     .await?;
+    verify_stored_identity(migration, stored)
+}
+
+fn verify_stored_identity(
+    migration: &MigrationFile,
+    stored: (String, String),
+) -> Result<(), SchemaCompatibilityError> {
     let contract = MigrationRunner::compatibility_contract();
     if stored.0 != migration.name {
         return Err(incompatible(
@@ -993,72 +1275,15 @@ async fn record_applied_migration(
 async fn execute_migration_step(
     connection: &mut PgConnection,
     migration: &MigrationFile,
+    builds: &mut IndexBuilds,
+    lease: &mut impl BuildLease<PgConnection>,
 ) -> Result<(), SchemaCompatibilityError> {
     if !migration_is_idempotent(&migration.sql) {
         return Err(SchemaCompatibilityError::NonIdempotentMigration {
             version: migration.version,
         });
     }
-    let index_spec = parse_async_index_spec(&migration.sql);
-    let job_id = attempt_migration_with_retries(connection, migration, index_spec.is_some())
-        .await
-        .map_err(|error| error.into_inner())?;
-    if let Some(spec) = index_spec {
-        wait_for_async_index(connection, &spec, job_id.as_deref()).await?;
-    }
-    Ok(())
-}
-
-/// Apply one migration for the plain runner paths ([`MigrationRunner::apply`]
-/// and [`MigrationRunner::apply_connection`]): the guarded step's retry of SQLSTATE
-/// `40001` and its wait for an `ASYNC` index build, without its idempotency check
-/// (`migration-runner-occ-retry` criteria 2.1, 2.2).
-///
-/// A `40001` failure aborts the transaction, so a retried migration applied
-/// nothing whatever its form. The guarded path needs idempotency for a different
-/// reason: replay after a crash or a takeover.
-async fn apply_plain_migration(
-    connection: &mut PgConnection,
-    migration: &MigrationFile,
-    started_at: Instant,
-) -> Result<()> {
-    let index_spec = parse_async_index_spec(&migration.sql);
-    let job_id =
-        match attempt_migration_with_retries(connection, migration, index_spec.is_some()).await {
-            Ok(job_id) => job_id,
-            // Opening the transaction failed; as before, no migration failure is
-            // recorded and no context is added.
-            Err(MigrationAttemptError::Begin(error)) => return Err(error.into()),
-            Err(MigrationAttemptError::Statement(error)) => {
-                record_migration_failure(migration, started_at.elapsed(), &error);
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to apply migration V{:03}__{}",
-                        migration.version, migration.name
-                    )
-                });
-            }
-            Err(MigrationAttemptError::Commit(error)) => {
-                record_migration_failure(migration, started_at.elapsed(), &error);
-                return Err(error).with_context(|| {
-                    format!(
-                        "failed to commit migration V{:03}__{}",
-                        migration.version, migration.name
-                    )
-                });
-            }
-        };
-    if let Some(spec) = index_spec {
-        wait_for_async_index(connection, &spec, job_id.as_deref())
-            .await
-            .with_context(|| {
-                format!(
-                    "failed waiting for the index build of migration V{:03}__{}",
-                    migration.version, migration.name
-                )
-            })?;
-    }
-    Ok(())
+    builds.submit(connection, migration, lease).await
 }
 
 /// Where one transactional attempt at a migration failed, so each caller keeps
@@ -1134,12 +1359,11 @@ impl MigrationSession for PgConnection {
     }
 
     fn is_retryable(error: &sqlx::Error) -> bool {
-        is_occ_error(error)
+        schema_conflict(error)
     }
 }
 
-/// Attempt `migration`, retrying a statement or commit that fails with a
-/// retryable error (SQLSTATE `40001`: Aurora DSQL's OC000 and OC001) up to
+/// Retry a statement or commit reporting a DSQL conflict up to
 /// [`DEFAULT_MIGRATION_OCC_RETRIES`] times. Retrying from the same session
 /// refreshes its cached catalog after an OC001
 /// (<https://docs.aws.amazon.com/aurora-dsql/latest/userguide/troubleshooting.html#troubleshooting-occ>).
@@ -1165,7 +1389,24 @@ where
     }
 }
 
-const DEFAULT_MIGRATION_OCC_RETRIES: u32 = 5;
+pub(super) const DEFAULT_MIGRATION_OCC_RETRIES: u32 = 5;
+const SCHEMA_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Keep the caller's budget across attempts, including when a lease
+/// operation reports the catalog change on behalf of a migration.
+pub(super) async fn wait_for_schema_retry(error: &sqlx::Error, remaining: &mut u32) -> bool {
+    if *remaining == 0 || !schema_conflict(error) {
+        return false;
+    }
+    *remaining -= 1;
+    tracing::info!(
+        sqlstate = sqlstate(error).as_deref().unwrap_or("unknown"),
+        retries_left = *remaining,
+        "retrying DSQL schema operation after a conflict"
+    );
+    tokio::time::sleep(SCHEMA_RETRY_INTERVAL).await;
+    true
+}
 
 fn migration_is_idempotent(sql: &str) -> bool {
     let normalized = sql.to_ascii_uppercase();
@@ -1204,6 +1445,39 @@ fn is_occ_error(error: &sqlx::Error) -> bool {
         error,
         sqlx::Error::Database(database) if is_occ_sqlstate(database.code().as_deref())
     )
+}
+
+/// A conflict such as OC002 with SQLSTATE 40001 already matches by code.
+/// The text check is a second guard for schema work safe to repeat.
+/// Never infer a conflict from a transport error or a failed job's details.
+pub(super) fn schema_conflict(error: &sqlx::Error) -> bool {
+    let sqlx::Error::Database(db) = error else {
+        return false;
+    };
+    // Syntax errors can quote the offending input. A connection
+    // exception cannot be recovered by repeating a read on this session.
+    if db
+        .code()
+        .is_some_and(|code| code == "42601" || code.starts_with("08"))
+    {
+        return false;
+    }
+    if is_occ_error(error) {
+        return true;
+    }
+    let conflict = db.message().as_bytes().windows(7).any(|part| {
+        part.starts_with(b"(OC") && part[3..6].iter().all(u8::is_ascii_digit) && part[6] == b')'
+    });
+    if conflict {
+        static REPORTED: std::sync::Once = std::sync::Once::new();
+        REPORTED.call_once(|| {
+            tracing::warn!(
+                sqlstate = db.code().as_deref().unwrap_or("unknown"),
+                "DSQL reported a schema conflict outside SQLSTATE 40001"
+            )
+        });
+    }
+    conflict
 }
 
 fn is_occ_sqlstate(code: Option<&str>) -> bool {
@@ -1259,33 +1533,48 @@ fn parse_async_index_spec(sql: &str) -> Option<AsyncIndexSpec> {
 }
 
 async fn wait_for_async_index(
-    connection: &mut PgConnection,
+    connection: &mut impl IndexSession,
     spec: &AsyncIndexSpec,
     submitted_job_id: Option<&str>,
 ) -> Result<(), SchemaCompatibilityError> {
-    if let Some(job_id) = submitted_job_id {
-        wait_for_job(connection, spec, job_id).await?;
+    tokio::time::timeout(
+        builds::INDEX_WAIT,
+        check_async_index(connection, spec, submitted_job_id),
+    )
+    .await
+    .map_err(|_| index_timeout(spec))?
+}
+
+fn index_timeout(spec: &AsyncIndexSpec) -> SchemaCompatibilityError {
+    SchemaCompatibilityError::IndexInvalid {
+        index_name: spec.name.clone(),
+        reason: "index validation timed out; retry to check the existing build".to_owned(),
     }
-    if index_is_valid(connection, spec).await? {
+}
+
+async fn check_async_index(
+    connection: &mut impl IndexSession,
+    spec: &AsyncIndexSpec,
+    submitted_job_id: Option<&str>,
+) -> Result<(), SchemaCompatibilityError> {
+    // Job waits, recovery lookups and both catalog checks share one
+    // retry budget. Repeating a read must never resubmit the DDL.
+    let mut remaining = DEFAULT_MIGRATION_OCC_RETRIES;
+    if let Some(job_id) = submitted_job_id {
+        wait_for_job(connection, spec, job_id, &mut remaining).await?;
+    }
+    if retry_schema!(remaining, connection.index_is_valid(spec))? {
         return Ok(());
     }
 
     // `IF NOT EXISTS` returns no new job after a crash. Recover the recent
     // named build from `sys.jobs`; completed/failed jobs are retained only
     // briefly, so the catalog remains the final authority.
-    let qualified = format!("public.{}", spec.name);
-    let job = sqlx::query_as::<_, (String, String, Option<String>)>(
-        "SELECT job_id, status, details FROM sys.jobs WHERE job_type = 'INDEX_BUILD' \
-         AND (object_name = $1 OR object_name = $2) ORDER BY update_time DESC LIMIT 1",
-    )
-    .bind(&spec.name)
-    .bind(&qualified)
-    .fetch_optional(&mut *connection)
-    .await?;
+    let job = retry_schema!(remaining, connection.latest_job(spec))?;
     if let AsyncIndexRecoveryAction::WaitForJob(job_id) = classify_async_index_job(spec, job)? {
-        wait_for_job(connection, spec, &job_id).await?;
+        wait_for_job(connection, spec, &job_id, &mut remaining).await?;
     }
-    if index_is_valid(connection, spec).await? {
+    if retry_schema!(remaining, connection.index_is_valid(spec))? {
         Ok(())
     } else {
         Err(SchemaCompatibilityError::IndexInvalid {
@@ -1298,7 +1587,7 @@ async fn wait_for_async_index(
 
 fn classify_async_index_job(
     spec: &AsyncIndexSpec,
-    job: Option<(String, String, Option<String>)>,
+    job: Option<IndexJob>,
 ) -> Result<AsyncIndexRecoveryAction, SchemaCompatibilityError> {
     match job {
         Some((job_id, status, _)) if status == "submitted" || status == "processing" => {
@@ -1321,56 +1610,82 @@ fn classify_async_index_job(
 }
 
 async fn wait_for_job(
-    connection: &mut PgConnection,
+    connection: &mut impl IndexSession,
     spec: &AsyncIndexSpec,
     job_id: &str,
+    remaining: &mut u32,
 ) -> Result<(), SchemaCompatibilityError> {
-    // Aurora DSQL exposes `sys.wait_for_job` as a procedure whose Boolean
-    // output is returned as the `CALL` result row. Treating it as a PostgreSQL
-    // function fails with SQLSTATE 42809 before recovery can validate the index.
-    let completed = sqlx::query_scalar::<_, bool>("CALL sys.wait_for_job($1)")
-        .bind(job_id)
-        .fetch_one(&mut *connection)
-        .await?;
-    if completed {
+    if retry_schema!(*remaining, connection.completed(job_id))? {
         return Ok(());
     }
-    let details = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT status, details FROM sys.jobs WHERE job_id = $1",
-    )
-    .bind(job_id)
-    .fetch_optional(&mut *connection)
-    .await?
-    .map(|(status, details)| {
-        details.unwrap_or_else(|| format!("DSQL job ended with status {status}"))
-    })
-    .unwrap_or_else(|| "DSQL job disappeared before catalog validation".to_owned());
+    let details = retry_schema!(*remaining, connection.failure_details(job_id))?;
     Err(SchemaCompatibilityError::IndexFailed {
         index_name: spec.name.clone(),
         details,
     })
 }
 
-async fn index_is_valid(
-    connection: &mut PgConnection,
-    spec: &AsyncIndexSpec,
-) -> Result<bool, SchemaCompatibilityError> {
-    let catalog = sqlx::query_as::<_, (bool, String)>(
-        "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i \
+type IndexJob = (String, String, Option<String>);
+
+trait IndexSession {
+    async fn completed(&mut self, job_id: &str) -> Result<bool, sqlx::Error>;
+    async fn failure_details(&mut self, job_id: &str) -> Result<String, sqlx::Error>;
+    async fn latest_job(&mut self, spec: &AsyncIndexSpec) -> Result<Option<IndexJob>, sqlx::Error>;
+    async fn index_is_valid(&mut self, spec: &AsyncIndexSpec) -> Result<bool, sqlx::Error>;
+}
+
+impl IndexSession for PgConnection {
+    async fn completed(&mut self, job_id: &str) -> Result<bool, sqlx::Error> {
+        // sys.wait_for_job returns its Boolean output as the CALL result row.
+        // Invoking it as a function fails with SQLSTATE 42809.
+        sqlx::query_scalar("CALL sys.wait_for_job($1)")
+            .bind(job_id)
+            .fetch_one(self)
+            .await
+    }
+
+    async fn failure_details(&mut self, job_id: &str) -> Result<String, sqlx::Error> {
+        Ok(sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT status, details FROM sys.jobs WHERE job_id = $1",
+        )
+        .bind(job_id)
+        .fetch_optional(self)
+        .await?
+        .map(|(status, details)| {
+            details.unwrap_or_else(|| format!("DSQL job ended with status {status}"))
+        })
+        .unwrap_or_else(|| "DSQL job disappeared before catalog validation".to_owned()))
+    }
+
+    async fn latest_job(&mut self, spec: &AsyncIndexSpec) -> Result<Option<IndexJob>, sqlx::Error> {
+        sqlx::query_as(
+            "SELECT job_id, status, details FROM sys.jobs WHERE job_type = 'INDEX_BUILD' \
+             AND (object_name = $1 OR object_name = $2) ORDER BY update_time DESC LIMIT 1",
+        )
+        .bind(&spec.name)
+        .bind(format!("public.{}", spec.name))
+        .fetch_optional(self)
+        .await
+    }
+
+    async fn index_is_valid(&mut self, spec: &AsyncIndexSpec) -> Result<bool, sqlx::Error> {
+        let catalog = sqlx::query_as::<_, (bool, String)>(
+            "SELECT i.indisvalid, pg_get_indexdef(i.indexrelid) FROM pg_index i \
          JOIN pg_class c ON c.oid = i.indexrelid \
          JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relname = $1 AND n.nspname = current_schema()",
-    )
-    .bind(&spec.name)
-    .fetch_optional(&mut *connection)
-    .await?;
-    let Some((valid, definition)) = catalog else {
-        return Ok(false);
-    };
-    if !valid {
-        return Ok(false);
+        )
+        .bind(&spec.name)
+        .fetch_optional(self)
+        .await?;
+        let Some((valid, definition)) = catalog else {
+            return Ok(false);
+        };
+        if !valid {
+            return Ok(false);
+        }
+        Ok(index_definition_matches(spec, valid, &definition))
     }
-    Ok(index_definition_matches(spec, valid, &definition))
 }
 
 fn index_definition_matches(spec: &AsyncIndexSpec, valid: bool, definition: &str) -> bool {
@@ -1482,7 +1797,7 @@ fn migration_error_class(error: &sqlx::Error) -> &'static str {
     }
 }
 
-fn sqlstate(error: &sqlx::Error) -> Option<String> {
+pub(super) fn sqlstate(error: &sqlx::Error) -> Option<String> {
     match error {
         sqlx::Error::Database(database) => database.code().map(|code| code.into_owned()),
         _ => None,
@@ -1780,7 +2095,7 @@ mod tests {
         let plans = MigrationRunner::embedded()
             .dry_run()
             .expect("embedded migrations are valid");
-        assert_eq!(plans.len(), 143);
+        assert_eq!(plans.len(), 155);
         for plan in plans {
             assert!(
                 migration_is_idempotent(&plan.sql),

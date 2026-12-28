@@ -1,0 +1,5 @@
+kind: fixed
+body: A tokeirad that stops, by a signal or by itself, answers 503 on its readiness address at once, so a load balancer sends it no new clients while its open calls end.
+time: 2026-12-23T14:27:10+00:00
+custom:
+    Slice: 83be9221-3e1f-44de-8080-6f734f7d4416

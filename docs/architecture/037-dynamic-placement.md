@@ -341,6 +341,15 @@ That is why dynamic placement helps most for starts and polls first, and only la
 
 ## Safe migration boundaries
 
+During an upgrade the controllers move shards only for the upgrade, from
+the nodes of the old release to those of the new one. An old node keeps
+serving a shard until a new node has room to take it. The new node marks
+the shard, so that no old node can take it again. From the first marked
+shard on, the controllers offer shards only to new nodes. A call to a
+moving shard may need retries until the new node has recovered it, which
+takes longer with more open runs. See
+[Moving shards to a new release](035-placement-and-membership.md#moving-shards-to-a-new-release).
+
 ### Continue-As-New
 
 This is the best migration boundary.

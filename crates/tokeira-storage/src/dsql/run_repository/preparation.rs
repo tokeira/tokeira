@@ -69,6 +69,15 @@ impl Record {
             first,
             parts,
         ) = row;
+        // A later manifest may also change the phases and part layout. Check
+        // its version before interpreting either as damage to this layout.
+        if version > 1 {
+            return Err(crate::codec::UnknownStoredForm {
+                kind: "publication header",
+                found: version as u32,
+            }
+            .into());
+        }
         ensure!(
             version == 1 && (UPLOADING..=RECONCILED).contains(&phase) && parts > 0,
             "unsupported publication header"
@@ -180,19 +189,21 @@ impl DsqlRunRepository {
         &self,
         request: &str,
     ) -> Result<Option<PreparationToken>> {
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        let row = sqlx::query_as::<_, Header>(concat!(header_select!(), " WHERE request_key=$1"))
-            .bind(request)
-            .fetch_optional(permit.connection()?)
-            .await?;
-        row.map(Record::decode)
-            .transpose()
-            .map(|record| record.map(|r| r.token))
+        repeat_read!(self.director, |permit| {
+            let row =
+                sqlx::query_as::<_, Header>(concat!(header_select!(), " WHERE request_key=$1"))
+                    .bind(request)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
+            row.map(Record::decode)
+                .transpose()
+                .map(|record| record.map(|r| r.token))
+        })
     }
 
     pub(super) async fn do_prepare_publication(
         &self,
-        proposed: Box<RunPreparation>,
+        proposed: &RunPreparation,
         fence: WriteFence,
     ) -> Result<PreparationToken> {
         let bytes = proposed.encode()?;
@@ -247,7 +258,7 @@ impl DsqlRunRepository {
             }
         };
         let publication = self
-            .upload_manifest(&selected, &proposed, &bytes, &fence)
+            .upload_manifest(&selected, proposed, &bytes, &fence)
             .await?;
         if let Some(publication) = publication {
             self.stage_publication(&selected, &publication, &fence)
@@ -322,5 +333,24 @@ impl DsqlRunRepository {
         }
         tx.commit().await?;
         Ok(Some(decoded))
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn a_later_manifest_is_unknown_even_if_its_phase_does_not_exist_here() {
+        for version in [-1, 0, 1, 2] {
+            let mut row = Header::default();
+            row.8 = version;
+            row.7 = RECONCILED + 1;
+            let error = Record::decode(row).err().expect("invalid header");
+            assert_eq!(
+                crate::codec::UnknownStoredForm::in_chain(&error).is_some(),
+                version > 1
+            );
+        }
     }
 }

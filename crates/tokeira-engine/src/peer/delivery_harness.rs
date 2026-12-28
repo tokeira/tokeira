@@ -19,7 +19,7 @@ use tokeira_runtime::{
 
 use async_trait::async_trait;
 use http::{HeaderMap, Request as HttpRequest, Response as HttpResponse};
-pub(super) use repository::Repository;
+pub(crate) use repository::{Repository, TakeCall};
 use std::{
     collections::BTreeMap,
     fmt,
@@ -671,9 +671,14 @@ impl<R: RunRepository + 'static> Node<R> {
     /// at `index` of the placements that [`route`] installs.
     pub(super) fn route_replies(&self, index: usize) {
         let node_id = IncarnationId(uuid::Uuid::from_u128(index as u128 + 1));
+        let homes = self.runtime.clone();
         self.replies
             .0
-            .set(CacheBackedRouter::new(self.cache.clone(), node_id))
+            .set(CacheBackedRouter::new(
+                self.cache.clone(),
+                node_id,
+                move |home| homes.holds_execution_home(home),
+            ))
             .expect("the node is named once");
     }
 

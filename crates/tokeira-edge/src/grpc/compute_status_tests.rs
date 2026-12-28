@@ -10,9 +10,9 @@ use time::{Duration, OffsetDateTime};
 use tokeira_clock::Clock;
 use tokeira_runtime::{
     ComputeConfigScalingGroupUpdate, CreateDeployment, CreateVersion, DeploymentRegistry,
-    InMemoryNexusEndpointStore, ListDeployments, NexusEndpointRegistry, NexusEndpointSpec,
-    NexusEndpointSpecTarget, NexusEndpointStore, RegistryError, UpdateComputeConfig,
-    ValidateComputeConfig, WorkerComputeNamespace, WorkerComputeReconciler, WorkerRegistry,
+    ListDeployments, NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget,
+    RegistryError, UpdateComputeConfig, ValidateComputeConfig, WorkerComputeNamespace,
+    WorkerComputeReconciler, WorkerRegistry,
 };
 use tokeira_storage::{
     BuildId, ComputeConfigScalingGroup, ComputeProvider, ComputeScaler, DeploymentKey,
@@ -99,11 +99,11 @@ async fn exercise(operations: Vec<Op>) {
         Arc::new(InMemoryWorkerComputeRepository::default().with_clock(clock.clone())),
         fault.clone(),
     ));
-    let endpoints = Arc::new(InMemoryNexusEndpointStore::new());
+    let endpoints = NexusEndpointRegistry::default();
     let reconciler = WorkerComputeReconciler::new(
         deployments.clone(),
         controllers,
-        NexusEndpointRegistry::new(endpoints.clone()),
+        endpoints.clone(),
         IncarnationId::new(),
     );
     let registry =
@@ -210,11 +210,12 @@ async fn exercise(operations: Vec<Op>) {
                                 },
                                 0,
                             )
+                            .await
                             .unwrap()
                             .id,
                     );
                 } else if !enabled && let Some(id) = registered.take() {
-                    endpoints.delete(&id).unwrap();
+                    endpoints.delete(&id).await.unwrap();
                 }
             }
             Op::Advance(seconds) => *clock.0.lock().unwrap() += Duration::seconds(seconds),

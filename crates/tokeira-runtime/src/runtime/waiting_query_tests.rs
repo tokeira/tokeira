@@ -3,6 +3,7 @@
 //! the task, and however close the query and the task's end come to each other.
 
 use tokeira_kernel::{WorkflowExecutionTimedOutRequest, WorkflowTimeoutType};
+use tokeira_proto::enums::QueryRejectCondition;
 use tokeira_storage::InMemoryStore;
 
 use super::{
@@ -34,8 +35,14 @@ async fn run_with_a_task(
 
 async fn ask(node: &TokeiraRuntime<Repo>, run: &StartedWorkflowTask) -> Result<QueryResult> {
     let (name, arguments) = ("state".to_string(), Payloads::default());
-    node.query_workflow(execution(run), name, arguments, Duration::seconds(30))
-        .await
+    node.query_workflow_with_condition(
+        execution(run),
+        name,
+        arguments,
+        QueryRejectCondition::NotOpen,
+        Duration::seconds(30),
+    )
+    .await
 }
 
 /// Wait until a query waits for the run's task. Returns the worker's answer to it.
@@ -129,6 +136,56 @@ async fn a_query_that_missed_the_end_of_its_task_goes_to_a_worker() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn workflow_deletion_during_the_buffered_query_recheck_keeps_the_run_id() {
+    for buffered in [true, false] {
+        let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+        let (node, _, task) = run_with_a_task(&repo).await;
+        let (first_read, resume) = repo.pause(Point::Loaded);
+        let steps = async {
+            first_read.await.unwrap();
+            // Either the lane takes the entry during the second read or the
+            // query enters an already cleared buffer and must decide for itself.
+            let finish = if buffered {
+                let (rechecking, finish) = repo.pause(Point::Load);
+                resume.send(()).unwrap();
+                rechecking.await.unwrap();
+                finish
+            } else {
+                resume
+            };
+            assert_eq!(node.buffered_queries().has_buffered(task.run_key), buffered);
+            let now = node.clock.now();
+            node.delete_workflow(
+                task.run_key,
+                DeleteWorkflowRequest {
+                    request: RequestContext::unattributed(now),
+                    now,
+                    purge_inline: true,
+                },
+            )
+            .await
+            .unwrap();
+            if buffered {
+                // Even a failed recheck cannot replace the lane's reply.
+                *repo.fail.lock().unwrap() = Some(Point::Loaded);
+            }
+            finish.send(()).unwrap();
+        };
+        let (answer, ()) =
+            in_time("deleted", async { tokio::join!(ask(&node, &task), steps) }).await;
+        let error = answer.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::QueriedRunNotFound>()
+                .map(|missing| missing.0),
+            Some(task.run_id),
+            "buffered {buffered}: {error:#}"
+        );
+        assert!(!node.buffered_queries().has_buffered(task.run_key));
+    }
+}
+
 /// The second look can also find a run that takes no queries. The caller gets that
 /// answer, and nothing stays in the buffer.
 #[tokio::test(start_paused = true)]
@@ -150,7 +207,17 @@ async fn a_run_paused_meanwhile_rejects_the_query() {
             .unwrap();
         go_on.send(()).unwrap();
     };
-    let asked = async { tokio::join!(ask(&node, &task), steps) };
+    let asked = async {
+        tokio::join!(
+            node.query_workflow(
+                execution(&task),
+                "state".into(),
+                Payloads::default(),
+                Duration::seconds(30)
+            ),
+            steps
+        )
+    };
     let (answer, ()) = in_time("paused", asked).await;
     assert_eq!(
         answer.unwrap(),
@@ -302,6 +369,46 @@ async fn a_run_closed_before_its_first_task_has_completed_lets_its_query_go() {
     let (answer, ()) = in_time("closed", asked).await;
     let error = answer.unwrap_err();
     assert!(error.is::<crate::BufferedQueryCleared>(), "{error:#}");
-    let error = ask(&node, &task).await.unwrap_err();
+    assert_eq!(
+        ask(&node, &task).await.unwrap(),
+        QueryResult::Rejected {
+            status: ExecutionStatus::TimedOut
+        }
+    );
+    let error = node
+        .query_workflow(
+            execution(&task),
+            "state".into(),
+            Payloads::default(),
+            Duration::seconds(30),
+        )
+        .await
+        .unwrap_err();
     assert!(error.is::<crate::errors::WorkflowNotReady>(), "{error:#}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_not_open_rejects_a_clean_completion() {
+    let repo = Arc::new(Repo::with_inner(InMemoryStore::default()));
+    let (node, queue, task) = run_with_a_task(&repo).await;
+    let mut reply = completion(&task, false);
+    reply.commands = vec![WorkflowCommand::CompleteWorkflow {
+        result: Payloads::default(),
+    }];
+    node.complete_workflow_task(reply).await.unwrap();
+    assert_eq!(
+        ask(&node, &task).await.unwrap(),
+        QueryResult::Rejected {
+            status: ExecutionStatus::Completed
+        }
+    );
+    let query = node.query_workflow_with_condition(
+        execution(&task),
+        "state".into(),
+        Payloads::default(),
+        QueryRejectCondition::NotCompletedCleanly,
+        Duration::seconds(30),
+    );
+    let (answer, ()) = tokio::join!(query, answer_the_query_task(&node, &queue));
+    assert_eq!(answer.unwrap(), answered());
 }

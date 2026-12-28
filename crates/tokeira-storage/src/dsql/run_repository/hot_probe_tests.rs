@@ -1,6 +1,6 @@
 //! Point reads must seek a single hot row even when the caller needs only
-//! existence. Explain the same SQL the repository sends, including both
-//! continuations of the source-operation query.
+//! existence. Explain the same SQL the repository sends, including every form
+//! of the source-operation query.
 
 use super::{bulk_write, load, outbound, preparation, timers};
 use sqlx::Execute;
@@ -22,7 +22,7 @@ const GUARDS: [(&str, &str); 3] = [
     ),
 ];
 
-fn operation_probes() -> [String; 4] {
+fn operation_probes() -> [String; 5] {
     let end = OperationKey {
         source_run: RunKey::new(),
         kind: OperationKind::ChildStart,
@@ -43,6 +43,10 @@ fn operation_probes() -> [String; 4] {
             initiating_event: 1,
             ..end
         })),
+        page(Some(OperationKey {
+            source_run: RunKey(uuid::Uuid::nil()),
+            ..end
+        })),
     ]
 }
 
@@ -55,6 +59,10 @@ fn hot_run_point_reads_require_a_non_null_primary_value() {
         load::READ_HOT_SHARD,
         "SELECT shard_id, transition_seq FROM workflow_hot WHERE run_key = $1"
     );
+    assert_eq!(
+        load::READ_RUN_IDENTITY,
+        "SELECT namespace_id, workflow_id, transition_seq FROM workflow_hot WHERE run_key = $1"
+    );
     for (sql, other) in GUARDS {
         assert_eq!(
             sql.split_whitespace().collect::<Vec<_>>().join(" "),
@@ -63,7 +71,9 @@ fn hot_run_point_reads_require_a_non_null_primary_value() {
     }
     let source = "AND (SELECT transition_seq FROM workflow_hot WHERE run_key = run_operation.source_run_key) IS NOT NULL";
     for sql in operation_probes() {
-        assert!(sql.contains(source), "{sql}");
+        let count = |text| sql.matches(text).count();
+        assert!(count(source) > 0, "{sql}");
+        assert_eq!(count(source), count("FROM run_operation"), "{sql}");
     }
     let target = "target_namespace = $1 AND target_workflow_id = $2";
     assert_eq!(
@@ -104,6 +114,7 @@ mod live {
             load::PROBE_HOT_RUN,
             load::LOCK_HOT_RUN,
             load::READ_HOT_SHARD,
+            load::READ_RUN_IDENTITY,
             load::LOOKUP_NAMED_RUN,
         ]
         .into_iter()
@@ -121,6 +132,35 @@ mod live {
             ));
         }
         Ok(plans)
+    }
+
+    // A log with a backlog holds every partition's entries, so a read that filters them
+    // by run costs more the further the projectors are behind.
+    #[tokio::test]
+    #[ignore = "requires a disposable Aurora DSQL database"]
+    async fn a_pending_images_live_read_seeks_the_primary_key() -> Result<()> {
+        let fixture = Fixture::connect()
+            .await?
+            .context("requires a disposable database")?;
+        let mut connection = fixture.pool.acquire().await?;
+        let plan = generic_plan(&mut connection, load::READ_PENDING_PROJECTION).await;
+        drop(connection);
+        fixture.store.shutdown().await?;
+        fixture.pool.close().await;
+        let plan = plan?;
+        assert!(
+            plan.iter()
+                .any(|line| line.contains("using projection_log_pkey")),
+            "{plan:#?}"
+        );
+        assert!(
+            plan.iter().any(|line| line.contains("Index Cond:")
+                && ["partition_id", "fanout", "run_key"]
+                    .iter()
+                    .all(|column| line.contains(column))),
+            "{plan:#?}"
+        );
+        Ok(())
     }
 
     #[tokio::test]

@@ -1,0 +1,5 @@
+kind: fixed
+body: The placement controller goes on placing shards when one of its calls to the store gets no answer.
+time: 2026-12-23T16:58:23+00:00
+custom:
+    Slice: 9b16df13-0d5f-46a0-98e0-b5220eba709a

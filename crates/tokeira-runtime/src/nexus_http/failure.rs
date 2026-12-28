@@ -749,7 +749,7 @@ fn depth_is_checked_before_the_single_raw_details_scan() {
 // Go compacts raw values and escapes HTML and line separators without
 // interpreting the contents (encoding/json/indent.go:51-85 and
 // encoding/json/stream.go:264-278 in Go 1.26.8).
-fn compact(raw: &str) -> String {
+pub(super) fn compact(raw: &str) -> String {
     let mut json = String::with_capacity(raw.len());
     let mut quoted = false;
     let mut escaped = false;

@@ -744,7 +744,9 @@ pub struct StartRequest {
     pub root_workflow_id: Option<WorkflowId>,
     /// Root run ID authored with `root_workflow_id`.
     pub root_run_id: Option<RunId>,
-    /// Run ID of the very first run in the execution chain.
+    /// Original run, which is the new run itself: `None` records its own ID. Only a
+    /// reset keeps another run's, and a reset doesn't use this command. A start that
+    /// 0.9.1 stored for a run after another one names the first run of the chain.
     pub original_execution_run_id: Option<RunId>,
     /// Failure carried forward from the predecessor run.
     pub continued_failure: Option<Payload>,
@@ -1599,11 +1601,12 @@ pub struct CronContinuation {
 /// kernel. The kernel only records the outcome on `WorkflowExecutionFailed`:
 /// either the successor run id (retry continues) or the terminal `RetryState`.
 ///
-/// The first-workflow-task backoff is deliberately absent. Unlike cron's
-/// calendar delay, the retry backoff is a pure function of the policy and the
-/// predecessor attempt (`initial × coefficient^(attempt-1)`, capped by
-/// `maximum_interval`); the runtime freezes it in its successor plan before submission, so it
-/// need not be threaded through the kernel.
+/// The first-workflow-task backoff is deliberately absent. The runtime decides
+/// it once, from the policy, the attempt and the delay that the failure asks
+/// for, and the successor's start carries it, which commits with this close.
+/// Don't compute it again from the policy and the attempt: that loses the
+/// failure's `next_retry_delay` (`service/history/workflow/retry.go:55-113
+/// @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum RetryContinuation {
     /// The retry policy continues the chain. `new_run_id` is authored into the
@@ -1613,7 +1616,8 @@ pub enum RetryContinuation {
         new_run_id: RunId,
     },
     /// The chain ends. `retry_state` is the reason the run will not retry
-    /// (`MaximumAttemptsReached`, `NonRetryableFailure`, or `RetryPolicyNotSet`).
+    /// (`MaximumAttemptsReached`, `NonRetryableFailure`, `Timeout`, or
+    /// `RetryPolicyNotSet`).
     Terminal {
         /// Terminal retry outcome recorded on the failed event.
         retry_state: RetryState,
@@ -1937,6 +1941,13 @@ pub struct CommandAnnotations {
     /// (components/nexusoperations/workflow/commands.go:162-167,231 @ v1.32.0).
     #[serde(default)]
     pub nexus_header: BTreeMap<String, String>,
+    /// The ID that the endpoint of the Nexus operation had when the edge checked
+    /// the command. The kernel moves it into the scheduled event, and the calls go
+    /// to the endpoint with this ID, also once it has another name
+    /// (components/nexusoperations/workflow/commands.go:107,224 @ v1.32.0). It is
+    /// empty for the reserved endpoint, and when nobody has looked the name up.
+    #[serde(default)]
+    pub nexus_endpoint_id: String,
 }
 
 /// Request from a worker that has finished processing a

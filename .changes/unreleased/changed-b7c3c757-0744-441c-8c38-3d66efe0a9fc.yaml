@@ -1,0 +1,5 @@
+kind: changed
+body: On handover, a standalone server ends open worker polls at once and allows other calls up to 5 seconds to finish before it waits for store work.
+time: 2026-12-24T12:00:40+00:00
+custom:
+    Slice: b7c3c757-0744-441c-8c38-3d66efe0a9fc

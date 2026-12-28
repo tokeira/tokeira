@@ -101,6 +101,12 @@ analysis is wrong and implementation must stop.
 
 ## Expected Behavior
 
+Requirements 1 and 2 are about a store that is being created: one from which no node has
+served yet. Only for such a store does the automatic policy decide `Initialize` or
+`Migrate`. A store that a release has served from is prepared instead, under a claim of
+its own, `schema-prepare`. Its ledger and compatibility rows come later, in one
+transaction ([online-upgrades](../online-upgrades/requirements.md) Requirements 3 and 4).
+
 ### Requirement 1: Fenced Application-Metadata Bootstrap
 
 1.1 WHEN an automatic `Initialize` or `Migrate` decision owns the
@@ -132,7 +138,10 @@ bootstrap, migration, ledger, or compatibility write.
 ### Requirement 2: Recovery and Convergence
 
 2.1 WHEN automatic application begins from any checksum-valid contiguous prefix below
-`TARGET`, THE migration runner SHALL converge the schema and ledger through `TARGET`.
+`TARGET`, THE migration runner SHALL converge the schema and ledger through `TARGET`. IF a
+node takes a shard before the ledger is complete, THEN THE migration runner SHALL prepare
+the rest and leave it out of the ledger, as on any served store, because recording it
+could lock that node's release out.
 
 2.2 WHEN automatic application restarts after any injected operation boundary,
 including after ledger recording and before compatibility persistence, THE migration
@@ -145,8 +154,9 @@ that migration's physical DDL or DML statement.
 2.4 WHEN compatibility metadata records version `Vn`, THE migration runner SHALL have a
 contiguous ledger through `Vn` whose cumulative digest matches that metadata.
 
-2.5 WHEN automatic application completes successfully, THE migration runner SHALL leave
-`TARGET` as both the ledger head and the latest compatibility version.
+2.5 WHEN automatic application completes successfully and no node has taken a shard
+meanwhile (2.1), THE migration runner SHALL leave `TARGET` as both the ledger head and the
+latest compatibility version.
 
 ### Requirement 3: Read-Only and Legacy Decisions
 

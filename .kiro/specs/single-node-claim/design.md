@@ -21,7 +21,7 @@ home, the way the embedded engine already does:
 
 - **Node without a controller:** `tokeirad` with `infrastructure.storage = "dsql"` and no
   `infrastructure.placement.controller_endpoint`, built by `build_and_serve` (`crates/tokeira-engine/src/lib.rs`). It
-  assigns itself every home (`self_assign_dsql_shards`).
+  assigns itself every home (`take_every_shard`, `crates/tokeira-engine/src/alone.rs`).
 - **Control-lease repository:** `ConnectionControlLeaseRepository` (`crates/tokeira-storage/src/dsql/control_lease.rs`).
   It acquires, renews and releases a named claim on a caller's connection. Acquisition reads the row `FOR UPDATE` in a
   repeatable-read transaction, compares its expiry with the database's `now()`, advances the fence token and commits.
@@ -45,9 +45,10 @@ controller is serving, or could still commit a transaction it started.
 - **A second node.** An operator starts a second node to add capacity. Today it relinquishes the first node's leases,
   takes them, and both serve, writing the same runs unfenced. After the fix, it tries for 80 s and refuses, naming the
   first node's claim.
-- **An upgrade done out of order.** The operator starts a node of the new release before stopping the old one. When
-  the old node is of this release or later, the new node refuses as above. When it is older, nothing changes (Out of
-  Scope).
+- **An upgrade.** The operator starts a node of the new release while the old one serves. Started as a successor, it
+  waits for the claim, and takes over once the old node has stopped or handed over
+  ([online-upgrades](../online-upgrades/requirements.md) Requirements 15 and 16). Started without that, it refuses as
+  above. An old node of a release before 0.7.0 takes no claim, so nothing changes for it (Out of Scope).
 - **A restart after a crash.** The node's process dies without releasing its claim. Its replacement finds the claim
   held for up to 60 s more, then takes it over, waits 5 minutes, and serves. Today the replacement serves at once.
 - **A clean restart.** The node stops on SIGTERM and releases its claim. Its replacement acquires the claim at once and
@@ -71,16 +72,16 @@ controller is serving, or could still commit a transaction it started.
 
 ## Root Cause
 
-- **An assumption, not a check.** `self_assign_dsql_shards` relinquishes every lease because a node without a
-  controller is meant to be the only one. Nothing makes it so. The node's commits rely on the same assumption: they are
+- **An assumption, not a check.** A start without a controller relinquishes every lease, because such a node is meant
+  to be the only one. Nothing makes it so. The node's commits rely on the same assumption: they are
   unfenced because nothing should contend with them.
 - **Leases can't answer the question.** A node without a controller never renews or releases its self-assigned leases,
   so 30 s after it starts they look expired, though it still serves. A lease records its holder's incarnation and
   endpoint, not its release. So a refusal based on live shard leases would let a second node start once the first had
   run for 30 s.
 - **The guard exists on one path only.** The embedded engine takes its `embedded-owner` claim in
-  `acquire_embedded_ownership`, before its own call to `self_assign_dsql_shards`. `build_and_serve` goes from the schema
-  check straight to `build_dsql_stack`.
+  `acquire_embedded_ownership`, before it assigns itself the homes. `build_and_serve` goes from the schema check
+  straight to `build_dsql_stack`.
 
 ## Correctness Properties
 
@@ -154,13 +155,19 @@ and SHALL have closed its DSQL connections and released its DynamoDB connection-
 - **Renewing.** A task renews every 20 s from acquisition onwards. A `Fenced` renewal fences the gate; any other failed
   renewal leaves the claim to the local admission deadline, which closes the gate when it passes. When the gate is no
   longer open, the task starts the node's drain, and the node exits with an error saying it lost the claim.
-- **Releasing.** The task owns the release. When the node's background work is cancelled, which `run_from_cli` does
-  after the server has drained, the task closes the gate and waits up to 30 s for admitted checkouts to return, renewing
-  meanwhile. Then it releases the claim, or, if checkouts are still out, stops renewing and leaves the claim to expire.
-  `run_from_cli` waits for the task before the process exits.
+- **Releasing.** The task owns the release. `ServerStop::run` starts it once the server's calls have ended or had their
+  5 s. The task closes the gate and waits up to 30 s for admitted checkouts to return, renewing meanwhile. Then it
+  releases the claim, or, if checkouts are still out, stops renewing and leaves the claim to expire. A failed release is
+  tried again, at once after a write conflict and otherwise every 250 ms. Attempts end at the earlier of the
+  confirmed expiry and 40 s after the drain ends. The gate is closed and empty, so the release can use the 20 s
+  admission margin. For example, with 25 s left on the claim a renewal can give the release all 40 s. A try
+  that got no answer retires its connection, so the next one gets another. `ServerStop::run` waits for the task, and
+  only then cancels the node's background work. A cancelled task drops its statement, which returns the checkout while
+  the database may still commit. The claim would be released too early.
 - **A failed start.** If anything fails after the claim is acquired, the node closes the gate and releases the claim the
   same way, unless the quiescence of an expired takeover hasn't finished. Then it stops renewing and leaves the claim
-  to expire, so the next node waits again.
+  to expire, so the next node waits again. If its stack isn't built, it closes its store after that, as a refused start
+  does.
 - **Readiness.** While it tries for the claim or waits out a quiescence, the node has not built its stack: `/healthz`
   answers and `/readyz` reports not ready.
 

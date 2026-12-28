@@ -7,10 +7,15 @@ use tokeira_storage::{
     DbClass,
     dsql::{ConnectionControlLeaseRepository, ControlLeaseGuard},
 };
-use tokio::time::Instant as TokioInstant;
+use tokio::{sync::oneshot, task::JoinHandle, time::Instant as TokioInstant};
+use tokio_util::sync::CancellationToken;
 
 use super::*;
-use crate::node_claim::{AcquiredClaim, cluster_identity, deadline_tests::connection};
+use crate::{
+    membership_stop::MembershipStop,
+    node_claim::{AcquiredClaim, cluster_identity, deadline_tests::connection},
+    server_stop::{ServerStop, Stopped},
+};
 
 /// Longer than anything here takes, and shorter than any wait a stop must end.
 const PATIENCE: StdDuration = StdDuration::from_secs(60);
@@ -59,55 +64,75 @@ async fn assert_shut(director: Arc<DsqlConnectionDirector>, waiting: JoinHandle<
     assert_eq!(stopped.elapsed(), StdDuration::ZERO);
 }
 
+/// Stop a node with this server and storage.
+async fn stop(
+    server: JoinHandle<Result<()>>,
+    storage: NodeStorage,
+    background: &CancellationToken,
+) -> Stopped {
+    let stop = ServerStop::without_calls(CancellationToken::new());
+    let membership = MembershipStop::default();
+    soon(stop.run(server, membership, Some(storage), background)).await
+}
+
 #[tokio::test]
 async fn each_part_stops_after_those_that_need_it() {
     let director = DsqlConnectionDirector::unconnected_for_tests();
-    let claim = claim(Instant::now() + 10 * PATIENCE);
+    // The stop tries to release the claim until then.
+    let claim = claim(Instant::now() + PATIENCE / 2);
     let gate = claim.gate();
     let background = CancellationToken::new();
-    let (shutdown_tx, told_to_stop) = oneshot::channel();
-    // The last request the server admitted still waits for a connection.
-    let server = tokio::spawn({
-        let director = Arc::clone(&director);
-        async move {
-            told_to_stop.await?;
-            operation(director).await
-        }
-    });
-    let stopping = tokio::spawn(serve_until_stopped(
-        server,
-        shutdown_tx,
-        background.clone(),
-        Some(NodeStorage {
-            director: Arc::clone(&director),
-            claim: Some(claim.start(Arc::clone(&director))),
-        }),
-        async { Ok("a signal") },
-    ));
-
-    in_line(&director).await;
-    assert!(!background.is_cancelled());
-    assert!(gate.admit().is_ok());
-
-    // It gets the connection, and the claim's release has it next.
+    let accepting = CancellationToken::new();
     let (asked_tx, asked) = oneshot::channel();
     let (connection, _server) = connection(async {
         let _ = asked_tx.send(());
         std::future::pending().await
     })
     .await;
+    // The last request the server admitted still waits for a connection.
+    let server = tokio::spawn({
+        let (director, accepting) = (Arc::clone(&director), accepting.clone());
+        async move {
+            accepting.cancelled().await;
+            operation(director).await
+        }
+    });
+    let stopping = tokio::spawn({
+        let background = background.clone();
+        let storage = NodeStorage {
+            director: Arc::clone(&director),
+            claim: Some(claim.start(Arc::clone(&director))),
+        };
+        async move {
+            ServerStop::without_calls(accepting)
+                .run(
+                    server,
+                    MembershipStop::default(),
+                    Some(storage),
+                    &background,
+                )
+                .await
+        }
+    });
+
+    in_line(&director).await;
+    assert!(!background.is_cancelled());
+    assert!(gate.admit().is_ok());
+
+    // It gets the connection, and the claim's release has it next.
     director.lend_for_tests(connection);
     soon(asked).await.expect("the claim's release sends it");
-    assert!(background.is_cancelled());
     assert!(gate.admit().is_err());
+    assert!(!background.is_cancelled());
     let waiting = waiting(&director).await;
 
     // The release gives up, and then the connections are shut down. No more
     // goes over the wire, so the time it takes needn't pass.
     tokio::time::pause();
-    let (served, stored) = soon(stopping).await.unwrap();
-    served.unwrap();
-    stored.unwrap();
+    let stopped = soon(stopping).await.unwrap();
+    stopped.server.unwrap();
+    assert!(stopped.claim.unwrap_err().is::<Loss>());
+    assert!(background.is_cancelled());
     assert_shut(director, waiting).await;
 }
 
@@ -115,20 +140,14 @@ async fn each_part_stops_after_those_that_need_it() {
 async fn a_node_without_a_claim_shuts_its_connections_down_too() {
     let director = DsqlConnectionDirector::unconnected_for_tests();
     let waiting = waiting(&director).await;
-    let (shutdown_tx, told_to_stop) = oneshot::channel();
-    let (served, stored) = soon(serve_until_stopped(
-        tokio::spawn(async { Ok(told_to_stop.await?) }),
-        shutdown_tx,
-        CancellationToken::new(),
-        Some(NodeStorage {
-            director: Arc::clone(&director),
-            claim: None,
-        }),
-        async { Ok("a signal") },
-    ))
-    .await;
-    served.unwrap();
-    stored.unwrap();
+    let storage = NodeStorage {
+        director: Arc::clone(&director),
+        claim: None,
+    };
+    let server = tokio::spawn(async { Ok(()) });
+    let stopped = stop(server, storage, &CancellationToken::new()).await;
+    stopped.server.unwrap();
+    stopped.claim.unwrap();
     assert_shut(director, waiting).await;
 }
 
@@ -139,28 +158,16 @@ async fn a_node_that_lost_its_claim_shuts_its_connections_down_too() {
     let claim = claim(Instant::now()).start(Arc::clone(&director));
     let background = CancellationToken::new();
     claim.drain_on_loss(background.clone());
-    let (shutdown_tx, _never_told) = oneshot::channel();
-    let (served, stored) = soon(serve_until_stopped(
-        // The loss stops the server through the background work's token.
-        tokio::spawn({
-            let background = background.clone();
-            async move {
-                background.cancelled().await;
-                Ok(())
-            }
-        }),
-        shutdown_tx,
-        background,
-        Some(NodeStorage {
-            director: Arc::clone(&director),
-            claim: Some(claim),
-        }),
-        std::future::pending(),
-    ))
-    .await;
-    served.unwrap();
-    let error = stored.unwrap_err().to_string();
-    assert!(error.contains("lost its single-node claim"), "{error}");
+    soon(background.cancelled()).await;
+    let storage = NodeStorage {
+        director: Arc::clone(&director),
+        claim: Some(claim),
+    };
+    let server = tokio::spawn(async { Ok(()) });
+    let stopped = stop(server, storage, &background).await;
+    stopped.server.unwrap();
+    let error = stopped.claim.unwrap_err().to_string();
+    assert!(error.contains("lost its hold on the store"), "{error}");
     assert_shut(director, waiting).await;
 }
 
@@ -176,30 +183,26 @@ async fn a_server_that_ends_by_itself_leaves_nothing_behind() {
             tokio::spawn(async { panic!("a panic this test means") }),
             Some("tokeirad server task panicked"),
         ),
+        // A client that has gone silent keeps its connection, and with it the
+        // server. That is no failure.
+        (tokio::spawn(std::future::pending()), None),
     ] {
         let director = DsqlConnectionDirector::unconnected_for_tests();
         let waiting = waiting(&director).await;
         let background = CancellationToken::new();
-        let (shutdown_tx, _never_told) = oneshot::channel();
-        let (served, stored) = soon(serve_until_stopped(
-            server,
-            shutdown_tx,
-            background.clone(),
-            Some(NodeStorage {
-                director: Arc::clone(&director),
-                claim: None,
-            }),
-            std::future::pending(),
-        ))
-        .await;
+        let storage = NodeStorage {
+            director: Arc::clone(&director),
+            claim: None,
+        };
+        let stopped = stop(server, storage, &background).await;
         match error {
-            None => served.unwrap(),
+            None => stopped.server.unwrap(),
             Some(error) => {
-                let told = format!("{:#}", served.unwrap_err());
+                let told = format!("{:#}", stopped.server.unwrap_err());
                 assert!(told.starts_with(error), "{told}");
             }
         }
-        stored.unwrap();
+        stopped.claim.unwrap();
         assert!(background.is_cancelled());
         assert_shut(director, waiting).await;
     }

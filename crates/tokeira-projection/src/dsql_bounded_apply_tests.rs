@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use sqlx::PgPool;
 use tokeira_storage::{
     ProjectionRecord, codec,
-    dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig},
+    dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig, schema_state_for_tests::fixture_statement},
 };
 use tokeira_types::{
     ExecutionStatus, NamespaceId, Payload, RunKey, SearchAttrValue, SearchAttributes,
@@ -38,20 +38,14 @@ struct NamespaceTable {
 /// The tables an image's attributes and its row live in, cleared after each test.
 const NAMESPACE_TABLES: [NamespaceTable; 7] = [
     NamespaceTable {
+        runs: None,
+        attrs: None,
+        delete: "DELETE FROM visibility_unresolved WHERE namespace_id = $1",
+    },
+    NamespaceTable {
         runs: Some("SELECT DISTINCT run_key FROM visibility_memo_part WHERE namespace_id = $1"),
         attrs: None,
         delete: "DELETE FROM visibility_memo_part WHERE namespace_id = $1 AND run_key = $2",
-    },
-    NamespaceTable {
-        runs: Some(
-            "SELECT DISTINCT run_key FROM execution_visibility_attr_index WHERE namespace_id = $1",
-        ),
-        attrs: Some(
-            "SELECT DISTINCT attr_id FROM execution_visibility_attr_index \
-             WHERE namespace_id = $1 AND run_key = $2",
-        ),
-        delete: "DELETE FROM execution_visibility_attr_index \
-                 WHERE namespace_id = $1 AND run_key = $2 AND attr_id = $3",
     },
     NamespaceTable {
         runs: Some(
@@ -98,7 +92,7 @@ pub(super) type Attributes = Vec<(Attribute, SearchAttrValue)>;
 
 pub(super) struct Live {
     pub(super) pool: PgPool,
-    store: DsqlStore,
+    pub(super) store: DsqlStore,
     pub(super) visibility: DsqlVisibilityStore,
     pub(super) namespace_id: NamespaceId,
 }
@@ -118,7 +112,10 @@ impl Live {
             ..DsqlPoolConfig::default()
         };
         let store = DsqlStore::from_database_url_for_tests(url, config).await?;
-        store.migration_runner().apply(&pool).await?;
+        store
+            .migration_runner()
+            .apply(&pool, DsqlPoolConfig::default().shard_count)
+            .await?;
         let visibility = DsqlVisibilityStore::new(store.connection_director_arc());
         Ok(Some(Self {
             pool,
@@ -197,37 +194,52 @@ impl Live {
     pub(super) async fn finish(self) -> Result<()> {
         for table in &NAMESPACE_TABLES {
             let Some(runs) = table.runs else {
-                sqlx::query(table.delete)
-                    .bind(self.namespace_id.0)
-                    .execute(&self.pool)
-                    .await?;
+                fixture_statement(&self.pool, async |db| {
+                    sqlx::query(table.delete)
+                        .bind(self.namespace_id.0)
+                        .execute(db)
+                        .await
+                })
+                .await?;
                 continue;
             };
-            let run_keys: Vec<Uuid> = sqlx::query_scalar(runs)
-                .bind(self.namespace_id.0)
-                .fetch_all(&self.pool)
-                .await?;
+            let run_keys: Vec<Uuid> = fixture_statement(&self.pool, async |db| {
+                sqlx::query_scalar(runs)
+                    .bind(self.namespace_id.0)
+                    .fetch_all(db)
+                    .await
+            })
+            .await?;
             for run_key in run_keys {
                 let Some(attrs) = table.attrs else {
-                    sqlx::query(table.delete)
-                        .bind(self.namespace_id.0)
-                        .bind(run_key)
-                        .execute(&self.pool)
-                        .await?;
+                    fixture_statement(&self.pool, async |db| {
+                        sqlx::query(table.delete)
+                            .bind(self.namespace_id.0)
+                            .bind(run_key)
+                            .execute(db)
+                            .await
+                    })
+                    .await?;
                     continue;
                 };
-                let attr_ids: Vec<i64> = sqlx::query_scalar(attrs)
-                    .bind(self.namespace_id.0)
-                    .bind(run_key)
-                    .fetch_all(&self.pool)
-                    .await?;
-                for attr_id in attr_ids {
-                    sqlx::query(table.delete)
+                let attr_ids: Vec<i64> = fixture_statement(&self.pool, async |db| {
+                    sqlx::query_scalar(attrs)
                         .bind(self.namespace_id.0)
                         .bind(run_key)
-                        .bind(attr_id)
-                        .execute(&self.pool)
-                        .await?;
+                        .fetch_all(db)
+                        .await
+                })
+                .await?;
+                for attr_id in attr_ids {
+                    fixture_statement(&self.pool, async |db| {
+                        sqlx::query(table.delete)
+                            .bind(self.namespace_id.0)
+                            .bind(run_key)
+                            .bind(attr_id)
+                            .execute(db)
+                            .await
+                    })
+                    .await?;
                 }
             }
         }
@@ -312,7 +324,7 @@ async fn dsql_a_visibility_memo_over_one_mib_applies_and_reads_back() -> Result<
             .memo
             .0
             .insert("large".to_owned(), Payload::new(noise(MIB + MIB / 4, 1)));
-        let encoded = codec::encode(&image.context.memo)?;
+        let encoded = codec::encode_memo(&image.context.memo)?;
         ensure!(encoded.len() > MIB, "the stored memo must exceed 1 MiB");
         ensure!(encoded.len() < 2 * MIB, "the memo must stay below 2 MiB");
         let outcome = live
@@ -339,7 +351,7 @@ async fn dsql_a_visibility_memo_over_one_mib_applies_and_reads_back() -> Result<
         ensure!(page.rows.len() == 1, "the applied row must appear in List");
         ensure!(page.rows[0].run_key == run_key, "List must return this run");
         ensure!(
-            codec::encode(&page.rows[0].memo)? == encoded,
+            codec::encode_memo(&page.rows[0].memo)? == encoded,
             "List must return the whole memo byte for byte"
         );
         Ok(())
@@ -502,7 +514,7 @@ impl Live {
             resolved.push((attr.clone(), normalized));
         }
         Ok(Prepared {
-            memo: tokeira_storage::dsql::codec::encode(&row.memo)?,
+            memo: tokeira_storage::dsql::codec::encode_memo(&row.memo)?,
             image: super::ImageAttributes::build(&resolved)?,
             version: super::Version::of_row(&row),
             record,
@@ -543,109 +555,6 @@ impl Live {
             matched.push(!self.matching(attr, value).await?.is_empty());
         }
         Ok(matched)
-    }
-
-    /// The run's row at `seq` with no attributes, then its old index rows as V052's
-    /// apply wrote them: a row per cell, each carrying the attribute's whole value.
-    pub(super) async fn seed_legacy_run(
-        &self,
-        run_key: RunKey,
-        seq: u64,
-        attributes: &[(Attribute, SearchAttrValue)],
-    ) -> Result<()> {
-        self.visibility
-            .apply(&self.image(run_key, seq, Vec::new()), 0)
-            .await?;
-        for ((_, attr), value) in attributes {
-            let attr_id = i64::try_from(attr.attr_id.0)?;
-            let value_data = tokeira_storage::dsql::codec::encode(value)?;
-            let cells = super::attr_cells(attr.attr_type, value)?;
-            for chunk in cells.chunks(100) {
-                let mut insert = sqlx::QueryBuilder::<sqlx::Postgres>::new(
-                    "INSERT INTO execution_visibility_attr_index (namespace_id, run_key, attr_id, \
-                     attr_type, value_discriminator, keyword_value, int_value, bool_value, \
-                     double_value, datetime_value, text_token, value_data) ",
-                );
-                insert.push_values(chunk, |mut row, cell| {
-                    row.push_bind(self.namespace_id.0)
-                        .push_bind(run_key.0)
-                        .push_bind(attr_id)
-                        .push_bind(attr.attr_type.to_db_smallint())
-                        .push_bind(cell.discriminator.clone())
-                        .push_bind(cell.keyword_value.clone())
-                        .push_bind(cell.int_value)
-                        .push_bind(cell.bool_value)
-                        .push_bind(cell.double_value)
-                        .push_bind(cell.datetime_value)
-                        .push_bind(cell.text_token.clone())
-                        .push_bind(value_data.clone());
-                });
-                insert.push(" ON CONFLICT DO NOTHING");
-                insert.build().execute(&self.pool).await?;
-            }
-        }
-        Ok(())
-    }
-
-    /// The run's values at its row's version, decoded, by attribute id.
-    pub(super) async fn values_at_row(
-        &self,
-        run_key: RunKey,
-    ) -> Result<Vec<(i64, SearchAttrValue)>> {
-        let rows: Vec<(i64, Vec<u8>)> = sqlx::query_as(
-            "SELECT value.attr_id, value.value_data FROM execution_visibility_current v \
-             JOIN execution_visibility_attr_value value ON value.namespace_id = v.namespace_id \
-                 AND value.run_key = v.run_key AND value.authority_epoch = v.authority_epoch \
-                 AND value.source_transition_seq = v.source_transition_seq \
-             WHERE v.namespace_id = $1 AND v.archetype_id = 0 AND v.run_key = $2 \
-             ORDER BY value.attr_id",
-        )
-        .bind(self.namespace_id.0)
-        .bind(run_key.0)
-        .fetch_all(&self.pool)
-        .await?;
-        rows.into_iter()
-            .map(|(attr_id, data)| Ok((attr_id, tokeira_storage::dsql::codec::decode(&data)?)))
-            .collect()
-    }
-
-    /// The copy's stored position and whether it finished, for `name`.
-    pub(super) async fn copy_progress(
-        &self,
-        name: &str,
-    ) -> Result<(Option<super::CopyPosition>, bool)> {
-        let (position, completed_at): (Option<Vec<u8>>, Option<time::OffsetDateTime>) =
-            sqlx::query_as(
-                "SELECT position_data, completed_at FROM execution_visibility_attr_copy \
-                 WHERE name = $1",
-            )
-            .bind(name)
-            .fetch_one(&self.pool)
-            .await?;
-        Ok((
-            position
-                .as_deref()
-                .map(tokeira_storage::dsql::codec::decode)
-                .transpose()?,
-            completed_at.is_some(),
-        ))
-    }
-
-    /// A copy scope of this test's own: its namespace, under a fresh name.
-    pub(super) fn copy_scope(&self) -> super::attributes::CopyScope {
-        super::attributes::CopyScope {
-            name: format!("test-copy-{}", Uuid::new_v4()),
-            namespace: Some(self.namespace_id),
-        }
-    }
-
-    /// Delete this test's copy progress row.
-    pub(super) async fn forget_copy(&self, name: &str) -> Result<()> {
-        sqlx::query("DELETE FROM execution_visibility_attr_copy WHERE name = $1")
-            .bind(name)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
     }
 }
 
@@ -846,204 +755,6 @@ async fn dsql_an_interrupted_staged_apply_keeps_the_previous_image() -> Result<(
     Ok(())
 }
 
-/// The old index of a few runs in the test namespace, one of them past the test's
-/// copy budget, and what each attribute's token should match after the copy.
-async fn seed_copy_corpus(live: &Live) -> Result<(Vec<Attribute>, Vec<(RunKey, Attributes)>)> {
-    let attrs = live.register_text("BoundedCopyText", 3).await?;
-    let text =
-        |tokens: &[&str]| text_value(&tokens.iter().map(|t| (*t).to_owned()).collect::<Vec<_>>());
-    let wide: Vec<String> = short_tokens(30);
-    let mut runs = Vec::new();
-    for (seq, attributes) in [
-        (3, vec![(attrs[0].clone(), text(&["alpha", "beta"])?)]),
-        (4, vec![]),
-        (
-            7,
-            vec![
-                (attrs[0].clone(), text_value(&wide)?),
-                (attrs[1].clone(), text_value(&wide[..12])?),
-                (attrs[2].clone(), text(&["omega"])?),
-            ],
-        ),
-        (2, vec![(attrs[1].clone(), text(&["gamma"])?)]),
-        (9, vec![(attrs[2].clone(), text(&["delta", "epsilon"])?)]),
-    ] {
-        let run_key = RunKey(Uuid::new_v4());
-        live.seed_legacy_run(run_key, seq, &attributes).await?;
-        runs.push((run_key, attributes));
-    }
-    Ok((attrs, runs))
-}
-
-/// Check every seeded token matches its run after the copy, and each run's values.
-async fn check_copied(live: &Live, runs: &[(RunKey, Attributes)]) -> Result<Vec<String>> {
-    let mut problems = Vec::new();
-    for (run_key, attributes) in runs {
-        for (attr, value) in attributes {
-            let SearchAttrValue::Text(text) = value else {
-                unreachable!("the corpus holds Text values")
-            };
-            for token in crate::types::text_search_tokens(text) {
-                // The copy preserves the legacy tokens. Public equality uses
-                // the separate ordered-word rebuild.
-                let filter = CompiledFilter {
-                    archetype: None,
-                    expr: Some(FilterExpr::In {
-                        field: FieldRef::Custom {
-                            name: attr.0.clone(),
-                            attr_id: attr.1.attr_id,
-                            attr_type: attr.1.attr_type,
-                        },
-                        values: vec![FilterValue::String(token.clone())],
-                    }),
-                };
-                if !live
-                    .visibility
-                    .list_executions(
-                        live.namespace_id,
-                        &filter,
-                        SortOrder::Default,
-                        &PageBounds {
-                            limit: 100,
-                            after: None,
-                        },
-                    )
-                    .await?
-                    .rows
-                    .iter()
-                    .any(|r| r.run_key == *run_key)
-                {
-                    problems.push(format!("{} {token} doesn't match {}", attr.0, run_key.0));
-                }
-            }
-        }
-        let mut expected: Vec<(i64, SearchAttrValue)> = attributes
-            .iter()
-            .map(|((_, attr), value)| Ok((i64::try_from(attr.attr_id.0)?, value.clone())))
-            .collect::<Result<_>>()?;
-        expected.sort_by_key(|(attr_id, _)| *attr_id);
-        let values = live.values_at_row(*run_key).await?;
-        if values != expected {
-            problems.push(format!("run {} has values {values:?}", run_key.0));
-        }
-    }
-    Ok(problems)
-}
-
-/// Copy limits that split the corpus's wide run across transactions.
-fn small_copy_limits(max_transactions: Option<usize>) -> super::attributes::CopyLimits {
-    super::attributes::CopyLimits {
-        budget: 12,
-        run_page: 2,
-        max_transactions,
-    }
-}
-
-// Feature: bounded-visibility-apply, live test 4: a copy stopped part-way resumes from
-// its stored position, not the head, and every answer then matches the old index.
-#[tokio::test]
-async fn dsql_the_copy_resumes_from_its_stored_position() -> Result<()> {
-    let Some(live) = Live::connect().await? else {
-        return Ok(());
-    };
-    let (_attrs, runs) = seed_copy_corpus(&live).await?;
-    let scope = live.copy_scope();
-    let first = live
-        .visibility
-        .copy_legacy_attributes_with(&scope, small_copy_limits(Some(3)))
-        .await?;
-    let (stored, finished_early) = live.copy_progress(&scope.name).await?;
-    let second = live
-        .visibility
-        .copy_legacy_attributes_with(&scope, small_copy_limits(None))
-        .await?;
-    let problems = check_copied(&live, &runs).await?;
-    live.forget_copy(&scope.name).await?;
-    live.finish().await?;
-
-    assert!(
-        !first.completed && !finished_early,
-        "the first call stopped part-way: {first:?}"
-    );
-    assert!(stored.is_some(), "the first call stored its position");
-    assert_eq!(
-        second.started_from, stored,
-        "the second call resumed from the stored position"
-    );
-    assert!(second.completed, "{second:?}");
-    assert!(problems.is_empty(), "{problems:#?}");
-    Ok(())
-}
-
-// Feature: bounded-visibility-apply, live test 4: two copies at once take turns on the
-// progress row; both finish without an error, and the copy is whole.
-#[tokio::test]
-async fn dsql_two_copies_at_once_both_finish() -> Result<()> {
-    let Some(live) = Live::connect().await? else {
-        return Ok(());
-    };
-    let (_attrs, runs) = seed_copy_corpus(&live).await?;
-    let scope = live.copy_scope();
-    let (left, right) = tokio::join!(
-        live.visibility
-            .copy_legacy_attributes_with(&scope, small_copy_limits(None)),
-        live.visibility
-            .copy_legacy_attributes_with(&scope, small_copy_limits(None)),
-    );
-    let problems = check_copied(&live, &runs).await?;
-    live.forget_copy(&scope.name).await?;
-    live.finish().await?;
-    let (left, right) = (left?, right?);
-    assert!(left.completed && right.completed, "{left:?} {right:?}");
-    assert!(problems.is_empty(), "{problems:#?}");
-    Ok(())
-}
-
-// Feature: bounded-visibility-apply, live test 4: a copy that has finished writes
-// nothing: its first transaction reads the completion and stops.
-#[tokio::test]
-async fn dsql_a_finished_copy_writes_nothing() -> Result<()> {
-    let Some(live) = Live::connect().await? else {
-        return Ok(());
-    };
-    let (attrs, _runs) = seed_copy_corpus(&live).await?;
-    let scope = live.copy_scope();
-    let done = live
-        .visibility
-        .copy_legacy_attributes_with(&scope, small_copy_limits(None))
-        .await?;
-    // A run seeded after completion stays uncopied: nothing reads the old table again.
-    let late = RunKey(Uuid::new_v4());
-    live.seed_legacy_run(
-        late,
-        1,
-        &[(attrs[0].clone(), text_value(&["late".to_owned()])?)],
-    )
-    .await?;
-    let again = live
-        .visibility
-        .copy_legacy_attributes_with(&scope, small_copy_limits(None))
-        .await?;
-    let late_matches = live.matching(&attrs[0], "late").await?;
-    live.forget_copy(&scope.name).await?;
-    live.finish().await?;
-    assert!(done.completed);
-    // A finished copy answers from a plain read of its completion: it commits no
-    // transaction, so nodes that start together take no lock on it.
-    assert_eq!(
-        (
-            again.transactions,
-            again.cells,
-            again.values,
-            again.completed
-        ),
-        (0, 0, 0, true),
-        "{again:?}"
-    );
-    assert!(late_matches.is_empty());
-    Ok(())
-}
-
 /// `EXPLAIN` lines for `query`.
 async fn plan(
     pool: &PgPool,
@@ -1058,9 +769,8 @@ async fn plan(
 }
 
 // Feature: bounded-visibility-apply, the live `EXPLAIN` checks: keyword equality uses
-// the lookup index, the version-correlated probe and the cleanup's delete use the cell
-// table's primary key, the copy's per-run read uses the old table's, and the copy's
-// pages of runs seek the current table's.
+// the lookup index, and the version-correlated probe and the cleanup's delete use the
+// cell table's primary key.
 #[tokio::test]
 async fn dsql_cell_statements_use_their_keys() -> Result<()> {
     let Some(live) = Live::connect().await? else {
@@ -1078,8 +788,8 @@ async fn dsql_cell_statements_use_their_keys() -> Result<()> {
             archetype: None,
             expr: Some(expr),
         };
-        let (filter_sql, values, _) =
-            super::compile_filter(&filter, 2).expect("the filter compiles");
+        let (filter_sql, values, _) = super::compile_filter(&filter, super::TextMatch::Ordered, 2)
+            .expect("the filter compiles");
         let sql = format!(
             "EXPLAIN SELECT run_key FROM execution_visibility_current \
              WHERE namespace_id = $1 AND lifecycle_state <> 2 {filter_sql}"
@@ -1127,44 +837,6 @@ async fn dsql_cell_statements_use_their_keys() -> Result<()> {
         Some(&boundary),
     );
     plans.push(("cleanup delete", plan(&live.pool, cleanup.build()).await?));
-    plans.push((
-        "copy per-run read",
-        plan(
-            &live.pool,
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ")
-                .push(super::attributes::LEGACY_CELL_COUNTS)
-                .build()
-                .bind(namespace)
-                .bind(vec![run_key]),
-        )
-        .await?,
-    ));
-    plans.push((
-        "copy page within an archetype",
-        plan(
-            &live.pool,
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ")
-                .push(super::attributes::RUNS_AFTER_IN_ARCHETYPE)
-                .build()
-                .bind(namespace)
-                .bind(0i64)
-                .bind(run_key)
-                .bind(256i64),
-        )
-        .await?,
-    ));
-    plans.push((
-        "copy page after a namespace",
-        plan(
-            &live.pool,
-            sqlx::QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ")
-                .push(super::attributes::RUNS_AFTER_NAMESPACE)
-                .build()
-                .bind(namespace)
-                .bind(256i64),
-        )
-        .await?,
-    ));
     live.finish().await?;
     let uses = |label: &str, index: &str| {
         let (_, lines) = plans
@@ -1177,7 +849,6 @@ async fn dsql_cell_statements_use_their_keys() -> Result<()> {
                 .any(|line| line.contains(&format!("using {index}"))),
             "{label} uses {index}: {lines:#?}"
         );
-        lines.clone()
     };
     uses(
         "keyword equality",
@@ -1204,26 +875,5 @@ async fn dsql_cell_statements_use_their_keys() -> Result<()> {
         "the probe never scans a table: {probe:#?}"
     );
     uses("cleanup delete", "execution_visibility_attr_cell_pkey");
-    uses("copy per-run read", "execution_visibility_attr_index_pkey");
-    let within = uses(
-        "copy page within an archetype",
-        "execution_visibility_current_pkey",
-    );
-    assert!(
-        within
-            .iter()
-            .any(|line| line.contains("Index Cond:") && line.contains("run_key >")),
-        "the page seeks past the position: {within:#?}"
-    );
-    let after = uses(
-        "copy page after a namespace",
-        "execution_visibility_current_pkey",
-    );
-    assert!(
-        after
-            .iter()
-            .any(|line| line.contains("Index Cond:") && line.contains("namespace_id >")),
-        "the page seeks past the namespace: {after:#?}"
-    );
     Ok(())
 }

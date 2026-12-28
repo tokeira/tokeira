@@ -132,6 +132,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             source_fence: source.fence.clone(),
             destination: RunKey::derive(namespace_id, &workflow, run_id),
             destination_home: home,
+            // This phase has its own rule for an older receiver.
+            exact: false,
         };
         // Only the history client's final answer reaches attempt accounting
         // (common/resource/fx.go:328-333, client/history/retryable_client_gen.go:944-957
@@ -224,9 +226,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             // A peer cannot retire a source attempt. If it is still current,
             // charge even an obsolete reply to backoff. Otherwise the source
             // guard rejects the resolution without touching the newer attempt.
-            Outcome::Obsolete | Outcome::NotOwner | Outcome::Retryable | Outcome::Terminal(_) => {
-                Err(unavailable())
-            }
+            Outcome::Obsolete
+            | Outcome::NotOwner
+            | Outcome::Retryable
+            | Outcome::Terminal(_)
+            | Outcome::OlderReceiver => Err(unavailable()),
         };
         handler.resolve(&namespace, pending, answer)
     }

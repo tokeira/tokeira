@@ -2,6 +2,9 @@
 
 Status: approved with review qualifications; implementation evidence is recorded separately.
 
+This upgrade is in the releases up to 0.9.1. Later ones don't have it. They only check
+at their start that it is complete (`online-upgrades`, component 14).
+
 This note resolves the placement prerequisite for workflow dispatch. It is based
 on the merged bounded-bulk-writes implementation at `63ec34f5`. It does not
 change the deferred transaction-local execution-home lease fence.

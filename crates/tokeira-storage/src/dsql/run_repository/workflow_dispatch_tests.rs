@@ -394,7 +394,8 @@ impl Fixture {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
+        store.migration_runner().apply(&pool, shard_count).await?;
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         let jobs = sqlx::query_as::<_, (String, String)>(
             "SELECT job_id, status FROM sys.jobs WHERE job_type = 'INDEX_BUILD'",
         )

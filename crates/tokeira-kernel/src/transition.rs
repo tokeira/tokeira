@@ -34,7 +34,12 @@ pub struct Transition {
     /// complete replacement.
     pub next_state: WorkflowState,
     /// History events appended by this transition.
-    pub history_events: SmallVec<[HistoryEvent; 8]>,
+    ///
+    /// Only one is kept inline. An event is about 1.5 KiB, and a transition is
+    /// moved by value from the kernel down to the store. Without optimisation
+    /// each move is one more copy on the stack, and a few inline events are
+    /// enough to overflow a thread's default 2 MiB.
+    pub history_events: SmallVec<[HistoryEvent; 1]>,
     /// Server-computed attribution aligned one-for-one with `history_events`.
     ///
     /// This sidecar keeps the positional postcard encoding of `HistoryEvent`

@@ -72,16 +72,33 @@ impl LeaseBackend for MemoryLeases {
     }
 
     async fn lease(&self) -> Result<Option<(Option<String>, ShardEpoch)>> {
-        let store = self.0.inner.lock().await;
-        Ok(store
-            .bundle_leases
-            .get(&HOME)
-            .map(|(owner, epoch, _endpoint)| (owner.clone(), *epoch)))
+        Ok(self
+            .0
+            .list_bundle_leases()
+            .await?
+            .into_iter()
+            .find(|row| row.bundle_id == HOME)
+            .map(|row| (row.owner_node_id, row.epoch)))
+    }
+
+    async fn seed_previous(&self, owner: &str, lapsed: bool) -> Result<()> {
+        self.0
+            .seed_lease(BundleLease {
+                bundle_id: HOME,
+                owner_node_id: Some(owner.into()),
+                epoch: ShardEpoch(1),
+                lease_until: self.0.clock.now()
+                    + time::Duration::hours(if lapsed { -1 } else { 1 }),
+                data_version: DataVersion::default(),
+                node_endpoint: Some("127.0.0.1:7233".into()),
+            })
+            .await;
+        Ok(())
     }
 
     async fn expire_lease(&self) -> Result<()> {
         let mut store = self.0.inner.lock().await;
-        if store.bundle_leases.contains_key(&HOME) {
+        if let Some((Some(_), _, _)) = store.bundle_leases.get(&HOME) {
             store.bundle_lease_expiries.insert(HOME, self.0.clock.now());
         }
         Ok(())
@@ -91,12 +108,20 @@ impl LeaseBackend for MemoryLeases {
         let mut store = self.0.inner.lock().await;
         store.bundle_leases.remove(&HOME);
         store.bundle_lease_expiries.remove(&HOME);
+        store.bundle_lease_versions.remove(&HOME);
         Ok(())
     }
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
+
+    // Feature: online-upgrades, Property 2: No commit from an old node lands on a moved run
+    #[test]
+    fn old_epoch_commits_only_before_the_move(before in 0..6usize, after in 1..6usize, release in any::<bool>()) {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap()
+            .block_on(crate::lease_fence_tests::commits_across_move(&MemoryLeases::new(), before, after, release));
+    }
 
     // Feature: bundle-lease-fence, Property 5: Only a change of ownership writes the epoch
     #[test]

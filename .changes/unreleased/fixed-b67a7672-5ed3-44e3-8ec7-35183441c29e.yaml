@@ -1,0 +1,5 @@
+kind: fixed
+body: Internal errors from standalone activity calls, and damaged values stored in parts, now carry v1.32.0's masked message. Their details stay in the server log.
+time: 2026-12-23T14:57:20+00:00
+custom:
+    Slice: b67a7672-5ed3-44e3-8ec7-35183441c29e

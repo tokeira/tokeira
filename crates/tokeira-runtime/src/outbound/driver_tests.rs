@@ -23,6 +23,13 @@ use tokeira_kernel::{
 use tokeira_storage::{CommitResult, InMemoryStore};
 use tokeira_types::{RunKey, ShardEpoch, WorkflowId};
 
+#[path = "announced_tests.rs"]
+mod announced;
+#[path = "driver_release_tests.rs"]
+mod release;
+#[path = "waiting_rows_tests.rs"]
+mod waiting_rows;
+
 fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -1414,6 +1421,21 @@ impl Executor for WorkerReplies {
     }
 }
 
+impl Admitted {
+    /// The first attempt at the first row of its stream.
+    fn first(key: Key, stream: Stream) -> Self {
+        Self {
+            key,
+            stream,
+            after: PageStart::Operation(None),
+            prior_failures: 0,
+            waited_for: None,
+            began: Instant::now(),
+            announced: false,
+        }
+    }
+}
+
 fn fill_cooldowns(retry: &mut Cooldowns) {
     for id in 0..RETRY_SLOTS {
         retry.insert(
@@ -1424,6 +1446,7 @@ fn fill_cooldowns(retry: &mut Cooldowns) {
                 due: Instant::now() + Duration::from_secs(1),
                 after: PageStart::Publication(None),
                 pending: false,
+                waits_for: None,
             },
         );
     }
@@ -1749,6 +1772,7 @@ async fn cooldown_deadlines_skip_full_homes_and_keep_eviction_order() {
         due: now + Duration::from_millis(id as u64),
         after: PageStart::Publication(None),
         pending: true,
+        waits_for: None,
     };
     for id in 0..RETRY_SLOTS {
         cooldowns.insert(key(id), retry(id));
@@ -1820,6 +1844,7 @@ async fn deadline_selection_uses_published_timers_without_the_nexus_lock() {
             due,
             after: PageStart::Operation(None),
             pending: true,
+            waits_for: None,
         },
     );
     {
@@ -1931,10 +1956,8 @@ async fn settled_deliveries_preserve_nexus_conversion_and_reply_gates() {
             _ => {}
         }
         let task = pass.tasks.spawn(async { Ok(()) });
-        pass.task_keys.insert(
-            task.id(),
-            (key(event), stream, PageStart::Operation(None), 0),
-        );
+        pass.task_keys
+            .insert(task.id(), Admitted::first(key(event), stream));
         pass.home_in_flight.insert(stream.0, 1);
         pass.busy.insert(key(event));
         let result = pass.tasks.join_next_with_id().await.unwrap();
@@ -2604,7 +2627,7 @@ pub(crate) async fn assert_retrying(error: anyhow::Error) {
     );
     let task = pass.tasks.spawn(async move { Err(error) });
     pass.task_keys
-        .insert(task.id(), (key, stream, PageStart::Operation(None), 0));
+        .insert(task.id(), Admitted::first(key, stream));
     pass.home_in_flight.insert(ShardId(0), 1);
     pass.busy.insert(key);
     let now = Instant::now();

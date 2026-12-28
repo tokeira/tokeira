@@ -2,19 +2,19 @@
 
 ## Introduction
 
-This spec implements legacy visibility RPCs currently stubbed: `ListOpenWorkflowExecutions`, `ListClosedWorkflowExecutions`, `ListArchivedWorkflowExecutions`, `ScanWorkflowExecutions`, and `GetSearchAttributes`.
+This spec implements the legacy visibility RPCs `ListOpenWorkflowExecutions`, `ListClosedWorkflowExecutions`, `ScanWorkflowExecutions`, and `GetSearchAttributes`. It also says how `ListArchivedWorkflowExecutions` is refused. Tokeira has no archive, so that RPC answers as Temporal v1.32.0 does on a cluster without visibility archival (`service/frontend/workflow_handler.go:2768-2784 @ v1.32.0`).
 
 ## Glossary
 
 - **Legacy visibility:** Pre-query visibility RPCs that filter by status/time/window fields rather than a SQL-like query string.
-- **Archived visibility:** Legacy archived listing surface mapped to the modern visibility query path for Tokeira's current projection-backed store.
+- **Archived visibility:** Visibility records that an archival service keeps outside the visibility store. Tokeira has no such service.
 - **Search attributes catalog:** The set of indexed search attribute names and types.
 
 ## Target State
 
-`Implemented`. Open, closed, archived, scan, and search-attribute catalog RPCs
-are implemented as thin adapters over the modern visibility/query catalog
-surface.
+`Implemented`. Open, closed, scan, and search-attribute catalog RPCs are
+implemented as thin adapters over the modern visibility/query catalog surface.
+The archived listing is implemented as a refusal.
 
 ## Evidence From Current Code
 
@@ -31,7 +31,7 @@ surface.
 | Workflow id | Stubbed | Map to visibility query | n/a | Equivalence |
 | Workflow type | Stubbed | Map to visibility query | n/a | Equivalence |
 | Execution status | Stubbed | Enforce open/closed partition | n/a | Status partition |
-| Archived listing | Stubbed | Map to modern visibility query with archived/closed semantics documented | `INVALID_ARGUMENT` for invalid filter | Equivalence |
+| Archived listing | Refused | Refuse every request without reading its query | `INVALID_ARGUMENT` always | Refusal |
 | Scan query | Stubbed | Map to modern query/list-equivalent behavior | `INVALID_ARGUMENT` for invalid query | Equivalence |
 | Search attributes catalog | Stubbed | Return system and stored custom attributes | n/a | Catalog |
 
@@ -51,11 +51,11 @@ surface.
 
 ### Requirement 2: Archived and Scan Semantics
 
-**User Story:** As an operator, I want archive and scan behavior to be explicit, so that legacy clients receive predictable projection-backed results.
+**User Story:** As an operator, I want archive and scan behavior to be explicit, so that legacy clients receive predictable answers.
 
 #### Acceptance Criteria
 
-1. `ListArchivedWorkflowExecutions` SHALL translate to the modern visibility query path and return archived-compatible results from the current visibility store.
+1. WHEN an authorized caller sends `ListArchivedWorkflowExecutions` for a namespace that exists, THE edge SHALL refuse the request with `INVALID_ARGUMENT` and SHALL NOT read the visibility store. The message SHALL be "PageSize is larger than allowed 10000." for a page size over 10,000, and "Cluster is not configured for visibility archival." for every other request, whatever its query and page token say. Temporal v1.32.0 gives the same two answers in the same order on a cluster without visibility archival (`service/frontend/workflow_handler.go:2768-2784`, `service/frontend/errors.go:35,80`, `common/dynamicconfig/constants.go:904-908 @ v1.32.0`).
 2. IF scan semantics are equivalent to list in the current store, `ScanWorkflowExecutions` SHALL document and implement that behavior.
 3. Scan SHALL honor namespace, query, page size, and page token.
 

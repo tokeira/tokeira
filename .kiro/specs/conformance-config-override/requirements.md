@@ -63,7 +63,7 @@ observable effect is inside a conformance build.
   `MaxBufferedQueryCount`) — already carries a `#[cfg(test)] buffer_unchecked` hook anticipating a
   raised limit; `MAX_PAGE_SIZE = 1000` (`crates/tokeira-projection/src/types.rs`) consulted by
   `legacy_page_size` in `crates/tokeira-edge/src/grpc/translate.rs`; the inline WFT default `10s`,
-  `DEFAULT_QUERY_TIMEOUT = 10s`, `DEFAULT_UPDATE_TIMEOUT = 30s`, and the `20s`
+  `DEFAULT_QUERY_TIMEOUT = 30s`, `DEFAULT_UPDATE_TIMEOUT = 30s`, and the `20s`
   `HistoryLongPollExpirationInterval` in the edge.
 - **Not enforced anywhere (necessary-but-not-sufficient):** the size-limit settings
   (`MutableStateSizeLimitError` 8MiB, `BlobSizeLimitError` 2MiB, `HistorySizeLimitError` 50MiB,

@@ -656,8 +656,8 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
     - _Requirements: 3.6, 3.15_
     - DONE — not needed: two numbers meet the rule.
 
-- [ ] 23. Test engines and documents
-  - [ ] 23.1 Every test engine in the default mode
+- [x] 23. Test engines and documents
+  - [x] 23.1 Every test engine in the default mode
     - Remove `crates/tokeira-engine/tests/support/limits_engine.rs`. Its five users (`payload_admission_limits`,
       `run_growth_limits`, `signal_update_limits`, `workflow_task_command_limits` and `continue_as_new_advice`)
       start their engine with `Engine::start()`. They send payloads of a megabyte or more, so they are the test
@@ -677,7 +677,7 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
     - _Requirements: 3.12, 3.13, 7.8, 9.4_
     - DONE — as listed.
 
-- [ ] 24. Checkpoint: third PR green
+- [x] 24. Checkpoint: third PR green
   - Run the §10.4 bar. Add a hand-written `changed` changie fragment: new workflow starts are refused only under an
     overload that lasts, and never below ten a second.
 

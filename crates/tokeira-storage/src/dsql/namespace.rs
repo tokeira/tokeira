@@ -11,19 +11,32 @@ use tokeira_types::NamespaceId;
 
 use super::{
     DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlRunRepository, codec, in_operation,
+    run_repository::repeat_read,
 };
-use crate::{DbClass, NamespaceRepository, NamespaceWriteError, StoredNamespace};
+use crate::{
+    DbClass, NamespaceRepository, NamespaceWriteError, SharedFormsHandle, StoredNamespace,
+    UpgradeNotFinished, dsql::run_repository::retry_on_conflict,
+};
 
 /// Namespace repository sharing the server's DSQL connection director.
+///
+/// Nodes of the release before read the same rows until an upgrade is finished,
+/// so each write asks the process's [`SharedFormsHandle`] for the document
+/// version.
 #[derive(Debug)]
 pub struct DsqlNamespaceRepository {
     director: Arc<dyn DsqlConnectionAcquirer>,
+    shared_forms: SharedFormsHandle,
 }
 
 impl DsqlNamespaceRepository {
-    /// Reuse the server's pool and connection budgets.
-    pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
-        Self { director }
+    /// Reuse the server's pool and connection budgets. `shared_forms` is the
+    /// process's one handle, as [`super::shared_forms_at_start`] gave it.
+    pub fn new(director: Arc<DsqlConnectionDirector>, shared_forms: SharedFormsHandle) -> Self {
+        Self {
+            director,
+            shared_forms,
+        }
     }
 
     fn decode(row: &PgRow) -> Result<StoredNamespace> {
@@ -62,7 +75,7 @@ impl NamespaceRepository for DsqlNamespaceRepository {
     async fn create_namespace(&self, mut record: StoredNamespace) -> Result<StoredNamespace> {
         in_operation(tracing::debug_span!("dsql.namespace.create_namespace"), async move {
             record.revision = 1;
-            let data = codec::encode_namespace(&record)?;
+            let data = codec::encode_namespace(self.shared_forms.get(), &record, None)?;
             let mut permit = self.director.acquire(DbClass::Commit).await?;
             sqlx::query("INSERT INTO namespace (namespace_id, name, revision, record_data) VALUES ($1, $2, 1, $3)")
                 .bind(record.namespace_id.0).bind(&record.name).bind(data)
@@ -73,17 +86,19 @@ impl NamespaceRepository for DsqlNamespaceRepository {
 
     async fn load_namespace(&self, name: &str) -> Result<Option<StoredNamespace>> {
         in_operation(tracing::debug_span!("dsql.namespace.load_namespace"), async move {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
-            sqlx::query("SELECT namespace_id, name, revision, record_data FROM namespace WHERE name = $1")
-                .bind(name).fetch_optional(permit.connection()?).await?.as_ref().map(Self::decode).transpose()
+            repeat_read!(self.director, |permit| {
+                sqlx::query("SELECT namespace_id, name, revision, record_data FROM namespace WHERE name = $1")
+                    .bind(name).fetch_optional(permit.connection()?).await?.as_ref().map(Self::decode).transpose()
+            })
         }).await
     }
 
     async fn load_namespace_by_id(&self, id: NamespaceId) -> Result<Option<StoredNamespace>> {
         in_operation(tracing::debug_span!("dsql.namespace.load_namespace_by_id"), async move {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
-            sqlx::query("SELECT namespace_id, name, revision, record_data FROM namespace WHERE namespace_id = $1")
-                .bind(id.0).fetch_optional(permit.connection()?).await?.as_ref().map(Self::decode).transpose()
+            repeat_read!(self.director, |permit| {
+                sqlx::query("SELECT namespace_id, name, revision, record_data FROM namespace WHERE namespace_id = $1")
+                    .bind(id.0).fetch_optional(permit.connection()?).await?.as_ref().map(Self::decode).transpose()
+            })
         }).await
     }
 
@@ -91,15 +106,16 @@ impl NamespaceRepository for DsqlNamespaceRepository {
         in_operation(
             tracing::debug_span!("dsql.namespace.list_namespaces"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                sqlx::query(
-                    "SELECT namespace_id, name, revision, record_data FROM namespace ORDER BY name",
-                )
-                .fetch_all(permit.connection()?)
-                .await?
-                .iter()
-                .map(Self::decode)
-                .collect()
+                repeat_read!(self.director, |permit| {
+                    sqlx::query(
+                        "SELECT namespace_id, name, revision, record_data FROM namespace ORDER BY name",
+                    )
+                    .fetch_all(permit.connection()?)
+                    .await?
+                    .iter()
+                    .map(Self::decode)
+                    .collect()
+                })
             },
         )
         .await
@@ -114,8 +130,22 @@ impl NamespaceRepository for DsqlNamespaceRepository {
             record.revision = expected_revision.checked_add(1).ok_or_else(|| anyhow::anyhow!("namespace revision overflow"))?;
             let revision = i64::try_from(record.revision)?;
             let expected_revision = i64::try_from(expected_revision)?;
-            let data = codec::encode_namespace(&record)?;
+            let forms = self.shared_forms.get();
+            let encoded = codec::encode_namespace(forms, &record, None);
             let mut permit = self.director.acquire(DbClass::Commit).await?;
+            let data = match encoded {
+                // Only the stored document can tell a change that has to wait
+                // from one that leaves the state alone. A revision is written
+                // once, so what this reads is what the update below replaces.
+                Err(error) if error.is::<UpgradeNotFinished>() => {
+                    let stored: Option<Vec<u8>> = sqlx::query_scalar("SELECT record_data FROM namespace WHERE namespace_id = $1 AND revision = $2")
+                        .bind(record.namespace_id.0).bind(expected_revision)
+                        .fetch_optional(permit.connection()?).await.map_err(|error| Self::write_error(error, &record))?;
+                    let stored = stored.ok_or(NamespaceWriteError::Conflict)?;
+                    codec::encode_namespace(forms, &record, Some(&stored))?
+                }
+                encoded => encoded?,
+            };
             let result = sqlx::query("UPDATE namespace SET name = $2, revision = $3, record_data = $4 WHERE namespace_id = $1 AND revision = $5")
                 .bind(record.namespace_id.0).bind(&record.name).bind(revision).bind(data).bind(expected_revision)
                 .execute(permit.connection()?).await.map_err(|error| Self::write_error(error, &record))?;
@@ -126,19 +156,30 @@ impl NamespaceRepository for DsqlNamespaceRepository {
         }).await
     }
 
-    async fn delete_namespace(&self, id: NamespaceId) -> Result<bool> {
-        in_operation(
-            tracing::debug_span!("dsql.namespace.delete_namespace"),
-            async move {
+    async fn delete_namespace(&self, record: &StoredNamespace) -> Result<bool> {
+        in_operation(tracing::debug_span!("dsql.namespace.delete_namespace"), async move {
+            retry_on_conflict(|| async {
                 let mut permit = self.director.acquire(DbClass::Commit).await?;
-                Ok(sqlx::query("DELETE FROM namespace WHERE namespace_id = $1")
-                    .bind(id.0)
-                    .execute(permit.connection()?)
-                    .await?
-                    .rows_affected()
-                    == 1)
-            },
-        )
+                // The document may have either version, so its bytes come from here.
+                let row = sqlx::query("SELECT namespace_id, name, revision, record_data FROM namespace WHERE namespace_id = $1")
+                    .bind(record.namespace_id.0).fetch_optional(permit.connection()?).await?;
+                let Some(row) = row else {
+                    return Ok(false);
+                };
+                if Self::decode(&row)? != *record {
+                    return Err(NamespaceWriteError::Conflict.into());
+                }
+                // This statement decides, because the row can change after the read above.
+                let removed = sqlx::query("DELETE FROM namespace WHERE namespace_id = $1 AND revision = $2 AND record_data = $3")
+                    .bind(record.namespace_id.0).bind(row.try_get::<i64, _>("revision")?).bind(row.try_get::<Vec<u8>, _>("record_data")?)
+                    .execute(permit.connection()?).await?;
+                if removed.rows_affected() != 1 {
+                    return Err(NamespaceWriteError::Conflict.into());
+                }
+                Ok(true)
+            })
+            .await
+        })
         .await
     }
 }

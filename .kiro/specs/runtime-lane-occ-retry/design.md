@@ -195,7 +195,9 @@ impl DispatchPublisher for RuntimeDispatchPublisher {
                         queue: queue.clone(),
                         logical_seq: *logical_seq,
                         sticky_preferred: sticky_preferred.clone(),
-                        sticky_expires_at: None,
+                        // The pending task's own schedule-to-start deadline,
+                        // read from the committed run.
+                        sticky_deadline,
                     }).await;
                 }
                 DispatchOp::EnqueueActivityTask { .. } => {

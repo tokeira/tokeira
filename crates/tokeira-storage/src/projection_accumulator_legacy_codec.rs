@@ -1,6 +1,7 @@
 //! Pre-accumulator state codec from Tokeira `689e89a8622d114de1dd80232a22bb63705d50d1`.
-//! The mixed-writer contracts execute this reader (which skips tag 3) and writer
-//! (which drops it), including the baseline heartbeat extension.
+//! The survival contracts execute this reader (which skips tag 3) and writer (which
+//! drops it), including the baseline heartbeat extension, for the past of a run that
+//! such a release wrote last.
 //!
 //! It reads and writes the envelope version it was frozen with, which this release
 //! calls the previous version, so it refuses a state this release writes, as that

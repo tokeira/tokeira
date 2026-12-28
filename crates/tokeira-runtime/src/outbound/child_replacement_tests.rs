@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::{DeliveryPhase, OutboundDeliveryReference, outbound::driver::Attempt};
+use std::pin::Pin;
 use tokeira_storage::{DeliveryGuard, IntentKind, OperationRow, WriteFence};
 
 fn replacing_command(f: &Fixture) -> WorkflowCommand {
@@ -28,6 +29,14 @@ async fn drive(f: &Fixture, row: OperationRow) -> Result<()> {
             &f.owner,
         )
         .await
+}
+
+/// A runtime that sends no work by itself while the store holds the round, so that a test
+/// can look at each step between two attempts.
+fn driven_by_the_test(repo: &Arc<Repository>) -> TokeiraRuntime<Repository> {
+    let runtime = TokeiraRuntime::new_with_config(repo.clone(), RuntimeConfig::default());
+    runtime.lose_announced_work();
+    runtime
 }
 
 async fn chosen(f: &Fixture, row: &OperationRow) -> RunKey {
@@ -328,6 +337,7 @@ async fn child_replacement_parent_id_retries_without_effect_then_disappears_on_c
                 phase: DeliveryPhase::ChildReplace,
                 destination: f.source.run_key,
                 destination_home: ShardId(0),
+                exact: false,
             },
             Attempt::capture(&f.owner, ShardId(0)).unwrap(),
             &f.owner,
@@ -469,7 +479,7 @@ async fn reconnect_case(seed: u64, reverse: bool, policy: u8, closed: bool) {
     if closed {
         terminal(&f, child.run_key).await;
     }
-    let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+    let runtime = driven_by_the_test(&f.repo);
     let next = reset_at(&f, &runtime, &f.source, fork_event_id).await;
     let _runtime = Fixture::advance_after_restart(runtime).await;
     let reset = state(&f.repo, next.run_key).await;
@@ -498,7 +508,20 @@ async fn reconnect_case(seed: u64, reverse: bool, policy: u8, closed: bool) {
     }
 }
 
-async fn reset_at(
+/// The future of a long step. It is boxed where it is made: without optimization a test's
+/// own stack frame would keep room for it at each place that awaits the step.
+type Step<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
+
+fn reset_at<'a>(
+    f: &'a Fixture,
+    runtime: &'a TokeiraRuntime<Repository>,
+    base: &'a StartRequest,
+    fork: i64,
+) -> Step<'a, StartRequest> {
+    Box::pin(reset_and_check(f, runtime, base, fork))
+}
+
+async fn reset_and_check(
     f: &Fixture,
     runtime: &TokeiraRuntime<Repository>,
     base: &StartRequest,
@@ -534,9 +557,551 @@ async fn reset_at(
     next.run_key = result.successor_run_key;
     assert_eq!(
         state(&f.repo, next.run_key).await.original_execution_run_id,
-        Some(f.source.run_id)
+        state(&f.repo, base.run_key).await.original_execution_run_id,
     );
     next
+}
+
+/// 0.9.1 gave a run that continues a chain the chain's first run as its original run. A run
+/// that was reset has to find its own children by such rows too. With them it also takes over
+/// a child of an earlier run, as 0.9.1 does, and with today's rows it doesn't.
+#[tokio::test(start_paused = true)]
+async fn a_reset_finds_its_children_by_the_rows_of_either_release() {
+    for (older, earlier) in [(false, false), (false, true), (true, false), (true, true)] {
+        Box::pin(async {
+            let mut f = Fixture::new(91).await;
+            f.repo.hold_discovery.store(true, Ordering::SeqCst);
+            let runtime = driven_by_the_test(&f.repo);
+            let first = f.source.run_id;
+            terminal(&f, f.source.run_key).await;
+            let mut base = f.source.clone();
+            base.run_id = RunId::new();
+            base.run_key = RunKey::derive(base.namespace_id, &base.workflow_id, base.run_id);
+            base.request.request_id.0.push_str("-next");
+            base.first_execution_run_id = Some(first);
+            base.continued_execution_run_id = Some(first);
+            base.original_execution_run_id = older.then_some(first);
+            applied(
+                f.lane
+                    .submit(base.run_key, Command::Start(base.clone()))
+                    .await
+                    .unwrap(),
+            );
+            let parent = f.complete(&base, vec![f.child_command(vec![1])]).await;
+            let id = *parent.children.first_key_value().unwrap().0;
+            let owner = if earlier { &f.source } else { &base };
+            f.target.parent_run_key = Some(owner.run_key);
+            f.target.parent_run_id = Some(owner.run_id);
+            f.target.parent_workflow_id = Some(owner.workflow_id.clone());
+            f.target.parent_namespace_id = Some(owner.namespace_id);
+            f.target.parent_initiated_event_id = if earlier { id + 100 } else { id };
+            applied(
+                f.lane
+                    .submit(f.target.run_key, Command::Start(f.target.clone()))
+                    .await
+                    .unwrap(),
+            );
+            let fork = signal_and_finish(&f, &base).await;
+            let again = reset_at(&f, &runtime, &base, fork).await;
+            let before = state(&f.repo, again.run_key).await;
+            assert_eq!(before.first_execution_run_id, Some(first));
+            let start = tokeira_storage::derive_operations(&before, ShardId(0))
+                .unwrap()
+                .remove(0);
+            drive(&f, start).await.unwrap();
+            let after = state(&f.repo, again.run_key).await;
+            assert_eq!(
+                after.children.get(&id).and_then(|child| child.child_run_id),
+                (older || !earlier).then_some(f.target.run_id),
+                "older rows: {older}, a child of the run before: {earlier}"
+            );
+        })
+        .await;
+    }
+}
+
+/// The start event of a child that 0.9.1 started names no first run, and neither does a copy
+/// of it. The parent hears the result all the same, also after a second reset.
+#[tokio::test(start_paused = true)]
+async fn a_parent_hears_a_reset_child_that_the_release_before_started() {
+    Box::pin(async {
+        let mut f = Fixture::new(92).await;
+        f.repo.hold_discovery.store(true, Ordering::SeqCst);
+        let runtime = driven_by_the_test(&f.repo);
+        let parent = f.complete(&f.source, vec![f.child_command(vec![1])]).await;
+        let id = *parent.children.first_key_value().unwrap().0;
+        f.target.parent_run_key = Some(f.source.run_key);
+        f.target.parent_run_id = Some(f.source.run_id);
+        f.target.parent_workflow_id = Some(f.source.workflow_id.clone());
+        f.target.parent_namespace_id = Some(f.source.namespace_id);
+        f.target.parent_initiated_event_id = id;
+        let first = f.target.run_id;
+        for command in [
+            Command::Start(f.target.clone()),
+            Command::ParentChildStartRecorded(tokeira_kernel::ParentChildStartRecordedRequest {
+                parent_run_key: f.source.run_key,
+                initiating_event: id,
+                first_child_run_id: first,
+                parent_started_event_id: id + 1,
+                now: f.source.now,
+            }),
+        ] {
+            applied(f.lane.submit(f.target.run_key, command).await.unwrap());
+        }
+        let started = state(&f.repo, f.target.run_key).await;
+        assert_eq!(started.first_execution_run_id, None);
+
+        let mut child = f.target.clone();
+        let mut fork = f.complete(&child, Vec::new()).await.last_event_id;
+        for _ in 0..2 {
+            child = reset_at(&f, &runtime, &child, fork).await;
+            let made = state(&f.repo, child.run_key).await;
+            assert_eq!(made.first_execution_run_id, Some(first));
+            fork = f.complete(&child, Vec::new()).await.last_event_id;
+        }
+        terminal(&f, child.run_key).await;
+        assert!(deliver_owed(&f, child.run_key, IntentKind::ChildResult).await);
+        let parent = state(&f.repo, f.source.run_key).await;
+        assert!(parent.children.is_empty());
+    })
+    .await;
+}
+
+/// Try once to deliver what a closed run owes, if it owes anything of this kind. Work that
+/// failed is still stored.
+async fn try_owed(f: &Fixture, source: RunKey, kind: IntentKind) -> Option<Result<()>> {
+    let intent = f
+        .repo
+        .inner
+        .read_intent_page(ShardId(0), tokeira_storage::ScanBound::Capture, None, 100)
+        .await
+        .unwrap()
+        .rows
+        .into_iter()
+        .find(|row| row.key.kind == kind && row.key.source_run == source)?;
+    let driven = f
+        .publisher()
+        .drive_outbound_intent(
+            intent,
+            Attempt::capture(&f.owner, ShardId(0)).unwrap(),
+            &f.owner,
+        )
+        .await;
+    let stored = f.repo.load_intent(intent.key).await.unwrap();
+    assert_eq!(stored.is_some(), driven.is_err());
+    Some(driven)
+}
+
+/// Deliver what a closed run owes, if it owes anything of this kind.
+async fn deliver_owed(f: &Fixture, source: RunKey, kind: IntentKind) -> bool {
+    let Some(driven) = try_owed(f, source, kind).await else {
+        return false;
+    };
+    driven.unwrap();
+    true
+}
+
+/// Give a run the row that 0.9.1 would have left.
+async fn rewrite(f: &Fixture, run: RunKey, change: impl FnOnce(&mut WorkflowState)) {
+    let mut next_state = state(&f.repo, run).await;
+    let expected_seq = next_state.transition_seq;
+    next_state.transition_seq.0 += 1;
+    change(&mut next_state);
+    let transition = tokeira_kernel::Transition {
+        expected_seq,
+        next_state,
+        history_events: Default::default(),
+        event_principals: Default::default(),
+        request_dedupe_ops: Default::default(),
+        activity_ops: Default::default(),
+        timer_ops: Default::default(),
+        dispatch_ops: Default::default(),
+        events_numbered_at_close: 0,
+        workflow_task_heartbeat_timed_out: false,
+        growth_limits: None,
+        current_run_seen: None,
+    };
+    applied(
+        f.lane
+            .commit_outbound_metadata(
+                Box::new(transition),
+                Attempt::capture(&f.owner, ShardId(0)).unwrap(),
+            )
+            .await
+            .unwrap(),
+    );
+}
+
+/// A child that 0.9.1 started and reset. Each case says what followed the reset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResetBefore {
+    Nothing,
+    NextRun,
+    NextRunBefore,
+    /// A run of this release follows the one that 0.9.1 made after the reset.
+    NextRunBeforeAndNow,
+    /// 0.9.1 reset the parent too, and the new parent found the reset child.
+    Parent,
+    ParentAndNextRun,
+    /// The last run belongs to another chain, whose first run is `f.target`.
+    AnotherChain,
+    /// As before, and that first run is gone.
+    AnotherChainWithoutFirst,
+}
+
+impl ResetBefore {
+    const ALL: [Self; 8] = [
+        Self::Nothing,
+        Self::NextRun,
+        Self::NextRunBefore,
+        Self::NextRunBeforeAndNow,
+        Self::Parent,
+        Self::ParentAndNextRun,
+        Self::AnotherChain,
+        Self::AnotherChainWithoutFirst,
+    ];
+
+    fn told(self) -> bool {
+        !matches!(self, Self::AnotherChain | Self::AnotherChainWithoutFirst)
+    }
+
+    /// Returns the child's first run, the last run of its chain, and an event to which the
+    /// parent can be reset: after it asked for the child and before the child started.
+    /// The parent is `f.source`.
+    fn build(self, f: &Fixture, policy: ParentClosePolicy) -> Step<'_, (RunId, StartRequest, i64)> {
+        Box::pin(self.build_chain(f, policy))
+    }
+
+    async fn build_chain(
+        self,
+        f: &Fixture,
+        policy: ParentClosePolicy,
+    ) -> (RunId, StartRequest, i64) {
+        let runtime = driven_by_the_test(&f.repo);
+        let mut command = f.child_command(vec![1]);
+        if let WorkflowCommand::StartChildWorkflow {
+            parent_close_policy,
+            reuse_policy,
+            ..
+        } = &mut command
+        {
+            *parent_close_policy = policy;
+            *reuse_policy = WorkflowIdReusePolicy::AllowDuplicate;
+        }
+        if self == Self::AnotherChain {
+            let start = Command::Start(f.target.clone());
+            applied(f.lane.submit(f.target.run_key, start).await.unwrap());
+            terminal(f, f.target.run_key).await;
+        }
+        f.complete(&f.source, vec![command]).await;
+        let asked = signal_and_finish(f, &f.source).await;
+        let row = pending(f).await;
+        let mut run = f.target.clone();
+        run.run_key = begin_child(f, &f.source, row.clone()).await;
+        run.run_id = state(&f.repo, run.run_key).await.run_id;
+        let first = run.run_id;
+        let forget_first = |state: &mut WorkflowState| state.first_execution_run_id = None;
+        rewrite(f, run.run_key, forget_first).await;
+        let fork = f.complete(&run, Vec::new()).await.last_event_id;
+        run = reset_at(f, &runtime, &run, fork).await;
+        rewrite(f, run.run_key, forget_first).await;
+        let reset = run.run_id;
+        assert_eq!(
+            state(&f.repo, run.run_key).await.original_execution_run_id,
+            Some(first)
+        );
+        if !matches!(self, Self::Nothing | Self::Parent) {
+            run = continue_as_new(f, &run).await;
+            assert_eq!(
+                state(&f.repo, run.run_key).await.first_execution_run_id,
+                Some(first)
+            );
+        }
+        if matches!(self, Self::NextRunBefore | Self::NextRunBeforeAndNow) {
+            rewrite(f, run.run_key, |state| {
+                state.first_execution_run_id = Some(reset);
+                state.original_execution_run_id = Some(first);
+            })
+            .await;
+        }
+        if self == Self::NextRunBeforeAndNow {
+            run = continue_as_new(f, &run).await;
+            let made = state(&f.repo, run.run_key).await;
+            assert_eq!(made.first_execution_run_id, Some(reset));
+            assert_eq!(made.original_execution_run_id, Some(run.run_id));
+        }
+        if !self.told() {
+            // Without `AnotherChain`'s own start this run was never stored.
+            rewrite(f, run.run_key, |state| {
+                state.first_execution_run_id = Some(f.target.run_id);
+                state.original_execution_run_id = Some(f.target.run_id);
+            })
+            .await;
+        }
+        if matches!(self, Self::Parent | Self::ParentAndNextRun) {
+            rewrite(f, f.source.run_key, |state| {
+                let id = row.incarnation.key.initiating_event;
+                state.children.get_mut(&id).unwrap().child_run_id = Some(reset);
+                state.outbound.as_mut().unwrap().child_seeds.remove(&id);
+            })
+            .await;
+        }
+        (first, run, asked)
+    }
+}
+
+/// Start the parent's child and give it its first task. Returns the child.
+async fn begin_child(f: &Fixture, parent: &StartRequest, row: OperationRow) -> RunKey {
+    drive(f, row.clone()).await.unwrap();
+    let release =
+        tokeira_storage::derive_operations(&state(&f.repo, parent.run_key).await, ShardId(0))
+            .unwrap()
+            .into_iter()
+            .find(|row| row.incarnation.key.kind == tokeira_kernel::OperationKind::ChildRelease)
+            .unwrap();
+    drive(f, release).await.unwrap();
+    chosen(f, &row).await
+}
+
+async fn continue_as_new(f: &Fixture, run: &StartRequest) -> StartRequest {
+    // A run that followed one of less than a second would wait for its first task.
+    let mut run = run.clone();
+    run.now += Duration::seconds(1);
+    let mut next = run.clone();
+    next.run_id = RunId::new();
+    next.run_key = RunKey::derive(next.namespace_id, &next.workflow_id, next.run_id);
+    let command = WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
+        new_run_id: next.run_id,
+        workflow_type: run.workflow_type.clone(),
+        task_queue: run.task_queue.clone(),
+        input: Payloads::default(),
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: run.workflow_task_timeout,
+        retry_policy: None,
+        header: None,
+        initial_versioning_behavior: Default::default(),
+        successor_versioning_info: None,
+    };
+    f.complete(&run, vec![command]).await;
+    next
+}
+
+/// 0.9.1 names no first run in the rows of a child that it started and of the run that it made
+/// by a reset, and it took that run for the first of the runs that follow.
+#[test]
+fn a_parent_hears_a_child_that_the_release_before_reset() {
+    executor().block_on(Box::pin(async {
+        for case in ResetBefore::ALL {
+            let f = Fixture::new(93).await;
+            f.repo.hold_discovery.store(true, Ordering::SeqCst);
+            let (_, last, _) = case.build(&f, ParentClosePolicy::Terminate).await;
+            terminal(&f, last.run_key).await;
+            assert!(deliver_owed(&f, last.run_key, IntentKind::ChildResult).await);
+            let parent = state(&f.repo, f.source.run_key).await;
+            assert_eq!(parent.children.is_empty(), case.told(), "{case:?}");
+            let results = f
+                .repo
+                .read_history(f.source.run_key, 0, 100)
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|event| {
+                    matches!(
+                        event.kind,
+                        HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { child_run_id, .. }
+                            if child_run_id == Some(last.run_id)
+                    )
+                })
+                .count();
+            assert_eq!(results, usize::from(case.told()), "{case:?}");
+        }
+    }));
+}
+
+#[test]
+fn a_close_policy_reaches_a_child_that_the_release_before_reset() {
+    executor().block_on(Box::pin(async {
+        for case in ResetBefore::ALL {
+            for policy in [
+                ParentClosePolicy::Terminate,
+                ParentClosePolicy::RequestCancel,
+                ParentClosePolicy::Abandon,
+            ] {
+                let f = Fixture::new(94).await;
+                f.repo.hold_discovery.store(true, Ordering::SeqCst);
+                let (_, last, _) = case.build(&f, policy).await;
+                let before = state(&f.repo, last.run_key).await;
+                terminal(&f, f.source.run_key).await;
+                let owed = deliver_owed(&f, f.source.run_key, IntentKind::ParentClose).await;
+                assert_eq!(owed, policy != ParentClosePolicy::Abandon);
+                let after = state(&f.repo, last.run_key).await;
+                match policy {
+                    ParentClosePolicy::Terminate if case.told() => {
+                        assert_eq!(after.status, tokeira_types::ExecutionStatus::Terminated);
+                    }
+                    ParentClosePolicy::RequestCancel if case.told() => {
+                        assert!(after.is_open() && after.cancel_requested, "{case:?}");
+                    }
+                    _ => assert_eq!(after, before, "{case:?}, {policy:?}"),
+                }
+            }
+        }
+    }));
+}
+
+/// The runs before the last one are gone after their retention. The last run itself still says
+/// enough of its chain: its original run where 0.9.1 made it, else the run that it continues.
+#[test]
+fn a_child_is_known_after_the_runs_before_it_are_gone() {
+    executor().block_on(Box::pin(async {
+        for case in [ResetBefore::NextRunBefore, ResetBefore::ParentAndNextRun] {
+            for (kind, parent_closes) in [
+                (IntentKind::ChildResult, false),
+                (IntentKind::ParentClose, true),
+            ] {
+                let f = Fixture::new(96).await;
+                f.repo.hold_discovery.store(true, Ordering::SeqCst);
+                let (_, last, _) = case.build(&f, ParentClosePolicy::Terminate).await;
+                forget_runs_before(&f, &last).await;
+                let closing = if parent_closes { &f.source } else { &last };
+                terminal(&f, closing.run_key).await;
+                assert!(deliver_owed(&f, closing.run_key, kind).await);
+                if parent_closes {
+                    assert!(!state(&f.repo, last.run_key).await.is_open(), "{case:?}");
+                } else {
+                    let parent = state(&f.repo, f.source.run_key).await;
+                    assert!(parent.children.is_empty(), "{case:?}");
+                }
+            }
+        }
+    }));
+}
+
+/// Delete the runs of `last`'s workflow except for `last`.
+async fn forget_runs_before(f: &Fixture, last: &StartRequest) {
+    let mut gone = 0;
+    let runs = f.repo.list_runs_for_namespace(last.namespace_id);
+    for run in runs.await.unwrap() {
+        let closed = state(&f.repo, run).await;
+        if closed.workflow_id != last.workflow_id || run == last.run_key {
+            continue;
+        }
+        let request = tokeira_storage::DeleteRunRequest {
+            expected_seq: closed.transition_seq,
+            deleted_at: last.now,
+        };
+        f.repo
+            .delete_run_for_bundle(run, ShardId(0), request, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        f.repo.purge_run(run).await.unwrap();
+        assert_eq!(
+            f.repo.load_outbound_source(run).await.unwrap(),
+            LoadedRun::Absent
+        );
+        gone += 1;
+    }
+    assert_eq!(gone, 2);
+}
+
+/// Reset the parent to `asked`, a point before its child started, and end the child. The new
+/// parent finds the child by its workflow ID first or, if `early`, hears the result before
+/// that. Returns the first run that the parent's history names for the child.
+fn told_after_a_reset<'a>(
+    f: &'a Fixture,
+    last: &'a StartRequest,
+    asked: i64,
+    early: bool,
+) -> Step<'a, RunId> {
+    Box::pin(reset_and_tell(f, last, asked, early))
+}
+
+async fn reset_and_tell(f: &Fixture, last: &StartRequest, asked: i64, early: bool) -> RunId {
+    let runtime = driven_by_the_test(&f.repo);
+    let parent = reset_at(f, &runtime, &f.source, asked).await;
+    let before = state(&f.repo, parent.run_key).await;
+    let (id, child) = before.children.first_key_value().unwrap();
+    assert_eq!(child.child_run_id, None);
+    if !early {
+        let row = tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .remove(0);
+        drive(f, row).await.unwrap();
+        let found = state(&f.repo, parent.run_key).await;
+        assert!(found.children[id].child_run_id.is_some());
+    }
+    terminal(f, last.run_key).await;
+    assert!(deliver_owed(f, last.run_key, IntentKind::ChildResult).await);
+    let after = state(&f.repo, parent.run_key).await;
+    assert!(after.children.is_empty());
+    let history = f.repo.read_history(parent.run_key, 0, 100).await.unwrap();
+    let mut started = history.into_iter().filter_map(|event| match event.kind {
+        HistoryEventKind::ChildWorkflowExecutionStarted { child_run_id, .. } => Some(child_run_id),
+        _ => None,
+    });
+    let named = started.next().unwrap();
+    assert_eq!(started.next(), None);
+    named
+}
+
+/// A parent that is reset now records the run that began the child's chain, also where the
+/// child's own row names the run that 0.9.1 had reset it to.
+#[test]
+fn a_reset_parent_finds_a_child_that_the_release_before_reset() {
+    executor().block_on(Box::pin(async {
+        for case in [
+            ResetBefore::Nothing,
+            ResetBefore::NextRun,
+            ResetBefore::NextRunBefore,
+        ] {
+            for early in [false, true] {
+                let f = Fixture::new(95).await;
+                f.repo.hold_discovery.store(true, Ordering::SeqCst);
+                let (first, last, asked) = case.build(&f, ParentClosePolicy::Terminate).await;
+                let named = told_after_a_reset(&f, &last, asked, early).await;
+                assert_eq!(named, first, "{case:?}, early: {early}");
+            }
+        }
+    }));
+}
+
+/// A damaged first run holds up neither its chain's last run nor the parent. The parent takes
+/// the name from the last run's own row. Only a comparison that needs the row waits for it.
+#[test]
+fn a_damaged_first_run_holds_up_no_sound_parent() {
+    executor().block_on(Box::pin(async {
+        for case in [ResetBefore::NextRun, ResetBefore::NextRunBefore] {
+            for early in [false, true] {
+                let f = Fixture::new(97).await;
+                f.repo.hold_discovery.store(true, Ordering::SeqCst);
+                let (_, last, asked) = case.build(&f, ParentClosePolicy::Terminate).await;
+                let first = state(&f.repo, last.run_key).await.first_run();
+                let key = RunKey::derive(last.namespace_id, &last.workflow_id, first);
+                *f.repo.damaged.lock().unwrap() = Some(key);
+                let named = told_after_a_reset(&f, &last, asked, early).await;
+                assert_eq!(named, first, "{case:?}, early: {early}");
+            }
+        }
+
+        let f = Fixture::new(97).await;
+        f.repo.hold_discovery.store(true, Ordering::SeqCst);
+        let case = ResetBefore::NextRunBeforeAndNow;
+        let (_, last, _) = case.build(&f, ParentClosePolicy::Terminate).await;
+        let first = state(&f.repo, last.run_key).await.first_run();
+        let key = RunKey::derive(last.namespace_id, &last.workflow_id, first);
+        *f.repo.damaged.lock().unwrap() = Some(key);
+        terminal(&f, last.run_key).await;
+        let waits = try_owed(&f, last.run_key, IntentKind::ChildResult).await;
+        assert!(waits.unwrap().is_err());
+        *f.repo.damaged.lock().unwrap() = None;
+        assert!(deliver_owed(&f, last.run_key, IntentKind::ChildResult).await);
+        let parent = state(&f.repo, f.source.run_key).await;
+        assert!(parent.children.is_empty());
+    }));
 }
 
 async fn signal_and_finish(f: &Fixture, run: &StartRequest) -> i64 {
@@ -560,6 +1125,8 @@ async fn signal_and_finish(f: &Fixture, run: &StartRequest) -> i64 {
 }
 
 async fn terminal(f: &Fixture, run: RunKey) {
+    let mut request = RequestContext::unattributed(f.source.now);
+    request.request_id.0 = "terminate".into();
     applied(
         f.lane
             .submit(
@@ -570,7 +1137,7 @@ async fn terminal(f: &Fixture, run: RunKey) {
                     details: None,
                     identity: "test".into(),
                     links: Vec::new(),
-                    request: RequestContext::unattributed(f.source.now),
+                    request,
                     now: f.source.now,
                 }),
             )
@@ -582,7 +1149,7 @@ async fn terminal(f: &Fixture, run: RunKey) {
 async fn redirected_case(seed: u64, copied: bool, hops: usize, direct: bool) {
     let mut f = Fixture::new(seed).await;
     f.repo.hold_discovery.store(true, Ordering::SeqCst);
-    let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+    let runtime = driven_by_the_test(&f.repo);
     let parent = f
         .complete(
             &f.source,
@@ -651,6 +1218,7 @@ async fn redirected_case(seed: u64, copied: bool, hops: usize, direct: bool) {
             phase: DeliveryPhase::ChildResult,
             destination: next.run_key,
             destination_home: ShardId(0),
+            exact: false,
         };
         assert_eq!(
             f.publisher()
@@ -724,7 +1292,7 @@ async fn reset_parent_close_honours_only_the_actual_initiation_after_deletion() 
             drive(&f, starts[0].clone()).await.unwrap();
             let target = chosen(&f, &starts[0]).await;
             let fork = f.complete(&f.source, Vec::new()).await.last_event_id;
-            let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+            let runtime = driven_by_the_test(&f.repo);
             let next = reset_at(&f, &runtime, &f.source, fork).await;
             let reset = state(&f.repo, next.run_key).await;
             for op in tokeira_storage::derive_operations(&reset, ShardId(0)).unwrap() {
@@ -795,7 +1363,7 @@ async fn reservation_case(seed: u64, copied: bool, target: u8, own_gate: bool) {
     } else {
         4
     };
-    let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+    let runtime = driven_by_the_test(&f.repo);
     let next = reset_at(&f, &runtime, &f.source, fork).await;
     if !copied {
         f.complete(&next, vec![f.child_command(vec![1])]).await;
@@ -1469,9 +2037,6 @@ async fn close_copy_case(seed: u64, first: usize, second: usize, reverse: bool) 
             ..Default::default()
         });
         f.repo.hold_discovery.store(true, Ordering::SeqCst);
-        tokeira_storage::prepare_execution_placement(&f.repo.inner)
-            .await
-            .unwrap();
         close.next_state.closed_children_for_describe = projection.clone();
         applied(
             f.repo
@@ -1479,7 +2044,7 @@ async fn close_copy_case(seed: u64, first: usize, second: usize, reverse: bool) 
                 .await
                 .unwrap(),
         );
-        let runtime = TokeiraRuntime::new_with_config(f.repo.clone(), RuntimeConfig::default());
+        let runtime = driven_by_the_test(&f.repo);
         let successor = reset_at(&f, &runtime, &f.source, fork).await;
         let reset = state(&f.repo, successor.run_key).await;
         assert_eq!(reset.children, open.children);

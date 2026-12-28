@@ -48,17 +48,15 @@ Tokeira should have **three delivery tiers**.
 
 If a compatible poller is already waiting *at the moment a task is created*, the run transition can schedule and start that task in one logical flow. For a workflow task, that means appending `WorkflowTaskStarted` immediately and returning the token and history delta to the poller.
 
-This is the best possible path because it avoids durable backlog entirely.
+An inline start avoids a later search for a poller.
 
 ### Tier B: live-ready memory tier
 
-If no poller is waiting yet, the task should first live in a short-lived in-memory ready structure.
-
-This gives the system a chance to match a near-future poll without incurring a durable backlog insert followed by a delete moments later.
+An offer in memory can reach a poller that arrives a moment later. Losing the offer leaves the pending task available for discovery.
 
 ### Tier C: durable backlog
 
-Only if a task survives past the live-ready grace window, or the node is under pressure, or the shard is being unloaded, should it be materialized in `dispatch_backlog`.
+The queue home finds a waiting normal workflow task in `workflow_dispatch` and a due activity in `activity_dispatch`. These [derived rows](042-durable-actionable-state.md) let a new owner find work even when an offer never arrived. A move needs no flush to `dispatch_backlog`.
 
 ## Why this is safe
 
@@ -67,7 +65,7 @@ This is safe because the authoritative pending-task state lives with the run:
 - `workflow_hot.pending_wft`,
 - the activities in the run's state, with an `activity_dispatch` row for each one a worker can be offered.
 
-If the broker process dies before durable backlog is written, a sweeper reconstructs delivery candidates from authoritative state. That means live-ready is an optimization, not a correctness dependency.
+During a takeover the new owner checks derived rows against run state and recovers unstarted speculative tasks from the run. That shard waits for its recovery sweep, whose time grows with the work to check. Other shards keep answering.
 
 ## Reservation-based sync matching
 
@@ -92,7 +90,7 @@ Broker policy should be:
 3. live-ready,
 4. backlog.
 
-Sticky expiration should be a hint, not a permanent claim.
+The sticky preference should be a hint, not a permanent claim. It has no expiry of its own. The pending task has a schedule-to-start deadline, and a task that misses it times out and is scheduled again on the normal queue.
 
 ## Fairness belongs to backlog
 
@@ -162,6 +160,28 @@ Sensitive to:
 
 The same poll API exists for both, but the controller inputs are meaningfully different.
 
+## Nexus tasks between nodes
+
+Nexus workers poll the node that holds their queue. The node that needs the answer can be
+another one: the owner of the caller's run, or the node that an HTTP caller reached. That
+node sends the task to the queue's home and keeps the call open until a worker has
+answered or the time is over. If the queue moves or the home can't be reached, the same
+attempt goes on at the next home. An attempt without an answer counts once, at the node
+that waits.
+
+At most 100 starts and 100 cancellations are open at once for each caller namespace and
+endpoint on one node. Further operations wait without using up an attempt.
+
+| Metric | Labels | Counts |
+|---|---|---|
+| `tokeira_runtime_nexus_dispatch_calls_total` | `outcome` | Calls that took a task to another node: `answered`, `timed_out` (the call was open when the task's time ended), `moved` (the queue has left that node), `no_room`, `unsupported` (an earlier release), `unreachable` or `failed`. A task whose home can't be reached makes one call a second, or one in six seconds if the home's address doesn't answer. |
+| `tokeira_runtime_query_dispatch_calls_total` | `outcome` | Calls that took a workflow query to another node. Outcomes are `answered`, `cancelled`, `retry`, `drained`, `sticky_unavailable` and `failed`. A retry counts as another call. |
+| `tokeira_runtime_nexus_waits_for_place_total` | `method` | Deliveries put off because the endpoint had its full number of open calls: `StartOperation` or `CancelOperation`. An operation counts when it begins to wait. |
+| `tokeira_runtime_nexus_unsent_tasks_total` | `reason` | Tasks whose time ended while no node had them: `unreachable`, `no_room` or `unsupported`. `failed` means that the home answered with an error of its own. |
+
+A growing `outcome="unreachable"` points to a node that the others can't reach. Growing
+waits for a place point to an endpoint with too few workers.
+
 ## Long polls should stay out of storage
 
 Long polls are not durable facts. Therefore:
@@ -190,15 +210,14 @@ The key thing is that the broker works with **task references** and **reservatio
 
 The sweeper is what makes ephemeral-first delivery safe. After restart or shard failover, it scans authoritative state for:
 
-- pending WFTs,
-- dispatchable activity attempts,
-- expired sticky claims that should be general-delivery again.
+- pending WFTs, with the schedule-to-start deadline of a sticky one, so that it times out and goes to the normal queue if its worker is gone,
+- dispatchable activity attempts.
 
 It then republishes to live-ready or backlog. Because the broker never owned correctness, rebuild is straightforward.
 
 ## Review questions
 
-1. How long should the live-ready grace window be before durable backlog is written?
+1. How long should the broker keep an offer in memory before relying on discovery?
 2. Do we want separate broker instances for workflow and activity tasks internally, or one broker with distinct policies?
 3. Should sticky preference be modeled directly in `workflow_hot`, or partly in an auxiliary runtime cache?
 

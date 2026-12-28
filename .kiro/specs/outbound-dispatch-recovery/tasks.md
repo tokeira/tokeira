@@ -227,6 +227,9 @@ No separate specification PR is planned.
     - _Requirements: 2.5, 2.6, 2.7, 10.6._
 
 - [x] 13. Implement retention and checked legacy preparation
+  - Tasks 13.2 to 13.4 describe the releases from 0.7.0 to 0.9.1. Later ones don't have the
+    preparation, its command or its page, and check only that it is complete
+    (`online-upgrades`, tasks 9.1 and 9.2).
   - [x] 13.1 Extend bounded purge eligibility to preserve referenced intent payloads,
     preparation rows and destination dedupe evidence. Preserve logical deletion while
     delaying necessary physical reclamation; release pins after obligations settle.
@@ -290,7 +293,8 @@ No separate specification PR is planned.
     Nexus/reset/peer specifications; remove conflicting volatile-only ownership claims.
     Keep architecture 042's unrelated proposals explicitly proposed.
   - Document the checked cutover, legacy inspection/repair evidence, rollback limits,
-    reservation diagnostics and retained physical dependencies. Add module/public-item
+    reservation diagnostics and retained physical dependencies. (The page of the cutover
+    goes with the cutover, see task 13.) Add module/public-item
     and correctness-invariant comments with verified Temporal source citations.
   - Add and validate a Changie change record. Maintain a path-by-path completion ledger
     linking each operation to implementation, crash tests and functional evidence.

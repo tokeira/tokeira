@@ -158,8 +158,8 @@ impl NamespaceRepository for ReloadRepository {
     ) -> Result<StoredNamespace> {
         self.inner.replace_namespace(record, revision).await
     }
-    async fn delete_namespace(&self, id: NamespaceId) -> Result<bool> {
-        self.inner.delete_namespace(id).await
+    async fn delete_namespace(&self, record: &StoredNamespace) -> Result<bool> {
+        self.inner.delete_namespace(record).await
     }
     async fn list_namespaces(&self) -> Result<Vec<StoredNamespace>> {
         anyhow::ensure!(

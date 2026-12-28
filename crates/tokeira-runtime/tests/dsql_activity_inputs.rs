@@ -61,7 +61,6 @@ async fn dsql_runtime()
     .await?;
     let (_, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let runtime = TokeiraRuntime::new_with_nexus_and_shards(
         repo.clone(),
         2,
@@ -78,8 +77,7 @@ async fn dsql_runtime()
         false,
     );
     // The fixture is the sole writer while it runs. Complete ordinary recovery
-    // for every home before polls, without leaving durable leases that would
-    // prevent the next preparation-sensitive suite from starting.
+    // for every home before polls without leaving durable leases behind.
     for home in 0..SHARD_COUNT {
         runtime
             .recover_self_assigned_shard(ShardId(home), ShardEpoch::ZERO)

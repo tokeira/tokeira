@@ -510,10 +510,9 @@ async fn queue_home_delivery_live_read_baseline() -> Result<()> {
         .await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, 8)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
     let mut executed = 0;

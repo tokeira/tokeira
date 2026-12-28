@@ -783,7 +783,7 @@ async fn overlap_follows_a_continuation_and_leaves_a_reused_id_alone() {
     .finish()
     .await;
     let reused = latest().await;
-    assert_ne!(chain_root(&reused), original.run_id);
+    assert_ne!(reused.first_run(), original.run_id);
     assert!(reused.status.is_open());
     let closed = load_chain_latest_run(&f.runtime, original)
         .await
@@ -804,6 +804,31 @@ async fn a_waiting_start_wakes_on_the_last_run_without_a_tick() {
     continue_scheduled_run(&f.runtime, f.key.0, queue).await;
     assert_eq!(f.read().info.action_count, 1);
     f.close_and_expect_release(Duration::ZERO).await;
+}
+
+/// 0.9.1 recorded the chain's first run as the original run of each run that continues it.
+#[tokio::test(start_paused = true)]
+async fn a_schedule_knows_its_chain_by_the_rows_of_either_release() {
+    let f = Fixture::waiting().await;
+    let waiting = f.read();
+    let started = &waiting.info.running_workflows[0];
+    let mut run = load_chain_latest_run(&f.runtime, started)
+        .await
+        .unwrap()
+        .unwrap();
+    let (first, later) = (started.run_id, RunId::new());
+    for (run_id, named_first, original) in [
+        (first, Some(first), first),
+        (later, Some(first), later),
+        (later, Some(first), first),
+        (later, None, first),
+    ] {
+        run.run_id = run_id;
+        run.first_execution_run_id = named_first;
+        run.original_execution_run_id = Some(original);
+        assert_eq!(run.first_run(), first, "{named_first:?} {original:?}");
+    }
+    f.stop().await;
 }
 
 #[tokio::test(start_paused = true)]

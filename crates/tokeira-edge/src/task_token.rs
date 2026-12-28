@@ -90,6 +90,114 @@ mod tests {
 
     use super::*;
 
+    use base64::Engine as _;
+    use tokeira_proto::{conversions::common::failure_to_payload, failure::Failure};
+    use tokeira_runtime::{
+        CompletionContext, SYSTEM_CALLBACK_URL, completion_failure_body,
+        nexus::{NexusCompletionFailureBody, NexusCompletionToken},
+        nexus_completion_headers, nexus_content_type_header,
+    };
+    use tokeira_types::{Payload, WorkflowId};
+
+    fn check_keys(name: &str, value: &serde_json::Value) {
+        check_names(name, value.as_object().unwrap().keys().map(String::as_str));
+    }
+
+    fn check_names<'a>(name: &str, fields: impl Iterator<Item = &'a str>) {
+        let mut keys = fields.collect::<Vec<_>>();
+        keys.sort_unstable();
+        let row = format!("| `{name} {}` | ", keys.join(" "));
+        assert!(
+            include_str!("../../../.kiro/specs/online-upgrades/design.md")
+                .lines()
+                .filter_map(|line| line.strip_prefix(&row))
+                .any(|reading| !reading.trim_end_matches('|').trim().is_empty()),
+            "missing {row}"
+        );
+    }
+
+    #[test]
+    fn callback_fields_have_a_reading_by_the_previous_release() {
+        let token = NexusCompletionToken {
+            namespace_id: Some(NamespaceId::new()),
+            workflow_id: Some(WorkflowId("workflow".into())),
+            originator_run_key: RunKey::new(),
+            operation_id: "id".into(),
+            scheduled_event_id: 1,
+            request_id: "request".into(),
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "operation".into(),
+        };
+        let envelope: serde_json::Value = serde_json::from_str(&token.encode().unwrap()).unwrap();
+        check_keys("Callback", &envelope);
+        let inner = base64::engine::general_purpose::URL_SAFE
+            .decode(envelope["d"].as_str().unwrap())
+            .unwrap();
+        check_keys("Callback.d", &serde_json::from_slice(&inner).unwrap());
+        let failure = NexusCompletionFailureBody {
+            message: "failed".into(),
+            failure: Payload::new(vec![1]),
+        };
+        let body = serde_json::from_slice(&failure.encode()).unwrap();
+        check_keys("Failure", &body);
+        check_keys("Failure.failure", &body["failure"]);
+    }
+
+    #[test]
+    fn completion_formats_have_a_reading_by_the_previous_release() {
+        let payload = failure_to_payload(&Failure {
+            message: "outer".into(),
+            stack_trace: "trace".into(),
+            cause: Some(Box::new(Failure {
+                message: "inner".into(),
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let url = "https://example.org/nexus/callback";
+        for (address, unfinished, name) in [
+            (SYSTEM_CALLBACK_URL, true, "Failure"),
+            (url, true, "MixedFailure"),
+            (url, false, "NexusFailure"),
+            (SYSTEM_CALLBACK_URL, false, "NexusFailure"),
+        ] {
+            let bytes = completion_failure_body("failed", &payload, address, unfinished);
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            check_keys(name, &body);
+            if unfinished {
+                check_keys("Failure.failure", &body["failure"]);
+                assert_eq!(
+                    NexusCompletionFailureBody::decode(&bytes).unwrap().failure,
+                    payload
+                );
+            } else {
+                assert!(NexusCompletionFailureBody::decode(&bytes).is_err());
+            }
+            if name != "Failure" {
+                check_keys("NexusFailure.metadata", &body["metadata"]);
+                assert_eq!(body["cause"]["message"], "inner");
+                assert!(body["cause"].get("failure").is_none());
+            }
+        }
+        let time = Some(time::OffsetDateTime::UNIX_EPOCH);
+        let headers = nexus_completion_headers(
+            url,
+            "failed",
+            "callback",
+            "operation",
+            &nexus_content_type_header(Some("application/json")),
+            &CompletionContext {
+                header: &[("nexus-link".to_owned(), "link".to_owned())].into(),
+                links: &[],
+                start_time: time,
+                close_time: time,
+            },
+        )
+        .unwrap();
+        check_names("CompletionHeaders", headers.keys().map(|key| key.as_str()));
+    }
+
     fn token() -> WorkflowTaskToken {
         WorkflowTaskToken {
             run_key: RunKey::new(),
@@ -109,6 +217,7 @@ mod tests {
         let run_key = RunKey(uuid::Uuid::from_u128(2));
         let workflow = WorkflowTaskToken { run_key, ..token() };
         let bytes = encode_workflow(workflow.clone(), namespace_id, "wf", "run").expect("encode");
+        check_keys("WorkflowTask", &serde_json::from_slice(&bytes).unwrap());
         assert_eq!(
             String::from_utf8(bytes.clone()).expect("JSON"),
             "{\"namespace_id\":\"00000000-0000-0000-0000-000000000001\",\
@@ -129,6 +238,7 @@ mod tests {
             shard_epoch: ShardEpoch(3),
         };
         let bytes = encode(activity.clone(), namespace_id).expect("encode");
+        check_keys("ActivityTask", &serde_json::from_slice(&bytes).unwrap());
         assert_eq!(
             String::from_utf8(bytes.clone()).expect("JSON"),
             "{\"namespace_id\":\"00000000-0000-0000-0000-000000000001\",\

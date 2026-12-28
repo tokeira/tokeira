@@ -7,10 +7,11 @@
 //! (`internal/transport/http2_server.go:588-593` and `status/status.go:151-157`
 //! in google.golang.org/grpc v1.83.2).
 //!
-//! This layer must remain outermost. tonic builds its timer after calling
-//! the wrapped service and polls that service before its own timer. Building
-//! our timer in `call` makes it expire no later than tonic's, so this layer
-//! can return the deadline status before tonic returns `CANCELLED`.
+//! Outside this layer there may be only one that passes each call on at once, as
+//! the engine's layer for the date of an answer does. tonic builds its timer
+//! after calling the wrapped service and polls that service before its own
+//! timer. Building our timer in `call` makes it expire no later than tonic's, so
+//! this layer can return the deadline status before tonic returns `CANCELLED`.
 //!
 //! Only unary calls of the public Temporal API (`/temporal.api.…`) over gRPC are
 //! covered. Tokeira's node-to-node services keep tonic's answer, because their callers
@@ -99,8 +100,9 @@ pub(crate) fn is_public_grpc_call<B>(request: &Request<B>) -> bool {
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('+') || rest.starts_with(';'))
 }
 
-/// Adds [`CallDeadline`] to a server. It must be the first layer the server is given,
-/// so that it is the outermost: see the module documentation.
+/// Adds [`CallDeadline`] to a server. It must be the first layer the server is given
+/// that does more than pass a call on, so that no other time counts against the
+/// deadline: see the module documentation.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CallDeadlineLayer;
 

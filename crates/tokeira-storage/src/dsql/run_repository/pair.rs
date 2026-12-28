@@ -133,7 +133,12 @@ impl DsqlRunRepository {
             convert::i64_from_u64(closing.next_state.transition_seq.0, "transition_seq")?;
             convert::i64_from_u64(successor.next_state.transition_seq.0, "transition_seq")?;
             let mut permit = self.director.acquire(DbClass::Commit).await?;
-            let tx = permit.begin().await?;
+            // A refusal of the BEGIN is as much a conflict as one of the statements
+            // that `execute_pair` classifies.
+            let tx = match permit.begin().await {
+                Ok(tx) => tx,
+                Err(error) => return classify(Err(error)),
+            };
             Box::pin(execute_pair(SqlPair {
                 tx,
                 closing_state: closing.next_state.clone(),

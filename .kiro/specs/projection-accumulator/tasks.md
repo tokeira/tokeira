@@ -220,18 +220,22 @@ marked complete only after their commands pass; execution evidence is recorded b
 
 - [x] 9. Required property test: Property 6 — restart, legacy writers and pruning
   - Build a generated survival contract for eviction before/after seed persistence,
-    snapshot/restore, repository recreation and interleaved old/new writers.
-    Use the actual frozen pre-accumulator reader/writer path: ignore tag 3, merge
-    from the preceding image, and rewrite without tag 3 before a new-reader load.
-  - Cover ordinary version changes, inherited starts and reset materializations.
-    Verify seed-only loads, no-ops and failed commits leave durable readiness
-    unchanged. After a successful new commit, the returned state and restored
-    state must carry the same list.
-  - Once old writers are excluded and readiness is persisted, remove applied
-    images only in the test fixture and compare later images with a retained-log
-    control. Add negative controls for each missing prerequisite: an unseeded
-    run whose image is removed, and a ready run rewritten by a legacy writer
-    after image removal. These expose loss; they do not introduce a deleter.
+    snapshot/restore, repository recreation and commits by this release and by 0.9.1
+    in turn. 0.9.1 reads and writes the run through its own decoder and encoder.
+    After every write, whoever made it, the state has the list and the image is
+    complete.
+  - Cover ordinary version changes, inherited starts, reset materializations and
+    converted runs. Write a converted run's past with the frozen pre-accumulator
+    writer, then add what 0.9.1's conversion adds: the outbound part and one
+    transition, without an image. Verify that the first load seeds its list from the
+    image. Verify seed-only loads, no-ops and failed commits leave durable readiness
+    unchanged. After a successful commit, the returned state and restored state must
+    carry the same list.
+  - Once readiness is persisted, remove applied images only in the test fixture and
+    compare later images with a retained-log control. Let 0.9.1 write the pruned run
+    as well, and check that the list stays. Add a negative control: an unseeded run
+    whose image is removed starts with an empty list. It exposes loss; it does not
+    introduce a deleter.
   - Tag: `// Feature: projection-accumulator, Property 6: restart legacy writers and pruning`
   - _Requirements: 1.3, 2.14, 2.15, 2.20, 4.1, 4.2_
 
@@ -369,6 +373,11 @@ This graph describes implementation dependencies, not permission to delegate wor
   change repository or shared configuration. The fixture's later index-completion
   barrier was verified by rerunning the 100-case legacy-seeding contract on another
   fresh cluster. Production commit and load behavior was unchanged by that harness fix.
+- In that run the survival contract's other writer was a release before 0.6.0. With
+  0.9.1 in its place, and with converted runs, the in-memory contract has passed, a
+  hundred runs of it in a row. The contract on Aurora DSQL,
+  `dsql_projection_accumulator_mixed_writers_and_pruning`, has passed with them too.
+  It ran on a fresh cluster with the eight other accumulator contracts, which also passed.
 - The existing live suites also passed: shard leasing (4), embedded ownership (1),
   projection persistence (6), CHASM (3), and IAM connector (1). The standalone
   projection command explicitly enabled both `dsql-integration` and

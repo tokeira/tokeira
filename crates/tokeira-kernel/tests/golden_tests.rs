@@ -16,7 +16,7 @@ use tokeira_kernel::{
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
     OfferedBuild, OperationIncarnation, OperationKey, OperationKind, ParentClosePolicy,
     PauseActivityRequest, PauseInfo, PauseWorkflowRequest, PendingExternalCancel,
-    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask,
+    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Priority,
     PriorityPatch, Reject, ReplayContext, ResetActivityRequest, ResetRequest, RetryState,
     SearchAttributesPatch, SignalRequest, SignalWithStartRequest, StartDeploymentTransitionRequest,
     StartRequest, StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
@@ -5691,15 +5691,29 @@ fn terminate_and_cancel_compare_the_first_execution_run_id() {
     let repeat = cancel(&requested, &first).unwrap();
     assert!(repeat.history_events.is_empty());
 
-    // A run stored without the ID began its own chain.
-    let mut own = open;
-    own.first_execution_run_id = None;
-    let own_id = own.run_id.0.to_string();
-    assert!(terminate(&own, &own_id).is_ok());
-    assert_eq!(
-        terminate(&own, &first),
-        Err(Reject::FirstExecutionRunMismatch)
-    );
+    // 0.9.1 stored no first run for a child, which began its chain, nor for a
+    // run that it reset from one.
+    let own_id = open.run_id.0.to_string();
+    let base = RunId::new();
+    for (original, accepted, refused) in [
+        (None, own_id.clone(), first.clone()),
+        (Some(open.run_id), own_id.clone(), first),
+        (Some(base), base.0.to_string(), own_id),
+    ] {
+        let mut row = open.clone();
+        row.first_execution_run_id = None;
+        row.original_execution_run_id = original;
+        assert!(terminate(&row, &accepted).is_ok());
+        assert!(cancel(&row, &accepted).is_ok());
+        assert_eq!(
+            terminate(&row, &refused),
+            Err(Reject::FirstExecutionRunMismatch)
+        );
+        assert_eq!(
+            cancel(&row, &refused),
+            Err(Reject::FirstExecutionRunMismatch)
+        );
+    }
 }
 
 #[test]
@@ -11589,6 +11603,44 @@ fn update_execution_options_equal_value_is_an_explicit_noop() {
     assert_eq!(transition.next_state, before);
 }
 
+/// `proto.Equal`, with which v1.32.0 looks for a change, finds two weights that are not a
+/// number equal (service/history/api/updateworkflowoptions/api.go:158 @ v1.32.0).
+#[test]
+fn an_update_to_the_same_weight_that_is_no_number_changes_nothing() {
+    let mut state = make_open_state();
+    let priority = Priority {
+        priority_key: 2,
+        fairness_key: "tenant".into(),
+        fairness_weight: f32::NAN,
+    };
+    state.priority = Some(priority.clone());
+    let mut update = options_update(VersioningOverrideChange::Unchanged, None);
+    let Command::UpdateExecutionOptions(request) = &mut update else {
+        unreachable!("an options update")
+    };
+    request.priority = FieldChange::Set(PriorityPatch::from(priority.clone()));
+    let transition = kernel().apply(LoadedRun::Existing(state), update).unwrap();
+    assert!(transition.is_noop());
+
+    for other in [
+        Priority {
+            fairness_weight: 1.0,
+            ..priority.clone()
+        },
+        Priority {
+            fairness_key: "other".into(),
+            ..priority.clone()
+        },
+        Priority {
+            priority_key: 3,
+            ..priority.clone()
+        },
+    ] {
+        assert_ne!(priority, other);
+        assert_ne!(other, priority);
+    }
+}
+
 fn options_update(
     versioning_override: VersioningOverrideChange,
     priority_key: Option<i32>,
@@ -12301,7 +12353,14 @@ fn schedule_nexus_operation_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
-                command_annotations: Default::default(),
+                command_annotations: [(
+                    0,
+                    tokeira_kernel::CommandAnnotations {
+                        nexus_endpoint_id: "id".into(),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -12309,8 +12368,8 @@ fn schedule_nexus_operation_happy_path() {
 
     assert!(matches!(
         &transition.history_events[1].kind,
-        HistoryEventKind::NexusOperationScheduled { operation_id, endpoint, service, operation, .. }
-            if operation_id == "op-1" && endpoint == "endpoint" && service == "service" && operation == "method"
+        HistoryEventKind::NexusOperationScheduled { operation_id, endpoint, endpoint_id, service, operation, .. }
+            if operation_id == "op-1" && endpoint == "endpoint" && endpoint_id == "id" && service == "service" && operation == "method"
     ));
     let pending_nexus = transition
         .next_state

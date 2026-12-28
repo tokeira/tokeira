@@ -5,7 +5,7 @@
 //! token. Secondary projections can be derived later; correctness is fenced on
 //! this single row.
 
-use crate::dsql::in_operation;
+use crate::dsql::{in_operation, run_repository::repeat_read};
 use std::sync::Arc;
 
 use anyhow::Result;
@@ -18,7 +18,7 @@ use crate::{
     StoredWorkerDeployment, WorkerDeploymentRepository,
 };
 
-use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlRunRepository, codec};
+use super::{DsqlConnectionAcquirer, DsqlConnectionDirector, codec, run_repository::conflict_of};
 
 /// Production Worker Deployment registry backed by Aurora DSQL.
 #[derive(Debug)]
@@ -82,16 +82,17 @@ impl WorkerDeploymentRepository for DsqlWorkerDeploymentRepository {
         in_operation(
             tracing::debug_span!("dsql.worker_deployment.load_deployment"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                let row = sqlx::query(
-                    "SELECT record_data
+                let row = repeat_read!(self.director, |permit| {
+                    Ok(sqlx::query(
+                        "SELECT record_data
                  FROM worker_deployments
                  WHERE namespace_id = $1 AND deployment_name = $2",
-                )
-                .bind(key.namespace_id.0)
-                .bind(&key.deployment_name.0)
-                .fetch_optional(permit.connection()?)
-                .await?;
+                    )
+                    .bind(key.namespace_id.0)
+                    .bind(&key.deployment_name.0)
+                    .fetch_optional(permit.connection()?)
+                    .await?)
+                })?;
 
                 row.map(|row| {
                     codec::decode_worker_deployment(
@@ -112,81 +113,79 @@ impl WorkerDeploymentRepository for DsqlWorkerDeploymentRepository {
         in_operation(
             tracing::debug_span!("dsql.worker_deployment.put_deployment"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.begin().await?;
-                let row = sqlx::query(
-                    "SELECT conflict_token
+                // Aurora DSQL can refuse any statement of a transaction with SQLSTATE
+                // 40001. The registry's load -> validate -> CAS loop already knows how
+                // to reload and retry `Conflict`, so normalize it here (matching
+                // `run_repository::commit` and `leases`).
+                let result = async {
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    let mut tx = permit.begin().await?;
+                    let row = sqlx::query(
+                        "SELECT conflict_token, record_data
                  FROM worker_deployments
                  WHERE namespace_id = $1 AND deployment_name = $2",
-                )
-                .bind(record.namespace_id.0)
-                .bind(&record.name.0)
-                .fetch_optional(&mut *tx)
-                .await?;
+                    )
+                    .bind(record.namespace_id.0)
+                    .bind(&record.name.0)
+                    .fetch_optional(&mut *tx)
+                    .await?;
 
-                let current_token = row
-                    .map(|row| row.try_get::<Vec<u8>, _>("conflict_token"))
-                    .transpose()?
-                    .map(Self::token_from_bytes)
-                    .transpose()?;
+                    let current_token = row
+                        .as_ref()
+                        .map(|row| row.try_get::<Vec<u8>, _>("conflict_token"))
+                        .transpose()?
+                        .map(Self::token_from_bytes)
+                        .transpose()?;
 
-                match (current_token, expected) {
-                    (Some(_), None) => {
-                        tx.rollback().await?;
-                        Ok(DeploymentCasResult::AlreadyExists)
-                    }
-                    (None, Some(_)) => {
-                        tx.rollback().await?;
-                        Ok(DeploymentCasResult::NotFound)
-                    }
-                    (Some(current), Some(expected)) if current != expected => {
-                        tx.rollback().await?;
-                        Ok(DeploymentCasResult::Conflict)
-                    }
-                    _ => {
-                        let token = Self::advance_token_generation(
-                            &mut tx,
-                            record.namespace_id,
-                            &record.name.0,
-                        )
-                        .await?;
-                        record.conflict_token = token;
-                        let record_data = codec::encode_worker_deployment(&record)?;
-                        let write = sqlx::query(
-                            "INSERT INTO worker_deployments
+                    match (current_token, expected) {
+                        (Some(_), None) => {
+                            tx.rollback().await?;
+                            Ok(DeploymentCasResult::AlreadyExists)
+                        }
+                        (None, Some(_)) => {
+                            tx.rollback().await?;
+                            Ok(DeploymentCasResult::NotFound)
+                        }
+                        (Some(current), Some(expected)) if current != expected => {
+                            tx.rollback().await?;
+                            Ok(DeploymentCasResult::Conflict)
+                        }
+                        _ => {
+                            // Even a direct repository caller with a matching generation
+                            // must be able to read the row it is about to replace.
+                            if let Some(row) = row {
+                                codec::decode_worker_deployment(row.try_get("record_data")?)?;
+                            }
+                            let token = Self::advance_token_generation(
+                                &mut tx,
+                                record.namespace_id,
+                                &record.name.0,
+                            )
+                            .await?;
+                            record.conflict_token = token;
+                            let record_data = codec::encode_worker_deployment(&record)?;
+                            sqlx::query(
+                                "INSERT INTO worker_deployments
                          (namespace_id, deployment_name, conflict_token, record_data, updated_at)
                          VALUES ($1, $2, $3, $4, now())
                          ON CONFLICT (namespace_id, deployment_name) DO UPDATE SET
                              conflict_token = EXCLUDED.conflict_token,
                              record_data = EXCLUDED.record_data,
                              updated_at = EXCLUDED.updated_at",
-                        )
-                        .bind(record.namespace_id.0)
-                        .bind(&record.name.0)
-                        .bind(token.0.as_slice())
-                        .bind(record_data)
-                        .execute(&mut *tx)
-                        .await;
-                        // Aurora DSQL may reject a concurrent writer at write or commit with
-                        // SQLSTATE 40001. The registry's load -> validate -> CAS loop already
-                        // knows how to reload and retry `Conflict`, so normalize it here
-                        // (matching `run_repository::commit` and `leases`).
-                        if let Err(err) = write {
-                            if DsqlRunRepository::is_serialization_failure(&err) {
-                                tx.rollback().await?;
-                                return Ok(DeploymentCasResult::Conflict);
-                            }
-                            return Err(err.into());
-                        }
-                        match tx.commit().await {
-                            Ok(()) => Ok(DeploymentCasResult::Applied { token }),
-                            Err(err) if DsqlRunRepository::is_serialization_failure(&err) => {
-                                Ok(DeploymentCasResult::Conflict)
-                            }
-                            Err(err) => Err(err.into()),
+                            )
+                            .bind(record.namespace_id.0)
+                            .bind(&record.name.0)
+                            .bind(token.0.as_slice())
+                            .bind(record_data)
+                            .execute(&mut *tx)
+                            .await?;
+                            tx.commit().await?;
+                            Ok(DeploymentCasResult::Applied { token })
                         }
                     }
                 }
+                .await;
+                conflict_of(result, |_| DeploymentCasResult::Conflict)
             },
         )
         .await
@@ -200,56 +199,51 @@ impl WorkerDeploymentRepository for DsqlWorkerDeploymentRepository {
         in_operation(
             tracing::debug_span!("dsql.worker_deployment.delete_deployment"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.begin().await?;
-                let row = sqlx::query(
-                    "SELECT conflict_token
+                let result = async {
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    let mut tx = permit.begin().await?;
+                    let row = sqlx::query(
+                        "SELECT conflict_token, record_data
                  FROM worker_deployments
                  WHERE namespace_id = $1 AND deployment_name = $2",
-                )
-                .bind(key.namespace_id.0)
-                .bind(&key.deployment_name.0)
-                .fetch_optional(&mut *tx)
-                .await?;
+                    )
+                    .bind(key.namespace_id.0)
+                    .bind(&key.deployment_name.0)
+                    .fetch_optional(&mut *tx)
+                    .await?;
 
-                let Some(row) = row else {
-                    tx.rollback().await?;
-                    return Ok(DeploymentCasResult::NotFound);
-                };
-                let current = Self::token_from_bytes(row.try_get::<Vec<u8>, _>("conflict_token")?)?;
-                if current != expected {
-                    tx.rollback().await?;
-                    return Ok(DeploymentCasResult::Conflict);
-                }
-
-                let token = Self::advance_token_generation(
-                    &mut tx,
-                    key.namespace_id,
-                    &key.deployment_name.0,
-                )
-                .await?;
-                let write = sqlx::query(
-                    "DELETE FROM worker_deployments
-                 WHERE namespace_id = $1 AND deployment_name = $2",
-                )
-                .bind(key.namespace_id.0)
-                .bind(&key.deployment_name.0)
-                .execute(&mut *tx)
-                .await;
-                if let Err(err) = write {
-                    if DsqlRunRepository::is_serialization_failure(&err) {
+                    let Some(row) = row else {
+                        tx.rollback().await?;
+                        return Ok(DeploymentCasResult::NotFound);
+                    };
+                    let current =
+                        Self::token_from_bytes(row.try_get::<Vec<u8>, _>("conflict_token")?)?;
+                    if current != expected {
                         tx.rollback().await?;
                         return Ok(DeploymentCasResult::Conflict);
                     }
-                    return Err(err.into());
+
+                    // Deletion must honor the same format check as replacement.
+                    codec::decode_worker_deployment(row.try_get("record_data")?)?;
+                    let token = Self::advance_token_generation(
+                        &mut tx,
+                        key.namespace_id,
+                        &key.deployment_name.0,
+                    )
+                    .await?;
+                    sqlx::query(
+                        "DELETE FROM worker_deployments
+                 WHERE namespace_id = $1 AND deployment_name = $2",
+                    )
+                    .bind(key.namespace_id.0)
+                    .bind(&key.deployment_name.0)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    Ok(DeploymentCasResult::Applied { token })
                 }
-                match tx.commit().await {
-                    Ok(()) => Ok(DeploymentCasResult::Applied { token }),
-                    Err(err) if DsqlRunRepository::is_serialization_failure(&err) => {
-                        Ok(DeploymentCasResult::Conflict)
-                    }
-                    Err(err) => Err(err.into()),
-                }
+                .await;
+                conflict_of(result, |_| DeploymentCasResult::Conflict)
             },
         )
         .await
@@ -260,20 +254,21 @@ impl WorkerDeploymentRepository for DsqlWorkerDeploymentRepository {
             tracing::debug_span!("dsql.worker_deployment.count_deployments"),
             async move {
                 let limit = i64::try_from(limit)?;
-                let mut permit = self.director.acquire(DbClass::Read).await?;
                 // Bound the input to COUNT so an overfull namespace still costs
                 // at most the admission limit in matching primary keys. Polls
                 // must never fetch the other deployments' record_data here.
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM (
+                let count: i64 = repeat_read!(self.director, |permit| {
+                    Ok(sqlx::query_scalar(
+                        "SELECT COUNT(*) FROM (
                         SELECT 1 FROM worker_deployments
                         WHERE namespace_id = $1 LIMIT $2
                      ) AS deployments",
-                )
-                .bind(namespace_id.0)
-                .bind(limit)
-                .fetch_one(permit.connection()?)
-                .await?;
+                    )
+                    .bind(namespace_id.0)
+                    .bind(limit)
+                    .fetch_one(permit.connection()?)
+                    .await?)
+                })?;
                 Ok(usize::try_from(count)?)
             },
         )
@@ -292,40 +287,36 @@ impl WorkerDeploymentRepository for DsqlWorkerDeploymentRepository {
                 if limit == 0 {
                     return Ok(Vec::new());
                 }
-                let mut permit = self.director.acquire(DbClass::Read).await?;
                 let limit = i64::try_from(limit).map_err(|_| {
                     anyhow::anyhow!("worker deployment list limit {limit} exceeds i64 range")
                 })?;
-                let rows = if let Some(after) = after {
-                    sqlx::query(
-                        "SELECT record_data
+                let rows = repeat_read!(self.director, |permit| {
+                    let query = if let Some(after) = after {
+                        sqlx::query(
+                            "SELECT record_data
                      FROM worker_deployments
                      WHERE namespace_id = $1 AND deployment_name > $2
                      ORDER BY deployment_name ASC
                      LIMIT $3",
-                    )
-                    .bind(namespace_id.0)
-                    .bind(&after.0)
-                    .bind(limit)
-                    .fetch_all(permit.connection()?)
-                    .await?
-                } else {
-                    sqlx::query(
-                        "SELECT record_data
+                        )
+                        .bind(namespace_id.0)
+                        .bind(&after.0)
+                    } else {
+                        sqlx::query(
+                            "SELECT record_data
                      FROM worker_deployments
                      WHERE namespace_id = $1
                      ORDER BY deployment_name ASC
                      LIMIT $2",
-                    )
-                    .bind(namespace_id.0)
-                    .bind(limit)
-                    .fetch_all(permit.connection()?)
-                    .await?
-                };
+                        )
+                        .bind(namespace_id.0)
+                    };
+                    Ok(query.bind(limit).fetch_all(permit.connection()?).await?)
+                })?;
 
                 rows.into_iter()
                     .map(|row| {
-                        codec::decode_worker_deployment(
+                        codec::decode_listed_worker_deployment(
                             row.try_get::<Vec<u8>, _>("record_data")?.as_slice(),
                         )
                     })
@@ -342,20 +333,21 @@ impl WorkerDeploymentRepository for DsqlWorkerDeploymentRepository {
         in_operation(
             tracing::debug_span!("dsql.worker_deployment.list_all_for_namespace"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                let rows = sqlx::query(
-                    "SELECT record_data
+                let rows = repeat_read!(self.director, |permit| {
+                    Ok(sqlx::query(
+                        "SELECT record_data
                  FROM worker_deployments
                  WHERE namespace_id = $1
                  ORDER BY deployment_name ASC",
-                )
-                .bind(namespace_id.0)
-                .fetch_all(permit.connection()?)
-                .await?;
+                    )
+                    .bind(namespace_id.0)
+                    .fetch_all(permit.connection()?)
+                    .await?)
+                })?;
 
                 rows.into_iter()
                     .map(|row| {
-                        codec::decode_worker_deployment(
+                        codec::decode_listed_worker_deployment(
                             row.try_get::<Vec<u8>, _>("record_data")?.as_slice(),
                         )
                     })
@@ -377,6 +369,7 @@ mod tests {
         ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, StoredRoutingConfig,
         StoredWorkerDeployment, WorkerDeploymentRepository,
         dsql::{DsqlPoolConfig, DsqlStore, ReservoirConfig, codec},
+        previous_release as then,
     };
 
     fn fixed_now() -> OffsetDateTime {
@@ -597,7 +590,22 @@ mod tests {
         assert!(error.to_string().contains("orders"));
         let mut future = legacy.clone();
         future.extend([u8::MAX, 0xff]);
-        assert_eq!(codec::decode_worker_deployment(&future).unwrap(), old_view);
+        assert_eq!(
+            codec::decode_listed_worker_deployment(&future).unwrap(),
+            old_view
+        );
+        assert!(codec::decode_listed_worker_deployment(&bytes[..bytes.len() - 1]).is_err());
+        let error = codec::decode_worker_deployment(&future).unwrap_err();
+        assert_eq!(
+            codec::UnknownStoredForm::in_chain(&error).unwrap().found,
+            255
+        );
+        assert!(
+            codec::UnknownStoredForm::in_chain(
+                &codec::decode_worker_deployment(&bytes[..bytes.len() - 1]).unwrap_err()
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -794,6 +802,99 @@ mod tests {
             Vec::<StoredWorkerDeployment>::new()
         );
 
+        store.shutdown().await?;
+        Ok(())
+    }
+
+    /// The bytes in the row, not this release's reading of them: a deployment
+    /// without a suffix is what 0.9.1 would write, and one with a suffix starts
+    /// with that and gives 0.9.1 the same answers.
+    #[tokio::test]
+    async fn dsql_worker_deployment_bytes_are_those_of_0_9_1_and_a_suffix() -> anyhow::Result<()> {
+        let Some(store) = dsql_store_from_env().await? else {
+            return Ok(());
+        };
+        let pool = sqlx::PgPool::connect(&std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL")?).await?;
+        let repository = store.worker_deployment_repository();
+        let namespace_id = NamespaceId::new();
+        let key = deployment_key(namespace_id, "orders");
+        let queue = crate::VersionTaskQueue {
+            name: "shipping".into(),
+            task_queue_type: crate::DeploymentTaskQueueType::Activity,
+        };
+        let mut version = member("C");
+        version.polled_task_queues.insert(queue.clone());
+        let mut record = sample_deployment(namespace_id, "orders");
+        record.versions.insert(version.build_id.clone(), version);
+        let mut expected = None;
+        for suffix in [false, true] {
+            if suffix {
+                record
+                    .queue_routing
+                    .insert(queue.clone(), crate::StoredQueueRouting::default());
+                record.public_conflict_token = Some(record.conflict_token);
+            }
+            let written = repository.put_deployment(record.clone(), expected).await?;
+            let DeploymentCasResult::Applied { token } = written else {
+                panic!("nobody else writes this deployment, got {written:?}");
+            };
+            record.conflict_token = token;
+            expected = Some(token);
+            let bytes: Vec<u8> = sqlx::query_scalar(
+                "SELECT record_data FROM worker_deployments
+                 WHERE namespace_id = $1 AND deployment_name = $2",
+            )
+            .bind(namespace_id.0)
+            .bind(&key.deployment_name.0)
+            .fetch_one(&pool)
+            .await?;
+            let theirs = then::decode_worker_deployment(&bytes)?;
+            assert_eq!(theirs.conflict_token.generation(), token.generation());
+            let prefix = then::encode_worker_deployment(&theirs)?;
+            assert!(bytes.starts_with(&prefix));
+            assert_eq!(bytes.len() > prefix.len(), suffix);
+            assert_eq!(
+                repository.load_deployment(&key).await?.as_ref(),
+                Some(&record)
+            );
+        }
+
+        let mut future = codec::encode(&record)?;
+        future.extend([255, 1, 2]);
+        sqlx::query("UPDATE worker_deployments SET record_data = $3 WHERE namespace_id = $1 AND deployment_name = $2")
+            .bind(namespace_id.0).bind(&key.deployment_name.0).bind(&future).execute(&pool).await?;
+        repository
+            .put_deployment(sample_deployment(namespace_id, "billing"), None)
+            .await?;
+        for listed in [
+            repository.list_deployments(namespace_id, None, 2).await?,
+            repository.list_all_for_namespace(namespace_id).await?,
+        ] {
+            assert_eq!(listed.len(), 2);
+            assert_eq!(listed[0].name.0, "billing");
+            assert_eq!(listed[1], codec::decode_listed_worker_deployment(&future)?);
+        }
+        for error in [
+            repository.load_deployment(&key).await.unwrap_err(),
+            repository
+                .put_deployment(record.clone(), expected)
+                .await
+                .unwrap_err(),
+            repository
+                .delete_deployment(&key, record.conflict_token)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                codec::UnknownStoredForm::in_chain(&error).is_some(),
+                "{error:?}"
+            );
+        }
+        let after: Vec<u8> = sqlx::query_scalar(
+            "SELECT record_data FROM worker_deployments WHERE namespace_id = $1 AND deployment_name = $2"
+        ).bind(namespace_id.0).bind(&key.deployment_name.0).fetch_one(&pool).await?;
+        assert_eq!(after, future);
+        pool.close().await;
         store.shutdown().await?;
         Ok(())
     }

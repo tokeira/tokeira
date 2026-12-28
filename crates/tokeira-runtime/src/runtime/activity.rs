@@ -50,6 +50,7 @@ use tokeira_kernel::{
     ActivityStartMode, ActivityStartRequest, VersionTarget, limits::RunLimitExceeded,
 };
 use tokeira_observability::OutcomeLabel;
+use tokeira_storage::ConflictsExhausted;
 use tokeira_types::{WorkerTaskClass, WorkerTaskOrigin};
 use tracing::Instrument as _;
 
@@ -641,6 +642,14 @@ where
 
     /// Wait for one offer. `demand` is the poll's standing request to discovery:
     /// it moves to the queue's present home here, and ends when the caller drops it.
+    ///
+    /// The queue's home can leave this node after the edge has sent the poll here. A
+    /// poll that hasn't waited yet then gets [`crate::NotShardOwner`], and its worker
+    /// comes back. In v1.32.0 no poll meets a queue without a home, because each
+    /// matching node loads the queue that it is asked for, whoever owns it
+    /// (`service/matching/matching_engine.go:411-414 @ v1.32.0`). One that has waited
+    /// ends empty, as v1.32.0 ends the polls of a queue that it unloads
+    /// (`service/matching/pri_matcher.go:633-645 @ v1.32.0`).
     async fn poll_activity_task_offer_until_woken(
         &self,
         demand: &mut Option<ActivityPollDemand>,
@@ -650,16 +659,24 @@ where
         wake: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Option<ActivityTaskOffer>> {
         self.ready().await?;
-        let home =
-            crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), &queue)
-                .ok_or_else(|| anyhow::anyhow!("activity queue home is not active"))?;
-        // The new registration counts before the old one is released, so to
-        // discovery this is one poll that never went away.
-        *demand = Some(self.activity_discovery.register_poll(
-            queue.clone(),
-            home,
-            tokio::time::Instant::now(),
-        )?);
+        let homes = self.discovery.1.as_ref();
+        let registered = match crate::discovery::QueueHomeProvider::local_home(homes, &queue) {
+            Some(home) => self.activity_discovery.register_poll(
+                queue.clone(),
+                home,
+                tokio::time::Instant::now(),
+            ),
+            None => Err(homes.not_home(&queue).into()),
+        };
+        match registered {
+            // The new registration counts before the old one is released, so to
+            // discovery this is one poll that never went away.
+            Ok(registered) => *demand = Some(registered),
+            Err(error) if demand.is_some() && error.is::<crate::NotShardOwner>() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
         // A wake ends the wait because other work became pollable, not because
         // the poll timed out, so it records neither outcome.
         let mut woken = false;
@@ -1130,6 +1147,7 @@ where
         identity: Option<WorkerIdentity>,
     ) -> Result<ActivityHeartbeatOutcome> {
         self.ready().await?;
+        self.refuse_run_elsewhere(token.run_key).await?;
         let mut attempts = 0u32;
         loop {
             // Identity failures are the typed [`ActivityTaskNotFound`] —
@@ -1283,7 +1301,10 @@ where
                 }
                 CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                     if attempts >= self.config.max_occ_retries {
-                        return Err(anyhow!("activity heartbeat OCC exhausted"));
+                        return Err(ConflictsExhausted {
+                            write: "activity heartbeat",
+                        }
+                        .into());
                     }
                     attempts += 1;
                 }
@@ -1297,8 +1318,8 @@ where
     /// Used by RecordActivityTaskHeartbeatById / RespondActivityTask*ById,
     /// where the caller addresses the activity by `(run_key, activity_id)`
     /// instead of presenting a token. Stamps the token with the *live* shard
-    /// epoch, as one handed out at poll time is. Fails with
-    /// [`ActivityTokenResolutionError::NotOwner`] while another node holds the
+    /// epoch, as one handed out at poll time is. Fails with [`NotShardOwner`] in
+    /// [`ActivityTokenResolutionError::Runtime`] while another node holds the
     /// run's home, whatever the state of the activity, since only the owner
     /// answers for it. Fails with
     /// [`ActivityTokenResolutionError::RunClosed`] if the
@@ -1311,21 +1332,11 @@ where
         run_key: RunKey,
         activity_id: &str,
     ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
-        let loaded = self
-            .repo
-            .load_run(run_key)
-            .await
-            .map_err(ActivityTokenResolutionError::Runtime)?;
-        let LoadedRun::Existing(state) = loaded else {
+        self.refuse_run_elsewhere(run_key).await?;
+        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
             return Err(ActivityTokenResolutionError::RunNotFound { run_key });
         };
-        let shard_epoch =
-            self.shard_epoch_for_completion(&state)
-                .await
-                .map_err(|error| match error.downcast::<NotShardOwner>() {
-                    Ok(not_owner) => ActivityTokenResolutionError::NotOwner(not_owner),
-                    Err(error) => ActivityTokenResolutionError::Runtime(error),
-                })?;
+        let shard_epoch = self.shard_epoch_for_completion(&state).await?;
         // Every by-id verb checks that the run is running before it resolves
         // the activity id, so a closed run answers `ErrWorkflowCompleted` even
         // when its activity is gone or never started
@@ -1753,7 +1764,10 @@ where
                 }
                 CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                     if attempts >= self.config.max_occ_retries {
-                        return Err(anyhow!("by-id force start OCC exhausted"));
+                        return Err(ConflictsExhausted {
+                            write: "by-id force start",
+                        }
+                        .into());
                     }
                     attempts += 1;
                 }
@@ -1884,7 +1898,8 @@ where
     ///
     /// Returns `Ok(false)` when the kernel rejects the resolution as stale or
     /// otherwise already-applied. That lets the edge treat duplicate worker
-    /// completions as idempotent success.
+    /// completions as idempotent success. A [`NotShardOwner`] means that nothing is
+    /// written and the run's owner has yet to judge it.
     pub async fn resolve_nexus_operation(
         &self,
         run_key: RunKey,
@@ -1950,8 +1965,24 @@ where
                 result = self.submit_for_owned_shard(current, command).await;
             }
         }
+        Self::nexus_answer_recorded(result)
+    }
+
+    /// What the sender of a Nexus answer hears once it has been through the lane of
+    /// its run: whether the run took it, or why the sender has to send it again.
+    fn nexus_answer_recorded(result: Result<CommitResult>) -> Result<bool> {
         match result {
-            Ok(_) => Ok(true),
+            Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => Ok(true),
+            // The lane tries again after a conflict, and refuses an answer whose
+            // shard has left as [`NotShardOwner`]. A conflict here still means that
+            // nothing is written, and a sender that heard of success would never
+            // send the answer again.
+            Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. }) => {
+                Err(ConflictsExhausted {
+                    write: "Nexus answer",
+                }
+                .into())
+            }
             Err(error)
                 if error
                     .downcast_ref::<crate::lane::KernelRejected>()
@@ -1966,6 +1997,7 @@ where
     /// Record one worker-delivered Nexus cancellation attempt without resolving
     /// the parent operation. The kernel fences both the scheduled operation and
     /// cancel-request event; stale duplicate worker responses are idempotent success.
+    /// A [`NotShardOwner`] means that nothing is written.
     pub async fn record_nexus_cancellation_attempt(
         &self,
         run_key: RunKey,
@@ -1975,7 +2007,7 @@ where
         expected_attempt: u32,
         outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
     ) -> Result<bool> {
-        match self
+        let result = self
             .submit_for_owned_shard(
                 run_key,
                 Command::NexusCancellationAttempted(
@@ -1989,18 +2021,8 @@ where
                     },
                 ),
             )
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(error)
-                if error
-                    .downcast_ref::<crate::lane::KernelRejected>()
-                    .is_some() =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
+            .await;
+        Self::nexus_answer_recorded(result)
     }
 
     /// Atomically transition a polled activity task into the Started state,
@@ -2530,6 +2552,7 @@ where
         token: &ActivityTaskToken,
     ) -> Result<(tokeira_kernel::ActivityState, ShardId)> {
         self.ready().await?;
+        self.refuse_run_elsewhere(token.run_key).await?;
         let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
             return Err(ActivityTaskNotFound {
                 reason: "run not found for activity token",
@@ -2957,6 +2980,7 @@ where
         }
         crate::outbound::driver::Attempt {
             nexus_retry: None,
+            place: None,
             acquisition: acquisition.clone(),
             fence: fence.clone(),
         }
@@ -2998,7 +3022,10 @@ where
             }
             CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                 if attempts >= deps.max_occ_retries {
-                    return Err(anyhow!("activity retry OCC exhausted"));
+                    return Err(ConflictsExhausted {
+                        write: "activity retry",
+                    }
+                    .into());
                 }
                 attempts += 1;
             }
@@ -3274,7 +3301,10 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
             }
             CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                 if attempts >= deps.max_occ_retries {
-                    return Err(anyhow!("workflow-rule retry-timer pause OCC exhausted"));
+                    return Err(ConflictsExhausted {
+                        write: "workflow-rule retry-timer pause",
+                    }
+                    .into());
                 }
                 attempts += 1;
             }
@@ -7074,6 +7104,89 @@ pub(crate) mod tests {
         repo.commit_transition(token.run_key, transition, WriteFence::Unfenced)
             .await
             .expect("request the cancellation");
+    }
+
+    /// The edge asks the caller to send a request again only when it can tell
+    /// that conflicts alone stopped the write.
+    #[tokio::test]
+    async fn a_write_that_loses_every_try_says_that_conflicts_stopped_it() {
+        for call in ["signal", "heartbeat", "retry", "start by ID", "rule"] {
+            let repo = Arc::new(InMemoryStore::default());
+            let runtime = quiet_runtime(repo.clone());
+            let error = if call == "rule" {
+                let (state, _queue, task) = seed_scheduled_activity(&runtime, &repo).await;
+                let rule = pause_rule("pause", "Attempts >= 1");
+                repo.create_workflow_rule(state.namespace_id, rule, 10)
+                    .await
+                    .unwrap();
+                repo.inject_conflict(state.run_key, usize::MAX).await;
+                runtime.ready().await.unwrap();
+                let bundle = tokeira_types::ShardId(0);
+                evaluate_activity_eligibility(
+                    &runtime.activity_retry_deps(),
+                    &task,
+                    OffsetDateTime::now_utc(),
+                    &crate::outbound::driver::Attempt::capture(&runtime.shard_owner, bundle)
+                        .unwrap(),
+                    crate::activity_delivery::ActivityDeliverySource::Eligibility,
+                )
+                .await
+                .expect_err(call)
+            } else if call == "start by ID" {
+                let (state, _queue, task) = seed_scheduled_activity(&runtime, &repo).await;
+                repo.inject_conflict(state.run_key, usize::MAX).await;
+                runtime
+                    .force_start_activity_for_completion(
+                        state.run_key,
+                        &task.activity_id,
+                        WorkerIdentity("by-id".into()),
+                        response_request(call),
+                    )
+                    .await
+                    .expect_err(call)
+            } else {
+                let (_state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
+                repo.inject_conflict(token.run_key, usize::MAX).await;
+                match call {
+                    "signal" => runtime
+                        .submit_for_owned_shard(
+                            token.run_key,
+                            Command::Signal(tokeira_kernel::SignalRequest {
+                                signal_name: call.into(),
+                                input: Payloads::default(),
+                                header: None,
+                                links: Vec::new(),
+                                request: response_request(call),
+                                now: OffsetDateTime::now_utc(),
+                            }),
+                        )
+                        .await
+                        .map(drop)
+                        .expect_err(call),
+                    "heartbeat" => runtime
+                        .record_activity_heartbeat(token, Some(payloads(b"progress")), None)
+                        .await
+                        .map(drop)
+                        .expect_err(call),
+                    _ => runtime
+                        .fail_activity_task(
+                            token,
+                            payload(b"retryable"),
+                            crate::retry::ActivityFailure::Other,
+                            None,
+                            None,
+                            response_request(call),
+                        )
+                        .await
+                        .map(drop)
+                        .expect_err(call),
+                }
+            };
+            assert!(
+                ConflictsExhausted::in_chain(&error),
+                "{call}: {error:?} is told apart from a fault"
+            );
+        }
     }
 
     fn count_starts(kinds: &[HistoryEventKind]) -> usize {

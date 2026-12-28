@@ -14,6 +14,10 @@ service PlacementController {
   // Separate from MarkNodeDraining so a poll loop never re-marks a node and
   // overwrites a SAFE_TO_TERMINATE verdict with DRAINING.
   rpc DescribeNodeDrain(DescribeNodeDrainRequest) returns (DescribeNodeDrainResponse);
+  // Which data a controller's release can read. Asked by a node before it
+  // registers. A controller of 0.9.x doesn't know the call and answers
+  // UNIMPLEMENTED, which the node reads as data version 0.
+  rpc DescribeController(DescribeControllerRequest) returns (DescribeControllerResponse);
 }
 
 message RuntimeMembershipRequest {
@@ -30,6 +34,15 @@ message RuntimeRegistration {
   string zone = 4;
   string version = 5;
   string build_id = 6;
+  // The generation of stored data that this node reads and writes. For the
+  // controller, which must tell the nodes of a new release from those of the
+  // one before. A node of 0.9.x sends none, which reads as 0.
+  uint32 data_version = 7;
+  // The number of this stream since the node started, from 1. A node opens a
+  // new stream whenever it loses one, perhaps to another controller. For the
+  // controllers, which must tell what a node said on an earlier stream from
+  // what it says now. 0 when the node sends none.
+  uint64 stream = 8;
 }
 
 message RuntimeHeartbeat {
@@ -42,6 +55,53 @@ message RuntimeHeartbeat {
   float connection_rate_headroom = 7;
   NodeDrainState drain_state = 8;
   repeated LanePressure lane_pressures = 9;
+  // The shards this node answers for: recovered and active. `owned_bundles`
+  // also lists a shard from the moment its lease is taken, before its recovery
+  // has finished. For the controller, which must tell a shard that serves from
+  // one that is still silent.
+  repeated uint32 serving_bundles = 10;
+  // The shards whose take on this node hasn't ended, those still waiting to
+  // begin included. Each of them still owes an outcome. For the controller,
+  // which must not offer such a shard elsewhere.
+  repeated uint32 taking_bundles = 11;
+  // How each take ended that has ended since the last heartbeat. For the
+  // controller, as the answer to its offers. A heartbeat can be lost with its
+  // connection, so a controller that needs the state rather than the event
+  // reads `serving_bundles` and `last_take`, which every heartbeat repeats.
+  repeated TakeOutcome take_outcomes = 12;
+  // How this node's latest take ended, repeated in every heartbeat. A refused
+  // take doesn't change it. For the controller, which must tell a node that
+  // can take shards from one whose takes fail.
+  LastTake last_take = 13;
+}
+
+// How a node's take of one shard ended.
+message TakeOutcome {
+  uint32 bundle_id = 1;
+  TakeResult result = 2;
+  // What went wrong, at most 1,024 bytes. Empty unless `result` is FAILED.
+  string error = 3;
+}
+
+enum TakeResult {
+  TAKE_RESULT_UNSPECIFIED = 0;
+  // The shard is recovered and active on the node.
+  TAKE_RESULT_SERVES = 1;
+  // The node tried and couldn't. It holds the shard no longer.
+  TAKE_RESULT_FAILED = 2;
+  // The node didn't try, or was told to stop trying: another node holds the
+  // lease, the node is draining, or the controller took the shard back. The
+  // node did nothing wrong, and it holds the shard no longer.
+  TAKE_RESULT_REFUSED = 3;
+}
+
+enum LastTake {
+  // The node doesn't report its takes, as nodes before these fields don't.
+  LAST_TAKE_UNSPECIFIED = 0;
+  // No take has ended on this node yet, apart from refused ones.
+  LAST_TAKE_NONE = 1;
+  LAST_TAKE_SERVED = 2;
+  LAST_TAKE_FAILED = 3;
 }
 
 message LanePressure {
@@ -87,6 +147,11 @@ message ConnectionBudgetDirective {
 message DesiredPlacementDirective {
   repeated uint32 acquire_bundles = 1;
   repeated uint32 relinquish_bundles = 2;
+  // The sending controller's data version. For the node, which obeys no
+  // placement of a controller that is behind its own: the controller it asked
+  // before it registered can be another one behind the same address. A
+  // controller of 0.9.x sends none, which reads as 0.
+  uint32 data_version = 3;
 }
 
 message SubscribeRoutingRequest {}
@@ -190,4 +255,12 @@ message DescribeNodeDrainResponse {
   // a registered node that is not draining reports ACTIVE.
   bool known = 1;
   NodeDrainState state = 2;
+}
+
+message DescribeControllerRequest {}
+
+message DescribeControllerResponse {
+  // The generation of stored data that this controller's release reads and
+  // writes. For the node, which registers only if it isn't below its own.
+  uint32 data_version = 1;
 }

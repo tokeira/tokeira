@@ -245,12 +245,18 @@ pub(super) async fn verify(
 ) -> Result<()> {
     let state = codec::encode_workflow_state(&transition.next_state)?;
     let split = value_parts::split(&state);
-    ensure!(
-        run_value_parts::join_state(tx, token.target_run, split.first.to_vec(), split.count)
-            .await?
-            == state,
-        "prepared state parts differ from manifest"
-    );
+    // Only the parts are stored so far. The first one is of the state in hand and no
+    // row has it, so parts that don't fit say nothing of a stored run.
+    let staged = run_value_parts::join_value(
+        tx,
+        token.target_run,
+        RunValueKind::State,
+        STATE_VALUE_KEY,
+        split.first.to_vec(),
+        split.count,
+    )
+    .await?;
+    ensure!(staged == state, "prepared state parts differ from manifest");
     let batches = sqlx::query_as::<_, super::super::run_value_parts::StoredBatchRow>(
         "SELECT first_event_id,last_event_id,transition_seq,events_data,events_parts,principals_data,principals_parts FROM history_batch WHERE run_key=$1 ORDER BY first_event_id")
         .bind(token.target_run.0).fetch_all(&mut **tx).await?;

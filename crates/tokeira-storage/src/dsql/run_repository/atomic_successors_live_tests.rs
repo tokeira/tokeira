@@ -3,9 +3,8 @@
 
 use super::{contract_tests::Fixture, *};
 use crate::{
-    LeaseOutcome, PairCommitResult,
+    PairCommitResult,
     atomic_successors_test_support::{pair, start},
-    contract_tests::{ContractBackend, HOMES},
     memory::projection_accumulator_tests::applied,
 };
 use std::collections::BTreeMap;
@@ -61,11 +60,8 @@ async fn atomic_successors_live() -> Result<()> {
     if std::env::var_os("TOKEIRA_DSQL_TEST_DATABASE_URL").is_none() {
         return Ok(());
     }
-    // The preparation marker outlives each test. Establish it before the
-    // first hot row and use the same shard count as subsequent store opens.
     let fixture = Fixture::connect().await?;
     let repo = fixture.store.run_repository();
-    assert!(repo.outbound_ready() && repo.placement_ready());
     let mut owned = Vec::new();
     for kind in 0..4 {
         let input = Payloads(vec![Payload::new(vec![0x53; 1100 * 1024])]);
@@ -257,22 +253,9 @@ async fn atomic_successors_live() -> Result<()> {
     ));
     assert_committed(&fixture, state.run_key, key).await?;
     owned.extend([state.run_key.0, key.0]);
-    // A restarting node must accept the completed markers even with hot
-    // rows and another node's live lease. Release it even on refusal.
-    let owner = Uuid::new_v4().to_string();
-    assert!(matches!(
-        fixture
-            .leases()
-            .try_acquire_bundle(HOMES[0], owner.clone(), "fixture".into())
-            .await?,
-        LeaseOutcome::Acquired { .. }
-    ));
-    let restart = crate::prepare_execution_placement(repo).await;
-    fixture.clear_lease(HOMES[0], &owner).await?;
     // A random workflow can land on a home whose entire dispatch set the
     // commit contract checks. Include the deliberately displaced pointer.
     fixture.delete_runs(&owned).await?;
     fixture.stop().await?;
-    restart?;
     Ok(())
 }

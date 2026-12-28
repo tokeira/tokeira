@@ -257,6 +257,18 @@ proptest! {
     }
 }
 
+#[test]
+fn a_poll_whose_home_ends_before_it_registers_is_told_to_come_back() {
+    let ended = home(1);
+    ended.cancel.cancel();
+    let registry = ActivityDiscoveryRegistry::default();
+    let refused = registry
+        .register_poll(queue(), ended, Instant::now())
+        .unwrap_err();
+    assert!(refused.is::<NotShardOwner>(), "{refused:?}");
+    assert!(registry.state.lock().unwrap().ranges.is_empty());
+}
+
 #[tokio::test]
 async fn activity_registration_wakes_retirement_once() {
     let registry = ActivityDiscoveryRegistry::default();

@@ -893,7 +893,7 @@ Target_Release and by Tokeira.
 | `common.v1.TimeSkippingConfig` path move | none | none | none | none | In scope; compile fix only |
 | `BatchOperationType` new values | none | none | none | none | **Classified Deferred**. Migration semantics need `1.32.0` batch-handler ground truth; D2 |
 | `StartBatchOperationRequest.target_executions` | none | none | none | none | **Classified Deferred**. Cross-execution-type addressing; D2 |
-| `StartChildWorkflowExecutionCommandAttributes.versioning_override` | translate the override or validation error | child command and initiated event carry the override | check the child's queue membership | none | **Classified Deferred**. `v132-worker-deployments` serves explicit overrides and records them in TKH3. |
+| `StartChildWorkflowExecutionCommandAttributes.versioning_override` | translate the override or validation error | child command and initiated event carry the override | check the child's queue membership | none | **Classified Deferred**. `v132-worker-deployments` serves explicit overrides and records them with the initiated event. |
 | `Command.event_group_markers` / `HistoryEvent.event_group_markers` | none | history event shape | none | none | **Classified Deferred**. Stored and served, as v1.32.0 stores them with no gate: a kernel event field under § Stored history across the delta specs; owned by `v132-gated-surfaces` |
 | `update.v1.Request.{request_id,completion_callbacks,links}` | update request gains callbacks and links | update events carry the admitted request | update registry holds the admitted request | none | **Classified Deferred**. Kernel history events; D6 carries the three fields as sent and leaves callback registration to D5 |
 | `StartWorkflowExecutionResponse.first_execution_run_id` | none | none | chain first-run lookup | none | **Classified Deferred**. Runtime lineage read; D6 |
@@ -1086,48 +1086,52 @@ Nexus cancellation failure. `v132-worker-deployments` adds the child workflow's
 and decline revisions on execution start and continue-as-new.
 `v132-gated-surfaces` adds event-group markers and
 command `user_metadata` to every event a command records. History batches are postcard,
-which is positional, read through a versioned envelope
-(`crates/tokeira-storage/src/codec.rs:1-45, 106-113, 694-704`). Every delta spec that
+which is positional, read through a versioned envelope. Every delta spec that
 changes stored history follows these four rules, so the campaign has one mechanism.
+The module docs of `crates/tokeira-storage/src/codec.rs` are the binding text for the
+layout. (`crates/tokeira-storage/AGENTS.md` governs DSQL migrations and says nothing of
+blob layouts.)
 
-1. **A new event kind** is appended as the last variant of `HistoryEventKind`. Postcard
-   writes a variant's index, so batches stored before it read unchanged, and the envelope
-   version does not change. Delta specs that append variants append them in the order
-   they land.
-2. **A new field on an existing event kind, or on every event,** goes into one new
-   history-batch envelope version shared by every delta spec. Whichever spec lands first
-   introduces it: a new magic, one frozen decoder for the current layout (a private copy
-   of today's `HistoryEvent` and `HistoryEventKind`), and frozen-bytes fixture tests that
-   decode batches the current release wrote. (`crates/tokeira-storage/AGENTS.md` governs
-   DSQL migrations and says nothing of blob layouts; the binding text for those is the
-   codec's module docs, `codec.rs:42-48`.) A spec that lands later, before any release ships that
-   version, adds its field to the same version and extends its fixtures. Once a release
-   has shipped it, the next field introduces another version, with its own frozen
-   decoder.
-3. **The writer selects TKH3 for the whole batch if any event needs it.**
-   A true activity `use_workflow_build_id`, a worker stamp or nonzero redirect
-   counter on a workflow or activity task start, a nonzero routing revision,
-   a child override, an event-group marker, command user metadata or a Nexus
-   cancellation failure selects TKH3. Other batches keep their TKH2 bytes and
-   History Size. The frozen decoder reads TKHB and TKH2. For example, a workflow
-   task start at revision zero with no stamp or redirect fits TKH2 by itself.
-   Reporting build b with versioning off selects TKH3.
-4. **Rollback.** The previous release cannot read the history of most runs
-   that execute a workflow or activity task after the upgrade. For example,
-   the Go SDK reports a build on both polls and defaults the activity build
-   flag to true on the workflow's queue (`internal/internal_task_pollers.go:1150-1154,1407-1411`
-   and `internal/worker_version_sets.go:365-377` in Go SDK v1.44.0).
-   There is no write gate. The visibility upgrade on a nonempty database
-   already requires every writer to stop before any new writer starts.
-   The previous release rejects TKH3 with `BlobFormatError` and an unknown
-   appended variant with a postcard decode error. Neither failure silently
-   misreads a run. Each spec and the release notes state the rollback limits.
+1. **A new event kind** is appended as the last variant of `HistoryEventKind`. Delta
+   specs that append variants append them in the order they land. A stored batch doesn't
+   hold the new kind itself. It holds an event of a kind that release 0.9.1 has, and
+   section 27 says what the event really is. `split` in
+   `crates/tokeira-storage/src/codec/history_details.rs` decides both for every kind.
+2. **A new field on an existing event kind, or on every event,** is left out of the frozen
+   events of `history_v2`, which have 0.9.1's layout, and goes into section 27 as well. A
+   workflow limit of zero goes into section 26. The sections follow the last event of the
+   batch and name an event by its place. 0.9.1 doesn't look there. Once a release has
+   shipped section 27, its details are closed, and the next field takes a section of its
+   own.
+3. **Every batch has the TKH2 envelope.** A batch that needs no section keeps the bytes
+   and the History Size that 0.9.1 gives it. A section is needed for everything that
+   0.9.1's events have no place for. Among others, that is a true activity
+   `use_workflow_build_id`, a worker stamp or nonzero redirect counter on a workflow or
+   activity task start, a nonzero routing revision, a child override, an event-group
+   marker, command user metadata, a Nexus cancellation failure, an update's request and
+   identity, callbacks attached to an update, the deadline that a run's start records and
+   payload metadata that isn't UTF-8. `split` has the whole list. For example, a workflow
+   task start at revision zero with no stamp or redirect needs none. Reporting build b
+   with versioning off does. The reader also takes TKHB, and the TKH3 that builds between
+   the two releases wrote.
+4. **Release 0.9.1 beside this one.** A store in use goes from 0.9.1 to this
+   release shard by shard while both serve. No writer stops for it and no
+   operator gives a command (`.kiro/specs/online-upgrades/design.md`). A node
+   of 0.9.1 never writes a run whose shard has moved, and no shard goes back,
+   so it can't drop anything from such a run. It needs the run's history when
+   it is home to the run's task queue. If it refused a batch, each poll there
+   would fail until that home has moved too. Most runs that execute a
+   workflow or activity task on this release hold something that 0.9.1
+   doesn't have. For example, the Go SDK reports a build on both polls and
+   defaults the activity build flag to true on the workflow's queue
+   (`internal/internal_task_pollers.go:1150-1154,1407-1411` and
+   `internal/worker_version_sets.go:365-377` in Go SDK v1.44.0). So 0.9.1
+   can read every batch, and each delta spec says what it makes of that
+   spec's own forms. Only a backup from before the upgrade leads back to
+   0.9.1.
 
 None of this changes the DSQL schema or adds a migration. The kernel gains only data
-(AGENTS.md §2), and the history batch stays the authority (AGENTS.md §3). The codec's
-module docs, which say positional state and history layouts stay frozen
-(`codec.rs:45-46`), change with the
-first spec to land, to say that each envelope version's layout is frozen.
+(AGENTS.md §2), and the history batch stays the authority (AGENTS.md §3).
 
 ## Error Handling
 

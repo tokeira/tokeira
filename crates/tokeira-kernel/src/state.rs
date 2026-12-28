@@ -196,9 +196,14 @@ pub struct WorkflowState {
     pub retry_policy: Option<RetryPolicy>,
     /// Current retry attempt number (1-based).
     pub attempt: u32,
-    /// Run ID of the very first run in the execution chain.
+    /// Run ID of the very first run in the execution chain, as it is stored.
+    /// [`first_run`](Self::first_run) gives it for the rows without one too.
     pub first_execution_run_id: Option<RunId>,
-    /// Run ID of the original execution in the chain.
+    /// The run whose start event this run has: the run itself or, after a reset,
+    /// the run that was reset first. Runs that share it are one reset family
+    /// (`service/history/workflow/mutable_state_impl.go:1110-1113 @ v1.32.0`). A
+    /// retry, cron or continue-as-new run that 0.9.1 started has the ID of its
+    /// chain's first run here.
     pub original_execution_run_id: Option<RunId>,
     /// Run ID this run was reset INTO, if it has been reset. Set on the BASE run
     /// of a reset; surfaced as `ExecutionInfo.ResetRunId` via DescribeMutableState
@@ -481,6 +486,17 @@ impl WorkflowState {
             .as_ref()
             .filter(|sticky| !sticky.sticky_queue.0.is_empty())
             .map_or(&self.task_queue, |sticky| &sticky.sticky_queue)
+    }
+
+    /// The first run of the chain that this run belongs to.
+    ///
+    /// 0.9.1 stored none for a child that it started, nor for a run that it made by
+    /// a reset of one. The original run is the first run in both: the child began
+    /// its chain, and every reset kept its ID.
+    pub fn first_run(&self) -> RunId {
+        self.first_execution_run_id
+            .or(self.original_execution_run_id)
+            .unwrap_or(self.run_id)
     }
 
     /// Returns `true` when the execution is still in progress
@@ -845,6 +861,13 @@ impl WorkflowState {
     /// that follows the workflow's assignment never holds an offer: the
     /// assignment cannot move once a workflow task has completed
     /// (service/history/workflow/mutable_state_impl.go:3663-3669 @ v1.32.0).
+    ///
+    /// The build in the answer is part of the stored format. Storage writes it
+    /// beside the activity's own build, for the release before, and refuses a
+    /// run whose stored build isn't the one that this function gives. If the
+    /// answer for a state changes, every run stored with the old answer can't be
+    /// read any more, also between two patches of one release that run side by
+    /// side. Such a change needs a new form in storage first.
     pub fn activity_dispatch_queue(&self, activity: &ActivityState) -> QueueKey {
         let deployment = activity
             .deployment
@@ -1902,13 +1925,15 @@ pub struct PendingNexusOperation {
 
 pub(crate) mod versioning_with_revisions {
     //! Start and continue-as-new events must carry the same decline across
-    //! recovery. Commands and TKH3 include the revisions directly, while
-    //! the positional hot state and TKH2 share the frozen, revisionless type.
+    //! recovery. Commands and events include the revisions directly. The
+    //! positional hot state and the frozen events of a stored batch share the
+    //! revisionless type, and storage keeps the revisions beside them.
 
     use super::{VersionTarget, WorkflowVersioningInfo};
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-    /// Preserve absent wrappers, including on a mixed TKH3 batch.
+    /// Preserve absent wrappers, so that an event without versioning
+    /// information doesn't come back with revisions of zero.
     pub(crate) fn serialize<S: Serializer>(
         value: &Option<WorkflowVersioningInfo>,
         serializer: S,
@@ -2280,14 +2305,35 @@ pub enum CallbackState {
 }
 
 /// Workflow priority metadata.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Priority {
     /// Lower values are higher priority; zero means server default.
     pub priority_key: i32,
     /// Fairness key used by matching when queues are backed up.
     pub fairness_key: String,
-    /// Relative fairness weight for `fairness_key`.
+    /// Relative fairness weight for `fairness_key`. A client can send one that is not a
+    /// number.
     pub fairness_weight: f32,
+}
+
+/// Two weights that are not a number are equal, as in the `proto.Equal` with which
+/// v1.32.0 compares options (service/history/api/updateworkflowoptions/api.go:158 @
+/// v1.32.0). A derived comparison would find such a priority unequal to itself. A
+/// search of the store takes a task only if its row equals the one that its run gives,
+/// so it would pass over a task with that weight every time.
+impl PartialEq for Priority {
+    fn eq(&self, other: &Self) -> bool {
+        // Named one by one, so that a new field can't be left out.
+        let Self {
+            priority_key,
+            fairness_key,
+            fairness_weight,
+        } = self;
+        *priority_key == other.priority_key
+            && *fairness_key == other.fairness_key
+            && (*fairness_weight == other.fairness_weight
+                || fairness_weight.is_nan() && other.fairness_weight.is_nan())
+    }
 }
 
 impl Priority {

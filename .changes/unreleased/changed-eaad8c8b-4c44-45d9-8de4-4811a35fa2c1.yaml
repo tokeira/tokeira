@@ -1,0 +1,5 @@
+kind: changed
+body: During an upgrade from 0.9.1, a child workflow with its own versioning override starts only once a node that keeps the override owns its shard.
+time: 2026-12-22T22:55:00+00:00
+custom:
+    Slice: eaad8c8b-4c44-45d9-8de4-4811a35fa2c1

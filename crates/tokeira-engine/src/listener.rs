@@ -11,31 +11,30 @@
 //! Invariants this module owns:
 //!
 //! - Every start path stays zero-listener; only [`Engine::listen`] binds.
-//! - A listener's stop token is a child of the engine's cancellation token, so
-//!   no listener can outlive engine shutdown or drop.
-//! - Stopping a listener resets its in-flight calls (see [`ResetOnStop`])
-//!   rather than waiting for long polls to expire; the engine's shutdown
-//!   deadline is therefore never spent on a parked poller.
+//! - A listener's two signals, for its connections and for its calls, are
+//!   children of the engine's cancellation token, so no listener can outlive
+//!   engine shutdown or drop.
+//! - An engine that shuts down uses them in turn: the listener takes no more
+//!   connections, its open calls get the time that the engine gives every call,
+//!   and only what is left then is dropped (see [`OpenCalls`]).
+//! - A listener that is stopped by itself, or dropped with its engine, drops its
+//!   calls at once. Nothing ends the waits of a single listener's callers, and
+//!   a parked poll would hold up the stop for a minute.
 //! - Bind happens before any engine state changes, so a failed bind leaves the
 //!   engine exactly as it was.
 
 use std::{
-    future::Future,
     net::SocketAddr,
-    pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
-use http::{Request, Response};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tonic::{Status, body::Body, transport::Server};
-use tower::{Layer, Service};
+use tonic::transport::Server;
 
-use crate::{EmbeddedShutdownFailure, Engine, connection};
+use crate::{EmbeddedShutdownFailure, Engine, connection, server_stop::OpenCalls};
 
 /// Bound on how long an explicit [`EngineListener::shutdown`] waits for the
 /// server task after resetting its in-flight calls. Matches the engine's own
@@ -140,7 +139,7 @@ impl EngineListener {
     /// The engine and its in-process endpoint keep serving afterwards.
     pub async fn shutdown(self) -> Result<(), EngineListenerShutdownError> {
         let deadline = Instant::now() + LISTENER_SHUTDOWN_DEADLINE;
-        self.slot.stop.cancel();
+        self.slot.stop_now();
         let outcome = self.slot.join(deadline).await;
         self.registry.remove(&self.slot);
         let addr = self.slot.bound_addr;
@@ -160,7 +159,7 @@ impl Drop for EngineListener {
         // its own once the accept loop closes and in-flight calls are reset;
         // deregistering here keeps the engine from owning a handle to work it
         // will never await.
-        self.slot.stop.cancel();
+        self.slot.stop_now();
         self.registry.remove(&self.slot);
     }
 }
@@ -173,9 +172,12 @@ impl Drop for EngineListener {
 #[derive(Clone, Debug)]
 pub(crate) struct ListenerSlot {
     bound_addr: SocketAddr,
-    /// Child of the engine's cancellation token: stops the accept loop and
-    /// resets in-flight calls.
+    /// Ends the acceptance of connections, and each connection once its open
+    /// calls have ended.
     stop: CancellationToken,
+    /// Fires when the server has ended with its last connection.
+    ended: CancellationToken,
+    calls: OpenCalls,
     task: Arc<tokio::sync::Mutex<Option<JoinHandle<Result<()>>>>>,
 }
 
@@ -186,6 +188,12 @@ enum JoinOutcome {
 }
 
 impl ListenerSlot {
+    /// Take no more connections, and drop the open calls.
+    fn stop_now(&self) {
+        self.stop.cancel();
+        self.calls.drop_all();
+    }
+
     async fn join(&self, deadline: Instant) -> JoinOutcome {
         let Some(task) = self.task.lock().await.take() else {
             return JoinOutcome::Completed;
@@ -237,14 +245,46 @@ impl ListenerRegistry {
         self.slots.lock().expect("listener registry poisoned").len()
     }
 
-    /// Stop every attached listener and join it within `deadline`.
+    /// Have every attached listener take no more connections. Its open calls go
+    /// on.
+    pub(crate) fn stop_accepting(&self) {
+        for slot in &*self.slots.lock().expect("listener registry poisoned") {
+            slot.stop.cancel();
+        }
+    }
+
+    /// Wait until the listeners' calls have ended, at most until `deadline`, and
+    /// return how many are left. Only after [`Self::stop_accepting`] do they end.
     ///
-    /// Called by `Engine::shutdown` after the coordinator has closed
-    /// in-process admission and signalled the runtime, and before the
-    /// in-process drain: once this returns no network handler can still be
-    /// admitted, so the existing drain, task join, lease release, ownership
-    /// release, and storage close see the same world they did before
-    /// listeners existed.
+    /// It waits for the servers, not for the count of calls: a client may send
+    /// another call until it has learned that its connection closes.
+    pub(crate) async fn calls_left(&self, deadline: Instant) -> usize {
+        let slots = self
+            .slots
+            .lock()
+            .expect("listener registry poisoned")
+            .clone();
+        let mut left = 0;
+        for slot in slots {
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if tokio::time::timeout(wait, slot.ended.cancelled())
+                .await
+                .is_err()
+            {
+                left += slot.calls.count();
+            }
+        }
+        left
+    }
+
+    /// Stop every attached listener, drop its open calls, and join it within
+    /// `deadline`.
+    ///
+    /// Called by `Engine::shutdown` after the open calls have had their time and
+    /// the background work has been signalled, and before the in-process drain:
+    /// once this returns no network handler can still be admitted, so the
+    /// existing drain, task join, lease release, ownership release, and storage
+    /// close see the same world they did before listeners existed.
     pub(crate) async fn stop_all(
         &self,
         deadline: Instant,
@@ -252,7 +292,7 @@ impl ListenerRegistry {
     ) {
         let slots = std::mem::take(&mut *self.slots.lock().expect("listener registry poisoned"));
         for slot in &slots {
-            slot.stop.cancel();
+            slot.stop_now();
         }
         for slot in slots {
             if !matches!(slot.join(deadline).await, JoinOutcome::Completed) {
@@ -302,16 +342,23 @@ impl Engine {
         let service = &self.endpoint.service;
         let routes = service.routes().await;
         let stop = self.background_cancel.child_token();
-        let reset = stop.clone();
         let signal = stop.clone();
+        let calls = OpenCalls::new(
+            self.background_cancel.child_token(),
+            "embedded Tokeira engine listener is stopping",
+        );
+        let counted = calls.clone();
+        let ended = CancellationToken::new();
+        let end = ended.clone().drop_guard();
         // Spawn on the engine-host runtime, never the caller's: handler
         // futures must share the executor lifetime of the in-process path.
         let task = service.handler_runtime().spawn(async move {
+            let _end = end;
             connection::apply_client_limits(Server::builder(), connection::FRONTEND_HTTP2_LIMITS)
                 // Outermost, so its deadline is never later than tonic's own.
                 .layer(tokeira_edge::grpc::deadline::CallDeadlineLayer)
                 .layer(tokeira_edge::grpc::resource_exhausted::ResourceExhaustedHeadersLayer)
-                .layer(ResetOnStopLayer { stop: reset })
+                .layer(counted)
                 .add_routes(routes)
                 .add_service(reflection_v1)
                 .add_service(reflection_v1alpha)
@@ -327,6 +374,8 @@ impl Engine {
         let slot = ListenerSlot {
             bound_addr,
             stop,
+            ended,
+            calls,
             task: Arc::new(tokio::sync::Mutex::new(Some(task))),
         };
         self.listeners.register(slot.clone());
@@ -338,118 +387,9 @@ impl Engine {
     }
 }
 
-/// Tower layer that resets in-flight calls when the listener stops.
-///
-/// tonic's graceful shutdown closes the accept loop and then waits for every
-/// in-flight request to finish. A parked long poll finishes only when a task
-/// arrives or its timeout (60 s by default) elapses, which would spend the
-/// engine's whole shutdown deadline on one idle worker. The in-process
-/// endpoint already treats caller cancellation as a server-side reset of the
-/// handler (`AbortOnDropHandler` in `tokeira-edge`); this layer gives the
-/// network path the same semantics on stop: the handler future is dropped,
-/// its admission and RAII state are released, and the caller receives
-/// `UNAVAILABLE`, exactly what an h2 reset would produce. Every engine
-/// mutation the dropped handler started is fenced and deduplicated by the
-/// runtime, so the reset is as safe as a worker dying mid-call.
-#[derive(Clone)]
-struct ResetOnStopLayer {
-    stop: CancellationToken,
-}
-
-impl<S> Layer<S> for ResetOnStopLayer {
-    type Service = ResetOnStop<S>;
-
-    fn layer(&self, inner: S) -> Self::Service {
-        ResetOnStop {
-            inner,
-            stop: self.stop.clone(),
-        }
-    }
-}
-
-/// Service produced by [`ResetOnStopLayer`].
-#[derive(Clone)]
-struct ResetOnStop<S> {
-    inner: S,
-    stop: CancellationToken,
-}
-
-impl<S> Service<Request<Body>> for ResetOnStop<S>
-where
-    S: Service<Request<Body>, Response = Response<Body>>,
-    S::Future: Send + 'static,
-    S::Error: Send + 'static,
-{
-    type Response = S::Response;
-    type Error = S::Error;
-    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
-
-    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        self.inner.poll_ready(cx)
-    }
-
-    fn call(&mut self, request: Request<Body>) -> Self::Future {
-        let stop = self.stop.clone();
-        let future = self.inner.call(request);
-        Box::pin(async move {
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => Ok(Status::unavailable(
-                    "embedded Tokeira engine listener is stopping",
-                )
-                .into_http::<Body>()),
-                response = future => response,
-            }
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use std::convert::Infallible;
-
-    use tonic::codegen::http::HeaderValue;
-
     use super::*;
-
-    /// Inner service that never resolves, standing in for a parked long poll.
-    #[derive(Clone)]
-    struct ParkedService;
-
-    impl Service<Request<Body>> for ParkedService {
-        type Response = Response<Body>;
-        type Error = Infallible;
-        type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Infallible>> + Send>>;
-
-        fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Infallible>> {
-            Poll::Ready(Ok(()))
-        }
-
-        fn call(&mut self, _request: Request<Body>) -> Self::Future {
-            Box::pin(std::future::pending())
-        }
-    }
-
-    #[tokio::test]
-    async fn stop_resets_a_parked_call_with_unavailable() {
-        let stop = CancellationToken::new();
-        let mut service = ResetOnStopLayer { stop: stop.clone() }.layer(ParkedService);
-        let request = Request::builder()
-            .uri("/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowTaskQueue")
-            .body(Body::empty())
-            .expect("static request builds");
-        let call = tokio::spawn(service.call(request));
-        stop.cancel();
-        let response = call
-            .await
-            .expect("reset future completes")
-            .expect("reset never errors");
-        assert_eq!(
-            response.headers().get("grpc-status"),
-            Some(&HeaderValue::from_static("14")),
-            "a reset call must surface UNAVAILABLE"
-        );
-    }
 
     #[tokio::test]
     async fn stop_all_on_an_empty_registry_records_nothing() {

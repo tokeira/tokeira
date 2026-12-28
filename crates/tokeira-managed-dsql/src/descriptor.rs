@@ -5,7 +5,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 
@@ -210,9 +210,14 @@ impl LocalClusterDescriptorStore {
 impl ClusterDescriptorStore for LocalClusterDescriptorStore {
     async fn load(&self) -> Result<Option<VersionedClusterDescriptor>, DescriptorError> {
         let path = self.path.clone();
-        tokio::task::spawn_blocking(move || with_lock(&path, || read_descriptor(&path)))
-            .await
-            .map_err(|error| DescriptorError::Join(error.to_string()))?
+        tokio::task::spawn_blocking(move || {
+            if is_missing(&path)? {
+                return Ok(None);
+            }
+            with_lock(&path, || read_descriptor(&path))
+        })
+        .await
+        .map_err(|error| DescriptorError::Join(error.to_string()))?
     }
 
     async fn compare_and_swap(
@@ -246,6 +251,25 @@ impl ClusterDescriptorStore for LocalClusterDescriptorStore {
         })
         .await
         .map_err(|error| DescriptorError::Join(error.to_string()))?
+    }
+}
+
+/// Whether there is no descriptor at `path`, asked without the lock.
+///
+/// Taking the lock creates the descriptor's directory and the lock file. A
+/// caller that only reads a mistyped path must not leave those behind, and
+/// needs this answer also where it may not write. A writer may be about to put
+/// the first descriptor there. The answer is right for the moment before that,
+/// and whoever goes on to write compares the revision under the lock.
+fn is_missing(path: &Path) -> Result<bool, DescriptorError> {
+    parent_directory(path)?;
+    match fs::metadata(path) {
+        Ok(_) => Ok(false),
+        // The second: a part of the path before its last is a file.
+        Err(error) if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(true)
+        }
+        Err(error) => Err(DescriptorError::io(error)),
     }
 }
 
@@ -445,6 +469,31 @@ mod tests {
                 & 0o777,
             0o600
         );
+    }
+
+    /// A mistyped path can lie where the host may not write.
+    #[tokio::test]
+    async fn loading_a_descriptor_that_is_missing_creates_nothing() {
+        let directory = tempdir().expect("temporary directory is available");
+        let file = directory.path().join("file");
+        fs::write(&file, b"").expect("fixture write succeeds");
+        let mode = |mode| {
+            #[cfg(unix)]
+            fs::set_permissions(directory.path(), fs::Permissions::from_mode(mode))
+                .expect("the directory is this test's");
+        };
+        mode(0o500);
+        for parent in [directory.path(), &directory.path().join("missing"), &file] {
+            let store = LocalClusterDescriptorStore::new(parent.join("cluster.json"));
+            assert_eq!(store.load().await.expect("load succeeds"), None);
+        }
+        let entries = fs::read_dir(directory.path())
+            .expect("temporary directory is readable")
+            .map(|entry| entry.expect("directory entries are readable").path())
+            .collect::<Vec<_>>();
+        // The directory couldn't be removed otherwise.
+        mode(0o700);
+        assert_eq!(entries, [file]);
     }
 
     #[tokio::test]

@@ -37,8 +37,7 @@ pub(crate) fn freeze(
             && start.run_key
                 == RunKey::derive(start.namespace_id, &start.workflow_id, start.run_id)
             && start.continued_execution_run_id == Some(state.run_id)
-            && start.first_execution_run_id
-                == Some(state.first_execution_run_id.unwrap_or(state.run_id)),
+            && start.first_execution_run_id == Some(state.first_run()),
         "frozen successor does not match predecessor lineage"
     );
     let terminal = closing
@@ -109,8 +108,7 @@ pub(crate) fn validate_publication(
             && start.namespace_id == state.namespace_id
             && start.workflow_id == state.workflow_id
             && start.now == state.started_at
-            && start.first_execution_run_id
-                == Some(state.first_execution_run_id.unwrap_or(state.run_id)),
+            && start.first_execution_run_id == Some(state.first_run()),
         "publication does not match its reserved successor"
     );
     Ok(())

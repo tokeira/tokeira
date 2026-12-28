@@ -704,7 +704,6 @@ const VISIBILITY_SURFACES: &[CompatibilitySurface] = &[CompatibilitySurface {
 const VISIBILITY_RPCS: &[&str] = &[
     "WorkflowService.CountWorkflowExecutions",
     "WorkflowService.DescribeWorkflowExecution",
-    "WorkflowService.ListArchivedWorkflowExecutions",
     "WorkflowService.ListClosedWorkflowExecutions",
     "WorkflowService.ListOpenWorkflowExecutions",
     "WorkflowService.ListWorkflowExecutions",
@@ -922,6 +921,38 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         evidence: MATRIX_AUDIT_EVIDENCE,
     },
     FeatureEntry {
+        catalog: FeatureCatalogMetadata {
+            temporal_maturity: TemporalMaturity::GeneralAvailability,
+            guidance: "Visibility archival is not available. There is no setting to enable it.",
+            ..DEFAULT_REJECTION_CATALOG
+        },
+        id: "archived-visibility",
+        name: "Archived visibility",
+        state: FeatureState::Implemented,
+        surfaces: &[CompatibilitySurface {
+            kind: CompatibilitySurfaceKind::Rpc,
+            identifier: "WorkflowService.ArchivedVisibility",
+        }],
+        capability_field: None,
+        dynamic_config_key: None,
+        rpcs: &["WorkflowService.ListArchivedWorkflowExecutions"],
+        notes: "The default refusal only. After namespace validation ListArchivedWorkflowExecutions returns INVALID_ARGUMENT with ‘Cluster is not configured for visibility archival.’, as Temporal v1.32.0 does on a cluster without visibility archival. A page size over 10000 is refused first, with ‘PageSize is larger than allowed 10000.’.",
+        evidence: &[
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::Test,
+                reference: "crates/tokeira-edge/src/grpc/workflow_service/tests/visibility.rs::archived_listing_is_refused_without_reading_the_store",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "service/frontend/workflow_handler.go:2768-2784 @ v1.32.0",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "common/archiver/archival_metadata.go:155-163,188-192 @ v1.32.0",
+            },
+        ],
+    },
+    FeatureEntry {
         catalog: AUTHORIZATION_CATALOG,
         id: "authorization",
         name: "Authentication, authorization, and principal attribution",
@@ -1035,7 +1066,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: LEGACY_VISIBILITY_RPCS,
-        notes: "The deprecated ScanWorkflowExecutions RPC is excluded; the still-served ListOpen, ListClosed, and ListArchived RPCs belong to the ordinary visibility feature.",
+        notes: "The deprecated ScanWorkflowExecutions RPC is excluded; the still-served ListOpen and ListClosed RPCs belong to the ordinary visibility feature.",
         evidence: MATRIX_AUDIT_EVIDENCE,
     },
     FeatureEntry {

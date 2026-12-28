@@ -409,6 +409,8 @@ pub struct PollWorkflowTaskQueueRequest {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct WorkflowTaskPayloadDto {
+    /// Direct queries can omit history, including the event naming the workflow type.
+    pub query_workflow_type: Option<String>,
     pub workflow_id: String,
     pub run_key: RunKey,
     /// User-visible run id (distinct from the internal storage `RunKey`).
@@ -808,10 +810,20 @@ pub struct PendingWorkflowTaskDescription {
     pub attempt: u32,
 }
 
+/// Calls to the endpoint fail, so this node makes none for a while
+/// (`service/history/api/describeworkflow/api.go:724-735 @ v1.32.0`).
+pub const BREAKER_OPEN: &str = "The circuit breaker is open.";
+
+/// An upgrade from 0.9.1 has brought the operation along and its endpoint not. The
+/// text is the one with which v1.32.0 fails a call to a missing endpoint
+/// (`components/nexusoperations/executors.go:174-191 @ v1.32.0`).
+pub const ENDPOINT_MISSING: &str = "endpoint not registered";
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct PendingNexusOperationDescription {
-    /// This node's delivery breaker, sampled for Describe only.
-    pub blocked: bool,
+    /// Why this node holds the start back, if it does. It is sampled for Describe
+    /// only.
+    pub blocked: Option<&'static str>,
     pub endpoint: String,
     pub service: String,
     pub operation: String,
@@ -840,8 +852,9 @@ pub struct PendingNexusOperationDescription {
 /// Describe projection for one pending Nexus operation's cancellation request.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NexusOperationCancellationDescription {
-    /// This node's delivery breaker, sampled for Describe only.
-    pub blocked: bool,
+    /// Why this node holds the cancellation back, if it does. It is sampled for
+    /// Describe only.
+    pub blocked: Option<&'static str>,
     /// Time the first cancellation delivery became eligible.
     pub requested_time: Option<OffsetDateTime>,
     /// Durable cancellation lifecycle state.
@@ -871,7 +884,7 @@ pub fn describe_pending_nexus_operations(
         .pending_nexus_operations
         .values()
         .map(|operation| PendingNexusOperationDescription {
-            blocked: false,
+            blocked: None,
             endpoint: operation.endpoint.clone(),
             service: operation.service.clone(),
             operation: operation.operation.clone(),
@@ -888,7 +901,7 @@ pub fn describe_pending_nexus_operations(
             next_attempt_at: operation.next_attempt_at,
             cancellation: operation.cancellation.as_ref().map(|cancellation| {
                 NexusOperationCancellationDescription {
-                    blocked: false,
+                    blocked: None,
                     requested_time: cancellation.requested_time,
                     state: cancellation.state,
                     attempt: cancellation.attempt,
@@ -1326,6 +1339,8 @@ pub struct QueryWorkflowRequest {
     pub run_id: Option<String>,
     pub query_type: String,
     pub query_args: Payloads,
+    /// Evaluated once against the resolved execution before asking a worker.
+    pub reject_condition: tokeira_proto::enums::QueryRejectCondition,
     pub timeout: Duration,
 }
 

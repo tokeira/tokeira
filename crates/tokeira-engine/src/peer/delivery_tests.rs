@@ -11,7 +11,7 @@ use anyhow::Result;
 use proptest::prelude::*;
 use tokeira_clock::Clock;
 use tokeira_edge::grpc::workflow_offer::{MAX_OFFER_HANDLERS, delivery::PeerWorkflowOfferSink};
-use tokeira_kernel::{Command, LoadedRun, StartRequest, TerminateRequest};
+use tokeira_kernel::{Command, LoadedRun, Priority, StartRequest, TerminateRequest};
 use tokeira_proto::{
     internal::runtime::{self as wire, workflow_task_dispatch_client::WorkflowTaskDispatchClient},
     public::temporal::api::taskqueue::v1::TaskQueue,
@@ -134,6 +134,43 @@ async fn grpc_normal_push_remote_start_and_renewal() {
     matching.stop().await;
     owner.stop().await;
 }
+
+#[tokio::test]
+async fn grpc_workflow_with_a_weight_out_of_range_reaches_the_queue_at_once() {
+    for weight in [-1.0, f32::NAN, f32::INFINITY] {
+        let clock = TestClock::new();
+        let store = Arc::new(InMemoryStore::with_shard_count(8).with_clock(clock.clone()));
+        let (_directory, config) = credential();
+        let mut owner = node(store.clone(), "execution", &config, clock.clone()).await;
+        let matching = node(store.clone(), "queue", &config, clock.clone()).await;
+        let mut started = request(2, &clock);
+        started.priority = Some(Priority {
+            priority_key: 2,
+            fairness_key: "tenant".into(),
+            fairness_weight: weight,
+        });
+        let home = execution(&started);
+        let queue = normal_queue(&started);
+        let qhome = queue_home(&queue);
+        let epoch = owner.runtime.acquire_shard(home).await.unwrap();
+        let qepoch = matching.runtime.acquire_shard(qhome).await.unwrap();
+        route(
+            &[&owner, &matching],
+            &[(home, 0, epoch), (qhome, 1, qepoch)],
+        );
+        owner.runtime.start_workflow(started).await.unwrap();
+        assert_eq!(
+            owner.receipt().await.outcome,
+            Ok(WorkflowOfferOutcome::Admitted),
+            "weight {weight}"
+        );
+        assert!(!matching.poll(&queue, None).await.task_token.is_empty());
+        assert_eq!(matching.repo.normal.reads.load(Ordering::SeqCst), 0);
+        matching.stop().await;
+        owner.stop().await;
+    }
+}
+
 fn start_wire(
     request: &StartRequest,
     logical_seq: u64,
@@ -496,10 +533,9 @@ async fn queue_home_delivery_live_fenced_starts() -> Result<()> {
         .await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, 8)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
     for index in 0..100 {
@@ -520,7 +556,7 @@ async fn queue_home_delivery_live_fenced_starts() -> Result<()> {
 
 // Isolated empty database after schema bootstrap, eight placement homes. These
 // serial selections may follow the activity read fixture on its cleaned database;
-// each prepares placement before taking leases and releases every case's leases.
+// each case releases its leases before the next one starts.
 // Feature: activity-queue-home-delivery, Property 1: prompt delivery and durable recovery.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -529,7 +565,6 @@ fn activity_queue_home_live_recovery() -> Result<()> {
     super::activity_delivery_tests::live::run(super::activity_delivery_tests::live::Suite::Recovery)
 }
 
-// Isolated bootstrapped database, eight homes; placement precedes all live leases.
 // Feature: activity-queue-home-delivery, Property 3: isolated retirement under replacement and late deadlines.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -540,7 +575,6 @@ fn activity_queue_home_live_retirement() -> Result<()> {
     )
 }
 
-// Isolated bootstrapped database, eight homes; placement precedes all live leases.
 // Feature: activity-queue-home-delivery, Property 5: competing starts commit once and only the winner replays.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -551,7 +585,6 @@ fn activity_queue_home_live_competing_starts() -> Result<()> {
     )
 }
 
-// Isolated bootstrapped database, eight homes; placement precedes all live leases.
 // Feature: activity-queue-home-delivery, Property 5: a superseded execution fence cannot commit a start.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -1110,7 +1143,9 @@ async fn grpc_peer_policy_capacity_statuses_and_retirement() {
     }
     node.runtime.broker().remove_run(req.run_key).await;
 
-    for index in 0..257 {
+    // Nobody takes them. A queue has 256 places and keeps the last 64 for older tasks.
+    let accepted = 192;
+    for index in 0..=accepted {
         let mut value = offer.clone();
         value.run_key = uuid::Uuid::from_u128(index + 1).as_bytes().to_vec();
         let outcome = client
@@ -1120,7 +1155,7 @@ async fn grpc_peer_policy_capacity_statuses_and_retirement() {
             .into_inner();
         assert_eq!(
             outcome.outcome,
-            if index < 256 {
+            if index < accepted {
                 wire::OfferOutcome::Admitted
             } else {
                 wire::OfferOutcome::Full
@@ -1193,12 +1228,27 @@ async fn grpc_peer_policy_capacity_statuses_and_retirement() {
 
 #[tokio::test]
 async fn grpc_dropped_normal_push_recovered_by_discovery() {
+    dropped_normal_push(None).await;
+}
+
+#[tokio::test]
+async fn grpc_dropped_push_of_a_weight_that_is_no_number_recovered_by_discovery() {
+    dropped_normal_push(Some(Priority {
+        priority_key: 2,
+        fairness_key: "tenant".into(),
+        fairness_weight: f32::NAN,
+    }))
+    .await;
+}
+
+async fn dropped_normal_push(priority: Option<Priority>) {
     let clock = TestClock::new();
     let store = Arc::new(InMemoryStore::with_shard_count(8).with_clock(clock.clone()));
     let (_directory, config) = credential();
     let mut owner = node(store.clone(), "normal-execution", &config, clock.clone()).await;
     let matching = node(store.clone(), "normal-matching", &config, clock.clone()).await;
-    let req = request(24, &clock);
+    let mut req = request(24, &clock);
+    req.priority = priority;
     let home = execution(&req);
     let q = normal_queue(&req);
     let qhome = queue_home(&q);

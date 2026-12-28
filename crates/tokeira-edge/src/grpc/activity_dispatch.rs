@@ -101,13 +101,12 @@ impl tokeira_runtime::ActivityStartResponsePreflight for ActivityResponsePreflig
             ),
             Status::permission_denied("activity origin is outside worker scope")
         );
+        // The backoff coefficient is any double. Scheduling refuses only one below 1, which
+        // infinity and NaN are not, and a refusal here would come at every poll
+        // (common/retrypolicy/retry_policy.go:117-119 @ v1.32.0).
         if let Some(policy) = &task.retry_policy {
             i32::try_from(policy.maximum_attempts)
                 .map_err(|_| tokeira_runtime::InvalidActivityStart)?;
-            ensure!(
-                policy.backoff_coefficient.is_finite(),
-                tokeira_runtime::InvalidActivityStart
-            );
         }
         for value in [
             task.schedule_to_close_timeout,

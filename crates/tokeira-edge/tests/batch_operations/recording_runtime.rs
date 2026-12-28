@@ -442,6 +442,7 @@ impl WorkflowRuntimeApi for RecordingRuntime {
         _execution: ExecutionRef,
         _query_type: String,
         _query_args: Payloads,
+        _reject_condition: tokeira_proto::enums::QueryRejectCondition,
         _timeout: Duration,
     ) -> Result<QueryResult> {
         unreachable!()

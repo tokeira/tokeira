@@ -1,0 +1,5 @@
+kind: fixed
+body: A Nexus cancel request of a workflow carries the operation token in the deprecated operation_id field as well, as in v1.32.0, for handlers that read only that field.
+time: 2026-12-23T19:14:40+00:00
+custom:
+    Slice: ff1346a3-9f94-4d91-a7c3-70b250985b31

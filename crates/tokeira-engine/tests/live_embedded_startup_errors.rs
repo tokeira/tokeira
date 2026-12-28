@@ -20,8 +20,9 @@ use tokeira_proto::workflowservice::{GetSystemInfoRequest, GetSystemInfoResponse
 use tokeira_storage::dsql::{
     ConnectionControlLeaseRepository, ControlLeaseAcquireRequest, ControlLeaseClusterIdentity,
     MigrationRunner, OWNER_ADMISSION_MARGIN, OwnershipAdmissionGate,
-    SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
-    schema_state_for_tests::observe,
+    SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION, StoreUpgradeRefusal,
+    control_lease_state_for_tests,
+    schema_state_for_tests::{self, observe},
 };
 
 /// The test holds the owner claim across a whole engine start, so it holds it
@@ -128,6 +129,7 @@ async fn embedded_startup_errors_identify_schema_policy_and_held_claims() -> Res
             &mut connection,
             &ControlLeaseAcquireRequest {
                 claim_name: "schema-migration".to_owned(),
+                holder_release: None,
                 cluster: cluster.identity(),
                 owner_id: migration_owner.to_owned(),
                 lease_duration: SCHEMA_MIGRATION_LEASE_DURATION,
@@ -183,6 +185,31 @@ async fn embedded_startup_errors_identify_schema_policy_and_held_claims() -> Res
     serving?;
     shutdown?;
 
+    let count = cluster
+        .config(DsqlMigrationPolicy::Automatic)
+        .server
+        .infrastructure
+        .placement
+        .shard_count;
+    for name in schema_state_for_tests::CONVERSIONS {
+        schema_state_for_tests::interrupt_conversion(&mut connection, name).await?;
+        let markers = schema_state_for_tests::markers(&mut connection).await?;
+        let state = schema_state_for_tests::state(&mut connection).await?;
+        let claim = control_lease_state_for_tests::claim(&mut connection, "embedded-owner").await?;
+        let error = refused_start(cluster.config(DsqlMigrationPolicy::Automatic)).await?;
+        ensure!(
+            matches!(error, EmbeddedEngineStartError::StoreUpgrade(StoreUpgradeRefusal::Conversion(found)) if found == name),
+            "{error}"
+        );
+        ensure!(error.to_string().contains("0.9.1"));
+        ensure!(schema_state_for_tests::state(&mut connection).await? == state);
+        ensure!(schema_state_for_tests::markers(&mut connection).await? == markers);
+        ensure!(
+            control_lease_state_for_tests::claim(&mut connection, "embedded-owner").await? == claim
+        );
+        schema_state_for_tests::reset_markers(&mut connection, count).await?;
+    }
+
     leases.bootstrap(&mut connection).await?;
     let owner = "startup-errors-test-engine-owner";
     let owner_guard = leases
@@ -190,6 +217,7 @@ async fn embedded_startup_errors_identify_schema_policy_and_held_claims() -> Res
             &mut connection,
             &ControlLeaseAcquireRequest {
                 claim_name: "embedded-owner".to_owned(),
+                holder_release: Some(tokeira_build_info::TOKEIRA_VERSION),
                 cluster: cluster.identity(),
                 owner_id: owner.to_owned(),
                 lease_duration: TEST_OWNER_HOLD,

@@ -489,8 +489,7 @@ workers and not the server's own, unless I ask for them.
 12. WHEN a heartbeat crosses nodes, THE owner SHALL authorize the receiving
     method with the caller's credentials in the requested namespace.
     A shutdown uses `ShutdownWorker`. A Nexus observation uses
-    `RecordWorkerHeartbeat` until the release floor guarantees that every
-    owner understands an observation under `PollNexusTaskQueue`.
+    `RecordWorkerHeartbeat`, whichever release the owner runs.
     The entry node checks the poll and each scoped observation first
     (`common/authorization/interceptor.go:160-172 @ v1.32.0`).
 13. WHEN forwarding a Nexus observation, THE edge SHALL never start a

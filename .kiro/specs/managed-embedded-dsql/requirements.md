@@ -207,7 +207,9 @@ and digest validation always occurs before the version decision.
 |---|---|---|
 | Any known checksum differs, or applicable migration digest differs | Reject | Reject |
 | `C < MIN` | Reject as unsupported; do not attempt a partial migration | Reject as unsupported |
-| `MIN <= C < TARGET` | Apply the verified ordered migrations to `TARGET` | Reject with migration-required status |
+| `MIN <= C < TARGET`, no node has served from the store | Apply the verified ordered migrations to `TARGET` | Reject with migration-required status |
+| `MIN <= C < TARGET`, the store has been served from V136 or later | Prepare the missing migrations and leave the ledger as it is (5.5) | Continue if all of them are prepared already, otherwise reject with migration-required status |
+| `C < TARGET`, the store has been served and `C` is below V136 | Reject: the store has to be served once with 0.9.1 first | Reject likewise |
 | `C == TARGET` | Continue | Continue |
 | `TARGET < C <= MAX` | Continue without a down-migration | Continue |
 | `C > MAX` or an applied version is unknown to the readable set | Reject as a future incompatible schema | Reject as a future incompatible schema |
@@ -439,14 +441,23 @@ automatic migration policy.
 5.2 WHEN existing DSQL mode omits a migration policy, THE embedded engine SHALL reject
 the configuration.
 
+A store that a release has served from is a served store. The migrations that it lacks are
+prepared first: their tables and columns are added, the ledger stays as it is, and the
+older release goes on serving
+([online-upgrades](../online-upgrades/requirements.md) Requirement 4).
+
 5.3 WHEN distributed DSQL mode omits a migration policy, THE Tokeira process SHALL
-apply the validate-only policy.
+prepare a served store as under the automatic policy (5.14).
 
 5.4 WHEN validate-only policy observes `MIN <= C < TARGET`, THE compatibility checker
-SHALL return a migration-required failure without changing the schema.
+SHALL return a migration-required failure without changing the schema, unless every
+missing migration is prepared already.
 
-5.5 WHEN automatic policy observes `MIN <= C < TARGET`, THE migration runner SHALL apply
-the ordered verified migrations through `TARGET`.
+5.5 WHEN automatic policy observes `MIN <= C < TARGET` on a store that hasn't served yet,
+THE migration runner SHALL apply the ordered verified migrations through `TARGET`. On a
+served store it SHALL prepare them. THE engine SHALL record those, with the metadata of
+5.10, only once it holds its ownership claim and nobody holds the other one
+([online-upgrades](../online-upgrades/requirements.md) Requirements 2.11 and 15.5).
 
 5.6 BEFORE applying a migration, THE migration runner SHALL validate the checksums of all
 previously applied known migrations.
@@ -473,7 +484,9 @@ runner SHALL apply the same compatibility and fencing checks as managed mode.
 migration runner SHALL leave schema state unchanged.
 
 5.14 WHEN distributed DSQL mode selects automatic migration, THE Tokeira process SHALL
-refuse to start before it connects to DSQL
+prepare what a served store lacks. IT SHALL refuse to start on a store without a Tokeira
+schema, or on one whose creation isn't finished, because only `tkr schema setup` or an
+embedded engine creates a store
 ([distributed-schema-startup-check](../distributed-schema-startup-check/bugfix.md)).
 
 ### Requirement 6: DynamoDB-free Embedded DSQL Admission Control

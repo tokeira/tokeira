@@ -222,8 +222,7 @@ round-trip (the *poll/respond* token) is unchanged.
 
   **tokeira scope — completion-handler metric tests are a deliberate deviation, out of public scope.**
   The corpus completion-handler *metric* tests (`TestNexusOperationAsyncCompletion`,
-  `TestNexusOperationAsyncFailure`, `TestNexusOperationAsyncCompletionErrors`) decode/mutate/re-encode the
-  callback token with Temporal's `CallbackTokenGenerator` and assert on
+  `TestNexusOperationAsyncCompletionErrors`) decode/mutate/re-encode the callback token with Temporal's `CallbackTokenGenerator` and assert on
   `StateMachineRef.MachineInitialVersionedTransition` staleness — i.e. they assert Temporal's **internal**
   `NexusOperationCompletion` proto token wire format and the per-run state-machine staleness model that
   tokeira **deliberately does not adopt** (opaque versioned token + op-fencing as the staleness analogue,
@@ -262,9 +261,10 @@ round-trip (the *poll/respond* token) is unchanged.
 The POST body/headers follow the Nexus completion wire shape v1.31.0's `CompletionHTTPClient`/
 `completionHandler` use: `Nexus-Operation-State` ∈ {`succeeded`,`failed`,`canceled`};
 `Temporal-Callback-Token` header; succeeded → result `Payload` body with the payload serializer
-content-type; failed/canceled → a Nexus `Failure` body (the originator decodes it back to a kernel
-failure payload, reusing the `RespondNexusTaskFailed` failure conversion already in
-`translate/nexus.rs`). Links (the workflow-event start link from `GetNexusCompletion`) are carried as
+content-type; failed/canceled → a Nexus `Failure` body, which the originator decodes back to a kernel
+failure payload. A node of 0.9.1 has a body of its own instead. The
+[Nexus design](../v132-nexus/design.md) says which body goes out when, and that either is read.
+Links (the workflow-event start link from `GetNexusCompletion`) are carried as
 `Nexus-Link` headers; link delivery is best-effort (non-essential to resolution), matching v1.31.0.
 
 ### 6. Durable callback lifecycle (`tokeira-kernel` + a runtime scanner)

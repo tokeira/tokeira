@@ -9,6 +9,8 @@
 use std::{fmt::Write as _, fs::OpenOptions, io::Write as _};
 
 use anyhow::Result;
+#[cfg(feature = "dsql-integration")]
+use sqlx::Execute;
 use sqlx::{PgExecutor, PgPool, Postgres, QueryBuilder, postgres::PgArguments};
 
 /// How many entries the lowest step of a plan, the B-tree scan, reads at least if the range
@@ -168,6 +170,208 @@ pub(crate) async fn check_looks(
     keep(&report)?;
     assert!(faults.is_empty(), "{faults:#?}\n{report}");
     Ok(())
+}
+
+/// Why `plan` reads anything but one entry of each index in `points`, found by the column
+/// that is named with the index.
+fn point_fault(plan: &[String], points: &[(&str, &str)]) -> Option<&'static str> {
+    // How many lines have `text`, if each has the `part` of a point and no point is without one.
+    let of_points = |text: &str, part: &dyn Fn(&(&str, &str)) -> String| {
+        let parts: Vec<_> = points.iter().map(part).collect();
+        let lines: Vec<_> = plan.iter().filter(|line| line.contains(text)).collect();
+        let known = lines
+            .iter()
+            .all(|line| parts.iter().any(|part| line.contains(part)));
+        let complete = parts
+            .iter()
+            .all(|part| lines.iter().any(|line| line.contains(part)));
+        (known && complete).then_some(lines.len())
+    };
+    // DSQL keeps a table's rows in its primary key, so a row read by the key is one as well.
+    let own = |point: &(&str, &str)| format!("Index Only Scan using {} on ", point.0);
+    if of_points(" Scan using ", &own) != Some(points.len()) {
+        return Some("it reads other indexes than expected");
+    }
+    // DSQL names a condition at the scan of an index and again at the B-tree scan below it.
+    if of_points("Index Cond:", &|point| format!("({} = ", point.1)).is_none() {
+        return Some("a range is open");
+    }
+    if plan.iter().any(|line| line.contains("Filter")) {
+        return Some("an index can't test every condition");
+    }
+    if plan
+        .iter()
+        .filter_map(|line| actual_rows(line))
+        .any(|rows| rows > 1)
+    {
+        return Some("a step returns more than one row");
+    }
+    None
+}
+
+/// Check that `sql` reads one entry of each index in `points` and no more, before `analyze`
+/// renews the table's statistics and after. `analyze` is `ANALYZE` and the table's name, and
+/// the table has to have many rows.
+pub(crate) async fn check_points(
+    pool: &PgPool,
+    analyze: &'static str,
+    sql: &str,
+    arguments: &dyn Fn() -> Result<PgArguments>,
+    points: &[(&str, &str)],
+) -> Result<()> {
+    let (mut report, mut faults) = (String::new(), Vec::new());
+    for renewed in [false, true] {
+        if renewed {
+            sqlx::query(analyze).execute(pool).await?;
+        }
+        let plan = explain(pool, "EXPLAIN ANALYZE ", sql, arguments()?).await?;
+        if let Some(fault) = point_fault(&plan, points) {
+            faults.push(format!("statistics renewed: {renewed}: {fault}"));
+        }
+        writeln!(report, "\nrenewed: {renewed}\n{sql}\n{}", plan.join("\n"))?;
+    }
+    keep(&report)?;
+    assert!(faults.is_empty(), "{faults:#?}\n{report}");
+    Ok(())
+}
+
+/// The most rows that a step of `plan` returned or left out, all its loops together.
+fn most_rows(plan: &[String]) -> Option<usize> {
+    let number = |text: &str| {
+        let digits = text.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse::<usize>().ok()
+    };
+    let rows = |line: &String| {
+        if let Some((_, removed)) = line.split_once("Rows Removed by Filter: ") {
+            return number(removed);
+        }
+        let (_, loops) = line.split_once("(actual ")?.1.split_once("loops=")?;
+        Some(actual_rows(line)? * number(loops)?)
+    };
+    plan.iter().filter_map(rows).max()
+}
+
+/// The pages of a scan: the place where each begins, and its statement.
+#[cfg(feature = "dsql-integration")]
+pub(crate) type Pages = Vec<(&'static str, QueryBuilder<Postgres>)>;
+
+/// Check that no step of a page reads more than three times the `limit` of its rows, before
+/// `analyze` renews the table's statistics and after. `analyze` is `ANALYZE` and the table's
+/// name, and the table has to have many rows.
+///
+/// Three times leaves room for the [`BTREE_PAGE_ENTRIES`] that the lowest step reads at once.
+#[cfg(feature = "dsql-integration")]
+pub(crate) async fn check_pages(
+    pool: &PgPool,
+    analyze: &'static str,
+    limit: usize,
+    pages: &dyn Fn() -> Pages,
+) -> Result<()> {
+    let (mut report, mut faults) = (String::new(), Vec::new());
+    for renewed in [false, true] {
+        if renewed {
+            sqlx::query(analyze).execute(pool).await?;
+        }
+        for (place, mut page) in pages() {
+            let mut query = page.build();
+            let arguments = query.take_arguments().map_err(anyhow::Error::from_boxed)?;
+            let arguments = arguments.expect("a page binds its shard");
+            let sql = query.sql().as_str().to_owned();
+            let plan = explain(pool, "EXPLAIN ANALYZE ", &sql, arguments).await?;
+            let most = most_rows(&plan);
+            let state = format!("{analyze}, statistics renewed: {renewed}, a page {place}");
+            if most.is_none_or(|rows| rows > 3 * limit) {
+                faults.push(format!("{state}: a step reads {most:?} rows"));
+            }
+            writeln!(report, "\n{state}\n{sql}\n{}", plan.join("\n"))?;
+        }
+    }
+    keep(&report)?;
+    assert!(faults.is_empty(), "{faults:#?}\n{report}");
+    Ok(())
+}
+
+// Lines of plans that a live cluster gave, one of them with more loops.
+#[test]
+fn rows_that_a_page_leaves_out_are_rows_that_it_reads() {
+    let most = |plan: &[&str]| {
+        let plan: Vec<_> = plan.iter().map(|line| (*line).to_owned()).collect();
+        most_rows(&plan)
+    };
+    let scan = "->  Index Scan using idx_schedule_wake on tokeira_schedule  (cost=228.15..234.07 rows=960 width=59) (actual time=2.415..2.445 rows=16 loops=1)";
+    let lowest = "-> B-Tree Scan on idx_schedule_wake  (cost=100.14..104.15 rows=1 width=83 loops=1) (actual rows=157 loops=1)";
+    let probe = "-> B-Tree Scan on nexus_endpoint_pkey  (cost=204.35..208.35 rows=1 width=216 loops=1) (actual rows=1 loops=300)";
+    let removed = "Rows Removed by Filter: 468";
+    assert_eq!(most(&[scan]), Some(16));
+    assert_eq!(most(&[scan, lowest]), Some(157));
+    assert_eq!(most(&[scan, lowest, probe]), Some(300));
+    assert_eq!(most(&[scan, removed, lowest, probe]), Some(468));
+    assert_eq!(most(&["Planning Time: 4.283 ms"]), None);
+}
+
+/// The plan that a live cluster gave for a row found by its name among 500.
+const TWO_POINTS: &str = "\
+Index Only Scan using nexus_endpoint_pkey on nexus_endpoint  (cost=204.35..208.35 rows=1 width=216) (actual time=1.252..1.300 rows=1 loops=1)
+  Index Cond: (endpoint_id = $0)
+  -> Storage Scan on nexus_endpoint_pkey  (cost=204.35..208.35 rows=1 width=216 loops=1) (actual rows=1 loops=1)
+      Projections: endpoint_id, name, version, description, target_url, target_namespace_id, target_namespace_name, target_task_queue, created_time_unix_nanos, last_modified_time_unix_nanos
+      -> B-Tree Scan on nexus_endpoint_pkey  (cost=204.35..208.35 rows=1 width=216 loops=1) (actual rows=1 loops=1)
+          Index Cond: (endpoint_id = $0)
+  InitPlan 1 (returns $0)
+    ->  Index Only Scan using nexus_endpoint_name_key on nexus_endpoint nexus_endpoint_1  (cost=100.18..104.18 rows=1 width=16) (actual time=0.534..0.565 rows=1 loops=1)
+          Index Cond: (name = 'planned-250'::text)
+          -> Storage Scan on nexus_endpoint_name_key  (cost=100.18..104.18 rows=1 width=16 loops=1) (actual rows=1 loops=1)
+              Projections: endpoint_id
+              -> B-Tree Scan on nexus_endpoint_name_key  (cost=100.18..104.18 rows=1 width=16 loops=1) (actual rows=1 loops=1)
+                  Index Cond: (name = 'planned-250'::text)
+Planning Time: 4.283 ms
+Execution Time: 1.365 ms";
+
+#[test]
+fn a_plan_that_reads_more_than_its_points_is_a_fault() {
+    const POINTS: [(&str, &str); 2] = [
+        ("nexus_endpoint_name_key", "name"),
+        ("nexus_endpoint_pkey", "endpoint_id"),
+    ];
+    let fault = |plan: &[String]| point_fault(plan, &POINTS);
+    let live: Vec<_> = TWO_POINTS.lines().map(str::to_owned).collect();
+    assert_eq!(fault(&live), None);
+
+    // The plan with another text in line `at`.
+    let with = |at: usize, text: &str, now: &str| {
+        let mut plan = live.clone();
+        plan[at] = plan[at].replace(text, now);
+        assert_ne!(plan, live);
+        plan
+    };
+    let others = Some("it reads other indexes than expected");
+    assert_eq!(fault(&[]), others);
+    assert_eq!(fault(&live[..7]), others);
+    assert_eq!(fault(&with(7, "nexus_endpoint_name_key", "other")), others);
+    assert_eq!(fault(&with(0, "Index Only Scan", "Index Scan")), others);
+    let twice = [&live[..], &live[7..]].concat();
+    assert_eq!(fault(&twice), others);
+
+    let open = Some("a range is open");
+    for at in [1, 5, 8, 12] {
+        assert_eq!(fault(&with(at, " = ", " > ")), open);
+    }
+    let mut unbounded = live.clone();
+    unbounded.retain(|line| !line.contains("(name = "));
+    assert_eq!(fault(&unbounded), open);
+
+    let mut filtered = live.clone();
+    filtered.insert(9, "Rows Removed by Filter: 499".to_owned());
+    assert_eq!(
+        fault(&filtered),
+        Some("an index can't test every condition")
+    );
+    for at in [0, 2, 4, 7, 9, 11] {
+        assert_eq!(
+            fault(&with(at, "rows=1 loops=1)", "rows=500 loops=1)")),
+            Some("a step returns more than one row")
+        );
+    }
 }
 
 // Lines of plans that a live cluster gave, with an index's name put in. They have to be

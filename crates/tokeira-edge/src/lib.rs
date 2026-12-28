@@ -85,8 +85,8 @@
 //!   (those are in `tokeira-chasm-activity`). Enabled by default
 //!   (chasm/lib/activity/config.go:11-15 @ v1.32.0).
 //! - **Nexus endpoints** — [`nexus_endpoint`] is the OperatorService endpoint-admin
-//!   registry CRUD; it reads/writes the neutral `NexusEndpointStore` that runtime
-//!   dispatch also resolves against. Endpoint *operation execution* / task transport
+//!   registry CRUD; it reads and writes the stored endpoints that runtime dispatch
+//!   on every node resolves against. Endpoint *operation execution* / task transport
 //!   is a separate, larger surface owned elsewhere.
 //! - **Projection** — visibility list/count/describe read models come from
 //!   `tokeira-projection`; the edge re-exposes them but does not own them.

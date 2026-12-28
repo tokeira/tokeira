@@ -30,10 +30,9 @@ use crate::{
     activity_timeout::ActivityTrackingState,
     lane::{DispatchPublisher, LaneHandle, spawn_lane},
     nexus::{
-        InMemoryNexusEndpointStore, NexusCancelResult, NexusCompletionDeps,
-        NexusCompletionRuntimeConfig, NexusEndpointRegistry, NexusEndpointSpec,
-        NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient, NexusNamespaceResolver,
-        NexusStartCallback, NexusStartResult, NexusTimeoutTrackingState,
+        NexusCancelResult, NexusCompletionDeps, NexusCompletionRuntimeConfig,
+        NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget, NexusHttpClient,
+        NexusNamespaceResolver, NexusStartCallback, NexusStartResult, NexusTimeoutTrackingState,
     },
     runtime::{RuntimeConfig, tests::sample_start_request},
     shard::ShardOwner,
@@ -373,16 +372,16 @@ impl Fixture {
         target: NexusEndpointSpecTarget,
         clock: Arc<dyn tokeira_clock::Clock>,
     ) -> TokeiraRuntime<Repository> {
-        Self::advance_after_restart(self.build_target(client, target, clock)).await
+        Self::advance_after_restart(self.build_target(client, target, clock).await).await
     }
 
-    fn build_target(
+    async fn build_target(
         &self,
         client: Arc<NexusClient>,
         target: NexusEndpointSpecTarget,
         clock: Arc<dyn tokeira_clock::Clock>,
     ) -> TokeiraRuntime<Repository> {
-        let endpoints = Arc::new(InMemoryNexusEndpointStore::new());
+        let endpoints = NexusEndpointRegistry::default();
         endpoints
             .create(
                 NexusEndpointSpec {
@@ -392,6 +391,7 @@ impl Fixture {
                 },
                 0,
             )
+            .await
             .unwrap();
         let config = RuntimeConfig::default();
         TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
@@ -402,7 +402,7 @@ impl Fixture {
             config.workflow_timeout_scanner,
             config.activity_timeout_scanner,
             config.nexus_timeout_scanner,
-            NexusEndpointRegistry::new(endpoints),
+            endpoints,
             client,
             NexusCompletionDeps {
                 config: NexusCompletionRuntimeConfig {
@@ -1383,13 +1383,15 @@ async fn breaker_wait_preserves_attempt_and_deadline_or_recovers_once() {
         let fixture = nexus_before_restart(1, cancel, expires.then(|| Duration::seconds(10))).await;
         let clock = Arc::new(WorkerClock(Mutex::new(fixture.source.now)));
         let client = Arc::new(NexusClient::default());
-        let runtime = fixture.build_target(
-            client.clone(),
-            NexusEndpointSpecTarget::External {
-                url: "https://nexus.example.test".into(),
-            },
-            clock.clone(),
-        );
+        let runtime = fixture
+            .build_target(
+                client.clone(),
+                NexusEndpointSpecTarget::External {
+                    url: "https://nexus.example.test".into(),
+                },
+                clock.clone(),
+            )
+            .await;
         let broker = runtime.nexus_task_broker();
         let key = crate::circuit_breaker::Destination::nexus(
             fixture.source.namespace_id,
@@ -1620,6 +1622,7 @@ async fn expired_worker_offer_balances_demand_once_with_or_without_poll() {
                     requested_event_id: Some(row.incarnation.requested_event),
                 },
                 crate::NexusTaskRequest::CancelOperation {
+                    endpoint: "endpoint".into(),
                     service: "service".into(),
                     operation: "operation".into(),
                     operation_id: "operation".into(),
@@ -1753,15 +1756,17 @@ async fn breaker_worker_probe_releases_on_loss_and_settles_only_once() {
         let now = fixture.source.now;
         let clock = Arc::new(WorkerClock(Mutex::new(now)));
         let ns = fixture.source.namespace_id;
-        let runtime = fixture.build_target(
-            Arc::new(NexusClient::default()),
-            NexusEndpointSpecTarget::Worker {
-                namespace_name: "caller".into(),
-                namespace_id: ns.0.to_string(),
-                task_queue: "worker".into(),
-            },
-            clock.clone(),
-        );
+        let runtime = fixture
+            .build_target(
+                Arc::new(NexusClient::default()),
+                NexusEndpointSpecTarget::Worker {
+                    namespace_name: "caller".into(),
+                    namespace_id: ns.0.to_string(),
+                    task_queue: "worker".into(),
+                },
+                clock.clone(),
+            )
+            .await;
         let broker = runtime.nexus_task_broker();
         let key = crate::circuit_breaker::Destination::nexus(ns, "exploration", false);
         let then = now - Duration::seconds(61);
@@ -1934,6 +1939,10 @@ async fn run_and_operation_timeouts_retire_only_unpolled_worker_routes() {
             assert_eq!(broker.route_counts().await, (usize::from(poll), 0));
             *clock.0.lock().unwrap() += Duration::seconds(20);
             tokio::time::advance(std::time::Duration::from_secs(20)).await;
+            let runtime = Fixture::advance_after_restart(runtime).await;
+            // The driver has seen by now that the row is gone, so the next sweep drops
+            // the route.
+            *clock.0.lock().unwrap() += Duration::seconds(1);
             let _runtime = Fixture::advance_after_restart(runtime).await;
             assert_eq!(broker.route_counts().await, (0, 0));
             if let Some(task) = task {
@@ -1978,6 +1987,10 @@ async fn lost_close_notification_sweeps_worker_routes_without_a_new_publish() {
         assert_eq!(broker.route_counts().await, (1, usize::from(!poll)));
         *clock.0.lock().unwrap() += Duration::seconds(20);
         tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        let runtime = Fixture::advance_after_restart(runtime).await;
+        // The driver has seen by now that the row is gone, so the next sweep drops the
+        // route.
+        *clock.0.lock().unwrap() += Duration::seconds(1);
         let _runtime = Fixture::advance_after_restart(runtime).await;
         assert_eq!(broker.route_counts().await, (0, 0));
     }
@@ -2754,9 +2767,9 @@ proptest! {
             let due = phase <= 1;
             prop_assert_eq!(client.calls.lock().unwrap().len(), usize::from(due), "repeated scans must not overlap a pending callback HTTP attempt");
             if due {
-                let expected = if failed { crate::nexus::NexusCompletion::Failed(crate::nexus::NexusCompletionFailureBody {
-                    message: "operation failed".into(), failure: payload,
-                }.encode()) } else { crate::nexus::NexusCompletion::Succeeded(Payloads(vec![payload])) };
+                let expected = if failed { crate::nexus::NexusCompletion::Failed(crate::completion_failure_body(
+                    "operation failed", &payload, "", false,
+                )) } else { crate::nexus::NexusCompletion::Succeeded(Payloads(vec![payload])) };
                 prop_assert_eq!(client.calls.lock().unwrap()[0].clone(), expected);
                 client.release.notify_one();
                 for _ in 0..128 { tokio::task::yield_now().await; }
@@ -2872,8 +2885,11 @@ proptest! {
                 fixture.target.run_id = RunId::new();
                 fixture.target.run_key = RunKey::derive(fixture.target.namespace_id, &fixture.target.workflow_id, fixture.target.run_id);
                 fixture.target.request.request_id.0 = "next-child".into();
-                fixture.target.first_execution_run_id = Some(if lineage == 2 { RunId::new() } else { first });
-                fixture.target.continued_execution_run_id = Some(first);
+                // A run of another chain names no run of this one.
+                let before = if lineage == 2 { RunId::new() } else { first };
+                fixture.target.first_execution_run_id = Some(before);
+                fixture.target.continued_execution_run_id = Some(before);
+                fixture.target.original_execution_run_id = Some(fixture.target.run_id);
                 if lineage == 3 { fixture.target.parent_run_key = Some(RunKey::new()); fixture.target.parent_run_id = Some(RunId::new()); }
                 if lineage == 4 { fixture.target.parent_initiated_event_id += 1; }
                 applied(fixture.lane.submit(fixture.target.run_key, Command::Start(fixture.target.clone())).await.unwrap());

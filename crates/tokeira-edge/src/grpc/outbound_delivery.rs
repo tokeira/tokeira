@@ -164,24 +164,35 @@ impl OutboundDeliveryTransport for RemoteOutboundDelivery {
         .max_encoding_message_size(MAX_REFERENCE_BYTES);
         match tokio::time::timeout(timeout, client.deliver(request)).await? {
             Ok(response) => decode_outcome(response.into_inner(), &reference),
-            Err(status) => peer_refusal(status, reference.phase),
+            Err(status) => peer_refusal(status, &reference),
         }
     }
 }
 
-fn peer_refusal(status: Status, phase: DeliveryPhase) -> Result<OutboundDeliveryOutcome> {
+fn peer_refusal(
+    status: Status,
+    reference: &OutboundDeliveryReference,
+) -> Result<OutboundDeliveryOutcome> {
+    let system = reference.phase.system_call_id().is_some();
     // Freeze the old decoder's exact refusal independently of our own
     // diagnostics. Other transport statuses carry no service answer either,
     // but remain transport errors for the caller's normal unavailable path.
-    if phase.system_call_id().is_some()
+    if (system || reference.exact)
         && status.code() == tonic::Code::InvalidArgument
         && status.message() == "malformed outbound reference"
     {
-        return Ok(OutboundDeliveryOutcome::Retryable);
+        // 0.9.1 answers each phase number that it doesn't know like this,
+        // before it reads or writes anything (decode_reference in
+        // crates/tokeira-edge/src/grpc/outbound_delivery.rs @ v0.9.1). An
+        // owner of this release would give a damaged exact reference the same
+        // answer. That is tried again too, so nothing is lost by the mix-up.
+        return Ok(if reference.exact {
+            OutboundDeliveryOutcome::OlderReceiver
+        } else {
+            OutboundDeliveryOutcome::Retryable
+        });
     }
-    if phase.system_call_id().is_some()
-        && let Some(message) = super::status_limit::limited_message(status.message())
-    {
+    if system && let Some(message) = super::status_limit::limited_message(status.message()) {
         return Err(Status::new(status.code(), message).into());
     }
     Err(status.into())
@@ -224,17 +235,31 @@ fn decode_fields(
     {
         return Err(invalid());
     }
-    let phase = match wire::OutboundDeliveryPhase::try_from(value.phase).map_err(|_| invalid())? {
-        wire::OutboundDeliveryPhase::ChildStart => DeliveryPhase::ChildStart,
-        wire::OutboundDeliveryPhase::ChildReplace => DeliveryPhase::ChildReplace,
+    let wire_phase = wire::OutboundDeliveryPhase::try_from(value.phase).map_err(|_| invalid())?;
+    let exact = matches!(
+        wire_phase,
+        wire::OutboundDeliveryPhase::ChildStartExact
+            | wire::OutboundDeliveryPhase::ChildReplaceExact
+            | wire::OutboundDeliveryPhase::ExternalExact
+            | wire::OutboundDeliveryPhase::ChildResultExact
+    );
+    let phase = match wire_phase {
+        wire::OutboundDeliveryPhase::ChildStart | wire::OutboundDeliveryPhase::ChildStartExact => {
+            DeliveryPhase::ChildStart
+        }
+        wire::OutboundDeliveryPhase::ChildReplace
+        | wire::OutboundDeliveryPhase::ChildReplaceExact => DeliveryPhase::ChildReplace,
         wire::OutboundDeliveryPhase::ChildRelease => DeliveryPhase::ChildRelease,
-        wire::OutboundDeliveryPhase::External => DeliveryPhase::External,
+        wire::OutboundDeliveryPhase::External | wire::OutboundDeliveryPhase::ExternalExact => {
+            DeliveryPhase::External
+        }
         wire::OutboundDeliveryPhase::ParentClose => DeliveryPhase::ParentClose,
-        wire::OutboundDeliveryPhase::ChildResult => DeliveryPhase::ChildResult,
+        wire::OutboundDeliveryPhase::ChildResult
+        | wire::OutboundDeliveryPhase::ChildResultExact => DeliveryPhase::ChildResult,
         wire::OutboundDeliveryPhase::SystemNexus => DeliveryPhase::SystemNexus {
             call_id: uuid(value.system_call_id.as_deref().ok_or_else(invalid)?)?,
         },
-        _ => return Err(invalid()),
+        wire::OutboundDeliveryPhase::Unspecified => return Err(invalid()),
     };
     if phase.system_call_id().is_none() && value.system_call_id.is_some() {
         return Err(invalid());
@@ -324,6 +349,7 @@ fn decode_fields(
             owner: value.source_owner,
             epoch: ShardEpoch(value.source_epoch),
         }),
+        exact,
     })
 }
 
@@ -371,14 +397,26 @@ fn encode_reference(
             )
         }
     };
-    let phase = match reference.phase {
-        DeliveryPhase::ChildStart => wire::OutboundDeliveryPhase::ChildStart,
-        DeliveryPhase::ChildReplace => wire::OutboundDeliveryPhase::ChildReplace,
-        DeliveryPhase::ChildRelease => wire::OutboundDeliveryPhase::ChildRelease,
-        DeliveryPhase::External => wire::OutboundDeliveryPhase::External,
-        DeliveryPhase::ParentClose => wire::OutboundDeliveryPhase::ParentClose,
-        DeliveryPhase::ChildResult => wire::OutboundDeliveryPhase::ChildResult,
-        DeliveryPhase::SystemNexus { .. } => wire::OutboundDeliveryPhase::SystemNexus,
+    let phase = match (reference.phase, reference.exact) {
+        (DeliveryPhase::ChildStart, false) => wire::OutboundDeliveryPhase::ChildStart,
+        (DeliveryPhase::ChildStart, true) => wire::OutboundDeliveryPhase::ChildStartExact,
+        (DeliveryPhase::ChildReplace, false) => wire::OutboundDeliveryPhase::ChildReplace,
+        (DeliveryPhase::ChildReplace, true) => wire::OutboundDeliveryPhase::ChildReplaceExact,
+        (DeliveryPhase::ChildRelease, false) => wire::OutboundDeliveryPhase::ChildRelease,
+        (DeliveryPhase::External, false) => wire::OutboundDeliveryPhase::External,
+        (DeliveryPhase::External, true) => wire::OutboundDeliveryPhase::ExternalExact,
+        (DeliveryPhase::ParentClose, false) => wire::OutboundDeliveryPhase::ParentClose,
+        (DeliveryPhase::ChildResult, false) => wire::OutboundDeliveryPhase::ChildResult,
+        (DeliveryPhase::ChildResult, true) => wire::OutboundDeliveryPhase::ChildResultExact,
+        (DeliveryPhase::SystemNexus { .. }, false) => wire::OutboundDeliveryPhase::SystemNexus,
+        // Sending the plain number instead would drop the sender's condition
+        // without a word.
+        (
+            DeliveryPhase::ChildRelease
+            | DeliveryPhase::ParentClose
+            | DeliveryPhase::SystemNexus { .. },
+            true,
+        ) => anyhow::bail!("{:?} has no exact phase", reference.phase),
     };
     Ok(wire::OutboundDeliveryRequest {
         source_run_key: source.0.as_bytes().to_vec(),
@@ -437,7 +475,12 @@ fn encode_outcome(outcome: OutboundDeliveryOutcome) -> wire::OutboundDeliveryRes
         }
         OutboundDeliveryOutcome::Obsolete => wire::OutboundDeliveryOutcome::Obsolete,
         OutboundDeliveryOutcome::NotOwner => wire::OutboundDeliveryOutcome::NotOwner,
-        OutboundDeliveryOutcome::Retryable => wire::OutboundDeliveryOutcome::Retryable,
+        // Only a sender's transport concludes that a receiver is older, so no
+        // receiver holds that outcome. It has no number, and a peer that got
+        // it would have to try again as well.
+        OutboundDeliveryOutcome::Retryable | OutboundDeliveryOutcome::OlderReceiver => {
+            wire::OutboundDeliveryOutcome::Retryable
+        }
     } as i32;
     response
 }

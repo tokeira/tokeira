@@ -198,6 +198,7 @@ async fn every_node_describes_a_version_with_the_rates_of_its_queues_homes() {
             5,
             Default::default(),
             NexusTaskRequest::CancelOperation {
+                endpoint: "endpoint".into(),
                 service: "service".into(),
                 operation: "operation".into(),
                 operation_id: "5".into(),

@@ -33,7 +33,11 @@ use tokio_util::sync::CancellationToken;
 use crate::successor::{SuccessorCause, SuccessorPlan, SuccessorTiming, load_started_event_inputs};
 
 use crate::{
-    lane::LaneHandle, metrics as runtime_metrics, scanner::pick_lane_for_run_key, shard::ShardOwner,
+    lane::LaneHandle,
+    metrics as runtime_metrics,
+    runtime::workflow_task::{workflow_retry, workflow_run_timeout_failure},
+    scanner::pick_lane_for_run_key,
+    shard::ShardOwner,
 };
 
 /// Preserve each validated start field unless a positive execution limit
@@ -83,8 +87,8 @@ pub struct WorkflowTimeoutEntry {
     /// the anchor for the execution timeout. `None` for an original run, where the
     /// execution clock coincides with `started_at`.
     pub first_run_started_at: Option<OffsetDateTime>,
-    /// Whether the run has a retry policy, which selects the `RetryState` reported
-    /// on a timeout (see `workflow_timeout_retry_state`).
+    /// Whether the run has a retry policy. The timeout itself reads the policy from the
+    /// run, since what follows also depends on the attempt and the policy's settings.
     pub has_retry_policy: bool,
 }
 
@@ -224,14 +228,17 @@ pub fn evaluate_workflow_timeout(
     None
 }
 
-/// Map a tracked run to the `RetryState` reported when it times out: a retrying
-/// workflow surfaces `Timeout`, one without a policy surfaces `RetryPolicyNotSet`.
-pub(crate) fn workflow_timeout_retry_state(entry: &WorkflowTimeoutEntry) -> RetryState {
-    if entry.has_retry_policy {
-        RetryState::Timeout
-    } else {
-        RetryState::RetryPolicyNotSet
-    }
+/// Whether the chain can still go on after a run timeout that is handled at `now`.
+///
+/// Temporal's timer for a run fires on the first whole millisecond after its deadline.
+/// The chain's deadline is rounded to a millisecond, so a run that has all of the chain's
+/// time always finds it reached, and closes as timed out without asking its retry policy.
+/// This scanner can wake within that millisecond, and must give the same answer then
+/// (service/history/shard/task_key_generator.go:76-78,
+/// service/history/timer_queue_active_task_executor.go:685-701 and common/util.go:585-588
+/// @ v1.32.0).
+fn chain_goes_on(deadline: Option<OffsetDateTime>, now: OffsetDateTime) -> bool {
+    deadline.is_none_or(|deadline| deadline - now > Duration::MILLISECOND)
 }
 
 /// Evaluate the tracked set once and submit a timeout command for each expired
@@ -435,7 +442,10 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
     now: OffsetDateTime,
 ) -> Result<()> {
     let lane = pick_lane_for_run_key(&lanes, lane_count, entry.run_key).clone();
-    let mut retry_selected = false;
+    // At the chain's deadline nothing follows, and the close says so whether or not the
+    // run has a retry policy (service/history/timer_queue_active_task_executor.go:687-701,834
+    // @ v1.32.0).
+    let mut retry_state = RetryState::Timeout;
     let mut new_execution_run_id = None;
     let mut successor_plan = None;
     // Execution expiration ends the entire chain. For a run timeout, every
@@ -445,49 +455,55 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
         && let tokeira_kernel::LoadedRun::Existing(state) = repo.load_run(entry.run_key).await?
     {
         let started = Box::new(load_started_event_inputs(&*repo, entry.run_key).await?);
-        let retry_backoff = state.retry_policy.as_ref().and_then(|policy| {
-            let attempts_ok =
-                policy.maximum_attempts == 0 || state.attempt < policy.maximum_attempts;
-            let backoff = crate::runtime::workflow_task::retry_backoff(policy, state.attempt);
-            // The run timeout and workflow failure paths both have event 1
-            // in hand, including the exact deadline inherited after a reset
-            // (service/history/timer_queue_active_task_executor.go:690-695
-            // and service/history/workflow/retry.go:108-111 @ v1.32.0).
-            let within_deadline = state
-                .execution_expiration(started.recorded_expiration)
-                .is_none_or(|deadline| {
-                    now.checked_add(backoff)
-                        .is_some_and(|next| next <= deadline)
-                });
-            (attempts_ok && within_deadline).then_some(backoff)
-        });
-        if let Some(backoff) = retry_backoff {
-            retry_selected = true;
-            new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
-            successor_plan = Some(SuccessorPlan::Retry {
-                started,
-                timing: SuccessorTiming { now, backoff },
-                cause: SuccessorCause::RunTimeout,
-            });
-        } else if let Some(schedule) = started.cron_schedule.as_deref().filter(|s| !s.is_empty()) {
-            // Execution time includes the first task's delay. Anchoring
-            // there keeps @every in phase even when timeout processing is
-            // late. Only a real next time gives the timeout a successor ID
-            // (service/history/workflow/mutable_state_impl.go:1786-1794,3061-3063
-            // and service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0).
-            let scheduled_time = deadline_after(
-                state.started_at,
-                state.workflow_start_delay.unwrap_or(Duration::ZERO),
-            );
-            if let Some(backoff) =
-                crate::schedule::cron_backoff_for_next_schedule(schedule, scheduled_time, now)
-            {
-                new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
-                successor_plan = Some(SuccessorPlan::Cron {
-                    started,
-                    timing: SuccessorTiming { now, backoff },
-                    cause: SuccessorCause::RunTimeout,
-                });
+        if chain_goes_on(state.execution_expiration(started.recorded_expiration), now) {
+            match workflow_retry(
+                &state,
+                &workflow_run_timeout_failure(),
+                started.recorded_expiration,
+                now,
+            ) {
+                Ok(backoff) => {
+                    retry_state = RetryState::InProgress;
+                    new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
+                    successor_plan = Some(SuccessorPlan::Retry {
+                        started,
+                        timing: SuccessorTiming { now, backoff },
+                        cause: SuccessorCause::RunTimeout,
+                    });
+                }
+                Err(declined) => {
+                    // The event keeps why there is no retry, also when a cron run follows.
+                    retry_state = declined;
+                    // Execution time includes the first task's delay. Anchoring
+                    // there keeps @every in phase even when timeout processing is
+                    // late. Only a real next time gives the timeout a successor ID
+                    // (service/history/workflow/mutable_state_impl.go:1786-1794,3061-3063
+                    // and service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0).
+                    let scheduled_time = deadline_after(
+                        state.started_at,
+                        state.workflow_start_delay.unwrap_or(Duration::ZERO),
+                    );
+                    let next = started
+                        .cron_schedule
+                        .as_deref()
+                        .filter(|schedule| !schedule.is_empty())
+                        .and_then(|schedule| {
+                            crate::schedule::cron_backoff_for_next_schedule(
+                                schedule,
+                                scheduled_time,
+                                now,
+                            )
+                        });
+                    if let Some(backoff) = next {
+                        new_execution_run_id =
+                            Some(tokeira_types::RunId(lane.identities.next_uuid()));
+                        successor_plan = Some(SuccessorPlan::Cron {
+                            started,
+                            timing: SuccessorTiming { now, backoff },
+                            cause: SuccessorCause::RunTimeout,
+                        });
+                    }
+                }
             }
         }
     }
@@ -498,16 +514,7 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
                 WorkflowTimeoutViolation::ExecutionTimeout => WorkflowTimeoutType::ExecutionTimeout,
                 WorkflowTimeoutViolation::RunTimeout => WorkflowTimeoutType::RunTimeout,
             },
-            // `RetryState` reflects the RETRY policy, not the
-            // cron continuation: a retry successor surfaces
-            // `InProgress`, while a cron successor (or terminal)
-            // reports the policy-derived state — `RetryPolicyNotSet`
-            // when the cron workflow has no retry policy.
-            retry_state: if retry_selected {
-                RetryState::InProgress
-            } else {
-                workflow_timeout_retry_state(&entry)
-            },
+            retry_state,
             new_execution_run_id,
             now,
         }),

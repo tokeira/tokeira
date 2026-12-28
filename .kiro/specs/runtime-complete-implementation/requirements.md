@@ -522,14 +522,14 @@ These criteria apply only to the separate start after an explicit storage size r
 3. THE Sweeper SHALL find dispatchable activity attempts in their due `activity_dispatch` rows and republish them to the Activity_Broker (`runtime-sweeper-recovery` Requirement 5.1).
 4. THE Sweeper SHALL scan `timer_bucket` for due timers and inject `TimerDue` commands into the appropriate run actor mailboxes.
 
-### Requirement 11.2: Expired Sticky Claim Cleanup
+### Requirement 11.2: Sticky Task Deadlines
 
-**User Story:** As a Tokeira developer, I want the sweeper to clear expired sticky claims, so that workflow tasks are not stuck waiting for a dead worker.
+**User Story:** As a Tokeira developer, I want the sweeper to restore the deadlines of sticky workflow tasks, so that workflow tasks are not stuck waiting for a dead worker.
 
 #### Acceptance Criteria
 
-1. THE Sweeper SHALL identify runs with sticky affinity where the sticky expiry has passed.
-2. WHEN an expired sticky claim is found on a pending workflow task, THE Sweeper SHALL republish the task to the Broker without sticky preference so it can be matched to any compatible worker.
+1. THE Sweeper SHALL restore the stored schedule-to-start deadline of each pending sticky workflow task, also when it has passed. The sticky affinity itself has no expiry.
+2. WHEN that deadline passes before the task starts, THE Runtime SHALL time the task out. The timeout SHALL clear the sticky affinity and schedule a new task on the normal queue, so it can be matched to any compatible worker.
 
 ### Requirement 11.3: Shard Lease Acquisition and Epoch Fencing
 

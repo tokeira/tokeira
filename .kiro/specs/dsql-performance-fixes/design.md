@@ -441,7 +441,7 @@ metrics::record_dsql_statement_duration("commit_transition", "load_hot", stmt_st
 
 New metrics:
 - `tokeira_dsql_class_permit_wait_duration_seconds` — histogram with `class` label
-- `tokeira_dsql_pool_waiting` — gauge with `class` label (number of operations currently waiting)
+- `tokeira_dsql_pool_waiting_requests` — gauge with `class` label (number of operations currently waiting)
 
 ```rust
 pub async fn acquire(self: &Arc<Self>, class: DbClass, deadline: Option<Instant>) -> Result<ClassPermit> {
@@ -575,7 +575,7 @@ CREATE TABLE vis_rollup (
 |--------|------|--------|
 | `tokeira_storage_dsql_statement_duration_seconds` | Histogram | `operation`, `statement` |
 | `tokeira_dsql_class_permit_wait_duration_seconds` | Histogram | `class` |
-| `tokeira_dsql_pool_waiting` | Gauge | `class` |
+| `tokeira_dsql_pool_waiting_requests` | Gauge | `class` |
 
 These are additions to the existing DSQL metrics manifest. The generic storage metrics (`tokeira_storage_commit_transition_duration_seconds`, etc.) already exist — they are simply emitted from the DSQL path in addition to the in-memory path.
 

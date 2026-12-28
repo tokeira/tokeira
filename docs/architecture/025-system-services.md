@@ -51,6 +51,7 @@ Each `tokeirad` runs these background tasks. None of them keeps state that only 
 | Timers | Due timers in storage, read in fire-time order | `crates/tokeira-runtime/src/scanner.rs` |
 | Workflow-task, activity and Nexus timeouts | The runs' committed state; in-memory deadline indexes are rebuilt from it at takeover | `crates/tokeira-runtime/src/wft_timeout.rs`, `activity_timeout.rs`, `nexus.rs` |
 | Child starts, external signals and cancels, Nexus operations, completion callbacks, parent close | The source run's committed state and close intent; executors deliver each effect and retire it on a definitive outcome | `crates/tokeira-runtime/src/publisher.rs`, `publisher/outbound/` |
+| Completion callbacks of standalone activities | The activity's outbox, which a scan reads at the start and every 30 seconds | `crates/tokeira-runtime/src/chasm/callback_sender.rs` |
 | Purging deleted runs | A bulk-write record for each run being purged | `crates/tokeira-runtime/src/purge.rs` |
 | Visibility projection | The projection log; one projector per partition | `crates/tokeira-projection/src/projector.rs` |
 
@@ -76,9 +77,10 @@ In Tokeira, `DeleteNamespace` marks and renames the namespace, and writes a dele
 
 A background task then:
 
-1. lists the namespace's runs and deletes each one, purging it before the next, until a listing finds none;
+1. lists the namespace's workflow runs, and then its standalone activities and other component executions, and deletes each one, with all that is stored of it, before the next, until a pass finds none;
 2. commits the removal deadline, once, by revision check;
-3. waits for the deadline, and removes the record.
+3. waits for the deadline, and for at least 4 seconds, because another node accepts starts in the namespace until it next reads the namespaces;
+4. deletes what was started meanwhile, and removes the record.
 
 Several nodes may work on the same deletion at once. Run deletion and record removal are idempotent, and only a successful revision check chooses the deadline. A node that starts with background work resumes every namespace record that still carries a deletion (`crates/tokeira-edge/src/operator_service.rs`).
 
@@ -89,6 +91,11 @@ Temporal can run `temporal-sys-add-search-attributes-workflow` for `AddSearchAtt
 In Tokeira, `AddSearchAttributes` registers the attribute with the visibility store inside the request, then adds it to the catalog. No background job is involved. The compatibility matrix (`crates/tokeira-compatibility/src/matrix.rs`) records search-attribute administration as experimental.
 
 ### Schedules
+
+The schedule and batch descriptions below apply to nodes of this release. During an
+[upgrade](../operations/upgrades.md), a node of 0.9.1 answers from its own memory.
+It can accept a second job or schedule with the same ID. Wait for the last old node
+to stop before creating either on the new nodes.
 
 Tokeira's schedule engine is native (`crates/tokeira-runtime/src/schedule.rs`). There is no `temporal-sys-scheduler` workflow to signal or inspect. In v1.32.0 each schedule is a workflow of its own in the user's namespace.
 
@@ -127,8 +134,8 @@ A batch starts at most 50 attempts a second. While a node is overloaded, all the
 
 What stops answering, and for how long:
 
-- **Namespace deletion** holds no request. `DeleteNamespace` answers once the record is marked. Reclaiming the runs afterwards takes time that grows with the namespace's runs, in a background task, and a node resumes unfinished deletions in the background after it starts.
-- **Schedules and batch operations** hold no request, because any node answers for them. When a node is stopped, it gives up those it works, and another node goes on within about a second. When a node dies, its leases of 30 seconds lapse first, so it takes about 31 seconds. These waits don't grow with the schedules stored or with the size of a batch. When very many schedules come due together, the other nodes claim at most 256 in one look, and look again as soon as they have claimed those.
+- **Namespace deletion** holds no request. `DeleteNamespace` answers once the record is marked. Reclaiming the runs afterwards takes time that grows with the namespace's workflow runs and standalone activities, in a background task, and a node resumes unfinished deletions in the background after it starts.
+- **Schedules and batch operations** hold no request, because any node answers for them. When a node is stopped, it gives up those it works, and another node goes on within about a second. When a node dies, its leases of 30 seconds lapse first, so it takes about 31 seconds. It takes as long if the store doesn't answer within the five seconds that a stopping `tokeirad` has for this. After a `tokeirad` without a controller, the next process goes on with them once it has tried each of its shards. A stop without open calls can take those five seconds as well, if a batch's attempt is slow or the store doesn't answer, and with a single `tokeirad` nobody serves meanwhile. These waits don't grow with the schedules stored or with the size of a batch. When very many schedules come due together, the other nodes claim at most 256 in one look, and look again as soon as they have claimed those.
 - **Shard takeover** holds serving. A shard refuses work until its recovery sweep has re-read the runs that might hold a timeout and rewritten their derived rows. That wait grows with the data the shard holds. The [durable deadlines and immediate serving](../../.kiro/specs/durable-deadlines-immediate-serving/requirements.md) specification covers this wait.
 
 ## References

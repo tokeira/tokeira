@@ -28,21 +28,23 @@ An operator migrates a distributed node's schema with `tkr schema setup`, and no
 
 ### Expected Behavior (Correct)
 
-2.1 WHEN a listener-backed distributed node starts THEN it SHALL check the DSQL schema against its release's schema contract, without changing the schema, before it builds the runtime or binds a listener.
+A **served store** is one that a release has served from already. Such a store can lack the migrations of a newer release and go on serving the older one while they are prepared: the tables and columns are added, and the ledger stays as it is ([online-upgrades](../online-upgrades/requirements.md) Requirement 4).
 
-2.2 WHEN the check finds the schema at or above the target version and at or below the maximum readable version, with every migration the release knows recorded as the release has it, THEN the node SHALL start.
+2.1 WHEN a listener-backed distributed node starts THEN it SHALL check the DSQL schema against its release's schema contract before it builds the runtime or binds a listener. The check itself SHALL change nothing. WHEN it finds a served store that lacks migrations of the release, and 2.6 allows it, THEN the node SHALL prepare them and check again.
 
-2.3 WHEN the check finds the schema below the target version, or no Tokeira schema, THEN the node SHALL refuse to start. Its error SHALL name the schema's version and the target version, and say to apply the migrations with `tkr schema setup`.
+2.2 WHEN the check finds the schema at or below the maximum readable version, with every migration the release knows either recorded as the release has it or prepared, THEN the node SHALL start.
+
+2.3 WHEN the check finds no Tokeira schema, or one whose creation isn't finished, THEN the node SHALL refuse to start under every policy, because a listener never creates a store. Its error SHALL name the target version, and the schema's version if there is one, and say to apply the migrations with `tkr schema setup`. WHEN it finds a served store that lacks migrations and the policy is `validate_only` THEN the node SHALL refuse as well. That error SHALL name both versions, and say to remove the setting or to run `tkr schema setup`.
 
 2.4 WHEN the check rejects the schema, because its version is past the maximum readable version or below the minimum supported one, or because its migration ledger doesn't match the release's migrations, THEN the node SHALL refuse to start with the check's incompatibility report and what to do about it.
 
 2.5 WHEN the node refuses to start THEN it SHALL leave nothing started:
 - no listener bound;
 - no runtime or other background work, and no shard lease taken;
-- no change to the schema, its ledger or any other table;
+- no change to the schema's ledger or to any row of an older release. A preparation that failed or was stopped midway SHALL leave the tables and columns that it has added, and its own record of them, so that the next start goes on from there. An older release serves on beside them;
 - its DSQL connections closed and its DynamoDB connection-slot blocks released.
 
-2.6 WHEN `infrastructure.dsql.migration_policy` is absent or `validate_only` THEN the node SHALL check the schema as 2.1 to 2.5 say. WHEN it is `automatic` THEN the node SHALL refuse to start before it connects to DSQL, saying that a distributed node never migrates the schema and naming `tkr schema setup`.
+2.6 WHEN `infrastructure.dsql.migration_policy` is absent or `automatic` THEN the node SHALL prepare what a served store lacks. WHEN it is `validate_only` THEN the node SHALL only look, and refuse if a migration is missing. No value SHALL let the check or the preparation create a store, or record a migration in the ledger.
 
 2.7 WHEN `tkr schema` runs for a deployment THEN it SHALL treat the deployment as using DSQL exactly when the deployment's `tokeirad.toml` selects `infrastructure.storage = "dsql"`, whatever the deployment's metadata records.
 
@@ -61,5 +63,5 @@ An operator migrates a distributed node's schema with `tkr schema setup`, and no
 ### Out of Scope
 
 - **Nodes of releases before this change.** They don't check the schema, so only the release note's "Upgrade with every node stopped." keeps one of them off a schema a later release migrated.
-- **Migrating at distributed startup.** A distributed node refuses `automatic` (2.6). Migrations stay an explicit operator step, `tkr schema setup`, as root `AGENTS.md` §4 asks of every mutation.
+- **Creating a store at distributed startup.** That stays an explicit operator step, `tkr schema setup` (2.3). How a node prepares a served store, and when its migrations are recorded, is the matter of [online-upgrades](../online-upgrades/requirements.md) Requirements 3 and 4.
 - **The other platform gaps.** The design records what stays as it is: `tkr diagnostics`'s matching gate, ECS `tkr admin schema setup`, the credentials `tkr schema setup` connects with, the placement controller and autoscaler, and the platforms guide's `--storage dsql`.

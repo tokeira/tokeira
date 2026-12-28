@@ -28,6 +28,7 @@
 //! See `docs/crates/types.md` for the full module map and
 //! feature-coverage matrix.
 
+pub mod data_version;
 /// Execution lifecycle types: status, refs, and summaries.
 pub mod execution;
 /// Explicit allocation source shared by a stack, outside kernel evaluation.

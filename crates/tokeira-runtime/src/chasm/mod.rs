@@ -29,6 +29,7 @@
 //! operates on the root component's data. The [`EngineComponent`] bridge makes that
 //! seam explicit. This is a deliberate, documented MVP boundary (`AGENTS §9`).
 
+mod callback_sender;
 mod engine;
 mod executor;
 mod rebuild;
@@ -39,6 +40,7 @@ mod test_support;
 mod typed;
 mod visibility_adapter;
 
+pub use callback_sender::{CallbackAttempt, CallbackSender};
 pub use engine::{
     ChasmEngine, ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink, DispatchSink,
     NoopVisibilitySink, OutcomeApplied, ROOT_PATH, VisibilitySink,
@@ -197,16 +199,6 @@ pub struct PollRequest {
     pub since: VersionedTransition,
 }
 
-/// The result of a long-poll (Requirement 6.6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PollOutcome {
-    /// The component advanced past `since`; carries the fresh snapshot.
-    Advanced(ReadOutcome),
-    /// The deadline (minus the long-poll buffer) elapsed without advancing; the
-    /// caller should resubmit.
-    Empty,
-}
-
 /// An external wake signal for an execution (Requirement 6.1, `NotifyExecution`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NotifyEvent {
@@ -238,13 +230,18 @@ pub trait Engine: Send + Sync {
     /// (Requirement 6.1, 5.3).
     async fn read_component(&self, key: &ExecutionKey) -> Result<ReadOutcome, ChasmError>;
 
-    /// Monotonic long-poll: resolve when the component VT advances past
-    /// `req.since`, or return [`PollOutcome::Empty`] on deadline (Requirement 6.5,
-    /// 6.6). A missing execution, and one deleted during the wait, is
-    /// [`ChasmError::ExecutionNotFound`] at once.
-    async fn poll_component(&self, req: PollRequest) -> Result<PollOutcome, ChasmError>;
+    /// Monotonic long-poll: resolve with the fresh snapshot when the component VT
+    /// advances past `req.since` (Requirement 6.5, 6.6). A missing execution, and one
+    /// deleted during the wait, is [`ChasmError::ExecutionNotFound`] at once.
+    ///
+    /// The wait has no end of its own. The caller knows how long it may take, and drops
+    /// the future to end it. v1.32.0's engine leaves that to its caller's context in the
+    /// same way (`service/history/chasm_engine.go:736-746 @ v1.32.0`).
+    async fn poll_component(&self, req: PollRequest) -> Result<ReadOutcome, ChasmError>;
 
-    /// Range-delete the execution's node subtree (Requirement 6.1).
+    /// Remove the execution from visibility, then range-delete its node subtree.
+    /// After an error the nodes may still be there while lists no longer show
+    /// the execution. Repeating the call completes the deletion.
     async fn delete_execution(&self, key: &ExecutionKey) -> Result<(), ChasmError>;
 
     /// Wake pollers / re-evaluate tasks after an external event (Requirement 6.1).

@@ -4,8 +4,11 @@
 //! API. It exposes Prometheus metrics, liveness, readiness, a redacted config
 //! snapshot, and a runtime log-level update endpoint. Callers are expected to
 //! bind it only where the deployment's operational network model permits.
+//!
+//! A platform asks this server whether the process is healthy, and restarts one
+//! that doesn't answer. So once it listens, only the process's own stop ends it.
 
-use std::{convert::Infallible, fmt::Display, net::SocketAddr};
+use std::{convert::Infallible, fmt::Display, future::Future, io, net::SocketAddr};
 
 use http_body_util::{BodyExt, Full};
 use hyper::{
@@ -14,10 +17,14 @@ use hyper::{
 use hyper_util::rt::TokioIo;
 use metrics_exporter_prometheus::PrometheusHandle;
 use serde_json::{Value, json};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tracing_subscriber::{EnvFilter, reload};
 
-use crate::{ObservabilityError, ObservabilityShutdown, ReadinessRegistry};
+use crate::{ObservabilityError, ObservabilityShutdown, ReadinessRegistry, accept::AcceptFailures};
+
+/// This server's name in its warnings: what doesn't answer tells an operator more
+/// than an address.
+const SERVER: &str = "the observability server (/metrics, /healthz and /readyz)";
 
 /// Redacted configuration document exposed on `/config`.
 pub type ConfigSnapshot = Value;
@@ -57,46 +64,66 @@ pub fn spawn_observability_server(
         let listener = TcpListener::bind(addr)
             .await
             .map_err(|error| ObservabilityError::Http(error.to_string()))?;
-        serve_observability_listener(listener, state, shutdown).await
+        let failures = AcceptFailures::new(SERVER);
+        serve(|| listener.accept(), failures, state, shutdown).await;
+        Ok(())
     })
 }
 
 /// Spawn the HTTP server from an already-bound listener.
 ///
-/// Production callers normally use `spawn_observability_server`. Tests use this
-/// helper to bind `127.0.0.1:0`, discover the selected port, and exercise the
-/// real socket path without fixed ports or sleeps.
+/// Callers that must know whether the port is available before starting
+/// other services can bind it once and give this task the same listener.
 pub fn spawn_observability_server_with_listener(
     listener: TcpListener,
     state: ObservabilityHttpState,
     shutdown: ObservabilityShutdown,
 ) -> tokio::task::JoinHandle<Result<(), ObservabilityError>> {
-    tokio::spawn(serve_observability_listener(listener, state, shutdown))
+    tokio::spawn(async move {
+        let failures = AcceptFailures::new(SERVER);
+        serve(|| listener.accept(), failures, state, shutdown).await;
+        Ok(())
+    })
 }
 
-async fn serve_observability_listener(
-    listener: TcpListener,
+/// Serve every connection that `accept` gives until `shutdown`, whatever
+/// `failures` come between them.
+async fn serve<A>(
+    mut accept: impl FnMut() -> A,
+    mut failures: AcceptFailures,
     state: ObservabilityHttpState,
     shutdown: ObservabilityShutdown,
-) -> Result<(), ObservabilityError> {
+) where
+    A: Future<Output = io::Result<(TcpStream, SocketAddr)>>,
+{
     loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
-            accepted = listener.accept() => {
-                let (stream, _) = accepted.map_err(|error| ObservabilityError::Http(error.to_string()))?;
-                let state = state.clone();
-                tokio::spawn(async move {
-                    let io = TokioIo::new(stream);
-                    let service = service_fn(move |request| {
-                        let state = state.clone();
-                        async move { handle_observability(request, state).await }
-                    });
-                    if let Err(error) = http1::Builder::new().serve_connection(io, service).await {
-                        tracing::warn!(?error, "observability connection failed");
-                    }
-                });
+        let accepted = tokio::select! {
+            _ = shutdown.cancelled() => return,
+            accepted = accept() => accepted,
+        };
+        let stream = match accepted {
+            Ok((stream, _)) => stream,
+            Err(error) => {
+                let Some(wait) = failures.note(&error) else {
+                    continue;
+                };
+                tokio::select! {
+                    _ = shutdown.cancelled() => return,
+                    () = tokio::time::sleep(wait) => continue,
+                }
             }
-        }
+        };
+        let state = state.clone();
+        tokio::spawn(async move {
+            let io = TokioIo::new(stream);
+            let service = service_fn(move |request| {
+                let state = state.clone();
+                async move { handle_observability(request, state).await }
+            });
+            if let Err(error) = http1::Builder::new().serve_connection(io, service).await {
+                tracing::warn!(?error, "observability connection failed");
+            }
+        });
     }
 }
 
@@ -198,11 +225,15 @@ fn response(status: StatusCode, body: String, content_type: Option<&str>) -> Res
 
 #[cfg(test)]
 mod tests {
-    use std::{sync::Arc, time::Duration};
+    use std::{future::ready, sync::Arc, time::Duration};
 
     use async_trait::async_trait;
     use http_body_util::Full;
     use hyper::body::Bytes;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        sync::mpsc,
+    };
     use tracing_subscriber::{EnvFilter, reload};
 
     use super::*;
@@ -293,6 +324,79 @@ mod tests {
         );
         let body = response.into_body().collect().await.unwrap().to_bytes();
         assert!(body.is_empty());
+    }
+
+    fn no_free_file() -> io::Error {
+        io::Error::other("too many open files")
+    }
+
+    #[tokio::test]
+    async fn the_server_goes_on_after_a_connection_it_could_not_accept() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shutdown = ObservabilityShutdown::new();
+        let server = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                let mut first = true;
+                let accept = || {
+                    let fails = std::mem::take(&mut first);
+                    let accepted = listener.accept();
+                    async move {
+                        if fails {
+                            return Err(no_free_file());
+                        }
+                        accepted.await
+                    }
+                };
+                let state = test_state(ReadinessRegistry::empty());
+                serve(accept, AcceptFailures::new(SERVER), state, shutdown).await;
+            }
+        });
+
+        let answer = tokio::time::timeout(Duration::from_secs(30), async {
+            let mut caller = TcpStream::connect(addr).await.unwrap();
+            caller
+                .write_all(b"GET /healthz HTTP/1.1\r\nhost: tokeira\r\nconnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut answer = String::new();
+            caller.read_to_string(&mut answer).await.unwrap();
+            answer
+        })
+        .await
+        .expect("the server still answers");
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+
+        shutdown.cancel();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stop_ends_the_wait_after_a_connection_not_accepted() {
+        let shutdown = ObservabilityShutdown::new();
+        let (failed, mut failing) = mpsc::unbounded_channel();
+        let server = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                let accept = || {
+                    failed.send(()).unwrap();
+                    ready(Err(no_free_file()))
+                };
+                let state = test_state(ReadinessRegistry::empty());
+                let mut failures = AcceptFailures::new(SERVER);
+                failures.retry = Duration::from_secs(60 * 60);
+                serve(accept, failures, state, shutdown).await;
+            }
+        });
+        failing.recv().await.unwrap();
+
+        shutdown.cancel();
+
+        tokio::time::timeout(Duration::from_secs(30), server)
+            .await
+            .expect("the server did not stop while it waited")
+            .unwrap();
     }
 
     #[tokio::test]

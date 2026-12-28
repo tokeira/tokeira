@@ -1,0 +1,5 @@
+kind: added
+body: The metrics for Aurora DSQL conflicts and retries also count most reads that a client waits for, with the operation label "read". Listing and counting workflows isn't included.
+time: 2026-12-24T18:09:57+00:00
+custom:
+    Slice: f2c2e00f-b99d-4b3a-8e85-07dc341f2ef5

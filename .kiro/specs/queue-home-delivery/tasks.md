@@ -269,6 +269,34 @@ bar belongs to the code PRs.
       this PR. See implementation-evidence.md, Finish bar.
     - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8, 2.9, 2.10, 2.11, 2.12, 2.13, 2.14, 2.15, 2.16, 2.17, 2.18, 2.19, 2.20, 3.1, 3.2, 3.3, 3.4, 3.5_
 
+- [x] 11. Take direct queries to the home of the polled queue
+  - _Requirements: 2.21–2.25, 3.3_
+  - DONE. Split ownership, cancellation, sticky delivery and fallback, cutover, lost connections, older homes, moves and forwarded replies exercise the authenticated call.
+
+- [x] 12. Limit each sticky query to one attempt
+  - _Requirements: 2.22–2.23_
+  - DONE. Fleet tests require immediate normal delivery when the sticky home runs 0.9.1 or has no owner.
+
+- [x] 13. Verify remote refusal and consistency at claim
+  - _Requirements: 2.21–2.23_
+  - DONE. A drained pin returns its build. A lagging state or history read prevents delivery. An unanswered sticky claim expires before normal delivery.
+
+- [x] 14. Reset a missing or unresponsive worker’s cache
+  - _Requirements: 2.22, 2.26_
+  - DONE. Normal delivery runs alongside a guarded reset. Tests cover a renewed cache, a closed run and a stalled write.
+
+- [x] 15. Isolate query capacity and propagate peer refusals
+  - _Requirements: 2.23, 2.27_
+  - DONE. Tests fill the independent allowances and check the status and call count of a lasting refusal.
+
+- [x] 16. Separate handler capacity and keep each matching attempt alive for its window
+  - _Requirements: 2.22–2.24, 2.26–2.28_
+  - DONE. Fleet tests fill both handler pools in turn, exercise a sticky reply and expiry after caller timeout, stop the owner and fail claims on deleted and unreadable runs.
+
+- [x] 17. End matching on a permanent read failure before the offer
+  - _Requirements: 2.23, 2.27, 2.28_
+  - DONE. Fleet tests move the queue, delete or damage the run and check the caller's status. Each accepted worker token has one cleanup guard.
+
 ## Task Dependency Graph
 
 ```mermaid

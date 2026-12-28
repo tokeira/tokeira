@@ -31,12 +31,19 @@ tokeira-clock = { path = "../../../crates/tokeira-clock" }
 tokeira-config = { path = "../../../crates/tokeira-config" }
 tokeira-controller = { path = "../../../crates/tokeira-controller" }
 tokeira-edge = { path = "../../../crates/tokeira-edge" }
-tokeira-engine = { path = "../../../crates/tokeira-engine", default-features = false }
+# `previous-release-clients` for the nodes of 0.9.1 in an upgrade.
+tokeira-engine = { path = "../../../crates/tokeira-engine", default-features = false, features = ["previous-release-clients"] }
+tokeira-kernel = { path = "../../../crates/tokeira-kernel" }
 tokeira-proto = { path = "../../../crates/tokeira-proto" }
-tokeira-storage = { path = "../../../crates/tokeira-storage" }
-tokeira-types = { path = "../../../crates/tokeira-types" }
+tokeira-runtime = { path = "../../../crates/tokeira-runtime" }
+# `test-support` for a store as 0.9.1 left it, `dsql` for the lease duration that
+# production uses. No scenario connects to a database.
+tokeira-storage = { path = "../../../crates/tokeira-storage", features = ["dsql", "test-support"] }
+# `test-support` for the data versions of two releases in one process.
+tokeira-types = { path = "../../../crates/tokeira-types", features = ["test-support"] }
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
 tonic = { version = "0.14", features = ["transport"] }
 tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"

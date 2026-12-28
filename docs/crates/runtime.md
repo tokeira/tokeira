@@ -16,7 +16,7 @@ result under a fence, and only then publishes derived effects.
 |---|---|
 | Workflow lanes | `TokeiraRuntime`, lane executors, run actors, mailbox coalescing, bounded OCC retry |
 | CHASM | `ChasmEngine`, `TypedEngine`, `DispatchMultiplexer`, `ChasmTimerSweeper`, `OutboxRebuildScanner`, repair scanners, visibility adapter |
-| Delivery | `InMemoryBroker`, `InMemoryActivityBroker`, durable backlog and drain paths, dispatch publisher |
+| Delivery | `InMemoryBroker`, `InMemoryActivityBroker`, dispatch rows, queue discovery and publication |
 | Scheduling | Native schedule store and engine, overlap policies, backfill, cron and next-time evaluation |
 | Time | Workflow, workflow-task, activity, heartbeat, timer, Nexus, callback, and speculative-timer scanners |
 | Ownership | Shard membership, bundle leases, epochs, recovery, shutdown coordination |
@@ -31,16 +31,24 @@ shard epoch. A conflict reloads state and recomputes the transition. CHASM uses
 the parallel `ChasmEngine` and `ChasmNodeRepository` CAS-fenced node batch.
 
 Only a successful commit can publish broker work, timers, visibility, or other
-side effects. Queues are disposable; the authoritative transition log and
-durable backlog provide recovery.
+side effects. The transition log and durable dispatch rows let the runtime
+recover after losing an in-memory queue.
 
-Every shard a node takes is swept before it admits commands, whether a placement
-controller grants it or the node assigns it to itself at boot. The sweep rebuilds
-offered workflow and activity tasks, due timers, and timeout tracking from durable
-state, so a restart loses none of them. Before the shard is activated, the node also
-takes over the writes recorded on it that span several transactions: it stops any
-reset materialization left unfinished, so that it can't complete, and hands every
-recorded run to its purger, which removes the run's remaining rows.
+A node recovers every shard that it takes before the shard admits
+commands, whether a placement controller offers the shard or the node
+runs alone. It [recovers up to ten at once](../architecture/090-failover-and-recovery.md#shard-failover),
+and each one serves as soon as it is ready. Recovery has two parts:
+
+- The **sweep** reads the shard's open runs. It repairs their workflow
+  and activity dispatch rows and rebuilds the tracking of timeouts, so a
+  restart loses none of them.
+- The node takes over the writes that span several transactions. It
+  abandons unfinished resets and queues their rows for removal.
+
+Timers that came due meanwhile fire once the shard serves. A worker can
+still reply to a task that started under the previous owner, including a
+speculative workflow task, which has no dispatch row and no event in the
+history yet.
 
 ## CHASM side effects
 
@@ -69,8 +77,17 @@ due deadlines from durable state through the engine's configured clock.
 
 `InMemoryBroker` carries workflow and query work, while
 `InMemoryActivityBroker` carries activity work. Both deduplicate logical work
-and keep pollers process-local. Work that must outlive live pollers moves through
-the durable backlog and scanner paths.
+and keep pollers process-local.
+
+Workflow tasks that wait in storage reach the workers as fast as these take
+them. The queue home reads the next page as soon as a poll waits without an
+offer. It also goes on reading while only new tasks keep the polls supplied, so
+new tasks don't hold older ones back. With fairness off, ready tasks of equal
+priority go to workers in order of scheduled time, oldest first. A more urgent
+new task is offered at once, and on a full queue the least urgent offer gives
+way to it. A poll whose client has gone doesn't count as waiting.
+[Durable actionable state](../architecture/042-durable-actionable-state.md#discovery)
+describes the limits.
 
 An activity task carries no input. A polled start reads the activity's input and
 header from its ActivityTaskScheduled event, after every check that can refuse the
@@ -96,3 +113,4 @@ server process: `tokeira-engine` composes runtime services and transports.
 - [CHASM](chasm.md)
 - [Storage](storage.md)
 - [Engine facade](engine.md)
+- [Placement and membership](../architecture/035-placement-and-membership.md)

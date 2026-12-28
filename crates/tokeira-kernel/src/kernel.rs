@@ -226,9 +226,10 @@ pub fn initial_execution_expiration(
     Some(deadline_after(end, Duration::nanoseconds(adjustment)))
 }
 
-// Keep one field list per start path so the two stored forms cannot drift.
-// Writing V3 for an absent deadline would make an otherwise ordinary start
-// unreadable by TKH2 readers, including in the transition audit of a snapshot.
+// Keep one field list per start path so the two forms cannot drift.
+// Writing V3 for an absent deadline would give the batch of an ordinary start
+// a section that it doesn't need, and a snapshot a version that 0.9.1 can't
+// read.
 macro_rules! workflow_started {
     ($expiration:expr, $($fields:tt)*) => {
         match $expiration {
@@ -6044,8 +6045,7 @@ fn expect_open(loaded: LoadedRun) -> Result<WorkflowState, Reject> {
 /// Refuse a terminate or cancel whose `first_execution_run_id` names another
 /// chain. v1.32.0 compares the text as sent with the stored ID, which is in
 /// the standard form, so another form of the same UUID does not match. An
-/// empty ID is no constraint. A run stored without the ID began its own
-/// chain.
+/// empty ID is no constraint.
 fn reject_first_execution_run_mismatch(
     state: &WorkflowState,
     sent: Option<&str>,
@@ -6053,8 +6053,7 @@ fn reject_first_execution_run_mismatch(
     let Some(sent) = sent.filter(|sent| !sent.is_empty()) else {
         return Ok(());
     };
-    let first = state.first_execution_run_id.unwrap_or(state.run_id);
-    if first.0.to_string() == sent {
+    if state.first_run().0.to_string() == sent {
         Ok(())
     } else {
         Err(Reject::FirstExecutionRunMismatch)
@@ -8360,10 +8359,15 @@ fn apply_workflow_command(
             };
             let schedule_to_start_timeout = cap_secondary(schedule_to_start_timeout);
             let start_to_close_timeout = cap_secondary(start_to_close_timeout);
-            let nexus_header = builder
+            let (nexus_header, endpoint_id) = builder
                 .command_annotations
                 .as_mut()
-                .map(|annotations| std::mem::take(&mut annotations.nexus_header))
+                .map(|annotations| {
+                    (
+                        std::mem::take(&mut annotations.nexus_header),
+                        std::mem::take(&mut annotations.nexus_endpoint_id),
+                    )
+                })
                 .unwrap_or_default();
             let scheduled_event_id = builder.emit(HistoryEventKind::NexusOperationScheduled {
                 workflow_task_completed_event_id,
@@ -8373,8 +8377,10 @@ fn apply_workflow_command(
                 // (components/nexusoperations/workflow/commands.go:53-55,107 @ v1.32.0).
                 endpoint_id: if endpoint == crate::limits::SYSTEM_NEXUS_ENDPOINT {
                     String::new()
-                } else {
+                } else if endpoint_id.is_empty() {
                     endpoint.clone()
+                } else {
+                    endpoint_id
                 },
                 service: service.clone(),
                 operation: operation.clone(),
@@ -9569,7 +9575,7 @@ struct TransitionBuilder {
     state: WorkflowState,
     /// Wall-clock time for all events in this transition.
     now: OffsetDateTime,
-    history_events: SmallVec<[HistoryEvent; 8]>,
+    history_events: SmallVec<[HistoryEvent; 1]>,
     command_annotations: Option<CommandAnnotations>,
     /// Authenticated caller for events authored by this transaction.
     principal: Option<EventPrincipal>,

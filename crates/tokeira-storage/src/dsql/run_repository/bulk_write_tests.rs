@@ -56,7 +56,8 @@ impl Fixture {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
+        store.migration_runner().apply(&pool, SHARD_COUNT).await?;
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         Ok(Some(Self { pool, store }))
     }
 

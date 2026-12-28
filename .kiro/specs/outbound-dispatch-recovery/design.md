@@ -52,6 +52,7 @@ flowchart TD
     Commit --> Intents[Immutable run_intent obligations]
     Operations --> Scan[Bounded continuous discovery]
     Intents --> Scan
+    Commit -. names the work it adds .-> Executor
     Scan --> Executor[Source execution-home executor]
     Executor --> Destination[Local lane or authenticated owner RPC]
     Destination --> TargetCommit[Fenced destination transition]
@@ -63,7 +64,9 @@ flowchart TD
     Repair --> Operations
 ```
 
-A notification wakes discovery sooner; removing every notification loses no work.
+A commit names the work that it adds, and the executor tries it at once. Discovery finds
+all other work. Both the names and the notifications that wake discovery are hints:
+without any of them no work is lost, and it waits for its turn in the rounds.
 Control-plane ownership determines where discovery may run. Destination ownership and
 incarnation checks determine whether an attempted effect may commit. A source lease is
 never used as permission to write a destination run.
@@ -165,7 +168,7 @@ source run and included in payload/routing identities, matching existing run tab
 | `successor_reservation` | Workflow-scoped key matching current-execution identity; home, predecessor key/close sequence, successor key and intent key. Created with fallback close; removed only with verified successor publication. Every current-pointer writer checks it. |
 | `run_preparation` | Preparation ID, request-scoped key, target run, home, manifest version/digest, participant expectations, generation and phase. A unique request-key index makes repeated reset preparation select the same new run. This is bounded invisible-write bookkeeping, extending the existing materialization protocol, not a delivery queue. |
 | `run_preparation_part` | Chunked immutable manifest data and prepared source mutations when not inline. Every page checks preparation generation/phase and the captured home fence. |
-| `outbound_recovery_upgrade` | One algorithm-version record with revision, preflight/preparation/complete phase and bounded scan cursor. Completion marks the cutover boundary; it does not claim old close delivery was recovered. |
+| `outbound_recovery_upgrade` | One algorithm-version record that says whether the conversion of a store from before 0.7.0 is complete. Creating a store writes it complete. A start only reads its version and phase, and refuses a store on which it isn't complete. The revision and scan cursor belong to the conversion in 0.7.0 to 0.9.1. Completion does not claim old close delivery was recovered. |
 | `request_dedupe` additions | Nullable internal outbound source key/incarnation fields, with a source-reference lookup index. Destination commits write them with existing dedupe evidence; retention keeps evidence needed by unresolved source operations. |
 
 The source commit derives operation changes from the authoritative before/after state,
@@ -267,8 +270,48 @@ the home's admission is exhausted; they do not guarantee that every pending row
 is offered under every completion interleaving. The four scheduling rules and
 this limit are modelled in [42_outbound_discovery.tla](../../../spec/tla/42_outbound_discovery.tla).
 
+#### New work goes out with its commit
+
+Rounds alone would make new work wait. On a server with 32 homes and eight kinds, a
+stream has its turn about every 17 rounds, or 1.7 seconds, and starting a child and
+returning its result takes several such waits. So a commit hands the executor the rows
+that it has just written, and the executor tries them without reading them first.
+
+- The lane derives the rows from the transition that it commits: the starts, releases,
+  signals and cancellations whose event the transition writes, and what a close leaves
+  behind. A reset names what its new run and a run that it terminates owe. Nexus calls
+  have their own hint, from the circuit breakers.
+- Only work whose target has its home on the same node is named. All other work keeps
+  to the rounds, and so to the upgrade's rules for shards that an older node serves.
+- The hint holds at most 4,096 rows. The rounds find those that don't fit, those that a
+  lost hint would have named, and those of children for whom the store keeps one batch,
+  because the rows of the close don't fit into its commit.
+- Named rows have the same limits in all and for each home as other rows, and may take
+  three quarters of either. The rest stays for rows that only the rounds know, so
+  steady new work can't keep them waiting. For the same reason the executor works in
+  cycles: ticks, wakes, due timers and moved shards each have one turn in a cycle, beside
+  at most 32 attempts that end, however fast new work keeps coming.
+- A row whose last attempt failed waits as long as before, whoever names it. The short
+  delay after a settled attempt only keeps an old page from bringing the row back, so
+  it doesn't hold a row that a later commit names.
+- While a parent's workflow task runs, the Started event of its child waits for the
+  task's end, and the child's release can't be proven. An attempt then ends without an
+  effect and without a failure. The commit that writes the event names the release.
+
+A server that loses these hints still answers everything. Work between its workflows
+then takes up to about three and a half seconds for each step on a quiet server with 32
+homes, and longer while many rows of one kind wait in a home. That is the time of two
+visits: if the last visit to a stream found rows, the next one only finds the end of that
+sweep, and the one after it begins a new sweep, which finds the new row.
+
+#### Pages
+
 Each stream's discovery sweep captures a finite greatest key, walks keyset pages
-to that bound, then starts a new sweep at the head. New lower keys wait only for
+to that bound, then starts a new sweep at the head. A page of operations or intents is
+read with one statement over up to three ranges of its home's index: the rest of the
+run where it begins, the runs after that, and the bound's run up to the bound. So a
+page does not read the rows before it, and is short only at the bound. If it meets
+rows that can't be decoded, further statements fill it. New lower keys wait only for
 the next sweep. Persisted due times filter eligibility, not correctness of a
 one-way cursor. Local in-flight/backoff maps suppress excess retries only; they
 vanish safely on takeover. One failing record cannot monopolize the first page
@@ -529,43 +572,23 @@ admission but does not erase this internal obligation.
 
 ## Upgrade and legacy resolution
 
-This is a **stopped-cluster cutover**, not a mixed-writer rolling upgrade. Old binaries
-can ignore new tables and unknown extension fields. New schema/envelope checks reject
-old readers after cutover, but cannot evict an already-running old process. Operator
-shutdown is an explicit precondition, checked alongside absence of live leases and an
-exclusive maintenance revision; the tool must not describe a lease check as proof that
-unfenced old processes are stopped.
+A store from before 0.7.0 is converted by a release between 0.7.0 and 0.9.1, with every
+node stopped, through that release's `tokeirad storage outbound-recovery`. Later
+releases have neither the conversion nor the command. They read the marker row at their
+start, and refuse a store on which it isn't complete, before they write anything
+(`online-upgrades`, component 14). The step from 0.9.1 needs no stop.
 
-Add a maintenance plan/apply path under `tokeirad storage outbound-recovery`, following
-the CLI review-before-action contract. The read-only plan reports schema/writer versions,
-live leases, pending-work inventory and unresolved records. Apply requires an exact plan
-digest, stopped-writer confirmation and matching repository revision. It writes bounded
-upgrade pages and a final completion marker before runtime construction can activate
-homes. New runtime startup refuses an incomplete preparation, not a silently reduced
-recovery mode. No command is run against an operator database as part of spec authoring.
+What the conversion leaves behind still counts:
 
-Legacy classification is explicit:
+- An operator may have confirmed an existing run as the child of an old initiation. The
+  parent's state keeps that identity. Delivery adopts exactly this run, and only while
+  its parent, initiation and lineage still match. It never starts a replacement.
+- An old closed run without delivery receipts stays a historical unknown. Nothing infers
+  that its close actions were delivered, and nothing recreates them.
+- A missing original policy is never replaced by an assumed default.
 
-- Reconstructible external/Nexus/callback work is rebuilt from history/state.
-- A child with a verifiable existing run can adopt that run only after matching parent,
-  initiation and lineage evidence. Missing reuse policy matters when a new start is
-  still required; it is never replaced by an assumed default.
-- Otherwise emit `UnresolvedRecovery { run, kind, initiation, missing_fields }`. Plan
-  diagnostics expose identifiers and field names, not workflow payloads or credentials.
-  A guarded repair plan may supply operator-confirmed original policy or a verified
-  existing child identity. Apply records that supplied evidence as a fenced source
-  metadata transition, without rewriting old public history. Every repair requires the
-  same source sequence/digest reviewed in its plan. A mismatch requires a new plan.
-- Old closed runs lacking delivery receipts are reported as historical unknowns. Do
-  not infer that close actions were delivered, or recreate them blindly. No automatic
-  historical repair is claimed. The marker records this boundary separately from new
-  obligations; unresolved pending work prevents completion of preparation.
-
-An active unresolved record discovered after cutover remains durable and observable;
-other records continue. A bounded inspection report and counters distinguish pending,
-retrying, blocked-by-data and oldest age. No permanent dead-letter state removes it from
-correctness. Code/docs must explain that reverting to an old binary after new-format
-writes requires compatible data restoration, not an in-place rolling downgrade.
+An operation that can't be delivered stays durable and observable, and other records
+continue. No permanent dead-letter state removes it from correctness.
 
 ## Error handling
 
@@ -722,6 +745,10 @@ For any legacy inventory and upgrade/repair interruption, known work SHALL recon
 faithfully, unknown fields SHALL remain diagnosed, stale repair plans SHALL write nothing,
 and only a completed compatible-writer preparation SHALL permit activation.
 
+The releases from 0.7.0 to 0.9.1 have this preparation and its test. In later releases
+only the last clause remains, as Property 16 of
+[online-upgrades](../online-upgrades/design.md).
+
 **Validates: Requirements 9.3, 9.4, 9.5, 9.6, 9.7.**
 
 ### Property 17: Unaffected semantics and pure transitions are preserved
@@ -815,6 +842,7 @@ bounded waiting, rotating first picks and admission bounds, and retains
 | `tokeira-kernel` child/reset/Nexus test modules and codec tests | Properties 5, 6, 8, 11, 13, 17; deterministic generated identities/times and old/new encoded fixtures |
 | `tokeira-runtime/src/outbound/tests.rs` | Properties 3, 5–11, 13, 14, 20; controlled executor, owner and transport faults |
 | `tokeira-runtime/src/outbound/driver_tests.rs` | Property 23: at least 100 generated cases over 1–64 homes, 2–8 kinds and 1–16 reads per round; key order, offset advancement, N + K − 2 wait bound and every kind first in K visits. Paused time: 32 homes/256 streams deliver within 17 ticks; 32 homes/128 streams deliver a second-kind row within four home visits despite 128 first-kind rows. Refresh preserves partial visits and drops departed offsets. Rotating only after a full sweep fails the property and starvation tests; resetting to the round's first stream fails the property and 32-home deadline test. |
+| `tokeira-runtime/src/outbound/announced_tests.rs`, `at_once_tests.rs` | Paused time and 32 homes: each kind of named work is tried without a tick on every home; a child, its result, a signal, a cancellation, a close policy, a reset and a frozen successor need no tick on one server; named work leaves places for the rounds, waits after a failure, and is left to the rounds when the hint is full or lost. |
 | `tokeira-edge` internal RPC and `tokeira-auth::peer` tests | Property 18; purpose separation, bounded metadata, absent no-peer route, local/remote parity |
 | Existing completion-callback and successor suites | Preservation regression evidence alongside focused new properties |
 
@@ -831,9 +859,8 @@ named skips using the existing harness rules. Functional outcomes do not replace
 fault-injection tests. Requirements 10.8–10.9 are delivery gates, checked through that
 evidence, the full root completion bar, the change record and a path-by-path ledger.
 
-Review risks are the new required persisted format, stopped-writer cutover, multi-run
-reset cache invalidation, cross-home transport and legacy records lacking original
-intent. Tests and checkpoints are ordered to expose those before the final combined PR.
+Review risks are the new required persisted format, multi-run reset cache invalidation
+and cross-home transport. Tests and checkpoints are ordered to expose those before the final combined PR.
 
 ### Discovered Nexus backoff deadlines
 

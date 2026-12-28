@@ -14,6 +14,7 @@ use std::{
 
 use async_trait::async_trait;
 use tokeira_chasm::ExecutionKey;
+use tokio_util::sync::CancellationToken;
 
 use super::ChasmEngine;
 
@@ -84,11 +85,7 @@ impl ChasmTimerSweeper {
     /// Evaluate armed timers at their deadlines; `interval` is the reconciliation
     /// backstop for failed evaluations. Arming an earlier timer interrupts the wait.
     /// Logical time comes only from the engine's clock, while Tokio owns the sleep.
-    pub async fn run(
-        &self,
-        interval: std::time::Duration,
-        cancel: tokio_util::sync::CancellationToken,
-    ) {
+    pub async fn run(&self, interval: std::time::Duration, cancel: CancellationToken) {
         let mut pass = ChasmSweepPass::new(interval, self.engine.now());
         loop {
             let delay = pass.plan(self);
@@ -97,7 +94,7 @@ impl ChasmTimerSweeper {
                 _ = self.engine.timer_wake.notify.notified() => continue,
                 _ = tokio::time::sleep(delay) => {}
             }
-            pass.run_once(self).await;
+            pass.run_until(&cancel, self).await;
         }
     }
 
@@ -125,10 +122,13 @@ impl ChasmTimerSweeper {
     /// execution never holds back the others' evaluations. The pass itself still
     /// ends only when its slowest evaluation does.
     pub async fn sweep_once(&self) -> usize {
-        self.sweep_at(self.engine.now(), true).await
+        self.sweep_at(self.engine.now(), true, &CancellationToken::new())
+            .await
     }
 
-    async fn sweep_at(&self, now: i64, full: bool) -> usize {
+    /// Once `stop` fires no other evaluation begins, since any number of them can
+    /// be due. Those under way are waited for, because each may be committing.
+    async fn sweep_at(&self, now: i64, full: bool, stop: &CancellationToken) -> usize {
         // Only selected executions are copied; no lock crosses an await. The
         // selection holds each execution once, and the next pass starts only after
         // this one ends, so two evaluations of one execution never overlap.
@@ -144,6 +144,7 @@ impl ChasmTimerSweeper {
                 // Start in selection order, deadline then execution key, so the
                 // earliest deadlines are the first to fire.
                 while running.len() < MAX_CONCURRENT_EVALUATIONS
+                    && !stop.is_cancelled()
                     && let Some((key, _)) = due.next()
                 {
                     running.push(Box::pin(self.fire(key, now)));
@@ -232,10 +233,17 @@ impl ChasmSweepPass {
     }
 
     /// Mark scan start and evaluate exactly the driver's due/full selection.
+    #[cfg(any(test, feature = "test-support"))]
     pub async fn run_once(&mut self, sweeper: &ChasmTimerSweeper) -> usize {
+        self.run_until(&CancellationToken::new(), sweeper).await
+    }
+
+    async fn run_until(&mut self, stop: &CancellationToken, sweeper: &ChasmTimerSweeper) -> usize {
         let now = sweeper.engine.now();
         sweeper.engine.timer_wake.start_scan(wall(now));
-        sweeper.sweep_at(now, self.full.start(wall(now))).await
+        sweeper
+            .sweep_at(now, self.full.start(wall(now)), stop)
+            .await
     }
 }
 
@@ -431,6 +439,46 @@ mod tests {
         assert_eq!(evaluator.done.load(Ordering::SeqCst), due);
         assert_eq!(
             evaluator.peak.load(Ordering::SeqCst),
+            MAX_CONCURRENT_EVALUATIONS
+        );
+    }
+
+    /// The engine ends while the first execution is evaluated.
+    struct EndsEngine {
+        engine: CancellationToken,
+        evaluated: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TimeoutEvaluator for EndsEngine {
+        async fn evaluate_timeouts(&self, _: &ExecutionKey, _: i64) -> anyhow::Result<Option<i64>> {
+            self.engine.cancel();
+            tokio::task::yield_now().await;
+            self.evaluated.fetch_add(1, Ordering::SeqCst);
+            Ok(None)
+        }
+    }
+
+    // An engine that ends finishes the evaluations it has begun and begins none of
+    // the others that are due.
+    #[tokio::test(start_paused = true)]
+    async fn a_pass_ends_with_its_engine() {
+        let engine = engine(Arc::new(AtomicI64::new(100)));
+        for key in (0..MAX_CONCURRENT_EVALUATIONS + 8).map(test_support::key) {
+            test_support::start(&engine, key.clone()).await;
+            engine.set_armed_timer(&key, Some(50));
+        }
+        let ended = CancellationToken::new();
+        let evaluator = Arc::new(EndsEngine {
+            engine: ended.clone(),
+            evaluated: AtomicUsize::new(0),
+        });
+        let sweeper = ChasmTimerSweeper::new(engine)
+            .with_evaluator(archetype_id_for_fqn(Root::FQN), evaluator.clone());
+
+        sweeper.run(std::time::Duration::from_secs(1), ended).await;
+        assert_eq!(
+            evaluator.evaluated.load(Ordering::SeqCst),
             MAX_CONCURRENT_EVALUATIONS
         );
     }

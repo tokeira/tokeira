@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker now sees the endpoint's name in each start and cancel request of a workflow's Nexus operation. It was empty before.
+time: 2026-12-26T16:20:33+00:00
+custom:
+    Slice: fed890ca-f4f6-42ef-9630-717f4243289e

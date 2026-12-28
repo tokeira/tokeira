@@ -111,7 +111,7 @@ Blocked on: `temporal-api-v1.62-sync` for v1.62-specific proto fields. The audit
 
 ### Expected Behavior (Correct)
 
-2.1 WHEN a `WorkflowExecutionStarted` event is serialized THEN the system SHALL populate `identity` from the originating client identity and `header` from the start header only after adding those values to the kernel event; the serializer MUST NOT use `request_id` as `identity`. The system SHALL wire through `first_execution_run_id` and `original_execution_run_id` from kernel data already available. `initiator` requires either a kernel event field or a documented mapping from existing start context; until then it is kernel enrichment, not serializer-only.
+2.1 WHEN a `WorkflowExecutionStarted` event is serialized THEN the system SHALL populate `identity` from the originating client identity and `header` from the start header only after adding those values to the kernel event; the serializer MUST NOT use `request_id` as `identity`. The system SHALL take `first_execution_run_id`, the first run of the execution chain, and `original_execution_run_id`, the run itself or after a reset the run that was reset first, from the kernel event ([their meaning](../edge-history-parent-chain/requirements.md#requirement-2-workflowexecutionstarted--original_execution_run_id)). `initiator` requires either a kernel event field or a documented mapping from existing start context; until then it is kernel enrichment, not serializer-only.
 
 2.2 WHEN a `WorkflowExecutionCompleted` event is serialized THEN the system SHALL populate `workflow_task_completed_event_id` from the WFT that produced the completion command (requires kernel addition of the producing WFT event ID)
 

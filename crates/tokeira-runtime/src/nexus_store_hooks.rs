@@ -1,20 +1,23 @@
-//! Observation-only Nexus endpoint boundary, shared by dispatch and administration.
+//! Nexus endpoint boundary for a fixture's hook, shared by dispatch and
+//! administration.
 //!
-//! The production store is synchronous and in memory. Its calls are indivisible
-//! observations: no before callback, parking or injected faults. Typed store
-//! refusals are preserved, and missing task identity is a fixture panic.
+//! Each call of the store can be parked or can fail as the DSQL store fails.
+//! Refusals keep their type, so a caller can't tell the wrapped store from the
+//! one inside.
 
 use crate::nexus::{
-    NexusEndpointConfig, NexusEndpointPage, NexusEndpointRecord, NexusEndpointSpec,
-    NexusEndpointStore, NexusEndpointStoreError,
+    NexusEndpointPage, NexusEndpointRecord, NexusEndpointSpec, NexusEndpointStore,
+    NexusEndpointStoreError,
 };
-use std::sync::Arc;
+use async_trait::async_trait;
+use std::{future::Future, sync::Arc};
+use time::OffsetDateTime;
 use tokeira_storage::test_hooks::{
-    ResourceKey, StoreAccess, StoreCompletion, StoreHook, StoreOutcome, WriteDomain,
-    repository::{HookedRepository, applied, completion},
+    ResourceKey, StoreAccess, StoreHook, WriteDomain,
+    repository::{HookedRepository, applied, backend_fault},
 };
 
-/// Per-stack adapter preserving all seven synchronous endpoint operations.
+/// Per-stack adapter around all endpoint operations.
 #[derive(Debug)]
 pub struct HookedNexusEndpoints<S: ?Sized> {
     inner: Arc<S>,
@@ -28,6 +31,30 @@ impl<S: ?Sized> HookedNexusEndpoints<S> {
             boundary: HookedRepository::new((), hook),
         }
     }
+    async fn observed<T>(
+        &self,
+        method: &'static str,
+        access: StoreAccess,
+        resources: Vec<ResourceKey>,
+        operation: impl Future<Output = Result<T, NexusEndpointStoreError>>,
+    ) -> Result<T, NexusEndpointStoreError> {
+        let call = self
+            .boundary
+            .call("NexusEndpointStore", method, access, resources)?;
+        self.boundary
+            .invoke(
+                call,
+                async { operation.await.map_err(anyhow::Error::from) },
+                applied,
+                backend_fault,
+            )
+            .await
+            .map_err(|error| {
+                error
+                    .downcast()
+                    .unwrap_or_else(NexusEndpointStoreError::Store)
+            })
+    }
 }
 fn named(domain: &str, key: impl Into<String>) -> ResourceKey {
     ResourceKey::Named {
@@ -35,135 +62,96 @@ fn named(domain: &str, key: impl Into<String>) -> ResourceKey {
         key: key.into(),
     }
 }
-fn result<T>(value: &Result<T, NexusEndpointStoreError>) -> StoreCompletion {
-    match value {
-        Ok(_) => completion(StoreOutcome::Applied),
-        Err(error) => {
-            let mut result = completion(match error {
-                NexusEndpointStoreError::VersionMismatch { .. } => StoreOutcome::Conflict,
-                NexusEndpointStoreError::DuplicateName(_) => StoreOutcome::Duplicate,
-                NexusEndpointStoreError::NotFound(_)
-                | NexusEndpointStoreError::PageTokenNotFound => StoreOutcome::Refused,
-            });
-            result.returned_error = Some(error.to_string());
-            result
-        }
-    }
+fn write() -> StoreAccess {
+    StoreAccess::Write(vec![WriteDomain::ControlPlane])
 }
+#[async_trait]
 impl<S: NexusEndpointStore + ?Sized> NexusEndpointStore for HookedNexusEndpoints<S> {
-    fn create(
+    async fn create(
         &self,
         spec: NexusEndpointSpec,
         now_unix_nanos: i64,
     ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
-        let call = self
-            .boundary
-            .call(
-                "NexusEndpointStore",
-                "create",
-                StoreAccess::Write(vec![WriteDomain::ControlPlane]),
-                vec![named("nexus-endpoint-name", &spec.name)],
-            )
-            .expect("Nexus endpoint observation requires a task scope");
-        self.boundary
-            .synchronous_with(call, || self.inner.create(spec, now_unix_nanos), result)
+        let resources = vec![named("nexus-endpoint-name", &spec.name)];
+        self.observed(
+            "create",
+            write(),
+            resources,
+            self.inner.create(spec, now_unix_nanos),
+        )
+        .await
     }
-    fn get(&self, id: &str) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
-        let call = self
-            .boundary
-            .call(
-                "NexusEndpointStore",
-                "get",
-                StoreAccess::Read,
-                vec![named("nexus-endpoint-id", id)],
-            )
-            .expect("Nexus endpoint observation requires a task scope");
-        self.boundary
-            .synchronous_with(call, || self.inner.get(id), result)
+    async fn get(&self, id: &str) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
+        self.observed(
+            "get",
+            StoreAccess::Read,
+            vec![named("nexus-endpoint-id", id)],
+            self.inner.get(id),
+        )
+        .await
     }
-    fn update(
+    async fn update(
         &self,
         id: &str,
         expected_version: i64,
         spec: NexusEndpointSpec,
         now_unix_nanos: i64,
     ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
-        let call = self
-            .boundary
-            .call(
-                "NexusEndpointStore",
-                "update",
-                StoreAccess::Write(vec![WriteDomain::ControlPlane]),
-                vec![
-                    named("nexus-endpoint-id", id),
-                    named("nexus-endpoint-name", &spec.name),
-                ],
-            )
-            .expect("Nexus endpoint observation requires a task scope");
-        self.boundary.synchronous_with(
-            call,
-            || {
-                self.inner
-                    .update(id, expected_version, spec, now_unix_nanos)
-            },
-            result,
+        let resources = vec![
+            named("nexus-endpoint-id", id),
+            named("nexus-endpoint-name", &spec.name),
+        ];
+        self.observed(
+            "update",
+            write(),
+            resources,
+            self.inner
+                .update(id, expected_version, spec, now_unix_nanos),
         )
+        .await
     }
-    fn delete(&self, id: &str) -> Result<(), NexusEndpointStoreError> {
-        let call = self
-            .boundary
-            .call(
-                "NexusEndpointStore",
-                "delete",
-                StoreAccess::Write(vec![WriteDomain::ControlPlane]),
-                vec![named("nexus-endpoint-id", id)],
-            )
-            .expect("Nexus endpoint observation requires a task scope");
-        self.boundary
-            .synchronous_with(call, || self.inner.delete(id), result)
+    async fn delete(&self, id: &str) -> Result<(), NexusEndpointStoreError> {
+        self.observed(
+            "delete",
+            write(),
+            vec![named("nexus-endpoint-id", id)],
+            self.inner.delete(id),
+        )
+        .await
     }
-    fn list(
+    async fn list(
         &self,
         start_after_id: Option<&str>,
         page_size: usize,
     ) -> Result<NexusEndpointPage, NexusEndpointStoreError> {
-        let call = self
-            .boundary
-            .call(
-                "NexusEndpointStore",
-                "list",
-                StoreAccess::Read,
-                vec![named("nexus-endpoints", "all")],
-            )
-            .expect("Nexus endpoint observation requires a task scope");
-        self.boundary
-            .synchronous_with(call, || self.inner.list(start_after_id, page_size), result)
+        self.observed(
+            "list",
+            StoreAccess::Read,
+            vec![named("nexus-endpoints", "all")],
+            self.inner.list(start_after_id, page_size),
+        )
+        .await
     }
-    fn find_by_name(&self, name: &str) -> Option<NexusEndpointRecord> {
-        let call = self
-            .boundary
-            .call(
-                "NexusEndpointStore",
-                "find_by_name",
-                StoreAccess::Read,
-                vec![named("nexus-endpoint-name", name)],
-            )
-            .expect("Nexus endpoint observation requires a task scope");
-        self.boundary
-            .synchronous_with(call, || self.inner.find_by_name(name), applied)
+    async fn find_by_name(
+        &self,
+        name: &str,
+    ) -> Result<Option<NexusEndpointRecord>, NexusEndpointStoreError> {
+        self.observed(
+            "find_by_name",
+            StoreAccess::Read,
+            vec![named("nexus-endpoint-name", name)],
+            self.inner.find_by_name(name),
+        )
+        .await
     }
-    fn resolve_by_name(&self, name: &str) -> Option<NexusEndpointConfig> {
-        let call = self
-            .boundary
-            .call(
-                "NexusEndpointStore",
-                "resolve_by_name",
-                StoreAccess::Read,
-                vec![named("nexus-endpoint-name", name)],
-            )
-            .expect("Nexus endpoint observation requires a task scope");
-        self.boundary
-            .synchronous_with(call, || self.inner.resolve_by_name(name), applied)
+    async fn complete_since(&self) -> Result<Option<OffsetDateTime>, NexusEndpointStoreError> {
+        self.observed(
+            "complete_since",
+            StoreAccess::Read,
+            vec![named("nexus-endpoints", "all")],
+            self.inner.complete_since(),
+        )
+        .await
     }
 }
 #[cfg(test)]

@@ -77,7 +77,9 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         },
     )
     .await?;
-    dsql.migration_runner().apply(&pool).await?;
+    dsql.migration_runner()
+        .apply(&pool, DsqlPoolConfig::default().shard_count)
+        .await?;
     let (visibility_queries, projection_sink, client_sink) =
         visibility_forms(DsqlVisibilityStore::new(dsql.connection_director_arc()));
     let store = InMemoryStore::default();
@@ -87,6 +89,7 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         .ensure_namespace(namespace)
         .await?;
     let repository = Arc::new(store.clone());
+    let shared_forms = store.shared_forms().clone();
     let construction =
         RuntimeConstruction::manual(Arc::new(RandomIdentities), RuntimeShutdownHandle::manual());
     let mut config = crate::TokeiraConfig::default();
@@ -96,9 +99,13 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         Arc::new(config),
         repository.clone(),
         repository.clone(),
+        true,
+        repository.clone(),
         None,
         repository.clone(),
         repository.clone(),
+        repository.clone(),
+        shared_forms,
         repository.clone(),
         repository.clone(),
         repository,
@@ -106,6 +113,7 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         visibility_queries,
         projection_sink,
         client_sink,
+        None,
         None,
         Arc::new(InMemoryChasmNodeStore::new()),
         false,
@@ -115,6 +123,8 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         None,
         tokeira_clock::system_clock(),
         construction,
+        tokio_util::sync::CancellationToken::new(),
+        crate::alone::AloneStart::default(),
     ))
     .await?
     else {
@@ -130,7 +140,6 @@ async fn check_dsql(check: impl AsyncFnOnce(&mut ManualStack) + 'static) -> Resu
         }))
         .await;
     for sql in [
-        "DELETE FROM execution_visibility_attr_index WHERE namespace_id = $1",
         "DELETE FROM execution_visibility_attr_cell WHERE namespace_id = $1",
         "DELETE FROM execution_visibility_attr_value WHERE namespace_id = $1",
         "DELETE FROM execution_visibility_current WHERE namespace_id = $1",

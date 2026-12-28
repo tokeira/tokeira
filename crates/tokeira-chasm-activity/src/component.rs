@@ -20,7 +20,7 @@ use tokeira_chasm::{
 use tokeira_chasm_derive::Component;
 
 use crate::{
-    state::{ActivityState, ActivityStatus, lifecycle_of},
+    state::{ActivityState, ActivityStatus, lifecycle_for_start, lifecycle_of},
     statemachine::{self, ActivityEvent},
     tasks::{
         CALLBACK_RETRY_TASK_ID, CallbackRetryHandler, DELIVER_CALLBACK_TASK_ID, DISPATCH_TASK_ID,
@@ -130,9 +130,16 @@ impl Lifecycle for ActivityExecution {
         // CHASM rebuild scans only Running roots, unlike upstream's persisted
         // callback queues. Keep terminal activities reachable until delivery
         // settles. An endpoint that never answers retains Running lifecycle under
-        // the executor's 1-hour backoff cap; public activity status remains terminal.
+        // the executor's 1-hour backoff cap; public activity status remains terminal,
+        // and so does the lifecycle that a start with the same id goes by.
         self.activity_state()
             .map(lifecycle_of)
+            .unwrap_or(LifecycleState::Running)
+    }
+
+    fn lifecycle_for_start(&self, _ctx: &dyn Context) -> LifecycleState {
+        self.activity_state()
+            .map(lifecycle_for_start)
             .unwrap_or(LifecycleState::Running)
     }
 }

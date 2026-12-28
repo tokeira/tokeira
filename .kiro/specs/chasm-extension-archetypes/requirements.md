@@ -433,17 +433,18 @@ do upstream.
 2. THE new pointer table SHALL be introduced as a forward-only migration above `V068`,
    one statement per file, within the DSQL subset, with any secondary index created
    `ASYNC`.
-3. WHEN the engine starts against storage holding rows in the previous pointer table, THE
-   storage layer SHALL backfill them into the new table with the activity archetype id,
-   idempotently, before serving requests.
-4. WHILE the backfill has not completed for a row, THE storage layer SHALL fall back to the
-   previous table for that lookup, so no existing activity becomes unreachable.
+3. The releases up to 0.9.1 copy the rows of the previous pointer table into the new one at
+   their start, and record when that is complete. THE storage layer SHALL refuse a store that
+   has been served and on which it isn't recorded as complete (`online-upgrades`,
+   Requirement 18), so no existing activity becomes unreachable.
+4. THE storage layer SHALL resolve a current run from the new table alone, and SHALL neither
+   read nor write the previous one.
 5. WHEN a start names a business id current under a different archetype, THE engine SHALL
    treat the id as absent for the starting archetype.
 6. WHEN a start names a business id current under the same archetype, THE engine SHALL
    apply the reuse and conflict policy exactly as today.
-7. THE previous pointer table SHALL be retired only by a later migration once no fallback
-   read has been served for a full release, recorded in the storage crate's rules.
+7. THE previous pointer table SHALL be dropped only by a later migration, once no release
+   that reads it can run on the store, recorded in the storage crate's rules.
 8. THE visibility index SHALL continue to key rows by `(namespace_id, archetype_id, run_key)`
    unchanged.
 

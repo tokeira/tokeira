@@ -317,8 +317,11 @@ impl NamespaceCache for RepositoryBackedNamespaceCache {
         self.create(namespace).await
     }
 
-    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
-        self.repository.delete_namespace(namespace_id).await?;
+    async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
+        let namespace_id = namespace.namespace_id;
+        self.repository
+            .delete_namespace(&namespace.to_stored()?)
+            .await?;
         let mut snapshot = self.snapshot.write().await;
         if let Some(record) = snapshot.by_id.remove(&namespace_id)
             && snapshot.by_name.get(&record.name) == Some(&namespace_id)
@@ -333,9 +336,7 @@ impl NamespaceCache for RepositoryBackedNamespaceCache {
         let Some(record) = self.repository.load_namespace(name).await? else {
             return Ok(None);
         };
-        self.repository
-            .delete_namespace(record.namespace_id)
-            .await?;
+        self.repository.delete_namespace(&record).await?;
         let mut snapshot = self.snapshot.write().await;
         snapshot.by_id.remove(&record.namespace_id);
         snapshot.by_name.remove(name);

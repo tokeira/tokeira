@@ -152,6 +152,10 @@ pub fn recovery_entries(state: &WorkflowState) -> RecoveryEntries {
             })
         }),
         sticky_deadline: state.pending_workflow_task.as_ref().and_then(|task| {
+            // A speculative task counts for nothing without the request of its
+            // update, which went with the last owner's memory. A repeated
+            // request brings the task back, and the commit that admits it arms
+            // the task's own timer (`tokeira_runtime::speculative_timer`).
             if !open
                 || task.task_type != WorkflowTaskType::Normal
                 || task.started_event_id.is_some()
@@ -243,6 +247,36 @@ pub struct RecoveryPage {
     pub states: Vec<WorkflowState>,
     /// The cursor of the next page, or `None` once the listing is complete.
     pub next: Option<RecoveryCursor>,
+}
+
+/// The state in the row of `run_key` that a walk has read, or `None` if the run was
+/// deleted since.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+pub(crate) fn row_state(
+    run_key: RunKey,
+    state_data: anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<Option<WorkflowState>> {
+    state_data?
+        .map(|bytes| crate::codec::decode_workflow_state(run_key, &bytes))
+        .transpose()
+}
+
+/// One row of a recovery page, without a state when there is none to recover: the
+/// run was deleted since, its data is damaged or a newer release wrote it.
+///
+/// A run that this release can't read must not cost the home's other runs their
+/// owner. The next owner that can read it recovers it. `reported` has the runs that the
+/// operator knows of: the worker-compute sampler reads the same pages in every pass.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+pub(crate) fn recovery_state(
+    reported: &crate::codec::ReportedRuns,
+    run_key: RunKey,
+    state_data: anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<(RunKey, Option<WorkflowState>)> {
+    match row_state(run_key, state_data) {
+        Err(error) if reported.skip(run_key, "shard recovery", &error) => Ok((run_key, None)),
+        state => Ok((run_key, state?)),
+    }
 }
 
 /// Read one page of a listing that serves legacy rows before flagged rows.
@@ -512,6 +546,19 @@ mod tests {
             }),
             ..WorkflowVersioningInfo::default()
         });
+    }
+
+    /// Recovery would otherwise repair and track the run that the state names.
+    #[test]
+    fn a_state_of_another_run_is_passed_over() {
+        let state = sample_state(RunKey::new());
+        let bytes = crate::codec::encode_workflow_state(&state).unwrap();
+        let reported = crate::codec::ReportedRuns::default();
+        let own = recovery_state(&reported, state.run_key, Ok(Some(bytes.clone()))).unwrap();
+        assert_eq!(own, (state.run_key, Some(state)));
+        let row = RunKey::new();
+        let other = recovery_state(&reported, row, Ok(Some(bytes))).unwrap();
+        assert_eq!(other, (row, None));
     }
 
     #[test]

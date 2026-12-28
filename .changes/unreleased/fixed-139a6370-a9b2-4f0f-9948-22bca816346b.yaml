@@ -1,0 +1,5 @@
+kind: fixed
+body: A node that is told to stop releases its shards at once, while its open requests finish, so other nodes take them without waiting for the leases to lapse.
+time: 2026-12-22T13:31:00.000000+00:00
+custom:
+    Slice: 139a6370-a9b2-4f0f-9948-22bca816346b

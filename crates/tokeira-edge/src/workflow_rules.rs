@@ -33,7 +33,8 @@ pub enum WorkflowRuleError {
     InvalidExpiration,
     /// The store failed. The cause is kept, because the answer depends on it: a database that
     /// didn't answer makes the call `UNAVAILABLE`, as a failed read or write of the namespace
-    /// does (`common/persistence/sql/metadata.go:106,218,269 @ v1.32.0`).
+    /// does (`common/persistence/sql/metadata.go:106,218,269 @ v1.32.0`). So do a write that
+    /// lost to other writes in each try and a store that this node has closed.
     Storage(anyhow::Error),
 }
 

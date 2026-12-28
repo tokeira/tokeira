@@ -1,0 +1,5 @@
+kind: fixed
+body: A connection that can't be accepted no longer ends the server for /metrics, /healthz and /readyz. It warns and goes on, so a platform doesn't restart a healthy process.
+time: 2026-12-26T19:50:42+00:00
+custom:
+    Slice: acc90fca-736e-4be6-8fe4-9e31acc173a2

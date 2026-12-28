@@ -39,7 +39,7 @@ Target: move compose+DSQL from 5 wf/s to 50–100 wf/s at c=20 by eliminating ar
 5. WHEN self-assignment completes, THE Server SHALL log the count of successfully acquired shards at info level.
 6. THE Server SHALL default `shard_count` to 32 for compose+DSQL deployments.
 7. THE Server SHALL default `partition_count` to 4 for compose+DSQL deployments.
-8. IF the recovery sweep of a self-assigned shard fails, THEN THE Server SHALL release that shard's lease, log a warning, and continue with the remaining shards; the shard admits no commands until a later start recovers it.
+8. IF the recovery sweep of a self-assigned shard fails, THEN THE Server SHALL release that shard's lease, log a warning, and continue with the remaining shards; it SHALL try that shard again every 5 seconds, and the shard admits no commands until a try recovers it.
 
 ### Requirement 2: Eliminate Per-Transition Lease Row Locking in Single-Node Mode
 
@@ -114,7 +114,7 @@ Target: move compose+DSQL from 5 wf/s to 50–100 wf/s at c=20 by eliminating ar
 #### Acceptance Criteria
 
 1. WHEN an operation waits for a class permit from the ConnectionDirector, THE ConnectionDirector SHALL record `tokeira_dsql_class_permit_wait_duration_seconds` with a `class` label.
-2. THE ConnectionDirector SHALL maintain a `tokeira_dsql_pool_waiting` gauge that tracks the number of operations currently waiting for a class permit, labeled by `class`.
+2. THE ConnectionDirector SHALL maintain a `tokeira_dsql_pool_waiting_requests` gauge that tracks the number of operations currently waiting for a class permit, labeled by `class`.
 3. THE ConnectionDirector SHALL be the sole path for acquiring DSQL connections on all DSQL code paths.
 4. THE ConnectionDirector SHALL NOT allow any projection path to bypass class admission and acquire connections from the raw pool.
 5. WHEN a commit is the earliest waiter of its class, THE ConnectionDirector SHALL admit it before it admits a second projection operation, whatever number of projection operations wait ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12.7).

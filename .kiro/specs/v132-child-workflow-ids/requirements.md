@@ -13,7 +13,7 @@ delivery, replay, reset, Describe and stored state. It uses the
 [command checks](../v132-visibility-query-converter/design.md), the
 [child lifecycle](../kernel-child-workflows/design.md), the
 [outbound delivery contract](../outbound-dispatch-recovery/design.md)
-and the release floor in `.kiro/specs/online-upgrades/`.
+and the in-process upgrade in `.kiro/specs/online-upgrades/`.
 
 ## Glossary
 
@@ -28,9 +28,9 @@ and the release floor in `.kiro/specs/online-upgrades/`.
   run** supplies its terminal event.
 - **Fork** means the boundary of the history prefix copied into a reset
   run. The **original run** identifies a family of resets.
-- **Release floor** means the oldest binary release the store admits.
-  **Current** means the cached floor permits the release introducing
-  this contract.
+- A shard **has moved** when a node of this release has taken it. It never
+  goes back to a node of release 0.9.1. Release 0.9.1 is the last one
+  without this contract.
 
 ## Target state
 
@@ -77,7 +77,7 @@ the target so that its reuse policy takes effect.
 
 #### Acceptance Criteria
 
-1. WHEN a valid child start commits at Current, THE kernel SHALL record a distinct initiation even if another pending child has the same workflow ID.
+1. WHEN a valid child start commits, THE kernel SHALL record a distinct initiation even if another pending child has the same workflow ID.
 2. WHILE the parent remains open, THE kernel SHALL keep each pending child under its own initiated event ID.
 3. WHEN checking the pending limit, THE kernel SHALL count each outstanding initiation including earlier starts in this completion.
 4. IF a positive limit is already reached, THEN THE server SHALL fail the workflow task with `PENDING_CHILD_WORKFLOWS_LIMIT_EXCEEDED` without committing partial commands.
@@ -129,11 +129,11 @@ visible so that I can tell which execution a request affects.
 4. WHEN listing pending children, THE server SHALL return every entry with all five fields in the field policy.
 5. WHEN the parent closes, THE runtime SHALL derive each outstanding close obligation from that initiation's policy and verified chain.
 6. WHEN the parent closes, THE kernel SHALL clear its active children without transferring them to a continue-as-new successor.
-7. WHEN a parent closes at Current, THE kernel SHALL record a read-only list with the five fields for each pending initiation, or an empty list if none are pending.
+7. WHEN a parent closes, THE kernel SHALL record a read-only list with the five fields for each pending initiation, or an empty list if none are pending.
 8. WHEN Describe selects a closed parent, THE server SHALL return exactly the entries pending at close, even after the children finish or the close intents retire.
 9. THE recovery, delivery, reset and parent close paths SHALL never consult the Describe copy for work or child identity.
-10. WHEN a workflow requests an external cancellation at Current, THE server SHALL record the command's exact reason on its initiation, including an empty string.
-11. WHEN local or peer delivery records a new cancellation request on the target at Current, THE server SHALL use that initiation's reason as the cause.
+10. WHEN a workflow requests an external cancellation, THE server SHALL record the command's exact reason on its initiation, including an empty string.
+11. WHEN local or peer delivery records a new cancellation request on a target whose shard has moved, THE server SHALL use that initiation's reason as the cause.
 
 For example, a cancel with reason `invoice paid` puts `invoice paid` in
 the sender's `reason` and the target's `cause`. A repeat leaves the first
@@ -160,18 +160,18 @@ pending start so that a reset can reconnect or retry each one.
 
 ### Requirement 6: Protect stored state across releases
 
-**User Story** — As an operator, I want older nodes to read every state
-they can represent and to refuse any state they cannot safely rewrite.
+**User Story** — As an operator, I want nodes of release 0.9.1 to read
+every run while both releases serve, and no node to lose a pending child.
 
 #### Acceptance Criteria
 
 1. THE reader SHALL recover every supported workflow-ID-keyed entry by its stored initiation.
-2. WHEN encoding a run at Current, THE writer SHALL select TKW6 if and only if two active entries share a workflow ID or the run carries a Describe copy from close.
-3. WHEN neither condition holds, THE writer SHALL preserve the applicable TKW4 or TKW5 encoding byte for byte.
-4. WHEN snapshotting, THE store SHALL select version 10 exactly when a live or retained run needs TKW6 and otherwise preserve the version 8 or 9 selection.
-5. IF an envelope or snapshot is unsupported or inconsistent, THEN THE reader SHALL refuse it before serving or rewriting partial state.
-6. WHILE the cached floor is below the introducing release, THE server SHALL apply the previous release's command semantics and derive, store and cache only compatible shapes.
-7. WHEN the floor permits the release, THE server SHALL activate the new behaviour within the online upgrade refresh interval without a restart.
+2. WHEN encoding a run, THE writer SHALL keep the TKW4 envelope and the layout that release 0.9.1 reads. It SHALL write the younger children of a repeated workflow ID in section 19 if and only if two active entries share an ID, and the Describe copy from close in section 18 if and only if the run carries one.
+3. WHEN neither condition holds, THE writer SHALL preserve the run's encoding byte for byte.
+4. WHEN snapshotting, THE store SHALL select version 10 exactly when a live or retained run has a repeated workflow ID or a Describe copy, and otherwise preserve the version 8 or 9 selection.
+5. IF an envelope, section 18 or 19, or a snapshot is unsupported or inconsistent, THEN THE reader SHALL refuse it before serving or rewriting partial state.
+6. WHILE nodes of both releases serve, THE server SHALL accept a start of a pending workflow ID for every parent whose shard has moved, whichever release owns the child's shard.
+7. WHEN a node of this release takes a shard, THE node SHALL apply this contract to the shard's runs from the first command on, without a restart, a switch or an operator command.
 8. THE store SHALL preserve the existing SQL keys and derive the same work from a decoded run as from the committed state.
-9. WHILE the cached floor is below the introducing release, IF a completion tries to start a pending workflow ID, THEN THE kernel SHALL reject the completion before recording the duplicate initiation.
-10. WHEN replaying committed history, THE kernel SHALL ignore the live admission rule.
+9. IF a node of release 0.9.1 owns a child's shard and answers that child's start as obsolete because it sees only an older child of the same workflow ID, THEN THE sender SHALL record no answer, keep the start and try it again, until it is answered or the parent closes.
+10. WHEN replaying committed history, THE kernel SHALL rebuild the same children whichever releases own the shards.

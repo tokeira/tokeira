@@ -181,12 +181,16 @@ fn callback_query(raw: &str, callback: &str) -> String {
     }
     pairs.push((b"callback".to_vec(), callback.as_bytes().to_vec()));
     pairs.sort_by(|a, b| a.0.cmp(&b.0));
-    let escape = |s: &[u8]| percent_encode(s, QUERY).to_string().replace("%20", "+");
     pairs
         .into_iter()
-        .map(|(k, v)| format!("{}={}", escape(&k), escape(&v)))
+        .map(|(k, v)| format!("{}={}", query_escape(&k), query_escape(&v)))
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// Go's `url.QueryEscape`.
+pub(super) fn query_escape(value: &[u8]) -> String {
+    percent_encode(value, QUERY).to_string().replace("%20", "+")
 }
 
 #[cfg(test)]

@@ -18,7 +18,10 @@ use tokeira_kernel::LoadedRun;
 use tokeira_proto::{
     common::{Priority, WorkerVersionCapabilities},
     enums,
-    public::temporal::api::deployment::v1::{WorkerDeploymentOptions, WorkerDeploymentVersion},
+    public::temporal::api::{
+        command::v1 as command,
+        deployment::v1::{WorkerDeploymentOptions, WorkerDeploymentVersion},
+    },
     workflowservice::{
         self, PollWorkflowTaskQueueRequest, RespondWorkflowTaskCompletedRequest,
         workflow_service_server::WorkflowService as WfApi,
@@ -279,6 +282,7 @@ async fn build_grpc(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
 
 /// Pause runs behind `frontend.WorkflowPauseEnabled`, off in a stock server;
 /// fixtures that exercise pause itself turn it on, as the corpus does.
+#[cfg(feature = "test-support")]
 async fn build_grpc_with_workflow_pause(store: Arc<InMemoryStore>) -> WorkflowServiceGrpc {
     WorkflowServiceGrpc::new(
         build_service_with_deployments(
@@ -1499,6 +1503,150 @@ async fn describe_workflow_execution_returns_registered_completion_callbacks() {
     }
 }
 
+/// The store doesn't say that a callback waits. The node that keeps it back does,
+/// and names the one that it means: the callback before it has gone out.
+#[tokio::test]
+async fn describe_shows_a_callback_that_waits_for_the_upgrade_as_blocked() {
+    let store = Arc::new(InMemoryStore::default());
+    let runtime = build_runtime(store.clone(), store.clone());
+    let unmoved = runtime.unmoved_shards();
+    unmoved.set(Some([tokeira_types::ShardId(0)].into()));
+    let grpc = WorkflowServiceGrpc::new(
+        build_service_on_runtime(
+            runtime,
+            store,
+            vec![ResolvedNamespace::default()],
+            Arc::new(EmptyVisibilityApi),
+            |runtime| runtime,
+        )
+        .await,
+    );
+    let token = tokeira_runtime::NexusCompletionToken {
+        namespace_id: Some(tokeira_types::DEFAULT_NAMESPACE_ID),
+        workflow_id: Some(WorkflowId("caller".into())),
+        originator_run_key: tokeira_types::RunKey::new(),
+        operation_id: "operation".into(),
+        scheduled_event_id: 5,
+        request_id: "request".into(),
+        endpoint: String::new(),
+        service: String::new(),
+        operation: String::new(),
+    };
+    let to_system =
+        |header: std::collections::BTreeMap<String, String>| tokeira_proto::common::Callback {
+            variant: Some(tokeira_proto::common::callback::Variant::Nexus(
+                tokeira_proto::common::callback::Nexus {
+                    url: tokeira_runtime::SYSTEM_CALLBACK_URL.into(),
+                    header,
+                },
+            )),
+            ..Default::default()
+        };
+    let without_caller = to_system([].into());
+    let with_caller = to_system(
+        [(
+            "temporal-callback-token".to_owned(),
+            token.encode().expect("a token"),
+        )]
+        .into(),
+    );
+    let queue = Some(tokeira_proto::taskqueue::TaskQueue {
+        name: "queue-waiting-callback".into(),
+        ..Default::default()
+    });
+    grpc.start_workflow_execution(Request::new(
+        workflowservice::StartWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_id: "handler".into(),
+            workflow_type: Some(tokeira_proto::common::WorkflowType {
+                name: "example".into(),
+            }),
+            task_queue: queue.clone(),
+            request_id: "start".into(),
+            completion_callbacks: vec![without_caller, with_caller],
+            ..Default::default()
+        },
+    ))
+    .await
+    .expect("start workflow");
+    let task = grpc
+        .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+            namespace: "default".into(),
+            task_queue: queue,
+            identity: "worker".into(),
+            ..Default::default()
+        }))
+        .await
+        .expect("poll workflow task")
+        .into_inner();
+    let result = tokeira_proto::common::Payload {
+        metadata: [("nonce".to_owned(), vec![0xff, 0x00])].into(),
+        data: b"sealed".to_vec(),
+        ..Default::default()
+    };
+    grpc.respond_workflow_task_completed(Request::new(RespondWorkflowTaskCompletedRequest {
+        namespace: "default".into(),
+        task_token: task.task_token,
+        identity: "worker".into(),
+        commands: vec![command::Command {
+            command_type: enums::CommandType::CompleteWorkflowExecution as i32,
+            attributes: Some(
+                command::command::Attributes::CompleteWorkflowExecutionCommandAttributes(
+                    command::CompleteWorkflowExecutionCommandAttributes {
+                        result: Some(tokeira_proto::common::Payloads {
+                            payloads: vec![result],
+                        }),
+                    },
+                ),
+            ),
+            ..Default::default()
+        }],
+        ..Default::default()
+    }))
+    .await
+    .expect("complete the workflow");
+
+    let callbacks = async || {
+        let described = grpc
+            .describe_workflow_execution(Request::new(
+                workflowservice::DescribeWorkflowExecutionRequest {
+                    namespace: "default".into(),
+                    execution: Some(tokeira_proto::common::WorkflowExecution {
+                        workflow_id: "handler".into(),
+                        run_id: String::new(),
+                    }),
+                },
+            ))
+            .await
+            .expect("describe workflow")
+            .into_inner();
+        described.callbacks
+    };
+    let expected = [
+        enums::CallbackState::Succeeded as i32,
+        enums::CallbackState::Blocked as i32,
+    ];
+    let mut shown = callbacks().await;
+    for _ in 0..1_000 {
+        if shown.iter().map(|callback| callback.state).eq(expected) {
+            break;
+        }
+        tokio::task::yield_now().await;
+        shown = callbacks().await;
+    }
+    let states: Vec<_> = shown.iter().map(|callback| callback.state).collect();
+    assert_eq!(states, expected);
+    assert!(shown[0].blocked_reason.is_empty());
+    assert!(!shown[1].blocked_reason.is_empty());
+    assert_eq!(shown[1].attempt, 0);
+    assert!(shown[1].last_attempt_failure.is_none());
+
+    unmoved.set(None);
+    let shown = callbacks().await;
+    assert_ne!(shown[1].state, enums::CallbackState::Blocked as i32);
+    assert!(shown[1].blocked_reason.is_empty());
+}
+
 fn deployment_version(deployment_name: &str, build_id: &str) -> WorkerDeploymentVersion {
     WorkerDeploymentVersion {
         deployment_name: deployment_name.to_string(),
@@ -1890,6 +2038,7 @@ async fn describe_and_query_answer_an_unknown_run() {
 /// (service/history/api/pauseworkflow/api.go:38-56;
 /// service/history/api/unpauseworkflow/api.go:38-61 @ v1.32.0).
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn pause_and_unpause_act_on_the_run_they_name() {
     let store = Arc::new(InMemoryStore::default());
     let grpc = build_grpc_with_workflow_pause(store.clone()).await;
@@ -2194,6 +2343,7 @@ async fn register_namespace_retains_the_local_empty_name_error() {
 /// describe surfaces PAUSED status (value 8) and nested pause
 /// info, then unpause and verify it returns to RUNNING.
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn pause_and_unpause_workflow_via_grpc() {
     let store = Arc::new(InMemoryStore::default());
     let grpc = build_grpc_with_workflow_pause(store.clone()).await;
@@ -2308,6 +2458,7 @@ async fn pause_and_unpause_workflow_via_grpc() {
 /// ID is rejected as FAILED_PRECONDITION; the same request ID is
 /// an idempotent no-op success.
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn pause_idempotency_and_conflict_via_grpc() {
     let store = Arc::new(InMemoryStore::default());
     let grpc = build_grpc_with_workflow_pause(store.clone()).await;
@@ -2362,6 +2513,7 @@ async fn pause_idempotency_and_conflict_via_grpc() {
 /// Unpausing a workflow that is not paused is rejected as
 /// FAILED_PRECONDITION.
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn unpause_non_paused_returns_failed_precondition() {
     let store = Arc::new(InMemoryStore::default());
     let grpc = build_grpc_with_workflow_pause(store.clone()).await;
@@ -2408,6 +2560,7 @@ async fn unpause_non_paused_returns_failed_precondition() {
 /// gate comes before both
 /// (`pause_is_refused_before_validation_while_the_gate_is_off`).
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn pause_unpause_missing_workflow_id_returns_invalid_argument() {
     let grpc = build_grpc_with_workflow_pause(Arc::new(InMemoryStore::default())).await;
     let message = "Can't load workflow execution.  WorkflowId not set.";
@@ -2505,6 +2658,7 @@ async fn pause_is_refused_before_validation_while_the_gate_is_off() {
 /// (`service/frontend/namespace_handler.go:905`,
 /// `service/frontend/workflow_handler.go:7552-7554 @ v1.32.0`).
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn workflow_pause_capability_follows_the_gate_that_admits_pause() {
     for enabled in [false, true] {
         let store = Arc::new(InMemoryStore::default());
@@ -2602,6 +2756,7 @@ async fn pause_refuses_an_unknown_namespace_before_the_gate() {
 /// before the workflow resolves: the corpus sends them for a workflow that
 /// does not exist (`tests/pause_workflow_execution_test.go:1075-1205 @ v1.32.0`).
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn pause_and_unpause_check_lengths_in_order_before_resolving_the_workflow() {
     let grpc = build_grpc_with_workflow_pause(Arc::new(InMemoryStore::default())).await;
     let cases = [
@@ -2645,6 +2800,7 @@ async fn pause_and_unpause_check_lengths_in_order_before_resolving_the_workflow(
 /// Querying a paused workflow returns a query rejection carrying
 /// the PAUSED status (value 8) instead of dispatching a query.
 #[tokio::test]
+#[cfg(feature = "test-support")]
 async fn query_paused_workflow_returns_rejection_via_grpc() {
     let store = Arc::new(InMemoryStore::default());
     let grpc = build_grpc_with_workflow_pause(store.clone()).await;
@@ -2770,4 +2926,95 @@ async fn signal_with_start_request_is_exposed_by_describe_and_later_start() {
         .into_inner();
     assert_eq!(retried.run_id, created.run_id);
     assert!(retried.started);
+}
+
+#[tokio::test]
+async fn query_not_open_rejects_termination_before_the_first_poll() {
+    let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
+    let run_id = grpc
+        .start_workflow_execution(Request::new(
+            workflowservice::StartWorkflowExecutionRequest {
+                namespace: "default".into(),
+                workflow_id: "query-terminated".into(),
+                workflow_type: Some(tokeira_proto::common::WorkflowType {
+                    name: "test".into(),
+                }),
+                task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                    name: "q".into(),
+                    ..Default::default()
+                }),
+                request_id: "start-query-terminated".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap()
+        .into_inner()
+        .run_id;
+    let execution = Some(tokeira_proto::common::WorkflowExecution {
+        workflow_id: "query-terminated".into(),
+        run_id,
+        ..Default::default()
+    });
+    grpc.terminate_workflow_execution(Request::new(
+        workflowservice::TerminateWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_execution: execution.clone(),
+            reason: "stop".into(),
+            identity: "operator".into(),
+            ..Default::default()
+        },
+    ))
+    .await
+    .unwrap();
+    for exact in [true, false] {
+        let mut target = execution.clone().unwrap();
+        if !exact {
+            target.run_id.clear();
+        }
+        for condition in [
+            enums::QueryRejectCondition::NotOpen,
+            enums::QueryRejectCondition::NotCompletedCleanly,
+            enums::QueryRejectCondition::None,
+            enums::QueryRejectCondition::Unspecified,
+        ] {
+            let request = workflowservice::QueryWorkflowRequest {
+                namespace: "default".into(),
+                execution: Some(target.clone()),
+                query: Some(
+                    tokeira_proto::public::temporal::api::query::v1::WorkflowQuery {
+                        query_type: "state".into(),
+                        ..Default::default()
+                    },
+                ),
+                query_reject_condition: condition as i32,
+            };
+            if matches!(
+                condition,
+                enums::QueryRejectCondition::None | enums::QueryRejectCondition::Unspecified
+            ) {
+                for raw in [condition as i32, i32::MAX] {
+                    let error = grpc
+                        .query_workflow(Request::new(workflowservice::QueryWorkflowRequest {
+                            query_reject_condition: raw,
+                            ..request.clone()
+                        }))
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.code(), tonic::Code::FailedPrecondition);
+                }
+            } else {
+                let response = grpc
+                    .query_workflow(Request::new(request))
+                    .await
+                    .expect("the requested rejection precedes the workflow readiness check")
+                    .into_inner();
+                assert_eq!(
+                    response.query_rejected.unwrap().status,
+                    enums::WorkflowExecutionStatus::Terminated as i32
+                );
+                assert!(response.query_result.is_none());
+            }
+        }
+    }
 }

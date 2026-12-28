@@ -70,7 +70,7 @@ The authoritative architecture documents are [005-decisions-and-boundaries](../.
 1. THE Prometheus_Exporter SHALL expose an HTTP endpoint at a configurable address (default `0.0.0.0:9090`) serving the `/metrics` path.
 2. THE Prometheus_Exporter SHALL render all registered metrics in Prometheus text exposition format.
 3. THE Prometheus_Exporter SHALL run on a separate HTTP listener from the gRPC transport to avoid interference with the Temporal SDK wire protocol.
-4. WHEN the Prometheus_Exporter is disabled via configuration, THE `tokeirad` process SHALL start without binding the metrics HTTP listener.
+4. WHEN the Prometheus_Exporter is disabled via configuration, THE `tokeirad` process SHALL install no recorder, and `/metrics` SHALL answer with an empty body. THE metrics HTTP listener SHALL be bound all the same, because it also serves the health endpoints.
 5. THE Prometheus_Exporter SHALL include `tokeira_build_info` as a gauge with `version`, `commit`, and `rustc_version` labels.
 
 ### Requirement 1.3: Metric Naming Convention

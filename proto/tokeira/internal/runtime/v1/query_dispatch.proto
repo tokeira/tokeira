@@ -1,0 +1,44 @@
+syntax = "proto3";
+package tokeira.internal.runtime.v1;
+
+import "google/protobuf/duration.proto";
+import "temporal/api/common/v1/message.proto";
+
+// One attempt at one queue. The caller owns sticky fallback and retries.
+// Cancelling the call withdraws the offer at this home.
+service QueryTaskDispatch {
+  rpc DispatchQueryTask(DispatchQueryTaskRequest) returns (DispatchQueryTaskResponse);
+}
+
+message DispatchQueryTaskRequest {
+  uint32 protocol_version = 1;
+  bytes namespace_id = 2;
+  string task_queue = 3;
+  uint32 bundle_id = 4;
+  uint64 epoch = 5;
+  google.protobuf.Duration remaining = 6;
+  // The exact run and minimum committed event visible to the caller.
+  bytes run_key = 7;
+  int64 barrier = 8;
+  bool sticky = 9;
+  string query_type = 10;
+  temporal.api.common.v1.Payloads query_args = 11;
+}
+
+message DispatchQueryTaskResponse {
+  oneof result {
+    temporal.api.common.v1.Payloads answer = 1;
+    QueryTaskFailure failed = 2;
+    // The sticky worker has gone or the version no longer matches.
+    bool sticky_unavailable = 3;
+    // The caller should resolve the queue home again.
+    bool retry = 4;
+    string drained_build = 5;
+  }
+}
+
+message QueryTaskFailure {
+  string message = 1;
+  // The same encoded failure that a local query handler gives its caller.
+  temporal.api.common.v1.Payload failure = 2;
+}

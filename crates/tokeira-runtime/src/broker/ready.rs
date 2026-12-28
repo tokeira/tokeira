@@ -132,7 +132,7 @@ impl<T: Ready> OrderedReady<T> {
         self.take_from(order, |_| 0)
     }
 
-    pub(super) fn iter(&self) -> impl Iterator<Item = &T> {
+    pub(super) fn iter(&self) -> impl DoubleEndedIterator<Item = &T> {
         self.entries.values().flat_map(VecDeque::iter)
     }
 

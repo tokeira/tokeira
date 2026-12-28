@@ -415,6 +415,51 @@ async fn activity_replies_by_id_follow_retry_and_count_failure_checkpoints() {
     }
 }
 
+/// The first retry is due after the initial interval, about six years. Each later one is due
+/// after the maximum, which is the default one here.
+#[tokio::test]
+async fn a_start_describes_and_uses_the_default_maximum_that_was_checked() {
+    let h = Harness::new();
+    let maximum = 553_255_926_290_448_384;
+    let mut req = wire_start(vec![], vec![]);
+    req.retry_policy = Some(tokeira_proto::common::RetryPolicy {
+        initial_interval: Some(prost_types::Duration {
+            seconds: 190_000_000,
+            nanos: 0,
+        }),
+        backoff_coefficient: f64::INFINITY,
+        ..Default::default()
+    });
+    let run = start(&h, req).await.unwrap().run_id;
+    let key = ExecutionKey::new(&h.namespace, "generated", &run);
+    for interval in [190_000_000 * SEC, maximum] {
+        let polled = h
+            .grpc
+            .poll_activity_task_queue(with_grpc_timeout(
+                workflowservice::PollActivityTaskQueueRequest {
+                    namespace: "default".into(),
+                    task_queue: queued_start(QUEUE).task_queue,
+                    ..Default::default()
+                },
+                "70S",
+            ))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            polled.retry_policy.unwrap().maximum_interval,
+            Some(prost_types::Duration {
+                seconds: 553_255_926,
+                nanos: 290_448_384,
+            })
+        );
+        token_action(&h.grpc, polled.task_token, 1).await.unwrap();
+        let described = h.bridge.describe(key.clone()).await.unwrap();
+        assert_eq!(described.current_retry_interval_nanos, interval);
+        h.advance(interval);
+    }
+}
+
 #[tokio::test]
 async fn activity_metrics_count_each_pickup_and_only_terminal_timeout_latency() {
     let h = Harness::new();

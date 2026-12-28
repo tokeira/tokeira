@@ -1,0 +1,5 @@
+kind: fixed
+body: A child workflow shows the summary and details that its parent set for it, in its start event and when it is described.
+time: 2026-12-24T10:40:00+00:00
+custom:
+    Slice: 5d57a00f-ae85-4181-9188-ff31a843c5da

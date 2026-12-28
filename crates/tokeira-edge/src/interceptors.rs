@@ -33,7 +33,9 @@ use tokeira_auth::{
     Claims, Scope, WorkerCallTarget, WorkerOperation, WorkerScopeDenyReason, WorkerTarget,
 };
 use tokeira_clock::{Clock, system_clock};
+use tokeira_runtime::RuntimeShutdownHandle;
 use tokeira_types::{EventPrincipal, NamespaceId, WorkerTaskClass};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     client_version,
@@ -1789,8 +1791,8 @@ pub(crate) fn cross_namespace_commands_enabled() -> bool {
 
 #[derive(Clone)]
 pub struct EdgeInterceptors {
-    #[cfg(feature = "test-support")]
-    task_owner: Option<tokeira_runtime::RuntimeShutdownHandle>,
+    /// Owns the work that goes on after its call was answered.
+    task_owner: RuntimeShutdownHandle,
     identities: Arc<dyn tokeira_types::IdentitySource>,
     request_ids: Arc<dyn RequestIdGenerator>,
     authenticator: Arc<dyn Authenticator>,
@@ -1809,25 +1811,34 @@ impl std::fmt::Debug for EdgeInterceptors {
 }
 
 impl EdgeInterceptors {
-    /// Keep deferred request work inside the fixture's cancellation/join boundary.
-    /// Production construction leaves its existing detached lifetime unchanged.
-    #[cfg(feature = "test-support")]
-    pub fn with_task_owner(mut self, owner: tokeira_runtime::RuntimeShutdownHandle) -> Self {
-        self.task_owner = Some(owner);
+    /// Let the work that calls leave behind end with the stack that `owner`
+    /// ends, and be joined with its other tasks. Without this, it runs for as
+    /// long as it likes.
+    pub fn with_task_owner(mut self, owner: RuntimeShutdownHandle) -> Self {
+        self.task_owner = owner;
         self
     }
 
-    /// Keep deferred handler work in the fixture boundary, when one is installed.
+    /// Run work that goes on after its call was answered.
+    ///
+    /// The end of the stack waits for it, so it has to end by itself once
+    /// [`Self::stopping`] says so. It isn't cut off, since it may have a write
+    /// under way: an engine inside another program ends its tasks before it
+    /// gives its claim up, and a write that nobody waits for could then commit
+    /// under the next owner.
     pub(crate) fn spawn_request<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        #[cfg(feature = "test-support")]
-        if let Some(owner) = &self.task_owner {
-            return owner.spawn(future);
-        }
-        tokio::spawn(future)
+        self.task_owner.spawn(future)
+    }
+
+    /// Cancelled when the stack ends. Work of [`Self::spawn_request`] then
+    /// drops its waits and reads, and begins nothing more. The process can stay
+    /// alive without the store, or serve it with another stack.
+    pub(crate) fn stopping(&self) -> CancellationToken {
+        self.task_owner.cancellation_token()
     }
 
     /// Select only metadata required by the configured authenticator.
@@ -1842,8 +1853,7 @@ impl EdgeInterceptors {
     ) -> Self {
         Self {
             identities: Arc::new(tokeira_types::RandomIdentities),
-            #[cfg(feature = "test-support")]
-            task_owner: None,
+            task_owner: RuntimeShutdownHandle::new(),
             request_ids,
             authenticator,
             namespaces,
@@ -1855,8 +1865,7 @@ impl EdgeInterceptors {
     pub fn permissive(namespaces: Arc<dyn NamespaceCache>) -> Self {
         Self {
             identities: Arc::new(tokeira_types::RandomIdentities),
-            #[cfg(feature = "test-support")]
-            task_owner: None,
+            task_owner: RuntimeShutdownHandle::new(),
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator: Arc::new(AllowAllAuthenticator),
             namespaces,
@@ -1873,8 +1882,7 @@ impl EdgeInterceptors {
     ) -> Self {
         Self {
             identities: Arc::new(tokeira_types::RandomIdentities),
-            #[cfg(feature = "test-support")]
-            task_owner: None,
+            task_owner: RuntimeShutdownHandle::new(),
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator,
             namespaces,

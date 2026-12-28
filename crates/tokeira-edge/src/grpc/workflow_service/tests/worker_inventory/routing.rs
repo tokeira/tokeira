@@ -81,6 +81,7 @@ async fn nodes() -> (WorkflowServiceGrpc, WorkflowServiceGrpc, Arc<RoutingCache>
             Arc::new(CacheBackedRouter::new(
                 cache.clone(),
                 IncarnationId(Uuid::from_u128(id)),
+                |_| false,
             )),
         )
     };
@@ -339,6 +340,7 @@ fn remote_registry(mut grpc: WorkflowServiceGrpc) -> WorkflowServiceGrpc {
         Arc::new(CacheBackedRouter::new(
             cache,
             IncarnationId(Uuid::from_u128(2)),
+            |_| false,
         )),
         grpc.inner.heartbeat_store(),
     );

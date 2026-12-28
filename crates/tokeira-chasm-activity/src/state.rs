@@ -94,6 +94,30 @@ pub fn lifecycle_of(state: &ActivityState) -> LifecycleState {
     }
 }
 
+/// What a start with the same activity ID takes this activity for: what its status says,
+/// however many callbacks it still has to send
+/// (`chasm/lib/activity/activity.go:166-178 @ v1.32.0`).
+///
+/// An activity that a component of this server started counts as running until the
+/// component knows the outcome. Until then every scan of the outboxes starts it again,
+/// and only the current run's request ID tells that it was started already. With another
+/// run in its place, the component would get a second one or be told that it has none.
+/// v1.32.0 makes no such difference: it decides on the status alone.
+pub fn lifecycle_for_start(state: &ActivityState) -> LifecycleState {
+    let component_waits = state.callbacks.iter().any(|callback| {
+        !callback.is_settled()
+            && matches!(
+                callback.target,
+                Some(activity_callback::Target::Internal(_))
+            )
+    });
+    if component_waits {
+        LifecycleState::Running
+    } else {
+        lifecycle_for(state.status())
+    }
+}
+
 /// Callback state flattened into the activity root (decision D4), in attach order.
 /// State values 0–5 match `chasm/lib/callback/proto/v1/message.proto @ v1.32.0`.
 #[derive(Clone, PartialEq, Eq, ::prost::Message)]
@@ -273,8 +297,11 @@ pub struct ActivityState {
     /// `info.user_metadata`. Empty when unset.
     #[prost(bytes = "vec", tag = "23")]
     pub user_metadata: Vec<u8>,
-    /// Explicit outcome failure. Older records also used this field for the
-    /// last failed attempt, so keep it readable until the next failed attempt.
+    /// The failure that closed the activity: set for every activity that closed
+    /// as failed or timed out, because 0.9.1 reads nothing else. If the last
+    /// attempt's failure closed it, that failure is here and tag 45 is unset.
+    /// Older records also used this field for the last failed attempt, so keep
+    /// it readable until the next failed attempt.
     #[prost(bytes = "vec", tag = "24")]
     pub failure_payload: Vec<u8>,
     /// Encoded `temporal.api.common.v1.Payloads` carrying the worker's last
@@ -379,9 +406,9 @@ pub struct ActivityState {
     /// Wire RetryState at failure. Older executions have no recorded decision.
     #[prost(int32, optional, tag = "44")]
     pub retry_state: Option<i32>,
-    /// Encoded failure of the most recent failed attempt. An explicitly empty
-    /// value distinguishes a schedule timeout before any failed attempt from
-    /// a legacy record that stored its attempt failure in tag 24.
+    /// Encoded failure of the most recent failed attempt, unless it closed the
+    /// activity: then it is in tag 24 and this is unset. An explicitly empty
+    /// value says that no attempt had failed before a schedule timeout.
     #[prost(bytes = "vec", optional, tag = "45")]
     pub attempt_failure_payload: Option<Vec<u8>>,
     /// Includes empty heartbeats and failure checkpoints across attempts.
@@ -404,9 +431,10 @@ pub struct RequestLinks {
 }
 
 impl ActivityState {
-    /// Older records have structured bytes only after close. An in-flight
-    /// retry retained just the message, which must survive the first timeout
-    /// that overwrites it. A present but empty tag 45 rules out either fallback.
+    /// A failure that closed the activity is in tag 24. Older records have
+    /// structured bytes only there, so an in-flight retry retained just the
+    /// message, which must survive the first timeout that overwrites it. A
+    /// present but empty tag 45 rules out either fallback.
     pub(crate) fn attempt_failure(&self) -> Cow<'_, [u8]> {
         if let Some(bytes) = &self.attempt_failure_payload {
             return Cow::Borrowed(bytes);

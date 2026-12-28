@@ -1,0 +1,5 @@
+kind: fixed
+body: A task whose fairness weight is infinite now goes at once to the server that serves its queue. That server used to refuse it, and the task waited up to a second.
+time: 2026-12-26T15:00:25+00:00
+custom:
+    Slice: 5d780804-c6fa-45fd-82d0-7b4c0ceccc2b

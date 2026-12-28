@@ -11,11 +11,13 @@ use super::{
     discovery_tests,
     repair_tests::{Point, Repo},
     tests::sample_start_request,
+    workflow_task::prepared_tests::GatedDeployments,
     *,
 };
 use crate::deployment_registry::{
     ROUTING_CACHE_TTL, RegisterPolledDeployment, SetCurrent, SetRamping,
 };
+use std::sync::atomic::Ordering;
 use tokeira_kernel::{
     HistoryEventKind, StickySpec, VersioningBehavior, VersioningOverride,
     WorkerDeploymentVersionRef, WorkflowTaskType,
@@ -257,6 +259,7 @@ impl<R: RunRepository + 'static> Fixture<R> {
                 wait,
                 None,
                 &|| wait,
+                std::future::pending(),
             )
             .await
             .unwrap()
@@ -741,4 +744,272 @@ async fn a_routing_change_overtakes_the_one_before_it() {
     }
     assert_eq!(taken, [ramped, STARTS - ramped]);
     f.stop([]).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_direct_query_follows_a_change_of_current() {
+    let f = Fixture::new().await;
+    f.set_current(Some("blue")).await;
+    waiting_query(f, false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_query_leaves_the_old_sticky_worker_on_cutover() {
+    let f = Fixture::new().await;
+    waiting_query(f, true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_waiting_pinned_query_keeps_its_worker_on_cutover() {
+    let f = Fixture::new().await;
+    f.set_current(Some("blue")).await;
+    waiting_query(f, false, true).await;
+}
+
+async fn waiting_query(f: Fixture, sticky: bool, pinned: bool) {
+    let key = if sticky {
+        f.cache_on_blue(false).await.run_key
+    } else {
+        let mut request = f.request("waiting-query");
+        if pinned {
+            request.versioning_override = Some(VersioningOverride::Pinned {
+                version: WorkerDeploymentVersionRef {
+                    deployment_name: DEPLOYMENT.into(),
+                    build_id: "blue".into(),
+                },
+            });
+        }
+        let key = f.start(request).await;
+        let first = f.poll_now(Some("blue")).await.unwrap();
+        let mut completion = super::completion_inline_tests::completion(&first, false);
+        run_by(&mut completion, "blue");
+        f.runtime.complete_workflow_task(completion).await.unwrap();
+        key
+    };
+    let state = f.state(key).await;
+    assert!(state.pending_workflow_task.is_none());
+    assert_eq!(state.sticky.is_some(), sticky);
+    let runtime = f.runtime.clone();
+    let query = tokio::spawn(async move {
+        runtime
+            .query_workflow(
+                ExecutionRef {
+                    namespace_id: state.namespace_id,
+                    workflow_id: state.workflow_id,
+                    run_id: Some(state.run_id),
+                },
+                "read".into(),
+                Payloads::default(),
+                Duration::seconds(10),
+            )
+            .await
+    });
+    settle().await;
+    assert!(!query.is_finished());
+    f.set_current(Some("green")).await;
+    f.runtime
+        .follow_new_routing(state.namespace_id)
+        .await
+        .unwrap();
+    settle().await;
+    if sticky {
+        assert!(f.poll_cache().await.is_none());
+    }
+    let mut received = None;
+    for build in ["green", "blue"] {
+        let result = f
+            .runtime
+            .poll_workflow_activation(
+                f.of(Some(build)),
+                None,
+                WorkerIdentity(build.into()),
+                std::time::Duration::from_secs(1),
+            )
+            .await
+            .unwrap();
+        if let Some(WorkflowActivation::QueryTask(task)) = result {
+            assert_eq!(task.run_key, key);
+            assert_eq!(task.origin.build_id.0, build);
+            assert!(task.sticky_preferred.is_none());
+            f.runtime
+                .follow_new_routing(state.namespace_id)
+                .await
+                .unwrap();
+            assert!(
+                f.runtime
+                    .broker()
+                    .poll_query_task(
+                        &f.of(Some(build)),
+                        &WorkerIdentity("other".into()),
+                        std::time::Duration::ZERO
+                    )
+                    .await
+                    .is_none()
+            );
+            task.response_tx
+                .send(QueryResult::Completed {
+                    result: Payloads::default(),
+                })
+                .unwrap();
+            received = Some(build);
+            break;
+        }
+    }
+    let result = query.await.unwrap();
+    discovery_tests::stop(&f.runtime).await;
+    assert_eq!(
+        received,
+        Some(if pinned { "blue" } else { "green" }),
+        "the caller got {result:?}"
+    );
+    assert!(matches!(result.unwrap(), QueryResult::Completed { .. }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_sticky_query_reset_spares_a_new_cache_on_the_same_worker() {
+    let f = Fixture::new().await;
+    let first = f.cache_on_blue(false).await;
+    let run = first.run_key;
+    let before = f.state(run).await;
+    let execution = ExecutionRef {
+        namespace_id: before.namespace_id,
+        workflow_id: before.workflow_id.clone(),
+        run_id: Some(before.run_id),
+    };
+    let query = f.runtime.query_workflow(
+        execution.clone(),
+        "read".into(),
+        Payloads::default(),
+        Duration::seconds(15),
+    );
+    tokio::pin!(query);
+    let _held = tokio::select! {
+        answer = &mut query => panic!("early answer {answer:?}"),
+        claim = async {
+            while f.runtime.broker().waiting_query_count().await == 0 {
+                tokio::task::yield_now().await;
+            }
+            f.poll_cache().await
+        } => claim.unwrap(),
+    };
+    let now = f.runtime.clock.now();
+    f.runtime
+        .signal_workflow(
+            execution,
+            SignalRequest {
+                signal_name: "advance".into(),
+                input: Payloads::default(),
+                header: None,
+                links: Vec::new(),
+                request: RequestContext {
+                    request_id: RequestId("advance".into()),
+                    ..RequestContext::unattributed(now)
+                },
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    let Some(WorkflowActivation::WorkflowTask(next)) = f.poll_cache().await else {
+        panic!("next task")
+    };
+    let mut completion = super::completion_inline_tests::completion(&next, false);
+    run_by(&mut completion, "blue");
+    completion.sticky = Some(StickySpec {
+        legacy_deployment: false,
+        queue: f.cache().task_queue,
+        schedule_to_start_timeout: Duration::seconds(5),
+    });
+    f.runtime.complete_workflow_task(completion).await.unwrap();
+    let renewed = f.state(run).await;
+    assert_ne!(
+        before.previous_started_event_id,
+        renewed.previous_started_event_id
+    );
+    assert_eq!(before.sticky, renewed.sticky);
+    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+    tokio::select! {
+        answer = &mut query => panic!("early answer {answer:?}"),
+        () = settle() => {}
+    }
+    assert_eq!(f.state(run).await.sticky, renewed.sticky);
+    discovery_tests::stop(&f.runtime).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unchanged_or_unreadable_listing_preserves_the_query_offer() {
+    let store = Arc::new(InMemoryStore::with_shard_count(8));
+    let gated = GatedDeployments::open(store.clone());
+    let f = Fixture::with_deployments(
+        store.clone(),
+        store,
+        tokeira_clock::system_clock(),
+        gated.clone(),
+    );
+    f.serve(DeploymentTaskQueueType::Workflow).await;
+    f.set_current(Some("blue")).await;
+    let key = f.start(f.request("steady")).await;
+    let first = f.poll_now(Some("blue")).await.unwrap();
+    let mut completion = super::completion_inline_tests::completion(&first, false);
+    run_by(&mut completion, "blue");
+    f.runtime.complete_workflow_task(completion).await.unwrap();
+    let state = f.state(key).await;
+    let runtime = f.runtime.clone();
+    let query = tokio::spawn(async move {
+        runtime
+            .query_workflow(
+                ExecutionRef {
+                    namespace_id: state.namespace_id,
+                    workflow_id: state.workflow_id,
+                    run_id: Some(state.run_id),
+                },
+                "read".into(),
+                Payloads::default(),
+                Duration::seconds(15),
+            )
+            .await
+    });
+    settle().await;
+    let broker = f.runtime.broker();
+    let id = broker.first_query_id(&f.of(Some("blue"))).await.unwrap();
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    settle().await;
+    assert_eq!(broker.first_query_id(&f.of(Some("blue"))).await, Some(id));
+    gated.fail_listing.store(true, Ordering::SeqCst);
+    f.registry.invalidate_routing(f.queue.namespace_id);
+    settle().await;
+    assert!(!query.is_finished());
+    assert_eq!(broker.first_query_id(&f.of(Some("blue"))).await, Some(id));
+    assert!(
+        broker
+            .poll_query_task(
+                &f.of(Some("blue")),
+                &WorkerIdentity("blue".into()),
+                std::time::Duration::ZERO
+            )
+            .await
+            .is_none()
+    );
+    gated.fail_listing.store(false, Ordering::SeqCst);
+    tokio::time::advance(ROUTING_CACHE_TTL).await;
+    settle().await;
+    assert_eq!(broker.first_query_id(&f.of(Some("blue"))).await, Some(id));
+    let task = broker
+        .poll_query_task(
+            &f.of(Some("blue")),
+            &WorkerIdentity("blue".into()),
+            std::time::Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    task.response_tx
+        .send(QueryResult::Completed {
+            result: Payloads::default(),
+        })
+        .unwrap();
+    assert!(matches!(
+        query.await.unwrap().unwrap(),
+        QueryResult::Completed { .. }
+    ));
+    discovery_tests::stop(&f.runtime).await;
 }

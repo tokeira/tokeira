@@ -1073,14 +1073,12 @@ impl UpdateRegistry {
     /// shard unloads (service/history/shard/context_impl.go:1486-1488,
     /// service/history/workflow/context.go:145-157,
     /// service/history/workflow/update/registry.go:360-365 @ v1.32.0).
+    ///
+    /// The callers are answered under the registry's lock, so one whose time is up
+    /// just then, and who no longer finds the update, does find this answer.
     pub(crate) fn clear_shard(&self, home: ShardId) {
-        let cleared: Vec<_> = self
-            .inner
-            .lock()
-            .expect("inner lock poisoned")
-            .extract_if(|_, entry| entry.home == home)
-            .collect();
-        for (_, entry) in cleared {
+        let mut inner = self.inner.lock().expect("inner lock poisoned");
+        for (_, entry) in inner.extract_if(|_, entry| entry.home == home) {
             self.answer_cleared(entry);
         }
     }

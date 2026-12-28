@@ -132,7 +132,7 @@ presence is validated; unknown protobuf fields follow normal protobuf compatibil
 | `selected_queue: OfferQueue = 9` | Required normal activity queue; `name = 1` nonempty; optional `deployment = 2`, `build_id = 3` preserve presence, including present empty values, as existing routing does. | Invalid shape: `INVALID_ARGUMENT`; kind is Activity by method, no sticky/task-kind field. |
 | `dispatch_revision: int64 = 10` | Preserve the resolver's signed revision exactly. | Never infer a revision from arrival time; start retains existing routing checks. |
 | `dispatch_at: Timestamp = 11` | Required valid original attempt eligibility; seconds/nanos representable by the runtime clock. | Invalid: `INVALID_ARGUMENT`; future: `NotDue`, no retention. |
-| `priority: OfferPriority = 12` | Optional existing metadata: `priority_key: int32 = 1`, `fairness_key: string = 2`, `fairness_weight: float = 3`. Preserve absent/default priority and key values without narrowing; zero weight retains unset semantics. Reject nonfinite or negative weights, as existing offer validation does. | Invalid: `INVALID_ARGUMENT`; complete encoded size still bounded. |
+| `priority: OfferPriority = 12` | Optional existing metadata: `priority_key: int32 = 1`, `fairness_key: string = 2`, `fairness_weight: float = 3`. Preserve absent/default priority, key and weight values without narrowing; zero weight retains unset semantics. Take a negative or nonfinite weight as it is: v1.32.0 checks a priority where a client sends it (`common/priorities/priority_util.go`) and never between its nodes, and the delivery order gives every weight a valid value (see below). | No value is refused; complete encoded size still bounded. |
 | `expires_at: Timestamp = 13` | Required valid absolute hint expiry, after `dispatch_at`; sender chooses at most five seconds from creation, capped by applicable committed schedule deadlines. Receiver clamps to its five-second retention limit. | Invalid shape/order: `INVALID_ARGUMENT`; elapsed: `Expired`. No timeout transition. |
 
 Reuse `OfferQueue` and `OfferPriority` message shapes without changing them. The selected deployment/build and
@@ -145,6 +145,18 @@ Ordering crosses the wire as priority and fairness inputs plus original eligibil
 portable sender-assigned fairness position: local publication and discovery supply `order: None`, and the home
 assigns its existing fair pass/FIFO tie. Push does the same. Choose home-assigned order over transmitting a foreign
 queue's counters; do not use `dispatch_at` to invent a different FIFO policy.
+
+The home orders a zero or negative weight as one, as v1.32.0 does (`getEffectiveWeight`,
+`service/matching/fairness_util.go`). It orders a weight that is not a number as one too. This differs from v1.32.0
+on purpose: there the conversion to an integer ends at the smallest stride, which ranks such a task as if it had the
+greatest weight (`pickPasses`, `service/matching/fair_task_writer.go`), and a value without a meaning should put no
+task first. Two weights that are not a number are equal, so discovery finds the task's row equal to the one that its
+run gives.
+
+During an upgrade a node of 0.9.1 can serve the queue. It refuses an offer whose weight is negative, infinite or not a
+number. Its discovery finds a task with a negative or an infinite weight within about a second. It passes over a task
+whose weight is not a number, because there such a weight does not equal itself, so that task waits until a node of
+this release serves the queue. Its wait depends on how long the upgrade takes and not on how much is stored.
 
 The response has only `outcome = 1`, an activity-specific enum: `UNSPECIFIED = 0` (invalid), `ADMITTED = 1`,
 `KNOWN = 2`, `NOT_HOME = 3`, `FULL = 4`, `EXPIRED = 5`, `NOT_DUE = 6`. Unknown values are malformed replies.

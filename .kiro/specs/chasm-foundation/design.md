@@ -679,7 +679,7 @@ timeout, heartbeat ≤ start-to-close).
 
 ### Activity config (config-as-constant)
 
-`{ enable_standalone: bool = false (per-namespace), long_poll_timeout: Duration = 20s,
+`{ enable_standalone: bool = true, long_poll_timeout: Duration = 29s,
 long_poll_buffer: Duration = 1s }`. `serde(deny_unknown_fields)`; round-trips without loss
 (`AGENTS` Configuration).
 
@@ -738,10 +738,10 @@ stateDiagram-v2
   non-empty and within `MaxIDLengthLimit`; retry-policy defaulting; timeout normalization
   (schedule-to-start / schedule-to-close / start-to-close rules, cap to run timeout, heartbeat ≤
   start-to-close). These rules are ground-truthed to v1.31.0 and reproduced, not invented.
-- **Gating** (`config.go`): `activity.enableStandalone` defaults **false** per-namespace; the framework
-  flag `history.enableChasm` defaults **true** (foundation §7). `activity.longPollTimeout` 20s,
+- **Gating** (`config.go`): `activity.enableStandalone` defaults **true**; the framework
+  flag `history.enableChasm` defaults **true** (foundation §7). The longest wait of a poll is 29s and
   `longPollBuffer` 1s. In tokeira these are config-as-constant values (no env vars; `AGENTS`
-  Configuration) read at the edge gate and the engine long-poll.
+  Configuration), read only at the edge.
 
 ### Edge wiring
 
@@ -810,8 +810,8 @@ desync replicated state. Each rule maps onto an existing tokeira derived-dispatc
 Long-poll and refs depend on the `-1/0/1` VT contract, empty-on-deadline "resubmit" semantics, the
 deadline buffer, and a ref-token wire format that round-trips for SDK compatibility. **Approach.**
 `VersionedTransition` is a first-class type in `tokeira-chasm` with a total `compare`/`staleness_check`;
-`PollComponent` blocks on a notify keyed by execution VT and returns empty when the deadline (minus
-`longPollBuffer`) elapses without the VT advancing past the caller's token. The `ComponentRef` and VT
+`PollComponent` blocks on a notify keyed by execution until the VT advances past the caller's token.
+The edge ends that wait and answers empty `longPollBuffer` before the deadline. The `ComponentRef` and VT
 wire encodings are property-tested for round-trip and the long-poll monotonicity invariant (a poll
 never returns a state older than the caller's token) is a named property.
 
@@ -1009,9 +1009,9 @@ pub trait Engine: Send + Sync {
     async fn update_with_start(&self, req: UpdateWithStartRequest) -> Result<ComponentRef, ChasmError>;
     async fn update_component(&self, req: UpdateRequest) -> Result<UpdateOutcome, ChasmError>;
     async fn read_component(&self, req: ReadRequest) -> Result<ReadOutcome, ChasmError>;
-    /// Monotonic long-poll: resolves when the component VT advances past `since`, or empty on deadline
-    /// (caller resubmits). Honors `longPollTimeout`/`longPollBuffer` (HP4).
-    async fn poll_component(&self, req: PollRequest) -> Result<PollOutcome, ChasmError>;
+    /// Monotonic long-poll: resolves when the component VT advances past `since` (HP4). It has no limit
+    /// of its own; the caller drops it when its time is up.
+    async fn poll_component(&self, req: PollRequest) -> Result<ReadOutcome, ChasmError>;
     async fn delete_execution(&self, key: ExecutionKey) -> Result<(), ChasmError>;
     async fn notify_execution(&self, key: ExecutionKey, event: NotifyEvent) -> Result<(), ChasmError>;
 }
@@ -1194,8 +1194,8 @@ At most one physical timer is armed per execution tree at any time, and it corre
 **Validates: Requirements 7.6**
 
 ### Property 7: Long-poll monotonicity
-`PollComponent(since)` never returns a state whose VT is `Behind` `since`; it returns either a state
-with VT `Advanced` past `since`, or empty on deadline.
+`PollComponent(since)` never returns a state whose VT is `Behind` `since`; it returns a state with VT
+`Advanced` past `since`, or waits until its caller drops it.
 
 **Validates: Requirements 6.5, 6.6**
 
@@ -1236,7 +1236,7 @@ The substrate replaces CHASM's panic-as-framework-error with explicit `Result` p
 | Feature disabled | `activity.enableStandalone` off | request not admitted | exact status ground-truthed to `frontend.go @ v1.31.0` (resolve in tasks) |
 | Validation failure | bad task queue / id length / timeouts | `Err(ChasmError::Validation)` | `INVALID_ARGUMENT` with the targeted-release message |
 | Store failure | the database doesn't answer, or this node has no connection to spare | `Err(ChasmError::StoreUnavailable)` / `Err(ChasmError::StoreAtCapacity)`; an internal callback is delivered again later | `UNAVAILABLE` / `RESOURCE_EXHAUSTED`, scope `SYSTEM` |
-| Long-poll deadline | VT did not advance before deadline−buffer | `Ok(PollOutcome::Empty)` | empty response → SDK resubmits |
+| Long-poll deadline | VT did not advance before deadline−buffer | the edge drops the wait | empty response → SDK resubmits |
 
 No code path uses `unwrap`/`expect` outside tests; all fallible operations return `ChasmError`
 (`thiserror`) in the pure/library crates, surfaced through the runtime and mapped at the edge.

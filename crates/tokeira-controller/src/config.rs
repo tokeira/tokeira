@@ -1,15 +1,32 @@
 //! Placement controller configuration.
 
+use std::time::Duration as StdDuration;
+
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use time::Duration;
+
+/// Heartbeat intervals a node may miss before the controller suspects it.
+///
+/// One late heartbeat is ordinary jitter; three in a row on a stream that is
+/// still open means the host has stopped (power loss, a hang, a partition that
+/// left the connection open). A constant, not configuration: the bound scales
+/// with `heartbeat_interval`, which is the setting an operator already owns.
+pub const MISSED_HEARTBEATS_BEFORE_SUSPECT: u32 = 3;
 
 /// Configuration for active-active placement controllers.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ControllerConfig {
     pub controller_addr: String,
+    /// How often runtimes heartbeat on their membership streams. It must
+    /// match the runtimes' own interval (`infrastructure.placement.heartbeat_interval_ms`):
+    /// the controller suspects a node that misses
+    /// [`MISSED_HEARTBEATS_BEFORE_SUSPECT`] of them in a row.
     pub heartbeat_interval: Duration,
+    /// How long a node may stay silent, counted from its last heartbeat,
+    /// before the controller declares it lost, whether its stream closed or
+    /// its heartbeats stopped.
     pub grace_interval: Duration,
     pub snapshot_publish_interval: Duration,
     pub bundle_count: u32,
@@ -34,6 +51,29 @@ impl Default for ControllerConfig {
 }
 
 impl ControllerConfig {
+    /// How long an active node may go without a heartbeat before the
+    /// controller suspects it: [`MISSED_HEARTBEATS_BEFORE_SUSPECT`] heartbeat
+    /// intervals. A non-positive interval, which [`validate`](Self::validate)
+    /// refuses, suspects no node rather than every node.
+    pub fn suspect_after(&self) -> StdDuration {
+        self.late_after()
+            .saturating_mul(MISSED_HEARTBEATS_BEFORE_SUSPECT)
+    }
+
+    /// How long a node can be silent before a heartbeat is overdue. With a
+    /// non-positive interval, which [`validate`](Self::validate) refuses, none is.
+    pub(crate) fn late_after(&self) -> StdDuration {
+        positive(self.heartbeat_interval).unwrap_or(StdDuration::MAX)
+    }
+
+    /// How long a node may go without a heartbeat before the controller
+    /// declares it lost: the grace interval, whether the grace began with the
+    /// node's silence or with its stream closing. A non-positive interval,
+    /// which [`validate`](Self::validate) refuses, loses no node.
+    pub fn lost_after(&self) -> StdDuration {
+        positive(self.grace_interval).unwrap_or(StdDuration::MAX)
+    }
+
     pub fn validate(&self) -> Result<(), ControllerConfigError> {
         if self.bundle_count == 0 {
             return Err(ControllerConfigError::ZeroBundleCount);
@@ -60,6 +100,12 @@ impl ControllerConfig {
         }
         Ok(())
     }
+}
+
+fn positive(duration: Duration) -> Option<StdDuration> {
+    StdDuration::try_from(duration)
+        .ok()
+        .filter(|duration| !duration.is_zero())
 }
 
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]

@@ -1,0 +1,5 @@
+kind: fixed
+body: If the embedded engine cannot release its DSQL migration claim, it warns and continues startup once it confirms the schema. The claim can remain held for up to six minutes.
+time: 2026-12-22T22:19:14+00:00
+custom:
+    Slice: f0454bdc-2b00-41d0-8d59-670c3b9064cd

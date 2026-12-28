@@ -394,12 +394,21 @@ impl BatchHost {
 
     /// Delete every batch of a namespace that is going away. The nodes that work them
     /// see it within a second.
-    pub(crate) async fn delete_namespace(&self, namespace_id: NamespaceId) -> Result<()> {
-        while self
-            .repository
-            .delete_namespace_batch_operations(namespace_id, DELETED_AT_ONCE)
-            .await?
-            == DELETED_AT_ONCE
+    ///
+    /// Once `stopping` is cancelled, it begins no further step. The step under way is still
+    /// finished: a delete that was cut off could take effect after this process has given up
+    /// its claim on the store.
+    pub(crate) async fn delete_namespace(
+        &self,
+        namespace_id: NamespaceId,
+        stopping: &CancellationToken,
+    ) -> Result<()> {
+        while !stopping.is_cancelled()
+            && self
+                .repository
+                .delete_namespace_batch_operations(namespace_id, DELETED_AT_ONCE)
+                .await?
+                == DELETED_AT_ONCE
         {}
         Ok(())
     }
@@ -645,6 +654,10 @@ impl BatchHost {
         }
         let mut retentions = Retentions::default();
         for row in page.jobs {
+            // A shutdown waits for this look, and a page can have many old ones.
+            if self.tasks.cancellation_token().is_cancelled() {
+                return Ok(None);
+            }
             // One bad row must not keep the others from their turn.
             let deleted = self.delete_if_old(service, &row, &mut retentions);
             if let Err(error) = answer(deleted).await {

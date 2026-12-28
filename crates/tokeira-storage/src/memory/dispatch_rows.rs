@@ -166,7 +166,7 @@ impl WorkflowDispatchRows {
     }
 
     /// Every row, by run key.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-support"))]
     pub(super) fn values(&self) -> impl Iterator<Item = &WorkflowDispatchRow> {
         self.rows.values().map(|waiting| &waiting.row)
     }

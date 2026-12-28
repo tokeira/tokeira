@@ -6,13 +6,9 @@ AWS accepts `CreateCluster`, recovers with the durable client token, starts the 
 embedded engine, serves an in-process Temporal request, shuts down cleanly, and then
 explicitly disables deletion protection and destroys the cluster.
 
-The CHASM schema-contract correction advances the release target, readable maximum,
-and immutable lock through V071. Migration SQL and the V001–V068 identities are
-unchanged. Default-gate startup still reads `chasm_backfill_marker` and
-`chasm_current_execution`, so the contract must include these tables even when
-standalone activities and callbacks are disabled. An older contract could validate its
-own V068 digest, initialize only through V068, then fail during CHASM construction;
-an already-migrated V071 database was rejected as a future schema.
+Startup checks the CHASM completion marker on served stores and resolves
+current pointers only through `chasm_current_execution`. Both tables must
+exist even when standalone activities and callbacks are disabled.
 
 The default test suite now checks initialization, V068–V070 upgrade decisions,
 validate-only refusal below V071, and V071 admission. The live lifecycle test below
@@ -73,32 +69,21 @@ compatibility metadata to the release target, and start the engine without manua
 or row repair. Keep the fixture live until that regression has passed or the operator
 separately authorizes its explicit descriptor-bound destruction.
 
-## Workflow placement preparation
+## Store readiness
 
-Before runtime construction, startup walks the hot rows and timers and logs its
-phase and committed rows examined/moved. Every older node must remain stopped
-throughout this pass. An unfinished pass refuses a live owned row in
-`shard_lease`, including an unrecognized shard encoding. That check detects a
-live owner at the check’s snapshot; it cannot stop an older binary acquiring or
-renewing afterwards. Keep the operational precondition in force.
+A served store needs the placement, outbound recovery, CHASM and visibility
+copy markers. Finish any missing or incomplete conversion with Tokeira 0.9.1.
+If the store has runs and outbound recovery never ran, 0.9.1 also refuses to
+start. Stop all writers, including the autoscaler, and let the leases expire.
+Point 0.9.1 at this DSQL store and run `tokeirad storage outbound-recovery plan`.
+Review the plan, then run `tokeirad storage outbound-recovery apply
+--plan-digest <digest> --confirm-stopped-writers` with the reviewed digest and
+the same repairs, if any. Resume an interrupted apply with its original digest.
+Writers stay stopped until it finishes. The time depends on the number of runs.
 
-A placement error names the run key, stored shard, computed execution home when
-available, and failed check. An unexplained source means the row is at neither
-its execution home nor the known legacy run-key location: inspect the row’s
-namespace/workflow columns, routing shard count, and reset lineage. An invalid
-relocation identity means the state bytes cannot be decoded or disagree with
-those columns: inspect the hot row and authoritative history together.
-Conflicting timer payloads mean source and destination hold different bytes for
-the same timer key: inspect both complete rows, their creation metadata, and the
-run’s timer history. Preserve that evidence before any corrective action.
-Preparation fails globally because skipping the row could let its actual home
-serve without its work. There is no override that skips these checks.
-
-A stopped or disconnected participant can resume from the durable progress row.
-Restart with the same routing configuration; only committed pages count in the
-progress log. A routing-count mismatch or undecodable progress row requires
-inspection of the recorded migration state before retrying. Do not reset a
-completion marker to bypass a failure.
+Start 0.9.1 to finish the other conversions before starting this release. If startup
+reports a shard count mismatch, set `infrastructure.placement.shard_count`
+to the recorded count. Never edit the markers to bypass a refusal.
 
 ## Verified AWS contract
 

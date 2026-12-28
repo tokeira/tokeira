@@ -406,42 +406,6 @@ where
         self.inner.recovery_is_empty()
     }
 
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> anyhow::Result<()> {
-        self.inner.ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> anyhow::Result<tokeira_storage::outbound_upgrade::OutboundUpgradeStatus> {
-        self.inner.outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<tokeira_types::RunKey>,
-    ) -> anyhow::Result<Option<tokeira_kernel::WorkflowState>> {
-        self.inner.read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeProgress>,
-        next: tokeira_storage::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
-    }
-
-    async fn prepare_placement_page(&self) -> Result<tokeira_storage::PlacementPage> {
-        self.inner.prepare_placement_page().await
-    }
-
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
         self.inner.resolve_execution(execution).await
     }
@@ -471,6 +435,13 @@ where
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
         self.inner.load_run(run_key).await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
     }
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
@@ -971,6 +942,10 @@ impl<R> LeaseRepository for HistoryNotifyingRepository<R>
 where
     R: LeaseRepository + Send + Sync + 'static,
 {
+    async fn prepare_to_take(&self) -> Result<()> {
+        self.inner.prepare_to_take().await
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         self.inner.bundle_lease_duration()
     }
@@ -1387,35 +1362,6 @@ mod tests {
                 .await
                 .expect("read through wrapper")
         );
-    }
-
-    #[tokio::test]
-    async fn restored_store_placement_preparation_delegates_through_history_notifier() {
-        let original = Arc::new(InMemoryStore::default());
-        let repo =
-            HistoryNotifyingRepository::new(original.clone(), HistoryWaitRegistry::default());
-        seed_open_pinned_run(
-            &repo,
-            NamespaceId::new(),
-            &WorkerDeploymentVersionKey {
-                deployment_name: DeploymentName("deployment".into()),
-                build_id: BuildId("build".into()),
-            },
-        )
-        .await;
-        let restored =
-            Arc::new(InMemoryStore::from_snapshot(&original.snapshot().await.unwrap()).unwrap());
-        let repo =
-            HistoryNotifyingRepository::new(restored.clone(), HistoryWaitRegistry::default());
-        assert!(!restored.placement_ready());
-        assert!(!repo.placement_ready());
-        let progress = tokeira_storage::prepare_execution_placement(&repo)
-            .await
-            .unwrap();
-        assert!(progress.complete());
-        assert_eq!(progress.hot_examined, 1);
-        assert!(restored.placement_ready());
-        assert!(repo.placement_ready());
     }
 
     #[tokio::test]

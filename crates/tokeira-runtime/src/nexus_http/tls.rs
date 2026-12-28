@@ -20,7 +20,10 @@ pub(super) fn builder() -> reqwest::ClientBuilder {
 }
 
 fn with_roots(roots: RootCertStore) -> reqwest::ClientBuilder {
-    reqwest::Client::builder().use_preconfigured_tls(config(roots))
+    // `super::redirect` follows the redirects.
+    reqwest::Client::builder()
+        .use_preconfigured_tls(config(roots))
+        .redirect(reqwest::redirect::Policy::none())
 }
 
 fn config(roots: RootCertStore) -> ClientConfig {

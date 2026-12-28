@@ -547,28 +547,38 @@ async fn an_invalid_priority_refuses_each_start_and_is_never_retried() {
     f.stop().await;
 }
 
-// service/frontend/workflow_handler.go:625 @ v1.32.0
+// The scheduler logs such a start and shows nothing of it. The second policy's default maximum
+// wraps below zero (service/frontend/workflow_handler.go:625,
+// service/worker/scheduler/workflow.go:1413-1430 and
+// common/retrypolicy/retry_policy.go:89-95,114-122 @ v1.32.0).
 #[tokio::test(start_paused = true)]
 async fn an_invalid_retry_policy_refuses_each_start_and_is_never_retried() {
-    let f = Fixture::new(10, OverlapPolicy::Skip, |entry| {
-        start_of_mut(entry).retry_policy = Some(tokeira_types::RetryPolicy {
-            initial_interval: Duration::ZERO,
-            backoff_coefficient: 0.5,
-            maximum_interval: None,
-            maximum_attempts: 0,
-            non_retryable_error_types: Vec::new(),
+    for (initial_interval, backoff_coefficient) in
+        [(Duration::ZERO, 0.5), (Duration::seconds(100_000_000), 2.0)]
+    {
+        let f = Fixture::new(10, OverlapPolicy::Skip, |entry| {
+            start_of_mut(entry).retry_policy = Some(tokeira_types::RetryPolicy {
+                initial_interval,
+                backoff_coefficient,
+                maximum_interval: None,
+                maximum_attempts: 0,
+                non_retryable_error_types: Vec::new(),
+            });
         });
-    });
-    for remaining in [19, 18] {
-        f.tick(10).await;
-        let sent = f.clock.now();
-        f.settle().await;
-        assert_eq!(f.clock.now(), sent);
-        assert_eq!(f.read().state.remaining_actions, remaining);
+        for remaining in [19, 18] {
+            f.tick(10).await;
+            let sent = f.clock.now();
+            f.settle().await;
+            assert_eq!(f.clock.now(), sent);
+            assert_eq!(f.read().state.remaining_actions, remaining);
+        }
+        let info = f.read().info;
+        assert_eq!(info.action_count, 0);
+        assert_eq!(info.recent_actions, []);
+        assert_eq!(info.running_workflows, []);
+        assert!(f.attempts().0.is_empty());
+        f.stop().await;
     }
-    assert_eq!(f.read().info.action_count, 0);
-    assert!(f.attempts().0.is_empty());
-    f.stop().await;
 }
 
 // A wake applies what it finds, the patch and then the update, before it looks at the action

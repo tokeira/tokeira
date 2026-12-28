@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use time::OffsetDateTime;
 use tokeira_kernel::{NexusResolution, WorkerDeploymentVersionRef};
 use tokeira_proto::{
     conversions::common::{
@@ -163,16 +162,14 @@ pub fn poll_request_to_edge(
     })
 }
 
-/// `now` is when the poll answers: an HTTP task's `request-timeout` header
-/// carries what is left of its dispatch deadline from then.
+/// The broker has written what is left of the time to answer into the task's headers.
 // Both poller group fields stay at their wire defaults, including the deprecated list
 // (service/matching/matching_engine.go:2794-2799 @ v1.32.0).
 #[allow(deprecated)]
 pub fn poll_response_to_proto(
     resp: PollNexusTaskQueueResponse,
-    now: OffsetDateTime,
 ) -> Result<workflowservice::PollNexusTaskQueueResponse, NexusTranslateError> {
-    let mut request = nexus_task_to_proto_request(&resp.request, now)?;
+    let mut request = nexus_task_to_proto_request(&resp.request)?;
     request.header.extend(resp.header);
     Ok(workflowservice::PollNexusTaskQueueResponse {
         poller_groups_info: None,
@@ -223,10 +220,10 @@ pub fn failed_request_to_edge(
 #[allow(deprecated)]
 pub fn nexus_task_to_proto_request(
     task_request: &NexusTaskRequest,
-    now: OffsetDateTime,
 ) -> Result<nexus_v1::Request, NexusTranslateError> {
     match task_request {
         NexusTaskRequest::StartOperation {
+            endpoint,
             service,
             operation,
             request_id,
@@ -240,7 +237,10 @@ pub fn nexus_task_to_proto_request(
             capabilities: Some(nexus_v1::request::Capabilities {
                 temporal_failure_responses: true,
             }),
-            endpoint: String::new(),
+            // As for a call over HTTP: v1.32.0 sends both through its frontend, which
+            // fills it in (service/frontend/nexus_handler.go:122-123 and
+            // service/frontend/nexus_operation_http_handler.go:258 @ v1.32.0).
+            endpoint: endpoint.clone(),
             variant: Some(nexus_v1::request::Variant::StartOperation(
                 nexus_v1::StartOperationRequest {
                     service: service.clone(),
@@ -267,39 +267,33 @@ pub fn nexus_task_to_proto_request(
             )),
         }),
         NexusTaskRequest::CancelOperation {
+            endpoint,
             service,
             operation,
-            operation_id,
             operation_token,
+            ..
         } => Ok(nexus_v1::Request {
             header: BTreeMap::new(),
             scheduled_time: None,
             capabilities: Some(nexus_v1::request::Capabilities {
                 temporal_failure_responses: true,
             }),
-            endpoint: String::new(),
+            endpoint: endpoint.clone(),
             variant: Some(nexus_v1::request::Variant::CancelOperation(
                 nexus_v1::CancelOperationRequest {
                     service: service.clone(),
                     operation: operation.clone(),
-                    // Deprecated wire field keeps tokeira's operation id; the modern
-                    // operation_token carries the handler-issued async token so a
-                    // WorkflowRunOperation handler can unmarshal it.
-                    operation_id: operation_id.clone(),
+                    // The handler's token, under its former name too for a handler that
+                    // reads only that one (service/frontend/nexus_handler.go:646-652 @
+                    // v1.32.0).
+                    operation_id: operation_token.clone(),
                     operation_token: operation_token.clone(),
                 },
             )),
         }),
+        // Another node has made it with this function.
+        NexusTaskRequest::Relayed { request, .. } => Ok(request.as_ref().clone()),
         NexusTaskRequest::Http(request) => {
-            let mut header = request.header.clone();
-            let remaining = (request.dispatch_deadline - now)
-                .max(time::Duration::ZERO)
-                .whole_milliseconds();
-            let timeout = format!("{remaining}ms");
-            header.insert("request-timeout".to_owned(), timeout.clone());
-            // v1.31.0 duplicates this spelling for the Java SDK while retaining
-            // the canonical lower-case Nexus header.
-            header.insert("Request-Timeout".to_owned(), timeout);
             let variant = match &request.variant {
                 NexusHttpTaskRequestVariant::StartOperation {
                     service,
@@ -339,7 +333,7 @@ pub fn nexus_task_to_proto_request(
                 }
             };
             Ok(nexus_v1::Request {
-                header,
+                header: request.header.clone(),
                 scheduled_time: Some(to_proto_timestamp(request.scheduled_time)),
                 capabilities: Some(nexus_v1::request::Capabilities {
                     temporal_failure_responses: request.temporal_failure_responses,
@@ -1043,10 +1037,14 @@ mod tests {
     }
 
     #[test]
-    fn http_task_translation_adds_the_remaining_dispatch_timeout_at_poll() {
+    fn http_task_translation_keeps_the_headers_of_the_task() {
         let now = OffsetDateTime::now_utc();
+        let header = BTreeMap::from([
+            ("x-caller".to_owned(), "value".to_owned()),
+            ("request-timeout".to_owned(), "29.5s".to_owned()),
+        ]);
         let request = NexusTaskRequest::Http(tokeira_runtime::NexusHttpTaskRequest {
-            header: BTreeMap::from([("x-caller".to_owned(), "value".to_owned())]),
+            header: header.clone(),
             scheduled_time: now,
             temporal_failure_responses: true,
             endpoint: "endpoint".to_owned(),
@@ -1059,20 +1057,8 @@ mod tests {
             },
         });
 
-        let translated = nexus_task_to_proto_request(&request, time::OffsetDateTime::now_utc())
-            .expect("translation");
-        assert_eq!(translated.header.get("x-caller"), Some(&"value".to_owned()));
-        let canonical = translated
-            .header
-            .get("request-timeout")
-            .expect("canonical timeout");
-        assert_eq!(translated.header.get("Request-Timeout"), Some(canonical));
-        let milliseconds = canonical
-            .strip_suffix("ms")
-            .expect("millisecond unit")
-            .parse::<i64>()
-            .expect("numeric timeout");
-        assert!(milliseconds > 0 && milliseconds <= 30_000);
+        let translated = nexus_task_to_proto_request(&request).expect("translation");
+        assert_eq!(translated.header, header);
     }
 
     #[test]
@@ -1291,6 +1277,7 @@ mod tests {
     proptest! {
         #[test]
         fn property_request_translation_preserves_start_fields(
+            endpoint in "[a-z]{1,12}",
             service in "[a-z]{1,12}",
             operation in "[a-z]{1,12}",
             request_id in "[a-z0-9_-]{1,16}",
@@ -1298,6 +1285,7 @@ mod tests {
             seconds in 0i64..10_000,
         ) {
             let request = NexusTaskRequest::StartOperation {
+                endpoint: endpoint.clone(),
                 service: service.clone(),
                 operation: operation.clone(),
                 request_id: request_id.clone(),
@@ -1307,7 +1295,7 @@ mod tests {
                 callback_token: None,
             };
 
-            let proto = nexus_task_to_proto_request(&request, time::OffsetDateTime::now_utc()).expect("translation should succeed");
+            let proto = nexus_task_to_proto_request(&request).expect("translation should succeed");
             let start = match proto.variant.expect("variant") {
                 nexus_v1::request::Variant::StartOperation(start) => start,
                 other => panic!("unexpected variant: {other:?}"),
@@ -1315,6 +1303,7 @@ mod tests {
 
             prop_assert_eq!(proto.header, BTreeMap::new());
             prop_assert!(proto.scheduled_time.is_some());
+            prop_assert_eq!(proto.endpoint, endpoint);
             prop_assert_eq!(start.service, service);
             prop_assert_eq!(start.operation, operation);
             prop_assert_eq!(start.request_id, request_id);
@@ -1326,18 +1315,21 @@ mod tests {
 
         #[test]
         fn property_request_translation_preserves_cancel_fields(
+            endpoint in "[a-z]{1,12}",
             service in "[a-z]{1,12}",
             operation in "[a-z]{1,12}",
             operation_id in "[a-z0-9_-]{1,16}",
+            token in "[A-Z]{1,16}",
         ) {
             let request = NexusTaskRequest::CancelOperation {
+                endpoint: endpoint.clone(),
                 service: service.clone(),
                 operation: operation.clone(),
-                operation_id: operation_id.clone(),
-                operation_token: operation_id.clone(),
+                operation_id,
+                operation_token: token.clone(),
             };
 
-            let proto = nexus_task_to_proto_request(&request, time::OffsetDateTime::now_utc()).expect("translation should succeed");
+            let proto = nexus_task_to_proto_request(&request).expect("translation should succeed");
             let cancel = match proto.variant.expect("variant") {
                 nexus_v1::request::Variant::CancelOperation(cancel) => cancel,
                 other => panic!("unexpected variant: {other:?}"),
@@ -1345,10 +1337,11 @@ mod tests {
 
             prop_assert!(proto.header.is_empty());
             prop_assert!(proto.scheduled_time.is_none());
+            prop_assert_eq!(proto.endpoint, endpoint);
             prop_assert_eq!(cancel.service, service);
             prop_assert_eq!(cancel.operation, operation);
-            prop_assert_eq!(cancel.operation_id, operation_id.clone());
-            prop_assert_eq!(cancel.operation_token, operation_id);
+            prop_assert_eq!(cancel.operation_id, token.clone());
+            prop_assert_eq!(cancel.operation_token, token);
         }
     }
 

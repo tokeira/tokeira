@@ -26,6 +26,8 @@ use tokeira_storage::dsql::{
 };
 
 const DISPOSABLE_ACKNOWLEDGEMENT: &str = "MUTATE_DISPOSABLE_EMPTY_DATABASE";
+/// No node serves these stores. Creation records some count all the same.
+const SHARD_COUNT: u32 = 8;
 const ROWS: i64 = 4_000;
 /// Under DSQL's limit of 3,000 rows a transaction modifies.
 const ROWS_PER_BATCH: i64 = 1_000;
@@ -65,7 +67,7 @@ async fn migrating_to_the_target_drops_an_earlier_releases_activity_state() -> R
     MigrationRunner::new(MigrationConfig {
         migrations_dir: earlier.clone(),
     })
-    .apply_connection(&mut connection)
+    .apply_connection(&mut connection, SHARD_COUNT)
     .await?;
     std::fs::remove_dir_all(&earlier)?;
     ensure!(table_and_indexes(&mut connection).await? == (true, INDEXES.len()));
@@ -73,7 +75,9 @@ async fn migrating_to_the_target_drops_an_earlier_releases_activity_state() -> R
 
     // The plain path to this release's target drops the filled table.
     let runner = MigrationRunner::embedded();
-    runner.apply_connection(&mut connection).await?;
+    runner
+        .apply_connection(&mut connection, SHARD_COUNT)
+        .await?;
     assert_eq!(
         table_and_indexes(&mut connection).await?,
         (false, 0),
@@ -287,6 +291,7 @@ async fn migrate_automatically(
             connection,
             &ControlLeaseAcquireRequest {
                 claim_name: "schema-migration".to_owned(),
+                holder_release: None,
                 cluster: ControlLeaseClusterIdentity {
                     cluster_id: "activity-state-drop-integration".to_owned(),
                     cluster_arn:
@@ -302,7 +307,14 @@ async fn migrate_automatically(
         .await?;
     let gate = OwnershipAdmissionGate::for_guard(&guard);
     let application = runner
-        .apply_decision(connection, &decision, &leases, &mut guard, &gate)
+        .apply_decision(
+            connection,
+            &decision,
+            SHARD_COUNT,
+            &leases,
+            &mut guard,
+            &gate,
+        )
         .await;
     let release = leases.release(connection, &guard, &gate).await;
     application?;

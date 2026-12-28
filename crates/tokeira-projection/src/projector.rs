@@ -149,7 +149,7 @@ fn newest_image(run: &[ProjectionRecord]) -> &ProjectionRecord {
 /// Drive `futures` to completion together on the calling task, and answer their
 /// outputs in order. A pass has at most one future a rollup stripe, so polling each
 /// unfinished one on every wake costs little.
-async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
+pub(crate) async fn join_all<F: Future>(futures: Vec<F>) -> Vec<F::Output> {
     let mut futures: Vec<Pin<Box<F>>> = futures.into_iter().map(Box::pin).collect();
     let mut outputs: Vec<Option<F::Output>> = futures.iter().map(|_| None).collect();
     std::future::poll_fn(|cx| {

@@ -1,6 +1,11 @@
 //! Host-local admission for outbound work. Forgetting any of this state can
 //! only change when we try a delivery. The run and its fences still decide
 //! whether it is due and whether its result can commit.
+//!
+//! Work also waits here for a Nexus endpoint that an upgrade from 0.9.1 left
+//! behind ([`Destination::missing_endpoint`]). A destination that is down and an
+//! endpoint that isn't there yet need the same: the rows wait without a write,
+//! one of them looks now and then, and all go on once it has found something.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -25,6 +30,11 @@ use crate::outbound::driver::{RETRY_SLOTS, VISITS_PER_PASS};
 const OPEN: Duration = Duration::seconds(60);
 const TRIP: u8 = 6;
 
+/// The kind of a destination that stands for an endpoint nobody has found.
+const MISSING_ENDPOINT: &str = "nexus_endpoint";
+/// How long a node waits before it looks for a missing endpoint again.
+const LOOK_AGAIN: Duration = Duration::seconds(30);
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Destination {
     namespace: NamespaceId,
@@ -45,6 +55,26 @@ impl Destination {
                 "nexus_start"
             },
             name: endpoint.as_bytes().into(),
+        }
+    }
+
+    /// The look for the endpoint with this name. Endpoints belong to the whole
+    /// cluster, so starts and cancels of all namespaces wait for one look.
+    pub(crate) fn missing_endpoint(name: &str) -> Self {
+        Self {
+            namespace: NamespaceId(uuid::Uuid::nil()),
+            task: MISSING_ENDPOINT,
+            name: name.as_bytes().into(),
+        }
+    }
+
+    /// After how many failures in a row the work is held back, and for how long.
+    /// A single look says that an endpoint is missing.
+    fn limits(&self) -> (u8, Duration) {
+        if self.task == MISSING_ENDPOINT {
+            (1, LOOK_AGAIN)
+        } else {
+            (TRIP, OPEN)
         }
     }
 
@@ -543,6 +573,11 @@ impl Breakers {
         }
     }
 
+    /// Drop what is known here of one row. The scan finds the row again.
+    pub(crate) fn forget_row(&self, id: OperationIncarnation) {
+        self.forget_hint(&mut self.pool.lock().expect("breaker lock"), id);
+    }
+
     pub(crate) fn forget(&self, run: RunKey, event: Option<i64>) {
         let mut pool = self.pool.lock().expect("breaker lock");
         let ids: Vec<_> = pool
@@ -708,6 +743,11 @@ impl Permit {
         }
     }
 
+    /// Whether this admits a look for an endpoint, and not a call to one.
+    pub(crate) fn is_look(&self) -> bool {
+        self.key.task == MISSING_ENDPOINT
+    }
+
     pub(crate) fn finish(mut self, down: bool, now: OffsetDateTime) {
         self.settle(Some((down, now)));
     }
@@ -727,15 +767,16 @@ impl Permit {
             return;
         };
         entry.used = stamp;
+        let (trip, open) = self.key.limits();
         let mut retain = true;
         match &mut entry.state {
             State::Closed { failures, active } => {
                 *active -= 1;
                 if let Some((down, now)) = outcome {
                     *failures = if down { *failures + 1 } else { 0 };
-                    if *failures == TRIP {
+                    if *failures == trip {
                         entry.generation = stamp;
-                        entry.state = State::Open(now.saturating_add(OPEN));
+                        entry.state = State::Open(now.saturating_add(open));
                     }
                 }
                 retain = !matches!(
@@ -750,7 +791,7 @@ impl Permit {
                 entry.probe_owner = None;
                 entry.generation = stamp;
                 match outcome {
-                    Some((true, now)) => entry.state = State::Open(now.saturating_add(OPEN)),
+                    Some((true, now)) => entry.state = State::Open(now.saturating_add(open)),
                     Some((false, _)) => retain = false,
                     None => entry.state = State::Open(time::PrimitiveDateTime::MIN.assume_utc()),
                 }
@@ -838,6 +879,53 @@ mod tests {
             pool.admit(other, NOW).unwrap().finish(false, NOW);
         }
         assert_eq!(pool.pool.lock().unwrap().entries.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_endpoint_holds_its_work_for_30_seconds_and_one_look_frees_all() {
+        let pool = Breakers::default();
+        let key = Destination::missing_endpoint("endpoint");
+        // Nobody has looked yet, so several can look at the same time.
+        let run = RunKey::new();
+        let [first, second] = [1, 2].map(|event| {
+            let look = pool.after_load(&start(run, event), key.clone(), NOW);
+            look.expect("no look has failed")
+        });
+        assert!(first.is_look());
+        assert!(!pool.blocked(&key));
+        first.finish(true, NOW);
+        second.finish(true, NOW);
+        assert!(pool.blocked(&key));
+        assert!(!pool.blocked(&Destination::missing_endpoint("other")));
+        assert!(!pool.blocked(&endpoint()));
+        for event in 1..=20 {
+            assert!(
+                pool.after_load(&start(run, event), key.clone(), NOW)
+                    .is_err()
+            );
+        }
+        check_indexes(&pool, NOW);
+
+        let mut now = NOW;
+        for _ in 0..3 {
+            assert!(pool.ready(now + LOOK_AGAIN, 8, |_| true).is_empty());
+            now += LOOK_AGAIN + Duration::NANOSECOND;
+            let ready = pool.ready(now, 8, |_| true);
+            assert_eq!(ready, vec![start(run, 1)]);
+            let look = pool.before_load(ready[0].incarnation, now).unwrap();
+            assert!(pool.ready(now, 8, |_| true).is_empty());
+            look.unwrap().finish(true, now);
+            let held = pool.after_load(&ready[0], key.clone(), now);
+            assert!(held.is_err());
+            check_indexes(&pool, now);
+        }
+
+        now += LOOK_AGAIN + Duration::NANOSECOND;
+        let look = pool.before_load(start(run, 1).incarnation, now).unwrap();
+        look.unwrap().finish(false, now);
+        assert!(!pool.blocked(&key));
+        let rest: Vec<_> = (2..=20).map(|event| start(run, event)).collect();
+        assert_eq!(pool.ready(now, 100, |_| true), rest);
     }
 
     fn start(run: RunKey, event: i64) -> OperationRow {

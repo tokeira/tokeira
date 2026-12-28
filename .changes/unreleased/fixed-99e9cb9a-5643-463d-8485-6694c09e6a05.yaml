@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus endpoints are kept in the store. They outlive a restart, and every server of a fleet can use an endpoint as soon as it was created on any of them.
+time: 2026-12-25T22:30:00+00:00
+custom:
+    Slice: 99e9cb9a-5643-463d-8485-6694c09e6a05

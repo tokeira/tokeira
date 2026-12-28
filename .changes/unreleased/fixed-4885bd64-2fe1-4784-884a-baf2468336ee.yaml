@@ -1,0 +1,5 @@
+kind: fixed
+body: The outcome of a Nexus operation or cancel request is refused if its shard leaves the node meanwhile, instead of reported as recorded and lost.
+time: 2026-12-23T14:30:38+00:00
+custom:
+    Slice: 4885bd64-2fe1-4784-884a-baf2468336ee

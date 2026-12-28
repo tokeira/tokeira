@@ -142,7 +142,7 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed �
 - [x] 8. Implement `sweep_shard()` one-time scan function
   - [x] 8.1 Define `SweepResult` struct and implement `sweep_shard()` async function
     - `SweepResult` with counts: `workflow_tasks_republished`, `activity_tasks_republished`, `due_timers_injected`, `workflow_timeout_entries_reconstructed`, `activity_tracking_entries_reconstructed`, `nexus_timeout_entries_reconstructed`, `expired_sticky_claims_cleared`
-    - Call `list_dispatchable_workflow_tasks_for_shard` → publish each to `InMemoryBroker` (clear expired sticky → `sticky_preferred = None`)
+    - Call `list_dispatchable_workflow_tasks_for_shard` → publish each to `InMemoryBroker` (clear expired sticky → `sticky_preferred = None`; replaced by [workflow-dispatch](../workflow-dispatch/requirements.md#requirement-7-recoverable-sticky-dispatch) Requirement 7)
     - Call `list_dispatchable_activity_tasks_for_shard` → publish each to `InMemoryActivityBroker`
     - Call `list_due_timers_for_shard` → inject the timer scanner's command (`WorkflowStartDelayElapsed` for the start-delay timer, `TimerDue` otherwise) via lane submit
     - Call `list_runs_with_workflow_timeouts_for_shard` → insert into `WorkflowTimeoutTrackingState`
@@ -169,6 +169,7 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed �
     - **Property 8: Expired sticky claims are republished without sticky preference**
     - **Validates: Requirements 7.1, 7.2**
     - Create runs with expired sticky claims and pending workflow tasks; run `sweep_shard`; verify tasks in broker have `sticky_preferred = None`
+    - Replaced by [workflow-dispatch](../workflow-dispatch/requirements.md#requirement-7-recoverable-sticky-dispatch) Requirement 7
 
   - [x] 8.6 Write property test for activity tracking reconstruction fidelity
     - **Property 9: Activity tracking reconstruction fidelity**
@@ -286,7 +287,7 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed �
   - [x] 13.5 Answer the callers that wait when a shard leaves
     - `UpdateRegistry::clear_shard` runs in `relinquish_shard`, in the cleanup of a lost acquisition and in `begin_acquisition`
     - `query_workflow` ends the wait of a buffered query with the acquisition it began under
-    - DONE. `a_caller_from_before_a_move_learns_the_outcome_stored_elsewhere` takes the home away and back while the caller waits. `an_update_caller_is_answered_when_the_home_leaves` and `a_buffered_query_is_answered_when_the_home_leaves` cover each way a home leaves. `callers_waiting_while_the_shard_leaves_are_told_to_ask_again` checks the status and text on the wire
+    - DONE. `a_caller_from_before_a_move_learns_the_outcome_stored_elsewhere` takes the home away and back while the caller waits. `an_update_caller_is_answered_when_the_home_leaves` and `a_buffered_query_is_answered_when_the_home_leaves` cover each way a home leaves. `callers_waiting_while_the_shard_leaves_are_told_to_ask_again` checks the status and text on the wire. `an_update_that_the_next_owner_dropped_is_admitted_again` asks again after the next owner has written without the update, and `a_caller_gets_the_outcome_that_is_known_when_the_home_leaves` has the home leave before and after the store answers the commit
     - _Requirements: 15.6, 15.7_
 
   - [x] 13.6 Forget with a shard which of its runs tried to close
@@ -343,15 +344,15 @@ All code is Rust. The implementation spans `tokeira-types` (no changes needed �
 
 - [x] 19. Recover a page's runs together, and several shards at once at boot
   - The sweep repairs and tracks a page of recovery candidates at once, and repairs a page of each home walk at once, polled inside the sweep's task
-  - A node without a placement controller recovers up to ten shards at once; when it requires every shard and one fails, it starts no more, lets the others finish, and releases every shard it took
-  - Tests: `bounded::tests::runs_every_item_within_the_bound_and_keeps_item_order`, `bounded::tests::a_failure_starts_nothing_more_and_lets_running_work_finish`, `a_held_run_does_not_hold_back_the_rest_of_its_page`, `self_assigned_boot_recovers_more_shards_than_it_runs_at_once`; the live acquisition test checks that every page pauses and none activates early
+  - A node without a placement controller recovers up to ten shards at once; a shard that fails is released and tried again every 5 seconds, and the others go on
+  - Tests: `bounded::tests::runs_every_item_within_the_bound_and_keeps_item_order`, `bounded::tests::a_failure_starts_nothing_more_and_lets_running_work_finish`, `a_held_run_does_not_hold_back_the_rest_of_its_page`, and in `crates/tokeira-engine/src/alone/tests.rs` `at_most_ten_shards_are_taken_at_once` and `a_failed_shard_is_taken_again`; the live acquisition test checks that every page pauses and none activates early
   - _Requirements: 11.7, 11.8, 11.9_
   - DONE — On the load rig, an overload left about 150,000 runs for a restarted node to recover. It recovered all 32 shards and listened 77 seconds after it started; before this change a node in the same position was still not listening after an hour. It made about 289,000 run repairs with no error, with up to about 1,000 `maintenance` connections in use at once.
 
 - [x] 20. Recover a controller's shards several at once
   - A placement directive's shards are acquired and recovered up to ten at once, through the bound the boot uses; a shard the directive names twice is acquired once
-  - When one acquisition fails, no further one starts, those going finish, and the directive fails before relinquishing anything
-  - Tests: `desired_placement_acquires_shards_up_to_the_bound_at_once`, `a_shard_named_twice_in_one_directive_is_acquired_once`, `directive_takeover_of_more_shards_than_recovered_at_once_activates_every_shard`
+  - When one acquisition fails, its lease is released, the next heartbeat names the failure, and the stream, the other acquisitions and the directive's releases go on
+  - Tests: `desired_placement_acquires_shards_up_to_the_bound_at_once`, `a_shard_named_twice_in_one_directive_is_acquired_once`, `directive_takeover_of_more_shards_than_recovered_at_once_activates_every_shard`, and the generated takes, drains and reconnects in `crates/tokeira-runtime/src/membership/take_tests.rs`
   - _Requirements: 11.10, 11.11_
 
 ## Notes

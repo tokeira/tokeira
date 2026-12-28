@@ -117,7 +117,7 @@ proptest! {
             let (reservoir, wires) = holding(&server, &ages).await;
             let oldest = wires[0].0;
             if matches!(outcome, Replacement::NoPlace | Replacement::Full) {
-                reservoir.live().set_target(held);
+                reservoir.live().set_target(held, held);
             }
             let _waiting = matches!(outcome, Replacement::NoPlace)
                 .then(|| reservoir.shared.demand.wait());

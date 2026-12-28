@@ -184,22 +184,23 @@ Tokeira maintains the invariant that at most one workflow task is pending at any
 
 ## Sticky execution affinity
 
-When a worker starts a workflow task and provides a `sticky_ttl`, the kernel records a `StickyAffinity` on the run state:
+When a worker completes a workflow task and names a sticky queue, the kernel records a `StickyAffinity` on the run state:
 
 ```rust
 pub struct StickyAffinity {
     pub worker_identity: WorkerIdentity,
-    pub expires_at: OffsetDateTime,
+    pub sticky_queue: TaskQueueName,
+    pub schedule_to_start_timeout: Duration,
 }
 ```
 
 The lifecycle is:
 
-1. **Set** on `WorkflowTaskStarted` if the worker provides a `sticky_ttl`.
+1. **Set** on `WorkflowTaskCompleted` if the worker names a sticky queue.
 2. **Propagated** when `schedule_workflow_task` emits a `DispatchOp::EnqueueWorkflowTask` with `sticky_preferred`.
-3. **Cleared** on `close()` when the workflow reaches a terminal state.
+3. **Cleared** when a workflow task starts from another queue, when a workflow task fails or times out, and on `close()` when the workflow reaches a terminal state.
 
-The kernel does not enforce sticky routing. It only records the preference. The delivery broker decides whether to honor it based on worker availability and TTL expiry.
+The kernel does not enforce sticky routing. It only records the preference. The delivery broker decides whether to honor it based on worker availability. The affinity has no expiry. `schedule_to_start_timeout` gives each sticky workflow task its own deadline.
 
 ## WorkflowState: complete target shape
 
@@ -509,7 +510,7 @@ Termination is a hard stop.[^terminate] The workflow code does not get a chance 
 1. Increment the pending WFT's `attempt` counter.
 2. Emit `WorkflowTaskStarted` event carrying the logical sequence, scheduled event ID, attempt number, and worker identity.
 3. Set `started_event_id` on the pending WFT to the emitted event's ID.
-4. If the worker provides a `sticky_ttl`, record `StickyAffinity` on the run state.
+4. If the worker polled another queue than the sticky one, clear `StickyAffinity` on the run state.
 
 **Events produced:** `WorkflowTaskStarted`.
 
@@ -640,10 +641,10 @@ Temporal retries workflows on both timeout and failure if a retry policy is conf
 
 Specifically (failure path — implemented; see `.kiro/specs/workflow-retry-chain/`):
 
-- The runtime evaluates the retry decision (`retry_continuation_for_completion`): it decodes the failure to test `non_retryable_error_types`, checks `maximum_attempts` and the execution-expiration cap, and computes the exponential backoff — all wall-clock/policy-dependent work that stays out of the pure kernel. It submits the completion as `WorkflowTaskCompletedWithCron`, `WorkflowTaskCompletedWithRetry`, or plain `WorkflowTaskCompleted` (retry is evaluated before cron; they are mutually exclusive per completion).
-- On `WorkflowTaskCompletedWithRetry`, the kernel records the runtime's decision on `WorkflowExecutionFailed`: `retry_state = InProgress` and `new_execution_run_id = Some(successor)` when the chain continues, or the terminal `retry_state` (`MaximumAttemptsReached` / `NonRetryableFailure` / `RetryPolicyNotSet`) with `new_execution_run_id = None`. The kernel evaluates no policy logic; it only records the outcome and authors the event, so replay reconstructs the same close.
+- The runtime evaluates the retry decision (`workflow_retry`): it decodes the failure to test `non_retryable_error_types`, checks `maximum_attempts` and the execution-expiration cap, and takes the delay that the failure asks for or computes the exponential backoff — all wall-clock/policy-dependent work that stays out of the pure kernel. It submits the completion as `WorkflowTaskCompletedWithCron`, `WorkflowTaskCompletedWithRetry`, or plain `WorkflowTaskCompleted` (retry is evaluated before cron; they are mutually exclusive per completion).
+- On `WorkflowTaskCompletedWithRetry`, the kernel records the runtime's decision on `WorkflowExecutionFailed`: `retry_state = InProgress` and `new_execution_run_id = Some(successor)` when the chain continues, or the terminal `retry_state` (`MaximumAttemptsReached` / `NonRetryableFailure` / `Timeout` / `RetryPolicyNotSet`) with `new_execution_run_id = None`. The kernel evaluates no policy logic; it only records the outcome and authors the event, so replay reconstructs the same close.
 - Before committing a Failed-with-retry close, the runtime builds and applies the attempt-N+1 successor and writes both in one fenced transaction: inherited config, `attempt = N+1`, `continued_execution_run_id` linking back, inherited first-run identity, the predecessor's failure as `continued_failure`, and a backoff-delayed first workflow task. A capability-aware client follows `new_execution_run_id` to that successor.
-- **Timeout path:** run-timeout retry and cron continuations use the same pair commit. Only an explicit DSQL size refusal permits the close to commit alone followed by a spawned start directly on the successor lane, past drain admission.
+- **Timeout path:** a run timeout gets the same retry decision, and the timed-out event records it. An execution timeout ends the chain. Run-timeout retry and cron continuations use the same pair commit. Only an explicit DSQL size refusal permits the close to commit alone followed by a spawned start directly on the successor lane, past drain admission.
 
 This keeps the kernel focused on single-run transitions while giving the runtime full control over retry semantics.
 

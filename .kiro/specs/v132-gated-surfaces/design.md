@@ -249,8 +249,8 @@ pub struct HistoryEvent {
     pub event_id: i64,
     pub happened_at: OffsetDateTime,
     pub kind: HistoryEventKind,
-    /// Appended last, with `user_metadata`: postcard is positional, so these two
-    /// fields live only in the shared TKH3 layout (see Data Models).
+    /// Appended last, with `user_metadata`. A stored batch holds both beside its
+    /// events (see Data Models).
     pub event_group_markers: Vec<EventGroupMarker>,
     /// A command's user metadata, copied as sent (workflow_task_completed_handler.go:382-384
     /// @ v1.32.0). The started event keeps its own metadata inside its kind.
@@ -292,22 +292,22 @@ This spec follows the umbrella's shared rule for stored history (`.kiro/specs/te
 
 | Change | Where | Stored-format effect |
 |---|---|---|
-| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | Any marker or command metadata selects TKH3 for the batch. Other fields can also select TKH3 under the shared rules in `.kiro/specs/temporal-v1.32-compatibility/design.md`. Otherwise the batch keeps its TKH2 bytes and History Size. The frozen decoder for TKHB and TKH2 supplies empty markers and absent metadata. In TKH3 each unannotated event uses two bytes for the empty list and absent option. Reset measures both layouts because the last event can select TKH3 for the entire batch. |
+| `HistoryEvent.event_group_markers`, `HistoryEvent.user_metadata` | kernel event envelope | Markers and command metadata stand in section 27, behind the batch's last event, as the shared rules in `.kiro/specs/temporal-v1.32-compatibility/design.md` say. An event without them has none there. A batch without a section keeps its bytes and History Size, and reads with empty markers and absent metadata. A section counts towards the size, so reset measures it too. |
 | `WorkflowTaskCompletedRequest.command_annotations` | kernel command | None: commands are not persisted |
-| `WorkflowTaskFailedCause::Reported(i32)` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index; no envelope moves. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). The hot-state envelope does not move for it |
+| `WorkflowTaskFailedCause::Reported(i32)` | kernel enum, appended as the last variant | Older blobs decode unchanged, because postcard writes a variant's index; no envelope moves. The cause is stored in two places: the `WorkflowTaskFailed` event in a history batch, and `WorkflowTaskProblem::Failed` in the run's hot state (`crates/tokeira-kernel/src/state.rs:26`). The state holds `WorkflowWorkerUnhandledFailure` in its place, which release 0.9.1 knows, and the number in section 21. The hot-state envelope does not move for it |
 
 There is no DSQL schema change and no migration. The kernel gains only data
 (AGENTS.md §2).
 
-**Rollback.** The previous release rejects every TKH3 batch with
-`BlobFormatError`. For example, a worker stamp on a task start is enough
-even when the batch has no markers or command metadata. This affects most
-runs that execute a workflow or activity task after the upgrade.
+**What release 0.9.1 reads.** Release 0.9.1 reads the events without their
+markers and without a command's metadata. In place of a failure cause that
+it doesn't know, it reads `WorkflowWorkerUnhandledFailure`, in history and
+in a run's state.
 
-An unknown workflow-task failure cause also prevents rollback. The previous
-release reports a postcard decode error on that event in TKH2 and on the
-run's hot state while that failure is its latest problem. Neither error
-silently misreads the run.
+While a store in use is upgraded, a node of 0.9.1 needs the history of a
+moved run when it is home to the run's task queue.
+`.kiro/specs/online-upgrades/design.md` says how history is stored for
+that. Only a backup from before the upgrade leads back to 0.9.1.
 
 ## Wire notes
 
@@ -426,15 +426,16 @@ them byte for byte.
 
 **Validates: Requirements 9.1–9.7**
 
-### Property 6: Each batch is written in the oldest layout that holds it, and every layout reads
+### Property 6: Release 0.9.1 reads each batch, and nothing in it is lost
 
-*For any* generated batch of events, the writer uses TKH3 if and only if some event
-holds a marker, command metadata, a Nexus cancellation failure, a child override,
-a nonzero routing revision, a true activity build flag, a task start stamp or a
-nonzero redirect counter. Otherwise the batch keeps its exact TKH2 bytes.
-*For any* batch encoded in either layout, and *for any* frozen fixture the current
-release wrote, decoding returns the encoded events, with empty markers and no
-metadata for the previous layout.
+*For any* generated batch of events, release 0.9.1 can decode the stored bytes, and
+this release decodes the encoded events. The batch has a section if and only if some
+event holds something that 0.9.1 has no place for, such as a marker, command metadata,
+a Nexus cancellation failure, a child override, a nonzero routing revision, a true
+activity build flag, a task start stamp or a nonzero redirect counter. Otherwise the
+batch has the exact bytes that 0.9.1 gives it.
+*For any* frozen fixture of an earlier layout, decoding returns its events, with empty
+markers and no metadata where that layout has none.
 
 **Validates: Requirements 9.5–9.7 and Data Models**
 

@@ -10,7 +10,7 @@ use tokeira_types::{NamespaceId, WorkflowRuleRecord};
 
 use crate::{DbClass, WorkflowRuleCreateResult, WorkflowRuleDeleteResult};
 
-use super::{DsqlRunRepository, codec};
+use super::{DsqlRunRepository, codec, retry_on_conflict};
 
 impl DsqlRunRepository {
     pub(super) async fn do_create_workflow_rule(
@@ -21,6 +21,16 @@ impl DsqlRunRepository {
     ) -> Result<WorkflowRuleCreateResult> {
         let max_rules = i64::try_from(max_rules)
             .map_err(|_| anyhow!("workflow rule limit {max_rules} exceeds i64 range"))?;
+        // A repeat looks for a duplicate and counts the rules again.
+        retry_on_conflict(|| self.create_workflow_rule_once(namespace_id, &rule, max_rules)).await
+    }
+
+    async fn create_workflow_rule_once(
+        &self,
+        namespace_id: NamespaceId,
+        rule: &WorkflowRuleRecord,
+        max_rules: i64,
+    ) -> Result<WorkflowRuleCreateResult> {
         let mut permit = self.director.acquire(DbClass::Commit).await?;
         let mut tx = permit.begin().await?;
 
@@ -73,8 +83,8 @@ impl DsqlRunRepository {
             return Ok(WorkflowRuleCreateResult::LimitExceeded);
         }
 
-        let record_data = codec::encode_workflow_rule(&rule)?;
-        let write = sqlx::query(
+        let record_data = codec::encode_workflow_rule(rule)?;
+        sqlx::query(
             "INSERT INTO workflow_rules
              (namespace_id, rule_id, expiration_time, record_data)
              VALUES ($1, $2, $3, $4)",
@@ -84,14 +94,7 @@ impl DsqlRunRepository {
         .bind(rule.expiration_time)
         .bind(record_data)
         .execute(&mut *tx)
-        .await;
-        if let Err(error) = write {
-            if Self::is_serialization_failure(&error) {
-                tx.rollback().await?;
-                return Err(anyhow!("workflow rule create serialization conflict"));
-            }
-            return Err(error.into());
-        }
+        .await?;
         tx.commit().await?;
         Ok(WorkflowRuleCreateResult::Created)
     }
@@ -101,16 +104,17 @@ impl DsqlRunRepository {
         namespace_id: NamespaceId,
         rule_id: &str,
     ) -> Result<Option<WorkflowRuleRecord>> {
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        let row = sqlx::query(
-            "SELECT record_data FROM workflow_rules WHERE namespace_id = $1 AND rule_id = $2",
-        )
-        .bind(namespace_id.0)
-        .bind(rule_id)
-        .fetch_optional(permit.connection()?)
-        .await?;
-        row.map(|row| codec::decode_workflow_rule(&row.try_get::<Vec<u8>, _>("record_data")?))
-            .transpose()
+        repeat_read!(self.director, |permit| {
+            let row = sqlx::query(
+                "SELECT record_data FROM workflow_rules WHERE namespace_id = $1 AND rule_id = $2",
+            )
+            .bind(namespace_id.0)
+            .bind(rule_id)
+            .fetch_optional(permit.connection()?)
+            .await?;
+            row.map(|row| codec::decode_workflow_rule(&row.try_get::<Vec<u8>, _>("record_data")?))
+                .transpose()
+        })
     }
 
     pub(super) async fn do_delete_workflow_rule(
@@ -118,13 +122,17 @@ impl DsqlRunRepository {
         namespace_id: NamespaceId,
         rule_id: &str,
     ) -> Result<WorkflowRuleDeleteResult> {
-        let mut permit = self.director.acquire(DbClass::Commit).await?;
-        let result =
-            sqlx::query("DELETE FROM workflow_rules WHERE namespace_id = $1 AND rule_id = $2")
-                .bind(namespace_id.0)
-                .bind(rule_id)
-                .execute(permit.connection()?)
-                .await?;
+        let result = retry_on_conflict(|| async {
+            let mut permit = self.director.acquire(DbClass::Commit).await?;
+            Ok(
+                sqlx::query("DELETE FROM workflow_rules WHERE namespace_id = $1 AND rule_id = $2")
+                    .bind(namespace_id.0)
+                    .bind(rule_id)
+                    .execute(permit.connection()?)
+                    .await?,
+            )
+        })
+        .await?;
         Ok(if result.rows_affected() == 0 {
             WorkflowRuleDeleteResult::NotFound
         } else {
@@ -136,16 +144,17 @@ impl DsqlRunRepository {
         &self,
         namespace_id: NamespaceId,
     ) -> Result<Vec<WorkflowRuleRecord>> {
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        let rows = sqlx::query(
-            "SELECT record_data FROM workflow_rules
+        repeat_read!(self.director, |permit| {
+            let rows = sqlx::query(
+                "SELECT record_data FROM workflow_rules
              WHERE namespace_id = $1 ORDER BY rule_id ASC",
-        )
-        .bind(namespace_id.0)
-        .fetch_all(permit.connection()?)
-        .await?;
-        rows.into_iter()
-            .map(|row| codec::decode_workflow_rule(&row.try_get::<Vec<u8>, _>("record_data")?))
-            .collect()
+            )
+            .bind(namespace_id.0)
+            .fetch_all(permit.connection()?)
+            .await?;
+            rows.into_iter()
+                .map(|row| codec::decode_workflow_rule(&row.try_get::<Vec<u8>, _>("record_data")?))
+                .collect()
+        })
     }
 }

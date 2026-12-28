@@ -1,0 +1,5 @@
+kind: fixed
+body: Queries reach workers on another server even when the workflow is idle, and workers can return answers through any server.
+time: 2026-12-26T20:33:02+00:00
+custom:
+    Slice: f6942873-4af2-42b7-a9b3-a70f86bf3572

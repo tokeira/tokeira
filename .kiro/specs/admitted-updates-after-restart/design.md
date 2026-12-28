@@ -104,7 +104,7 @@ _For any_ completion that the run refuses, of a speculative task that an earlier
 
 - `WorkflowState` gains `history_admitted_updates: BTreeSet<String>`, `#[serde(skip)]` like `signal_count`, since the state's postcard layout is positional.
 - The kernel adds an id where it records or replays a WorkflowExecutionUpdateAdmitted event: the reset reapply arm of `apply_workflow_task_failed`, and `apply_replayed_event`. At the end of every transition the set keeps only ids still in `admitted_updates`, so accepting, rejecting or closing removes an id without a change at each of those sites.
-- A new state-extension section, `HISTORY_ADMITTED_UPDATES_SECTION`, tag 4, holds the set as a postcard `Vec<String>` in ascending order, a layout frozen from its first release. It is written only when the set isn't empty, after the sections before it, so a state without history-admitted updates encodes to today's bytes. A state stored before this change has no section and holds none. An older release drops the section when it rewrites a run, after which the run holds none, as the section rules allow.
+- A new state-extension section, `HISTORY_ADMITTED_UPDATES_SECTION`, tag 4, holds the set as a postcard `Vec<String>` in ascending order, a layout frozen from its first release. It is written only when the set isn't empty, after the sections before it, so a state without history-admitted updates encodes to today's bytes. A state stored before this change has no section and holds none. No release without the section can rewrite such a run: the section came with 0.6.0, together with a new envelope version that the releases before it refuse.
 
 ### Forgetting lost updates (`crates/tokeira-kernel`, `crates/tokeira-runtime/src/lane.rs`)
 

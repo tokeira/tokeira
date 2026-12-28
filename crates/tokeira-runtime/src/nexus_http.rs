@@ -14,15 +14,19 @@
 //! whether to retry, so each call here makes one attempt.
 
 mod failure;
+mod failure_json;
 mod media_type;
 mod payload;
 mod post_url;
+mod redirect;
 mod status;
 mod tls;
 pub use failure::{
     InvalidNexusCompletion, NexusWorkerFailureError, admit_nexus_completion_failure,
     nexus_completion_cause,
 };
+pub(crate) use failure_json::only_this_release_takes;
+pub use failure_json::{completion_failure_body, nexus_failure_details};
 pub use media_type::parse_media_type;
 pub(crate) use post_url::post_error;
 
@@ -30,7 +34,7 @@ use anyhow::{Result, anyhow, bail};
 use async_trait::async_trait;
 use opentelemetry::KeyValue;
 use percent_encoding::{percent_decode_str, utf8_percent_encode};
-use post_url::SEGMENT;
+use post_url::{SEGMENT, query_escape};
 use prost::Message as _;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
@@ -51,10 +55,11 @@ use url::Url;
 use crate::{
     go_quote::go_quote_bytes,
     nexus::{
-        CompletionDeliveryOutcome, NEXUS_MIN_REQUEST_TIMEOUT, NEXUS_OPERATION_STATE_HEADER,
-        NEXUS_OPERATION_TOKEN_HEADER, NEXUS_REQUEST_TIMEOUT, NexusCancelResult, NexusCompletion,
-        NexusCompletionClient, NexusHttpClient, NexusHttpFailureBody, NexusRequestOptions,
-        NexusStartCallback, NexusStartResult, NexusTransportError, TEMPORAL_CALLBACK_TOKEN_HEADER,
+        CompletionContext, CompletionDeliveryOutcome, NEXUS_MIN_REQUEST_TIMEOUT,
+        NEXUS_OPERATION_STATE_HEADER, NEXUS_OPERATION_TOKEN_HEADER, NEXUS_REQUEST_TIMEOUT,
+        NexusCancelResult, NexusCompletion, NexusCompletionClient, NexusHttpClient,
+        NexusHttpFailureBody, NexusRequestOptions, NexusStartCallback, NexusStartResult,
+        NexusTransportError, TEMPORAL_CALLBACK_TOKEN_HEADER,
     },
 };
 
@@ -253,6 +258,10 @@ pub(crate) const NEXUS_PAYLOAD_SIZE_LIMIT: usize = 2 * 1024 * 1024;
 // common/nexus/nexusrpc/completion.go:124-135 and common/nexus/nexusrpc/client.go:37,346-376,454-462
 // @ v1.32.0).
 const HEADER_OPERATION_STATE: &str = NEXUS_OPERATION_STATE_HEADER;
+/// When the workflow started or the activity was scheduled, as an HTTP date.
+pub const HEADER_OPERATION_START_TIME: &str = "nexus-operation-start-time";
+/// When the workflow or activity closed, as RFC 3339.
+pub const HEADER_OPERATION_CLOSE_TIME: &str = "nexus-operation-close-time";
 const HEADER_RETRYABLE: &str = "nexus-request-retryable";
 const NEXUS_USER_AGENT: &str = "temporalio/server";
 const CONTENT_TYPE_JSON: &str = "application/json";
@@ -408,10 +417,7 @@ impl HttpNexusClient {
         request = with_timeouts(request, timeouts).map_err(failed)?;
         request = request.body(body);
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| failed(transport_error(&url, e)))?;
+        let response = redirect::send(request, &url, failed).await?;
 
         read_start_response(response, &url, self.reason_phrase).await
     }
@@ -728,10 +734,7 @@ impl NexusHttpClient for HttpNexusClient {
         }
         request = with_timeouts(request, timeouts).map_err(failed)?;
 
-        let response = request
-            .send()
-            .await
-            .map_err(|e| failed(transport_error(&url, e)))?;
+        let response = redirect::send(request, &url, failed).await?;
 
         read_cancel_response(response, &url, self.reason_phrase).await
     }
@@ -858,42 +861,25 @@ impl NexusCompletionClient for HttpNexusCompletionClient {
         completion: NexusCompletion,
         links: &[Link],
     ) -> Result<CompletionDeliveryOutcome> {
-        self.complete_with_start_time(url, token, operation_token, completion, links, None)
+        let context = CompletionContext {
+            header: &BTreeMap::new(),
+            links,
+            start_time: None,
+            close_time: None,
+        };
+        self.complete_with_context(url, token, operation_token, completion, &context)
             .await
     }
 
-    async fn complete_with_start_time(
+    async fn complete_with_context(
         &self,
         url: &str,
         token: &str,
         operation_token: &str,
         completion: NexusCompletion,
-        links: &[Link],
-        start_time: Option<time::OffsetDateTime>,
+        context: &CompletionContext<'_>,
     ) -> Result<CompletionDeliveryOutcome> {
-        let mut request = self
-            .http
-            .post(url)
-            // An activity's close waits for this answer before it returns to its
-            // caller, so an address that never answers must not hold it for good
-            // (chasm/lib/callback/config.go:23-27, components/callbacks/config.go:18-22
-            // @ v1.32.0).
-            .timeout(NEXUS_REQUEST_TIMEOUT.unsigned_abs())
-            .header(HEADER_OPERATION_STATE, completion.operation_state())
-            .header(reqwest::header::USER_AGENT, NEXUS_USER_AGENT);
-
-        for value in links.iter().filter_map(encode_nexus_link) {
-            request = request.header(HEADER_LINK, value);
-        }
-        // HTTP dates have second precision (common/nexus/nexusrpc/completion.go:169-171 @ v1.32.0).
-        if let Some(start) =
-            start_time.and_then(|time| chrono::DateTime::from_timestamp(time.unix_timestamp(), 0))
-        {
-            request = request.header(
-                "nexus-operation-start-time",
-                start.format("%a, %d %b %Y %H:%M:%S GMT").to_string(),
-            );
-        }
+        let state = completion.operation_state();
         let (bytes, content) = match completion {
             // Reuse the exact payload→body mapping the start path uses
             // (`payloadSerializer.Serialize @ v1.32.0`).
@@ -903,25 +889,39 @@ impl NexusCompletionClient for HttpNexusCompletionClient {
                 (json, nexus_content_type_header(Some(CONTENT_TYPE_JSON)))
             }
         };
-        let headers = match nexus_completion_headers(url, token, operation_token, &content) {
+        let headers =
+            nexus_completion_headers(url, state, token, operation_token, &content, context);
+        let headers = match headers {
             Ok(headers) => headers,
             Err(outcome) => return Ok(outcome),
         };
-        request = request.headers(headers);
-        request = request.body(bytes);
+        let target = match Url::parse(url) {
+            Ok(target) => target,
+            Err(error) => {
+                return Ok(CompletionDeliveryOutcome::RetryableError {
+                    detail: error.to_string(),
+                });
+            }
+        };
+        let request = self
+            .http
+            .post(target.clone())
+            // An activity's close waits for this answer before it returns to its
+            // caller, so an address that never answers must not hold it for good
+            // (chasm/lib/callback/config.go:23-27, components/callbacks/config.go:18-22
+            // @ v1.32.0).
+            .timeout(NEXUS_REQUEST_TIMEOUT.unsigned_abs())
+            .headers(headers)
+            .body(bytes);
 
-        let response = match request.send().await {
+        let failed = |error| post_error(url, &[], None, error);
+        let response = match redirect::send(request, &target, failed).await {
             Ok(response) => response,
             // No handler has answered. The sender retries a transport error
             // (components/callbacks/nexus_invocation.go:105-111 @ v1.32.0).
             Err(error) => {
                 return Ok(CompletionDeliveryOutcome::RetryableError {
-                    detail: match Url::parse(url) {
-                        Ok(target) => {
-                            post_error(url, &[], None, transport_error(&target, error)).to_string()
-                        }
-                        Err(_) => error.without_url().to_string(),
-                    },
+                    detail: error.to_string(),
                 });
             }
         };
@@ -1100,25 +1100,80 @@ pub(crate) fn validate_worker_content(input: &Payloads) -> Result<(), NexusTrans
     Ok(())
 }
 
-/// Prepare the same validated fields for HTTP and in-process callbacks.
+/// Headers of the callback that Go checks but never sends. It works them out from the
+/// request itself (`reqWriteExcludeHeader`, src/net/http/request.go:97-103 in Go 1.26.8).
+const HEADERS_OF_THE_TRANSPORT: [HeaderName; 4] = [
+    reqwest::header::HOST,
+    reqwest::header::CONTENT_LENGTH,
+    reqwest::header::TRANSFER_ENCODING,
+    reqwest::header::TRAILER,
+];
+
+/// All headers of a completion, the same for HTTP and in-process callbacks.
+///
+/// The callback's own headers go over those of the outcome, the operation's state
+/// included. What the server has to add stays out where the callback has a value of its own
+/// (`applyToHTTPRequest`, common/nexus/nexusrpc/completion.go:113-182 @ v1.32.0).
+///
 /// A transport rejection backs off delivery without reaching the caller
 /// (components/callbacks/nexus_invocation.go:71-86,105-111 @ v1.32.0).
 pub fn nexus_completion_headers(
     url: &str,
+    state: &str,
     token: &str,
     operation_token: &str,
     content: &NexusContentHeaders,
+    context: &CompletionContext<'_>,
 ) -> Result<HeaderMap, CompletionDeliveryOutcome> {
     let build = || {
+        let too_many = |_: http::header::MaxSizeReached| {
+            NexusTransportError::Request("too many HTTP headers".into())
+        };
         let mut headers = content_http_headers(content)?;
-        for (name, value) in [
-            (TEMPORAL_CALLBACK_TOKEN_HEADER, token),
-            (NEXUS_OPERATION_TOKEN_HEADER, operation_token),
-        ] {
+        let (key, value) = http_field(HEADER_OPERATION_STATE, state.as_bytes())?;
+        headers.try_insert(key, value).map_err(too_many)?;
+        // v1.32.0 lowers the names when it takes the callback. Of two that differ only in
+        // case the first counts here, as it does for the token, hence the reverse order.
+        for (name, value) in context.header.iter().rev() {
             let (key, value) = http_field(name, value.as_bytes())?;
-            headers
-                .try_insert(key, value)
-                .map_err(|_| NexusTransportError::Request("too many HTTP headers".into()))?;
+            if !HEADERS_OF_THE_TRANSPORT.contains(&key) {
+                headers.try_insert(key, value).map_err(too_many)?;
+            }
+        }
+        let start = context.start_time.and_then(utc);
+        let close = context.close_time.and_then(utc);
+        let defaults = [
+            ("user-agent", NEXUS_USER_AGENT.to_owned()),
+            (TEMPORAL_CALLBACK_TOKEN_HEADER, token.to_owned()),
+            (NEXUS_OPERATION_TOKEN_HEADER, operation_token.to_owned()),
+            (
+                HEADER_OPERATION_START_TIME,
+                // An HTTP date has whole seconds only.
+                start.map_or_else(String::new, |time| {
+                    time.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
+                }),
+            ),
+            (
+                HEADER_OPERATION_CLOSE_TIME,
+                close.map_or_else(String::new, |time| {
+                    time.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true)
+                }),
+            ),
+        ];
+        let absent =
+            |headers: &HeaderMap, name: &str| headers.get(name).is_none_or(HeaderValue::is_empty);
+        for (name, value) in defaults {
+            if !value.is_empty() && absent(&headers, name) {
+                let (key, value) = http_field(name, value.as_bytes())?;
+                headers.try_insert(key, value).map_err(too_many)?;
+            }
+        }
+        if absent(&headers, HEADER_LINK) {
+            headers.remove(HEADER_LINK);
+            for link in context.links.iter().filter_map(encode_nexus_link) {
+                let (key, value) = http_field(HEADER_LINK, link.as_bytes())?;
+                headers.try_append(key, value).map_err(too_many)?;
+            }
         }
         Ok::<_, NexusTransportError>(headers)
     };
@@ -1408,113 +1463,101 @@ pub fn nexus_handler_link(value: &str, kind: &str) -> Option<Link> {
     }
 }
 
+/// A link as v1.32.0 writes it, for a start request and for a completion
+/// (common/nexus/link_converter.go:78-94,142-166,234-242,261-267 @ v1.32.0).
 fn encode_nexus_link(link: &Link) -> Option<String> {
-    // The caller link uses PathEscape per segment, sorted query keys
-    // and the enum's Go String spelling (common/nexus/link_converter.go:142-163,234-241
-    // @ v1.32.0 and enums/v1/event_type.pb.go:432-433 in API v1.63.5).
-    if let Link::WorkflowEvent {
-        namespace,
-        workflow_id,
-        run_id,
-        reference:
-            Some(LinkWorkflowEventReference::Event {
-                event_id,
-                event_type,
-            }),
-    } = link
-        && *event_type == tokeira_proto::enums::EventType::NexusOperationScheduled as i32
-    {
-        let id = if *event_id > 0 {
-            format!("eventID={event_id}&")
-        } else {
-            String::new()
-        };
-        return Some(format!(
-            r#"<temporal:///namespaces/{}/workflows/{}/{}/history?{id}eventType=NexusOperationScheduled&referenceType=EventReference>; type="{LINK_TYPE_WORKFLOW_EVENT}""#,
-            utf8_percent_encode(namespace, SEGMENT),
-            utf8_percent_encode(workflow_id, SEGMENT),
-            utf8_percent_encode(run_id, SEGMENT)
-        ));
-    }
-    let mut url = Url::parse("temporal:///").ok()?;
-    let kind = match link {
+    let segment = |value| utf8_percent_encode(value, SEGMENT);
+    let (namespace, rest, kind) = match link {
         Link::Activity {
             namespace,
             activity_id,
             run_id,
-        } => {
-            url.path_segments_mut().ok()?.extend([
-                "namespaces",
-                namespace,
-                "activities",
-                activity_id,
-                run_id,
-                "details",
-            ]);
-            LINK_TYPE_ACTIVITY
-        }
+        } => (
+            namespace,
+            format!(
+                "activities/{}/{}/details",
+                segment(activity_id),
+                segment(run_id)
+            ),
+            LINK_TYPE_ACTIVITY,
+        ),
         Link::WorkflowEvent {
             namespace,
             workflow_id,
             run_id,
             reference,
         } => {
-            url.path_segments_mut().ok()?.extend([
-                "namespaces",
+            // `url.Values.Encode` sorts the keys, and an event without an ID has none.
+            let query = match reference {
+                None => String::new(),
+                Some(LinkWorkflowEventReference::Event {
+                    event_id,
+                    event_type,
+                }) => {
+                    let id = (*event_id > 0).then(|| format!("eventID={event_id}&"));
+                    format!(
+                        "?{}eventType={}&referenceType={EVENT_REFERENCE_TYPE}",
+                        id.unwrap_or_default(),
+                        event_type_link_value(*event_type)?
+                    )
+                }
+                Some(LinkWorkflowEventReference::RequestId {
+                    request_id,
+                    event_type,
+                }) => format!(
+                    "?eventType={}&referenceType={REQUEST_ID_REFERENCE_TYPE}&requestID={}",
+                    event_type_link_value(*event_type)?,
+                    query_escape(request_id.as_bytes())
+                ),
+            };
+            let (workflow_id, run_id) = (segment(workflow_id), segment(run_id));
+            (
                 namespace,
-                "workflows",
-                workflow_id,
-                run_id,
-                "history",
-            ]);
-            if let Some(reference) = reference {
-                let event_type = match reference {
-                    LinkWorkflowEventReference::Event {
-                        event_id,
-                        event_type,
-                    } => {
-                        url.query_pairs_mut()
-                            .append_pair("referenceType", EVENT_REFERENCE_TYPE)
-                            .append_pair("eventID", &event_id.to_string());
-                        *event_type
-                    }
-                    LinkWorkflowEventReference::RequestId {
-                        request_id,
-                        event_type,
-                    } => {
-                        url.query_pairs_mut()
-                            .append_pair("referenceType", REQUEST_ID_REFERENCE_TYPE)
-                            .append_pair("requestID", request_id);
-                        *event_type
-                    }
-                };
-                url.query_pairs_mut().append_pair(
-                    "eventType",
-                    tokeira_proto::enums::EventType::try_from(event_type)
-                        .ok()?
-                        .as_str_name(),
-                );
-            }
-            LINK_TYPE_WORKFLOW_EVENT
+                format!("workflows/{workflow_id}/{run_id}/history{query}"),
+                LINK_TYPE_WORKFLOW_EVENT,
+            )
         }
         _ => return None,
     };
+    let namespace = segment(namespace);
     Some(format!(
-        r#"<{}>; type="{kind}""#,
-        url.as_str().replace(',', "%2C")
+        r#"<temporal:///namespaces/{namespace}/{rest}>; type="{kind}""#
     ))
 }
 
-/// Parse a completion start time as an HTTP date. Empty headers are absent.
-/// The Nexus transport rejects malformed nonempty values before dispatch
-/// (common/nexus/nexusrpc/completion.go:237-242 @ v1.32.0).
-pub fn parse_nexus_start_time(
-    header: Option<&str>,
+/// The name that Go's `EventType.String()` gives, for example `WorkflowExecutionStarted`.
+/// It is the inverse of [`event_type_from_link_value`].
+fn event_type_link_value(event_type: i32) -> Option<String> {
+    let event_type = tokeira_proto::enums::EventType::try_from(event_type).ok()?;
+    let words = event_type.as_str_name().strip_prefix("EVENT_TYPE_")?;
+    let words = words.split('_').map(|word| {
+        let (first, rest) = word.split_at(1);
+        format!("{first}{}", rest.to_ascii_lowercase())
+    });
+    Some(words.collect())
+}
+
+/// The start time that a completion names, or the message of its refusal.
+///
+/// Nothing uses the close time, but a completion with a malformed one is refused too. An
+/// empty header counts as absent (common/nexus/nexusrpc/completion.go:236-250 @ v1.32.0).
+pub fn completion_start_time(
+    start: Option<&str>,
+    close: Option<&str>,
 ) -> Result<Option<time::OffsetDateTime>, &'static str> {
-    header
-        .filter(|s| !s.is_empty())
-        .map(|s| nexus_start_time(s).ok_or("failed to parse operation start time header"))
-        .transpose()
+    let start = start
+        .filter(|value| !value.is_empty())
+        .map(|value| nexus_start_time(value).ok_or("failed to parse operation start time header"))
+        .transpose()?;
+    let close = close.filter(|value| !value.is_empty());
+    if close.is_some_and(|value| chrono::DateTime::parse_from_rfc3339(value).is_err()) {
+        return Err("failed to parse operation close time header");
+    }
+    Ok(start)
+}
+
+fn utc(time: time::OffsetDateTime) -> Option<chrono::DateTime<chrono::Utc>> {
+    chrono::DateTime::from_timestamp(time.unix_timestamp(), time.nanosecond())
 }
 
 /// Accept the three HTTP date layouts tried by Go's net/http/header.go:120-137.
@@ -1958,6 +2001,68 @@ mod tests {
                 .headers()
                 .contains_key("nexus-callback-temporal-callback-token")
         );
+    }
+
+    /// The enum's `String()` in enums/v1/event_type.pb.go of API v1.63.5, and
+    /// `url.PathEscape`, `url.QueryEscape` and `url.Values.Encode` in Go 1.26.8.
+    #[test]
+    fn a_link_is_written_as_v1_32_0_writes_it() {
+        let options_updated =
+            tokeira_proto::enums::EventType::WorkflowExecutionOptionsUpdated as i32;
+        let event = |reference| Link::WorkflowEvent {
+            namespace: "n s".into(),
+            workflow_id: "a/b,c&d".into(),
+            run_id: "run".into(),
+            reference,
+        };
+        let request = LinkWorkflowEventReference::RequestId {
+            request_id: "r+1 ~*,&".into(),
+            event_type: options_updated,
+        };
+        let without_id = LinkWorkflowEventReference::Event {
+            event_id: 0,
+            event_type: 1,
+        };
+        let activity = Link::Activity {
+            namespace: "ns".into(),
+            activity_id: "a/b,c".into(),
+            run_id: "run".into(),
+        };
+        for (link, address, kind) in [
+            (
+                event(Some(request)),
+                "n%20s/workflows/a%2Fb%2Cc&d/run/history?eventType=WorkflowExecutionOptionsUpdated&referenceType=RequestIdReference&requestID=r%2B1+~%2A%2C%26",
+                "WorkflowEvent",
+            ),
+            (
+                event(Some(without_id)),
+                "n%20s/workflows/a%2Fb%2Cc&d/run/history?eventType=WorkflowExecutionStarted&referenceType=EventReference",
+                "WorkflowEvent",
+            ),
+            (
+                event(None),
+                "n%20s/workflows/a%2Fb%2Cc&d/run/history",
+                "WorkflowEvent",
+            ),
+            (activity, "ns/activities/a%2Fb%2Cc/run/details", "Activity"),
+        ] {
+            assert_eq!(
+                encode_nexus_link(&link).unwrap(),
+                format!(
+                    r#"<temporal:///namespaces/{address}>; type="temporal.api.common.v1.Link.{kind}""#
+                )
+            );
+        }
+        let unnamed = LinkWorkflowEventReference::Event {
+            event_id: 1,
+            event_type: -1,
+        };
+        assert_eq!(encode_nexus_link(&event(Some(unnamed))), None);
+        for event_type in 0..=tokeira_proto::enums::EventType::WorkflowExecutionUnpaused as i32 {
+            if let Some(name) = event_type_link_value(event_type) {
+                assert_eq!(event_type_from_link_value(&name), event_type, "{name}");
+            }
+        }
     }
 
     #[test]
@@ -3018,6 +3123,154 @@ mod tests {
         assert!(lower.contains("nexus-operation-state: canceled"));
         assert!(lower.contains("content-type: application/json"));
         assert!(req.contains("operation canceled"));
+    }
+
+    /// The headers that `applyToHTTPRequest` of v1.32.0 set and Go then sent, without the
+    /// `Accept-Encoding` that Go's transport adds
+    /// (common/nexus/nexusrpc/completion.go:113-182 @ v1.32.0).
+    #[test]
+    fn completion_headers_are_those_of_v1_32_0() {
+        const LINK: &str = r#"<temporal:///namespaces/ns/workflows/w/r/history?eventID=1&eventType=WorkflowExecutionStarted&referenceType=EventReference>; type="temporal.api.common.v1.Link.WorkflowEvent""#;
+        const START: &str = "Fri, 02 Jan 2026 03:04:05 GMT";
+        let start = time::OffsetDateTime::from_unix_timestamp(1_767_323_045).unwrap();
+        let zone = time::UtcOffset::from_hms(1, 0, 0).unwrap();
+        let links = [Link::WorkflowEvent {
+            namespace: "ns".into(),
+            workflow_id: "w".into(),
+            run_id: "r".into(),
+            reference: Some(LinkWorkflowEventReference::Event {
+                event_id: 1,
+                event_type: 1,
+            }),
+        }];
+        let sent = |own: &[(&str, &str)], close_time| {
+            let header = own
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                .collect();
+            let context = CompletionContext {
+                header: &header,
+                links: &links,
+                start_time: Some(start),
+                close_time: Some(close_time),
+            };
+            let own = |name| header.get(name).map(String::as_str).unwrap_or_default();
+            let headers = nexus_completion_headers(
+                "http://h",
+                "failed",
+                own("temporal-callback-token"),
+                own("nexus-operation-token"),
+                &nexus_content_type_header(Some(CONTENT_TYPE_JSON)),
+                &context,
+            )
+            .unwrap();
+            let headers = headers
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_str().unwrap().to_owned()));
+            headers.collect::<std::collections::BTreeSet<_>>()
+        };
+        let expected = |headers: &[(&str, &str)]| {
+            let headers = headers
+                .iter()
+                .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()));
+            headers.collect::<std::collections::BTreeSet<_>>()
+        };
+        let without_own = |close| {
+            expected(&[
+                ("content-type", "application/json"),
+                ("nexus-link", LINK),
+                ("nexus-operation-close-time", close),
+                ("nexus-operation-start-time", START),
+                ("nexus-operation-state", "failed"),
+                ("user-agent", "temporalio/server"),
+            ])
+        };
+
+        let mut plain = without_own("2026-01-02T03:04:05.120Z");
+        plain.extend(expected(&[
+            ("nexus-operation-token", "op"),
+            ("temporal-callback-token", "tok"),
+            ("x-tenant", "a"),
+        ]));
+        let own = [
+            ("temporal-callback-token", "tok"),
+            ("nexus-operation-token", "op"),
+            ("x-tenant", "a"),
+        ];
+        assert_eq!(sent(&own, start + Duration::milliseconds(120)), plain);
+        for (close, text) in [
+            (start, "2026-01-02T03:04:05Z"),
+            (
+                start + Duration::nanoseconds(120),
+                "2026-01-02T03:04:05.000000120Z",
+            ),
+            (
+                (start + Duration::microseconds(120)).to_offset(zone),
+                "2026-01-02T03:04:05.000120Z",
+            ),
+        ] {
+            assert_eq!(sent(&[], close), without_own(text));
+        }
+        // An empty value of the callback's own doesn't count as one.
+        let empty = [
+            "user-agent",
+            "nexus-link",
+            "nexus-operation-start-time",
+            "nexus-operation-close-time",
+        ];
+        assert_eq!(
+            sent(&empty.map(|name| (name, "")), start),
+            without_own("2026-01-02T03:04:05Z")
+        );
+
+        let overrides = [
+            ("user-agent", "me"),
+            ("nexus-operation-state", "canceled"),
+            ("content-type", "text/plain"),
+            ("nexus-link", "mine"),
+            ("nexus-operation-start-time", "s"),
+            ("nexus-operation-close-time", "c"),
+            ("nexus-operation-token", "op"),
+            ("connection", "close"),
+        ];
+        let of_the_transport = [
+            ("content-length", "3"),
+            ("host", "elsewhere"),
+            ("transfer-encoding", "chunked"),
+            ("trailer", "x"),
+        ];
+        assert_eq!(
+            sent(&[&overrides[..], &of_the_transport].concat(), start),
+            expected(&overrides)
+        );
+        // Of two names that differ only in case the first counts, as for the token.
+        assert_eq!(
+            sent(&[("X-Tenant", "a"), ("x-tenant", "b")], start),
+            sent(&[("x-tenant", "a")], start)
+        );
+    }
+
+    /// What isn't sent is checked all the same (src/net/http/transport.go:573-585,607-610
+    /// in Go 1.26.8).
+    #[test]
+    fn a_callback_header_that_http_cannot_carry_is_tried_again_later() {
+        for name in ["x-tenant", "content-length"] {
+            let header = BTreeMap::from([(name.to_owned(), "secret\nvalue".to_owned())]);
+            let context = CompletionContext {
+                header: &header,
+                links: &[],
+                start_time: None,
+                close_time: None,
+            };
+            let content = NexusContentHeaders::new();
+            let refused =
+                nexus_completion_headers("http://h/c", "failed", "", "", &content, &context);
+            let Err(CompletionDeliveryOutcome::RetryableError { detail }) = refused else {
+                panic!("expected a retryable error, got {refused:?}")
+            };
+            assert!(detail.contains("invalid header field value"), "{detail}");
+            assert!(!detail.contains("secret"), "{detail}");
+        }
     }
 
     /// Drive `complete_operation` against a fixed response and return the outcome.

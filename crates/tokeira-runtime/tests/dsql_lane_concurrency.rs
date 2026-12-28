@@ -6,7 +6,7 @@
 //! more at once than the node holds connections, any of which a commit may use.
 //! Runs on an operator-owned ephemeral cluster; no connection occurs unless
 //! `TOKEIRA_DSQL_TEST_DATABASE_URL` is set. The test migrates the database and
-//! prepares eight homes, so it belongs on a database of its own
+//! acquires eight homes, so it belongs on a database of its own
 //! (`docs/testing/dsql-live-suites.md`).
 //!
 //! **The setup.** The runtime has one lane, so every run shares it, and its
@@ -418,10 +418,9 @@ async fn dsql_lane_concurrent_commits_stay_within_commit_permits() -> Result<()>
             ConnectionDirector::acquire(store.connection_director(), DbClass::Maintenance).await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, SHARD_COUNT)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
 

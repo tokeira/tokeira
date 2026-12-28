@@ -30,8 +30,8 @@ use tokeira_runtime::{
 use tokeira_storage::{
     ActivityDispatchIdentity, BacklogEntry, BacklogPersistError, CommitResult, DeleteRunRequest,
     DeleteRunResult, DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch,
-    DueTimer, InMemoryStore, PairCommitResult, PlacementPage, RecoveryCursor, RecoveryPage,
-    RequestRecord, RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, TransitionAuditRecord,
+    DueTimer, InMemoryStore, PairCommitResult, RecoveryCursor, RecoveryPage, RequestRecord,
+    RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, TransitionAuditRecord,
     WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition, WriteFence,
 };
 use tokeira_types::{
@@ -832,44 +832,8 @@ impl RunRepository for ExplorationRepo {
         Ok(result)
     }
 
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> anyhow::Result<()> {
-        self.inner.ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> anyhow::Result<tokeira_storage::outbound_upgrade::OutboundUpgradeStatus> {
-        self.inner.outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<tokeira_types::RunKey>,
-    ) -> anyhow::Result<Option<tokeira_kernel::WorkflowState>> {
-        self.inner.read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeProgress>,
-        next: tokeira_storage::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
-    }
-
     fn recovery_is_empty(&self) -> bool {
         self.inner.recovery_is_empty()
-    }
-
-    async fn prepare_placement_page(&self) -> Result<PlacementPage> {
-        self.inner.prepare_placement_page().await
     }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
@@ -903,6 +867,13 @@ impl RunRepository for ExplorationRepo {
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
         self.reading("load_run").await?;
         self.inner.load_run(run_key).await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
     }
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {

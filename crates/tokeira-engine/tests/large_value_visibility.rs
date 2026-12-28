@@ -268,7 +268,7 @@ mod live {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
+        store.migration_runner().apply(&pool, 1).await?;
         let visibility = DsqlVisibilityStore::new(store.connection_director_arc());
         Ok(Some((pool, store, visibility)))
     }

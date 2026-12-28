@@ -18,6 +18,10 @@
 //!   one place in the `LiveCount`, as a `LiveCharge` taken before the
 //!   connect and given back when it is dropped. No path releases a place by
 //!   hand, so none can release one twice or forget to.
+//! - **A process limit never ends a node's service.** However much everything
+//!   else in the process uses, the node keeps, and opens again, the connections
+//!   that it needs to go on (`process_limits`). It closes others only after a
+//!   limit has allowed fewer for `CLOSE_AFTER`.
 //! - **A connection counts as held only once it is open.** Class admission
 //!   admits one operation for each connection held. A place counts as being
 //!   opened from the change that takes it, through the wait for the ledger and
@@ -103,6 +107,12 @@ pub(crate) const WARMUP_TIMEOUT: StdDuration = StdDuration::from_secs(30);
 /// How long the refiller waits before looking again when it has nothing to
 /// do.
 pub(crate) const REFILLER_IDLE_INTERVAL: StdDuration = StdDuration::from_millis(100);
+/// How long the refiller waits after a connect that failed because the process
+/// has no free file. It fails before it reaches DSQL, so a node that has lost its
+/// last connections would otherwise try as often as the fleet's rate allows, each
+/// time with a write to the ledger and a warning. The files are counted again
+/// about once a second, and a pass of the scanner frees some as often.
+pub(crate) const NO_FREE_FILE_PAUSE: StdDuration = StdDuration::from_secs(1);
 /// The shortest wait before the refiller asks the ledger again after it
 /// booked nothing, so a wait the ledger rounds to nothing never spins.
 const LEAST_RETRY: StdDuration = StdDuration::from_millis(1);
@@ -170,6 +180,12 @@ struct Places {
 /// hold is the lower of its target, what its process allows, and its
 /// allocation, the share the fleet's ledger gives it.
 ///
+/// What the process allows is two numbers. The node opens connections up to
+/// its target, which follows the latest reading. It closes them only above what
+/// it keeps ([`ProcessLimits::keeps`]). While enough of the process's limits is
+/// free, one bad reading stops new connections and closes none, but for one whose
+/// turn to be replaced comes just then.
+///
 /// Class admission admits operations against the connections *held*: the live
 /// ones less those being opened.
 #[derive(Debug)]
@@ -180,6 +196,7 @@ pub(crate) struct LiveCount {
     /// minutes. Two atomic counts leave that gap however they are ordered.
     places: Mutex<Places>,
     target: AtomicUsize,
+    keeps: AtomicUsize,
     allocation: AtomicUsize,
     /// Notified whenever the connections held change, for class admission.
     held_changed: Notify,
@@ -193,6 +210,7 @@ impl LiveCount {
         Arc::new(Self {
             places: Mutex::default(),
             target: AtomicUsize::new(target),
+            keeps: AtomicUsize::new(target),
             allocation: AtomicUsize::new(usize::MAX),
             held_changed: Notify::new(),
         })
@@ -268,8 +286,13 @@ impl LiveCount {
         self.target.load(Ordering::Acquire)
     }
 
-    /// Set what the process allows, which the sizer recomputes on every view.
-    pub(crate) fn set_target(&self, target: usize) {
+    /// Set what the process allows, which the sizer recomputes on every view:
+    /// the connections up to which the node may open more, and those above which
+    /// it closes some.
+    pub(crate) fn set_target(&self, target: usize, keeps: usize) {
+        // What the node keeps first, so that a risen target never opens a
+        // connection that the scanner takes for one too many.
+        self.keeps.store(keeps, Ordering::Release);
         self.target.store(target, Ordering::Release);
     }
 
@@ -281,17 +304,18 @@ impl LiveCount {
         self.allocation.store(allocation, Ordering::Release);
     }
 
-    /// The most live connections the node may hold now.
+    /// The most live connections the node may open up to now.
     pub(crate) fn limit(&self) -> usize {
         self.target().min(self.allocation())
     }
 
-    /// Live connections above the most the node may hold, which the scanner
-    /// and the return path retire as they meet them. Positive only after the
-    /// ledger lowered the allocation, or the process its allowance, under
-    /// connections already live.
+    /// Live connections above the most the node keeps, which the scanner and
+    /// the return path retire as they meet them. Positive only after the ledger
+    /// lowered the allocation, or the process what it keeps, under connections
+    /// already live.
     pub(crate) fn excess(&self) -> usize {
-        self.count().saturating_sub(self.limit())
+        let keeps = self.keeps.load(Ordering::Acquire);
+        self.count().saturating_sub(keeps.min(self.allocation()))
     }
 
     /// A future that completes once the connections held change; enable it
@@ -803,6 +827,20 @@ impl Reservoir {
         limits: Arc<ProcessLimits>,
         warmup_deadline: WarmupDeadline,
     ) -> Result<Self> {
+        let never = std::future::pending();
+        Self::start_until(config, factory, ledger, limits, warmup_deadline, never).await
+    }
+
+    /// [`Self::start`], whose warmup also ends with `stop`. The caller then shuts
+    /// the reservoir down, which takes the node out of the ledger.
+    pub(crate) async fn start_until(
+        config: ReservoirConfig,
+        factory: Arc<dyn PhysicalConnectionFactory>,
+        ledger: Ledger,
+        limits: Arc<ProcessLimits>,
+        warmup_deadline: WarmupDeadline,
+        stop: impl Future<Output = ()>,
+    ) -> Result<Self> {
         config.validate()?;
         let view = ledger.view();
         let (allocation, burst, fleet_ceiling) = {
@@ -831,6 +869,7 @@ impl Reservoir {
                 Arc::clone(&shared),
                 ledger.clone(),
                 Arc::clone(&inflight),
+                Arc::clone(&limits),
             ),
             tokio::spawn(scan(
                 Arc::clone(&shared),
@@ -868,7 +907,12 @@ impl Reservoir {
         // Tokio's clock, so a test on a paused clock sees warmup end on time.
         let deadline = tokio::time::Instant::from_std(warmup_deadline.instant())
             .min(tokio::time::Instant::now() + WARMUP_TIMEOUT);
-        if let WarmupOutcome::TimedOut { held } = reservoir.warmup(deadline).await {
+        let warmed = tokio::select! {
+            biased;
+            () = stop => return Ok(reservoir),
+            warmed = reservoir.warmup(deadline) => warmed,
+        };
+        if let WarmupOutcome::TimedOut { held } = warmed {
             tracing::warn!(
                 held_connections = held,
                 starting_connections = MIN_TARGET,
@@ -1090,7 +1134,7 @@ impl Reservoir {
 
     /// A reservoir with an empty ready stack, no ledger, and no background
     /// task but its settler, for tests of checkout and the return path.
-    /// Connections reach it through [`Self::add_ready_for_tests`].
+    /// Tests inside this crate can supply connections with `add_ready_for_tests`.
     #[cfg(any(test, feature = "dsql-integration", feature = "test-support"))]
     pub fn idle_for_tests(config: ReservoirConfig) -> Self {
         let (settle_tx, settle_rx) = mpsc::unbounded_channel();
@@ -1391,6 +1435,10 @@ pub(crate) enum Connect {
     /// Anything else: a DNS lookup, a transport error, a timeout. It says
     /// nothing about the cluster's limits, so the ledger is not told.
     Failed,
+    /// Failed likewise, in a process that had no free file when it last counted
+    /// them. The next one would most likely fail at once too, so the refiller
+    /// waits before it.
+    NoFreeFile,
 }
 
 /// Keep the reservoir at the most it may hold, booking each connect from the
@@ -1400,6 +1448,7 @@ fn spawn_refiller(
     shared: Arc<Shared>,
     ledger: Ledger,
     inflight: Arc<Semaphore>,
+    limits: Arc<ProcessLimits>,
 ) -> JoinHandle<()> {
     let live = Arc::clone(&shared.live);
     let demand = Arc::clone(&shared.demand);
@@ -1411,8 +1460,12 @@ fn spawn_refiller(
         move |charge, refill_started| {
             let factory = Arc::clone(&factory);
             let shared = Arc::clone(&shared);
+            let limits = Arc::clone(&limits);
             async move {
-                let (outcome, entry) = connect(factory.as_ref(), &shared, charge).await;
+                let (mut outcome, entry) = connect(factory.as_ref(), &shared, charge).await;
+                if outcome == Connect::Failed && limits.no_free_file() {
+                    outcome = Connect::NoFreeFile;
+                }
                 record_refill(outcome, refill_started);
                 if let Some(entry) = entry
                     && let Err(entry) = shared.ready.push_bottom(entry)
@@ -1480,7 +1533,8 @@ async fn connect(
 /// fewer than its starting connections, one per class, and at `Refill`
 /// otherwise. When the ledger books nothing, it waits the time the ledger
 /// gives, holding nothing: during a pause that is the pause's end, the same
-/// for every node.
+/// for every node. After a connect that failed for want of a file, it waits
+/// [`NO_FREE_FILE_PAUSE`].
 pub(crate) async fn refill<C, F>(
     inflight: Arc<Semaphore>,
     live: Arc<LiveCount>,
@@ -1496,7 +1550,15 @@ pub(crate) async fn refill<C, F>(
         let Ok(inflight_permit) = Arc::clone(&inflight).acquire_owned().await else {
             return;
         };
-        while creating.try_join_next().is_some() {}
+        let mut no_free_file = false;
+        while let Some(ended) = creating.try_join_next() {
+            no_free_file |= matches!(ended, Ok(Connect::NoFreeFile));
+        }
+        if no_free_file {
+            tokio::time::sleep(NO_FREE_FILE_PAUSE).await;
+            // One pause for all the connects that failed together.
+            while creating.try_join_next().is_some() {}
+        }
         let callers_wait = demand.waiting() > 0;
         let Some(charge) = live.try_charge_for_refill(callers_wait) else {
             drop(inflight_permit);
@@ -1545,6 +1607,7 @@ pub(crate) async fn refill<C, F>(
                 attempt.await
             };
             report(admission, ended, &live).await;
+            ended
         });
     }
 }
@@ -1559,7 +1622,7 @@ async fn report(admission: super::ledger::Admission, ended: Connect, live: &Live
         }
         // A probe dropped unanswered frees the probe for the next node that
         // asks.
-        Connect::Failed => drop(admission),
+        Connect::Failed | Connect::NoFreeFile => drop(admission),
     }
 }
 
@@ -1937,9 +2000,9 @@ async fn settle(connection: &mut PgConnection) -> Result<(), sqlx::Error> {
 ///
 /// On every view, the sizer sets the most the node may hold: the live count
 /// takes the view's allocation and what the process allows (the scanner and
-/// the return path retire what a lowered limit leaves above it, and nothing
-/// in use is interrupted), and the in-flight permits follow the learned
-/// burst. Once every [`USE_REPORT_INTERVAL`]: the process's allowance is read
+/// the return path retire what is above the allocation or above what the node
+/// keeps, and nothing in use is interrupted), and the in-flight permits follow
+/// the learned burst. Once every [`USE_REPORT_INTERVAL`]: the process's allowance is read
 /// again, the node's use goes to its entry, and while callers wait with every
 /// place taken and the allocation is what holds the node below what its
 /// process allows, the node asks the ledger to grow it.
@@ -1978,7 +2041,7 @@ pub(crate) async fn follow(
                 permits = resize(&inflight, permits, permits_for(burst));
             }
             _ = report.tick() => {
-                let allowance = size(&live, &limits, shares.fair_share);
+                let keeps = size(&live, &limits, shares.fair_share);
                 let held = live.held();
                 let in_use = held.saturating_sub(ready());
                 let waiting = demand.waiting();
@@ -1992,7 +2055,10 @@ pub(crate) async fn follow(
                         recent.record(now, demand.take_peak(in_use));
                         recent.most(now)
                     }),
-                    most: u32::try_from(allowance.max).unwrap_or(u32::MAX),
+                    // What it keeps, not its latest reading: the ledger takes
+                    // an allocation above this number back at once, and the
+                    // node's connections with it.
+                    most: u32::try_from(keeps.max).unwrap_or(u32::MAX),
                 });
                 metrics::record_dsql_node_connections(metrics::DsqlNodeGauges {
                     endpoint: ledger.endpoint(),
@@ -2000,7 +2066,7 @@ pub(crate) async fn follow(
                     allocation: shares.allocation,
                     held,
                     in_use,
-                    limited_by: allowance
+                    limited_by: keeps
                         .limited_by
                         .map_or("none", |(kind, _)| kind.label()),
                 });
@@ -2013,16 +2079,19 @@ pub(crate) async fn follow(
     }
 }
 
-/// The sizer: set the live count's target to what the process allows now,
-/// and warn once when that holds the node below its fair share. Returns what
-/// the process allows.
+/// The sizer: set the live count's target to what the process allows now, and
+/// what it keeps to what the process has allowed of late. Warns once when that
+/// holds the node below its fair share, and when it takes connections away.
+/// Returns what the node keeps.
 fn size(live: &LiveCount, limits: &ProcessLimits, fair_share: u32) -> Allowance {
     let held = u64::try_from(live.held()).unwrap_or(u64::MAX);
-    let allowance = limits.max_connections(held);
-    live.set_target(to_usize(allowance.max));
-    limits.note_fair_share(allowance, u64::from(fair_share));
+    let latest = limits.max_connections(held);
+    let keeps = limits.keeps(latest);
+    live.set_target(to_usize(latest.max), to_usize(keeps.max));
+    limits.note_fair_share(keeps, u64::from(fair_share));
+    limits.note_closing(keeps, held);
     metrics::set_dsql_reservoir_target_connections(live.limit());
-    allowance
+    keeps
 }
 
 /// Resize `inflight` from `from` permits to `to`. A grown semaphore gains
@@ -2181,7 +2250,8 @@ mod tests {
     enum LiveEvent {
         Charge,
         DropOne(usize),
-        SetTarget(usize),
+        /// The target, and how many more the node keeps for a while.
+        SetTarget(usize, usize),
         SetAllocation(usize),
     }
 
@@ -2189,7 +2259,8 @@ mod tests {
         prop_oneof![
             4 => Just(LiveEvent::Charge),
             3 => any::<usize>().prop_map(LiveEvent::DropOne),
-            1 => (MIN_TARGET..=40usize).prop_map(LiveEvent::SetTarget),
+            1 => (0..=40usize, 0..=20usize)
+                .prop_map(|(target, more)| LiveEvent::SetTarget(target, more)),
             1 => (0..=50usize).prop_map(LiveEvent::SetAllocation),
         ]
     }
@@ -2198,12 +2269,13 @@ mod tests {
         // Feature: dsql-reservoir-redesign, Property 9: Live Connections Within the Target
         #[test]
         fn the_live_count_matches_the_charges_held_and_never_grows_past_the_target_or_allocation(
-            configured in MIN_TARGET..=40usize,
+            configured in 0..=40usize,
             events in prop::collection::vec(live_event(), 1..400),
         ) {
             let live = LiveCount::new(configured);
             let mut held = Vec::new();
             let mut target = configured;
+            let mut keeps = configured;
             let mut allocation = usize::MAX;
             for event in events {
                 let limit = target.min(allocation);
@@ -2222,9 +2294,10 @@ mod tests {
                         held.swap_remove(index % held.len());
                     }
                     LiveEvent::DropOne(_) => {}
-                    LiveEvent::SetTarget(new_target) => {
+                    LiveEvent::SetTarget(new_target, more) => {
                         target = new_target;
-                        live.set_target(target);
+                        keeps = target + more;
+                        live.set_target(target, keeps);
                     }
                     LiveEvent::SetAllocation(new_allocation) => {
                         allocation = new_allocation;
@@ -2232,7 +2305,9 @@ mod tests {
                     }
                 }
                 prop_assert_eq!(live.count(), held.len());
-                prop_assert_eq!(live.excess(), held.len().saturating_sub(target.min(allocation)));
+                // Nothing the node keeps is closed, though no more may open.
+                prop_assert_eq!(live.excess(), held.len().saturating_sub(keeps.min(allocation)));
+                prop_assert!(live.fill_level() <= target.min(allocation));
             }
             // Once every charge taken under an older limit is dropped, the
             // count never passes the current one.

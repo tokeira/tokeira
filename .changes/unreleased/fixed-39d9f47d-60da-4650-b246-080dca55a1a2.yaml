@@ -1,0 +1,5 @@
+kind: fixed
+body: A task whose fairness weight is not a number now reaches a worker even if its first delivery is lost. It used to be passed over for ever, and its workflow or activity stood still.
+time: 2026-12-26T15:59:58+00:00
+custom:
+    Slice: 39d9f47d-60da-4650-b246-080dca55a1a2

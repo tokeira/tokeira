@@ -1,0 +1,5 @@
+kind: fixed
+body: What another node starts in a namespace just after its deletion is now deleted too. It could stay in the store after the namespace had gone.
+time: 2026-12-26T17:57:30+00:00
+custom:
+    Slice: 57599e86-c83a-48ae-8a25-e88987ac3f31

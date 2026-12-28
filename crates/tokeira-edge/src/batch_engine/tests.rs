@@ -15,7 +15,7 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{
     BatchCursor, BatchOperationKey, BatchOperationRecord, BatchOperationRepository, InMemoryStore,
-    LeaseAfterWrite, LeaseClaim, NewBatchOperation, RecordWrite, StoredBatchRequest,
+    LeaseAfterWrite, LeaseClaim, NewBatchOperation, RecordWrite, StorageClosed, StoredBatchRequest,
     test_hooks::{StoreFault, repository::backend_fault},
 };
 use tokeira_types::{EventPrincipal, NamespaceId, ShardEpoch, ShardId};
@@ -216,11 +216,13 @@ async fn only_the_frontend_client_retries_an_internal_answer() {
 /// target, so one attempt goes on until one of them does, whatever the operation.
 #[tokio::test(start_paused = true)]
 async fn an_attempt_waits_for_an_owner_and_the_store_until_its_deadline() {
-    let away: [fn() -> EdgeError; 3] = [
+    let away: [fn() -> EdgeError; 5] = [
         || {
             let lost = backend_fault::<()>(StoreFault::TimeoutBeforeApply);
             lost.expect_err("a fault").into()
         },
+        || anyhow::Error::new(StorageClosed).into(),
+        || EdgeError::ServiceUnavailable(SHARD_UNAVAILABLE.to_owned()),
         || EdgeError::RemoteRouteUnsupported {
             target: "dead:7233".to_owned(),
         },

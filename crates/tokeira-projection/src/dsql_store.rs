@@ -87,12 +87,20 @@ mod passes_tests;
 mod bounded_apply_tests;
 
 #[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_rebuild_tests.rs"]
+mod rebuild_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
 #[path = "dsql_memo_read_pause.rs"]
 mod memo_read_pause;
 
 #[cfg(all(test, feature = "dsql-integration"))]
 #[path = "dsql_large_value_tests.rs"]
 mod large_value_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_read_conflict_tests.rs"]
+mod read_conflict_tests;
 
 #[cfg(all(test, feature = "dsql-integration"))]
 #[path = "dsql_transaction_start_tests.rs"]
@@ -111,16 +119,37 @@ mod memo_parts;
 
 #[path = "dsql_attributes.rs"]
 mod attributes;
+#[path = "dsql_rebuild.rs"]
+mod rebuild;
+#[path = "dsql_text_match.rs"]
+mod text_match;
+#[cfg(test)]
+#[path = "dsql_text_match_tests.rs"]
+mod text_match_tests;
+#[path = "dsql_unresolved.rs"]
+mod unresolved;
 #[path = "dsql_upgrade.rs"]
 mod upgrade;
-pub use upgrade::{ActivityTextSource, VisibilityUpgradePlan, VisibilityUpgradeRequired};
+#[path = "dsql_visibility_pass.rs"]
+mod visibility_pass;
+#[path = "dsql_visibility_pass_supervisor.rs"]
+mod visibility_pass_supervisor;
+pub use rebuild::VisibilityPass;
+pub use unresolved::{
+    RepairedRun, UnresolvedRun, VisibilityRepair, VisibilityRepairAction, VisibilityStatus,
+};
+pub use visibility_pass::{
+    ActivityTextSource, UndecodableActivity, VisibilityPassCounts, VisibilityPassOutcome,
+    VisibilityPassReport,
+};
+pub use visibility_pass_supervisor::supervise_visibility_pass;
 
 use attributes::{
     ATTR_CELL_TABLE, ApplyPlan, ApplyRows, ImageAttributes, ImageCell, TRANSACTION_ROW_BUDGET,
-    Version, cell_batches, count_below, delete_cells_below, delete_values_below, insert_cells,
-    insert_values,
+    Version, cell_batches, count_below, delete_cells_below, delete_unresolved, delete_values_below,
+    insert_cells, insert_values, retry_conflicts,
 };
-pub use attributes::{CopyPosition, CopyReport, LegacyCellKey};
+use text_match::{TextMatch, TextSwitch, WordTest};
 
 /// The visibility rows of a DSQL cluster, in one of two forms that differ only in the
 /// connections they ask for.
@@ -128,11 +157,14 @@ pub use attributes::{CopyPosition, CopyReport, LegacyCellKey};
 /// A client waits for what the *clients' store* does, so it reads in the `read` class and
 /// writes in `commit`: the lists and counts, the look-ups of search attributes, an
 /// activity's row, a deleted run's tombstone. No client waits for the *writer's store*,
-/// which the projectors and the repair scan hold, so everything it does takes
-/// `projection`. A caller chooses by the form it is given, never by an argument.
+/// which the projectors, the repair scan and the visibility pass hold, so everything it
+/// does takes `projection`. A caller chooses by the form it is given, never by an argument.
 #[derive(Clone, Debug)]
 pub struct DsqlVisibilityStore {
     director: Arc<DsqlConnectionDirector>,
+    /// Shared by both forms and every clone, so that one completed marker changes them all
+    /// over and is never read again.
+    text_switch: Arc<TextSwitch>,
     /// The class of what this form reads.
     reads: DbClass,
     /// The class of what this form writes.
@@ -182,11 +214,32 @@ async fn lock_stripe(
     Ok(stripes[usize::try_from(stripe_for(run_key))?].lock().await)
 }
 
+// Read the marker before opening the page snapshot so a finished pass
+// covers every row in it. Both reads borrow the same permit, and a conflict
+// anywhere starts a fresh page within the same budget.
+async fn read_with_text<T, M, Q>(
+    switch: &TextSwitch,
+    filter: &CompiledFilter,
+    marker: impl Fn() -> M,
+    query: impl Fn(TextMatch) -> Q,
+) -> Result<T>
+where
+    M: std::future::Future<Output = Result<bool>>,
+    Q: std::future::Future<Output = Result<T>>,
+{
+    retry_conflicts(Some(READ_ATTEMPTS), || async {
+        let text = switch.choose(filter, marker()).await?;
+        query(text).await
+    })
+    .await
+}
+
 impl DsqlVisibilityStore {
     /// The clients' store.
     pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
         Self {
             director,
+            text_switch: Arc::default(),
             reads: DbClass::Read,
             writes: DbClass::Commit,
             stripes: unlocked_stripes(),
@@ -200,6 +253,7 @@ impl DsqlVisibilityStore {
     pub fn writer(&self) -> Self {
         Self {
             director: Arc::clone(&self.director),
+            text_switch: Arc::clone(&self.text_switch),
             reads: DbClass::Projection,
             writes: DbClass::Projection,
             stripes: unlocked_stripes(),
@@ -212,9 +266,27 @@ impl DsqlVisibilityStore {
         self.director.acquire(self.reads).await
     }
 
+    /// The connection for all tries of one read with
+    /// `retry_conflicts(Some(READ_ATTEMPTS), …)`.
+    ///
+    /// DSQL refuses a session's first statement after a schema change, a plain
+    /// SELECT included. The same session has the new catalog at its next statement,
+    /// while another connection may not have met the change yet, so a read keeps its
+    /// connection. The lock never waits: the tries follow each other, and it only
+    /// lets each of them borrow the permit.
+    async fn reading_again(&self) -> Result<tokio::sync::Mutex<DsqlPermit>> {
+        Ok(tokio::sync::Mutex::new(self.reading().await?))
+    }
+
     /// A connection for something this form writes.
     async fn writing(&self) -> Result<DsqlPermit> {
         self.director.acquire(self.writes).await
+    }
+
+    /// The connection for all tries of one change that is safe to repeat, kept for
+    /// the reason that `reading_again` gives.
+    async fn writing_again(&self) -> Result<tokio::sync::Mutex<DsqlPermit>> {
+        Ok(tokio::sync::Mutex::new(self.writing().await?))
     }
 
     async fn image_definitions(
@@ -332,7 +404,7 @@ impl DsqlVisibilityStore {
         search_attrs: &[(AttrDescriptor, SearchAttrValue)],
         partition_id: u32,
     ) -> Result<ApplyOutcome> {
-        let memo = codec::encode(&row.memo)?;
+        let memo = codec::encode_memo(&row.memo)?;
         let image = ImageAttributes::build(search_attrs)?;
         let version = Version::of_row(row);
         let first = {
@@ -483,6 +555,7 @@ impl DsqlVisibilityStore {
                 value_parts::parts_of(memo.len()),
                 previous_parts,
             )?,
+            unresolved: below.unresolved,
         };
         if rows.plan() == ApplyPlan::Staged {
             tx.rollback().await?;
@@ -513,6 +586,9 @@ impl DsqlVisibilityStore {
         .await?;
         delete_cells_below(&mut tx, row.namespace_id, row.run_key, version).await?;
         delete_values_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        if below.unresolved > 0 {
+            delete_unresolved(&mut tx, row.namespace_id, row.run_key).await?;
+        }
         storage_metrics::record_dsql_statement_duration(
             "projection_apply",
             "upsert_search_attr",
@@ -583,6 +659,7 @@ impl DsqlVisibilityStore {
                 value_parts::parts_of(memo.len()),
                 previous_parts,
             )?,
+            unresolved: below.unresolved,
         };
         anyhow::ensure!(
             rows.flip_fits(),
@@ -606,6 +683,9 @@ impl DsqlVisibilityStore {
         .await?;
         if rows.flip_deletes_older_values() {
             delete_values_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        }
+        if below.unresolved > 0 {
+            delete_unresolved(&mut tx, row.namespace_id, row.run_key).await?;
         }
         for delta in deltas {
             upsert_rollup_row(&mut tx, &delta).await?;
@@ -633,7 +713,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::info_span!("dsql.visibility.upsert_execution", run_key = %row.run_key.0),
             async move {
-                let memo = codec::encode(&row.memo)?;
+                let memo = codec::encode_memo(&row.memo)?;
                 let mut permit = self.writing().await?;
                 // Preserve the one-statement whole-value write. The extra guard refuses to
                 // overwrite a split row here; that case must read its count and remove its
@@ -764,17 +844,30 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.list_executions"),
             async move {
-                let mut permit = self.reading().await?;
-                // A concurrent image flip can retire values or memo parts. Read
-                // the page, definitions and both kinds of data in one snapshot.
-                let mut tx = permit.begin_read_only().await?;
-                let (query, rows) = list_rows(&mut tx, namespace_id, filter, sort, page).await?;
-                #[cfg(all(test, feature = "dsql-integration"))]
-                memo_read_pause::reached(namespace_id).await;
-                let result =
-                    decode_list_page(&mut tx, rows, namespace_id, sort, query.limit).await?;
-                tx.commit().await?;
-                Ok(result)
+                let permit = &self.reading_again().await?;
+                read_with_text(
+                    &self.text_switch,
+                    filter,
+                    || async {
+                        Self::ordered_words_complete(permit.lock().await.connection()?).await
+                    },
+                    |text| async move {
+                        let mut permit = permit.lock().await;
+                        // A concurrent image flip can retire values or memo parts. Read
+                        // the page, definitions and both kinds of data in one snapshot.
+                        let mut tx = permit.begin_read_only().await?;
+                        let (query, rows) =
+                            list_rows(&mut tx, namespace_id, filter, text, sort, page).await?;
+                        #[cfg(all(test, feature = "dsql-integration"))]
+                        memo_read_pause::reached(namespace_id).await;
+                        let result =
+                            decode_list_page(&mut tx, rows, namespace_id, sort, query.limit)
+                                .await?;
+                        tx.commit().await?;
+                        Ok(result)
+                    },
+                )
+                .await
             },
         )
         .await
@@ -796,20 +889,45 @@ impl VisibilityStore for DsqlVisibilityStore {
                 let referenced_tables =
                     referenced_search_attr_index_tables(filter, group_attr_type)?;
                 let started = Instant::now();
-                let result = match group_by {
-                    Some(GroupByField::Custom {
-                        name,
-                        attr_id,
-                        attr_type,
-                    }) => {
-                        count_custom_group(self, namespace_id, filter, &name, attr_id, attr_type)
-                            .await
-                    }
-                    Some(GroupByField::System(field)) => {
-                        count_system_group(self, namespace_id, filter, field).await
-                    }
-                    None => count_without_group(self, namespace_id, filter).await,
-                };
+                let permit = &self.reading_again().await?;
+                let group_by = &group_by;
+                let result = read_with_text(
+                    &self.text_switch,
+                    filter,
+                    || async {
+                        Self::ordered_words_complete(permit.lock().await.connection()?).await
+                    },
+                    |text| async move {
+                        let mut permit = permit.lock().await;
+                        let connection = permit.connection()?;
+                        match group_by {
+                            Some(GroupByField::Custom {
+                                name,
+                                attr_id,
+                                attr_type,
+                            }) => {
+                                count_custom_group(
+                                    connection,
+                                    namespace_id,
+                                    filter,
+                                    text,
+                                    name,
+                                    *attr_id,
+                                    *attr_type,
+                                )
+                                .await
+                            }
+                            Some(GroupByField::System(field)) => {
+                                count_system_group(connection, namespace_id, filter, text, *field)
+                                    .await
+                            }
+                            None => {
+                                count_without_group(connection, namespace_id, filter, text).await
+                            }
+                        }
+                    },
+                )
+                .await;
                 let duration = started.elapsed();
                 projection_metrics::record_visibility_query_duration("count", duration);
                 for table in referenced_tables {
@@ -830,13 +948,17 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.count_from_rollup"),
             async move {
-                let mut permit = self.reading().await?;
-                let rows = sqlx::query(ROLLUP_SQL)
-                    .bind(namespace_id.0)
-                    .bind(i64::from(archetype_id.0))
-                    .bind(dimension.to_db_smallint())
-                    .fetch_all(permit.connection()?)
-                    .await?;
+                let permit = self.reading_again().await?;
+                let rows = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    Ok(sqlx::query(ROLLUP_SQL)
+                        .bind(namespace_id.0)
+                        .bind(i64::from(archetype_id.0))
+                        .bind(dimension.to_db_smallint())
+                        .fetch_all(permit.connection()?)
+                        .await?)
+                })
+                .await?;
                 rows_to_count_result(rows, dimension == RollupDimension::ExecutionStatus)
             },
         )
@@ -857,17 +979,21 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.resolve_attr"),
             async move {
-                let mut permit = self.reading().await?;
-                let row = sqlx::query(
-                    r#"
+                let permit = self.reading_again().await?;
+                let row = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    Ok(sqlx::query(
+                        r#"
                 SELECT attr_id, attr_type
                 FROM sa_registry
                 WHERE namespace_id = $1 AND attr_name = $2
                 "#,
-                )
-                .bind(namespace_id.0)
-                .bind(name)
-                .fetch_optional(permit.connection()?)
+                    )
+                    .bind(namespace_id.0)
+                    .bind(name)
+                    .fetch_optional(permit.connection()?)
+                    .await?)
+                })
                 .await?;
                 row.map(row_to_attr_descriptor).transpose()
             },
@@ -886,57 +1012,63 @@ impl VisibilityStore for DsqlVisibilityStore {
             async move {
                 let attr_id = deterministic_attr_id(namespace_id, &name);
                 let attr_id_i64 = i64_from_u64(attr_id.0, "search attribute id")?;
-                let mut permit = self.writing().await?;
-                let insert = sqlx::query(
-                    r#"
+                let permit = self.writing_again().await?;
+                // Safe to repeat: a name that is already there stays as it is.
+                retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    let insert = sqlx::query(
+                        r#"
                 INSERT INTO sa_registry (attr_id, namespace_id, attr_name, attr_type)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (namespace_id, attr_name) DO NOTHING
                 RETURNING attr_id
                 "#,
-                )
-                .bind(attr_id_i64)
-                .bind(namespace_id.0)
-                .bind(&name)
-                .bind(attr_type.to_db_smallint())
-                .fetch_optional(permit.connection()?)
-                .await;
+                    )
+                    .bind(attr_id_i64)
+                    .bind(namespace_id.0)
+                    .bind(&name)
+                    .bind(attr_type.to_db_smallint())
+                    .fetch_optional(permit.connection()?)
+                    .await;
 
-                match insert {
-                    Ok(Some(row)) => return attr_id_from_i64(row.try_get("attr_id")?),
-                    Ok(None) => {}
-                    Err(sqlx::Error::Database(error))
-                        if error.constraint() == Some("sa_registry_pkey") =>
-                    {
-                        bail!(
-                            "search attribute id hash collision for namespace {} attribute {name}",
-                            namespace_id.0
-                        );
+                    match insert {
+                        Ok(Some(row)) => return attr_id_from_i64(row.try_get("attr_id")?),
+                        Ok(None) => {}
+                        Err(sqlx::Error::Database(error))
+                            if error.constraint() == Some("sa_registry_pkey") =>
+                        {
+                            bail!(
+                                "search attribute id hash collision for namespace {} attribute \
+                                 {name}",
+                                namespace_id.0
+                            );
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
-                }
 
-                let row = sqlx::query(
-                    r#"
+                    let row = sqlx::query(
+                        r#"
                 SELECT attr_id, attr_type
                 FROM sa_registry
                 WHERE namespace_id = $1 AND attr_name = $2
                 "#,
-                )
-                .bind(namespace_id.0)
-                .bind(&name)
-                .fetch_one(permit.connection()?)
-                .await?;
-                let existing_type: i16 = row.try_get("attr_type")?;
-                let existing_type = SearchAttrType::try_from(existing_type)?;
-                if existing_type != attr_type {
-                    bail!(
-                        "search attribute {name} already registered as {:?}, not {:?}",
-                        existing_type,
-                        attr_type
-                    );
-                }
-                attr_id_from_i64(row.try_get("attr_id")?)
+                    )
+                    .bind(namespace_id.0)
+                    .bind(&name)
+                    .fetch_one(permit.connection()?)
+                    .await?;
+                    let existing_type: i16 = row.try_get("attr_type")?;
+                    let existing_type = SearchAttrType::try_from(existing_type)?;
+                    if existing_type != attr_type {
+                        bail!(
+                            "search attribute {name} already registered as {:?}, not {:?}",
+                            existing_type,
+                            attr_type
+                        );
+                    }
+                    attr_id_from_i64(row.try_get("attr_id")?)
+                })
+                .await
             },
         )
         .await
@@ -947,11 +1079,15 @@ impl VisibilityStore for DsqlVisibilityStore {
         namespace_id: NamespaceId,
     ) -> Result<Vec<(String, SearchAttrType)>> {
         in_operation(tracing::debug_span!("dsql.visibility.registered_attrs"), async move {
-            let mut permit = self.reading().await?;
-            let rows = sqlx::query("SELECT attr_name, attr_type FROM sa_registry WHERE namespace_id = $1 ORDER BY attr_name")
-                .bind(namespace_id.0)
-                .fetch_all(permit.connection()?)
-                .await?;
+            let permit = self.reading_again().await?;
+            let rows = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                let mut permit = permit.lock().await;
+                Ok(sqlx::query("SELECT attr_name, attr_type FROM sa_registry WHERE namespace_id = $1 ORDER BY attr_name")
+                    .bind(namespace_id.0)
+                    .fetch_all(permit.connection()?)
+                    .await?)
+            })
+            .await?;
             rows.into_iter().map(|row| {
                 let ty: i16 = row.try_get("attr_type")?;
                 Ok((row.try_get("attr_name")?, SearchAttrType::try_from(ty)?))
@@ -963,18 +1099,23 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.unregister_attrs"),
             async move {
-                let mut permit = self.writing().await?;
-                // One statement makes a multi-name removal atomic. The unique
-                // (namespace_id, attr_name) index bounds the keys by the request.
+                let permit = self.writing_again().await?;
+                // One statement makes a multi-name removal atomic, and safe to
+                // repeat. The unique (namespace_id, attr_name) index bounds the
+                // keys by the request.
                 // Keep the typed cells and values so a re-registration can recover them.
-                sqlx::query(
-                    "DELETE FROM sa_registry WHERE namespace_id = $1 AND attr_name = ANY($2)",
-                )
-                .bind(namespace_id.0)
-                .bind(names)
-                .execute(permit.connection()?)
-                .await?;
-                Ok(())
+                retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    sqlx::query(
+                        "DELETE FROM sa_registry WHERE namespace_id = $1 AND attr_name = ANY($2)",
+                    )
+                    .bind(namespace_id.0)
+                    .bind(names)
+                    .execute(permit.connection()?)
+                    .await?;
+                    Ok(())
+                })
+                .await
             },
         )
         .await
@@ -985,14 +1126,21 @@ impl VisibilityStore for DsqlVisibilityStore {
     // This is a trait-level limitation — the warn! log is the best we can do.
     async fn get_row(&self, run_key: RunKey) -> Option<ExecutionRow> {
         in_operation(tracing::debug_span!("dsql.visibility.get_row"), async move {
-            match self.reading().await {
-                Ok(mut permit) => match get_execution_row(&mut permit, run_key).await {
-                    Ok(row) => row,
-                    Err(error) => {
-                        warn!(%error, run_key = %run_key.0, "failed to read DSQL visibility row");
-                        None
+            match self.reading_again().await {
+                Ok(permit) => {
+                    let row = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                        let mut permit = permit.lock().await;
+                        get_execution_row(&mut permit, run_key).await
+                    })
+                    .await;
+                    match row {
+                        Ok(row) => row,
+                        Err(error) => {
+                            warn!(%error, run_key = %run_key.0, "failed to read DSQL visibility row");
+                            None
+                        }
                     }
-                },
+                }
                 Err(error) => {
                     warn!(%error, run_key = %run_key.0, "failed to get a DSQL connection to read a visibility row");
                     None
@@ -1102,10 +1250,11 @@ async fn list_rows(
     connection: &mut PgConnection,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    text: TextMatch,
     sort: SortOrder,
     page: &PageBounds,
 ) -> Result<(ListQuery, Vec<PgRow>)> {
-    let query = list_query(filter, sort, page)?;
+    let query = list_query(filter, text, sort, page)?;
     let referenced_tables = referenced_search_attr_index_tables(filter, None)?;
     let started = Instant::now();
     let rows = fetch_list_rows(
@@ -1124,8 +1273,13 @@ async fn list_rows(
     Ok((query, rows))
 }
 
-fn list_query(filter: &CompiledFilter, sort: SortOrder, page: &PageBounds) -> Result<ListQuery> {
-    let (filter_sql, mut values, next_param) = compile_filter(filter, 2)?;
+fn list_query(
+    filter: &CompiledFilter,
+    text: TextMatch,
+    sort: SortOrder,
+    page: &PageBounds,
+) -> Result<ListQuery> {
+    let (filter_sql, mut values, next_param) = compile_filter(filter, text, 2)?;
     let (cursor_sql, cursor_values, next_param) =
         cursor_predicate(sort, page.after.as_ref(), next_param)?;
     values.extend(cursor_values);
@@ -1540,13 +1694,14 @@ impl SqlCompiler {
 
 fn compile_filter(
     filter: &CompiledFilter,
+    text: TextMatch,
     param_offset: usize,
 ) -> Result<(String, Vec<SqlValue>, usize)> {
     let Some(expr) = &filter.expr else {
         return Ok((String::new(), Vec::new(), param_offset));
     };
     let mut compiler = SqlCompiler::new(param_offset);
-    let sql = compile_expr(expr, &mut compiler)?;
+    let sql = compile_polar(expr, false, text, &mut compiler)?;
     Ok((format!("AND {sql}"), compiler.values, compiler.next_param))
 }
 
@@ -1588,10 +1743,6 @@ fn collect_referenced_tables(expr: &FilterExpr, tables: &mut BTreeSet<&'static s
     Ok(())
 }
 
-fn compile_expr(expr: &FilterExpr, compiler: &mut SqlCompiler) -> Result<String> {
-    compile_polar(expr, false, compiler)
-}
-
 /// Compile `expr`, or its negation when `negated`, with SQL's three-valued meaning.
 ///
 /// `1.32.0`'s SQL store keeps each search attribute in a column, so a run with no
@@ -1608,23 +1759,28 @@ fn compile_expr(expr: &FilterExpr, compiler: &mut SqlCompiler) -> Result<String>
 /// requires the field to be present. System columns are real nullable columns, where
 /// the inverted comparison is already unknown on `NULL`. `IS NULL` is never unknown,
 /// so its negation is plain `IS NOT NULL`/`EXISTS`.
-fn compile_polar(expr: &FilterExpr, negated: bool, compiler: &mut SqlCompiler) -> Result<String> {
+fn compile_polar(
+    expr: &FilterExpr,
+    negated: bool,
+    text: TextMatch,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
     match expr {
         FilterExpr::And(lhs, rhs) | FilterExpr::Or(lhs, rhs) => {
             let conjunction = matches!(expr, FilterExpr::And(..)) != negated;
             Ok(format!(
                 "({} {} {})",
-                compile_polar(lhs, negated, compiler)?,
+                compile_polar(lhs, negated, text, compiler)?,
                 if conjunction { "AND" } else { "OR" },
-                compile_polar(rhs, negated, compiler)?
+                compile_polar(rhs, negated, text, compiler)?
             ))
         }
-        FilterExpr::Not(expr) => compile_polar(expr, !negated, compiler),
+        FilterExpr::Not(expr) => compile_polar(expr, !negated, text, compiler),
         FilterExpr::IsNull { field } if negated => compile_presence(field, compiler),
         FilterExpr::IsNull { field } => compile_is_null(field, compiler),
         FilterExpr::Compare { field, op, value } => {
             let op = if negated { negate_compare_op(*op) } else { *op };
-            compile_compare(field, op, value, compiler)
+            compile_compare(field, op, value, text, compiler)
         }
         FilterExpr::In { field, values } => compile_in(field, values, negated, compiler),
         FilterExpr::Between { field, low, high } => {
@@ -1711,6 +1867,7 @@ fn compile_compare(
     field: &FieldRef,
     op: CompareOp,
     value: &FilterValue,
+    text: TextMatch,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
     match field {
@@ -1724,7 +1881,7 @@ fn compile_compare(
         }
         FieldRef::Custom {
             attr_id, attr_type, ..
-        } => compile_custom_compare(*attr_id, *attr_type, op, value, compiler),
+        } => compile_custom_compare(*attr_id, *attr_type, op, value, text, compiler),
     }
 }
 
@@ -1733,6 +1890,7 @@ fn compile_custom_compare(
     attr_type: SearchAttrType,
     op: CompareOp,
     value: &FilterValue,
+    text: TextMatch,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
     if matches!(
@@ -1743,6 +1901,10 @@ fn compile_custom_compare(
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
     ) {
         bail!("{attr_type:?} does not support ordered comparison operators");
+    }
+    if attr_type == SearchAttrType::Text && text == TextMatch::OneWord {
+        let test = WordTest::new(op, &expect_string_filter(value, attr_type)?);
+        return compile_word_test(attr_id, test, compiler);
     }
     if attr_type == SearchAttrType::Text {
         // Require the ordered cell even for inequality. Negating ANY inside
@@ -1772,6 +1934,40 @@ fn compile_custom_compare(
         );
     }
     compile_scalar_custom_compare(attr_id, attr_type, op, value, compiler)
+}
+
+/// Each form is two-valued, as 0.9.1's are, so pushing `NOT` down to the operator gives
+/// what its `NOT (...)` around the comparison gives. No scope excludes the ordered
+/// words: they start with a slash, and a word has only letters and digits.
+fn compile_word_test(
+    attr_id: AttrId,
+    test: WordTest,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    match test {
+        WordTest::Never => Ok("FALSE".to_owned()),
+        WordTest::Always => Ok("TRUE".to_owned()),
+        WordTest::Has(word) => compile_multi_value_compare(
+            SearchAttrType::Text,
+            attr_id,
+            CompareOp::Eq,
+            SqlValue::Text(word),
+            compiler,
+        ),
+        // Not `compile_multi_value_none`, which is unknown on a run without the
+        // attribute. 0.9.1 returns that run.
+        WordTest::Lacks(word) => {
+            let attr = compiler.push(SqlValue::Int(i64_from_u64(
+                attr_id.0,
+                "search attribute id",
+            )?));
+            let word = compiler.push(SqlValue::Text(word));
+            let type_id = SearchAttrType::Text.to_db_smallint();
+            Ok(format!(
+                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id} AND idx.text_token = {word})"
+            ))
+        }
+    }
 }
 
 fn compile_multi_value_compare(
@@ -2325,8 +2521,8 @@ fn bind_sql_values<'q>(
     query
 }
 
-fn count_sql(filter: &CompiledFilter) -> Result<(String, Vec<SqlValue>)> {
-    let (filter_sql, values, _next_param) = compile_filter(filter, 2)?;
+fn count_sql(filter: &CompiledFilter, text: TextMatch) -> Result<(String, Vec<SqlValue>)> {
+    let (filter_sql, values, _next_param) = compile_filter(filter, text, 2)?;
     let archetype_sql = archetype_clause(filter);
     let sql = format!(
         r#"
@@ -2341,19 +2537,25 @@ fn count_sql(filter: &CompiledFilter) -> Result<(String, Vec<SqlValue>)> {
     Ok((sql, values))
 }
 
+/// How often a read that a client's call begins with is tried before its
+/// serialization conflict reaches the client, as storage's own reads are. A
+/// change of the registered attributes is tried as often.
+const READ_ATTEMPTS: u32 = 5;
+
 async fn count_without_group(
-    store: &DsqlVisibilityStore,
+    connection: &mut PgConnection,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    text: TextMatch,
 ) -> Result<CountResult> {
-    let (sql, values) = count_sql(filter)?;
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    let mut permit = store.reading().await?;
-    let row = query.fetch_one(permit.connection()?).await?;
+    let (sql, values) = count_sql(filter, text)?;
+
+    // SQL safety: the compiler supplies every identifier. Request values only
+    // reach the statement through bound parameters.
+    let query = sqlx::query(AssertSqlSafe(sql.as_str())).bind(namespace_id.0);
+    let query = bind_sql_values(query, &values);
+    let row = query.fetch_one(connection).await?;
+
     Ok(CountResult {
         total_count: row.try_get("total_count")?,
         groups: Vec::new(),
@@ -2394,15 +2596,15 @@ fn default_status_sql() -> String {
 }
 
 async fn count_system_group(
-    store: &DsqlVisibilityStore,
+    connection: &mut PgConnection,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    text: TextMatch,
     field: SystemField,
 ) -> Result<CountResult> {
     if field == SystemField::ExecutionStatus
         && let Some(division) = filter.default_division_id()
     {
-        let mut permit = store.reading().await?;
         // SQL safety: the statement contains only fixed identifiers and type
         // constants. Both namespace and registry ids are bound.
         let rows = sqlx::query(AssertSqlSafe(default_status_sql()))
@@ -2410,11 +2612,11 @@ async fn count_system_group(
             .bind(i64::from(ArchetypeId::WORKFLOW.0))
             .bind(RollupDimension::ExecutionStatus.to_db_smallint())
             .bind(i64_from_u64(division.0, "division attribute id")?)
-            .fetch_all(permit.connection()?)
+            .fetch_all(connection)
             .await?;
         return rows_to_count_result(rows, true);
     }
-    let (filter_sql, values, _next_param) = compile_filter(filter, 2)?;
+    let (filter_sql, values, _next_param) = compile_filter(filter, text, 2)?;
     let archetype_sql = archetype_clause(filter);
     let group_column = system_column(field);
     let sql = format!(
@@ -2428,13 +2630,12 @@ async fn count_system_group(
         GROUP BY {group_column}
         "#
     );
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    let mut permit = store.reading().await?;
-    let rows = query.fetch_all(permit.connection()?).await?;
+
+    // SQL safety: the compiler supplies every identifier. Request values only
+    // reach the statement through bound parameters.
+    let query = sqlx::query(AssertSqlSafe(sql.as_str())).bind(namespace_id.0);
+    let query = bind_sql_values(query, &values);
+    let rows = query.fetch_all(connection).await?;
     let mut groups = Vec::new();
     for row in rows {
         let count = row.try_get("group_count")?;
@@ -2448,21 +2649,21 @@ async fn count_system_group(
 }
 
 async fn count_custom_group(
-    store: &DsqlVisibilityStore,
+    connection: &mut PgConnection,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    text: TextMatch,
     name: &str,
     attr_id: AttrId,
     attr_type: SearchAttrType,
 ) -> Result<CountResult> {
-    let (sql, values) = custom_group_sql(filter, attr_id, attr_type)?;
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    let mut permit = store.reading().await?;
-    let rows = query.fetch_all(permit.connection()?).await?;
+    let (sql, values) = custom_group_sql(filter, text, attr_id, attr_type)?;
+
+    // SQL safety: the compiler supplies every identifier. Request values only
+    // reach the statement through bound parameters.
+    let query = sqlx::query(AssertSqlSafe(sql.as_str())).bind(namespace_id.0);
+    let query = bind_sql_values(query, &values);
+    let rows = query.fetch_all(connection).await?;
     let mut groups = Vec::with_capacity(rows.len());
     for row in rows {
         let count = row.try_get("group_count")?;
@@ -2475,6 +2676,7 @@ async fn count_custom_group(
 /// cell at the row's version.
 fn custom_group_sql(
     filter: &CompiledFilter,
+    text: TextMatch,
     attr_id: AttrId,
     attr_type: SearchAttrType,
 ) -> Result<(String, Vec<SqlValue>)> {
@@ -2489,7 +2691,7 @@ fn custom_group_sql(
     // Keep NULL distinct from '' until CountResult::grouped_attributes formats
     // the buckets (common/persistence/sql/sqlplugin/visibility.go:217-223 @ v1.32.0).
     let type_id = attr_type.to_db_smallint();
-    let (filter_sql, mut values, next_param) = compile_filter(filter, 2)?;
+    let (filter_sql, mut values, next_param) = compile_filter(filter, text, 2)?;
     let archetype_sql = archetype_clause(filter);
     let attr_placeholder = format!("${next_param}");
     values.push(SqlValue::Int(i64_from_u64(
@@ -2772,7 +2974,7 @@ fn attr_id_from_i64(value: i64) -> Result<AttrId> {
 }
 
 fn decode_optional_memo(data: Option<Vec<u8>>) -> Result<Option<Memo>> {
-    data.map(|bytes| codec::decode::<Memo>(&bytes)).transpose()
+    data.map(|bytes| codec::decode_memo(&bytes)).transpose()
 }
 
 #[cfg(test)]
@@ -2900,7 +3102,7 @@ mod tests {
                     .await
                     .unwrap()
                     .filter;
-            let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+            let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
             assert!(!sql.contains('\0'));
             let text_binds = values
                 .iter()
@@ -2946,7 +3148,7 @@ mod tests {
             .unwrap();
             let mut filter = compiled.filter;
             filter.archetype = Some(activity);
-            let (sql, _) = count_sql(&filter).unwrap();
+            let (sql, _) = count_sql(&filter, TextMatch::Ordered).unwrap();
             let Some(GroupByField::System(group)) = compiled.group_by else {
                 panic!("missing division")
             };
@@ -2981,8 +3183,8 @@ mod tests {
             limit: 20,
             after: None,
         };
-        let list = list_query(&filter, SortOrder::Workflow, &page).unwrap();
-        let count = count_sql(&filter).unwrap();
+        let list = list_query(&filter, TextMatch::Ordered, SortOrder::Workflow, &page).unwrap();
+        let count = count_sql(&filter, TextMatch::Ordered).unwrap();
         assert!(
             list.sql
                 .contains("ORDER BY close_time DESC NULLS FIRST, start_time DESC, run_id ASC")
@@ -3008,6 +3210,7 @@ mod tests {
         }
         let (sql, _) = custom_group_sql(
             &CompiledFilter::default(),
+            TextMatch::Ordered,
             division,
             SearchAttrType::Keyword,
         )
@@ -3281,7 +3484,7 @@ mod tests {
             }),
         };
 
-        let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+        let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
 
         // A run with no cells sums to NULL, so `!=` is unknown on it, as SQL's `NOT`
         // over a NULL column is.
@@ -3378,7 +3581,7 @@ mod tests {
                 archetype: None,
                 expr: Some(expr.clone()),
             };
-            let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+            let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
             assert!(!sql.contains("NOT ("), "{expr:?}: {sql}");
             assert!(!sql.contains("NOT EXISTS"), "{expr:?}: {sql}");
             assert!(requires_presence(&sql), "{expr:?}: {sql}");
@@ -3431,7 +3634,10 @@ mod tests {
                 archetype: None,
                 expr: Some(expr),
             };
-            assert_eq!(compile_filter(&filter, 2).unwrap().0, expected);
+            assert_eq!(
+                compile_filter(&filter, TextMatch::Ordered, 2).unwrap().0,
+                expected
+            );
         }
     }
 
@@ -3450,7 +3656,7 @@ mod tests {
                 Box::new(not(FilterExpr::Or(Box::new(eq("b")), Box::new(eq("c"))))),
             ))),
         };
-        let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+        let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
         // NOT (a AND NOT (b OR c)) = (NOT a) OR (b OR c).
         assert!(!sql.contains("NOT ("), "{sql}");
         assert_eq!(sql.matches(" OR ").count(), 2, "{sql}");
@@ -3463,12 +3669,17 @@ mod tests {
                 field: keyword.clone(),
             }))),
         };
-        assert!(compile_filter(&filter, 2).unwrap().0.contains("NOT EXISTS"));
+        assert!(
+            compile_filter(&filter, TextMatch::Ordered, 2)
+                .unwrap()
+                .0
+                .contains("NOT EXISTS")
+        );
         let filter = CompiledFilter {
             archetype: None,
             expr: Some(not(FilterExpr::IsNull { field: keyword })),
         };
-        let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+        let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
         assert!(sql.starts_with("AND EXISTS ("), "{sql}");
     }
 
@@ -3493,7 +3704,7 @@ mod tests {
         #[test]
         fn prop_three_valued_negation_compiles_without_two_valued_not(expr in arb_negatable()) {
             let filter = CompiledFilter { archetype: None, expr: Some(expr.clone()) };
-            let (sql, values, next_param) = compile_filter(&filter, 2).unwrap();
+            let (sql, values, next_param) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
             prop_assert!(!sql.contains("NOT ("), "{expr:?}: {sql}");
             prop_assert!(!sql.contains("NOT EXISTS"), "{expr:?}: {sql}");
             prop_assert_eq!(next_param, values.len() + 2);
@@ -3524,7 +3735,7 @@ mod tests {
             }),
         };
 
-        let (sql, values, _) = compile_filter(&single, 2).unwrap();
+        let (sql, values, _) = compile_filter(&single, TextMatch::Ordered, 2).unwrap();
         assert!(sql.contains("execution_visibility_attr_cell"));
         assert!(sql.contains("text_token"));
         assert_eq!(
@@ -3534,7 +3745,7 @@ mod tests {
                 SqlValue::Strings(vec!["%/68656c6c6f/%".to_owned()])
             ]
         );
-        let (sql, values, _) = compile_filter(&multi, 2).unwrap();
+        let (sql, values, _) = compile_filter(&multi, TextMatch::Ordered, 2).unwrap();
         assert!(sql.contains("text_token LIKE ANY($3::text[])) = TRUE"));
         assert_eq!(values[0], SqlValue::Int(9));
         let SqlValue::Strings(tokens) = &values[1] else {
@@ -3556,6 +3767,7 @@ mod tests {
                     expr: Some(expr),
                     archetype: None,
                 },
+                TextMatch::Ordered,
                 2,
             )
             .unwrap();
@@ -3634,7 +3846,7 @@ mod tests {
                     .filter;
             let count = store.count_executions(ns, &filter, None).await.unwrap();
             assert_eq!(count.total_count, 1);
-            let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+            let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
             assert!(sql.contains("ANY("));
             assert!(values.len() <= 2);
             // Only exercise sqlx's argument encoding here. The filter is a
@@ -3674,6 +3886,7 @@ mod tests {
                         archetype: None,
                         expr: Some(expr),
                     },
+                    TextMatch::Ordered,
                     2,
                 )
                 .unwrap();
@@ -3699,7 +3912,7 @@ mod tests {
             }),
         };
 
-        let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+        let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
 
         assert!(sql.contains("execution_visibility_attr_cell"));
         assert!(sql.contains("text_token"));
@@ -3771,7 +3984,7 @@ mod tests {
                 archetype: None,
                 expr: Some(expr.clone()),
             };
-            let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+            let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
             assert!(
                 sql.contains("execution_visibility_attr_cell"),
                 "{expr:?}: {sql}"
@@ -3791,6 +4004,7 @@ mod tests {
         }
         let (sql, _) = custom_group_sql(
             &CompiledFilter::default(),
+            TextMatch::Ordered,
             AttrId(7),
             SearchAttrType::Keyword,
         )
@@ -3883,7 +4097,7 @@ mod tests {
                 archetype: None,
                 expr: Some(if negate { FilterExpr::Not(Box::new(expr)) } else { expr }),
             };
-            let (sql, values, next_param) = compile_filter(&filter, offset).unwrap();
+            let (sql, values, next_param) = compile_filter(&filter, TextMatch::Ordered, offset).unwrap();
             for text in request_text {
                 prop_assert!(!sql.contains(&text), "request text leaked into SQL: {:?}", sql);
             }
@@ -4004,7 +4218,10 @@ mod tests {
                 ..DsqlPoolConfig::default()
             };
             let store = DsqlStore::from_database_url_for_tests(url.clone(), config).await?;
-            store.migration_runner().apply(&pool).await?;
+            store
+                .migration_runner()
+                .apply(&pool, DsqlPoolConfig::default().shard_count)
+                .await?;
             Ok::<_, anyhow::Error>((pool, store))
         })?;
         // Every pair of stored and incoming versions, each an (authority epoch,
@@ -4081,7 +4298,10 @@ mod tests {
             ..DsqlPoolConfig::default()
         };
         let store = DsqlStore::from_database_url_for_tests(url, config).await?;
-        store.migration_runner().apply(&pool).await?;
+        store
+            .migration_runner()
+            .apply(&pool, DsqlPoolConfig::default().shard_count)
+            .await?;
         pool.close().await;
         let visibility = DsqlVisibilityStore::new(store.connection_director_arc());
         Ok(Some((store, visibility)))

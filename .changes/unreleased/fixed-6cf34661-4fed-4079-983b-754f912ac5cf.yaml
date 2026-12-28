@@ -1,0 +1,5 @@
+kind: fixed
+body: A receiver of completion callbacks that doesn't answer no longer delays a server's start, the timeouts of other standalone activities, or calls that close or delete one.
+time: 2026-12-26T13:54:46+00:00
+custom:
+    Slice: 6cf34661-4fed-4079-983b-754f912ac5cf

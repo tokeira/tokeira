@@ -422,6 +422,7 @@ async fn a_refused_start_does_not_extend_a_poll_without_a_caller_deadline() {
             wait,
             None,
             &|| std::time::Duration::from_secs(3600),
+            std::future::pending(),
         )
         .await
         .unwrap();
@@ -912,10 +913,6 @@ async fn lost_inline_reply_reloads_started_and_times_out_before_poll_delivery() 
     stop(&runtime).await;
     let restored =
         Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap());
-    tokeira_storage::prepare_execution_placement(restored.as_ref())
-        .await
-        .unwrap();
-    restored.ensure_outbound_prepared().await.unwrap();
     let reloaded = TokeiraRuntime::new(
         restored.clone(),
         1,
@@ -1275,8 +1272,6 @@ proptest::proptest! {
                 stop(&runtime).await;
                 if reload {
                     let restored = Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap());
-                    tokeira_storage::prepare_execution_placement(restored.as_ref()).await.unwrap();
-                    restored.ensure_outbound_prepared().await.unwrap();
                     let next = TokeiraRuntime::new(restored.clone(), 1, LaneConfig::default(), TimerScannerConfig::default(), WorkflowTimeoutScannerConfig::default());
                     next.ready().await.unwrap();
                     no_delivery(&restored, &next, &queue, &inline).await;

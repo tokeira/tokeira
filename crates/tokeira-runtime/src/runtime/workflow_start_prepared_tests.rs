@@ -212,6 +212,76 @@ async fn a_pinned_start_observes_another_deployments_current_and_revision() {
     super::super::discovery_tests::stop(&f.runtime).await;
 }
 
+/// During an upgrade a queue's home can still be on a node of 0.9.1. That node
+/// offers a task for the deployment that the run prefers, and this release goes
+/// by the queue's own route. So such a task is refused until the home has moved.
+#[tokio::test]
+async fn a_start_offered_for_another_version_waits_for_the_queue_to_move() {
+    let repo = Arc::new(InMemoryStore::with_shard_count(8));
+    let f = fixture(0, false, repo.clone(), repo).await;
+    let queue = &f.offered.queue;
+    let name = DeploymentName("another".into());
+    f.registry
+        .register_polled_deployment(RegisterPolledDeployment {
+            namespace_id: queue.namespace_id,
+            deployment_name: name.clone(),
+            build_id: tokeira_storage::BuildId("v1".into()),
+            task_queue: queue.task_queue.0.clone(),
+            task_queue_type: DeploymentTaskQueueType::Workflow,
+            identity: "worker".into(),
+        })
+        .await
+        .unwrap();
+    f.registry
+        .set_current_version(SetCurrent {
+            deployment_name: name.clone(),
+            ..current(queue.namespace_id, "v1")
+        })
+        .await
+        .unwrap();
+    let worker = WorkerIdentity("worker".into());
+    let before = f.repo.load_run(f.offered.run_key).await.unwrap();
+    // The older home offers it again and again.
+    for _ in 0..2 {
+        let refused = f
+            .runtime
+            .start_forwarded_workflow_task(f.offered.clone(), worker.clone())
+            .await
+            .unwrap_err();
+        assert!(refused.is::<crate::WorkflowOfferMoved>(), "{refused:?}");
+        let after = f.repo.load_run(f.offered.run_key).await.unwrap();
+        assert_eq!(after, before);
+    }
+    // A poll at the new home finds the task in the store.
+    let routed = QueueKey {
+        deployment: Some(DeploymentId(name.0)),
+        ..queue.clone()
+    };
+    let wait = tokio::time::Duration::from_secs(30);
+    let polled = f
+        .runtime
+        .poll_workflow_task(routed.clone(), worker.clone(), wait);
+    let polled = polled.await.unwrap().expect("the task is still there");
+    assert_eq!(polled.run_key, f.offered.run_key);
+    let again = DispatchableWorkflowTask {
+        queue: routed,
+        ..f.offered.clone()
+    };
+    for offered in [again, f.offered.clone()] {
+        let started_twice = f
+            .runtime
+            .start_forwarded_workflow_task(offered, worker.clone());
+        assert!(started_twice.await.is_err());
+    }
+    let history = f.repo.read_history(f.offered.run_key, 0, 100);
+    let history = history.await.unwrap();
+    let starts = history
+        .iter()
+        .filter(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskStarted { .. }));
+    assert_eq!(starts.count(), 1);
+    super::super::discovery_tests::stop(&f.runtime).await;
+}
+
 async fn start(
     f: &Fixture,
     target: PolledWorkflowTaskTarget,
@@ -281,6 +351,7 @@ proptest! {
 pub(in crate::runtime) struct GatedDeployments {
     repo: Arc<InMemoryStore>,
     pub(in crate::runtime) closed: AtomicBool,
+    pub(in crate::runtime) fail_listing: AtomicBool,
     blocked_reads: AtomicUsize,
     entered: Notify,
     release: Notify,
@@ -291,6 +362,7 @@ impl GatedDeployments {
         Arc::new(Self {
             repo,
             closed: AtomicBool::new(false),
+            fail_listing: AtomicBool::new(false),
             blocked_reads: AtomicUsize::new(0),
             entered: Notify::new(),
             release: Notify::new(),
@@ -349,6 +421,9 @@ impl WorkerDeploymentRepository for GatedDeployments {
         namespace_id: NamespaceId,
     ) -> Result<Vec<StoredWorkerDeployment>> {
         self.read_gate().await;
+        if self.fail_listing.load(Ordering::SeqCst) {
+            anyhow::bail!("listing read failed");
+        }
         self.repo.list_all_for_namespace(namespace_id).await
     }
 }

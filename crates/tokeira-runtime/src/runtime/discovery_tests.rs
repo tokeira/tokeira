@@ -10,6 +10,7 @@ use crate::{
 };
 use proptest::prelude::*;
 use tokeira_storage::{InMemoryStore, WorkflowDiscoveryRange, WorkflowDispatchRouting, WriteFence};
+use tokio::sync::mpsc;
 
 pub(super) fn runtime(
     store: Arc<InMemoryStore>,
@@ -365,7 +366,14 @@ async fn a_copy_admitted_after_its_start_does_not_fail_the_next_poll() {
     let (registry, homes) = &runtime.discovery;
     let queue_home =
         crate::discovery::QueueHomeProvider::local_home(homes.as_ref(), &queue).unwrap();
-    let _demand = registry.register_poll(queue.clone(), queue_home, tokio::time::Instant::now());
+    // The start's own offer serves the first poll. Discovery looks for the second.
+    let _demand = [(); 2].map(|()| {
+        registry.register_poll(
+            queue.clone(),
+            queue_home.clone(),
+            tokio::time::Instant::now(),
+        )
+    });
     tokio::time::timeout(wait, loaded)
         .await
         .expect("discovery loads the run")
@@ -638,17 +646,18 @@ async fn claim_workflow_task<R: RunRepository + 'static>(
         .ok())
 }
 
-type HandedOverStart = (
+/// A start that waits for its answer from the owner of the run.
+pub(super) type HandedOverStart = (
     ShardId,
     DispatchableWorkflowTask,
     WorkerIdentity,
     oneshot::Sender<Result<StartedWorkflowTask>>,
 );
 
+/// Stands in for the owners of the runs that a node doesn't run. The test hears of each
+/// start and answers it.
 #[derive(Debug)]
-struct HeldOwnerReply {
-    request: Mutex<Option<oneshot::Sender<HandedOverStart>>>,
-}
+pub(super) struct HeldOwnerReply(pub(super) mpsc::UnboundedSender<HandedOverStart>);
 
 #[async_trait::async_trait]
 impl crate::WorkflowTaskStarter for HeldOwnerReply {
@@ -659,13 +668,7 @@ impl crate::WorkflowTaskStarter for HeldOwnerReply {
         worker: WorkerIdentity,
     ) -> Result<StartedWorkflowTask> {
         let (reply, result) = oneshot::channel();
-        self.request
-            .lock()
-            .unwrap()
-            .take()
-            .unwrap()
-            .send((home, offered, worker, reply))
-            .unwrap();
+        self.0.send((home, offered, worker, reply)).unwrap();
         result.await.unwrap()
     }
 }
@@ -709,10 +712,8 @@ async fn retirement_during_owner_start_delivers_committed_result() {
                 owner.shard_owner.write().unwrap().remove(ShardId(id));
             }
         }
-        let (request, handed_over) = oneshot::channel();
-        node.set_workflow_task_starter(Arc::new(HeldOwnerReply {
-            request: Mutex::new(Some(request)),
-        }));
+        let (starts, mut handed_over) = mpsc::unbounded_channel();
+        node.set_workflow_task_starter(Arc::new(HeldOwnerReply(starts)));
         node.broker.publish_workflow_task(hint.clone(), None).await;
         let acquisition =
             crate::discovery::QueueHomeProvider::local_home(node.discovery.1.as_ref(), &queue)
@@ -728,7 +729,7 @@ async fn retirement_during_owner_start_delivers_committed_result() {
                 )
                 .await
         });
-        let (destination, offered, worker, reply) = handed_over.await.unwrap();
+        let (destination, offered, worker, reply) = handed_over.recv().await.unwrap();
         assert_eq!(destination, execution_home);
         if retire_before_commit {
             acquisition.cancel.cancel();
@@ -764,7 +765,144 @@ async fn retirement_during_owner_start_delivers_committed_result() {
             matches!(&result, Some(WorkflowActivation::WorkflowTask(task)) if task.token == expected),
             "retirement dropped an owner-committed start: {result:?}"
         );
+        assert!(handed_over.try_recv().is_err(), "the owner was asked again");
         stop(&node).await;
         stop(&owner).await;
     }
+}
+
+struct MatchingPeer(std::sync::Weak<TokeiraRuntime<InMemoryStore>>);
+
+impl std::fmt::Debug for MatchingPeer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("MatchingPeer")
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::NexusTaskPeers for MatchingPeer {
+    fn home(&self, bundle: ShardId) -> Option<crate::NexusTaskHome> {
+        Some(crate::NexusTaskHome {
+            node: IncarnationId::default(),
+            bundle,
+            epoch: ShardEpoch::ZERO,
+        })
+    }
+
+    async fn dispatch_query(
+        &self,
+        home: crate::NexusTaskHome,
+        query: &crate::RelayedQuery,
+        remaining: std::time::Duration,
+    ) -> crate::QueryCallEnd {
+        self.0
+            .upgrade()
+            .unwrap()
+            .relay_query(query.clone(), home.bundle, home.epoch, remaining, 100)
+            .await
+            .unwrap()
+    }
+
+    async fn dispatch(
+        &self,
+        _: crate::NexusTaskHome,
+        _: crate::NexusTask,
+        _: Option<tokeira_kernel::WorkerDeploymentVersionRef>,
+        _: std::time::Duration,
+    ) -> crate::NexusCallEnd {
+        unreachable!()
+    }
+
+    async fn settle(&self, _: &str, _: crate::NexusWorkerAnswer) {
+        unreachable!()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_query_reaches_the_same_remote_poller_as_the_first_task() {
+    let store = Arc::new(InMemoryStore::with_shard_count(8));
+    let queue = queue();
+    let queue_home = tokeira_types::bundle_for_partition(
+        tokeira_types::workflow_queue_partition(queue.namespace_id, &queue.task_queue.0, 8),
+        8,
+    );
+    let (item, execution_home) = (0..100)
+        .map(|index| transition(&queue, index))
+        .map(|item| {
+            let home = execution_home_bundle(
+                queue.namespace_id.0.as_bytes(),
+                item.next_state.workflow_id.0.as_bytes(),
+                8,
+            );
+            (item, home)
+        })
+        .find(|(_, home)| *home != queue_home)
+        .unwrap();
+    let target = ExecutionRef {
+        namespace_id: queue.namespace_id,
+        workflow_id: item.next_state.workflow_id.clone(),
+        run_id: Some(item.next_state.run_id),
+    };
+    let key = item.next_state.run_key;
+    store
+        .commit_transition(key, item, WriteFence::Unfenced)
+        .await
+        .unwrap();
+    let matching = Arc::new(runtime(store.clone(), home(queue_home.0)));
+    let owner = Arc::new(runtime(store, home(execution_home.0)));
+    for id in (0..8).map(ShardId) {
+        if id != queue_home {
+            matching.shard_owner.write().unwrap().remove(id);
+        }
+        if id != execution_home {
+            owner.shard_owner.write().unwrap().remove(id);
+        }
+    }
+    owner.join_nexus_fleet(Arc::new(MatchingPeer(Arc::downgrade(&matching))));
+    matching.set_workflow_task_starter(Arc::new(ExecutionOwner(owner.clone())));
+    let worker = WorkerIdentity("same-worker".into());
+    let wait = std::time::Duration::from_secs(10);
+    let Some(WorkflowActivation::WorkflowTask(first)) = matching
+        .poll_workflow_activation(queue.clone(), None, worker.clone(), wait)
+        .await
+        .unwrap()
+    else {
+        panic!("first poll must reach the run owner");
+    };
+    assert_eq!(first.run_key, key);
+    owner
+        .complete_workflow_task(super::completion_inline_tests::completion(&first, false))
+        .await
+        .unwrap();
+    assert_eq!(owner.active_shards(), [execution_home]);
+    assert_eq!(matching.active_shards(), [queue_home]);
+    let query = owner.query_workflow(
+        target,
+        "state".into(),
+        Payloads::default(),
+        Duration::seconds(15),
+    );
+    let (answer, delivered) = tokio::join!(query, async {
+        let Some(WorkflowActivation::QueryTask(task)) = matching
+            .poll_workflow_activation(queue, None, worker, wait)
+            .await
+            .unwrap()
+        else {
+            return false;
+        };
+        assert_eq!(task.run_key, key);
+        task.response_tx
+            .send(QueryResult::Completed {
+                result: Payloads::default(),
+            })
+            .unwrap();
+        true
+    });
+    stop(&matching).await;
+    stop(&owner).await;
+    assert!(
+        delivered,
+        "the queue owner saw no query, caller got {answer:?}"
+    );
+    assert!(matches!(answer.unwrap(), QueryResult::Completed { .. }));
 }

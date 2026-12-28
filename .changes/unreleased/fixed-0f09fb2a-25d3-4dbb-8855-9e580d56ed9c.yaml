@@ -1,0 +1,5 @@
+kind: fixed
+body: A sticky worker keeps its query window after the caller times out. If the worker never answers, later queries use the normal queue once the cache clears.
+time: 2026-12-26T21:47:26+00:00
+custom:
+    Slice: 0f09fb2a-25d3-4dbb-8855-9e580d56ed9c

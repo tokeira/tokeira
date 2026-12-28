@@ -130,7 +130,7 @@ proptest! {
             let valid = body(index, stamp, revision);
             let decoded = decode(&valid, 1).unwrap();
             prop_assert_eq!(encode(&decoded, ShardId(0)), valid.clone());
-            for mutation in 0..16 {
+            for mutation in 0..15 {
                 let mut bad = valid.clone();
                 match mutation {
                     0 => bad.run_key.clear(), 1 => bad.run_key = vec![0; 16],
@@ -140,8 +140,7 @@ proptest! {
                     9 => bad.selected_queue = None, 10 => bad.selected_queue.as_mut().unwrap().name.clear(),
                     11 => bad.dispatch_at = None, 12 => bad.expires_at = None,
                     13 => bad.dispatch_at.as_mut().unwrap().nanos = -1,
-                    14 => bad.expires_at = bad.dispatch_at,
-                    _ => bad.priority.as_mut().unwrap().fairness_weight = f32::NAN,
+                    _ => bad.expires_at = bad.dispatch_at,
                 }
                 prop_assert_eq!(client.offer_activity_task(authorized(bad, &peer)).await.unwrap_err().code(), Code::InvalidArgument);
             }

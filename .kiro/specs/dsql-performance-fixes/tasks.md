@@ -147,7 +147,7 @@ Eliminate the artificial serialization bottleneck in compose+DSQL deployments (5
   - [x] 8.1 Add permit wait duration and pool waiting gauge metrics
     - In `crates/tokeira-storage/src/dsql/connection.rs`, inside `ClassBudgets::acquire`
     - Record `tokeira_dsql_class_permit_wait_duration_seconds` histogram with `class` label
-    - Maintain `tokeira_dsql_pool_waiting` gauge (increment before acquire, decrement after)
+    - Maintain `tokeira_dsql_pool_waiting_requests` gauge (increment before acquire, decrement after)
     - _Requirements: 7.1, 7.2_
 
   - [ ]* 8.2 Write property test for Property 9

@@ -13,6 +13,10 @@ use tokeira_types::{IncarnationId, ShardId};
 use crate::membership::NodeDrainState;
 
 /// Tracks nodes under controller-initiated or self-reported drain.
+///
+/// A record outlives its node. An autoscaler asks for the verdict after the
+/// node has left, and an incarnation that comes back in the middle of its drain
+/// must be told to drain again rather than be offered shards.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DrainCoordinator {
     drain_states: HashMap<IncarnationId, NodeDrainState>,
@@ -55,12 +59,13 @@ impl DrainCoordinator {
         self.drain_states.get(&node_id).copied()
     }
 
-    /// Nodes still draining, excluding those already safe to terminate.
-    pub(crate) fn active_count(&self) -> usize {
+    /// Nodes whose drain hasn't ended, those that went away before it did
+    /// included. Only the membership knows which of them are still there.
+    pub(crate) fn draining(&self) -> impl Iterator<Item = IncarnationId> {
         self.drain_states
-            .values()
-            .filter(|state| **state == NodeDrainState::Draining)
-            .count()
+            .iter()
+            .filter(|(_, state)| **state == NodeDrainState::Draining)
+            .map(|(node_id, _)| *node_id)
     }
 
     pub fn filter_new_work_owners(
@@ -84,7 +89,7 @@ mod tests {
         let node_id = IncarnationId::new();
 
         coordinator.mark_draining(node_id);
-        assert_eq!(coordinator.active_count(), 1);
+        assert_eq!(coordinator.draining().collect::<Vec<_>>(), [node_id]);
         coordinator.record_progress(node_id, NodeDrainState::SafeToTerminate);
         coordinator.mark_draining(node_id);
 
@@ -92,7 +97,7 @@ mod tests {
             coordinator.drain_state(node_id),
             Some(NodeDrainState::SafeToTerminate)
         );
-        assert_eq!(coordinator.active_count(), 0);
+        assert_eq!(coordinator.draining().count(), 0);
     }
 
     #[test]

@@ -1,0 +1,5 @@
+kind: added
+body: Calls that are held back during an upgrade usually work within five seconds of its end, without a restart of the nodes.
+time: 2026-12-24T12:04:04+00:00
+custom:
+    Slice: 7138129e-aa57-4e95-a783-943d338b6db5

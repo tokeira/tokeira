@@ -2,7 +2,10 @@
 //! destination commit rechecks the source and every source outcome uses the
 //! acquisition captured before transport. The publisher remains a delivery aid.
 
-use std::sync::{Arc, RwLock};
+use std::{
+    pin::Pin,
+    sync::{Arc, RwLock},
+};
 
 use anyhow::{Result, ensure};
 use tokeira_kernel::{Command, LoadedRun, OperationKind, Transition, WorkflowState};
@@ -10,11 +13,20 @@ use tokeira_storage::{CommitResult, DeliveryGuard, OperationRow, RecoveryError, 
 use tokeira_types::{NamespaceId, RunKey, WorkflowId, execution_home_bundle};
 
 use super::RuntimeDispatchPublisher;
-use crate::{lane::OutboundSubmission, outbound::driver::Attempt, shard::ShardOwner};
+use crate::{
+    lane::OutboundSubmission,
+    outbound::{
+        delivery::{ReceiverIsOlder, WaitsForShard},
+        driver::Attempt,
+    },
+    shard::ShardOwner,
+};
 
 mod child;
 mod close;
 mod delivery;
+#[cfg(test)]
+mod exact_tests;
 mod external;
 mod nexus;
 mod system_nexus;
@@ -121,21 +133,26 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     }
 
     /// Execute only authoritative work discovered by the bounded owned driver.
-    pub(crate) async fn drive_outbound_operation(
-        &self,
+    ///
+    /// The future is boxed here and not by its caller. It holds whole runs, and a
+    /// build without optimization keeps room for it on the stack wherever it is made.
+    pub(crate) fn drive_outbound_operation<'a>(
+        &'a self,
         row: OperationRow,
         attempt: Attempt,
-        owner: &Arc<RwLock<ShardOwner>>,
-    ) -> Result<()> {
-        attempt.validate(owner)?;
+        owner: &'a Arc<RwLock<ShardOwner>>,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+        if let Err(error) = attempt.validate(owner) {
+            return Box::pin(std::future::ready(Err(error)));
+        }
         match row.incarnation.key.kind {
-            OperationKind::ChildStart => self.drive_child_start(row, attempt, owner).await,
-            OperationKind::ChildRelease => self.drive_child_release(row, attempt, owner).await,
+            OperationKind::ChildStart => Box::pin(self.drive_child_start(row, attempt, owner)),
+            OperationKind::ChildRelease => Box::pin(self.drive_child_release(row, attempt, owner)),
             OperationKind::ExternalSignal | OperationKind::ExternalCancel => {
-                self.drive_external(row, attempt, owner).await
+                Box::pin(self.drive_external(row, attempt, owner))
             }
             OperationKind::NexusStart | OperationKind::NexusCancel => {
-                self.drive_nexus(row, attempt, owner).await
+                Box::pin(self.drive_nexus(row, attempt, owner))
             }
         }
     }
@@ -174,7 +191,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     ) -> Result<CommitResult> {
         attempt.validate(owner)?;
         let state = self.operation_source(row, attempt, owner).await?;
-        self.pick_lane(state.run_key)
+        self.pick_lane(state.run_key)?
             .submit_outbound(
                 state.run_key,
                 command,
@@ -191,6 +208,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .await
     }
 
+    /// Deliver one committed reference to the owner of its home shard, this node
+    /// or a peer. `exact` answers whether an owner that still runs 0.9.1 would
+    /// do this work with a loss that stays. It is a future so that only a
+    /// delivery to a peer runs it. This node knows every form that it stores,
+    /// so a local delivery doesn't pay for the look into the recipe, nor for a
+    /// read of it. If the look fails, nothing is sent and the work is tried
+    /// again.
     async fn destination(
         &self,
         run: RunKey,
@@ -199,6 +223,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
         authority: DeliveryGuard,
         source_attempt: &Attempt,
         owner: &Arc<RwLock<ShardOwner>>,
+        exact: impl Future<Output = Result<bool>> + Send,
     ) -> Result<CommitResult> {
         source_attempt.validate(owner)?;
         let home = execution_home_bundle(
@@ -209,12 +234,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 .expect("shard owner lock poisoned")
                 .shard_count(),
         );
-        let reference = crate::OutboundDeliveryReference {
+        let mut reference = crate::OutboundDeliveryReference {
             authority,
             source_fence: source_attempt.fence.clone(),
             phase,
             destination: run,
             destination_home: home,
+            exact: false,
         };
         // Same-home delivery must retain the original local acquisition token,
         // including its generation when the durable lease epoch was reused.
@@ -230,9 +256,16 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         .expect("outbound transport lock poisoned")
                         .clone()
                         .ok_or_else(|| {
-                            crate::NotShardOwner::local(home, tokeira_types::ShardEpoch::ZERO)
+                            WaitsForShard(home).after(crate::NotShardOwner::local(
+                                home,
+                                tokeira_types::ShardEpoch::ZERO,
+                            ))
                         })?;
-                    let outcome = transport.deliver(reference, None).await?;
+                    reference.exact = exact.await?;
+                    let outcome = transport
+                        .deliver(reference, None)
+                        .await
+                        .map_err(|error| WaitsForShard(home).after(error))?;
                     source_attempt.validate(owner)?;
                     return self.observe_remote_outcome(run, home, outcome).await;
                 }
@@ -277,11 +310,16 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 .into())
             }
             crate::OutboundDeliveryOutcome::Obsolete => Err(RecoveryError::Obsolete.into()),
-            crate::OutboundDeliveryOutcome::NotOwner => {
-                Err(crate::NotShardOwner::local(home, tokeira_types::ShardEpoch::ZERO).into())
-            }
-            crate::OutboundDeliveryOutcome::Retryable => {
-                anyhow::bail!("outbound destination requires rediscovery")
+            crate::OutboundDeliveryOutcome::NotOwner => Err(WaitsForShard(home).after(
+                crate::NotShardOwner::local(home, tokeira_types::ShardEpoch::ZERO),
+            )),
+            // Also what 0.9.1 answers when it can't read what the sender stored.
+            crate::OutboundDeliveryOutcome::Retryable => Err(WaitsForShard(home)
+                .after(anyhow::anyhow!("outbound destination requires rediscovery"))),
+            // A failure and never a refusal. A refusal would go into the
+            // sender's history, where the move of the shard can't undo it.
+            crate::OutboundDeliveryOutcome::OlderReceiver => {
+                Err(WaitsForShard(home).after(ReceiverIsOlder(home)))
             }
         }
     }

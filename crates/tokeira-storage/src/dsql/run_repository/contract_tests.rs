@@ -67,8 +67,8 @@ impl Fixture {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
-        crate::prepare_execution_placement(store.run_repository()).await?;
+        store.migration_runner().apply(&pool, SHARD_COUNT).await?;
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         Ok(Self {
             pool,
             store: Arc::new(store),
@@ -179,7 +179,7 @@ impl ContractBackend for Fixture {
 
     async fn expire_lease(&self, home: ShardId) -> Result<()> {
         sqlx::query(
-            "UPDATE shard_lease SET lease_expiry = now() - interval '1 second' WHERE shard_id = $1",
+            "UPDATE shard_lease SET held_until = now() - interval '1 second' WHERE shard_id = $1",
         )
         .bind(DsqlRunRepository::shard_id_to_uuid(home))
         .execute(&self.pool)

@@ -10,8 +10,8 @@ use time::OffsetDateTime;
 use tokeira_kernel::{VersioningBehavior, WorkerDeploymentVersionRef};
 use tokeira_proto::internal::runtime as wire;
 use tokeira_runtime::{
-    RemoteWorkflowOfferSink, StickyUnavailableReason, WorkflowOffer, WorkflowOfferDirective,
-    WorkflowOfferError, WorkflowOfferOutcome,
+    ControllerConnection, RemoteWorkflowOfferSink, StickyUnavailableReason, WorkflowOffer,
+    WorkflowOfferDirective, WorkflowOfferError, WorkflowOfferOutcome,
 };
 use tokeira_storage::{
     DispatchableWorkflowTask, StickyWorkflowOfferOrigin, WorkflowDispatchRouting, WorkflowOfferHint,
@@ -30,7 +30,7 @@ use super::{
 use crate::{
     RoutingCache,
     grpc::peer_transport::{PeerChannel, PeerChannels, PeerConnector},
-    routing_cache::refresh_bundle_from_controller,
+    routing_cache::RefreshSource,
 };
 
 fn encode_queue(queue: &QueueKey) -> wire::OfferQueue {
@@ -299,7 +299,7 @@ fn failure(status: Status) -> WorkflowOfferError {
 #[derive(Debug)]
 pub struct PeerWorkflowOfferSink {
     routing: Arc<RoutingCache>,
-    controller: String,
+    controller: RefreshSource,
     peer: Arc<PeerOfferEndpoint>,
     channels: PeerChannels,
     destinations: Arc<Mutex<HashMap<String, usize>>>,
@@ -313,7 +313,7 @@ impl PeerWorkflowOfferSink {
     ) -> Self {
         Self {
             routing,
-            controller,
+            controller: RefreshSource::new(controller),
             peer,
             channels: PeerChannels::default(),
             destinations: Arc::default(),
@@ -384,6 +384,13 @@ impl PeerWorkflowOfferSink {
         self.channels = PeerChannels::with_connector(connector);
         self
     }
+
+    /// Ask the controller over the node's supplied connection to it, and dial
+    /// none for a question.
+    pub fn with_controller_connection(mut self, connection: ControllerConnection) -> Self {
+        self.controller = self.controller.with_connection(connection);
+        self
+    }
 }
 #[async_trait]
 impl RemoteWorkflowOfferSink for PeerWorkflowOfferSink {
@@ -395,7 +402,8 @@ impl RemoteWorkflowOfferSink for PeerWorkflowOfferSink {
     ) -> Result<WorkflowOfferOutcome, WorkflowOfferError> {
         tokio::time::timeout(OFFER_TIMEOUT, async {
             if refresh {
-                refresh_bundle_from_controller(&self.routing, self.controller.clone(), destination)
+                self.controller
+                    .refresh(&self.routing, destination)
                     .await
                     .map_err(|_| WorkflowOfferError::Routing)?;
             }

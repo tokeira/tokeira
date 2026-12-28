@@ -611,11 +611,10 @@ How long a wrong count lasts, and what that means:
 - **A killed node's entry adds the time until it lapses**, 30 seconds or more, because until then the node may
   only be stalled. So the first connection of a node that starts after a sole node was killed at its start comes
   about 33 seconds after the kill.
-- **`tokeirad` may give up its start before that.** Its warmup ends after 30 seconds, and its schema check then
-  waits one second for a connection. So a node that starts within about two seconds of the kill exits with an
-  error after about 31 seconds and has to be started again, as a supervisor does. It leaves the ledger as it
-  exits, so the next start works. In a busy fleet, a new node whose first allocation was lost can exit in the
-  same way, and may need more than one start.
+- **A start of `tokeirad` waits for that first connection:** 30 seconds for its starting connections, and up to
+  80 seconds more for its schema check (component 5). So a node gets through its start even if it is started right
+  after such a kill, and so does a new node in a busy fleet whose first allocation is lost. If the correction takes
+  longer than that, the node exits with an error, and has to be started again.
 - Nothing that serves stops for a correction. The time does not grow with stored data; above 200 nodes it grows
   as the refresh interval does.
 
@@ -722,8 +721,10 @@ pub(crate) struct ProcessLimits { /* open-file limit, memory limit, measured cos
 impl ProcessLimits {
     /// Raise the soft open-file limit to the hard limit (4.1), then read both limits.
     pub(crate) fn start() -> Result<Self>;
-    /// The most connections the process can hold now, and the limit that set it.
-    pub(crate) fn max_connections(&self, held: u32) -> (u32, Option<ProcessLimitKind>);
+    /// The most connections the process allows by the latest reading, and the limit that set it.
+    pub(crate) fn max_connections(&self, held: u64) -> Allowance;
+    /// How many connections the node keeps after that reading.
+    pub(crate) fn keeps(&self, latest: Allowance) -> Allowance;
 }
 ```
 
@@ -739,14 +740,109 @@ impl ProcessLimits {
   - The cost of one connection is the slope of use against connections held, sampled as the reservoir fills,
     over spans of at least `COST_SPAN` (10) connections opened, so one allocation's noise is not read as a
     connection's cost. A span over which the resident set did not grow says nothing. The engine keeps the
-    largest slope seen, so the estimate errs high (4.3).
-  - The process allows `(limit − 2 × other memory) / cost` connections (4.4).
+    largest slope seen (4.3). Until it has one, which mostly takes ten connections, memory bounds nothing.
+  - The process allows `(limit − 2 × other memory) / cost` connections (4.4), and no more than leave an eighth
+    of the memory free (`RESERVED_PART`, 4.14).
+  - The eighth is there because the cost can read too high, and stays so until the process ends. Everything else
+    in the process grows too while the pool fills: 1 MiB in the second in which the first ten connections open
+    adds 100 KiB to the cost of each. Fewer connections then seem to fit, but everything else also seems to use
+    less than it does, because its use is what remains without the connections. A cost read 1.5 times too high
+    can leave nothing of it. Headroom of that size alone would let the pool fill the memory, and nothing would
+    close. How much is free doesn't depend on the cost. So once less than an eighth is, the node opens none
+    above the first 50 and closes some, whatever a connection is said to cost.
+  - With a cost that reads too high, the headroom can be as small as the eighth, although everything else uses
+    more. With one that reads too low, everything else seems to use more, and the pool is smaller than it could
+    be.
+  - A file needs no such care: a connection takes exactly one. A pool may therefore leave less than an eighth of
+    the files free when it fills, and gives them up when clients come.
+- **What a serving node keeps.** Once everything else uses half of a limit, those two rules leave nothing. A
+  node without connections renews neither its claim nor its shards' leases, so a process that runs alone would
+  end itself within 40 seconds and meet the same load when it starts again. In a fleet, the other nodes would
+  take over its shards and its load. The headroom that the rules leave is for what everything else may still
+  come to use, so it gives way first:
+  - The node keeps `KEPT_CONNECTIONS` (50), or as many of them as fit beside everything else with
+    `SPARE_FILES` (16) or `SPARE_MEMORY` (32 MiB) left free (4.9). They are counted from what the process uses
+    now: the connections held, and as many more as the free part has room for. So a cost that is measured too
+    high can't make open connections look as if they didn't fit.
+  - When less than the spare part is free, the two limits differ. Too much memory ends the process, so
+    connections close until the rest fits. An open connection already has its file. Closing it would hand the
+    file to the next client in line, and the clients that took all the files would take the node's connections
+    too. So for files, the connections held always fit, and the node opens none beyond them.
+  - It keeps five, one for each class, in any case (4.10). Closing the last five would free almost nothing and
+    end the node's work for certain.
+  - Both numbers hold for opening too. A connection lives for less than an hour, so a node that only stopped
+    closing them would still end with none.
+- **When connections close.** The node opens connections by the latest reading, about one a second. It is slower
+  to close them, so that a burst of clients or a few seconds of large values in memory costs none:
+  - While an eighth of each limit is free (`RESERVED_PART`), it closes some only once every reading for
+    `CLOSE_AFTER` (10 s) allowed fewer than it holds, down to the most that any of those readings allowed
+    (4.11). If use rose in that time, that is still too many, and the rest close after a second wait. So a
+    rise that stays has had its whole effect after about 20 seconds.
+  - Once less than an eighth is free, it doesn't wait. It closes at once what the rules above don't allow,
+    until the eighth is free again (4.14). The pool fills until only the headroom is free, which can be little.
+    A node that waited then would take a small container past its memory limit, or keep clients out of a full
+    file table. Here the files of open connections count like memory: those above 50 go to the clients that
+    wait. The first 50 stay as they are. How many connections free enough memory follows from their measured
+    cost. If that reads too high, one pass can close too few: with twice the real cost, half of what is missing
+    or more. The next pass goes on.
+  - One connection may close earlier, without a replacement: the one whose turn to be replaced comes while the
+    node may open none.
+  - "At once" is up to two seconds: a second to the next reading, and one to the scanner's pass after it. A
+    connection in use closes when its caller returns it.
+  - The node's ledger entry carries the number it keeps, not the latest reading, because the ledger takes an
+    allocation above that number back at once.
+- **A pool that moves.** Where use goes up and down around the point that decides how many connections are
+  allowed, each fall opens some and each rise can close some.
+  - No request fails for it, because only connections that are not in use close. Each one opened costs a TLS
+    handshake, a write to the ledger, and a place in the fleet's rate, which leaves a tenth of its burst to
+    callers that wait. That rate is also the most it can come to over time: 90 a second for the whole fleet.
+    The operator sees the warning about closing at most once a minute.
+  - In a calculation where everything else jumped every second by up to 2% of the limit, a node at the worst
+    point opened and closed about ten connections a second with 1,024 files or 512 MiB of memory, and about
+    thirty with four times as much. With jumps of up to 0.5% it was three to ten.
+  - After every ten connections opened, the cost is measured again, and can read higher from then on. The pool
+    is then smaller until the process ends.
 - **Hosts other than Linux.** The open-file rules apply through `rustix` wherever it supports `RLIMIT_NOFILE`.
   The memory rules need `/proc` or a cgroup. Where neither exists, as on macOS, the engine applies no memory
   bound and says so once at startup. See *Decisions for review*.
-- **Startup.** If the limits allow fewer than five connections, one per class, the engine refuses to start.
-  Its error names the limit, its value, and how to raise it (4.7). Each time a limit holds the node below its
-  fair share, it logs one warning (4.6).
+- **Startup.** If the two rules leave fewer than five connections, one per class, the engine refuses to start.
+  Its error names the limit, its value, and how to raise it (4.7). What a serving node keeps doesn't count
+  here: a process with so little room before it does anything has a limit that is set too low, and nobody
+  depends on it yet.
+- **Warnings.** Each time a limit holds the node below its fair share, it logs one warning (4.6). When a limit
+  makes it close connections, it warns too, at most once a minute (4.12).
+- **A reading that fails.** Reading takes a free file, so it fails just when the limits matter (4.13):
+  - A process that has used up its files can't open `/proc/self/fd` to count them (`EMFILE`). The engine takes
+    that for a full table.
+  - Any other value that can't be read keeps the last one known. The connections opened or closed since then
+    are added or taken off, so that the last value goes on saying what everything else uses. If a value stays
+    unreadable for a minute, one warning names it.
+  - A cgroup limit that can't be read or understood is unknown for the moment. The host's memory takes its
+    place only where there is no cgroup limit, or if it can't be read when the process starts. Then no
+    earlier value can stand in for it, and the host's memory bounds the connections until it can be read.
+
+**Availability.** A node short of files or memory goes on serving the clients it has. It has fewer
+connections, so its throughput falls and callers wait longer for one. What stops answering, and for how long:
+
+- **New clients, when every file is taken.** They wait in the listener's queue, and so does a health check
+  that needs a connection of its own. A full pool gives them an eighth of the files with each pass, a second
+  apart. At a limit of 1,024 files, the last of 400 clients gets in within seven seconds. Once the pool is
+  down to 50 connections, it gives up no more. If clients then still hold every other file, new ones wait
+  until one leaves, and only a higher limit helps.
+- **The whole process, when its memory reaches the limit.** The kernel ends it then. Closing connections
+  prevents that as long as everything else gains less than an eighth of the limit in the two or three seconds
+  that closing takes, about 20 MiB a second at 512 MiB, and leaves room for five connections. Beyond that,
+  only more memory helps. A cost read wrong doesn't change this while everything else stays below about 60%
+  of the limit: in a calculation with costs from a tenth to ten times the real one, growth at that pace then
+  took the process to 97% of its memory at most. Above that, with a cost read several times too high, less is
+  left, and a container that everything else nearly fills can still end.
+- **The node's own work, when clients hold every file for most of an hour.** Its connections wear out in that
+  time, and a client can take each file before the node opens another connection with it. Without any, the node
+  renews neither its claim nor its leases. So once it has fewer than five, it goes on trying. A connect that
+  fails for want of a file makes it wait for a second (`NO_FREE_FILE_PAUSE`), so it tries at most five times a
+  second, and it has its connections again soon after files come free.
+
+None of this depends on how much the store holds.
 
 ### 4. One reservoir (`crates/tokeira-storage/src/dsql/reservoir.rs`)
 
@@ -932,19 +1028,22 @@ impl DsqlConnectionDirector {
   | `ResetWorkflowExecution` | The end of the new run's preparation (`complete_run_preparation`), whose other steps are `commit` | `commit` |
 
   - **What stays `projection`.** The projectors: reading their log, looking attributes up, applying images,
-    cleaning up after them and deleting them from the log. The scan that repairs missed rows. The copy of an
-    earlier release's attribute index, which runs before the node serves.
+    cleaning up after them and deleting them from the log. The scan that repairs missed rows. The visibility
+    pass, which runs in the background after an upgrade and completes the rows that an earlier release
+    published. It works on at most eight runs at once, and on no more than one for every four connections that
+    the node holds, but at least one. While an operation waits for a connection it begins no run, for at most a
+    second at a time. The storage command that repairs single runs takes this class too, in a process of its
+    own.
   - **What stays `maintenance`.** Shard recovery, which a call to that shard does wait for, and which has a full
     turn for that reason. The delivery of a closed run's effects to other runs, the disposal of an earlier
-    release's backlog, the deletion of expired worker-task evidence, and the upgrades that run before the node
-    serves. The offline storage command runs in a process of its own.
+    release's backlog, and the deletion of expired worker-task evidence.
   - **Who shares the clients' code shares the class.** A batch job, a namespace's deletion, an activity's own
     timers, and the publication and recovery of a prepared run take `read` and `commit` here too, though no
     client waits for them.
   - **Two stores, one database.** `DsqlVisibilityStore` is given out in two forms that differ only in the classes
     they take. The edge, the operator API, the component queries and the CHASM engine hold the one that takes
-    `read` and `commit`. The projectors and the repair scan hold the one that takes `projection`. No method takes
-    a class as an argument.
+    `read` and `commit`. The projectors, the repair scan and the visibility pass hold the one that takes
+    `projection`. No method takes a class as an argument.
   - **No client waits behind a lock of the writer's** (12.17). Rollup counters are split into 16 stripes, and an
     apply locks its run's stripe so that two applies in one process never conflict on a counter. If the writer
     took that lock and then waited for its turn, a client's delete of a run in the same stripe would wait out
@@ -1000,22 +1099,29 @@ impl DsqlConnectionDirector {
     renewal would fail after 1 s, the renewer pauses for 1 s, and the fourth failure in a row gives the shard
     up. With it, waiting is not a failure. Four renewals in a row that DSQL answers with an error still give
     the shard up.
+  - The deadline limits a renewal's wait for its connection. Once it has one, DSQL has 4 s to answer
+    (`RENEWAL_ANSWER`, `crates/tokeira-storage/src/lease.rs`), because a connection can fall silent without an
+    error. After such a silence the node retires that connection. The renewer pauses for its 1 s and renews over
+    another one, for as long as the lease lasts. A silence isn't one of the four failures, so a single silent
+    connection doesn't cost the node a shard.
   - Every user of the `control` class, and what the rule does to it:
 
     | Operation | Deadline it states | Effect while the node holds fewer than five connections |
     | --- | --- | --- |
-    | A shard lease's renewal | The end of the lease it holds | The shard is kept until its lease ends, not for about 8 s |
+    | A shard lease's renewal | The end of the lease it holds. With the connection, 4 s for DSQL's answer | The shard is kept until its lease ends, not for about 8 s |
     | The owner claim's renewal | 10 s, or the claim's admission deadline if that is sooner | One attempt waits in line for up to 10 s, where it would fail each second and be tried again 2 s later. The claim is still lost 40 s after it was last confirmed |
-    | The owner claim's release, at a stop | 10 s | A stop with no connection to be had takes up to 9 s longer, and up to 9 s more if it comes while a renewal waits for one, because that wait ends first. A release that gets through lets the next process start at once; otherwise that process waits for the claim to expire |
+    | The owner claim's release, at a stop | 10 s for each attempt, or the end of the attempts if that is sooner | An attempt waits in line for up to 10 s, where it would fail after 1 s and be tried again 250 ms later. The attempts go on for 40 s, or until the claim runs out if that is sooner. If the stop comes while a renewal waits for a connection, that wait ends first, within 10 s. A release that gets through lets the next process start at once; otherwise that process waits for the claim to expire |
     | The owner claim's acquisition, at a start | 30 s for each attempt | A start waits for a connection, where it would fail after 1 s |
+    | A waiting successor's look at the claims, and its request for a handover | 5 s for each | A look waits in line, where it would fail after 1 s. The successor waits for the claim either way |
     | The embedded engine's schema step and its claim's acquisition | The host's startup deadline | A start waits as long as the host allows, where it would fail after 1 s |
-    | A shard's acquisition or release, reading or advancing the generation, listing leases, `tokeirad`'s schema check | None | None: it gives up after 1 s |
+    | The schema check at the start of a `tokeirad` | 80 s for each connection, as long as the claim's acquisition is tried | A start waits for a connection, where it would fail after 1 s |
+    | A shard's acquisition or release, reading or advancing the generation, listing leases | None | None: it gives up after 1 s |
 
   - A shard's release states no deadline although an embedded engine's stop has one. The claim's release comes
     after the shards', and a release that waited out the stop's whole deadline would leave the claim to expire.
-  - `renew_bundle` takes the lease's deadline as an argument, and the in-memory store ignores it. The renewer
-    ends the wait when its shard is released or the node stops (14.8), so a stop never waits for a renewal
-    that has no connection.
+  - `renew_bundle` takes the lease's deadline as an argument. The in-memory store has no connection to wait
+    for, so there a renewal has only the 4 s for its answer. The renewer ends the wait when its shard is
+    released or the node stops (14.8), so a stop never waits for a renewal that has no connection.
 - **An engine without a placement controller** renews no shard leases: an embedded engine, or a `tokeirad` that
   runs alone, assigns itself every shard. It renews one owner claim every 20 s, in `control`. With no other
   `control` operation ahead of it, that renewal has a connection by the time five have freed, so the turns
@@ -1245,6 +1351,12 @@ large the fleet. Each node reads all 66 items in one `BatchGetItem` per refresh.
 | `PING_TIMEOUT` | 1 s | A `Sync` is answered in one round trip, milliseconds even from another Region |
 | `SETTLE_TIMEOUT` | 5 s | Tokeira's statements take milliseconds; an open transaction is billed by the second |
 | `WARMUP_TIMEOUT` | 30 s | Requirement 11.1 |
+| `KEPT_CONNECTIONS` | 50 | What one node held in the requirements' measurements: it completed 100 new workflows a second with them at a p99 of 480 ms, and fell short at 250 a second, when reads could use only ten. A process that is short of files or memory gains little from more |
+| `CLOSE_AFTER` | 10 s | Longer than a burst of clients or of large values; about ten readings; far below the 40 s for which a node can do without its claim's renewal. It counts only while enough is free |
+| `RESERVED_PART` | an eighth | What everything else may take until closing helps, two to three seconds: at 512 MiB, about 20 MiB a second. A sixteenth doesn't last that long there. A quarter would close connections for harmless peaks: a pool filled beside 40% of other use would wait only through a peak to 55%, not to 67%. It is also the least that a pool leaves free of the memory when it fills |
+| `NO_FREE_FILE_PAUSE` | 1 s | The files are counted again, and connections closed, about once a second. Without the pause, a node without connections would try as often as the fleet's rate allows, each time with a write to the ledger and a warning |
+| `UNREAD_WARNING_AFTER` | 1 min | Readings fail for moments when files or memory run out |
+| `SPARE_FILES`, `SPARE_MEMORY` | 16, 32 MiB | What a process takes for a moment; little beside the connections kept |
 
 ## Correctness Properties
 
@@ -1453,13 +1565,34 @@ because the caller gave up.
 
 ### Property 21: Process limits are respected
 
-*For any* open-file limit, memory limit, other use and per-connection cost:
+*For any* open-file limit, memory limit and other use, and a connection's cost that is measured right:
 
-- the allowed maximum SHALL leave free at least as many files, and as much memory, as everything else uses;
+- the allowed maximum SHALL leave free at least as many files, and as much memory, as everything else uses, and
+  at least an eighth of the memory; or be at most 50 and fit beside everything else with the spare part free;
+  or be five; for files, the connections held fit in any case;
+- it SHALL never be below five, nor below 50 or the number that fits beside everything else, whichever is
+  smaller;
 - one warning SHALL be logged when the maximum holds the node below its fair share;
-- startup SHALL be refused when the maximum is below five.
+- startup SHALL be refused exactly when five connections would not leave free as many files as everything else
+  uses.
 
-**Validates: Requirements 4.1, 4.2, 4.4, 4.6, 4.7**
+*For any* memory limit and other use, and a connection measured to cost from a tenth to ten times what it takes:
+
+- while less than an eighth of the memory is free, a node that keeps more than 50 connections SHALL open none,
+  and each pass SHALL close at least one, and as many as the missing memory holds of the measured size; so the
+  eighth is free again in the end, or 50 connections are left;
+- while an eighth is free, the node SHALL keep what it holds for as long as it waits;
+- the allowed maximum SHALL never be below five, and none of the first 50 that are held SHALL close while the
+  spare part is free.
+
+*For any* sequence of readings, the number of connections a node keeps:
+
+- SHALL be at least the most that any reading of the last ten seconds allowed, as far as every later reading
+  leaves an eighth of each limit free beside that many;
+- SHALL be above what the latest reading allows only where an eighth of the limit stays free;
+- SHALL be no more than the most that any reading of about the last twenty seconds allowed.
+
+**Validates: Requirements 4.1, 4.2, 4.4, 4.6, 4.7, 4.9, 4.10, 4.11, 4.14**
 
 ### Property 22: Serving starts with one connection per class
 
@@ -1560,10 +1693,14 @@ SHALL apply, whatever allocations and releases come between them, and the count 
 | Probe times out or fails before DSQL answers | The probe passes to the next node that asks; the pause does not double | Probe counter, outcome `unanswered` |
 | Ping fails or times out | Connection retired; a checkout takes the next one | Retirement reason `dead_idle` |
 | Settling fails or passes `SETTLE_TIMEOUT` | Connection closed and retired | Retirement reason `unsettled` |
-| Process limits allow fewer than five | Startup refused | Error naming the limit, its value and how to raise it |
+| Process limits allow fewer than five at a start | Startup refused | Error naming the limit, its value and how to raise it |
 | A process limit holds the node below its fair share | Node holds what the limit allows | One warning; `limited_by` label |
+| Everything else in a serving process comes to use half of a limit, or more | The node closes connections down to 50, or to what still fits, never below five. It does so after 10 to about 20 seconds while an eighth of the limit is free, and within two seconds once less is | A warning, at most one a minute; retirement reason `budget_cap` |
+| A process has no free file, so its use can't be read | A full file table counts as full; anything else keeps its last reading. The node closes connections above 50, an eighth of the files with each pass, and opens none | The warning above; one more if a value stays unreadable for a minute; the listener's failed accepts are logged |
+| A connect fails while the process has no free file | The refiller waits for a second before its next one | Existing refill error metrics |
 | Reservoir empty after `CHECKOUT_WAIT`, or no admission within it on a node that holds fewer than five connections, for an operation that states no deadline | `PersistenceCapacityExhausted`, as today | The edge's existing resource-exhausted mapping |
 | A `control` operation's stated deadline passes before it has a connection | It leaves the line. A renewal's shard is given up; an owner claim's attempt fails and is tried again or refused as today | One warning naming the shard, or the claim's existing one |
+| DSQL leaves a shard lease's renewal unanswered for 4 s | The connection is retired. The renewer asks again after its pause, until the lease ends | One warning for each such renewal, naming the shard |
 | An operation asks for a second admission while it holds one | A panic in builds with debug assertions; in a release build it waits like any other | The failed test |
 
 ## Rollout
@@ -1617,6 +1754,21 @@ SHALL apply, whatever allocations and releases come between them, and the count 
   - With an apply of the writer's waiting for its turn, a client's delete of a run in the same stripe joins the
     line of `commit` (12.17).
   - Property 21 uses injected limits.
+  - On a host that a test describes, everything else comes to use half, nine tenths and then all of the files,
+    or of the memory, while the pool is full and callers wait. The node still renews its claim and a shard's
+    lease and commits, warns once, and opens again what it keeps when all of it has closed (4.9 to 4.12). When
+    everything else takes the last file, and later no reading succeeds at all, a pool of fewer than 50 keeps
+    what it holds and opens nothing more until files are free (4.13).
+  - A peak shorter than `CLOSE_AFTER` that leaves an eighth of the limit free closes nothing. Once less is
+    free, connections close within two seconds until the eighth is free again. A hundred clients that come to a
+    full pool of 170 files all get in within about five seconds (4.11, 4.14).
+  - In small containers of 512 MiB to 2 GiB, everything else grows by 10 to 40 MiB a second to just under half
+    of the memory, beside a pool that fills the rest. The process never reaches its limit, and ends with as
+    many connections as if it had closed them at once (4.14).
+  - In the same containers, everything else also grows by 1 MiB a second while the pool fills, so that a
+    connection seems to cost 1.4 times what it does, and by 2 MiB a second later. In a container of 512 MiB, it
+    goes up and down by 5 MiB for two hours. Both times, a sixteenth of the memory stays free (4.14).
+  - A node that has lost its connections while no file is free tries a few times a second.
   - An example test checks that checkout takes the connection returned most recently.
   - Properties 1 and 2 go in `tokeira-config` and `tokeira-runtime`.
 - **Live tests** (feature `dsql-integration`, on an ephemeral cluster and a scratch table, never in the

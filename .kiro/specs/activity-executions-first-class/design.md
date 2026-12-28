@@ -160,9 +160,8 @@ the conformance proto-diff (`@invalid`) localizes the offending field. Translati
 
 ## Design Item 5 — Describe long-poll deadline
 
-`describe_activity_execution`'s long-poll currently uses the engine's fixed long-poll budget;
-honour the caller's gRPC deadline (min of the two) so deadline-sensitive tests observe the caller
-deadline. Edge-only. Drives R6.
+`describe_activity_execution`'s long-poll ends one second before the caller's gRPC deadline, or at
+the end of the longest wait if that comes first, and answers empty. Edge-only. Drives R6.
 
 ## Design Item 6 — List/Count by activity id
 
@@ -270,8 +269,8 @@ All messages are verbatim to v1.31.0 and cite their source per AGENTS §8.
   `CurrentRunID` (`chasm/lib/activity/handler.go:91 @ v1.31.0`).
 - **Stale / mismatched / wrong-namespace task token** → the v1.31.0 status (ground-truth the exact
   codes against `chasm/lib/activity @ v1.31.0` while implementing Item 3).
-- **Describe long-poll past the caller deadline** → `DEADLINE_EXCEEDED` on the caller's gRPC
-  deadline (min of caller deadline and engine budget).
+- **Describe long-poll with no change** → an empty success one second before the caller's gRPC
+  deadline, or at the end of the longest wait.
 - **CAS conflict on pointer advance** → mapped to the conflict error, reusing
   `NodePersistOutcome::Conflict` handling so there is one fencing model.
 

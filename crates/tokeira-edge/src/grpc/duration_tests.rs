@@ -146,12 +146,14 @@ fn zero_timeout_presence_on_start_and_signal_with_start() {
             let plain = matches!(command, Command::Start(_));
             let transition = BasicKernel.apply(LoadedRun::Absent, command).unwrap();
             if plain && execution == Some(0) && run == Some(0) {
+                // The last line says that both limits of the event are zero.
                 const FROZEN_START: &[u8] = &[
                     178, 144, 173, 162, 5, 1, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 55, 2, 119, 102,
                     5, 113, 117, 101, 117, 101, 0, 0, 0, 0, 7, 114, 101, 113, 117, 101, 115, 116,
-                    0, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0,
-                    1, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 20,
+                    0, 0, 0, 0, 0, 0, 0, 0, 1, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, //
+                    216, 174, 173, 162, 5, 1, 26, 3, 1, 0, 3,
                 ];
                 let bytes =
                     tokeira_storage::codec::encode_history_events(&transition.history_events[..1])
@@ -279,7 +281,8 @@ fn child_run_is_bounded_by_execution_at_admission() {
                 178, 144, 173, 162, 5, 1, 10, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 59, 8, 5, 99, 104,
                 105, 108, 100, 2, 119, 102, 5, 113, 117, 101, 117, 101, 0, 16, 216, 169, 71, 54,
                 237, 219, 117, 45, 101, 100, 103, 101, 45, 110, 115, 33, 1, 7, 100, 101, 102, 97,
-                117, 108, 116, 0, 0, 0, 1, 0, 0, 1, 0, 0, 20, 0, 0, 0, 0, 0, 0,
+                117, 108, 116, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0, 0, 0, //
+                216, 174, 173, 162, 5, 1, 26, 3, 1, 0, 3,
             ];
             assert_eq!(bytes, FROZEN_CHILD);
         }
@@ -728,6 +731,64 @@ fn retry_durations_validate_and_cap_each_interval() {
     }
 }
 
+fn standalone_retry_policy(
+    policy: proto_common::RetryPolicy,
+) -> Result<proto_common::RetryPolicy, ProtoConversionError> {
+    let request = workflowservice::StartActivityExecutionRequest {
+        activity_id: "activity".into(),
+        activity_type: Some(proto_common::ActivityType {
+            name: "type".into(),
+        }),
+        start_to_close_timeout: Some(wire(1, 0)),
+        retry_policy: Some(policy),
+        ..Default::default()
+    };
+    standalone_activity_options(&request, 1000).map(|(_, policy)| policy)
+}
+
+// The default maximum is a product of signed nanoseconds, which can wrap
+// (common/retrypolicy/retry_policy.go:80-122 @ v1.32.0).
+#[test]
+fn a_standalone_start_keeps_the_default_maximum_that_was_checked() {
+    for (initial, attempts, maximum) in [
+        (wire(3, 0), 0, Some(wire(300, 0))),
+        (
+            wire(190_000_000, 0),
+            0,
+            Some(wire(553_255_926, 290_448_384)),
+        ),
+        (wire(4_611_686_018, 427_387_904), 0, Some(wire(0, 0))),
+        (wire(100_000_000, 0), 0, None),
+        (wire(185_000_000, 0), 0, None),
+        // One attempt never retries, so nothing about it is judged, cut or rewritten.
+        (
+            wire(100_000_000, 0),
+            1,
+            Some(wire(-8_446_744_073, -709_551_616)),
+        ),
+        (wire(1, -1), 1, Some(wire(99, 999_999_900))),
+    ] {
+        let sent = proto_common::RetryPolicy {
+            initial_interval: Some(initial),
+            backoff_coefficient: f64::INFINITY,
+            maximum_attempts: attempts,
+            ..Default::default()
+        };
+        let Some(maximum) = maximum else {
+            let error = standalone_retry_policy(sent).unwrap_err().to_string();
+            assert!(error.contains("MaximumInterval"), "{initial:?}: {error}");
+            continue;
+        };
+        let cut = initial.seconds > 3_153_600_000;
+        let expected = proto_common::RetryPolicy {
+            initial_interval: Some(if cut { wire(3_153_600_000, 0) } else { initial }),
+            maximum_interval: Some(maximum),
+            ..sent.clone()
+        };
+        assert_eq!(standalone_retry_policy(sent).unwrap(), expected);
+    }
+}
+
 #[test]
 fn retry_command_and_standalone_durations_validate_and_cap() {
     for initial in [true, false] {
@@ -747,19 +808,20 @@ fn retry_command_and_standalone_durations_validate_and_cap() {
                 policy.maximum_interval = Some(value);
                 "MaximumInterval"
             };
-            let standalone =
-                standalone_activity_durations(&workflowservice::StartActivityExecutionRequest {
-                    retry_policy: Some(policy.clone()),
-                    ..Default::default()
-                });
+            // The start and all three commands default the maximum before
+            // applying the duration cap. Supply it explicitly to isolate capping from a
+            // signed overflow (common/retrypolicy/retry_policy.go:89-95,114-122 @ v1.32.0).
+            if initial && error.is_none() {
+                policy.maximum_interval = Some(value);
+            }
+            let standalone = standalone_retry_policy(policy.clone());
             if let Some(error) = error {
                 assert_eq!(
                     standalone.unwrap_err().to_string(),
                     format!("invalid {name} set on retry policy: {error}")
                 );
             } else {
-                standalone.unwrap();
-                let recorded = crate::chasm_activity::defaulted_retry_policy(Some(&policy));
+                let recorded = standalone.unwrap();
                 assert_eq!(
                     if initial {
                         recorded.initial_interval
@@ -768,12 +830,6 @@ fn retry_command_and_standalone_durations_validate_and_cap() {
                     },
                     Some(wire(3_153_600_000, 0))
                 );
-            }
-            // All three commands default the maximum before applying the
-            // duration cap. Supply it explicitly to isolate capping from a
-            // signed overflow (common/retrypolicy/retry_policy.go:89-95,114-122 @ v1.32.0).
-            if initial && error.is_none() {
-                policy.maximum_interval = Some(value);
             }
             for (mut attributes, cause, _) in command_cases(wire(1, 0)) {
                 let prefix = match &mut attributes {

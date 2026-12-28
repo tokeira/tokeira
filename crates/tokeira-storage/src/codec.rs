@@ -12,82 +12,143 @@
 //!
 //! # History batches
 //!
-//! TKHB and TKH2 use the frozen three-field event in `history_v2`. TKH3
-//! carries a true activity `use_workflow_build_id`, a worker stamp or nonzero
-//! redirect counter on either task start, nonzero routing revisions, command
-//! annotations, child-only requests, external cancel reasons, Nexus cancellation
-//! failures, child overrides, true build inheritance flags, versioned starts
-//! with builds or source stamps, starts with a recorded execution deadline and
-//! completed updates whose outcome is set but empty.
-//! One such event selects TKH3 for the whole batch and at least version 9 for
-//! snapshots containing it. An unlimited start keeps TKH2 and snapshot version
-//! 8 unless another field requires a newer layout. Other batches keep their
-//! TKH2 bytes and History Size.
-//!
-//! Expect TKH3 on most runs. The Go SDK defaults the flag on for same-queue
-//! activities and reports a build even when versioning is off
-//! (`internal/worker_version_sets.go:365-377` and
-//! `internal/internal_task_pollers.go:1150-1154,1407-1411` in Go SDK v1.44.0).
-//! There is no write gate. A previous release rejects the first TKH3 batch
-//! it reads with [`BlobFormatError`], even on an unversioned workflow.
-//!
-//! Append event variants to both kind definitions in the same order. New
-//! discriminants are self-identifying. Add positional fields to TKH3 until
-//! it ships, extending `requires_v3` and the frozen fixtures together. Once
-//! released, freeze that layout too before changing any field boundaries.
-//!
-//! # The state extension
-//!
-//! A hot-state blob may carry data that is not part of `WorkflowState`'s positional
-//! layout in a *state extension* written after the state (activity-heartbeat-time,
-//! Requirement 1):
-//!
 //! ```text
-//! varint WORKFLOW_STATE_ENVELOPE_VERSION    the envelope
-//! WorkflowState (postcard)                  shared run fields
-//! [ bool, Option<BuildId>, ActivityBuilds ] TKW5/6: Nexus flag, inherited build, activity builds
-//! [ Option<Vec<ChildAtClose>> ]             TKW6 only, including None for repeated live IDs
+//! varint HISTORY_BATCH_ENVELOPE_VERSION     the envelope, always TKH2
+//! Vec<Event> (postcard)                     the events as release 0.9.1 reads them
 //! [ varint WORKFLOW_STATE_EXTENSION_MAGIC   absent when no section has data
 //!   Vec<ExtensionSection { tag, payload }> ] each tag once, in ascending order
 //! ```
 //!
-//! A release that knows a blob's envelope version decodes the state with
-//! `postcard::from_bytes` or `take_from_bytes`, which leave the bytes after it, so a
-//! release still reads a blob whose extension carries sections it doesn't know; it
-//! drops their data when it rewrites the run. Tokeira 0.2.0 to 0.5.1 read the
-//! extension that way. Invalid framing fails with [`StateExtensionError`]. The reader
-//! skips unknown sections and discards unusable worker observations for Describe.
+//! This release writes no other envelope. While a fleet is upgraded in place, a
+//! worker can poll through a node of 0.9.1 for a run that has moved to this
+//! release, and that node reads the run's history. One batch that it refuses
+//! would fail the poll, and the task after it, until the queue's home has moved
+//! too. A plain Go worker is enough for that: it asks for activities on the
+//! run's build and reports a build even when versioning is off
+//! (`internal/worker_version_sets.go:365-377` and
+//! `internal/internal_task_pollers.go:1150-1154,1407-1411` in Go SDK v1.44.0).
 //!
-//! - A section carries only data whose absence leaves a reader's behaviour as it was
-//!   before that data existed. Anything else needs a new envelope version.
+//! 0.9.1 decodes the events with `postcard::from_bytes`, which leaves the bytes
+//! after them. So the events have the frozen layout of `history_v2`, and what
+//! that has no place for stands in the sections:
+//!
+//! | Section | Holds | 0.9.1 reads instead |
+//! |---|---|---|
+//! | 26 | which workflow limits are zero | no limit, since it takes a zero for a deadline that has passed (`zero_limits`) |
+//! | 27 | everything else that an event gained | the event without it, or one of a kind that it has (`history_details`) |
+//!
+//! A section names an event by its place in the batch. A batch without a section
+//! has the bytes that 0.9.1 gives it, and one that 0.9.1 wrote comes out with
+//! the same bytes again. That keeps History Size the same, and a prepared run,
+//! whose batches are compared by their bytes, valid.
+//!
+//! What a later release has to do:
+//!
+//! - It appends a new kind to the live events and, marked `skip`, to
+//!   `history_v2`, and decides in `history_details` what this release and 0.9.1
+//!   read instead.
+//! - What this release can't decode needs a new section, because an unknown
+//!   detail inside section 27 refuses the batch. This reader skips a section
+//!   that it doesn't know. It still refuses bytes after the events that aren't
+//!   an extension: something would be lost there without a word.
+//! - The substitutes are part of the format, because a reader refuses a detail
+//!   beside another event than the one that the writer would have put there.
+//!
+//! TKHB and TKH3 are read as well. TKHB has the events of TKH2. Builds between
+//! 0.9.1 and this release wrote TKH3, with the live events of that time, and the
+//! word must never be used for another layout.
+//!
+//! # A run's state
+//!
+//! ```text
+//! varint WORKFLOW_STATE_ENVELOPE_VERSION    the envelope, always TKW4
+//! WorkflowState (postcard)                  the run as release 0.9.1 reads it
+//! [ varint WORKFLOW_STATE_EXTENSION_MAGIC   absent when no section has data
+//!   Vec<ExtensionSection { tag, payload }> ] each tag once, in ascending order
+//! ```
+//!
+//! This release writes no other envelope, and a node of 0.9.1 can read every
+//! run while a fleet is upgraded in place. One refused run would stop that
+//! node's discovery of workflow tasks for every run behind it. The words of
+//! `DEVELOPMENT_ENVELOPES` belonged to builds between the two releases. They are
+//! refused, and a store with them must be created again.
+//!
+//! A release that knows a blob's envelope decodes the state with
+//! `postcard::from_bytes` or `take_from_bytes`, which leave the bytes after it,
+//! and skips the sections that it doesn't know. It drops their data when it
+//! rewrites the run. Tokeira 0.2.0 to 0.9.1 read the extension that way.
+//! Invalid framing fails with [`StateExtensionError`]. This reader skips
+//! unknown sections too, and discards unusable worker observations for
+//! Describe.
+//!
+//! - A release that can still **write** a run must be able to lose a section
+//!   that it doesn't know. 0.9.1 can't write a run that this release has
+//!   written, because a shard that has moved to this release never goes back.
+//!   So sections 9 and up may hold what this release can't do without.
+//! - What 0.9.1 reads must be true, or safe for what it does with the run. Where
+//!   it has no form for a value, the positional state holds a substitute and a
+//!   section the exact value.
+//! - The rule that makes a substitute is part of the format, because a reader
+//!   makes the substitute again and refuses a run that holds another. The rules
+//!   are `substitute` and `OLDER_CAUSE` in `older_view`, `split` in
+//!   `history_details`, `String::from_utf8_lossy` for metadata, and
+//!   `WorkflowState::activity_dispatch_queue` for an activity's build. A changed
+//!   answer takes a new tag, or the runs stored before it can't be read.
 //! - A released tag's payload layout never changes; a different layout takes a new
-//!   tag.
+//!   tag, and no tag is used twice. The extensions of all records share one row
+//!   of tags. The next free one is 28.
 //! - A change to `WorkflowState`'s positional layout takes a new envelope version
 //!   (activity-heartbeat-time, Requirement 1.11; continue-as-new-advice,
 //!   Requirement 10).
 //!
-//! # The envelope versions
+//! TKW3, TKWS and TKW2 are read as well; each freezes its positional layout.
+//! TKW3 and TKW4 both interpret an absent outbound section as empty prepared
+//! metadata. TKWS/TKW2 leave outbound preparation unknown. Upgrade such a
+//! store through Tokeira 0.9.1 before writing.
+//! TKW4 protects activity-start receipts from the older writers that would drop
+//! them. A legacy started activity without a receipt remains valid, but cannot
+//! replay an unknown start request. Section 7 has its own frozen
+//! representation, independent of the runtime's queue and receipt types.
 //!
-//! TKW5 protects an inherited build, activity builds and Nexus attempt
-//! data. TKW6 also protects repeated child IDs and the Describe copy.
-//! A run with none of these uses TKW4. The flag requires section 11
-//! exactly when Nexus start completion times or stopped deliveries are
-//! present. Activity builds hold, for each activity that has any of them,
+//! # What 0.9.1 can't read
+//!
+//! `older_view` splits a run for these sections and puts it together again. It
+//! refuses a section that doesn't fit the positional state beside it.
+//!
+//! | Section | Holds | 0.9.1 reads instead |
+//! |---|---|---|
+//! | 17 | the inherited build and the activity builds | nothing |
+//! | 18 | the pending children at close, for Describe | nothing |
+//! | 19 | every pending child but the oldest of its workflow ID | the oldest |
+//! | 20 | the run's one-time or unrecognised pinned override | a pin to the version that the next task goes to |
+//! | 20 | the child seeds with such an override | no such seed, so it can't start the child |
+//! | 21 | a failure cause kept by number | `WorkflowWorkerUnhandledFailure` |
+//! | 22 | payload metadata that isn't UTF-8 | the text that 0.9.1 makes of it |
+//! | 23 | such overrides in events that wait in the buffer | the same pin, or a cleared override |
+//! | 24 | the run's legacy build, and that an activity follows it | no build of the run, and for each activity the build that it is routed to |
+//! | 25 | what makes an event that waits in the buffer one of a new kind | the event that it reads in history too |
+//!
+//! Section 22 speaks of the bytes of the positional state, wherever a payload
+//! is in them, so the codec puts the exact values back before anything else. A
+//! projection entry and a visibility row's memo can end with an extension too,
+//! which holds this section alone. 0.9.1 ignores what follows them.
+//!
+//! A work row of this release must also be the one that 0.9.1 derives from the
+//! same bytes. It takes any other for an old row and passes over it without a
+//! word, so the work waits until its queue's home has moved. The tests compare
+//! the rows of both releases for every kind of run.
+//!
+//! Activity builds hold, for each activity that has any of them,
 //! its assignment arm, whether a deployment worker started it and the build
 //! its current attempt was offered on before the run's build moved, in
 //! activity ID order and keyed by schedule event. An unversioned run has
-//! none. All three envelopes protect
-//! required activity-start receipts from older writers that would drop them. It also reads TKW3, TKWS and TKW2;
-//! each released envelope version freezes its positional layout. TKW3 and TKW4 both interpret
-//! an absent outbound section as empty prepared metadata. TKWS/TKW2 still mean
-//! unknown outbound preparation and require the checked cutover before writing.
-//! A legacy started activity without a receipt remains valid, but cannot replay an
-//! unknown start request. Section 7 has its own frozen representation, independent
-//! of the runtime's queue and receipt types.
+//! none.
+//!
+//! # The other sections
 //!
 //! Section 12 ([`UNVERSIONED_TRANSITION_SECTION`]) marks a transition whose
 //! target has no deployment. An earlier reader sees no transition and
-//! drops the marker on rewrite. The next differing poll on a reader that
+//! would drop the marker on rewrite. The next differing poll on a reader that
 //! knows the marker can initiate the move again.
 //!
 //! Section 13 ([`TARGET_REVISIONS_SECTION`]) keeps a notification and a decline
@@ -106,11 +167,11 @@
 //! A timeout or cancellation of a transient start therefore records the
 //! same stamp with or without it, as v1.32.0 does from durable activity info
 //! (service/history/workflow/mutable_state_impl.go:4303-4338,4455-4472 @ v1.32.0).
-//! An activity's empty positional build requests compatibility. When the
-//! run's build moves while an attempt of an activity scheduled without a
-//! workflow assignment is in matching, its offered build keeps a
-//! redelivered attempt on that build, or on unversioned workers when the run
-//! had none, as a spooled task stays in its backlog
+//! An activity's empty build requests compatibility. When the run's build
+//! moves while an attempt of an activity scheduled without a workflow
+//! assignment is in matching, its offered build keeps a redelivered attempt on
+//! that build, or on unversioned workers when the run had none, as a spooled
+//! task stays in its backlog
 //! (service/matching/task_queue_partition_manager.go:889-950,952-973 @ v1.32.0).
 //! Unversioned is an explicit variant, never an empty build. Both stores
 //! check offers before a commit as well as on read.
@@ -145,8 +206,8 @@
 //!
 //! Section [`HELD_UPDATE_CALLBACKS_SECTION`] keeps repeat callers' callbacks
 //! in arrival order while their update awaits acceptance. Older writers
-//! discard the section on rewrite. An older reader cannot decode a buffered
-//! or recorded [`tokeira_kernel::HistoryEventKind::WorkflowUpdateCallbacksAttached`].
+//! discard the section on rewrite. An older reader cannot decode a recorded
+//! [`tokeira_kernel::HistoryEventKind::WorkflowUpdateCallbacksAttached`].
 //!
 //! Section [`ACTIVITY_PAUSE_IDS_SECTION`] is a frozen postcard
 //! `Vec<(String, String)>` of (activity id, pause request id) in activity-id
@@ -169,13 +230,17 @@
 //! This module is deliberately outside the `dsql` feature: the in-memory store needs
 //! the same envelopes and size function.
 
-use std::collections::BTreeSet;
+use std::{
+    borrow::Cow,
+    collections::{BTreeSet, HashSet},
+    sync::Mutex,
+};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use time::OffsetDateTime;
 use tokeira_kernel::{HistoryEvent, TimerState, WorkflowState, state::Priority};
-use tokeira_types::{EventPrincipal, RunKey};
+use tokeira_types::{EventPrincipal, Memo, RunKey};
 
 use crate::{BacklogPayload, ProjectionContext};
 
@@ -183,25 +248,38 @@ mod activity_receipts;
 #[cfg(test)]
 mod activity_start_tests;
 #[cfg(test)]
+mod buffered_events_tests;
+#[cfg(test)]
 pub(crate) mod child_tests;
+mod history_details;
+#[cfg(test)]
+pub(crate) mod history_details_tests;
 mod history_v2;
 pub(crate) use history_v2::Event as SnapshotEventV8;
+mod older_view;
+#[cfg(test)]
+mod older_view_tests;
 #[cfg(test)]
 mod outbound_tests;
+mod text_metadata;
+#[cfg(test)]
+mod text_metadata_tests;
+#[cfg(test)]
+mod unknown_form_tests;
+mod zero_limits;
+#[cfg(test)]
+pub(crate) mod zero_limits_tests;
 
 use activity_receipts::validate_activity_receipts;
+use text_metadata::ExactMetadata;
 
-/// Envelope (`"TKW5"`) for a run with required Nexus attempt data, an
-/// inherited build or activity builds. A TKW4 reader must refuse it: on
-/// rewrite it would drop the section 11 requirement and resume a stopped
-/// Nexus delivery, lose which assignment was inherited, and lose the builds
-/// that transient history stamps and redelivered offers depend on.
-const WORKFLOW_STATE_V5: u32 = 0x544B_5735;
-// An older reader must refuse this before decoding the workflow-ID pairs
-// into a map or discarding a closed parent's Describe rows on rewrite.
-const WORKFLOW_STATE_V6: u32 = 0x544B_5736;
+// `"TKW5"` and `"TKW6"`. Development builds after 0.9.1 wrote them and no
+// release did. The words must never be used again, because a store may still
+// hold them.
+const DEVELOPMENT_ENVELOPES: [u32; 2] = [0x544B_5735, 0x544B_5736];
 
-/// Default envelope (`"TKW4"`). Older writers must not drop required activity-start receipts.
+/// The envelope of every write (`"TKW4"`), which 0.9.1 reads too. Older writers
+/// must not drop required activity-start receipts.
 pub const WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5734;
 
 /// Outbound-aware envelope (`"TKW3"`), with no activity-start receipts.
@@ -210,14 +288,14 @@ pub const PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_573
 /// Original envelope (`"TKWS"`), retained for explicit legacy reads.
 pub const PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5753;
 
-/// Pre-outbound envelope (`"TKW2"`), decoded as legacy until checked preparation.
+/// Pre-outbound envelope (`"TKW2"`). Upgrade a store with these rows through 0.9.1.
 pub const PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION: u32 = 0x544B_5732;
 
-/// One event outside the frozen TKH2 layout selects `"TKH3"` for the
-/// whole batch, including a child-only request or a nonempty cancel reason.
+/// Batches with the live event layout (`"TKH3"`), which builds between 0.9.1 and
+/// this release wrote. They are read and never written.
 pub const HISTORY_BATCH_V3: u32 = 0x544B_4833;
 
-/// Default envelope for batches that fit the frozen event layout (`"TKH2"`).
+/// The envelope of every write (`"TKH2"`), which 0.9.1 reads too.
 pub const HISTORY_BATCH_ENVELOPE_VERSION: u32 = 0x544B_4832;
 
 /// History before required child reuse-policy persistence (`"TKHB"`).
@@ -250,7 +328,8 @@ pub const HISTORY_ADMITTED_UPDATES_SECTION: u32 = 4;
 /// it did before the set existed.
 pub const COMPLETED_UPDATES_SECTION: u32 = 5;
 
-/// Required outbound-state layout, protected by the new state envelope.
+/// Required outbound-state layout, protected by the state envelope. Child seeds
+/// that 0.9.1 can't read are in [`VERSIONING_OVERRIDES_SECTION`] instead.
 pub const OUTBOUND_STATE_SECTION: u32 = 6;
 
 /// Required activity-start receipts, protected by the TKW4 state envelope.
@@ -285,7 +364,7 @@ pub const TARGET_REVISIONS_SECTION: u32 = 13;
 /// Pending activities' deployment observations, for Describe only. Each
 /// entry names an activity a deployment worker started, and the reader
 /// applies just its last deployment version. The positional deployment
-/// flag and assignment in the TKW5 activity builds stay authoritative.
+/// flag and assignment in [`BUILDS_SECTION`] stay authoritative.
 pub const WORKER_OBSERVATIONS_SECTION: u32 = 14;
 
 /// The current workflow task's legacy build and redirect counter, a frozen
@@ -295,6 +374,64 @@ pub const WORKFLOW_TASK_BUILD_SECTION: u32 = 15;
 /// Only activities whose original retry limit was saved need this section.
 /// A saved absence prevents a later edit from introducing a limit.
 pub const ACTIVITY_RETRY_EXPIRATIONS_SECTION: u32 = 16;
+
+/// The build that the run inherited and its activity builds, a frozen postcard
+/// `(Option<BuildId>, Vec<(id, schedule event, assignment, deployment seen,
+/// offered build)>)`. Written when the run has either.
+pub const BUILDS_SECTION: u32 = 17;
+
+/// The pending children at close that Describe shows, a frozen postcard
+/// `Vec<ChildAtClose>`. Written for every run that this release closes, also
+/// when the list is empty.
+pub const CHILDREN_AT_CLOSE_SECTION: u32 = 18;
+
+/// The pending children that share a workflow ID with an older one, a frozen
+/// postcard `Vec<ChildWorkflowState>` by ascending initiating event.
+pub const YOUNGER_CHILDREN_SECTION: u32 = 19;
+
+/// Overrides of a kind that 0.9.1 doesn't have, a frozen postcard
+/// `(Option<VersioningOverride>, map from initiating event to ChildStartSeed)`:
+/// the run's own, and the child seeds that hold one.
+pub const VERSIONING_OVERRIDES_SECTION: u32 = 20;
+
+/// The number of a failure cause without a name here, a frozen postcard `i32`.
+pub const REPORTED_CAUSE_SECTION: u32 = 21;
+
+/// The metadata values of payloads that aren't UTF-8, a frozen postcard
+/// `Vec<(u64, Vec<u8>)>` of the exact values. In a state it speaks of the
+/// positional state, in any other record of the whole value. The number is the
+/// distance from the first byte of that to the length of the text that is stored
+/// in the value's place.
+pub const EXACT_METADATA_SECTION: u32 = 22;
+
+/// Overrides as in [`VERSIONING_OVERRIDES_SECTION`], in options events that wait
+/// in the buffer: a frozen postcard `Vec<(u32, VersioningOverride)>` by
+/// ascending position in the buffer.
+pub const BUFFERED_OVERRIDES_SECTION: u32 = 23;
+
+/// The builds of a run without a deployment and of its activities, where 0.9.1
+/// would route by them to other workers than this release does: a frozen
+/// postcard `(Option<BuildId>, Vec<(activity id, Option<BuildId>)>)`. First
+/// the run's legacy build, then by ascending ID the own build of each activity
+/// that is routed to another. An empty build marks one that follows its run.
+pub const OWN_BUILDS_SECTION: u32 = 24;
+
+/// What the events that wait in the buffer hold and 0.9.1 has no place for, a
+/// frozen postcard `Vec<(u32, Vec<EventDetail>)>` by ascending position in the
+/// buffer. The same details stand in [`EVENT_DETAILS_SECTION`] once the event is
+/// in history. The tags differ, because that one speaks of a batch.
+pub const BUFFERED_EVENT_DETAILS_SECTION: u32 = 25;
+
+/// The workflow limits of zero in a batch of history with the envelope
+/// [`HISTORY_BATCH_ENVELOPE_VERSION`], a frozen postcard `Vec<(u32, u8)>` by
+/// ascending position in the batch. The number is 1 for the execution limit, 2
+/// for the run limit and 3 for both.
+pub const ZERO_LIMITS_SECTION: u32 = 26;
+
+/// What the events of a history batch hold and 0.9.1 has no place for, a frozen
+/// postcard `Vec<(u32, Vec<EventDetail>)>` by ascending position in the batch.
+/// An event without a detail has no entry.
+pub const EVENT_DETAILS_SECTION: u32 = 27;
 
 pub(crate) fn has_nexus_attempt_extension(state: &WorkflowState) -> bool {
     state
@@ -331,41 +468,58 @@ pub fn workflow_state_envelope(bytes: &[u8]) -> u32 {
         .0
 }
 
-/// Retained sources are already encoded. Inspect just the envelope so a
-/// snapshot cannot advertise compatibility to a reader that rejects them.
-pub(crate) fn is_tkw5(bytes: &[u8]) -> bool {
-    matches!(
-        postcard::take_from_bytes::<u32>(bytes),
-        Ok((WORKFLOW_STATE_V5, _))
-    )
+/// The tags of the sections in a `workflow_hot.state_data` blob, in their order,
+/// so tests can show what a run stored beside its positional state.
+///
+/// # Panics
+///
+/// Panics if `bytes` is not the state of a run.
+#[cfg(any(test, feature = "test-support"))]
+pub fn workflow_state_sections(bytes: &[u8]) -> Vec<u32> {
+    let ((_, _), extension) =
+        postcard::take_from_bytes::<(u32, WorkflowState)>(bytes).expect("workflow state");
+    if extension.is_empty() {
+        return Vec::new();
+    }
+    decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension)
+        .expect("state extension")
+        .into_iter()
+        .map(|section| section.tag)
+        .collect()
 }
 
-/// A retained source can require snapshot 10 even after its live run
-/// disappears. Restore still validates the complete envelope before use.
-pub(crate) fn is_tkw6(bytes: &[u8]) -> bool {
-    matches!(
-        postcard::take_from_bytes::<u32>(bytes),
-        Ok((WORKFLOW_STATE_V6, _))
-    )
+/// The tags of the sections behind the events of a `history_batch.events_data`
+/// blob, in their order.
+///
+/// # Panics
+///
+/// Panics if `bytes` is not a batch as [`encode_history_events`] writes it.
+#[cfg(test)]
+pub(crate) fn history_batch_sections(bytes: &[u8]) -> Vec<u32> {
+    let (version, payload) = postcard::take_from_bytes::<u32>(bytes).expect("history envelope");
+    assert_eq!(version, HISTORY_BATCH_ENVELOPE_VERSION);
+    let extension = history_v2::decode(payload)
+        .expect("history events")
+        .extension;
+    if extension.is_empty() {
+        return Vec::new();
+    }
+    decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension)
+        .expect("history extension")
+        .into_iter()
+        .map(|section| section.tag)
+        .collect()
 }
 
-fn has_repeated_child_id(state: &WorkflowState) -> bool {
-    // The old key omitted namespace. Bound scratch space by the pending
-    // count, retaining references only until we find the first collision.
-    let mut ids = BTreeSet::new();
-    state
-        .children
-        .values()
-        .any(|child| !ids.insert(&child.child_workflow_id))
-}
-
-/// Both positional formats must protect exactly the same child data.
-pub(crate) fn needs_tkw6(state: &WorkflowState) -> bool {
-    state.closed_children_for_describe.is_some() || has_repeated_child_id(state)
+/// Whether the run has child data that neither 0.9.1 nor a snapshot before
+/// version 10 has a place for: the children at close, or two pending children
+/// with one workflow ID.
+pub(crate) fn has_newer_child_data(state: &WorkflowState) -> bool {
+    state.closed_children_for_describe.is_some() || !older_view::younger_children(state).is_empty()
 }
 
 /// Enforce the same key and close invariants in memory, where a commit
-/// can bypass serialization, and in both positional readers.
+/// can bypass serialization, and in the readers of states and snapshots.
 pub(crate) fn validate_children(state: &WorkflowState) -> std::result::Result<(), &'static str> {
     if state
         .children
@@ -416,13 +570,14 @@ fn validate_offer(
     Ok(())
 }
 
-/// The same positional data selects TKW5 and snapshot version 9.
+/// Whether the run needs activity builds in section 17, and with them snapshot
+/// version 9.
 pub(crate) fn has_activity_builds(state: &WorkflowState) -> bool {
     state.activities.values().any(has_activity_build)
 }
 
 // One activity's history- and routing-relevant versioning. The layout is
-// positional and frozen with TKW5 and snapshot version 9.
+// positional and frozen with section 17 and snapshot version 9.
 #[derive(Serialize, Deserialize)]
 struct ActivityBuild {
     id: String,
@@ -432,7 +587,7 @@ struct ActivityBuild {
     offered: Option<tokeira_kernel::OfferedBuild>,
 }
 
-/// Activity builds stored beside the positional run state in TKW5 and
+/// Activity builds stored beside the positional run state in section 17 and
 /// snapshot version 9. Only activities with data appear, sorted by ID. The
 /// schedule event distinguishes reuse of an ID, so an entry for an earlier
 /// activity cannot stamp another activity's history or move its offer.
@@ -440,6 +595,10 @@ struct ActivityBuild {
 pub(crate) struct ActivityBuilds(Vec<ActivityBuild>);
 
 impl ActivityBuilds {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     /// Capture only nondefault records in the run's deterministic map order.
     pub(crate) fn capture(state: &WorkflowState) -> Self {
         Self(
@@ -487,46 +646,12 @@ impl ActivityBuilds {
     }
 }
 
-// Keep measurement and writing on the same positional layout. A run can
-// need TKW5 just for inheritance, so the version alone no longer tells us
-// whether losing section 11 would silently resume a stopped delivery.
-struct HotState<'a>(&'a WorkflowState);
-
-impl Serialize for HotState<'_> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let state = self.0;
-        let nexus = has_nexus_attempt_extension(state);
-        if needs_tkw6(state) {
-            (
-                WORKFLOW_STATE_V6,
-                state,
-                nexus,
-                &state.inherited_build_id,
-                ActivityBuilds::capture(state),
-                &state.closed_children_for_describe,
-            )
-                .serialize(serializer)
-        } else if nexus || state.inherited_build_id.is_some() || has_activity_builds(state) {
-            (
-                WORKFLOW_STATE_V5,
-                state,
-                nexus,
-                &state.inherited_build_id,
-                ActivityBuilds::capture(state),
-            )
-                .serialize(serializer)
-        } else {
-            (WORKFLOW_STATE_ENVELOPE_VERSION, state).serialize(serializer)
-        }
-    }
-}
-
 /// Whether `state` lacks the ids of updates it has completed: an open run with
 /// completions but an empty set. Each completion this release applies adds its id,
-/// so only a state that an earlier release wrote, or rewrote and dropped the
-/// section, gets here. The stores then recover the ids from the run's history, in
-/// the read that loads the state, before the run takes a command. A closed run
-/// needs none: no update message reaches it (`update-refusals` criterion 2.8).
+/// so only a state that an earlier release wrote gets here. The stores then recover
+/// the ids from the run's history, in the read that loads the state, before the run
+/// takes a command. A closed run needs none: no update message reaches it
+/// (`update-refusals` criterion 2.8).
 pub(crate) fn completed_updates_missing(state: &WorkflowState) -> bool {
     state.is_open() && state.completed_update_count > 0 && state.completed_updates.is_empty()
 }
@@ -650,25 +775,293 @@ pub(crate) fn encode_backlog_payload_as_previous_release(
 
 /// Serialize projection delivery context for replayable projection records.
 pub fn encode_projection_context(ctx: &ProjectionContext) -> Result<Vec<u8>> {
-    encode(ctx)
+    encode_with_metadata(ctx)
 }
 
 /// Deserialize projection delivery context.
 pub fn decode_projection_context(bytes: &[u8]) -> Result<ProjectionContext> {
-    decode(bytes)
+    decode_with_metadata(bytes)
 }
 
-/// A hot-state or history blob whose leading version this build doesn't read.
+/// Serialize the memo of a visibility row.
+pub fn encode_memo(memo: &Memo) -> Result<Vec<u8>> {
+    encode_with_metadata(memo)
+}
+
+/// Deserialize the memo of a visibility row.
+pub fn decode_memo(bytes: &[u8]) -> Result<Memo> {
+    decode_with_metadata(bytes)
+}
+
+/// Whether a payload in `record`, such as an event, has a metadata value that
+/// isn't UTF-8. SDK codecs write such values, for example a nonce.
 ///
-/// The message is operator-facing. Such a blob comes from a newer release than
-/// this one, such as a state read by a node after a downgrade, or from a release
-/// older than the envelopes, whose state this release cannot read.
+/// 0.9.1 reads altered text in the place of such a value. What it only shows is
+/// right again once a node of this release shows it. But if it copies the payload
+/// into another run, the text is all that this run will ever have. So a sender
+/// asks this before it gives work to an owner that may run 0.9.1.
+///
+/// The answer costs a walk over the whole record, but no copy of it.
+pub fn holds_binary_metadata<T: Serialize + ?Sized>(record: &T) -> Result<bool> {
+    let (_, exact) = text_metadata::measure(record)?;
+    Ok(!exact.is_empty())
+}
+
+/// Encode a record whose payloads 0.9.1 reads, and which has no other section
+/// than [`EXACT_METADATA_SECTION`].
+fn encode_with_metadata<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+    let (mut bytes, exact) = text_metadata::append(Vec::new(), value)?;
+    bytes.extend(encode_sections(Vec::new(), &exact)?);
+    Ok(bytes)
+}
+
+/// Decode what [`encode_with_metadata`] wrote.
+///
+/// 0.9.1 ignores whatever follows the value. This release refuses anything but
+/// the one section, because a reader that dropped it would show the wrong bytes
+/// without a word.
+fn decode_with_metadata<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+    let (value, extension) = postcard::take_from_bytes::<T>(bytes)?;
+    if extension.is_empty() {
+        return Ok(value);
+    }
+    let sections =
+        decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension).map_err(anyhow::Error::msg)?;
+    let [
+        ExtensionSection {
+            tag: EXACT_METADATA_SECTION,
+            payload,
+        },
+    ] = &sections[..]
+    else {
+        anyhow::bail!("another section than exact metadata after the record");
+    };
+    decode_exact_metadata(&bytes[..bytes.len() - extension.len()], payload)
+        .map_err(anyhow::Error::msg)
+}
+
+/// Decode `record` with the exact values of [`EXACT_METADATA_SECTION`] in it.
+fn decode_exact_metadata<T: DeserializeOwned>(
+    record: &[u8],
+    payload: &[u8],
+) -> std::result::Result<T, &'static str> {
+    let exact = decode_exact::<ExactMetadata>(payload).ok_or("undecodable exact metadata")?;
+    let record = text_metadata::restore(record, &exact)?;
+    decode_exact(&record).ok_or("undecodable record with its exact metadata")
+}
+
+/// The extension that holds `sections`, and `exact` if there is any.
+fn encode_sections(
+    mut sections: Vec<ExtensionSection>,
+    exact: &ExactMetadata,
+) -> postcard::Result<Vec<u8>> {
+    if !exact.is_empty() {
+        let place = sections.partition_point(|section| section.tag < EXACT_METADATA_SECTION);
+        sections.insert(
+            place,
+            ExtensionSection {
+                tag: EXACT_METADATA_SECTION,
+                payload: postcard::to_allocvec(exact)?,
+            },
+        );
+    }
+    encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
+}
+
+/// A stored record in a form this build doesn't know, which a later one may have
+/// written.
+///
+/// Nodes of two releases share one store while a fleet is upgraded, so an older
+/// node can meet a form that only a newer one writes. That record is sound and
+/// another node can serve it: a caller retries, and nothing here may treat it as
+/// damaged ([`BlobFormatError`] and the other decode failures) or write over it.
+///
+/// An envelope is unknown when its first word has its kind's prefix and an
+/// unknown last byte, a numbered document when its version is above the newest
+/// this build knows.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error(
-    "{kind} blob for run {} has unsupported format version {observed:#x}; if a newer \
-     Tokeira release wrote it, run that release, and if it was written before Tokeira \
-     0.1.3, its hot state cannot be read: recreate the cluster",
-    run_key.0
+    "{kind} has form {found:#x}, which this release does not read; a newer Tokeira release \
+     may have written it"
+)]
+pub struct UnknownStoredForm {
+    /// Which persisted record was read.
+    pub kind: &'static str,
+    /// The leading word or version found.
+    pub found: u32,
+}
+
+impl UnknownStoredForm {
+    /// The unknown form behind `error`, whatever has wrapped it since the decoder.
+    pub fn in_chain(error: &anyhow::Error) -> Option<&Self> {
+        error.chain().find_map(|cause| cause.downcast_ref())
+    }
+}
+
+/// Marks a failure to make sense of what was already read for one run: bytes or a row
+/// that don't decode, a state whose parts are missing or don't fit together, or rows
+/// that contradict each other.
+///
+/// Reading again gives the same. A run's row and the parts of its state are read in
+/// one snapshot, and no commit leaves a row there without all its parts. So the mark
+/// goes on once the reads are done, and never on a read that failed. A repair may
+/// also *encode* rows, so a bare postcard error cannot justify skipping the repair.
+#[derive(Debug, thiserror::Error)]
+#[error("cannot decode {kind} for run {}", run_key.0)]
+pub(crate) struct RunDecodeError {
+    pub(crate) run_key: RunKey,
+    pub(crate) kind: &'static str,
+}
+
+#[cfg(any(feature = "dsql", feature = "test-support"))]
+impl RunDecodeError {
+    /// Marks the run's rows as damaged unless `holds`. That must be something every commit
+    /// keeps true, so that no snapshot of a sound run contradicts it.
+    pub(crate) fn unless(holds: bool, run_key: RunKey, defect: &'static str) -> Result<()> {
+        if holds {
+            return Ok(());
+        }
+        Err(anyhow::anyhow!(defect).context(Self {
+            run_key,
+            kind: "the stored rows",
+        }))
+    }
+}
+
+/// Whether `error` says that this one run can't be read by this release, because it is
+/// damaged or because a later release wrote it. A walk over runs may then pass over it.
+///
+/// Every failure that says nothing of the run answers false and must reach the
+/// caller: a failed database call, a lost fence, and a failure to write during a
+/// repair.
+pub fn is_unreadable_run(run_key: RunKey, error: &anyhow::Error) -> bool {
+    UnknownStoredForm::in_chain(error).is_some()
+        || error
+            .downcast_ref::<RunDecodeError>()
+            .is_some_and(|failure| failure.run_key == run_key)
+}
+
+/// Tell the operator of a run that `operation` passes over, for an `error` that
+/// [`is_unreadable_run`].
+fn report_unreadable_run(run_key: RunKey, operation: &'static str, error: &anyhow::Error) {
+    if let Some(form) = UnknownStoredForm::in_chain(error) {
+        tracing::warn!(?run_key, operation, %form, "skipping a run that needs a newer release");
+    } else {
+        // A run has rows in several tables, and the others can be sound.
+        let damaged = error
+            .downcast_ref::<RunDecodeError>()
+            .map(|failure| failure.kind);
+        tracing::error!(?run_key, operation, damaged, cause = ?error.root_cause(),
+            "skipping a damaged run. Check the damaged data against a known good backup");
+    }
+}
+
+/// The most damaged runs that one [`ReportedRuns`] reports, each for one operation, and
+/// the most that need a newer release.
+const REPORTED_RUNS: usize = 1_000;
+
+/// The unreadable runs that the operator has been told of by loops that go on forever.
+/// They meet such a run in every round, and a line for each time would bury the rest of
+/// the log.
+///
+/// A node that shares its store with nodes of a later release may meet any number of
+/// runs that it can't read. So these have an allowance of their own, and never use up
+/// the one of the damaged runs, which wait for a repair.
+#[derive(Debug, Default)]
+pub struct ReportedRuns(Mutex<Reports>);
+
+#[derive(Debug, Default)]
+struct Reports {
+    need_newer_release: HashSet<(RunKey, &'static str)>,
+    damaged: HashSet<(RunKey, &'static str)>,
+}
+
+impl ReportedRuns {
+    /// [`skip_unreadable_run`], but a run is reported once for each `operation`, and then
+    /// at debug level.
+    pub fn skip(&self, run_key: RunKey, operation: &'static str, error: &anyhow::Error) -> bool {
+        if !is_unreadable_run(run_key, error) {
+            return false;
+        }
+        if self.is_news(run_key, operation, error) {
+            report_unreadable_run(run_key, operation, error);
+        } else {
+            tracing::debug!(
+                ?run_key,
+                operation,
+                ?error,
+                "still skipping an unreadable run"
+            );
+        }
+        true
+    }
+
+    fn is_news(&self, run_key: RunKey, operation: &'static str, error: &anyhow::Error) -> bool {
+        let mut reports = self.0.lock().expect("reported runs lock poisoned");
+        let reported = if UnknownStoredForm::in_chain(error).is_some() {
+            &mut reports.need_newer_release
+        } else {
+            &mut reports.damaged
+        };
+        reported.len() < REPORTED_RUNS && reported.insert((run_key, operation))
+    }
+}
+
+/// Report and pass over just this run in a scan that can serve the others
+/// independently, if it [`is_unreadable_run`]. Callers must retain its rows and
+/// advance by rows examined.
+pub fn skip_unreadable_run(
+    run_key: RunKey,
+    operation: &'static str,
+    error: &anyhow::Error,
+) -> bool {
+    let skip = is_unreadable_run(run_key, error);
+    if skip {
+        report_unreadable_run(run_key, operation, error);
+    }
+    skip
+}
+
+/// Whether `error` says that a stored value was read and can't be decoded, whatever
+/// has wrapped it since the decoder.
+///
+/// The value is damaged or in a form this build doesn't know, so reading it again
+/// gives the same answer. Any other error, a database's among them, says nothing
+/// about the value, and a caller may try again.
+pub fn is_undecodable(error: &anyhow::Error) -> bool {
+    error.is::<RunDecodeError>()
+        || error.chain().any(|cause| {
+            cause.is::<postcard::Error>()
+                || cause.is::<UnknownStoredForm>()
+                || cause.is::<BlobFormatError>()
+                || cause.is::<StateExtensionError>()
+                || cause.is::<crate::value_parts::ValuePartsError>()
+                || cause.is::<crate::api::ProjectionAccumulatorError>()
+        })
+}
+
+/// The error for a `kind` document whose version isn't one that this build
+/// reads. Versions count up from one, so only one above `newest` can be a later
+/// release's; any other means a damaged document.
+pub(crate) fn unsupported_version(kind: &'static str, found: u32, newest: u32) -> anyhow::Error {
+    if found > newest {
+        UnknownStoredForm { kind, found }.into()
+    } else {
+        anyhow::anyhow!("unsupported {kind} version {found}")
+    }
+}
+
+/// A hot-state or history blob that has no envelope of its kind.
+///
+/// The message is operator-facing. Such a blob is damaged, comes from a release
+/// older than the envelopes, or from a development build whose envelopes no
+/// release took over. No node can read any of them, so a retry can't help. An
+/// envelope of a later release is [`UnknownStoredForm`] instead.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "{kind} blob for run {} has unsupported format version {observed:#x}; {}",
+    run_key.0,
+    unsupported_format_remedy(*observed)
 )]
 pub struct BlobFormatError {
     /// Which persisted blob was read: `workflow_hot.state_data` or
@@ -681,11 +1074,21 @@ pub struct BlobFormatError {
     pub observed: u32,
 }
 
-/// A hot-state blob whose bytes after the state are not a well-formed state
-/// extension.
+/// What an operator can do about a blob with this leading version.
+fn unsupported_format_remedy(observed: u32) -> &'static str {
+    if DEVELOPMENT_ENVELOPES.contains(&observed) {
+        "a development build of Tokeira wrote it and no release reads it: create the store again"
+    } else {
+        "it is damaged, or it was written before Tokeira 0.1.3 and no release reads it. \
+         Check the stored value against a known good backup"
+    }
+}
+
+/// A hot-state or history blob whose bytes after the state or the events are not
+/// a well-formed extension.
 ///
-/// Only Tokeira writes the extension, so this means a corrupt blob; the run's state
-/// is not returned.
+/// Only Tokeira writes the extension, so this means a corrupt blob; its value is
+/// not returned. A section that doesn't fit the value beside it counts as one.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{kind} blob for run {} has a malformed extension: {defect}", run_key.0)]
 pub struct StateExtensionError {
@@ -700,20 +1103,36 @@ pub struct StateExtensionError {
 /// The persisted blob kind of `workflow_hot.state_data`, as errors name it.
 const WORKFLOW_STATE_KIND: &str = "workflow_hot.state_data";
 
-/// Every new close uses TKW6 because it keeps the Describe fields, even
-/// for an empty list. Repeated active workflow IDs also require TKW6.
-/// Otherwise preserve TKW4 or TKW5. The option precedes the extension
-/// so dropping an unknown extension section cannot lose Describe rows.
+/// The persisted blob kind of `history_batch.events_data`, as errors name it.
+const HISTORY_BATCH_KIND: &str = "history_batch.events_data";
+
+/// Serialize the authoritative hot-state snapshot for one run.
+///
+/// The bytes are always ones that 0.9.1 reads. What it can't take is in sections
+/// that it skips.
 pub fn encode_workflow_state(state: &WorkflowState) -> Result<Vec<u8>> {
+    let (older, sections) = stored_parts(state)?;
+    let envelope = encode(&WORKFLOW_STATE_ENVELOPE_VERSION)?;
+    let (mut bytes, exact) = text_metadata::append(envelope, &*older)?;
+    bytes.extend(encode_sections(sections, &exact)?);
+    Ok(bytes)
+}
+
+/// The positional state and the sections that are stored for `state`. Writing
+/// and measuring both take them from here, so the two can't drift apart. Only
+/// [`EXACT_METADATA_SECTION`] is missing, because it follows from the bytes.
+fn stored_parts(state: &WorkflowState) -> Result<(Cow<'_, WorkflowState>, Vec<ExtensionSection>)> {
     validate_outbound_state(state)?;
     validate_state_extension(state).map_err(|defect| StateExtensionError {
         kind: WORKFLOW_STATE_KIND,
         run_key: state.run_key,
         defect,
     })?;
-    let mut bytes = encode(&HotState(state))?;
-    bytes.extend(encode_state_extension(state)?);
-    Ok(bytes)
+    let (older, newer_sections) = older_view::split(state)?;
+    let mut sections = state_sections(&older)?;
+    // They have the highest tags, so the order stays ascending.
+    sections.extend(newer_sections);
+    Ok((older, sections))
 }
 
 /// What a release before `activity-inputs-from-history` wrote for `state`, whose
@@ -732,14 +1151,10 @@ pub(crate) fn encode_workflow_state_as_previous_release(state: &WorkflowState) -
 /// The size [`encode_workflow_state`] writes for `state`, measured without
 /// encoding the state.
 pub fn workflow_state_encoded_len(state: &WorkflowState) -> Result<usize> {
-    validate_outbound_state(state)?;
-    validate_state_extension(state).map_err(|defect| StateExtensionError {
-        kind: WORKFLOW_STATE_KIND,
-        run_key: state.run_key,
-        defect,
-    })?;
-    let enveloped = postcard::experimental::serialized_size(&HotState(state))?;
-    Ok(enveloped + encode_state_extension(state)?.len())
+    let (older, sections) = stored_parts(state)?;
+    let (positional, exact) = text_metadata::measure(&*older)?;
+    let extension = encode_sections(sections, &exact)?;
+    Ok(varint_len(u64::from(WORKFLOW_STATE_ENVELOPE_VERSION)) + positional + extension.len())
 }
 
 /// The measured state of `run-growth-limits` (criterion 2.9): the state's
@@ -761,15 +1176,32 @@ const RETIRED_ACTIVITY_FIELDS_LEN: usize = 2;
 
 /// Deserialize the authoritative hot-state snapshot for one run.
 ///
-/// Returns [`BlobFormatError`] for a blob without the envelope and
+/// Returns [`UnknownStoredForm`] for a later release's envelope or outbound
+/// section, [`BlobFormatError`] for a blob without a known envelope and
 /// [`StateExtensionError`] for invalid framing or authoritative state.
 /// Invalid activity observations do not prevent the run from loading.
+///
+/// A state that names another run is refused as well. A caller would answer for the
+/// wrong workflow, and a commit would write the rows of both: the hot row under the key
+/// it was given, and the task rows under the state's.
 pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowState> {
+    // Extension validation runs on writes as well. Only failures inside this
+    // pure read of a single run can let a repair pass over its state.
+    decode_stored_workflow_state(run_key, bytes)
+        .and_then(|state| {
+            anyhow::ensure!(state.run_key == run_key, "the state names another run");
+            Ok(state)
+        })
+        .context(RunDecodeError {
+            run_key,
+            kind: WORKFLOW_STATE_KIND,
+        })
+}
+
+fn decode_stored_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowState> {
     let payload = envelope_payload(
         WORKFLOW_STATE_KIND,
         &[
-            WORKFLOW_STATE_V6,
-            WORKFLOW_STATE_V5,
             WORKFLOW_STATE_ENVELOPE_VERSION,
             PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION,
             PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION,
@@ -778,100 +1210,78 @@ pub fn decode_workflow_state(run_key: RunKey, bytes: &[u8]) -> Result<WorkflowSt
         run_key,
         bytes,
     )?;
-    let (mut state, extension) = postcard::take_from_bytes::<WorkflowState>(payload)?;
-    let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
-    let (requires_nexus, extension) = if matches!(version, WORKFLOW_STATE_V5 | WORKFLOW_STATE_V6) {
-        let ((nexus, inherited, builds), tail) =
-            postcard::take_from_bytes::<(bool, Option<tokeira_types::BuildId>, ActivityBuilds)>(
-                extension,
-            )?;
-        builds
-            .apply(&mut state)
-            .map_err(|defect| StateExtensionError {
-                kind: WORKFLOW_STATE_KIND,
-                run_key,
-                defect,
-            })?;
-        // A writer selects TKW5 only for one of these, so a TKW5 run with
-        // none of them, or with an empty inherited ID, is not one it wrote.
-        if (version == WORKFLOW_STATE_V5
-            && !nexus
-            && inherited.is_none()
-            && !has_activity_builds(&state))
-            || inherited.as_ref().is_some_and(|id| id.0.is_empty())
-        {
-            return Err(StateExtensionError {
-                kind: WORKFLOW_STATE_KIND,
-                run_key,
-                defect: "invalid TKW5 routing or Nexus data",
-            }
-            .into());
-        }
-        state.inherited_build_id = inherited;
-        (nexus, tail)
-    } else {
-        (false, extension)
-    };
-    let extension = if version == WORKFLOW_STATE_V6 {
-        let (rows, tail) = postcard::take_from_bytes(extension)?;
-        state.closed_children_for_describe = rows;
-        tail
-    } else {
-        extension
-    };
-    validate_children(&state).map_err(|defect| StateExtensionError {
+    let refused = |defect| StateExtensionError {
         kind: WORKFLOW_STATE_KIND,
         run_key,
         defect,
-    })?;
-    if needs_tkw6(&state) != (version == WORKFLOW_STATE_V6) {
-        return Err(StateExtensionError {
-            kind: WORKFLOW_STATE_KIND,
-            run_key,
-            defect: "child data and workflow envelope disagree",
-        }
-        .into());
+    };
+    let (mut state, extension) = postcard::take_from_bytes::<WorkflowState>(payload)?;
+    let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
+    let sections = if extension.is_empty() {
+        Vec::new()
+    } else {
+        decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension).map_err(refused)?
+    };
+    // Unlike a tag of a later release, these are known to belong elsewhere.
+    if sections
+        .iter()
+        .any(|section| matches!(section.tag, ZERO_LIMITS_SECTION | EVENT_DETAILS_SECTION))
+    {
+        return Err(refused("section of a history batch in a run's state").into());
     }
-    if !extension.is_empty() {
-        apply_state_extension(&mut state, extension).map_err(|defect| StateExtensionError {
-            kind: WORKFLOW_STATE_KIND,
-            run_key,
-            defect,
-        })?;
+    let exact = sections
+        .iter()
+        .find(|section| section.tag == EXACT_METADATA_SECTION);
+    if version != WORKFLOW_STATE_ENVELOPE_VERSION
+        && (exact.is_some() || sections.iter().any(|section| older_view::owns(section.tag)))
+    {
+        return Err(refused("section that requires the TKW4 envelope").into());
     }
+    // A later layout of the outbound section can look like a defect.
+    let unreadable = |defect| match newer_outbound_state(&sections) {
+        Some(unknown) => unknown_form_of_run(unknown, run_key),
+        None => refused(defect).into(),
+    };
+    if let Some(section) = exact {
+        let positional = &payload[..payload.len() - extension.len()];
+        state = decode_exact_metadata(positional, &section.payload).map_err(unreadable)?;
+    }
+    let held = older_view::restore(&mut state, &sections).map_err(unreadable)?;
+    apply_state_sections(&mut state, &sections).map_err(unreadable)?;
     if matches!(
         version,
-        WORKFLOW_STATE_V6
-            | WORKFLOW_STATE_V5
-            | WORKFLOW_STATE_ENVELOPE_VERSION
-            | PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION
+        WORKFLOW_STATE_ENVELOPE_VERSION | PRE_ACTIVITY_RECEIPT_WORKFLOW_STATE_ENVELOPE_VERSION
     ) {
-        // The new envelope itself distinguishes an empty prepared state from
+        // The envelope itself distinguishes an empty prepared state from
         // missing legacy metadata. Nonempty selections always require section 6.
         state.outbound.get_or_insert_with(Default::default);
         validate_outbound_state(&state)?;
     }
-    if requires_nexus != has_nexus_attempt_extension(&state) {
-        return Err(StateExtensionError {
-            kind: WORKFLOW_STATE_KIND,
-            run_key,
-            defect: "Nexus attempt extension and TKW5 flag disagree",
-        }
-        .into());
-    }
-    if !matches!(
-        version,
-        WORKFLOW_STATE_ENVELOPE_VERSION | WORKFLOW_STATE_V5 | WORKFLOW_STATE_V6
-    ) && !state.activity_start_receipts.is_empty()
-    {
-        return Err(StateExtensionError {
-            kind: WORKFLOW_STATE_KIND,
-            run_key,
-            defect: "activity-start receipts require the TKW4 envelope",
-        }
-        .into());
+    older_view::restore_last(&mut state, held, &sections).map_err(refused)?;
+    if version != WORKFLOW_STATE_ENVELOPE_VERSION && !state.activity_start_receipts.is_empty() {
+        return Err(refused("activity-start receipts require the TKW4 envelope").into());
     }
     Ok(state)
+}
+
+/// The later version of the outbound section among refused `sections`, if they
+/// have one. A later layout can fail to decode before its version is compared, so
+/// this reads the version alone. Only refused sections are searched.
+fn newer_outbound_state(sections: &[ExtensionSection]) -> Option<UnknownStoredForm> {
+    let section = sections
+        .iter()
+        .find(|section| section.tag == OUTBOUND_STATE_SECTION)?;
+    let (found, _) = postcard::take_from_bytes::<u32>(&section.payload).ok()?;
+    (found > tokeira_kernel::OUTBOUND_STATE_VERSION).then_some(UnknownStoredForm {
+        kind: "outbound state",
+        found,
+    })
+}
+
+/// Name the run for the log. The typed error leaves it out, so that no public
+/// answer built from that error can carry it.
+fn unknown_form_of_run(unknown: UnknownStoredForm, run_key: RunKey) -> anyhow::Error {
+    anyhow::Error::new(unknown).context(format!("read stored data of run {}", run_key.0))
 }
 
 fn validate_outbound_state(state: &WorkflowState) -> Result<()> {
@@ -960,8 +1370,15 @@ fn validate_held_requests(
     Ok(())
 }
 
-/// The state extension for `state`, or no bytes when no section has data.
+/// Sections 1 to 16 of `state` as an extension, or no bytes when none has data.
+///
+/// A snapshot stores exactly these beside a run, since its own layout holds the
+/// rest. A stored run gets more, from [`stored_parts`].
 pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<Vec<u8>> {
+    encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &state_sections(state)?)
+}
+
+fn state_sections(state: &WorkflowState) -> postcard::Result<Vec<ExtensionSection>> {
     // `activities` is a `BTreeMap`, so entries come out in activity-id order.
     let heartbeats = state
         .activities
@@ -1134,18 +1551,29 @@ pub(crate) fn encode_state_extension(state: &WorkflowState) -> postcard::Result<
             payload: postcard::to_allocvec(&expirations)?,
         });
     }
-    encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)
+    Ok(sections)
 }
 
-/// Apply a state extension to the state decoded from the same blob or run.
+/// Apply what [`encode_state_extension`] wrote for the same run.
 ///
-/// On error the caller must discard `state`. A defect confined to the
-/// worker observations affects only the deployment shown by Describe.
+/// On error the caller must discard `state`.
 pub(crate) fn apply_state_extension(
     state: &mut WorkflowState,
     bytes: &[u8],
 ) -> std::result::Result<(), &'static str> {
-    for section in decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, bytes)? {
+    apply_state_sections(
+        state,
+        &decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, bytes)?,
+    )
+}
+
+/// Apply sections 1 to 16. A defect confined to the worker observations affects
+/// only the deployment shown by Describe.
+fn apply_state_sections(
+    state: &mut WorkflowState,
+    sections: &[ExtensionSection],
+) -> std::result::Result<(), &'static str> {
+    for section in sections {
         if section.tag == USED_WORKER_DEPLOYMENT_VERSIONS_SECTION {
             state.used_worker_deployment_versions = Some(
                 decode_exact::<Vec<String>>(&section.payload)
@@ -1348,7 +1776,8 @@ pub(crate) fn apply_state_extension(
                 state.workflow_task_redirect_counter = counter;
                 validate_workflow_task_build(state)?;
             }
-            // A later release's section: its data is safe to drop by rule.
+            // `older_view` applies its own sections. Any other is a later
+            // release's, which may be written only if this one can lose it.
             _ => {}
         }
     }
@@ -1520,19 +1949,39 @@ pub(crate) fn decode_exact<T: DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 /// Serialize one committed history batch.
 ///
 /// Batches are encoded as a vector because DSQL row limits and transaction shape are
-/// controlled by the commit path, not by individual event rows.
+/// controlled by the commit path, not by individual event rows. The layout is one
+/// that 0.9.1 reads, whatever the events hold.
 pub fn encode_history_events(events: &[HistoryEvent]) -> Result<Vec<u8>> {
-    if events.iter().any(requires_v3) {
-        encode_enveloped(HISTORY_BATCH_V3, &events)
-    } else {
-        encode_enveloped(HISTORY_BATCH_ENVELOPE_VERSION, &history_v2::Batch(events))
+    let mut bytes = encode_enveloped(HISTORY_BATCH_ENVELOPE_VERSION, &events.len())?;
+    let mut details = Vec::new();
+    for (place, event) in (0_u32..).zip(events) {
+        anyhow::ensure!(
+            !history_details::holds_unversioned_move(event),
+            "an inherited move to unversioned would be lost"
+        );
+        let of_event;
+        (bytes, of_event) = history_details::append(bytes, event)?;
+        if !of_event.is_empty() {
+            details.push((place, of_event));
+        }
     }
+    let mut sections = Vec::from_iter(zero_limits::section(events)?);
+    if !details.is_empty() {
+        sections.push(ExtensionSection {
+            tag: EVENT_DETAILS_SECTION,
+            payload: postcard::to_allocvec(&details)?,
+        });
+    }
+    bytes.extend(encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections)?);
+    Ok(bytes)
 }
 
-/// Snapshot 8 embeds the same frozen events as TKH2. Both writers must
-/// switch layouts before discarding any field needed for replay.
-pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
-    !event.event_group_markers.is_empty()
+/// Whether a snapshot of version 8 has no place for a part of the event. It
+/// embeds the events of `history_v2` without what a batch stores after them.
+/// The writer must switch layouts before it discards a field that replay needs.
+pub(crate) fn exceeds_snapshot_v8(event: &HistoryEvent) -> bool {
+    zero_limits::of(event) != 0
+        || !event.event_group_markers.is_empty()
         || event.user_metadata.is_some()
         || matches!(
             event.kind,
@@ -1543,7 +1992,7 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
         || event.kind.child_workflow_only()
         || event.kind.child_versioning_override().is_some()
         || event.kind.inherit_build_id()
-        // Replay ignores an empty ID, but TKH2 would lose its presence.
+        // Replay ignores an empty ID, but the frozen event would lose its presence.
         || matches!(
             event.kind,
             tokeira_kernel::HistoryEventKind::WorkflowExecutionStartedV2 {
@@ -1581,7 +2030,7 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
                 info.last_notified_revision != 0 || info.declined_revision != 0
             }),
             // The frozen events hold the live outcome type, whose first two
-            // variants are all that a TKH2 reader knows. Inside TKH2 a third
+            // variants are all that a reader of version 8 knows. There a third
             // would be an unknown variant in a layout that reader accepts.
             tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
                 outcome, ..
@@ -1595,10 +2044,13 @@ pub(crate) fn requires_v3(event: &HistoryEvent) -> bool {
 
 /// Deserialize a committed history batch.
 ///
-/// Returns [`BlobFormatError`] for a blob without the envelope.
+/// Returns [`UnknownStoredForm`] for a later release's envelope,
+/// [`BlobFormatError`] for a blob without the envelope, and
+/// [`StateExtensionError`] for bytes after the events that aren't an extension
+/// which fits them. It skips the sections of a later release.
 pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<HistoryEvent>> {
     let payload = envelope_payload(
-        "history_batch.events_data",
+        HISTORY_BATCH_KIND,
         &[
             HISTORY_BATCH_V3,
             HISTORY_BATCH_ENVELOPE_VERSION,
@@ -1609,45 +2061,129 @@ pub fn decode_history_events(run_key: RunKey, bytes: &[u8]) -> Result<Vec<Histor
     )?;
     let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
     if version == HISTORY_BATCH_V3 {
-        decode(payload)
-    } else {
-        history_v2::decode(payload)
+        return decode(payload);
     }
+    let history_v2::Decoded {
+        mut events,
+        stored,
+        extension,
+    } = history_v2::decode(payload)?;
+    if extension.is_empty() {
+        return Ok(events);
+    }
+    let refused = |defect| StateExtensionError {
+        kind: HISTORY_BATCH_KIND,
+        run_key,
+        defect,
+    };
+    let sections = decode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, extension).map_err(refused)?;
+    let section = |tag| {
+        let section = sections.iter().find(|section| section.tag == tag);
+        section.map(|section| section.payload.as_slice())
+    };
+    // An event with exact metadata is decoded again from its stored bytes, so
+    // whatever was changed in it before would be lost.
+    if let Some(payload) = section(EVENT_DETAILS_SECTION) {
+        history_details::restore(&mut events, &stored, payload).map_err(refused)?;
+    }
+    if let Some(payload) = section(ZERO_LIMITS_SECTION) {
+        zero_limits::restore(&mut events, payload).map_err(refused)?;
+    }
+    Ok(events)
 }
 
-// A late annotation or revision changes the size of earlier starts, even
-// ones with zero revisions. Keep both sizes until the split so each new
-// batch can select its own envelope without rescanning.
+/// How many bytes one event adds to its batch: in its own place, and in each
+/// section that names it (0 for one that doesn't).
 #[derive(Clone, Copy)]
-struct EventBytes {
-    v2: Option<usize>,
-    v3: usize,
+struct EventLen {
+    bytes: usize,
+    zero_limits: usize,
+    details: usize,
 }
 
-impl EventBytes {
+impl EventLen {
     fn measure(event: &HistoryEvent) -> Result<Self> {
+        let (bytes, details) = history_details::measure(event)?;
         Ok(Self {
-            v2: (!requires_v3(event))
-                .then(|| {
-                    postcard::experimental::serialized_size(&history_v2::EventRef::from(event))
-                })
-                .transpose()?,
-            v3: postcard::experimental::serialized_size(event)?,
+            bytes,
+            zero_limits: usize::from(zero_limits::of(event) != 0),
+            details: if details.is_empty() {
+                0
+            } else {
+                postcard::experimental::serialized_size(&details)?
+            },
         })
     }
+}
 
-    fn append(self, event: Self) -> Self {
+/// The length of a batch that grows by one event at a time.
+#[derive(Clone, Copy, Default)]
+struct BatchLen {
+    events: usize,
+    bytes: usize,
+    zero_limits: EntriesLen,
+    details: EntriesLen,
+}
+
+impl BatchLen {
+    fn with(self, event: EventLen) -> Self {
         Self {
-            v2: self.v2.zip(event.v2).map(|(a, b)| a + b),
-            v3: self.v3 + event.v3,
+            events: self.events + 1,
+            bytes: self.bytes + event.bytes,
+            zero_limits: self.zero_limits.with(self.events, event.zero_limits),
+            details: self.details.with(self.events, event.details),
         }
     }
 
-    fn enveloped_len(self) -> usize {
-        match self.v2 {
-            Some(len) => varint_len(u64::from(HISTORY_BATCH_ENVELOPE_VERSION)) + len,
-            None => varint_len(u64::from(HISTORY_BATCH_V3)) + self.v3,
+    fn count_len(self) -> usize {
+        varint_len(self.events as u64)
+    }
+
+    /// What [`encode_history_events`] writes for the batch.
+    fn encoded_len(self) -> usize {
+        let sections = [
+            self.zero_limits.section(ZERO_LIMITS_SECTION),
+            self.details.section(EVENT_DETAILS_SECTION),
+        ];
+        let written = sections.iter().filter(|len| **len != 0).count();
+        let extension = if written == 0 {
+            0
+        } else {
+            varint_len(u64::from(WORKFLOW_STATE_EXTENSION_MAGIC))
+                + varint_len(written as u64)
+                + sections.iter().sum::<usize>()
+        };
+        varint_len(u64::from(HISTORY_BATCH_ENVELOPE_VERSION))
+            + self.count_len()
+            + self.bytes
+            + extension
+    }
+}
+
+/// The length of a section that names events by their place in the batch.
+#[derive(Clone, Copy, Default)]
+struct EntriesLen {
+    entries: usize,
+    bytes: usize,
+}
+
+impl EntriesLen {
+    /// Add an entry of `len` bytes after its place. An event without one has 0.
+    fn with(mut self, place: usize, len: usize) -> Self {
+        if len != 0 {
+            self.entries += 1;
+            self.bytes += varint_len(place as u64) + len;
         }
+        self
+    }
+
+    /// The section's tag, length and payload, or 0 for one without entries.
+    fn section(self, tag: u32) -> usize {
+        if self.entries == 0 {
+            return 0;
+        }
+        let payload = varint_len(self.entries as u64) + self.bytes;
+        varint_len(u64::from(tag)) + varint_len(payload as u64) + payload
     }
 }
 
@@ -1658,7 +2194,9 @@ impl EventBytes {
 /// Both stores cut with this function, so they write the same batches and seed
 /// the same History Size. Sizes are exact without encoding each candidate batch:
 /// postcard writes a sequence as its length followed by its items, so a batch's
-/// size is its envelope and length prefix plus the sizes of its events.
+/// size is its envelope and length prefix plus the sizes of its events, and of the
+/// extension after them. That names an event by its place in its own batch, so an
+/// event that moves to the next batch is counted there from 0.
 pub fn reset_history_batches(
     events: &[HistoryEvent],
     principals: &[Option<EventPrincipal>],
@@ -1672,22 +2210,21 @@ pub fn reset_history_batches(
     );
     let mut batches = Vec::new();
     let mut start = 0;
-    let mut event_bytes = EventBytes { v2: Some(0), v3: 0 };
+    let mut batch = BatchLen::default();
     let mut principal_bytes = 0usize;
     for (index, (event, principal)) in events.iter().zip(principals).enumerate() {
-        let event_len = EventBytes::measure(event)?;
-        let candidate = event_bytes.append(event_len);
+        let event = EventLen::measure(event)?;
+        let candidate = batch.with(event);
         let principal_len = postcard::experimental::serialized_size(principal)?;
-        let count = varint_len((index - start + 1) as u64);
-        let over = count + candidate.enveloped_len() > max_bytes
-            || count + principal_bytes + principal_len > max_bytes;
+        let over = candidate.encoded_len() > max_bytes
+            || candidate.count_len() + principal_bytes + principal_len > max_bytes;
         if over && index > start {
             batches.push(start..index);
             start = index;
-            event_bytes = event_len;
+            batch = BatchLen::default().with(event);
             principal_bytes = 0;
         } else {
-            event_bytes = candidate;
+            batch = candidate;
         }
         principal_bytes += principal_len;
     }
@@ -1748,6 +2285,18 @@ fn envelope_payload<'a>(
     let observed = postcard::take_from_bytes::<u32>(bytes).ok();
     match observed {
         Some((found, rest)) if accepted.contains(&found) => Ok(rest),
+        // A kind's envelopes differ in their last byte alone, so another byte
+        // after the same prefix is a version that this build doesn't know. No
+        // release reads the development ones, so those are not a later release's.
+        Some((found, _))
+            if !DEVELOPMENT_ENVELOPES.contains(&found)
+                && accepted.iter().any(|known| known >> 8 == found >> 8) =>
+        {
+            Err(unknown_form_of_run(
+                UnknownStoredForm { kind, found },
+                run_key,
+            ))
+        }
         Some((found, _)) => Err(BlobFormatError {
             kind,
             run_key,
@@ -1764,7 +2313,7 @@ fn envelope_payload<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use metrics::with_local_recorder;
@@ -1773,11 +2322,11 @@ mod tests {
     use time::{Duration, OffsetDateTime};
     use tokeira_kernel::{
         ActivityPauseInfo, ActivityState, BasicKernel, Command, CompletionWorkflowTaskStart,
-        ContinueAsNewAdvicePolicy, EventGroupMarker, FieldChange, HistoryEventKind, Kernel,
-        LoadedRun, PendingWorkflowTask, Priority, SignalRequest, StartWorkflowTaskRequest,
-        TimerState, Transition, UserMetadata, VersionTarget, VersioningBehavior,
-        WorkerDeploymentVersionRef, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
-        WorkflowTaskProblem, WorkflowTaskType, WorkflowVersioningInfo,
+        ContinueAsNewAdvicePolicy, EventGroupMarker, HistoryEventKind, Kernel, LoadedRun,
+        PendingWorkflowTask, Priority, SignalRequest, StartWorkflowTaskRequest, TimerState,
+        Transition, UserMetadata, VersionTarget, VersioningBehavior, WorkerDeploymentVersionRef,
+        WorkflowTaskFailedCause, WorkflowTaskFailedRequest, WorkflowTaskProblem, WorkflowTaskType,
+        WorkflowVersioningInfo,
     };
     use tokeira_types::{
         BuildId, DeploymentId, ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId,
@@ -1795,8 +2344,98 @@ mod tests {
         },
     };
 
-    fn run_key() -> RunKey {
+    pub(super) fn run_key() -> RunKey {
         RunKey(Uuid::from_u128(7))
+    }
+
+    /// The form that `error` reports as unknown, which must be its type.
+    pub(super) fn unknown_form(error: &anyhow::Error) -> u32 {
+        UnknownStoredForm::in_chain(error)
+            .unwrap_or_else(|| panic!("not an unknown form: {error:?}"))
+            .found
+    }
+
+    #[test]
+    fn a_value_that_cannot_be_decoded_is_told_from_a_failed_read() {
+        let state = decode_workflow_state(run_key(), &[]).unwrap_err();
+        let unknown = UnknownStoredForm {
+            kind: "workflow_hot.state_data",
+            found: 1,
+        };
+        let parts = crate::value_parts::join(|| "a value".to_owned(), Vec::new(), Some(1), vec![]);
+        for error in [
+            state,
+            unknown.into(),
+            parts.unwrap_err().into(),
+            decode_projection_context(&[]).unwrap_err(),
+        ] {
+            let error = error.context("load the run").context("inspect the run");
+            assert!(is_undecodable(&error), "{error:?}");
+        }
+        let refused = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+        for error in [refused.into(), anyhow::anyhow!("no connection in time")] {
+            let error: anyhow::Error = error;
+            assert!(!is_undecodable(&error.context("load the run")));
+        }
+    }
+
+    #[test]
+    fn a_walk_skips_only_a_run_whose_bytes_it_cannot_decode() {
+        let run = run_key();
+        let header = encode(&WORKFLOW_STATE_ENVELOPE_VERSION).unwrap();
+        let mut invalid = layout_state();
+        let bad_extension = with_extension(&invalid, &[0xff, 0x01]);
+        for bytes in [
+            vec![],
+            header,
+            bad_extension,
+            encode(&0x544B_57FF_u32).unwrap(),
+        ] {
+            let error = decode_workflow_state(run, &bytes)
+                .unwrap_err()
+                .context("read the run");
+            assert!(skip_unreadable_run(run, "test", &error));
+        }
+        let missing =
+            crate::value_parts::join(|| "state".to_owned(), vec![], Some(2), vec![]).unwrap_err();
+        invalid.outbound = None;
+        let writing = encode_workflow_state(&invalid).unwrap_err();
+        assert!(writing.is::<StateExtensionError>());
+        for error in [
+            writing,
+            anyhow::Error::new(missing),
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+            postcard::Error::SerializeBufferFull.into(),
+            crate::LeaseFenceLost {
+                home: tokeira_types::ShardId(0),
+                epoch: tokeira_types::ShardEpoch(1),
+                found: None,
+            }
+            .into(),
+        ] {
+            assert!(!skip_unreadable_run(
+                run,
+                "test",
+                &error.context("repair the run")
+            ));
+        }
+    }
+
+    #[test]
+    fn runs_of_a_later_release_use_up_no_report_of_a_damaged_one() {
+        let run = run_key();
+        let damaged = decode_workflow_state(run, &[]).unwrap_err();
+        let later = decode_workflow_state(run, &encode(&0x544B_57FF_u32).unwrap()).unwrap_err();
+        let reported = ReportedRuns::default();
+        for error in [&later, &damaged] {
+            assert!(reported.is_news(run, "one", error));
+            assert!(!reported.is_news(run, "one", error));
+            assert!(reported.is_news(run, "another", error));
+            for _ in 2..REPORTED_RUNS {
+                assert!(reported.is_news(RunKey::new(), "one", error));
+            }
+            assert!(!reported.is_news(RunKey::new(), "one", error));
+        }
     }
 
     fn events(count: usize) -> Vec<HistoryEvent> {
@@ -1814,6 +2453,41 @@ mod tests {
                 },
             })
             .collect()
+    }
+
+    /// What is stored for the events, once it has passed what holds for every
+    /// batch: it reads back the same, a reset counts its bytes, and 0.9.1 finds
+    /// as many events with the same ids and times.
+    pub(crate) fn encoded(events: &[HistoryEvent]) -> Vec<u8> {
+        let bytes = encode_history_events(events).unwrap();
+        assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), events);
+        let len = events.iter().fold(BatchLen::default(), |batch, event| {
+            batch.with(EventLen::measure(event).unwrap())
+        });
+        assert_eq!(len.encoded_len(), bytes.len());
+        let older = crate::previous_release::decode_history_events(run_key(), &bytes).unwrap();
+        let older = older
+            .iter()
+            .map(|event| (event.event_id, event.happened_at));
+        let exact = events
+            .iter()
+            .map(|event| (event.event_id, event.happened_at));
+        assert!(older.eq(exact));
+        bytes
+    }
+
+    /// A run's bytes without the checks that the writer makes first: what
+    /// `older_view` writes, and these in place of sections 1 to 16.
+    pub(super) fn unchecked(state: &WorkflowState, others: &[ExtensionSection]) -> Vec<u8> {
+        let (older, newer) = older_view::split(state).unwrap();
+        stored(&older, &[others, &newer].concat())
+    }
+
+    /// Exactly this state and these sections in the envelope of every write.
+    pub(super) fn stored(state: &WorkflowState, sections: &[ExtensionSection]) -> Vec<u8> {
+        let mut bytes = encode_enveloped(WORKFLOW_STATE_ENVELOPE_VERSION, state).unwrap();
+        bytes.extend(encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, sections).unwrap());
+        bytes
     }
 
     pub(super) fn child_format_nexus() -> tokeira_kernel::PendingNexusOperation {
@@ -1841,7 +2515,7 @@ mod tests {
     }
 
     #[test]
-    fn frozen_nexus_attempt_times_require_a_new_envelope_only_while_present() {
+    fn frozen_nexus_attempt_times_add_a_section_only_while_present() {
         let mut state = layout_state();
         let mut operation = child_format_nexus();
         operation.last_attempt_complete_time = None;
@@ -1858,26 +2532,15 @@ mod tests {
         let new = encode_workflow_state(&state).unwrap();
         assert_eq!(workflow_state_encoded_len(&state).unwrap(), new.len());
         assert_eq!(decode_workflow_state(run_key(), &new).unwrap(), state);
-        assert!(
-            envelope_payload(
-                WORKFLOW_STATE_KIND,
-                &[WORKFLOW_STATE_ENVELOPE_VERSION],
-                run_key(),
-                &new
-            )
-            .is_err()
-        );
-        let mut wrong = new.clone();
-        wrong[0] = old[0];
-        assert!(decode_workflow_state(run_key(), &wrong).is_err());
-        assert!(decode_workflow_state(run_key(), &new[..old.len()]).is_err());
+        // Without the section it is the run that 0.9.1 sees.
+        assert_eq!(new[..old.len()], old);
         let mut wrong_schedule = state.clone();
         wrong_schedule
             .pending_nexus_operations
             .get_mut("op")
             .unwrap()
             .scheduled_event_id += 1;
-        let extension_start = old.len() + 3; // Nexus flag, absent inheritance and empty activity builds
+        let extension_start = old.len();
         assert!(apply_state_extension(&mut wrong_schedule, &new[extension_start..]).is_err());
         const POSITIONAL: &str = concat!(
             "aeada2051000000000000000000000000000000007100000000000000000000000000000000b08776f726b666c6f",
@@ -1896,7 +2559,7 @@ mod tests {
         );
         let frozen_old = unhex(&format!("b4{POSITIONAL}"));
         let frozen_new = unhex(&format!(
-            "b5{POSITIONAL}010000d8aeada205010b1001026f700ece1fbe02160d1400000000"
+            "b4{POSITIONAL}d8aeada205010b1001026f700ece1fbe02160d1400000000"
         ));
         assert_eq!(old, frozen_old);
         assert_eq!(new, frozen_new);
@@ -1920,46 +2583,30 @@ mod tests {
             .get_mut("op")
             .unwrap()
             .delivery_stopped = true;
-        let stopped = unhex(&format!("b5{POSITIONAL}010000d8aeada205010b060001026f700e"));
+        let stopped = unhex(&format!("b4{POSITIONAL}d8aeada205010b060001026f700e"));
         assert_eq!(encode_workflow_state(&state).unwrap(), stopped);
         assert_eq!(workflow_state_encoded_len(&state).unwrap(), stopped.len());
         assert_eq!(decode_workflow_state(run_key(), &stopped).unwrap(), state);
         assert!(apply_state_extension(&mut wrong_schedule, &stopped[extension_start..]).is_err());
-        let mut wrong_version = stopped.clone();
-        wrong_version[0] = old[0];
-        assert!(decode_workflow_state(run_key(), &wrong_version).is_err());
         state
             .pending_nexus_operations
             .get_mut("op")
             .unwrap()
             .last_attempt_complete_time = Some(at(0));
         let both = unhex(&format!(
-            "b5{POSITIONAL}010000d8aeada205010b1501026f700ece1fbe02160d140000000001026f700e"
+            "b4{POSITIONAL}d8aeada205010b1501026f700ece1fbe02160d140000000001026f700e"
         ));
         assert_eq!(encode_workflow_state(&state).unwrap(), both);
         assert_eq!(decode_workflow_state(run_key(), &both).unwrap(), state);
         let mut inherited = state.clone();
         inherited.inherited_build_id = Some(BuildId("b".into()));
-        let protected = encode_workflow_state(&inherited).unwrap();
+        let with_build = unhex(&format!(
+            "b4{POSITIONAL}d8aeada205020b1501026f700ece1fbe02160d140000000001026f700e110401016200"
+        ));
+        assert_eq!(encode_workflow_state(&inherited).unwrap(), with_build);
         assert_eq!(
-            decode_workflow_state(run_key(), &protected).unwrap(),
+            decode_workflow_state(run_key(), &with_build).unwrap(),
             inherited
-        );
-        let missing_nexus = encode(&HotState(&inherited)).unwrap();
-        assert!(decode_workflow_state(run_key(), &missing_nexus).is_err());
-        let mut unexpected_nexus = encode(&(
-            WORKFLOW_STATE_V5,
-            &inherited,
-            false,
-            &inherited.inherited_build_id,
-            0u8,
-        ))
-        .unwrap();
-        unexpected_nexus.extend(encode_state_extension(&inherited).unwrap());
-        let error = decode_workflow_state(run_key(), &unexpected_nexus).unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<StateExtensionError>().unwrap().defect,
-            "Nexus attempt extension and TKW5 flag disagree"
         );
         let mut held = state.clone();
         held.admitted_updates.insert("u".into());
@@ -1987,9 +2634,7 @@ mod tests {
                     ..Default::default()
                 });
             }
-            let mut frozen =
-                postcard::to_allocvec(&(WORKFLOW_STATE_V5, &held, true, None::<BuildId>, 0u8))
-                    .unwrap();
+            let mut frozen = positional_encoding(&held);
             held.pending_workflow_task
                 .as_mut()
                 .unwrap()
@@ -2032,42 +2677,43 @@ mod tests {
             scheduled_event_id: 7,
             failure: Payload::new(vec![1, 2, 3]),
         };
-        let new = encode_history_events(&batch).unwrap();
-        assert_eq!(decode_history_events(run_key(), &new).unwrap(), batch);
+        // An older reader finds an operation that failed (0x28), and the
+        // detail behind the event says that it was cancelled.
+        let new = unhex(concat!(
+            "b290ada20501",
+            "02e41e010000000000000028026f700e030102030000",
+            "d8aeada205011b040100010b",
+        ));
+        assert_eq!(encoded(&batch), new);
+        let development = unhex("b390ada2050102e41e010000000000000045026f700e0301020300000000");
         assert_eq!(
-            postcard::take_from_bytes::<u32>(&new).unwrap().0,
-            HISTORY_BATCH_V3
-        );
-        assert!(
-            envelope_payload(
-                "history_batch.events_data",
-                &[HISTORY_BATCH_ENVELOPE_VERSION],
-                run_key(),
-                &new
-            )
-            .is_err()
-        );
-        assert_eq!(
-            new,
-            unhex("b390ada2050102e41e010000000000000045026f700e0301020300000000")
+            decode_history_events(run_key(), &development).unwrap(),
+            batch
         );
 
         batch[0].event_id = 2;
         batch.insert(0, legacy);
         let mixed = unhex(concat!(
+            "b290ada20502",
+            "02e41e010000000000000029026f700e01650173016e00",
+            "04e41e010000000000000028026f700e030102030000",
+            "d8aeada205011b040101010b",
+        ));
+        assert_eq!(encoded(&batch), mixed);
+        let development = unhex(concat!(
             "b390ada20502",
             "02e41e010000000000000029026f700e01650173016e000000",
             "04e41e010000000000000045026f700e0301020300000000",
         ));
-        assert_eq!(encode_history_events(&batch).unwrap(), mixed);
         assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            mixed.len() as i64
+            decode_history_events(run_key(), &development).unwrap(),
+            batch
         );
-        assert_eq!(decode_history_events(run_key(), &mixed).unwrap(), batch);
+        // The event's place counts from the start of the batch that it is in.
         let cuts = reset_history_batches(&batch, &[None, None], mixed.len() - 1).unwrap();
         assert_eq!(cuts, [0..1, 1..2]);
-        assert_eq!(encode_history_events(&batch[cuts[0].clone()]).unwrap(), old);
+        assert_eq!(encoded(&batch[cuts[0].clone()]), old);
+        assert!(encoded(&batch[cuts[1].clone()]).ends_with(&new[new.len() - 12..]));
     }
 
     #[test]
@@ -2085,115 +2731,26 @@ mod tests {
                 outcome: tokeira_kernel::UpdateEventOutcome::Success(Payloads::default()),
             },
         }];
-        // The last variant before update callback attachment, encoded with TKH2.
-        let frozen = [
-            178, 144, 173, 162, 5, 1, 16, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 67, 1, 117, 6, 119, 111,
-            114, 107, 101, 114, 3, 115, 101, 116, 14, 0, 0,
-        ];
-        assert_eq!(encode_history_events(&batch).unwrap(), frozen);
-        assert_eq!(decode_history_events(run_key(), &frozen).unwrap(), batch);
-    }
-
-    /// Tokeira 0.9.1 reads an options event that names both options, for the two kinds of
-    /// override that it has. The structs below are its layout of that event
-    /// (crates/tokeira-kernel/src/event.rs and state.rs @ v0.9.1).
-    #[test]
-    fn release_0_9_1_reads_an_options_event_that_names_both_options() {
-        #[derive(Debug, PartialEq, serde::Deserialize)]
-        enum Change<T> {
-            Unchanged,
-            Set(T),
-            Clear,
-        }
-        #[derive(Debug, PartialEq, serde::Deserialize)]
-        enum Override {
-            Pinned {
-                deployment_name: String,
-                build_id: String,
-            },
-            AutoUpgrade,
-        }
-        #[derive(Debug, PartialEq, serde::Deserialize)]
-        struct OptionsEvent {
-            event_id: i64,
-            happened_at: OffsetDateTime,
-            // The variant's place in the enum is the first thing that postcard writes of it.
-            kind: u32,
-            identity: String,
-            versioning_override: Change<Override>,
-            completion_callbacks: Change<Vec<()>>,
-            attached_completion_callbacks: Vec<()>,
-            attached_links: Vec<()>,
-            attached_request_id: Option<String>,
-            priority: Change<(i32, String, f32)>,
-        }
-
-        let priority = || Priority {
-            priority_key: 2,
-            fairness_key: "tenant".into(),
-            fairness_weight: 1.5,
-        };
-        let pinned = tokeira_kernel::VersioningOverride::Pinned {
-            version: WorkerDeploymentVersionRef {
-                deployment_name: "d".into(),
-                build_id: "b1".into(),
-            },
-        };
-        for (written, read) in [
-            (
-                FieldChange::Set(pinned),
-                Change::Set(Override::Pinned {
-                    deployment_name: "d".into(),
-                    build_id: "b1".into(),
-                }),
-            ),
-            (
-                FieldChange::Set(tokeira_kernel::VersioningOverride::AutoUpgrade),
-                Change::Set(Override::AutoUpgrade),
-            ),
-            (FieldChange::Clear, Change::Clear),
-            (FieldChange::Unchanged, Change::Unchanged),
-        ] {
-            let batch = [HistoryEvent {
-                event_group_markers: Vec::new(),
-                user_metadata: None,
-                event_id: 5,
-                happened_at: OffsetDateTime::UNIX_EPOCH,
-                kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
-                    identity: "client".into(),
-                    versioning_override: written,
-                    completion_callbacks: FieldChange::Unchanged,
-                    attached_completion_callbacks: Vec::new(),
-                    attached_links: Vec::new(),
-                    attached_request_id: None,
-                    priority: FieldChange::Set(priority()),
-                },
-            }];
-            let bytes = encode_history_events(&batch).unwrap();
-            let ((envelope, events), rest) =
-                postcard::take_from_bytes::<(u32, Vec<OptionsEvent>)>(&bytes).unwrap();
-            assert_eq!(envelope, 0x544B_4832, "the envelope that 0.9.1 knows");
-            assert!(rest.is_empty());
-            assert_eq!(
-                events,
-                [OptionsEvent {
-                    event_id: 5,
-                    happened_at: OffsetDateTime::UNIX_EPOCH,
-                    kind: 49,
-                    identity: "client".into(),
-                    versioning_override: read,
-                    completion_callbacks: Change::Unchanged,
-                    attached_completion_callbacks: Vec::new(),
-                    attached_links: Vec::new(),
-                    attached_request_id: None,
-                    priority: Change::Set((2, "tenant".into(), 1.5)),
-                }]
-            );
-        }
+        // A build between the releases put the new kind (0x43) into TKH2.
+        let development =
+            unhex("b290ada2050110e41e010000000000000043017506776f726b6572037365740e0000");
+        assert_eq!(
+            decode_history_events(run_key(), &development).unwrap(),
+            batch
+        );
+        assert_eq!(
+            hex(&encoded(&batch)),
+            [
+                "b290ada20501",
+                "10e41e0100000000000000360175037365740e0000",
+                "d8aeada205011b0b0100010e06776f726b6572",
+            ]
+            .concat()
+        );
     }
 
     #[test]
-    fn frozen_empty_update_outcome_alone_selects_tkh3() {
+    fn an_empty_update_outcome_reads_as_an_empty_result_in_the_previous_release() {
         let batch = decode_history_events(
             run_key(),
             &unhex(concat!(
@@ -2213,30 +2770,16 @@ mod tests {
                 outcome: tokeira_kernel::UpdateEventOutcome::Empty,
             }
         );
-        let bytes = encode_history_events(&batch).unwrap();
+        // 0.9.1 has no variant for the outcome. It finds a result without a
+        // payload, which completes the update as well.
         assert_eq!(
-            hex(&bytes),
-            "b390ada2050110e41e010000000000000043017506776f726b6572037365740e020000"
-        );
-        assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            bytes.len() as i64
-        );
-        // A release that knows only the earlier layouts refuses the batch by
-        // its version, before it reads an outcome it has no variant for.
-        let error = envelope_payload(
-            "history_batch.events_data",
-            &[
-                HISTORY_BATCH_ENVELOPE_VERSION,
-                PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
-            ],
-            run_key(),
-            &bytes,
-        )
-        .unwrap_err();
-        assert_eq!(
-            error.downcast::<BlobFormatError>().unwrap().observed,
-            HISTORY_BATCH_V3
+            hex(&encoded(&batch)),
+            [
+                "b290ada20501",
+                "10e41e0100000000000000360175037365740e0000",
+                "d8aeada205011b0c0100020e06776f726b65720f",
+            ]
+            .concat()
         );
 
         let completed = |outcome| HistoryEvent {
@@ -2248,21 +2791,26 @@ mod tests {
             },
             ..batch[0].clone()
         };
-        assert!(requires_v3(&completed(
+        // A snapshot of version 8 has no variant for it either.
+        assert!(exceeds_snapshot_v8(&completed(
             tokeira_kernel::UpdateEventOutcome::Empty
         )));
         for outcome in [
             tokeira_kernel::UpdateEventOutcome::Success(Payloads::default()),
             tokeira_kernel::UpdateEventOutcome::Failure(tokeira_types::Payload::new(vec![1])),
         ] {
-            assert!(!requires_v3(&completed(outcome)));
+            assert!(!exceeds_snapshot_v8(&completed(outcome)));
         }
     }
 
     #[test]
     fn frozen_update_callback_bytes() {
         const OPTIONS: &str = "01750172020200ff00";
-        const BATCH: &str = "b290ada2050110e41e0100000000000000440101750172020200ff00";
+        const DEVELOPMENT: &str = "b290ada2050110e41e0100000000000000440101750172020200ff00";
+        const BATCH: &str = concat!(
+            "b290ada2050110e41e01000000000000003100000000000000",
+            "d8aeada205011b0e010001100101750172020200ff00",
+        );
         const SECTION: &str = "0101750101750172020200ff00";
         const EXTENSION: &str = "d8aeada205010a0d0101750101750172020200ff00";
         let options = tokeira_kernel::WorkflowUpdateOptionsUpdate {
@@ -2281,9 +2829,9 @@ mod tests {
                 workflow_update_options: vec![options.clone()],
             },
         }];
-        assert_eq!(hex(&encode_history_events(&batch).unwrap()), BATCH);
+        assert_eq!(hex(&encoded(&batch)), BATCH);
         assert_eq!(
-            decode_history_events(run_key(), &unhex(BATCH)).unwrap(),
+            decode_history_events(run_key(), &unhex(DEVELOPMENT)).unwrap(),
             batch
         );
         let mut state = layout_state();
@@ -2415,7 +2963,7 @@ mod tests {
         assert_eq!(error.kind, "history_batch.events_data");
         assert_eq!(error.run_key, run_key());
         assert_eq!(error.observed, 3);
-        assert!(error.to_string().contains("recreate the cluster"));
+        assert!(error.to_string().contains("known good backup"));
         assert!(
             decode_history_events(run_key(), &[])
                 .expect_err("empty input is not an envelope")
@@ -2424,7 +2972,7 @@ mod tests {
         );
     }
 
-    fn version(build: &str) -> WorkerDeploymentVersionRef {
+    pub(super) fn version(build: &str) -> WorkerDeploymentVersionRef {
         WorkerDeploymentVersionRef {
             deployment_name: "d".into(),
             build_id: build.into(),
@@ -2528,7 +3076,7 @@ mod tests {
     }
 
     #[test]
-    fn inline_start_after_a_signal_on_the_current_pin_requires_tkh3() {
+    fn inline_start_after_a_signal_on_the_current_pin_keeps_its_revision() {
         let first = start_task(pinned_start(None, 0).next_state, Some(version("b1")), 7);
         let now = first.next_state.started_at;
         let signaled = BasicKernel
@@ -2573,23 +3121,14 @@ mod tests {
                 ..
             }
         )));
-        assert_eq!(events.iter().filter(|event| requires_v3(event)).count(), 1);
-        let bytes = encode_history_events(events).unwrap();
-        let key = completed.next_state.run_key;
         assert_eq!(
-            decode_history_events(key, &bytes).unwrap(),
-            events.as_slice()
+            events
+                .iter()
+                .filter(|event| exceeds_snapshot_v8(event))
+                .count(),
+            1
         );
-        let previous = [
-            HISTORY_BATCH_ENVELOPE_VERSION,
-            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
-        ];
-        let error =
-            envelope_payload("history_batch.events_data", &previous, key, &bytes).unwrap_err();
-        assert_eq!(
-            error.downcast::<BlobFormatError>().unwrap().observed,
-            HISTORY_BATCH_V3
-        );
+        encoded(events);
     }
 
     #[tokio::test]
@@ -2605,7 +3144,7 @@ mod tests {
                     .unwrap(),
             );
             let task = start_task(state, target, revision);
-            assert!(requires_v3(&task.history_events[0]));
+            assert!(exceeds_snapshot_v8(&task.history_events[0]));
             assert_eq!(
                 revision_section(&task.next_state),
                 Some((notified, 0, revision))
@@ -2743,7 +3282,7 @@ mod tests {
         assert!(worker_version.is_none());
         assert_eq!(*build_id_redirect_counter, 0);
         *build_id_redirect_counter = 5;
-        assert!(requires_v3(&batch[0]));
+        assert!(exceeds_snapshot_v8(&batch[0]));
         let HistoryEventKind::WorkflowTaskStarted { worker_version, .. } = &mut batch[0].kind
         else {
             unreachable!()
@@ -2784,20 +3323,25 @@ mod tests {
             },
             build_id_redirect_counter: 0,
         };
-        assert!(batch.iter().all(requires_v3));
+        assert!(batch.iter().all(exceeds_snapshot_v8));
         // Keep the nonzero counter distinct from the deployment revision.
-        // The last tag is also the one stored before a running task flushes.
-        let frozen = unhex(concat!(
+        // 0.9.1 finds the events that it would have written itself.
+        let details = unhex(concat!(
+            "d8aeada205011b1403",
+            "00010500010162010a",
+            "010106",
+            "02010701630000",
+        ));
+        assert_eq!(encoded(&batch), [old, details].concat());
+        let development = unhex(concat!(
             "b390ada20503",
             "06e41e010000000000000008010401000000000000000000010162010a0000",
             "0ae41e01000000000000000c080161017401710000000000000001000000",
             "0ce41e01000000000000004601610a010177017200016300000000",
         ));
-        assert_eq!(encode_history_events(&batch).unwrap(), frozen);
-        assert_eq!(decode_history_events(run_key(), &frozen).unwrap(), batch);
         assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            frozen.len() as i64
+            decode_history_events(run_key(), &development).unwrap(),
+            batch
         );
         let mut state = layout_state();
         let empty = positional_encoding(&state);
@@ -2808,24 +3352,15 @@ mod tests {
         });
         let bytes = encode_workflow_state(&state).unwrap();
         // The frozen state ends with two empty vectors. The buffer embeds
-        // the event kind directly, without a history envelope or event ID.
+        // the event kind directly, without a history envelope or event ID. It
+        // holds the kind of 0.9.1, and section 25 what that one leaves out.
         let mut expected = empty.strip_suffix(&[0, 0]).unwrap().to_vec();
-        expected.extend(unhex(
-            "01e41e01000000000000004601610a010177017200016300000000",
-        ));
+        expected.extend(unhex(concat!(
+            "01e41e01000000000000000d01610a0101770172000000",
+            "d8aeada2050119080100010701630000",
+        )));
         assert_eq!(bytes, expected);
         assert_eq!(decode_workflow_state(run_key(), &bytes).unwrap(), state);
-    }
-
-    #[test]
-    fn tkw5_requires_nexus_inheritance_or_activity_builds() {
-        let run = layout_state();
-        let bytes = encode(&(WORKFLOW_STATE_V5, &run, false, None::<BuildId>, 0u8)).unwrap();
-        let error = decode_workflow_state(run_key(), &bytes).unwrap_err();
-        assert_eq!(
-            error.downcast_ref::<StateExtensionError>().unwrap().defect,
-            "invalid TKW5 routing or Nexus data"
-        );
     }
 
     fn pending_offer(offered: tokeira_kernel::OfferedBuild) -> tokeira_kernel::ActivityState {
@@ -2848,12 +3383,12 @@ mod tests {
         run
     }
 
-    fn defect(error: anyhow::Error) -> &'static str {
+    pub(super) fn defect(error: anyhow::Error) -> &'static str {
         error.downcast_ref::<StateExtensionError>().unwrap().defect
     }
 
     #[test]
-    fn offered_builds_are_positional_and_only_for_pending_compatible_attempts() {
+    fn offered_builds_are_required_and_only_for_pending_compatible_attempts() {
         use tokeira_kernel::OfferedBuild;
         let build = OfferedBuild::Build(BuildId("b".into()));
         for (offered, frozen) in [
@@ -2866,7 +3401,12 @@ mod tests {
                 unhex(frozen)
             );
             let bytes = encode_workflow_state(&run).unwrap();
-            assert!(is_tkw5(&bytes));
+            // The activity's own build is empty, which is not where the offer
+            // leads.
+            assert_eq!(
+                workflow_state_sections(&bytes),
+                [BUILDS_SECTION, OWN_BUILDS_SECTION]
+            );
             assert_eq!(decode_workflow_state(run.run_key, &bytes).unwrap(), run);
         }
 
@@ -2892,7 +3432,7 @@ mod tests {
                 defect(workflow_state_encoded_len(&run).unwrap_err()),
                 expected
             );
-            let bytes = encode(&HotState(&run)).unwrap();
+            let bytes = unchecked(&run, &[]);
             assert_eq!(
                 defect(decode_workflow_state(run_key(), &bytes).unwrap_err()),
                 expected
@@ -3003,17 +3543,11 @@ mod tests {
                 apply_worker_observations(&mut applied, &payload),
                 Err("activity observation disagrees with positional build data")
             );
-            let mut bytes = encode(&HotState(target)).unwrap();
-            bytes.extend(
-                encode_extension(
-                    WORKFLOW_STATE_EXTENSION_MAGIC,
-                    &[ExtensionSection {
-                        tag: WORKER_OBSERVATIONS_SECTION,
-                        payload,
-                    }],
-                )
-                .unwrap(),
-            );
+            let observations = ExtensionSection {
+                tag: WORKER_OBSERVATIONS_SECTION,
+                payload,
+            };
+            let bytes = unchecked(target, &[observations]);
             assert_eq!(
                 &decode_workflow_state(target.run_key, &bytes).unwrap(),
                 target
@@ -3034,10 +3568,10 @@ mod tests {
     }
 
     // Go SDK workers ask activities to follow the workflow's build by
-    // default. Without a versioned worker such a run has nothing to keep
-    // beside its positional state.
+    // default. Without a versioned worker the run keeps no builds, only that the
+    // activity follows it.
     #[test]
-    fn unversioned_compatible_activity_keeps_tkw4() {
+    fn unversioned_compatible_activity_writes_no_builds() {
         let mut compatible = activity("a");
         compatible.deployment = None;
         compatible.build_id = Some(BuildId(String::new()));
@@ -3047,20 +3581,28 @@ mod tests {
         run.activities.clear();
         run.activities.insert("a".into(), compatible);
         let bytes = encode_workflow_state(&run).unwrap();
-        assert_eq!(
-            workflow_state_envelope(&bytes),
-            WORKFLOW_STATE_ENVELOPE_VERSION
-        );
+        let mut older = run.clone();
+        older.activities.get_mut("a").unwrap().build_id = None;
+        let mut frozen = positional_encoding(&older);
+        frozen.extend(unhex("d8aeada205011806000101610100"));
+        assert_eq!(bytes, frozen);
         assert_eq!(decode_workflow_state(run.run_key, &bytes).unwrap(), run);
     }
 
     #[test]
-    fn inherited_build_is_positional_even_without_worker_observations() {
+    fn inherited_build_survives_without_worker_observations() {
         let mut run = layout_state();
         run.build_id = Some(BuildId("current".into()));
         run.inherited_build_id = Some(BuildId("parent".into()));
-        let mut frozen = encode(&(WORKFLOW_STATE_V5, &run)).unwrap();
-        frozen.extend(unhex("000106706172656e7400"));
+        // 0.9.1 finds no build on the run, since it would send activities there.
+        let older = WorkflowState {
+            build_id: None,
+            ..run.clone()
+        };
+        let mut frozen = positional_encoding(&older);
+        frozen.extend(unhex(
+            "d8aeada2050211090106706172656e7400180a010763757272656e7400",
+        ));
         assert_eq!(encode_workflow_state(&run).unwrap(), frozen);
         assert_eq!(workflow_state_encoded_len(&run).unwrap(), frozen.len());
         assert_eq!(decode_workflow_state(run.run_key, &frozen).unwrap(), run);
@@ -3069,14 +3611,13 @@ mod tests {
             tag: WORKER_OBSERVATIONS_SECTION,
             payload: vec![0xff],
         };
-        let mut damaged = frozen.clone();
-        damaged.extend(encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &[bad]).unwrap());
+        let damaged = unchecked(&run, &[bad]);
         let loaded = decode_workflow_state(run.run_key, &damaged).unwrap();
         assert_eq!(loaded, run);
         assert_eq!(encode_workflow_state(&loaded).unwrap(), frozen);
         run.inherited_build_id = Some(BuildId(String::new()));
         assert!(encode_workflow_state(&run).is_err());
-        assert!(decode_workflow_state(run.run_key, &encode(&HotState(&run)).unwrap()).is_err());
+        assert!(decode_workflow_state(run.run_key, &unchecked(&run, &[])).is_err());
     }
 
     #[test]
@@ -3151,8 +3692,7 @@ mod tests {
             activity.worker_versioning.last_deployment = Some(version("v1"));
         }
         run.activities.get_mut("b").unwrap().schedule_event_id += 1;
-        let mut bytes = encode(&HotState(&run)).unwrap();
-        bytes.extend(encode_state_extension(&observed).unwrap());
+        let bytes = unchecked(&run, &state_sections(&observed).unwrap());
         let recorder = DebuggingRecorder::new();
         let restored = with_local_recorder(&recorder, || {
             decode_workflow_state(run.run_key, &bytes).unwrap()
@@ -3167,10 +3707,12 @@ mod tests {
         assert_eq!(*value, DebugValue::Counter(1));
     }
 
-    fn scheduled_builds() -> WorkflowState {
+    /// A run with this legacy build, after a workflow task that has scheduled an
+    /// activity that follows it and one that doesn't.
+    pub(crate) fn scheduled_builds(assigned: Option<&str>) -> WorkflowState {
         let mut run = layout_state();
         run.activities.clear();
-        run.build_id = Some(BuildId("b".into()));
+        run.build_id = assigned.map(|id| BuildId(id.into()));
         let schedules = [("linked", true), ("independent", false)]
             .into_iter()
             .map(
@@ -3207,26 +3749,20 @@ mod tests {
     // without a deployment start writes none, so this also covers a reader
     // that finds the section where none was written.
     fn discard_observations(state: &WorkflowState) -> WorkflowState {
-        let mut sections = decode_extension(
-            WORKFLOW_STATE_EXTENSION_MAGIC,
-            &encode_state_extension(state).unwrap(),
-        )
-        .unwrap();
+        let mut sections = state_sections(state).unwrap();
         sections.retain(|section| section.tag != WORKER_OBSERVATIONS_SECTION);
         sections.push(ExtensionSection {
             tag: WORKER_OBSERVATIONS_SECTION,
             payload: vec![0xff],
         });
         sections.sort_by_key(|section| section.tag);
-        let extension = encode_extension(WORKFLOW_STATE_EXTENSION_MAGIC, &sections).unwrap();
-        let mut bytes = encode(&HotState(state)).unwrap();
-        bytes.extend(extension);
+        let bytes = unchecked(state, &sections);
         decode_workflow_state(state.run_key, &bytes).unwrap()
     }
 
     #[test]
     fn discarded_worker_observations_preserve_activity_dispatch() {
-        let state = scheduled_builds();
+        let state = scheduled_builds(Some("b"));
         let home = tokeira_types::ShardId(0);
         let rows = crate::derive_activity_dispatch(&state, home).unwrap();
         let restored = discard_observations(&state);
@@ -3255,7 +3791,7 @@ mod tests {
     #[test]
     fn discarded_worker_observations_preserve_transient_timeout_cancel_and_next_start() {
         let stamp = tokeira_kernel::WorkerVersionStamp::versioned(&BuildId("b".into()));
-        let state = discard_observations(&scheduled_builds());
+        let state = discard_observations(&scheduled_builds(Some("b")));
         let activity = &state.activities["linked"];
         let receipt = tokeira_kernel::ActivityStartReceipt {
             request_id: Uuid::from_u128(42),
@@ -3442,9 +3978,9 @@ mod tests {
     }
 
     #[test]
-    fn frozen_tkh3_starts_and_annotations_before_a_nexus_failure_keep_their_offsets() {
-        // The shared TKH3 fixture includes the decline (7) and task revision
-        // (9) before the annotations. A missing slot shifts the next event.
+    fn starts_and_annotations_before_a_nexus_failure_keep_their_offsets() {
+        // A development batch with the decline (7) and the task revision (9)
+        // before the annotations. A missing slot shifts the next event.
         let bytes = unhex(concat!(
             "b390ada20503",
             "02e41e0100000000000000370000017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e00000000",
@@ -3469,15 +4005,25 @@ mod tests {
         assert!(
             matches!(&batch[2].kind, HistoryEventKind::NexusOperationCanceledWithFailure { failure, .. } if failure.data == [1, 2, 3])
         );
-        assert_eq!(encode_history_events(&batch).unwrap(), bytes);
+        // The three events that 0.9.1 reads, and one entry for each: the
+        // revisions (0 and 7), the task's revision (9) with one unset marker and
+        // empty metadata, and the cancellation.
         assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            bytes.len() as i64
+            hex(&encoded(&batch)),
+            [
+                "b290ada20503",
+                "02e41e010000000000000037",
+                "0177017100000000000000000000010000140000000000000000000000000000000000010101016401620000080000000001000000",
+                "04e41e0100000000000000080102010000000000010100",
+                "06e41e010000000000000028026f700e030102030000",
+                "d8aeada205011b160300010400000e01030512000000010001000002010b",
+            ]
+            .concat()
         );
     }
 
     #[test]
-    fn frozen_explicitly_empty_inherited_build_alone_selects_tkh3() {
+    fn an_explicitly_empty_inherited_build_is_kept_beside_its_start() {
         let bytes = unhex(concat!(
             "b390ada20501",
             "02e41e010000000000000037010000",
@@ -3489,16 +4035,21 @@ mod tests {
             inherited_build_id: Some(BuildId(id)), source_version_stamp: None, ..
         } if id.is_empty())
         );
-        assert!(requires_v3(&batch[0]));
-        assert_eq!(encode_history_events(&batch).unwrap(), bytes);
+        assert!(exceeds_snapshot_v8(&batch[0]));
         assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            bytes.len() as i64
+            hex(&encoded(&batch)),
+            [
+                "b290ada20501",
+                "02e41e010000000000000037",
+                "0177017100000000000000000000010000140000000000000000000000000000000000010101016401620000080000000001000000",
+                "d8aeada205011b080100010301000000",
+            ]
+            .concat()
         );
     }
 
     #[test]
-    fn frozen_legacy_inheritance_uses_only_tkh3() {
+    fn inherited_builds_are_kept_beside_their_events() {
         let bytes = unhex(concat!(
             "b390ada20502",
             "02e41e01000000000000003701016101016201",
@@ -3516,12 +4067,20 @@ mod tests {
             )))
         );
         assert!(batch[1].kind.inherit_build_id());
-        assert_eq!(encode_history_events(&batch).unwrap(), bytes);
         assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            bytes.len() as i64
+            hex(&encoded(&batch)),
+            [
+                "b290ada20502",
+                "02e41e010000000000000037",
+                "0177017100000000000000000000010000140000000000000000000000000000000000010101016401620000080000000001000000",
+                "04e41e010000000000000034021000000000000000000000000000000000",
+                "0177017100000000000014000000000000000000",
+                "d8aeada205011b0f02000103010161010162010001",
+                "0108",
+            ]
+            .concat()
         );
-        assert!(batch.iter().all(requires_v3));
+        assert!(batch.iter().all(exceeds_snapshot_v8));
         let HistoryEventKind::WorkflowExecutionStartedV2 {
             inherited_build_id, ..
         } = &mut batch[0].kind
@@ -3529,7 +4088,8 @@ mod tests {
             unreachable!()
         };
         *inherited_build_id = None;
-        assert!(requires_v3(&batch[0]));
+        assert!(exceeds_snapshot_v8(&batch[0]));
+        encoded(&batch);
         for id in ["a", ""] {
             let HistoryEventKind::WorkflowExecutionStartedV2 {
                 inherited_build_id,
@@ -3542,21 +4102,24 @@ mod tests {
             *source_version_stamp = None;
             *inherited_build_id = Some(BuildId(id.into()));
             let start = &batch[..1];
-            assert!(requires_v3(&start[0]));
-            let bytes = encode_history_events(start).unwrap();
-            assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), start);
+            assert!(exceeds_snapshot_v8(&start[0]));
+            encoded(start);
         }
     }
 
     #[test]
-    fn target_revisions_select_the_shared_history_envelope() {
+    fn target_revisions_stand_behind_the_events_of_the_previous_release() {
         // Frozen TKH2 start with an unversioned decline, followed by a
-        // task start. TKH3 assigns revisions 7 and 9 to the two observations.
+        // task start. Revisions 7 and 9 belong to the two observations.
         let old = unhex(
             "b290ada2050202e41e010000000000000037017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000004e41e0100000000000000080102010000000000010100",
         );
-        // The revision fixture uses the shared TKH3 magic (b3).
-        let revised = unhex(
+        let revised = [
+            old.clone(),
+            unhex("d8aeada205011b0d0200010400000e010105120000"),
+        ]
+        .concat();
+        let development = unhex(
             "b390ada2050202e41e0100000000000000370000017701710000000000000000000001000014000000000000000000000000000000000001010101640162000008000000000100000e0000000004e41e01000000000000000801020100000000000101120000000000",
         );
         let mut batch = decode_history_events(run_key(), &old).unwrap();
@@ -3579,7 +4142,7 @@ mod tests {
             (0, 0)
         );
         info.declined_revision = 7;
-        assert!(requires_v3(&batch[0]));
+        assert!(exceeds_snapshot_v8(&batch[0]));
         let HistoryEventKind::WorkflowTaskStarted {
             target_revision_number,
             ..
@@ -3589,27 +4152,16 @@ mod tests {
         };
         assert_eq!(*target_revision_number, 0);
         *target_revision_number = 9;
-        assert!(requires_v3(&batch[1]));
-        assert_eq!(encode_history_events(&batch).unwrap(), revised);
-        assert_eq!(decode_history_events(run_key(), &revised).unwrap(), batch);
+        assert!(exceeds_snapshot_v8(&batch[1]));
+        assert_eq!(encoded(&batch), revised);
         assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            revised.len() as i64
-        );
-        let previous = [
-            HISTORY_BATCH_ENVELOPE_VERSION,
-            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
-        ];
-        let error = envelope_payload("history_batch.events_data", &previous, run_key(), &revised)
-            .unwrap_err();
-        assert_eq!(
-            error.downcast::<BlobFormatError>().unwrap().observed,
-            HISTORY_BATCH_V3
+            decode_history_events(run_key(), &development).unwrap(),
+            batch
         );
     }
 
     #[test]
-    fn child_override_selects_the_shared_history_envelope() {
+    fn a_child_override_stands_behind_the_events_of_the_previous_release() {
         // Hand-encoded from the three-field Event and Kind definition in
         // codec/history_v2.rs at c948b21499e8, independent of today's encoder.
         // Signed fields are zigzag varints. The nonzero final policy and the
@@ -3621,8 +4173,12 @@ mod tests {
             \0\0\0\0\0\0\x14\0\0\0\0\0\x02\
             \x04\xe4\x1e\x01\0\0\0\0\0\0\0\
             \x07\x02\x07queue-2\x14\0\x01";
-        // The child option also uses the shared TKH3 magic (179). TKH2 ends at the reuse policy.
-        const OVERRIDDEN: &[u8] = &[
+        // Two details of the first event: the inherited build, and an override
+        // for one task on the version `d` with the build `b`.
+        const DETAILS: &[u8] = b"\xd8\xae\xad\xa2\x05\x01\x1b\x0a\x01\0\x02\x08\x09\x02\x01d\x01b";
+        // TKH2 ends at the reuse policy, and the layout of the development
+        // builds goes on with the option.
+        const DEVELOPMENT: &[u8] = &[
             179, 144, 173, 162, 5, 2, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 59, 1, 2, 1, 99, 1, 119,
             1, 113, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0,
             0, 0, 0, 0, 2, 1, 2, 1, 100, 1, 98, 0, 0, 4, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 7, 2, 7,
@@ -3651,11 +4207,7 @@ mod tests {
             reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::RejectDuplicate,
             versioning_override: None,
         };
-        let old = encode_history_events(&batch).unwrap();
-        assert_eq!(
-            history_batch_encoded_len(&batch).unwrap(),
-            ORIGINAL.len() as i64
-        );
+        assert_eq!(encoded(&batch), ORIGINAL);
         let mut new = batch.clone();
         let HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
             inherit_build_id, ..
@@ -3664,7 +4216,7 @@ mod tests {
             unreachable!()
         };
         *inherit_build_id = true;
-        assert!(requires_v3(&new[0]));
+        assert!(exceeds_snapshot_v8(&new[0]));
         let HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
             versioning_override,
             ..
@@ -3678,49 +4230,20 @@ mod tests {
                 build_id: "b".into(),
             },
         });
-        let bytes = encode_history_events(&new).unwrap();
-        assert_eq!(old, ORIGINAL);
-        assert_eq!(bytes, OVERRIDDEN);
-        assert_eq!(decode_history_events(run_key(), ORIGINAL).unwrap(), batch);
-        assert_eq!(decode_history_events(run_key(), OVERRIDDEN).unwrap(), new);
-        assert_eq!(
-            history_batch_encoded_len(&new).unwrap(),
-            OVERRIDDEN.len() as i64
-        );
-        let previous = [
-            HISTORY_BATCH_ENVELOPE_VERSION,
-            PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
-        ];
-        let err = envelope_payload(
-            "history_batch.events_data",
-            &previous,
-            run_key(),
-            OVERRIDDEN,
-        )
-        .unwrap_err();
-        assert_eq!(
-            err.downcast::<BlobFormatError>().unwrap().observed,
-            HISTORY_BATCH_V3
-        );
+        assert_eq!(encoded(&new), [ORIGINAL, DETAILS].concat());
+        assert_eq!(decode_history_events(run_key(), DEVELOPMENT).unwrap(), new);
 
-        // Splitting isolates the child override from the TKH3 cancellation.
+        // A cut between the two events gives each batch its own details.
         new[1].kind = HistoryEventKind::NexusOperationCanceledWithFailure {
             operation_id: "op".into(),
             scheduled_event_id: 7,
             failure: Payload::new(vec![1, 2, 3]),
         };
-        let mixed = encode_history_events(&new).unwrap();
-        assert_eq!(decode_history_events(run_key(), &mixed).unwrap(), new);
+        let mixed = encoded(&new);
         let cuts = reset_history_batches(&new, &[None, None], mixed.len() - 1).unwrap();
         assert_eq!(cuts, [0..1, 1..2]);
-        for cut in cuts {
-            let bytes = encode_history_events(&new[cut.clone()]).unwrap();
-            assert_eq!(
-                postcard::take_from_bytes::<u32>(&bytes).unwrap().0,
-                HISTORY_BATCH_V3
-            );
-            assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), new[cut]);
-        }
+        assert!(encoded(&new[cuts[0].clone()]).ends_with(DETAILS));
+        assert!(encoded(&new[cuts[1].clone()]).ends_with(b"\x1b\x04\x01\0\x01\x0b"));
     }
 
     #[test]
@@ -3792,18 +4315,21 @@ mod tests {
 
             let restamped = encode(&(other_version, &batch)).expect("restamped encodes");
             let error = decode_history_events(run_key(), &restamped)
-                .expect_err("other versions are rejected")
-                .downcast::<BlobFormatError>()
-                .expect("format error");
-            prop_assert_eq!(error.observed, other_version);
+                .expect_err("other versions are rejected");
+            let observed = if other_version >> 8 == HISTORY_BATCH_V3 >> 8 {
+                unknown_form(&error)
+            } else {
+                error.downcast::<BlobFormatError>().expect("format error").observed
+            };
+            prop_assert_eq!(observed, other_version);
         }
     }
 
     proptest! {
-        // Feature: v132-gated-surfaces, Property 6: each batch is written in the oldest layout that holds it, and every layout reads
-        // Reset cuts must agree with measuring the encoded batches, including a late promotion.
+        // Feature: v132-gated-surfaces, Property 6: a batch without a detail keeps the bytes of 0.9.1, one with
+        // a detail has the same bytes in front of it, and every layout reads. Reset cuts agree with the encoded batches.
         #[test]
-        fn history_uses_the_oldest_lossless_layout(
+        fn history_keeps_the_bytes_of_the_previous_release(
             entries in prop::collection::vec(
                 (0u8..4, prop::collection::vec(any::<u8>(), 0..32)), 0..16
             ),
@@ -3822,23 +4348,18 @@ mod tests {
                     event.user_metadata = Some(UserMetadata::default());
                 }
             }
-            let bytes = encode_history_events(&batch).unwrap();
-            let (version, _) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
-            let previous = [HISTORY_BATCH_ENVELOPE_VERSION, PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION];
-            if batch.iter().all(|e| e.event_group_markers.is_empty() && e.user_metadata.is_none()) {
-                let fields: Vec<_> = batch.iter().map(|e| (e.event_id, e.happened_at, &e.kind)).collect();
-                prop_assert_eq!(version, HISTORY_BATCH_ENVELOPE_VERSION);
-                prop_assert_eq!(&bytes, &encode(&(version, &fields)).unwrap());
-                let older = encode(&(PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION, &fields)).unwrap();
-                prop_assert_eq!(decode_history_events(run_key(), &older).unwrap(), batch.clone());
-            } else {
-                prop_assert_eq!(version, HISTORY_BATCH_V3);
-                let error = envelope_payload("history_batch.events_data", &previous, run_key(), &bytes)
-                    .unwrap_err().downcast::<BlobFormatError>().unwrap();
-                prop_assert_eq!(error.observed, HISTORY_BATCH_V3);
+            let bytes = encoded(&batch);
+            let fields: Vec<_> = batch.iter().map(|e| (e.event_id, e.happened_at, &e.kind)).collect();
+            let older = encode(&(HISTORY_BATCH_ENVELOPE_VERSION, &fields)).unwrap();
+            let details = bytes.strip_prefix(older.as_slice()).expect("the bytes of 0.9.1 in front");
+            let without = batch.iter().all(|e| e.event_group_markers.is_empty() && e.user_metadata.is_none());
+            prop_assert_eq!(details.is_empty(), without);
+            if without {
+                let first = encode(&(PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION, &fields)).unwrap();
+                prop_assert_eq!(decode_history_events(run_key(), &first).unwrap(), batch.clone());
             }
-            prop_assert_eq!(decode_history_events(run_key(), &bytes).unwrap(), batch.clone());
-            prop_assert_eq!(history_batch_encoded_len(&batch).unwrap(), bytes.len() as i64);
+            let development = encode(&(HISTORY_BATCH_V3, &batch)).unwrap();
+            prop_assert_eq!(decode_history_events(run_key(), &development).unwrap(), batch.clone());
 
             let cuts = reset_history_batches(&batch, &vec![None; batch.len()], limit).unwrap();
             let mut start = 0;
@@ -3929,7 +4450,7 @@ mod tests {
 
     /// An activity with every optional field set, so the layout fixture covers
     /// each of them.
-    fn activity(activity_id: &str) -> ActivityState {
+    pub(super) fn activity(activity_id: &str) -> ActivityState {
         ActivityState {
             activity_id: activity_id.to_owned(),
             activity_type: "activity-type".to_owned(),
@@ -4243,7 +4764,7 @@ mod tests {
 
     /// Exercise heartbeat times and all three revisions together so section
     /// framing, signed operands and positional compatibility are tested jointly.
-    fn arb_state() -> impl Strategy<Value = WorkflowState> {
+    pub(crate) fn arb_state() -> impl Strategy<Value = WorkflowState> {
         let revision = prop_oneof![Just(0i64), 1..=i64::MAX];
         (
             proptest::collection::btree_map(
@@ -4400,7 +4921,7 @@ mod tests {
         "000000000000",
     );
 
-    fn hex(bytes: &[u8]) -> String {
+    pub(super) fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
@@ -4521,8 +5042,8 @@ mod tests {
         let mut expected = layout_state();
         expected.outbound = None;
         assert_eq!(decoded, expected);
-        // Reading a legacy row is allowed for checked cutover, but an ordinary
-        // write cannot silently turn unknown child identities into an empty set.
+        // Only an upgrade through 0.9.1 can establish the child identities.
+        // An ordinary write would turn the unknown set into an empty one.
         assert!(encode_workflow_state(&decoded).is_err());
     }
 
@@ -4530,11 +5051,9 @@ mod tests {
     fn the_previous_release_refuses_this_releases_state() {
         let encoded = encode_workflow_state(&layout_state()).expect("encodes");
         let error = previous_release_decode(&encoded)
-            .expect_err("the previous release reads its own version only")
-            .downcast::<BlobFormatError>()
-            .expect("a format error, not a decoded state");
-        assert_eq!(error.observed, WORKFLOW_STATE_ENVELOPE_VERSION);
-        assert!(error.to_string().contains("newer Tokeira release"));
+            .expect_err("the previous release reads its own version only");
+        assert_eq!(unknown_form(&error), WORKFLOW_STATE_ENVELOPE_VERSION);
+        assert!(format!("{error:#}").contains("newer Tokeira release"));
         assert!(previous_release_decode(&unhex(PREVIOUS_LAYOUT_HEX)).is_ok());
     }
 
@@ -4565,10 +5084,8 @@ mod tests {
             let written = encode_workflow_state(&prepared).expect("encodes");
             prop_assert_eq!(&written, &encode_workflow_state(&state).expect("encodes"));
             let refused = previous_release_decode(&written)
-                .expect_err("the previous release refuses it")
-                .downcast::<BlobFormatError>()
-                .expect("a format error");
-            prop_assert_eq!(refused.observed, WORKFLOW_STATE_ENVELOPE_VERSION);
+                .expect_err("the previous release refuses it");
+            prop_assert_eq!(unknown_form(&refused), WORKFLOW_STATE_ENVELOPE_VERSION);
         }
 
         // Feature: activity-inputs-from-history, Property 5: This release reads the
@@ -5273,9 +5790,9 @@ mod tests {
         #[test]
         fn property_unknown_sections_and_activities_are_ignored(
             state in arb_state(),
-            // Zero is also unknown. Only the contiguous assigned tags have payload rules.
+            // Zero is unknown too. Only assigned tags have payload rules.
             unknown in proptest::collection::btree_map(
-                prop_oneof![Just(0u32), (ACTIVITY_RETRY_EXPIRATIONS_SECTION + 1)..64],
+                prop_oneof![Just(0u32), (EVENT_DETAILS_SECTION + 1)..64],
                 proptest::collection::vec(any::<u8>(), 0..16),
                 0..3,
             ),

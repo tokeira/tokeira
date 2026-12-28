@@ -51,6 +51,10 @@ impl Leases {
 
 #[async_trait]
 impl LeaseRepository for Leases {
+    async fn prepare_to_take(&self) -> Result<()> {
+        unreachable!("a renewer takes nothing")
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         Some(LEASE.try_into().expect("a lease's length fits"))
     }

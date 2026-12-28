@@ -25,6 +25,7 @@ use tokeira_types::{
     WorkerComputeGroupEligibility, WorkerComputeHealth, WorkerComputeInvokeReason,
     WorkerComputeProviderActionStatus, WorkerComputeTaskQueueBinding, WorkerComputeTaskType,
 };
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use super::{
@@ -181,15 +182,27 @@ impl WorkerComputeReconciler {
         if !force && !due {
             return Ok(None);
         }
+        // A store that doesn't answer ends the check here. Recording "not
+        // registered" instead would stand until the next check in six hours.
+        let mut registered = BTreeSet::new();
+        for provider in config
+            .scaling_groups
+            .values()
+            .filter_map(|group| group.provider.as_ref())
+            .filter(|provider| !provider.nexus_endpoint.is_empty())
+        {
+            let name = provider.nexus_endpoint.as_str();
+            if self.endpoints.resolve(name).await?.is_some() {
+                registered.insert(name);
+            }
+        }
         let check = WorkerComputeProviderCheck {
             version_create_time: version.create_time,
             checked_at: now,
             config_digest,
-            error_message: check_compute_providers(config, |name| {
-                self.endpoints.resolve(name).is_some()
-            })
-            .err()
-            .unwrap_or_default(),
+            error_message: check_compute_providers(config, |name| registered.contains(name))
+                .err()
+                .unwrap_or_default(),
         };
         let applied = self
             .controller_repository
@@ -219,14 +232,23 @@ impl WorkerComputeReconciler {
     /// Run one complete active-namespace catalog sweep.
     ///
     /// Startup calls this once before processing advisory hints. Supervision later
-    /// repeats the same idempotent operation at the fixed catalog interval.
+    /// repeats the same idempotent operation at the fixed catalog interval. Once
+    /// `stop` fires the namespaces are listed no further and no other one begins,
+    /// but the one under way is finished.
     pub async fn reconcile_catalog(
         &self,
         catalog: &dyn WorkerComputeNamespaceCatalog,
         now: OffsetDateTime,
+        stop: &CancellationToken,
     ) -> Result<()> {
+        let Some(listed) = stop.run_until_cancelled(catalog.list_active()).await else {
+            return Ok(());
+        };
         let mut first_error = None;
-        for namespace in catalog.list_active().await? {
+        for namespace in listed? {
+            if stop.is_cancelled() {
+                break;
+            }
             if let Err(error) = self.reconcile_namespace(&namespace, now).await {
                 first_error.get_or_insert(error);
             }
@@ -942,7 +964,7 @@ mod tests {
         ComputeScaler, ConflictToken, DeploymentCasResult, DeploymentName, InMemoryStore,
         InMemoryWorkerComputeRepository, RoutingConfigUpdateState, StoredRoutingConfig,
         StoredWorkerDeployment, VersionMetadata, WorkerDeploymentRepository,
-        WorkerDeploymentVersionStatus,
+        WorkerDeploymentVersionStatus, dsql::codec, previous_release as then,
     };
     use tokeira_types::{NamespaceId, Payload, TaskQueueName};
 
@@ -1397,6 +1419,45 @@ mod tests {
         assert_eq!(group.health, WorkerComputeHealth::Active);
         assert_eq!(group.last_failure_category, None);
         assert_ne!(group.last_action_id, Some(workflow_action.action.action_id));
+    }
+
+    /// 0.9.1 reads a controller that holds a provider check, and its write drops
+    /// the check. The next sweep makes it again, so a write that keeps the check
+    /// can go on during an upgrade.
+    #[tokio::test]
+    async fn a_checked_controller_is_checked_again_after_an_older_write() {
+        let (namespace, key, _, controllers, reconciler) = fixture().await;
+        let version = version("v1");
+        let load = || async { controllers.load_controller(&key).await.unwrap().unwrap() };
+        let check = |record: Option<WorkerComputeControllerRecord>, at| {
+            let (namespace, key, reconciler) = (&namespace, &key, &reconciler);
+            let version = &version;
+            async move {
+                reconciler
+                    .check_provider(namespace, key, version, record.as_ref(), at, false)
+                    .await
+                    .unwrap()
+            }
+        };
+        let now = OffsetDateTime::UNIX_EPOCH;
+        let later = now + Duration::seconds(1);
+        let first = check(None, now).await;
+        let checked = load().await;
+        assert!(first.is_some());
+        assert_eq!(checked.provider_check, first);
+        assert_eq!(check(Some(checked.clone()), later).await, None);
+
+        let bytes = codec::encode_worker_compute_controller(&checked).unwrap();
+        let theirs = then::decode_worker_compute_controller(&bytes).unwrap();
+        let bytes = then::encode_worker_compute_controller(&theirs).unwrap();
+        let written = codec::decode_worker_compute_controller(&bytes).unwrap();
+        let unchecked = WorkerComputeControllerRecord {
+            provider_check: None,
+            ..checked
+        };
+        assert_eq!(written, unchecked);
+        assert!(check(Some(written), later).await.is_some());
+        assert_eq!(load().await.provider_check.unwrap().checked_at, later);
     }
 
     #[tokio::test]

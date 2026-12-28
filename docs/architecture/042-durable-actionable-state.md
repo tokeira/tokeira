@@ -69,16 +69,17 @@ Every consequence a commit leaves behind, built from the code: each `DispatchOp`
 
 ### Tasks
 
-**Workflow task.** Derived: a new table, `workflow_dispatch`, with one row per run holding the queue, routing class, priority, `scheduled_at` and `logical_seq`.
+**Workflow task.** A waiting normal workflow task has a `workflow_dispatch`
+row. A queue home can find it even if it missed the first offer. Recovery
+offers unstarted speculative tasks from the run's stored state.
 
-- *Today:* the in-memory broker. The grace scanner demotes a task unclaimed for its grace window (5 s by default) to `dispatch_backlog` (`crates/tokeira-runtime/src/backlog.rs`), and the sweep rebuilds tasks only at acquisition. A task whose publish failed is lost until then.
 - *Discoverer · executor:* the queue home · a poller, through the start transition.
 - *Incarnation · dedup identity:* `logical_seq`, which the start transition checks (`apply_workflow_task_started` in `crates/tokeira-kernel/src/kernel.rs`) · `(run, logical_seq)`.
-- *Remover · retry authority:* the start transition, or the close or reset that ends the task · the broker offers the task again when an offer's in-flight lease ends.
+- *Remover · retry authority:* the start transition, or the close or reset that ends the task · the broker offers the task again when an offer's in-flight lease ends, or at once when its poll goes away.
 
-**Activity task.** Derived: `activity_dispatch`, kept.
+**Activity task.** The queue home finds due work in `activity_dispatch`.
+A missed offer leaves the row available to the next pass.
 
-- *Today:* `activity_dispatch`, already indexed by queue, deployment, build id and `dispatch_at` (V027). The backlog stores a second copy, and a per-shard pass re-offers due rows (`reconcile_due_activity_dispatches_once` in `crates/tokeira-runtime/src/runtime/activity.rs`).
 - *Discoverer · executor:* the queue home · a poller, through the start transition.
 - *Incarnation · dedup identity:* attempt and stamp, which the start checks (`start_activity_task_inner`) · `(run, activity, attempt, stamp)`.
 - *Remover · retry authority:* the start, cancel or close transition · retry backoff is the row's `dispatch_at`, set by the retry transition.
@@ -240,7 +241,24 @@ never:     WHERE key > durable_cursor
 
 - **Continuation lives inside one pass.** A row committed late with a better key is at the head on the next pass. One with a worse key isn't due yet.
 - **Paging past held rows** stops a head full of in-flight or version-pinned rows from hiding servable work. v1.31.0 avoids the same problem with a physical queue per version within each partition (`service/matching/physical_task_queue_key.go:24-42 @ v1.31.0`). `activity_dispatch` is already indexed by deployment and build id (V027), and `workflow_dispatch` should be too. Measurement decides whether routing-class index ranges replace paging.
-- **Notification** after the commit is the fast path. Losing one costs at most one pass period.
+- **Notification** after the commit is the fast path. Losing one costs at most one pass period. On a queue whose waiting polls all have offers, a workflow task's next pass starts once the offers from storage are taken or have expired, which they do after 5 seconds.
+- **Waiting workflow tasks.** The workers set the pace at which a pile
+  drains, not the pass period. A pass that stops with tasks left is
+  followed by the next one as soon as a poll waits without an offer.
+  Each pass offers up to 64 tasks. A range with 64 failed starts within
+  a period waits for its next regular pass.
+- **Old and new workflow tasks.** With fairness off, ready offers of
+  equal priority go in order of scheduled time, oldest first. New tasks
+  that keep every poll supplied don't hold the pile back: passes go on,
+  and a page of places stays free for the older tasks. This holds for
+  each version of a queue, with one limit. A page stops at the first
+  task whose version has none of its 256 places left, and the tasks
+  behind it wait until that pile shrinks.
+- **Urgent workflow tasks.** A new task that is more urgent than one that
+  lies ready is offered at once. If no place is left, the least urgent
+  offer gives way, provided that a pass can find its task again. If none
+  can give way, or the node's offers would take more than 64 MiB, the new
+  task waits in storage for a pass.
 - **Sticky queues are notification-only.** They are per worker, so a pass per sticky queue would cost too much. The lane arms the sticky schedule-to-start deadline on commit (`run_activation_with_cache` in `crates/tokeira-runtime/src/lane.rs`), and recovery rebuilds it. When it fires, the kernel moves the task to the normal queue (`apply_workflow_task_timed_out` in `crates/tokeira-kernel/src/kernel.rs`), where passes find it. This is the only notification-only state. Rule 2 allows it because a recoverable transition converts it.
 - **One home per queue.** A Tokeira queue maps to exactly one partition by hash (`route_task_queue` in `crates/tokeira-edge/src/routing.rs`). A queue home discovers rows from every shard for its queues, so publishing to the right node becomes a notification rather than a correctness step.
 - **Queue-home ownership is for efficiency; it isn't a correctness fence.** While a queue moves between homes, both may discover and offer the same incarnation. The run's fenced start transition lets only one start commit, so no queue-home fencing is needed.
@@ -250,7 +268,7 @@ never:     WHERE key > durable_cursor
 
 ## Hand-off
 
-- **Claiming writes nothing.** The broker gives an offer to a poller under an in-flight lease held in memory. An offer that is lost is offered again when the lease ends.
+- **Claiming writes nothing.** The broker gives an offer to a poller under an in-flight lease held in memory. An offer that is lost is offered again when the lease ends, or at once if the broker learns that its poll has gone away.
 - **The start transition is the only fence.** It checks the offer's incarnation against committed state, marks the task started and deletes the row, in one transaction. An incarnation may get any number of offers; at most one start commits.
 - **A start can commit while its reply is lost.** Then only the start-to-close timeout recovers the task, so the model includes that timeout.
 - **Ownership is unchanged.** Every run-mutating transaction stays fenced by its shard's lease epoch.
@@ -348,11 +366,18 @@ The closer analogy is a level-triggered controller: an event prompts a look, and
 
 ## Migration
 
-- **Derived rows** converge through the reconcile at acquisition, so a store written by an older release, or a rollback, is repaired before its shards serve.
-- **Intent rows** are written only by new close and reset transitions. Runs closed by an older release keep today's behaviour. A one-off repair can find their broken chains: continue-as-new runs without a successor, and parents waiting on closed children.
-- **The backlog** drains and retires once no node of an older release can run. Until then its writes must be idempotent: storing an entry whose identity is already held must not fail the batch.
-- **The projector** switches from the cursor to passes that apply and delete, and nothing reads or writes the checkpoint ([projection-passes](../../.kiro/specs/projection-passes/bugfix.md)). Its table goes in a later migration, once no node of an earlier release can run.
-- **Mixed versions:** a node of an older release commits without writing these rows, just as a 0.5.1 node rewrites `workflow_hot` rows without updating the recovery flag. Either upgrade with every node stopped, or reconcile once the upgrade completes.
+During an upgrade, nodes of Tokeira 0.9.1 and of this release serve the
+same store. The shards move to this release one after another, and the
+queues move apart from them. So a run can have moved while the home of
+its queue, which hands the run's tasks to workers, is still a node of
+0.9.1. Both releases must therefore derive the same workflow and activity
+dispatch rows from the [stored state](050-dsql-storage.md#serialization-format).
+Otherwise that queue home can pass over a task that a worker needs.
+
+The node that takes a shard repairs its dispatch rows and outbound
+operations before the shard serves. Only calls for that shard have to
+wait for its recovery, which takes longer with more open runs. See
+[Upgrading Tokeira](../operations/upgrades.md).
 
 ## Dependencies
 

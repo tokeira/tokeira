@@ -21,14 +21,20 @@ use tokeira_storage::{
 };
 use tokeira_types::ShardId;
 use tokio::{
+    sync::watch,
     task::{Id, JoinSet},
     time::Instant,
 };
 use tokio_util::sync::CancellationToken;
 use tracing::Instrument as _;
 
+use super::{
+    announced::Announced,
+    delivery::{UnmovedShards, WaitsForShard},
+};
 use crate::{
     errors::NotShardOwner,
+    nexus::{NoPlace, WorkerCallPlace},
     shard::{ShardAcquisition, ShardOwner},
 };
 
@@ -45,13 +51,48 @@ pub(crate) const VISITS_PER_PASS: usize = 16;
 const ROWS_PER_VISIT: usize = MAX_PER_HOME;
 const FOLLOW_ON_ALLOWANCE: usize = VISITS_PER_PASS * (ROWS_PER_VISIT - 1);
 pub(crate) const RETRY_SLOTS: usize = 4096;
+// The places that work named by a commit may take. The round keeps the rest, in all and
+// in each home. Otherwise steady new work could take every place that becomes free, and
+// a row that only the round knows, such as one from before a restart, would never go.
+const ANNOUNCED_IN_FLIGHT: usize = 24;
+const ANNOUNCED_PER_HOME: usize = 6;
 const TICK: Duration = Duration::from_millis(100);
+// After a failed read for one row. The driver reads one page at a time, so during an
+// outage many such rows can't flood storage.
+const READ_AGAIN: Duration = Duration::from_secs(1);
+
+/// How long one attempt may take. A peer has its own shorter deadline.
+const ATTEMPT_WITHIN: Duration = Duration::from_secs(60);
+
+/// Over how long the work is spread that waited for a shard, once the shard has
+/// moved. A node of a small fleet can own hundreds of sending shards that all
+/// waited for the same one. In one second their reads don't come at once, and
+/// the work is still tried within five seconds of the move. Whoever follows the
+/// upgrade looks two seconds later at the latest, and the store may take two for
+/// its answer. This is the fifth.
+///
+/// A store that is slower than that gets five seconds for each look. The look
+/// that was under way at the move doesn't show it yet, so if that one takes five
+/// and the next one too, the work is tried within eleven. Each look that fails
+/// adds up to five more. Until one gets through nothing is released, and the work
+/// keeps its own waits of at most 64 seconds.
+///
+/// The driver then reads the due work from the store before it tries, which this
+/// sum leaves out, and it tries a few pieces at a time.
+///
+/// All of this is for the first try. The new owner may still be recovering the
+/// shard, and refuses work until it is done. The waits then double from two
+/// seconds on, so the work waits about as long again as the recovery took, and
+/// no longer.
+const RELEASE_SPREAD: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug)]
 pub(crate) struct Attempt {
     pub(crate) acquisition: ShardAcquisition,
     pub(crate) fence: WriteFence,
     pub(crate) nexus_retry: Option<NexusRetry>,
+    /// Held until the worker has answered or its time is over.
+    pub(crate) place: Option<Arc<WorkerCallPlace>>,
 }
 
 // A worker can reply after the delivery future has completed. Its handle
@@ -126,6 +167,9 @@ struct ConversionRetry {
     due: Option<Instant>,
     after: PageStart,
     seen_in_scan: bool,
+    // The endpoint had no place when the row was last looked at. While that lasts,
+    // the row costs no read of its run and no delivery slot.
+    no_place: Option<NoPlace>,
 }
 
 // With stock settings Temporal marks the task for the DLQ after 70
@@ -139,6 +183,10 @@ const MAX_CONVERSION_FAILURES: u32 = 70;
 impl ConversionRetry {
     fn stop_pending(&self) -> bool {
         self.failures >= MAX_CONVERSION_FAILURES
+    }
+
+    fn waits_for_place(&self) -> bool {
+        self.no_place.as_ref().is_some_and(NoPlace::lasts)
     }
 }
 
@@ -176,23 +224,56 @@ impl NexusRetries {
         // A conversion retry supersedes the ordinary completion delay,
         // including the immediate retries before the first backoff.
         let gate = self.gates.get(&key);
+        if gate.is_some_and(ConversionRetry::waits_for_place) {
+            return false;
+        }
         gate.and_then(|gate| gate.due)
             .or(cooldown)
             .is_none_or(|due| due <= Instant::now())
     }
 
-    fn admit(&mut self, key: Key, after: PageStart) {
+    /// Admit a row, with a place if it waited for one. `None` means that the place that
+    /// had become free is taken again.
+    fn admit(&mut self, key: Key, after: PageStart) -> Option<Option<Arc<WorkerCallPlace>>> {
         let gate = self.gates.entry(key).or_insert(ConversionRetry {
             failures: 0,
             stop_error: None,
             due: None,
             after,
             seen_in_scan: true,
+            no_place: None,
         });
+        let place = match &gate.no_place {
+            Some(full) => Some(Arc::new(full.take()?)),
+            None => None,
+        };
+        gate.no_place = None;
         if let Some(due) = gate.due.take() {
             self.deadlines.remove(&(due, key));
         }
         gate.after = after;
+        Some(place)
+    }
+
+    /// Have the row read at `at`, whatever was planned for it before.
+    fn arm(&mut self, key: Key, at: Instant) {
+        let Some(gate) = self.gates.get_mut(&key) else {
+            return;
+        };
+        if let Some(due) = gate.due.replace(at) {
+            self.deadlines.remove(&(due, key));
+        }
+        self.deadlines.insert((at, key));
+        if let Key::Operation(id, ..) = key {
+            gate.after = PageStart::just_before(id);
+        }
+    }
+
+    fn is_armed(&self, key: Key) -> bool {
+        self.gates
+            .get(&key)
+            .and_then(|gate| gate.due)
+            .is_some_and(|due| self.deadlines.contains(&(due, key)))
     }
 
     fn consume_deadline(&mut self, key: Key) -> Option<PageStart> {
@@ -225,6 +306,7 @@ impl Attempt {
             acquisition,
             fence,
             nexus_retry: None,
+            place: None,
         })
     }
 
@@ -279,6 +361,38 @@ impl Attempt {
         false
     }
 
+    /// Read the row again at `at`, when a worker's time to answer is over, and pass
+    /// over it until then. The scan alone could come minutes later, behind thousands of
+    /// other rows.
+    pub(crate) fn wake_at(&self, at: Instant) {
+        if let Some(retry) = &self.nexus_retry
+            && let Some(retries) = retry.retries.upgrade()
+        {
+            retries
+                .lock()
+                .expect("Nexus retry lock poisoned")
+                .arm(retry.key, at);
+            retry.changed.mark(retry.stream);
+            if let Some(wake) = &retry.wake {
+                wake.notify_one();
+            }
+        }
+    }
+
+    /// Whether the driver has met the row since its last full scan but one began. If not,
+    /// the row is gone, or no driver sent this attempt.
+    pub(crate) fn row_is_known(&self) -> bool {
+        self.nexus_retry.as_ref().is_some_and(|retry| {
+            retry.retries.upgrade().is_some_and(|retries| {
+                retries
+                    .lock()
+                    .expect("Nexus retry lock poisoned")
+                    .gates
+                    .contains_key(&retry.key)
+            })
+        })
+    }
+
     // Consuming the route and classifying a reply straddle awaits. Hold
     // rediscovery until the original request deadline if that work is
     // interrupted. An explicit retry supersedes the hold.
@@ -324,9 +438,12 @@ impl Attempt {
 
 /// A durable obligation whose executor owns its authoritative acknowledgement.
 #[derive(Clone, Debug)]
-pub(crate) enum Work {
+pub enum Work {
+    /// What an open run has asked for and has no answer to yet.
     Operation(OperationRow),
+    /// What a closed run still owes.
     Intent(IntentDescriptor),
+    /// A published run whose bookkeeping isn't finished.
     Publication(tokeira_storage::PreparationToken),
 }
 
@@ -337,16 +454,38 @@ enum Key {
     Publication(uuid::Uuid),
 }
 
+impl Key {
+    fn of_operation(row: &OperationRow) -> Self {
+        Self::Operation(
+            row.incarnation.key,
+            row.incarnation.requested_event,
+            row.incarnation.attempt,
+        )
+    }
+}
+
 impl Work {
     fn key(&self) -> Key {
         match self {
-            Self::Operation(row) => Key::Operation(
-                row.incarnation.key,
-                row.incarnation.requested_event,
-                row.incarnation.attempt,
-            ),
+            Self::Operation(row) => Key::of_operation(row),
             Self::Intent(row) => Key::Intent(row.key),
             Self::Publication(token) => Key::Publication(token.id),
+        }
+    }
+
+    /// The home that owes it.
+    pub(super) fn home(&self) -> ShardId {
+        self.stream().0
+    }
+
+    fn stream(&self) -> Stream {
+        match self {
+            Self::Operation(row) => (
+                row.source_home,
+                StreamKind::Operation(row.incarnation.key.kind),
+            ),
+            Self::Intent(row) => (row.source_home, StreamKind::Intent),
+            Self::Publication(token) => (token.home, StreamKind::Publication),
         }
     }
 }
@@ -357,6 +496,12 @@ pub(crate) trait Executor: Send + Sync + 'static {
         None
     }
     fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
+        None
+    }
+    fn announced(&self) -> Option<&Arc<Announced>> {
+        None
+    }
+    fn unmoved_shards(&self) -> Option<&UnmovedShards> {
         None
     }
     fn operation_kinds(&self) -> &'static [OperationKind];
@@ -388,6 +533,38 @@ impl PageStart {
             Work::Intent(row) => Self::Intent(Some(row.key)),
             Work::Publication(token) => Self::Publication(Some(token.id)),
         }
+    }
+
+    /// A read from here has the operation's row first. Behind the row's neighbour there
+    /// may be new rows by now, enough to fill the page.
+    fn just_before(id: OperationKey) -> Self {
+        Self::Operation(Some(OperationKey {
+            initiating_event: id.initiating_event - 1,
+            ..id
+        }))
+    }
+
+    /// The same for what a closed run owes. Kinds follow each other in the key, so the
+    /// key before a kind's first row is the last one that the kind before it can have.
+    fn just_before_intent(mut id: IntentKey) -> Self {
+        if let Some(ordinal) = id.ordinal.checked_sub(1) {
+            id.ordinal = ordinal;
+        } else {
+            id.ordinal = u32::MAX;
+            id.kind = match id.kind {
+                IntentKind::ParentClose => {
+                    // A run closes after its start, so its close is never the first
+                    // transition.
+                    id.close_seq.0 = id.close_seq.0.saturating_sub(1);
+                    IntentKind::CloseBatch
+                }
+                IntentKind::ChildResult => IntentKind::ParentClose,
+                IntentKind::Successor => IntentKind::ChildResult,
+                IntentKind::ChildRelease => IntentKind::Successor,
+                IntentKind::CloseBatch => IntentKind::ChildRelease,
+            };
+        }
+        Self::Intent(Some(id))
     }
 
     fn cursor(self) -> Cursor {
@@ -612,8 +789,18 @@ enum DiscoveryPass {
     Wake,
 }
 
+/// What came of a look at a page.
+enum Page {
+    Read,
+    /// It was full of rows to pass over. So many more may be read in this pass.
+    More(usize),
+    /// Storage failed, or the shard has lapsed or has no free delivery slot.
+    Unread,
+}
+
 enum PageRead {
-    Published(OperationRow),
+    /// A row in hand, from the commit that wrote it. This reads nothing.
+    Published(Work),
     Discovery,
     FollowOn(usize),
     Targeted(Cursor),
@@ -637,6 +824,18 @@ struct Retry {
     // A consumed gate is not retried at storage speed if its page misses the row.
     // The ordinary tick remains the backstop, and retains the failure count.
     pending: bool,
+    // The shard whose owner the attempt didn't get past, or an earlier one if this
+    // one failed without naming any. It has no index: a release goes through the
+    // whole map, but only when a shard has moved.
+    waits_for: Option<ShardId>,
+}
+
+impl Retry {
+    /// Whether the last attempt settled the work, so that the delay only keeps an old
+    /// look at the store from bringing it back.
+    fn settled(&self) -> bool {
+        self.failures == 0 && !self.pending
+    }
 }
 
 // Split the eviction order at the point where a cooldown needs a wakeup.
@@ -719,6 +918,103 @@ impl Cooldowns {
         self.insert(key, retry);
         Some(target)
     }
+
+    /// Let the work start afresh that waited for one of `moved`, and return how
+    /// much there was. A piece whose own gate is `overridden` keeps that gate.
+    fn release(
+        &mut self,
+        moved: &BTreeSet<ShardId>,
+        now: Instant,
+        overridden: impl Fn(Stream, Key) -> bool,
+    ) -> usize {
+        let waited = self
+            .entries
+            .iter()
+            .filter(|(_, retry)| retry.waits_for.is_some_and(|shard| moved.contains(&shard)))
+            .map(|(&key, _)| key)
+            .collect::<Vec<_>>();
+        for &key in &waited {
+            // Out and in again: the indexes go by what changes here.
+            let mut retry = self.remove(key).expect("the key was just listed");
+            retry.failures = 0;
+            retry.due = retry.due.min(now + release_offset(retry.stream.0));
+            retry.pending = !overridden(retry.stream, key);
+            self.insert(key, retry);
+        }
+        waited.len()
+    }
+}
+
+/// How long after the release of a shard the work of this sending shard is due.
+///
+/// It is the same for all of it: work that is due together shares its reads, and
+/// one page has eight pieces. Spread one by one, each piece would cost a read of
+/// its own. The factor is 2^32 divided by the golden ratio. It puts numbers that
+/// follow each other, or that lie a few apart, evenly over the spread.
+fn release_offset(home: ShardId) -> Duration {
+    let place = home.0.wrapping_mul(0x9E37_79B9) >> 22;
+    RELEASE_SPREAD * place / 1024
+}
+
+/// Which shards have moved since the driver last looked.
+struct Moves {
+    unmoved: Option<watch::Receiver<Option<BTreeSet<ShardId>>>>,
+    /// The set at the last look.
+    before: Option<BTreeSet<ShardId>>,
+    /// The releases of the last [`ATTEMPT_WITHIN`]. No attempt that began before
+    /// an older one can still be running.
+    released: BTreeMap<ShardId, Instant>,
+}
+
+impl Moves {
+    fn new(unmoved: Option<&UnmovedShards>) -> Self {
+        let mut unmoved = unmoved.map(UnmovedShards::subscribe);
+        let before = unmoved
+            .as_mut()
+            .and_then(|unmoved| unmoved.borrow_and_update().clone());
+        Self {
+            unmoved,
+            before,
+            released: BTreeMap::new(),
+        }
+    }
+
+    /// Wait for another set. Without anybody who gives one this never ends.
+    async fn changed(&mut self) {
+        if let Some(unmoved) = &mut self.unmoved
+            && unmoved.changed().await.is_ok()
+        {
+            return;
+        }
+        std::future::pending().await
+    }
+
+    /// The shards that have left the set since the last look. The first set
+    /// releases nothing, because no shard has left it yet. Its end releases all
+    /// that were left: every shard has then moved.
+    fn take(&mut self, now: Instant) -> BTreeSet<ShardId> {
+        let Some(unmoved) = &mut self.unmoved else {
+            return BTreeSet::new();
+        };
+        let left = unmoved.borrow_and_update().clone();
+        let moved = match (&self.before, &left) {
+            (Some(before), Some(left)) => before - left,
+            (Some(before), None) => before.clone(),
+            (None, _) => BTreeSet::new(),
+        };
+        self.before = left;
+        self.released
+            .retain(|_, at| now.saturating_duration_since(*at) <= ATTEMPT_WITHIN);
+        self.released
+            .extend(moved.iter().map(|&shard| (shard, now)));
+        moved
+    }
+
+    /// Whether `shard` has moved since an attempt that began then. What the
+    /// attempt met is over.
+    fn released_since(&self, shard: ShardId, began: Instant) -> bool {
+        self.released.get(&shard).is_some_and(|at| began <= *at)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -729,7 +1025,7 @@ enum DeadlineSource {
 }
 
 /// One runtime-owned worker pool; shutdown cancels attempts, never obligations.
-pub(super) async fn run<R: RunRepository + 'static, E: Executor>(
+pub(crate) async fn run<R: RunRepository + 'static, E: Executor>(
     repo: Arc<R>,
     executor: Arc<E>,
     owner: Arc<RwLock<ShardOwner>>,
@@ -749,9 +1045,17 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
 ) {
     let wakeup = executor.wakeup();
     let breakers = executor.breakers().cloned();
+    let announced = executor.announced().cloned();
     let mut pass = OutboundPass::new(repo, executor, owner, cancel.clone(), clock, None);
     let mut tick = tokio::time::interval(interval);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The select below serves the first source that is ready. While commits come one after
+    // the other, attempts can end as fast as the loop takes them, and a wake is there again
+    // as soon as it was answered. The sources further down, such as the tick and a due
+    // retry, would then wait for as long as the load lasts. So the loop goes in cycles: each
+    // source has one turn in a cycle, and as many attempts can end in it as there are places.
+    let mut completions = 0;
+    let mut turn = 0;
     loop {
         pass.refresh_timers();
         let deadline = pass.deadline();
@@ -761,11 +1065,28 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            Some(result) = pass.tasks.join_next_with_id(), if !pass.tasks.is_empty() => {
-                pass.complete(result);
-                continue;
+            Some(result) = pass.tasks.join_next_with_id(),
+                if completions < MAX_IN_FLIGHT && !pass.tasks.is_empty() =>
+            {
+                completions += 1;
+                let waits = pass.complete(result);
+                // A row without a place has used its slot for a look only. The next committed
+                // row gets the slot now, so that thousands of such looks don't hold up the
+                // calls to other endpoints.
+                if waits {
+                    pass.deliver_ready().await;
+                }
+                // Announced work can wait for the place that is free now.
+                pass.deliver_announced().await;
             }
-            _ = tick.tick() => pass.discover(DiscoveryPass::Tick).await,
+            () = pass.moves.changed(), if turn < 1 => {
+                turn = 1;
+                pass.release_moved();
+            }
+            _ = tick.tick(), if turn < 2 => {
+                turn = 2;
+                pass.discover(DiscoveryPass::Tick).await;
+            }
             _ = async {
                 if let Some(breakers) = &breakers {
                     if let Some(delay) = probe {
@@ -777,18 +1098,54 @@ async fn run_with_interval<R: RunRepository + 'static, E: Executor>(
                         breakers.wake.notified().await;
                     }
                 } else { std::future::pending::<()>().await; }
-            } => pass.deliver_ready().await,
-            _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } } => pass.discover(DiscoveryPass::Wake).await,
+            }, if turn < 3 => {
+                turn = 3;
+                pass.deliver_ready().await;
+            }
+            () = async {
+                match &announced {
+                    Some(announced) => announced.added().await,
+                    None => std::future::pending().await,
+                }
+            }, if turn < 4 => {
+                turn = 4;
+                pass.deliver_announced().await;
+            }
+            _ = async { if let Some(wakeup) = &wakeup { wakeup.notified().await; } else { std::future::pending::<()>().await; } }, if turn < 5 => {
+                turn = 5;
+                pass.discover(DiscoveryPass::Wake).await;
+            }
             source = async {
                 if let Some((due, source)) = deadline {
                     tokio::time::sleep_until(due).await;
                     source
                 } else { std::future::pending::<DeadlineSource>().await }
-            } => pass.read_deadline(source).await,
+            }, if turn < 6 => {
+                turn = 6;
+                pass.read_deadline(source).await;
+            }
+            // Nothing is left that is ready and hasn't had its turn.
+            () = std::future::ready(()), if turn > 0 || completions == MAX_IN_FLIGHT => {
+                completions = 0;
+                turn = 0;
+            }
         }
     }
     pass.tasks.abort_all();
     while pass.tasks.join_next().await.is_some() {}
+}
+
+/// What its completion needs to know of a running attempt.
+struct Admitted {
+    key: Key,
+    stream: Stream,
+    after: PageStart,
+    prior_failures: u32,
+    /// The shard that the work was waiting for when it was admitted.
+    waited_for: Option<ShardId>,
+    began: Instant,
+    /// Whether it has one of the places for announced work.
+    announced: bool,
 }
 
 /// Retains finite discovery cursors, deadlines, retry gates and admitted attempts.
@@ -799,8 +1156,9 @@ pub(crate) struct OutboundPass<R, E> {
     cancel: CancellationToken,
     clock: Arc<dyn Clock>,
     discovery: Discovery,
+    moves: Moves,
     tasks: JoinSet<Result<()>>,
-    task_keys: HashMap<Id, (Key, Stream, PageStart, u32)>,
+    task_keys: HashMap<Id, Admitted>,
     home_in_flight: BTreeMap<ShardId, usize>,
     busy: BTreeSet<Key>,
     retry: Cooldowns,
@@ -823,6 +1181,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         clock: Arc<dyn Clock>,
         shutdown: Option<crate::RuntimeShutdownHandle>,
     ) -> Self {
+        let moves = Moves::new(executor.unmoved_shards());
         Self {
             repo,
             executor,
@@ -830,6 +1189,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             cancel,
             clock,
             discovery: Discovery::default(),
+            moves,
             tasks: JoinSet::new(),
             task_keys: HashMap::new(),
             home_in_flight: BTreeMap::new(),
@@ -903,39 +1263,79 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             .min()
     }
 
-    fn complete(&mut self, result: Result<(Id, Result<()>), tokio::task::JoinError>) {
+    /// Make the work due that waited for a shard which has moved since the last
+    /// look. A failure from before the move says nothing about the new owner, so
+    /// the work starts afresh.
+    ///
+    /// Only memory changes. The time that the store holds for a next try stays, so
+    /// a system Nexus call that an older node has refused can wait longer.
+    fn release_moved(&mut self) {
+        let now = Instant::now();
+        let moved = self.moves.take(now);
+        if moved.is_empty() {
+            return;
+        }
+        let nexus = &self.nexus;
+        let released = self.retry.release(&moved, now, |stream, key| {
+            nexus.get(&stream).is_some_and(|state| state.overrides(key))
+        });
+        if released > 0 {
+            tracing::debug!(
+                shards = moved.len(),
+                released,
+                "work that waited for moved shards is due"
+            );
+        }
+    }
+
+    /// Whether the row had to stay behind for lack of a place at its endpoint.
+    fn complete(&mut self, result: Result<(Id, Result<()>), tokio::task::JoinError>) -> bool {
         let Self {
             task_keys,
             home_in_flight,
             busy,
             retry,
+            moves,
             ..
         } = self;
-        let (id, outcome) = match result {
-            Ok((id, Ok(()))) => (id, "advanced"),
-            Ok((id, Err(error))) if error.is::<crate::circuit_breaker::Blocked>() => {
-                (id, "withheld")
-            }
-            Ok((id, Err(error))) => (
-                id,
-                match error.downcast_ref::<tokeira_storage::RecoveryError>() {
-                    Some(
-                        tokeira_storage::RecoveryError::LegacyState(_)
-                        | tokeira_storage::RecoveryError::UnsupportedVersion { .. }
-                        | tokeira_storage::RecoveryError::InvalidIdentity { .. }
-                        | tokeira_storage::RecoveryError::InvalidPreparation(_),
-                    ) => "blocked_by_data",
-                    Some(tokeira_storage::RecoveryError::Obsolete) => "obsolete",
-                    _ => "retrying",
-                },
-            ),
-            Err(error) => (error.id(), "retrying"),
+        let (id, result) = match result {
+            Ok(attempt) => attempt,
+            Err(error) => (error.id(), Err(error.into())),
+        };
+        let no_place = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<NoPlace>())
+            .cloned();
+        let outcome = match &result {
+            Ok(()) => "advanced",
+            Err(error) if error.is::<crate::circuit_breaker::Blocked>() => "withheld",
+            Err(_) if no_place.is_some() => "waiting",
+            Err(error) => match error.downcast_ref::<tokeira_storage::RecoveryError>() {
+                Some(
+                    tokeira_storage::RecoveryError::LegacyState(_)
+                    | tokeira_storage::RecoveryError::UnsupportedVersion { .. }
+                    | tokeira_storage::RecoveryError::InvalidIdentity { .. }
+                    | tokeira_storage::RecoveryError::InvalidPreparation(_),
+                ) => "blocked_by_data",
+                Some(tokeira_storage::RecoveryError::Obsolete) => "obsolete",
+                _ => "retrying",
+            },
         };
         if outcome != "withheld" {
             crate::metrics::record_outbound_attempt(outcome);
         }
         let failed = outcome == "retrying" || outcome == "blocked_by_data";
-        if let Some((key, stream, after, prior_failures)) = task_keys.remove(&id) {
+        if let Some(Admitted {
+            key,
+            stream,
+            after,
+            prior_failures,
+            waited_for,
+            began,
+            announced: _,
+        }) = task_keys.remove(&id)
+        {
             let home = stream.0;
             let count = home_in_flight
                 .get_mut(&home)
@@ -951,9 +1351,30 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             // A first discovery may learn the destination only after a
             // source read. Its breaker owns the wake, with no retry charge.
             if outcome == "withheld" {
-                return;
+                return false;
             }
-            let failures = if failed {
+            if let Some(no_place) = no_place
+                && let Some(state) = self.nexus.get(&stream)
+                && let Some(gate) = state.state().gates.get_mut(&key)
+            {
+                // A free place makes the row eligible at once, so it needs no delay and
+                // takes no retry slot from the others.
+                gate.no_place = Some(no_place);
+                return true;
+            }
+            // An error of this node, such as of its store, says nothing about the
+            // other shard. It can even hide that shard's refusal, if the read fails
+            // that follows it. The failures count on, so without the earlier shard
+            // the work would sit out its longest wait when that shard has moved.
+            let waits_for = result.as_ref().err().filter(|_| failed).and_then(|error| {
+                let named = error.downcast_ref::<WaitsForShard>().map(|waits| waits.0);
+                named.or(waited_for)
+            });
+            // The release found no entry of an attempt that was under way. Its
+            // failure would count on, and wait for up to 64 seconds more. It has
+            // met the owner from before the move, or nobody, so it counts from zero.
+            let too_late = waits_for.is_some_and(|shard| moves.released_since(shard, began));
+            let failures = if failed && !too_late {
                 prior_failures.saturating_add(1).min(6)
             } else {
                 0
@@ -967,7 +1388,11 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     failures,
                     stream,
                     due,
-                    after,
+                    after: match key {
+                        Key::Operation(id, ..) => PageStart::just_before(id),
+                        Key::Intent(id) => PageStart::just_before_intent(id),
+                        Key::Publication(_) => after,
+                    },
                     // Record the ordinary delay even when conversion
                     // owns the wakeup. Eviction never needs a Nexus lock.
                     pending: failed
@@ -975,12 +1400,19 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                             .nexus
                             .get(&stream)
                             .is_some_and(|state| state.overrides(key)),
+                    waits_for,
                 },
             );
-            if failed {
-                tracing::debug!("outbound attempt did not settle; committed obligation retained");
+            if failed && let Err(error) = &result {
+                // Work can wait for minutes, such as for a shard to move. Only
+                // the error says what it waits for.
+                tracing::debug!(
+                    error = %format_args!("{error:#}"),
+                    "outbound attempt did not settle; committed obligation retained"
+                );
             }
         }
+        false
     }
 
     async fn read_deadline(&mut self, source: DeadlineSource) {
@@ -1011,8 +1443,43 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     .then_some((stream, PageRead::Targeted(cursor)))
             }),
         };
-        if let Some((stream, read)) = target {
-            self.read_page(stream, read).await;
+        if let Some((stream, read)) = target
+            && let Page::Unread = self.read_page(stream, read).await
+        {
+            self.read_again(source);
+        }
+    }
+
+    // A row with a timer of its own can be far from the scan. Its timer has gone off, so
+    // without a new one a storage failure would cost it a whole pass.
+    fn read_again(&mut self, source: DeadlineSource) {
+        let at = Instant::now() + READ_AGAIN;
+        match source {
+            // The scan finds the stream's next due row by itself.
+            DeadlineSource::Row(_) => {}
+            DeadlineSource::Conversion(stream, key) => {
+                if let Some(state) = self.nexus.get(&stream) {
+                    let mut state = state.state();
+                    // A lapsed lease leaves the timer alone, and it goes off as soon as
+                    // the lease is renewed.
+                    if !state.is_armed(key) {
+                        state.arm(key, at);
+                        self.changed.mark(stream);
+                    }
+                }
+            }
+            DeadlineSource::Retry(key) => {
+                if let Some(retry) = self.retry.remove(key) {
+                    self.retry.insert(
+                        key,
+                        Retry {
+                            due: at,
+                            pending: true,
+                            ..retry
+                        },
+                    );
+                }
+            }
         }
     }
 
@@ -1069,21 +1536,78 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         let Some(breakers) = self.executor.breakers().cloned() else {
             return;
         };
-        let budget = ROWS_PER_VISIT.min(MAX_IN_FLIGHT - self.tasks.len());
-        let rows = breakers.ready(self.clock.now(), budget, |home| {
-            self.home_in_flight.get(&home).copied().unwrap_or(0) < MAX_PER_HOME
-        });
-        for row in rows {
-            let stream = (
-                row.source_home,
-                StreamKind::Operation(row.incarnation.key.kind),
+        let mut passed_over = true;
+        while std::mem::take(&mut passed_over) {
+            let budget = ROWS_PER_VISIT.min(MAX_IN_FLIGHT - self.tasks.len());
+            let rows = breakers.ready(self.clock.now(), budget, |home| {
+                self.home_in_flight.get(&home).copied().unwrap_or(0) < MAX_PER_HOME
+            });
+            for row in rows {
+                let stream = (
+                    row.source_home,
+                    StreamKind::Operation(row.incarnation.key.kind),
+                );
+                // Once a shard has left, thousands of its rows can lie ahead of the
+                // others. Only one row of a held destination is offered at a time, so
+                // each of them would keep the others waiting until the next tick.
+                if Attempt::capture(&self.owner, row.source_home).is_none() {
+                    breakers.forget(row.incarnation.key.source_run, None);
+                    passed_over = true;
+                    continue;
+                }
+                // The scan can meet a row before its commit has announced it. If the row
+                // waits for a place since then, the announcement would stay ahead of the
+                // later ones for as long as that takes.
+                if self.waits_for_place(stream, &row) {
+                    breakers.forget_row(row.incarnation);
+                    passed_over = true;
+                    continue;
+                }
+                self.read_page(stream, PageRead::Published(Work::Operation(row)))
+                    .await;
+            }
+        }
+    }
+
+    /// Try the work that commits have named, as far as its places go. The store isn't
+    /// read for it, so this fits between any two reads of the round.
+    async fn deliver_announced(&mut self) {
+        let Some(announced) = self.executor.announced().cloned() else {
+            return;
+        };
+        while !self.cancel.is_cancelled() && self.tasks.len() < MAX_IN_FLIGHT {
+            let mut taken = BTreeMap::<ShardId, usize>::new();
+            for attempt in self.task_keys.values().filter(|it| it.announced) {
+                *taken.entry(attempt.stream.0).or_default() += 1;
+            }
+            if taken.values().sum::<usize>() >= ANNOUNCED_IN_FLIGHT {
+                return;
+            }
+            let count = |places: &BTreeMap<_, _>, home| places.get(&home).copied().unwrap_or(0);
+            let work = announced.take(
+                |home| {
+                    count(&taken, home) < ANNOUNCED_PER_HOME
+                        && count(&self.home_in_flight, home) < MAX_PER_HOME
+                },
+                |work| self.busy.contains(&work.key()),
             );
-            if Attempt::capture(&self.owner, row.source_home).is_none() {
-                breakers.forget(row.incarnation.key.source_run, None);
+            let Some(work) = work else { return };
+            let stream = work.stream();
+            // The home's next owner finds its rows in the store.
+            if Attempt::capture(&self.owner, stream.0).is_none() {
+                announced.forget(stream.0, |_| true);
                 continue;
             }
-            self.read_page(stream, PageRead::Published(row)).await;
+            self.read_page(stream, PageRead::Published(work)).await;
         }
+    }
+
+    fn waits_for_place(&self, stream: Stream, row: &OperationRow) -> bool {
+        self.nexus.get(&stream).is_some_and(|state| {
+            let state = state.state();
+            let gate = state.gates.get(&Key::of_operation(row));
+            gate.is_some_and(ConversionRetry::waits_for_place)
+        })
     }
 
     async fn visit_streams(&mut self, pass: DiscoveryPass) {
@@ -1094,19 +1618,23 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         }
         let mut follow_ons = Vec::new();
         for _ in 0..self.discovery.visit_budget() {
+            // A commit may come during the read before this one. There can be sixteen in a
+            // row, and as many again for the second pages below.
+            self.deliver_announced().await;
             if self.tasks.len() >= MAX_IN_FLIGHT || self.cancel.is_cancelled() {
                 break;
             }
             let Some(stream) = self.discovery.next() else {
                 break;
             };
-            if let Some(limit) = self.read_page(stream, PageRead::Discovery).await {
+            if let Page::More(limit) = self.read_page(stream, PageRead::Discovery).await {
                 follow_ons.push((stream, limit));
             }
         }
         // Skipped work must not put an extra storage round trip ahead
         // of another stream's first page or an already due deadline.
         for (stream, limit) in follow_ons {
+            self.deliver_announced().await;
             self.refresh_timers();
             if self.tasks.len() >= MAX_IN_FLIGHT
                 || self.cancel.is_cancelled()
@@ -1123,7 +1651,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
     }
 
     // Recheck capacity because other streams get their first reads first.
-    async fn read_page(&mut self, stream: Stream, read: PageRead) -> Option<usize> {
+    async fn read_page(&mut self, stream: Stream, read: PageRead) -> Page {
         let Self {
             repo,
             executor,
@@ -1131,6 +1659,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             cancel,
             clock,
             discovery,
+            moves: _,
             tasks,
             task_keys,
             home_in_flight,
@@ -1145,9 +1674,11 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         let remaining =
             MAX_PER_HOME.saturating_sub(home_in_flight.get(&stream.0).copied().unwrap_or(0));
         if remaining == 0 {
-            return None;
+            return Page::Unread;
         }
-        let attempt = Attempt::capture(owner, stream.0)?;
+        let Some(attempt) = Attempt::capture(owner, stream.0) else {
+            return Page::Unread;
+        };
         let mut slots = remaining.min(MAX_IN_FLIGHT - tasks.len());
         let from_storage = !matches!(read, PageRead::Published(_));
         let first_page = matches!(read, PageRead::Discovery);
@@ -1160,21 +1691,30 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
         let mut targeted;
         let mut published = None;
         let cursor = match read {
-            PageRead::Published(row) => {
-                // If a conversion fails, a targeted retry must resume just
-                // before this event, even without a previous descriptor.
-                let mut previous = row.incarnation.key;
-                previous.initiating_event = previous.initiating_event.saturating_sub(1);
-                targeted = PageStart::Operation(Some(previous)).cursor();
-                published = Some(row);
+            PageRead::Published(work) => {
+                // If the attempt fails, a targeted retry must resume just
+                // before this row, even without a previous descriptor.
+                let before = match &work {
+                    Work::Operation(row) => PageStart::just_before(row.incarnation.key),
+                    Work::Intent(row) => PageStart::just_before_intent(row.key),
+                    Work::Publication(_) => PageStart::Publication(None),
+                };
+                targeted = before.cursor();
+                published = Some(work);
                 &mut targeted
             }
             PageRead::Conversion(key) => {
-                let state = nexus
+                let Some(state) = nexus
                     .get(&stream)
-                    .filter(|state| !state.cancel.is_cancelled())?;
+                    .filter(|state| !state.cancel.is_cancelled())
+                else {
+                    return Page::Unread;
+                };
                 changed.mark(stream);
-                targeted = state.state().consume_deadline(key)?.cursor();
+                let Some(after) = state.state().consume_deadline(key) else {
+                    return Page::Read;
+                };
+                targeted = after.cursor();
                 &mut targeted
             }
             PageRead::Targeted(cursor) => {
@@ -1194,23 +1734,23 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             StreamKind::Operation(OperationKind::NexusStart | OperationKind::NexusCancel)
         );
         let mut preceding = cursor.start();
-        let page = if let Some(row) = published {
-            Ok(vec![Work::Operation(row)])
+        let page = if let Some(work) = published {
+            Ok(vec![work])
         } else {
             tokio::select! {
                 biased;
-                _ = cancel.cancelled() => return None,
+                _ = cancel.cancelled() => return Page::Read,
                 page = cursor.page(repo.as_ref(), stream, limit) => page,
             }
         };
         let Ok(page) = page else {
-            // A failed targeted read consumes its gate. The tick retries
-            // discovery, rather than spinning during a storage outage.
+            // The tick retries discovery, and a row with a timer of its own gets a new
+            // one, rather than spinning during a storage outage.
             tracing::warn!(
                 home = stream.0.0,
-                "outbound discovery failed; retrying a later scan"
+                "outbound discovery failed; retrying later"
             );
-            return None;
+            return Page::Unread;
         };
         if follow_on {
             // Even an empty page costs a storage round trip. Without a
@@ -1291,7 +1831,13 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
             if busy.contains(&key) {
                 continue;
             }
-            let cooldown = retry.entries.get(&key).map(|retry| retry.due);
+            // A failure's wait holds for a row from its commit too. The delay after a
+            // settled attempt doesn't: the row is named because of a later commit.
+            let cooldown = retry
+                .entries
+                .get(&key)
+                .filter(|retry| from_storage || nexus_stream || !retry.settled())
+                .map(|retry| retry.due);
             let executor = executor.clone();
             let mut attempt = attempt.clone();
             if nexus_stream {
@@ -1307,7 +1853,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     }
                     if slots == 0 {
                         cursor.resume(after);
-                        return None;
+                        return Page::Read;
                     }
                     if let (Some(pool), Work::Operation(row)) = (executor.breakers(), &work) {
                         match pool.before_load(row.incarnation, observed_at) {
@@ -1315,7 +1861,10 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                             Ok(permit) => reserved = permit.map(|p| Arc::new(Mutex::new(Some(p)))),
                         }
                     }
-                    state.admit(key, after);
+                    let Some(place) = state.admit(key, after) else {
+                        continue;
+                    };
+                    attempt.place = place;
                     if retries.next.is_some_and(|(_, first)| first == key) {
                         changed.mark(stream);
                     }
@@ -1332,11 +1881,17 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 continue;
             } else if slots == 0 {
                 cursor.resume(after);
-                return None;
+                return Page::Read;
             }
-            // The busy set fences rediscovery. Keep the count with the
-            // attempt so eviction during delivery cannot reset backoff.
-            let prior_failures = retry.remove(key).map_or(0, |retry| retry.failures);
+            // The round came first, and one attempt is enough.
+            if from_storage && let Some(announced) = executor.announced() {
+                announced.forget(stream.0, |work| work.key() == key);
+            }
+            // The busy set fences rediscovery. Keep the count and the shard with
+            // the attempt so eviction during delivery cannot reset them.
+            let (prior_failures, waited_for) = retry
+                .remove(key)
+                .map_or((0, None), |retry| (retry.failures, retry.waits_for));
             let token = cancel.clone();
             let span = tracing::info_span!("runtime.outbound", tokeira.home = stream.0.0, ?key);
             let future = async move {
@@ -1344,7 +1899,7 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                     biased;
                     _ = token.cancelled() => anyhow::bail!("outbound runtime stopped"),
                     _ = attempt.acquisition.cancel.cancelled() => anyhow::bail!("outbound acquisition cancelled"),
-                    result = tokio::time::timeout(Duration::from_secs(60), executor.deliver(work, attempt.clone())) => result?,
+                    result = tokio::time::timeout(ATTEMPT_WITHIN, executor.deliver(work, attempt.clone())) => result?,
                 }
             }.instrument(span);
             let handle = if let Some(shutdown) = shutdown {
@@ -1353,19 +1908,35 @@ impl<R: RunRepository + 'static, E: Executor> OutboundPass<R, E> {
                 tasks.spawn(future)
             };
             busy.insert(key);
-            task_keys.insert(handle.id(), (key, stream, after, prior_failures));
+            task_keys.insert(
+                handle.id(),
+                Admitted {
+                    key,
+                    stream,
+                    after,
+                    prior_failures,
+                    waited_for,
+                    began: Instant::now(),
+                    // Nexus calls come through the breakers, which have no share here.
+                    announced: !from_storage && !nexus_stream,
+                },
+            );
             *home_in_flight.entry(stream.0).or_default() += 1;
             slots -= 1;
         }
         // If a full page left slots unused it necessarily skipped work,
         // regardless of whether a timer, a busy key or a gate held it back.
-        (first_page && full_page && slots != 0 && limit < ROWS_PER_VISIT)
-            .then_some(ROWS_PER_VISIT - limit)
+        if first_page && full_page && slots != 0 && limit < ROWS_PER_VISIT {
+            Page::More(ROWS_PER_VISIT - limit)
+        } else {
+            Page::Read
+        }
     }
 
     /// Consume one completed attempt, due gate or fallback discovery iteration.
     #[cfg(feature = "test-support")]
     pub(crate) async fn advance(&mut self) {
+        self.release_moved();
         if let Some(result) = self.tasks.try_join_next_with_id() {
             self.complete(result);
         } else {

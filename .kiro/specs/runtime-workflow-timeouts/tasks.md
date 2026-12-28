@@ -45,12 +45,13 @@ Add a background workflow timeout scanner to `tokeira-runtime` that periodically
     - Verify: if neither configured or neither elapsed, result is `None`
     - **Validates: Requirements 1.1, 1.4, 2.1, 2.3, 2.4**
 
-  - [x] 1.7 Write property test for retry state derivation (Property 2)
-    - **Property 2: Retry state derivation from retry policy presence**
-    - Generate random `WorkflowTimeoutEntry` values where a timeout violation is detected, with random `has_retry_policy`
-    - Verify: if `has_retry_policy` is `true`, retry state is `RetryState::Timeout`
-    - Verify: if `has_retry_policy` is `false`, retry state is `RetryState::RetryPolicyNotSet`
-    - **Validates: Requirements 1.2**
+  - [x] 1.7 Test what a timeout records and starts (Property 2)
+    - **Property 2: A run timeout records the retry decision**
+    - Go through no policy, attempts left and used up, excluded failure types and a chain that is nearly over, each with and without a cron schedule
+    - Verify: a run timeout records the retry decision's state, and starts a retry only with `InProgress`
+    - Verify: at the execution deadline the state is `RetryState::Timeout` and nothing follows
+    - Verify on the wire, on an engine restored from the store
+    - **Validates: Requirements 1.2, 2.5**
 
 - [x] 2. Checkpoint
   - Ensure all tests pass, ask the user if questions arise.

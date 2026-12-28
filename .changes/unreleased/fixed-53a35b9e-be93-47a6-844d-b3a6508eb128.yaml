@@ -1,0 +1,5 @@
+kind: fixed
+body: ResetWorkflowExecution retries an Aurora DSQL conflict, such as one after a schema change, and no longer answers the client with INTERNAL.
+time: 2026-12-23T16:52:40+00:00
+custom:
+    Slice: 53a35b9e-be93-47a6-844d-b3a6508eb128

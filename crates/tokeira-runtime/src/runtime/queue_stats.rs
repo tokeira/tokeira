@@ -9,10 +9,11 @@ use tokeira_kernel::{LoadedRun, VersioningBehavior, WorkflowState};
 use tokeira_storage::{
     ActivityDiscoveryRange, DeploymentTaskQueueType, RunRepository, StoredWorkerDeployment,
     VersionTaskQueue, WorkerDeploymentVersionKey, WorkflowDiscoveryRange, WorkflowDispatchRouting,
-    derive_activity_dispatch, derive_workflow_dispatch,
+    codec::skip_unreadable_run, derive_activity_dispatch, derive_workflow_dispatch,
 };
 use tokeira_types::{
-    BuildId, DeploymentId, NamespaceId, QueueKey, TaskKind, TaskQueueName, execution_home_bundle,
+    BuildId, DeploymentId, NamespaceId, QueueKey, RunKey, TaskKind, TaskQueueName,
+    execution_home_bundle,
 };
 
 use super::{TokeiraRuntime, add_dispatch_stat};
@@ -643,6 +644,22 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         stats
     }
 
+    /// The run behind a counted row. One this node cannot decode is left
+    /// out like one that has gone, because it must not end the count of the others.
+    /// The metric then says why the statistics read low.
+    pub(super) async fn load_counted(&self, run_key: RunKey) -> Result<Option<WorkflowState>> {
+        match self.repo.load_run(run_key).await {
+            Ok(LoadedRun::Existing(state)) => Ok(Some(state)),
+            Ok(LoadedRun::Absent) => Ok(None),
+            Err(error) if skip_unreadable_run(run_key, "queue statistics", &error) => {
+                metrics::counter!(crate::metrics::QUEUE_STATS_SKIPS_TOTAL, "reason" => "unreadable")
+                    .increment(1);
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     async fn workflow_stats(
         &self,
         queue: &QueueKey,
@@ -688,9 +705,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                         // A Live row can still carry a pinned override. Validate
                         // it against the run, but never use the sampled worker
                         // destination as the spool queue (service/matching/task_queue_partition_manager.go:2198-2206,2236-2239 @ v1.32.0).
-                        let LoadedRun::Existing(state) =
-                            self.repo.load_run(row.incarnation.run_key).await?
-                        else {
+                        let Some(state) = self.load_counted(row.incarnation.run_key).await? else {
                             continue;
                         };
                         if derive_workflow_dispatch(&state, row.execution_home).as_ref()
@@ -747,9 +762,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 if !range.matches(&row) {
                     continue;
                 }
-                let LoadedRun::Existing(state) =
-                    self.repo.load_run(row.incarnation.run_key).await?
-                else {
+                let Some(state) = self.load_counted(row.incarnation.run_key).await? else {
                     continue;
                 };
                 let home = execution_home_bundle(
@@ -795,17 +808,18 @@ mod tests {
     use crate::{
         BrokerBacklogStats, DescribeVersion, NexusTaskRequest, RegisterPolledDeployment,
         SetCurrent, SetRamping,
-        discovery::tests::home,
+        discovery::tests::{home, transition, unreadable_state},
         runtime::{
             activity_backlog_tests::{activity_queue, fixture},
             discovery_tests::{runtime, stop},
         },
     };
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use proptest::prelude::*;
     use std::sync::Arc;
     use tokeira_kernel::{WorkerDeploymentVersionRef, state::WorkflowVersioningInfo};
     use tokeira_storage::{BuildId as StoredBuildId, DeploymentName, InMemoryStore, WriteFence};
-    use tokeira_types::RunKey;
+    use tokeira_types::{ShardId, StickyAffinity, WorkerIdentity};
 
     #[test]
     fn ramp_to_unversioned_keeps_only_the_unassigned_remainder() {
@@ -1198,6 +1212,7 @@ mod tests {
                     scheduled_event_id,
                     Default::default(),
                     NexusTaskRequest::CancelOperation {
+                        endpoint: "endpoint".into(),
                         service: "service".into(),
                         operation: "operation".into(),
                         operation_id: scheduled_event_id.to_string(),
@@ -1337,6 +1352,119 @@ mod tests {
         assert_eq!(stats["orders:C"][&3].count, 18);
         assert_eq!(stats[""][&3].count, 2);
         stop(&runtime).await;
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Backlog {
+        Workflows,
+        Activities,
+        Sticky,
+    }
+
+    /// Each run in turn is the unreadable one, so the first case has runs behind it.
+    #[test]
+    fn an_unreadable_run_does_not_end_the_count_of_the_others() {
+        for backlog in [Backlog::Workflows, Backlog::Activities, Backlog::Sticky] {
+            let recorder = DebuggingRecorder::new();
+            metrics::with_local_recorder(&recorder, || {
+                let executor = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                executor.block_on(async {
+                    for unreadable in 0..3 {
+                        for bytes in [unreadable_state(), Vec::new()] {
+                            let counted = count_beside_unreadable(backlog, unreadable, bytes).await;
+                            assert_eq!(counted, 2, "{backlog:?}, run {unreadable}");
+                        }
+                    }
+                });
+            });
+            let left_out: Vec<_> = recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == crate::metrics::QUEUE_STATS_SKIPS_TOTAL)
+                .map(|(key, _, _, value)| {
+                    let label = key.key().labels().next().unwrap();
+                    (label.key().to_owned(), label.value().to_owned(), value)
+                })
+                .collect();
+            assert_eq!(
+                left_out,
+                [(
+                    "reason".to_owned(),
+                    "unreadable".to_owned(),
+                    DebugValue::Counter(6)
+                )],
+                "{backlog:?}"
+            );
+        }
+    }
+
+    /// What the statistics count of three runs, one of them unreadable. Activities are
+    /// read in the order they were added. The workflow tasks share a time, so their run
+    /// keys set the order and can't be random.
+    async fn count_beside_unreadable(backlog: Backlog, unreadable: usize, bytes: Vec<u8>) -> usize {
+        let mut queue = activity_queue();
+        if !matches!(backlog, Backlog::Activities) {
+            queue.task_kind = TaskKind::Workflow;
+        }
+        let sticky = QueueKey {
+            task_queue: TaskQueueName("sticky".into()),
+            ..queue.clone()
+        };
+        let store = Arc::new(InMemoryStore::with_shard_count(8));
+        let runtime = runtime(store.clone(), home(0));
+        // The sticky statistics read four pages, one or more for each home, so runs
+        // spread over eight homes would be missed.
+        let in_first_home = (0..)
+            .map(|number| format!("run-{number}"))
+            .filter(|id| {
+                execution_home_bundle(queue.namespace_id.0.as_bytes(), id.as_bytes(), 8)
+                    == ShardId(0)
+            })
+            .take(3);
+        for (index, workflow_id) in in_first_home.enumerate() {
+            let mut item = match backlog {
+                Backlog::Activities => fixture(&queue, &[3], false),
+                Backlog::Workflows | Backlog::Sticky => transition(&queue, index),
+            };
+            let run = RunKey(uuid::Uuid::from_u128(index as u128 + 1));
+            let state = &mut item.next_state;
+            state.run_key = run;
+            state.workflow_id.0 = workflow_id;
+            if matches!(backlog, Backlog::Sticky) {
+                let timeout = time::Duration::seconds(30);
+                state.sticky = Some(StickyAffinity {
+                    sticky_queue: sticky.task_queue.clone(),
+                    worker_identity: WorkerIdentity("worker".into()),
+                    schedule_to_start_timeout: timeout,
+                });
+                let pending = state.pending_workflow_task.as_mut().unwrap();
+                pending.schedule_to_start_deadline = Some(pending.scheduled_at + timeout);
+            }
+            store
+                .commit_transition(run, item, WriteFence::Unfenced)
+                .await
+                .unwrap();
+            if index == unreadable {
+                store.replace_state_blob(run, bytes.clone()).await;
+            }
+        }
+        let stats = match backlog {
+            Backlog::Sticky => {
+                runtime
+                    .sticky_task_queue_backlog_stats_by_priority(&sticky)
+                    .await
+            }
+            Backlog::Workflows | Backlog::Activities => {
+                runtime.task_queue_backlog_stats_by_priority(&queue).await
+            }
+        };
+        stop(&runtime).await;
+        aggregate_priority_stats(&stats).count
     }
 
     #[tokio::test]

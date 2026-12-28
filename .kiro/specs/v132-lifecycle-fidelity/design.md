@@ -177,7 +177,7 @@ flowchart LR
 **A1. Chain head on start paths (Req 1).** `crates/tokeira-runtime/src/runtime/mod.rs`
 `StartWorkflowResult::{Started, UsedExisting, Deduped, Rejected}` and
 `SignalWithStartResult` each gain `first_execution_run_id: RunId`, taken from the
-resolved run's `state.first_execution_run_id.unwrap_or(run_id)`. The edge DTOs
+resolved run's `state.first_run()`. The edge DTOs
 (`crates/tokeira-edge/src/translate/mod.rs` start and signal-with-start responses,
 `EdgeError::WorkflowStartRejected`) carry it; the three proto builders
 (`grpc/translate.rs` start response, signal-with-start response, `grpc/errors.rs`
@@ -395,6 +395,15 @@ also need to construct a successor. An execution that expires at second
 `service/history/timer_queue_active_task_executor.go:690-699` and
 `service/history/workflow/retry.go:108-111 @ v1.32.0`).
 
+One function, `workflow_retry`, answers for a failed run and for a run timeout.
+It looks at the policy, the failure's type, the attempts, the interval and the
+deadline, in this order, and gives either the delay or the retry state for the
+closing event. The failure's `next_retry_delay` stands in for the interval
+there. The runtime asks once, before the close commits. The new run's start
+carries the delay in the same transaction, so neither a restart nor a replay
+computes it again. Both kinds of event keep their stored form, and 0.9.1 reads
+every retry state that they can now carry.
+
 A recovered successor can have only a chain anchor in the recovery
 index. The same instant can mean a first start rounded to milliseconds
 or a reset whose deadline keeps full precision
@@ -504,12 +513,68 @@ A missing source for a selected numeric field or whole policy returns
 **Reset identity.** Only the fork reports its execution start as
 `last_reset_time`. A second reset reports the second fork's start. Temporal
 compares the copied original run ID with the current ID. Successors get
-their own new ID in the start event. Tokeira propagates lineage across
-successors, so the persisted reset request on the fork makes the same
-distinction without reading ancestors
+their own new ID in the start event, here too. A successor that 0.9.1
+started has the ID of its chain's first run there, so the persisted reset
+request on the fork makes the distinction for every stored run
 (`service/history/api/describeworkflow/api.go:163-165`,
 `service/history/workflow/mutable_state_impl.go:1110-1113,2929-2936,3005`
 and `service/history/ndc/workflow_resetter.go:683-695 @ v1.32.0`).
+
+**Runs named by a start.** The three builders of successors
+(`crates/tokeira-runtime/src/successor.rs` and
+`crates/tokeira-runtime/src/runtime/workflow_task.rs`) leave the original
+run unset, and the kernel records the new run's own ID. A child's start
+names the child as its chain's first run. A reset copies the start event,
+so the new run has the same first run, and its parent and a schedule find
+it by that.
+
+A child that 0.9.1 started has no first run, and neither has a run that
+0.9.1 made from it by a reset. The original run is the first run of the
+chain in both, because every reset keeps it. `WorkflowState::first_run`
+gives the first run or, without one, the original run. Whoever needs the
+first run asks for it there, also for the successor's start and for the
+row of a new reset.
+
+0.9.1 took a run that it had reset from a child for the first of a chain.
+Suppose it reset child A to R. The run that it made after R names R as
+its first run. A parent that it reset after that can know the child as R,
+while any other parent knows it as A. When a child's result or a parent's
+close policy goes out and the two names differ, the publisher loads the
+runs that they name and compares the first runs of those (`began_chain`
+in `crates/tokeira-runtime/src/publisher/outbound/child.rs`). The
+parent's transition gets the name that the parent has. The stored work
+keeps the name that 0.9.1 writes and compares.
+
+The named runs can be gone after their retention. The child's original
+run and the run that its start event continues are always runs of its own
+chain, so the publisher accepts those names too. That covers every run
+that 0.9.1 made after R, because its original run is A. It also covers
+the run directly after R if the parent knows R. Later runs of this
+release name neither, and can't be told from another chain's once R is
+gone.
+
+A parent can have no name for the child yet: it was reset to a point
+before the child started. It then records the first run that the named
+run's row gives. If that row can't be read, it records the name in the
+child's own row, so a damaged run costs only its own work. A comparison
+that needs such a row waits for its repair, since a "no" would settle the
+work for good.
+
+A node of 0.9.1 that still owns the parent's shard would drop such a
+result, so the result waits until the shard has moved. A close policy
+waits too: 0.9.1 answers that it is obsolete, which settles nothing, and
+the driver tries it again every second. What a node of 0.9.1 dropped
+before the sender's shard had moved stays lost. Nothing stops answering
+for any of this. The sender and the receiver each make at most three more
+point reads, two of a run and one of an event, whatever the store holds.
+Without a name to compare it is one read at each end.
+
+One reader uses the original run itself. The reconnection of a child
+after its parent's reset compares it to tell whether two parents are
+resets of one run (`crates/tokeira-runtime/src/publisher/outbound/child.rs`).
+It reads the rows of 0.9.1 as before, and 0.9.1 reads today's. After a
+reset of a successor that 0.9.1 started, a child that an earlier run of
+the chain left behind can still be taken over, as it can on 0.9.1.
 
 **Client starts.** Direct and multi-operation starts carry the failure
 and last result to event 1 and the first workflow task. The input and
@@ -550,54 +615,50 @@ authority. Polls require a deadline and a permit. Registry forwarding
 uses the heartbeat RPC
 (`service/frontend/workflow_handler.go:6286-6295,6306-6329 @ v1.32.0`).
 
-**Stored starts and mixed releases.** Only a start with a recorded
+**Stored starts.** Only a start with a recorded
 execution deadline uses `WorkflowExecutionStartedV3`. For example, an
-omitted or zero execution timeout selects `WorkflowExecutionStartedV2`
-and keeps TKH2 and snapshot version 8 unless another field requires the
-newer layout. The same rule applies to signal-with-start and successors.
+omitted or zero execution timeout selects `WorkflowExecutionStartedV2`.
+An omitted one also keeps snapshot version 8. An explicit zero selects version 9,
+because version 8 can't hold it. The same rule applies to
+signal-with-start and successors.
 
 Postcard stores an enum position followed by fields in order. The appended
 V3 tag carries the V2 fields and an optional absolute
-`workflow_execution_expiration_time`. The frozen TKH2 enum skips this
-tag and those just before it, so a recorded deadline selects TKH3 and at
-least snapshot version 9. The envelope versions, tables and columns stay
-the same. The first start variant is decode-only. A reset copies the prefix as stored. Field 19 is
+`workflow_execution_expiration_time`. The frozen events of a stored batch
+don't have this tag. So a batch holds the V2 start, and the deadline beside
+it in section 27. A recorded deadline selects at least snapshot version 9.
+The envelope versions, tables and columns stay the same. The first start variant is decode-only. A reset copies the prefix as stored. Field 19 is
 absent on both earlier forms even when state supplies a finite live
 deadline from the chain anchor. Forward and reverse history, ordinary
 and query polls, eager starts and tasks returned at completion all
 serialize the recorded value without another read.
 
-The writer follows the appended update events and has no local release
-floor check. All readers must support the tag before a writer emits it.
-A reader that understands TKH3 but lacks the tag rejects the unknown
-variant. Release 0.9.1 rejects the TKH3 envelope and snapshot version 9
-themselves (`crates/tokeira-storage/src/codec.rs:108-111,694-704` and
-`crates/tokeira-storage/src/memory.rs:882,1004 @ v0.9.1`). This applies
-during a rolling upgrade or rollback. Lowering a zero duration alone
-cannot make this tag readable.
+Release 0.9.1 reads the V2 start, without the deadline. It rejects snapshot
+version 9 itself (`crates/tokeira-storage/src/memory.rs:882,1004 @ v0.9.1`). While a store
+in use is upgraded, a node of 0.9.1 needs the history of a moved run when
+it is home to the run's task queue. `.kiro/specs/online-upgrades/design.md`
+says how history is stored for that. Only a backup from before the upgrade
+leads back to 0.9.1.
 
-**Release floor for timeout presence.** Below the durable release floor
-for 1.32, lower every present zero in these two workflow timeout fields
-to `None` before writing a start request or history event. Apply this to
-child initiation, continue-as-new close, successor and child start
-requests, including durable outbound work, and copies of these records
-in snapshots. Preserve positive limits, workflow task timeouts and the
-schedule action returned by describe. For example, two zeros lower to
-two absent fields. The original presence of a client zero cannot be
-recovered from that representation.
+**Zero timeouts and release 0.9.1.** Release 0.9.1 stores no zero for
+these two fields. It takes a zero that a client sends for an absent one,
+which means no limit (`crates/tokeira-edge/src/grpc/translate.rs:323-325
+@ v0.9.1`). A zero that it finds in stored data is to it a limit that has
+passed. If it owns a child's shard, it copies the timeouts of the parent's
+event into the child's state, and its scanner ends the child at once
+(`crates/tokeira-runtime/src/publisher/outbound/child.rs:707-837`,
+`crates/tokeira-kernel/src/kernel.rs:823-824` and
+`crates/tokeira-runtime/src/timeout.rs:171-186 @ v0.9.1`).
 
-Release 0.9.1 decodes these values in a TKH2 history batch. A normal
-load of state with absent limits is safe. An unlowered start request or
-a replay of unlowered history on 0.9.1 copies a zero into state, where
-the scanner can time the run out at its anchor. See
-`crates/tokeira-kernel/src/kernel.rs:489-490,631-632,823-824` and
-`crates/tokeira-runtime/src/timeout.rs:171-186 @ v0.9.1`.
-
-This rule applies alongside the envelope rules. For example, a
-reserved successor also needs the version 1 intent layout below the
-floor. Release 0.9.1 rejects a version 2 intent independently of the
-timeout values (`crates/tokeira-storage/src/dsql/run_repository/outbound.rs:645-649 @ v0.9.1`).
-The writer preserves the fields without a local floor check.
+While a store in use is upgraded, the parent's shard can have moved while
+a node of 0.9.1 still owns the child's. So the form of an event that 0.9.1
+reads must leave a zero in these two fields out, and the exact value must
+follow the batch's last event, as `.kiro/specs/online-upgrades/design.md`
+stores whatever 0.9.1 can't hold. Positive limits and workflow task
+timeouts stay in that form. For example, a child initiation with two zeros
+gives 0.9.1 two absent fields, and the child runs without a limit. The
+initiation that this release serves shows both as `0s`. The started event
+that 0.9.1 writes for the child has neither field.
 
 **A workflow's own cron.** `StartWorkflowExecution` and
 `SignalWithStartWorkflowExecution` take a cron string in fields 13 and 16
@@ -993,14 +1054,15 @@ callback header name in the caller's case. The kernel never reads inside them.
   for reading only: every reader handles them, and no code writes them (Req 20.8). A
   reset that reapplies one of them writes `WorkflowExecutionUpdateAdmittedV2` built
   from its id, name and arguments. No table or column changes, and the history batch
-  envelope keeps its version. A release without the three variants fails to decode a
-  batch that holds one, with postcard's unknown-variant error (Req 20.9): a history
-  written by this release cannot be read by an earlier one. An empty outcome is a
-  third variant of `UpdateEventOutcome`, which the frozen TKH2 events also hold.
-  `requires_v3` (`crates/tokeira-storage/src/codec.rs`) therefore writes a batch that
-  has one as TKH3, and a snapshot that has one as version 9, so a release that knows
-  only the first two variants refuses it by its version. Every other completion keeps
-  its bytes (Req 20.13).
+  envelope keeps its version. A stored batch holds the earlier variant in the place of
+  each of the three, with the arguments, and in section 27 what that one has no place
+  for: the rest of the request, the origin and the identity (`RequestDetail` in
+  `crates/tokeira-storage/src/codec/history_details.rs`). So release 0.9.1 can read
+  the batch, and the arguments are stored once (Req 20.9). An empty outcome is a
+  third variant of `UpdateEventOutcome`. A batch holds a success without payloads in
+  its place, and section 27 says that it is empty. A snapshot that has one is of
+  version 9, so a release that knows only the first two variants refuses it by its
+  version. Every other completion keeps its bytes (Req 20.13).
 - *Outside D6.* The request's callbacks are not registered, as in stock `1.32.0`,
   where update callbacks are off (`mutable_state_impl.go:3355-3372 @ v1.32.0`). A request's
   `meta` and `input` are always rendered: `1.32.0` admits no request without them
@@ -1453,8 +1515,9 @@ its mapper for schedule queries under default routing
 - *Successors.* For each tracked run that has closed, reconciliation loads the
   workflow's latest run and takes its status when it belongs to the same chain: its
   `first_execution_run_id`, else its `original_execution_run_id`, else its own run ID,
-  equals the started run's. A continue-as-new successor carries the chain's first run;
-  a reset run carries its base's first run, or names the base as its original run.
+  equals the started run's. A retry, cron or continue-as-new successor carries the
+  chain's first run, and a reset run has its base's. The original run stands in only
+  for a first run that is missing.
   The running set and the recent action keep the started run's ID, so the action
   completes with the chain's last run (`service/worker/scheduler/activities.go:116-147,
   workflow.go:1609, 1636 @ v1.32.0`).
@@ -2522,8 +2585,13 @@ and only while they have something to do
   If a request came in the meantime, the write leaves the lease and another pass follows.
 - *Stop.* A node that stops claims nothing more, abandons what it is sending and gives each
   lease up with the schedule due at once. A start that it abandoned is in the record, and the
-  next owner finds its run by the request ID or sends it. The engine's own
-  deadline bounds the stop. A lease that could not be given up lapses.
+  next owner finds its run by the request ID or sends it. A `tokeirad` begins with this as
+  soon as it is stopped. It has at most five seconds for it, in the time that its open calls
+  get to end, and one without a controller gives back its claim on the store only after that
+  (`crates/tokeira-engine/src/server_stop.rs`). An embedded engine begins with it once its
+  open calls have ended or were dropped, and has what is left of the 30 seconds of its
+  shutdown (`Engine::shutdown`, `crates/tokeira-engine/src/lib.rs`). A lease that could not
+  be given up in time lapses.
 - *A run that is gone.* If a run was started, its result wasn't stored, and somebody deletes
   the run before the next owner takes over, that owner starts it again. It finds no run
   under the request ID, just as after a start that never arrived.
@@ -2759,7 +2827,7 @@ starts at the original failure, so its twentieth cause can still keep text
 | `UpdateWorkflowExecutionRequest` (edge DTO) | `+ header`, `+ identity`, `+ completion_callbacks`, `+ links`, shared by the update operation of `ExecuteMultiOperationRequest` | `update.v1.Request` |
 | `HistoryEventKind` (kernel) | `+ WorkflowExecutionUpdateAcceptedV2`, `+ WorkflowExecutionUpdateAdmittedV2`, `+ WorkflowExecutionUpdateCompletedV3`, appended; the earlier update variants are read and not written | `historybuilder/event_factory.go:432-474` |
 | `UpdateProtocolBody` (kernel command) | `Accepted` carries `accepted_request: Option<AdmittedUpdateRequest>`; `Completed` `+ identity`; `+ CompletedWithEmptyOutcome` | `update.v1.Acceptance.accepted_request`, `update.v1.Response.meta`, `update.v1.Outcome` |
-| `UpdateEventOutcome` (kernel) | `+ Empty`, appended; stored only in TKH3 batches and in snapshots from version 9 | `update/validation.go:80-88` |
+| `UpdateEventOutcome` (kernel) | `+ Empty`, appended; a batch says it in section 27, and a snapshot that has it is of version 9 or later | `update/validation.go:80-88` |
 | `MultiOperationError` (runtime) | `+ StartDeduped` | `StartOutcome` `StartDeduped` (`startworkflow/api.go:887-900`) |
 | Request-id info (runtime) | signal entries `{event_type: SIGNALED, event_id: Option, buffered: bool}` behind the override, in the one map that holds start and update ids; start deduplication passes over them, where `1.32.0` keeps two maps that describe merges | `WorkflowExtendedInfo.request_id_infos`; `describeworkflow/api.go:173-182, 295-310` |
 | `BufferedAction` (runtime) | `+ manual: bool`; `handle_due_action` takes an `ActionOrigin` | `workflow.go:727, 750-753, 1376-1414` |
@@ -3361,6 +3429,12 @@ Standalone activity Describe maps the scheduled state directly
 `service/history/api/describeworkflow/api.go:583-592,633-639` and
 `chasm/lib/activity/activity.go:1943-1974 @ v1.32.0`).
 
+One wait of Tokeira's own is shown. While releases are mixed, a node can
+hold back a workflow callback's result, because an older node would alter
+its metadata (`.kiro/specs/online-upgrades/design.md`, component 11).
+Workflow Describe then reports `BLOCKED` with that reason and no next
+attempt time. The breaker plays no part in it.
+
 ### Property 43: Local times agree across searches and firing
 
 *For any* calendar or cron string, each scheduled local date and time
@@ -3515,7 +3589,7 @@ except for what criterion 35 of requirement 31 fills in.
   tests also cover children, elapsed chain time and the original start
   time of a continuation, retry, cron run and reset after both predecessor
   runs are deleted. Edge tests check frozen TKH2 starts and snapshot
-  version 8 for unlimited executions.
+  version 8 for executions without a limit in their start.
 - **Corpus:** each phase ends with the owning tiers re-run three times on the
   `v1.32.0` fork; the Ledger rows are updated per the campaign's Requirement 10.
 - **Placement:** existing modules named in § Components; no new crates.
@@ -3538,9 +3612,9 @@ update events that carry the admitted request (A10), and in Phase B, which adds 
 pure lifetime function beside it and the update callback check after the update
 limits (A6). Everything else is runtime and edge only.
 
-The update events of A10 change the stored history. A release with them reads every
-history an earlier release wrote. An earlier release cannot read a history batch that
-holds one of them and fails with a decode error, so a deployment that has run this
-release cannot go back to an earlier one for runs that accepted, completed or
-reapplied an update since. The same holds during a rolling upgrade: a node still on
-the earlier release fails to load a run whose history holds one of them.
+The update events of A10 change the stored history. This release reads every history
+that release 0.9.1 wrote. Release 0.9.1 reads the earlier form in the place of each of
+them (Req 20.9). While a store in use is upgraded, a node of 0.9.1
+needs the history of a moved run when it is home to the run's task queue.
+`.kiro/specs/online-upgrades/design.md` says how history is stored for that. Only a
+backup from before the upgrade leads back to 0.9.1.

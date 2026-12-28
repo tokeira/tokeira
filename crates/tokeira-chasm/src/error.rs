@@ -20,10 +20,10 @@ use thiserror::Error;
 /// pure framework and component code (`IllegalTransition`, `StaleStamp`,
 /// `StaleReference`, `Validation`), and **engine-surfaced errors** raised by the
 /// runtime engine while orchestrating a transition (`ExecutionNotFound`,
-/// `ExecutionClosed`, `BusinessIdConflict`, `RetriesExhausted`,
-/// `StoreUnavailable`, `StoreAtCapacity`, `Internal`). The edge bridge maps each
-/// to the gRPC status the targeted release returns; see the error-mapping table
-/// in the design.
+/// `ExecutionClosed`, `BusinessIdConflict`, `RetriesExhausted`, `StoreConflict`,
+/// `StoreUnavailable`, `StoreAtCapacity`, `Unavailable`, `Internal`). The edge
+/// bridge maps each to the gRPC status the targeted release returns; see the
+/// error-mapping table in the design.
 #[derive(Debug, Error)]
 #[non_exhaustive]
 pub enum ChasmError {
@@ -148,6 +148,12 @@ pub enum ChasmError {
         attempts: u32,
     },
 
+    /// The store refused a read or a write as conflicting with another one in
+    /// each of its own tries. Nothing was written, so the caller may send the
+    /// request again, as after [`RetriesExhausted`](Self::RetriesExhausted).
+    #[error("store conflict: {0}")]
+    StoreConflict(String),
+
     /// The store didn't answer. That says nothing about the execution, and the same
     /// call can succeed later. A write may or may not have been applied.
     #[error("{0}")]
@@ -162,6 +168,13 @@ pub enum ChasmError {
     /// in the substrate or its callers rather than bad input.
     #[error("internal CHASM error: {0}")]
     Internal(String),
+
+    /// This node could not reach the store and changed nothing, because it is
+    /// stopping or no longer owns the store. Another node can serve the same
+    /// request, so the edge maps this to gRPC `Unavailable`, on which a client
+    /// tries again.
+    #[error("{0}")]
+    Unavailable(String),
 
     /// A requested behaviour is recognised but not implemented in this release,
     /// mirroring a targeted-release `Unimplemented` (e.g. the `TerminateExisting`

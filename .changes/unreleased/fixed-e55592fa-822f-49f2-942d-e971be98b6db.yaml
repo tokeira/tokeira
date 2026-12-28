@@ -1,0 +1,5 @@
+kind: fixed
+body: An activity poll or a workflow reset that meets a shard on the move to another node gets UNAVAILABLE, which SDKs retry, instead of INTERNAL.
+time: 2026-12-27T12:47:46+00:00
+custom:
+    Slice: e55592fa-822f-49f2-942d-e971be98b6db

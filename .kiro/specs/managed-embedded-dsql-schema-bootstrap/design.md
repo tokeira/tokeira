@@ -46,8 +46,14 @@ No new Aurora DSQL API behavior is introduced by this correction.
 
 ## Architecture
 
+`Initialize` and `Migrate` are decisions about a store that is being created. A store that
+a release has served from and that lacks migrations gets the decision `Prepare` instead.
+They are prepared under the claim `schema-prepare`, and recorded later in one transaction
+([online-upgrades](../online-upgrades/design.md), components 2 and 3). None of the steps
+below does that.
+
 Assessment remains read-only. Only automatic `Initialize` and `Migrate`, plus the
-existing automatic legacy backfill, enter a mutating path. V001 and V067 remain the
+existing automatic legacy backfill, enter the mutating path below. V001 and V067 remain the
 minimal pre-claim coordination bootstrap. After claim acquisition, the runner consumes
 one private ordered bootstrap plan containing exact V001, V067, and V066 statements,
 with a fence validation before every statement and once more after the final statement.
@@ -255,17 +261,18 @@ persistence operation. Therefore `C(X)` is not satisfiable.
 
 ### Property 2: Every Valid Prefix Converges
 
-*For any* recognized contiguous prefix from zero through `TARGET - 1`, applying the
-corrected automatic operation plan without injected failure SHALL end with every
-migration through `TARGET` physically completed, a contiguous ledger headed by `TARGET`,
-and compatibility metadata at `TARGET` with the expected cumulative digest.
+*For any* recognized contiguous prefix from zero through `TARGET - 1` of a store from which
+no node serves, before or meanwhile, applying the corrected automatic operation plan
+without injected failure SHALL end with every migration through `TARGET` physically
+completed, a contiguous ledger headed by `TARGET`, and compatibility metadata at `TARGET`
+with the expected cumulative digest.
 
 **Validates: Requirements 1.6, 2.1, 2.3, 2.4, 2.5**
 
 ### Property 3: Every Crash Boundary Recovers
 
-*For any* valid starting prefix and any operation boundary in the automatic application
-plan, interrupting at that boundary and replaying from the resulting state SHALL
+*For any* valid starting prefix of such a store and any operation boundary in the automatic
+application plan, interrupting at that boundary and replaying from the resulting state SHALL
 converge to the same physical schema, ledger, compatibility version, and cumulative
 digest as an uninterrupted application.
 

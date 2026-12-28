@@ -26,6 +26,7 @@ use tokeira_types::{
     RunKey, TaskKind, TaskQueueName, WorkerIdentity,
 };
 
+use super::nexus_completion::RemoteNexusCompletions;
 use crate::{
     errors::{EdgeError, EdgeResult},
     workflow_service::{
@@ -44,6 +45,9 @@ mod released_query_tests;
 #[derive(Clone, Debug)]
 pub struct RuntimeAdapter<R> {
     runtime: Arc<TokeiraRuntime<R>>,
+    /// Who to ask about a completion of a caller elsewhere; only a node of a fleet
+    /// has somebody.
+    owners: Option<Arc<RemoteNexusCompletions>>,
     #[cfg(test)]
     pub(crate) completion_barrier: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     #[cfg(test)]
@@ -54,11 +58,18 @@ impl<R> RuntimeAdapter<R> {
     pub fn new(runtime: Arc<TokeiraRuntime<R>>) -> Self {
         Self {
             runtime,
+            owners: None,
             #[cfg(test)]
             completion_barrier: None,
             #[cfg(test)]
             completion_now: None,
         }
+    }
+
+    /// Ask `owners` about a Nexus completion whose caller is on another node.
+    pub fn with_nexus_completions(mut self, owners: RemoteNexusCompletions) -> Self {
+        self.owners = Some(Arc::new(owners));
+        self
     }
 
     fn worker_deployment_registry(&self) -> EdgeResult<DeploymentRegistry>
@@ -215,6 +226,18 @@ where
             .await
     }
 
+    fn callback_waits_for_upgrade(&self, run_key: RunKey, index: usize) -> bool {
+        self.runtime
+            .completion_callback_tracking()
+            .waits_for_upgrade(run_key, index)
+    }
+
+    fn upgrade_unfinished(&self) -> bool {
+        self.runtime
+            .completion_callback_tracking()
+            .upgrade_unfinished()
+    }
+
     async fn signal_workflow(
         &self,
         run_key: tokeira_types::RunKey,
@@ -303,15 +326,16 @@ where
             .await
     }
 
-    async fn poll_workflow_activation_within(
-        &self,
+    async fn poll_workflow_activation_within<'a>(
+        &'a self,
         queue: tokeira_types::QueueKey,
         normal_queue: Option<tokeira_types::QueueKey>,
         is_sticky: bool,
         worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
-        rewait: &(dyn Fn() -> std::time::Duration + Send + Sync),
+        rewait: &'a (dyn Fn() -> std::time::Duration + Send + Sync),
+        moved: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>>,
     ) -> Result<Option<tokeira_runtime::WorkflowActivation>> {
         self.runtime
             .poll_workflow_activation_within(
@@ -322,6 +346,7 @@ where
                 timeout,
                 caller_deadline,
                 rewait,
+                moved,
             )
             .await
     }
@@ -869,12 +894,19 @@ where
         execution: ExecutionRef,
         query_type: String,
         query_args: Payloads,
+        reject_condition: tokeira_proto::enums::QueryRejectCondition,
         timeout: std::time::Duration,
     ) -> Result<QueryResult> {
         let timeout: time::Duration =
             time::Duration::try_from(timeout).map_err(|_| anyhow!("invalid timeout"))?;
         self.runtime
-            .query_workflow(execution, query_type, query_args, timeout)
+            .query_workflow_with_condition(
+                execution,
+                query_type,
+                query_args,
+                reject_condition,
+                timeout,
+            )
             .await
     }
 
@@ -1010,6 +1042,14 @@ where
                 resolution,
             )
             .await
+    }
+
+    async fn complete_at_owner(
+        &self,
+        home: tokeira_types::ShardId,
+        completion: tokeira_proto::internal::runtime::CompleteNexusOperationRequest,
+    ) -> Option<crate::CallbackResponse> {
+        self.owners.as_ref()?.complete(home, completion).await
     }
 
     async fn record_nexus_cancellation_attempt(
@@ -1332,7 +1372,9 @@ fn named_deployment(
 /// connection keeps its own status there and here (util.go:371-415).
 fn deployment_call_error(deployment_name: &str, error: RegistryError) -> EdgeError {
     match error {
-        RegistryError::StoreUnavailable(_) | RegistryError::RoutingUnavailable => {
+        RegistryError::StoreUnavailable(_)
+        | RegistryError::Conflicts(_)
+        | RegistryError::RoutingUnavailable => {
             // The text that the caller gets hides the cause.
             tracing::warn!(deployment_name, %error, "worker deployment call failed");
         }
@@ -1350,9 +1392,11 @@ fn deployment_call_error(deployment_name: &str, error: RegistryError) -> EdgeErr
 /// passes the error on).
 pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
     match error {
-        RegistryError::RoutingUnavailable | RegistryError::PollersUnknown(_) => {
-            EdgeError::ServiceUnavailable(error.to_string())
-        }
+        RegistryError::UnknownForm(form) => EdgeError::from(anyhow::Error::new(form)),
+        RegistryError::Conflicts(refusal) => EdgeError::from(anyhow::Error::new(refusal)),
+        RegistryError::RoutingUnavailable
+        | RegistryError::PollersUnknown(_)
+        | RegistryError::StorageClosed(_) => EdgeError::ServiceUnavailable(error.to_string()),
         // The frontend passes through the matching call's deadline status.
         // service/frontend/workflow_handler.go:3398-3404 @ v1.32.0
         RegistryError::RoutingTimedOut => EdgeError::ForwardedStatus(Box::new(
@@ -1389,6 +1433,7 @@ pub(crate) fn registry_error_to_edge(error: RegistryError) -> EdgeError {
         }
         RegistryError::ResourceExhausted(message) => EdgeError::ResourceExhausted(message),
         RegistryError::InvalidArgument(message) => EdgeError::BadRequest(message),
+        RegistryError::UpgradeNotFinished(refused) => refused.into(),
     }
 }
 

@@ -5,6 +5,7 @@ use proptest::{option, prelude::*, sample::select};
 use workflow::NewWorkflowExecutionInfo;
 
 use super::*;
+use crate::grpc::translate::start_request_to_edge;
 
 /// The longest timeout that create and update keep, 100 years.
 const LONGEST_TIMEOUT: i64 = 3_153_600_000;
@@ -173,11 +174,50 @@ prop_compose! {
     }
 }
 
+/// The default maximum is a product that wraps from about three years on.
+fn initial_intervals() -> impl Strategy<Value = Option<ProtoDuration>> {
+    let years = (0_i64..400_000_000, 0..1_000_000_000)
+        .prop_map(|(seconds, nanos)| Some(ProtoDuration { seconds, nanos }));
+    prop_oneof![durations(), years]
+}
+
 proptest! {
     // Feature: v132-lifecycle-fidelity, Property 51: describe returns the action as it was sent
     #[test]
     fn prop_describe_returns_the_action_as_it_was_sent(sent in actions()) {
         prop_assert_eq!(described(sent.clone()), kept(sent));
+    }
+
+    // A schedule starts a workflow with the policy of a direct start, or refuses it for the
+    // same field.
+    #[test]
+    fn prop_a_scheduled_start_takes_the_retry_policy_of_a_direct_one(
+        policy in retry_policies(),
+        initial_interval in initial_intervals(),
+        without_maximum in any::<bool>(),
+        attempts in option::of(0..3),
+    ) {
+        let sent = common::RetryPolicy {
+            initial_interval,
+            maximum_interval: policy.maximum_interval.filter(|_| !without_maximum),
+            maximum_attempts: attempts.unwrap_or(policy.maximum_attempts),
+            ..policy
+        };
+        let direct = start_request_to_edge(workflowservice::StartWorkflowExecutionRequest {
+            namespace: "default".into(),
+            workflow_id: "w".into(),
+            workflow_type: Some(common::WorkflowType { name: "t".into() }),
+            task_queue: Some(taskqueue::TaskQueue { name: "q".into(), ..Default::default() }),
+            retry_policy: Some(sent.clone()),
+            ..Default::default()
+        });
+        let field = |reason: String| reason.split(':').next().map(str::to_owned);
+        prop_assert_eq!(
+            tokeira_runtime::scheduled_retry_policy(retry_policy_to_domain(&sent)).map_err(field),
+            direct
+                .map(|start| start.retry_policy.expect("a policy was sent"))
+                .map_err(|error| field(error.to_string()))
+        );
     }
 }
 

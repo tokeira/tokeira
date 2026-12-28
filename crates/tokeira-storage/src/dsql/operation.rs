@@ -5,9 +5,11 @@
 //! round trip to (`tokeira_observability::statement_accounting`). It makes sure
 //! no connection the operation broke is handed to another caller. And it makes
 //! sure a connection the operation left in the middle of an exchange is settled
-//! before anyone uses it again. Only the steps of an engine's start, the
-//! visibility maintenance command and the owner claim take a connection outside
-//! the scope. The command ends when one of its calls fails.
+//! before anyone uses it again. Only the steps of a start, the schema check of a
+//! maintenance command and the owner claim take a connection outside the scope.
+//! The claim retires the connection of each request that got no answer
+//! (`control_lease`); a start or a command that loses its connection retires it
+//! or ends.
 //!
 //! Every checkout inside an operation registers its connection's
 //! `ConnectionFlags` in a task-local scope. How the operation ends decides
@@ -25,7 +27,9 @@
 //!   registered connection is marked *unsettled*, and the reservoir's settler
 //!   reads what is owed and rolls back before the connection serves again. A
 //!   caller giving up never costs a connection.
-//! - **It succeeded.** Nothing is marked.
+//! - **It succeeded.** Nothing is marked. That includes a write that answers with
+//!   a conflict because DSQL refused one of its statements: its connection goes
+//!   back with the `ROLLBACK` queued, which goes out before its next statement.
 //!
 //! An operation that is dropped marks its connections before its permits drop.
 //! The return path then sees the mark and gives the connection to the settler
@@ -68,7 +72,10 @@ use std::{
 use tokeira_observability::statement_accounting;
 use tracing::Span;
 
-use crate::outage::breaks_connection;
+use crate::{
+    ConflictsExhausted, PersistenceCapacityExhausted, StorageClosed, is_store_outage,
+    outage::breaks_connection,
+};
 
 tokio::task_local! {
     /// The operation this task is in. Nested operations open their own scope.
@@ -342,6 +349,23 @@ impl<T> OperationOutcome for Result<T, crate::WorkerTaskProvenanceError> {
     }
 }
 
+/// Whether `error` says only that the store couldn't be reached or was too busy,
+/// so that the same request can succeed later: the database failed
+/// ([`is_store_outage`]), no connection was free, this process's claim admitted
+/// nothing, or every try lost to another transaction.
+///
+/// It names what it knows. Whoever waits for the store must not wait on an error
+/// that no time changes, such as data of a later release, so anything it doesn't
+/// know isn't one.
+#[must_use]
+pub fn is_store_fault(error: &anyhow::Error) -> bool {
+    // `is` finds an error that was added as context, and the chain doesn't.
+    error.is::<PersistenceCapacityExhausted>()
+        || error.is::<StorageClosed>()
+        || is_store_outage(error)
+        || ConflictsExhausted::in_chain(error)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io;
@@ -350,6 +374,7 @@ mod tests {
     use tracing::debug_span;
 
     use super::*;
+    use crate::dsql::{ControlLeaseError, SchemaCompatibilityError, TOKEIRAD_OWNER};
 
     fn io_failure() -> anyhow::Error {
         anyhow::Error::new(sqlx::Error::Io(io::Error::new(
@@ -372,6 +397,37 @@ mod tests {
             sqlx::Error::RowNotFound
         )));
         assert!(!breaks_connection(&anyhow::anyhow!("lease fence lost")));
+    }
+
+    #[test]
+    fn a_store_fault_is_known_below_the_context_of_outer_layers() {
+        let closed = || anyhow::anyhow!("the gate is closed").context(StorageClosed);
+        let conflicts = ConflictsExhausted { write: "a write" };
+        let newer = ControlLeaseError::NewerDataVersion {
+            claim_name: TOKEIRAD_OWNER,
+            version: 9,
+        };
+        for (error, is_fault) in [
+            (io_failure(), true),
+            (closed(), true),
+            (PersistenceCapacityExhausted.into(), true),
+            (conflicts.into(), true),
+            (
+                SchemaCompatibilityError::Database(sqlx::Error::Protocol("half a row".into()))
+                    .into(),
+                true,
+            ),
+            (newer.into(), false),
+            (SchemaCompatibilityError::Fenced.into(), false),
+            (sqlx::Error::RowNotFound.into(), false),
+            // Another program has a port of the node, which is no matter of the
+            // store.
+            (io::Error::from(io::ErrorKind::AddrInUse).into(), false),
+            (anyhow::anyhow!("a wrong setting"), false),
+        ] {
+            let error = error.context("the namespaces").context("the build");
+            assert_eq!(is_store_fault(&error), is_fault, "{error:#}");
+        }
     }
 
     #[tokio::test]

@@ -31,12 +31,11 @@ Rust SDK is a separate, larger effort and is not required to demonstrate the ser
 
 ## Server prerequisite
 
-Standalone activities are **off by default** (they are ahead of the `v1.31.0`
-baseline behavioural claim, so an unconfigured server answers `UNIMPLEMENTED`, which
-matches the conformance matrix). Enable them with a config file passed on the
-command line — `tokeirad` resolves config from `--config <path>`, then the
-`TOKEIRA_CONFIG` env var, then built-in defaults; it does **not** auto-discover a
-bare `tokeirad.toml`. A minimal enabling file:
+Standalone activities are **on by default**
+(`policy.compatibility.enable_standalone_activities = true`). The scenario sets the
+option all the same, with a config file passed on the command line. `tokeirad`
+resolves config from `--config <path>`, then the `TOKEIRA_CONFIG` env var, then
+built-in defaults; it does **not** auto-discover a bare `tokeirad.toml`. The file:
 
 ```toml
 # standalone-activities.toml

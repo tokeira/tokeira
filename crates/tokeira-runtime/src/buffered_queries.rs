@@ -23,7 +23,7 @@ use std::{
 };
 
 use tokeira_kernel::WorkflowState;
-use tokeira_types::{Payloads, RunKey};
+use tokeira_types::{Payloads, RunId, RunKey};
 use tokio::sync::oneshot;
 
 use crate::QueryResult;
@@ -52,7 +52,9 @@ pub struct BufferedQuery {
     pub enqueued_at: Instant,
     /// Caller-facing deadline preserved if the query is later unblocked.
     pub deadline: time::OffsetDateTime,
-    pub response_tx: oneshot::Sender<QueryResult>,
+    /// A released query can encounter a peer refusal. Its caller must
+    /// receive that status just as it would before buffering.
+    pub response_tx: oneshot::Sender<anyhow::Result<QueryResult>>,
 }
 
 /// Immutable query transport; the sender stays buffered until a worker answers.
@@ -68,12 +70,25 @@ pub struct BufferedQueryTransport {
     pub required_barrier: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BufferedQueryRegistry {
+    clock: Arc<dyn tokeira_clock::Clock>,
     inner: Arc<Mutex<HashMap<RunKey, VecDeque<BufferedQuery>>>>,
 }
 
+impl Default for BufferedQueryRegistry {
+    fn default() -> Self {
+        Self::new(tokeira_clock::system_clock())
+    }
+}
+
 impl BufferedQueryRegistry {
+    pub(crate) fn new(clock: Arc<dyn tokeira_clock::Clock>) -> Self {
+        Self {
+            clock,
+            inner: Default::default(),
+        }
+    }
     /// Buffer a query behind its required barrier.
     ///
     /// Capacity is per run so one hot execution cannot consume unbounded memory
@@ -111,7 +126,7 @@ impl BufferedQueryRegistry {
             .get(&run_key)
             .into_iter()
             .flatten()
-            .filter(|query| !query.response_tx.is_closed())
+            .filter(|query| !query.response_tx.is_closed() && query.deadline > self.clock.now())
             .map(|query| BufferedQueryTransport {
                 query_id: query.query_id.clone(),
                 query_type: query.query_type.clone(),
@@ -145,7 +160,7 @@ impl BufferedQueryRegistry {
         let run_key = committed.run_key;
         for (query_id, answer) in answers.into_iter().flatten() {
             if let Some(query) = self.remove(run_key, query_id) {
-                let _ = query.response_tx.send(answer.clone());
+                let _ = query.response_tx.send(Ok(answer.clone()));
             }
         }
         if committed.pending_workflow_task.is_some() {
@@ -218,17 +233,21 @@ impl BufferedQueryRegistry {
             .is_some_and(|queries| !queries.is_empty())
     }
 
-    pub fn fail_run_queries(&self, run_key: RunKey, message: impl Into<String>) {
-        let message = message.into();
+    /// History retries a cleared query with the run ID it resolved before
+    /// buffering. After deletion that read finds no run. Return its answer
+    /// directly so a successor cannot receive this query
+    /// (service/history/api/queryworkflow/api.go:52-73,261-270,
+    /// service/history/api/retry_util.go:12-18, service/history/fx.go:264-269,
+    /// service/history/deletemanager/delete_manager.go:184-203 @ v1.32.0).
+    pub(crate) fn clear_run(&self, run_key: RunKey, run_id: RunId) {
         for query in self.drain_all(run_key) {
             crate::metrics::record_query_buffer_wait(
                 query.enqueued_at.elapsed(),
                 QueryBufferOutcomeLabel::Failed,
             );
-            let _ = query.response_tx.send(QueryResult::Failed {
-                message: message.clone(),
-                failure: None,
-            });
+            let _ = query
+                .response_tx
+                .send(Err(crate::QueriedRunNotFound(run_id).into()));
         }
     }
 }
@@ -248,6 +267,18 @@ mod tests {
             deadline: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
             response_tx: tx,
         }
+    }
+
+    #[test]
+    fn a_task_omits_an_expired_query_even_before_caller_cleanup() {
+        let registry = BufferedQueryRegistry::default();
+        let run_key = RunKey::new();
+        let (tx, _rx) = oneshot::channel();
+        let mut waiting = query(1, 1);
+        waiting.response_tx = tx;
+        waiting.deadline = time::OffsetDateTime::UNIX_EPOCH;
+        registry.buffer(run_key, waiting).unwrap();
+        assert!(registry.snapshot(run_key).is_empty());
     }
 
     #[test]

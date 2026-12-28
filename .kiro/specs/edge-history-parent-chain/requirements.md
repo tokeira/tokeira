@@ -23,8 +23,8 @@ The scope covers four requirement groups:
 - **ContinueAsNew_Event**: The `HistoryEventKind::WorkflowExecutionContinuedAsNew` variant emitted when a workflow closes by spawning a successor run.
 - **Started_Event**: The `HistoryEventKind::WorkflowExecutionStarted` variant that is always the first event in a run's history.
 - **Predecessor_Run**: The workflow run that closed via continue-as-new or retry, creating the current run as its successor.
-- **Original_Execution_Run_Id**: The run ID of the very first run in the execution chain, before any retries or continue-as-new. For the first run, it equals the run's own run ID.
-- **First_Execution_Run_Id**: The run ID of the first run in the current retry chain. Resets on continue-as-new.
+- **Original_Execution_Run_Id**: The run ID of the run whose Started_Event this run has. Every start names the run itself, also that of a retry, cron or continue-as-new run. A run that a reset created keeps the ID in the event that it copied, so it names the run that was reset first.
+- **First_Execution_Run_Id**: The run ID of the first run in the execution chain. Retries, cron runs and continue-as-new runs keep it. A child begins a chain of its own.
 - **Parent_Initiated_Event_Id**: The event ID of the `StartChildWorkflowExecutionInitiated` event in the parent workflow's history.
 - **Control_Field**: A string field on signal-external and cancel-external initiated events used by SDKs to correlate initiated events with workflow commands during replay. Typically the command's sequence number.
 - **ContinueAsNew_Initiator**: An enum indicating what triggered the continue-as-new: a workflow command, a retry after failure, or a cron schedule.
@@ -52,15 +52,18 @@ The scope covers four requirement groups:
 
 ### Requirement 2: WorkflowExecutionStarted — original_execution_run_id
 
-**User Story:** As an SDK user, I want `WorkflowExecutionStartedEventAttributes` to include `original_execution_run_id`, so that the SDK can trace back to the very first run in the execution chain across retries and continue-as-new.
+**User Story:** As an SDK user, I want `WorkflowExecutionStartedEventAttributes` to include `original_execution_run_id`, so that a workflow keeps one ID across resets: the SDK shows it as the run's original run ID. The first run of a chain of retries and continue-as-new runs is another field, `first_execution_run_id`.
 
 #### Acceptance Criteria
 
-1. THE History_Serializer SHALL populate `original_execution_run_id` with the run ID of the very first run in the execution chain (before any retries or continue-as-new).
-2. WHEN the workflow run is the first run in the chain (no predecessor), THE Kernel SHALL set `original_execution_run_id` equal to the run's own run ID.
-3. WHEN the Runtime creates a StartRequest for a continue-as-new successor or retry, THE Runtime SHALL propagate `original_execution_run_id` from the Predecessor_Run's state.
-4. WHEN the Kernel emits a Started_Event, THE Kernel SHALL include `original_execution_run_id` in the event data, sourced from the StartRequest.
+1. THE History_Serializer SHALL populate `original_execution_run_id`, `first_execution_run_id` and `continued_execution_run_id` from the Started_Event.
+2. WHEN a run starts, THE Kernel SHALL set `original_execution_run_id` equal to the run's own run ID. This holds for every start: by a client, with a signal, by a schedule, as a child, and as a retry, cron or continue-as-new successor (`service/history/workflow/mutable_state_impl.go:2929-2936 @ v1.32.0`).
+3. WHEN the Runtime creates a StartRequest for a continue-as-new, retry or cron successor, THE Runtime SHALL leave `original_execution_run_id` unset, and SHALL take `first_execution_run_id` from the Predecessor_Run's state (`service/history/workflow/mutable_state_impl.go:6256` and `service/history/workflow/retry.go:158 @ v1.32.0`).
+4. WHEN the Kernel emits a Started_Event, THE Kernel SHALL include `original_execution_run_id` in the event data, sourced from the StartRequest or, without one there, from the run's own run ID.
 5. THE StartRequest SHALL carry an `original_execution_run_id: Option<RunId>` field, and THE WorkflowState SHALL carry an `original_execution_run_id: Option<RunId>` field.
+6. WHEN a run starts without a predecessor, also as a child, THE Started_Event SHALL name the run itself in `first_execution_run_id` (`service/history/workflow/mutable_state_impl.go:2893-2904 @ v1.32.0`).
+7. WHEN a reset creates a run, its Started_Event SHALL be a copy of the base run's. The new run therefore has the base's first, original and continued run, also after further resets (`service/history/workflow/mutable_state_impl.go:1110-1113,2999-3008 @ v1.32.0`).
+8. THE Runtime SHALL tell the chain of a run by its first run, and use the original run only to tell which runs are resets of one another. Runs that 0.9.1 stored name the chain's first run as the original run of a successor. A child has no first run there, and neither has a run that a reset made from it. Where there is none, the original run SHALL stand in for it, also as the first run that a successor names. Their events SHALL be shown as they were recorded, because workers replay them.
 
 ### Requirement 3: WorkflowExecutionStarted — continued_failure
 

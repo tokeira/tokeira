@@ -202,6 +202,22 @@ implementation changelog SHALL require a generated peer credential file on every
 installing it, and its path set in each node's configuration before restarting; missing and inconsistent credential
 readiness diagnostics SHALL identify this prerequisite and the generator/install/restart remedy.
 
+2.21 WHEN a run has no workflow task to carry an admitted query, THE owner SHALL offer it at the home of the actual worker queue, including when the run is closed or a commit releases the query.
+
+2.22 WHEN the run has a sticky queue, THE owner SHALL try that home once. WHEN the sticky home is unavailable or the sticky window ends without an answer, THE owner SHALL offer to the normal home only if the caller still waits and has time left.
+
+2.23 WHEN a peer offers a query, THE home SHALL verify the namespace, partition, epoch, run and minimum committed event and match only an eligible worker. WHEN the normal home is behind, overloaded, lost or running a release without the call, THE owner SHALL retry within the original time.
+
+2.24 WHEN the worker answers through another node, THE service SHALL authenticate the reply and send the original request at most once to the queue home. WHEN the matching attempt ends, THE home SHALL release the offer and its waiter.
+
+2.25 WHEN the queue is local, THE runtime SHALL match in memory without a network call. WHEN a remote call stalls, THE system SHALL keep other queues serving and SHALL perform no extra work at startup.
+
+2.26 WHEN initial sticky admission finds no available worker or the sticky attempt reaches its deadline, THE owner SHALL request a reset for a running execution. IF a later recorded workflow task renewed the affinity or the run closed, THEN THE reset SHALL leave the run alone. A discarded speculative task or a late completion can renew the same affinity without changing the recorded start, so a reset can still clear it. WHEN the home refuses, is missing or runs an older release, THE owner SHALL preserve the affinity. A silent address can use the whole window and trigger a reset. WHEN the caller leaves early, THE owner SHALL keep the sticky attempt and its charges until it ends or the process stops.
+
+2.27 WHEN a peer asks to dispatch a query, THE home SHALL admit it using handler places separate from Nexus tasks and the same credential. WHEN a home accepts a relayed query, THE home SHALL charge the open call and its encoded bytes to a separate query allowance until the call ends. WHEN matching returns a lasting error, THE owner SHALL return it to the caller. WHEN a peer call fails, THE sender SHALL record its outcome and log the failure.
+
+2.28 WHEN the home finds a deleted run or cannot decode state or history before offering or at claim, THE home SHALL end the query with the read error. WHEN a worker has claimed the query, THE home SHALL return an empty poll to that worker. WHEN a normal claim loses ownership, the store is unavailable or the read is behind the barrier, THE owner SHALL retry within the remaining time.
+
 ### Unchanged Behavior (Regression Prevention)
 
 3.1 WHEN a task is published and polled on its execution owner's queue home THEN existing successful delivery,
@@ -210,8 +226,7 @@ priority, eager/reserved delivery and worker-visible response semantics SHALL be
 3.2 WHEN queues, offers or RPC replies are lost or duplicated THEN history and fenced transitions SHALL remain the
 authority; discovery/repair SHALL remain read-only or use their existing fenced repair contract, respectively.
 
-3.3 WHEN speculative tasks or queries are used THEN their existing delivery, held-update handling, query waiters and
-completion/failure forwarding SHALL be preserved; no durable row SHALL be invented for a speculative task.
+3.3 WHEN a task is speculative or carries a buffered query, THE system SHALL preserve held updates, run-local query waiters and completion forwarding. WHEN a query travels alone, THE system SHALL keep its offer volatile and use the queue home. Neither kind of task creates a durable delivery row.
 
 3.4 WHEN versioning or sticky timeout transitions race with delivery THEN existing routing semantics and pending
 deadline reconstruction SHALL be preserved, except for the explicitly corrected sticky delivery conditions above.
@@ -229,7 +244,7 @@ recover through `ActivitySource::resolve` and `publish_discovered`. Proactive pu
 improvements belong to [activity queue-home delivery](../activity-queue-home-delivery/bugfix.md).
 
 Speculative remote delivery is deferred: `derive_workflow_dispatch` excludes speculative tasks, so this design's
-durable recovery cannot protect them. Eager/reserved and query paths remain as they are.
+durable recovery cannot protect them. Eager and reserved paths keep their local handoff. Direct queries use one open call to the queue home.
 
 Also deferred: a separate internal listener or mutual TLS; stable request IDs across start retries; restricting
 memory storage to one shard; general run-scoped request/reply forwarding; changes to large-value parts, update

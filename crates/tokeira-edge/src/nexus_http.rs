@@ -12,7 +12,6 @@ use std::{
 };
 
 use async_trait::async_trait;
-use base64::Engine as _;
 use percent_encoding::percent_decode_str;
 use prost::Message;
 use serde::Serialize;
@@ -26,15 +25,14 @@ use tokeira_proto::{
     conversions::common::payload_to_domain,
     payload_size::GoSize,
     public::temporal::api::{
-        common::v1 as common_proto, enums::v1 as enums_proto, failure::v1 as failure_proto,
-        nexus::v1 as nexus_v1,
+        common::v1 as common_proto, failure::v1 as failure_proto, nexus::v1 as nexus_v1,
     },
 };
 use tokeira_runtime::{
     NexusContentHeaders, NexusHttpTaskRequest, NexusHttpTaskRequestVariant, NexusTaskBroker,
-    NexusTaskLink, NexusTaskRequest,
+    NexusTaskLink, NexusTaskRequest, NexusWindowEnd,
     go_quote::{go_quote, go_quote_bytes},
-    nexus::{NexusEndpointSpecTarget, NexusEndpointStore, NexusEndpointStoreError},
+    nexus::{NexusEndpointRegistry, NexusEndpointSpecTarget},
     nexus_body_to_payload,
 };
 use tokeira_types::{NamespaceId, TaskQueueName};
@@ -126,23 +124,9 @@ impl From<crate::CallbackResponse> for NexusHttpResponse {
     }
 }
 
-/// Edge-owned worker outcome retained only for the lifetime of one caller-facing
-/// HTTP request.
-///
-/// Public protobufs stay in the compatibility plane: runtime correlation carries
-/// only the waiter ID and never depends on this wire representation.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) enum NexusHttpWorkerOutcome {
-    /// Worker completed the task with a StartOperation or CancelOperation response.
-    Completed(nexus_v1::Response),
-    /// Worker failed the task with the modern and/or deprecated failure shape.
-    Failed {
-        /// Deprecated Nexus handler error.
-        error: Option<nexus_v1::HandlerError>,
-        /// Modern Temporal Nexus handler failure.
-        failure: Option<failure_proto::Failure>,
-    },
-}
+/// The worker's answer, retained only for the lifetime of one caller-facing HTTP request
+/// or of one call from another node. Runtime correlation carries only the waiter ID.
+pub(crate) type NexusHttpWorkerOutcome = tokeira_runtime::NexusWorkerAnswer;
 
 /// Process-local HTTP caller waiters keyed by opaque IDs retained in the
 /// runtime delivery broker.
@@ -443,7 +427,7 @@ impl ParsedOperation {
 pub struct NexusHttpHandler {
     completion_service: Option<Arc<crate::WorkflowService>>,
     namespaces: Arc<dyn NamespaceCache>,
-    endpoints: Arc<dyn NexusEndpointStore>,
+    endpoints: NexusEndpointRegistry,
     broker: NexusTaskBroker,
     waiters: NexusHttpWaiterRegistry,
     authorizer: Arc<dyn NexusHttpAuthorizer>,
@@ -465,7 +449,7 @@ impl NexusHttpHandler {
     /// endpoint administration and Nexus worker polling.
     pub fn new(
         namespaces: Arc<dyn NamespaceCache>,
-        endpoints: Arc<dyn NexusEndpointStore>,
+        endpoints: NexusEndpointRegistry,
         broker: NexusTaskBroker,
         waiters: NexusHttpWaiterRegistry,
         authorizer: Arc<dyn NexusHttpAuthorizer>,
@@ -540,8 +524,16 @@ impl NexusHttpHandler {
             .as_ref()
             .ok_or_else(|| HandlerError::not_found("not found"))?;
         let header = |name: &str| header_value(&request.headers, name);
-        let time = tokeira_runtime::parse_nexus_start_time(header("nexus-operation-start-time"))
-            .map_err(HandlerError::bad_request)?;
+        let time = tokeira_runtime::completion_start_time(
+            header(tokeira_runtime::HEADER_OPERATION_START_TIME),
+            header(tokeira_runtime::HEADER_OPERATION_CLOSE_TIME),
+        )
+        .map_err(HandlerError::bad_request)?;
+        let links = parse_links(&request.headers)
+            .map_err(|_| HandlerError::bad_request(crate::nexus_callback::INVALID_LINKS))?
+            .iter()
+            .filter_map(|link| tokeira_runtime::nexus_handler_link(&link.url, &link.link_type))
+            .collect();
         let mut token = header(tokeira_runtime::TEMPORAL_CALLBACK_TOKEN_HEADER)
             .and_then(|s| tokeira_runtime::NexusCompletionToken::decode(s).ok())
             .ok_or_else(|| HandlerError::bad_request("invalid callback token"))?;
@@ -595,26 +587,27 @@ impl NexusHttpHandler {
         if let Some(message) = crate::nexus_callback::operation_token_error(operation_token) {
             return Err(HandlerError::bad_request(message));
         }
-        if request.body_read_failed || request.body_too_large {
-            return Err(HandlerError::bad_request("invalid completion body"));
-        }
-        let links = parse_links(&request.headers)?
-            .iter()
-            .filter_map(|link| tokeira_runtime::nexus_handler_link(&link.url, &link.link_type))
-            .collect();
-        let response = crate::nexus_callback::resolve_callback(
-            service.callback_runtime(),
-            token,
-            operation_token,
-            header(tokeira_runtime::NEXUS_OPERATION_STATE_HEADER),
-            &request.content_headers,
-            &request.body,
-            crate::CallbackStart { links, time },
-        )
-        .await;
+        let state = header(tokeira_runtime::NEXUS_OPERATION_STATE_HEADER);
+        let runtime = service.callback_runtime();
+        let response = if request.body_too_large {
+            crate::nexus_callback::oversized_body(runtime, state)
+        } else if request.body_read_failed {
+            crate::nexus_callback::unreadable_body(state)
+        } else {
+            crate::nexus_callback::resolve_callback(
+                runtime,
+                token,
+                operation_token,
+                state,
+                &request.content_headers,
+                &request.body,
+                crate::CallbackStart { links, time },
+            )
+            .await
+        };
         let outcome = match response.status {
             200 => "success",
-            400 => "error_bad_request",
+            400 | 413 => "error_bad_request",
             404 => "error_not_found",
             _ => "error_internal",
         };
@@ -871,13 +864,31 @@ impl NexusHttpHandler {
         // A normal response and a timeout both finalize synchronously. If the
         // caller disconnects while awaiting, the lease's Drop fallback performs
         // the same transport-only cleanup from the cancelled handler future.
-        delivery_lease.cancel().await;
+        let window_end = delivery_lease.cancel().await;
+        if outcome.is_err() {
+            window_end.record();
+        }
         let (response, outcome_label) = match outcome {
             Ok(Ok(outcome)) => worker_outcome_to_http(outcome, &operation, caller_failure_support),
             Ok(Err(_)) => (
                 HandlerError::internal("internal error").into_response(caller_failure_support),
                 "internal_error".to_owned(),
             ),
+            // The queue's home wasn't reached or failed itself. The worker isn't to blame
+            // for that, so the answer names no source
+            // (service/frontend/nexus_handler.go:450-455 @ v1.32.0).
+            Err(_)
+                if matches!(
+                    window_end,
+                    NexusWindowEnd::Unreachable | NexusWindowEnd::NoRoom | NexusWindowEnd::Failed
+                ) =>
+            {
+                let (error_type, message) = window_end.handler_error().unwrap_or_default();
+                (
+                    HandlerError::new(error_type, message).into_response(caller_failure_support),
+                    "matching_timeout".to_owned(),
+                )
+            }
             Err(_) => (
                 HandlerError::upstream_timeout("upstream timeout")
                     .with_worker_source()
@@ -934,24 +945,27 @@ impl NexusHttpHandler {
                 if nexus == "nexus" && endpoints == "endpoints" && services == "services" =>
             {
                 let endpoint_id = decode_outer_segment(endpoint_id)?;
-                let endpoint = match self.endpoints.get(&endpoint_id) {
-                    Ok(endpoint) => endpoint,
-                    Err(NexusEndpointStoreError::NotFound(_)) => {
+                let endpoint = match self.endpoints.endpoint(&endpoint_id).await {
+                    Ok(Some(endpoint)) => endpoint,
+                    Ok(None) => {
                         return Err(HandlerError::not_found("nexus endpoint not found"));
                     }
-                    Err(_) => return Err(HandlerError::internal("internal error")),
+                    Err(error) => {
+                        tracing::warn!(%error, "Nexus HTTP request failed");
+                        return Err(HandlerError::internal("internal error"));
+                    }
                 };
                 let NexusEndpointSpecTarget::Worker {
                     namespace_id: target_namespace_id,
                     task_queue,
                     ..
-                } = endpoint.spec.target
+                } = &endpoint.spec.target
                 else {
                     return Err(HandlerError::bad_request("invalid endpoint target"));
                 };
                 let namespace = self
                     .namespaces
-                    .get_by_id(&target_namespace_id)
+                    .get_by_id(target_namespace_id)
                     .await
                     .map_err(|_| HandlerError::internal("internal error"))?
                     .ok_or_else(|| {
@@ -961,8 +975,8 @@ impl NexusHttpHandler {
                     namespace_id: namespace_id(&namespace),
                     namespace_state: namespace.state,
                     namespace: namespace.name,
-                    task_queue,
-                    endpoint_name: Some(endpoint.spec.name),
+                    task_queue: task_queue.clone(),
+                    endpoint_name: Some(endpoint.spec.name.clone()),
                     api_name: ENDPOINT_API,
                     operation_path: rest.to_vec(),
                 }))
@@ -1510,7 +1524,6 @@ fn failed_outcome_to_http(
             details: Some(handler_error_details(
                 &error_type,
                 retry_behavior_override(error.retry_behavior),
-                None,
             )),
             cause: Some(Box::new(cause)),
         };
@@ -1706,40 +1719,17 @@ fn proto_nexus_failure(failure: &nexus_v1::Failure) -> NexusFailure {
 }
 
 fn temporal_failure_to_nexus(failure: &failure_proto::Failure) -> NexusFailure {
-    let cause = failure
-        .cause
-        .as_deref()
-        .map(temporal_failure_to_nexus)
-        .map(Box::new);
-    if let Some(info) = nexus_handler_info(failure) {
-        let encoded_attributes = failure.encoded_attributes.as_ref().map(|payload| {
-            let bytes = serde_json::to_vec(&payload_json(payload)).unwrap_or_default();
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-        });
-        return NexusFailure {
-            message: failure.message.clone(),
-            stack_trace: failure.stack_trace.clone(),
-            metadata: Some(BTreeMap::from([(
-                "type".to_owned(),
-                "nexus.HandlerError".to_owned(),
-            )])),
-            details: Some(handler_error_details(
-                &info.r#type,
-                retry_behavior_override(info.retry_behavior),
-                encoded_attributes,
-            )),
-            cause,
-        };
-    }
+    let (kind, details) = tokeira_runtime::nexus_failure_details(failure);
     NexusFailure {
         message: failure.message.clone(),
         stack_trace: failure.stack_trace.clone(),
-        metadata: Some(BTreeMap::from([(
-            "type".to_owned(),
-            "temporal.api.failure.v1.Failure".to_owned(),
-        )])),
-        details: Some(temporal_failure_json(failure, true)),
-        cause,
+        metadata: Some(BTreeMap::from([("type".to_owned(), kind.to_owned())])),
+        details: Some(details),
+        cause: failure
+            .cause
+            .as_deref()
+            .map(temporal_failure_to_nexus)
+            .map(Box::new),
     }
 }
 
@@ -1760,11 +1750,7 @@ fn retry_behavior_override(value: i32) -> Option<bool> {
     }
 }
 
-fn handler_error_details(
-    error_type: &str,
-    retryable: Option<bool>,
-    encoded_attributes: Option<String>,
-) -> JsonValue {
+fn handler_error_details(error_type: &str, retryable: Option<bool>) -> JsonValue {
     let mut details = JsonMap::new();
     if !error_type.is_empty() {
         details.insert("type".to_owned(), JsonValue::String(error_type.to_owned()));
@@ -1772,302 +1758,7 @@ fn handler_error_details(
     if let Some(retryable) = retryable {
         details.insert("retryableOverride".to_owned(), JsonValue::Bool(retryable));
     }
-    if let Some(encoded_attributes) = encoded_attributes.filter(|value| !value.is_empty()) {
-        details.insert(
-            "encodedAttributes".to_owned(),
-            JsonValue::String(encoded_attributes),
-        );
-    }
     JsonValue::Object(details)
-}
-
-fn temporal_failure_json(failure: &failure_proto::Failure, clear_message_stack: bool) -> JsonValue {
-    let mut object = JsonMap::new();
-    if !clear_message_stack && !failure.message.is_empty() {
-        object.insert(
-            "message".to_owned(),
-            JsonValue::String(failure.message.clone()),
-        );
-    }
-    if !failure.source.is_empty() {
-        object.insert(
-            "source".to_owned(),
-            JsonValue::String(failure.source.clone()),
-        );
-    }
-    if !clear_message_stack && !failure.stack_trace.is_empty() {
-        object.insert(
-            "stackTrace".to_owned(),
-            JsonValue::String(failure.stack_trace.clone()),
-        );
-    }
-    if let Some(attributes) = failure.encoded_attributes.as_ref() {
-        object.insert("encodedAttributes".to_owned(), payload_json(attributes));
-    }
-    if let Some(cause) = failure.cause.as_deref() {
-        object.insert("cause".to_owned(), temporal_failure_json(cause, false));
-    }
-    if let Some(info) = failure.failure_info.as_ref() {
-        use failure_proto::failure::FailureInfo;
-        let (name, value) = match info {
-            FailureInfo::ApplicationFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_string(&mut value, "type", &info.r#type);
-                insert_bool(&mut value, "nonRetryable", info.non_retryable);
-                insert_payloads(&mut value, "details", info.details.as_ref());
-                insert_duration(&mut value, "nextRetryDelay", info.next_retry_delay.as_ref());
-                insert_enum::<enums_proto::ApplicationErrorCategory>(
-                    &mut value,
-                    "category",
-                    info.category,
-                );
-                ("applicationFailureInfo", JsonValue::Object(value))
-            }
-            FailureInfo::TimeoutFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_enum::<enums_proto::TimeoutType>(
-                    &mut value,
-                    "timeoutType",
-                    info.timeout_type,
-                );
-                insert_payloads(
-                    &mut value,
-                    "lastHeartbeatDetails",
-                    info.last_heartbeat_details.as_ref(),
-                );
-                ("timeoutFailureInfo", JsonValue::Object(value))
-            }
-            FailureInfo::CanceledFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_payloads(&mut value, "details", info.details.as_ref());
-                insert_string(&mut value, "identity", &info.identity);
-                ("canceledFailureInfo", JsonValue::Object(value))
-            }
-            FailureInfo::TerminatedFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_string(&mut value, "identity", &info.identity);
-                ("terminatedFailureInfo", JsonValue::Object(value))
-            }
-            FailureInfo::ServerFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_bool(&mut value, "nonRetryable", info.non_retryable);
-                ("serverFailureInfo", JsonValue::Object(value))
-            }
-            FailureInfo::ResetWorkflowFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_payloads(
-                    &mut value,
-                    "lastHeartbeatDetails",
-                    info.last_heartbeat_details.as_ref(),
-                );
-                ("resetWorkflowFailureInfo", JsonValue::Object(value))
-            }
-            FailureInfo::ActivityFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_i64(&mut value, "scheduledEventId", info.scheduled_event_id);
-                insert_i64(&mut value, "startedEventId", info.started_event_id);
-                insert_string(&mut value, "identity", &info.identity);
-                if let Some(activity_type) = info.activity_type.as_ref() {
-                    value.insert(
-                        "activityType".to_owned(),
-                        json!({"name": activity_type.name}),
-                    );
-                }
-                insert_string(&mut value, "activityId", &info.activity_id);
-                insert_enum::<enums_proto::RetryState>(&mut value, "retryState", info.retry_state);
-                ("activityFailureInfo", JsonValue::Object(value))
-            }
-            FailureInfo::ChildWorkflowExecutionFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_string(&mut value, "namespace", &info.namespace);
-                if let Some(execution) = info.workflow_execution.as_ref() {
-                    value.insert(
-                        "workflowExecution".to_owned(),
-                        json!({
-                            "workflowId": execution.workflow_id,
-                            "runId": execution.run_id,
-                        }),
-                    );
-                }
-                if let Some(workflow_type) = info.workflow_type.as_ref() {
-                    value.insert(
-                        "workflowType".to_owned(),
-                        json!({"name": workflow_type.name}),
-                    );
-                }
-                insert_i64(&mut value, "initiatedEventId", info.initiated_event_id);
-                insert_i64(&mut value, "startedEventId", info.started_event_id);
-                insert_enum::<enums_proto::RetryState>(&mut value, "retryState", info.retry_state);
-                (
-                    "childWorkflowExecutionFailureInfo",
-                    JsonValue::Object(value),
-                )
-            }
-            FailureInfo::NexusOperationExecutionFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_i64(&mut value, "scheduledEventId", info.scheduled_event_id);
-                insert_string(&mut value, "endpoint", &info.endpoint);
-                insert_string(&mut value, "service", &info.service);
-                insert_string(&mut value, "operation", &info.operation);
-                insert_string(&mut value, "operationId", &info.operation_id);
-                insert_string(&mut value, "operationToken", &info.operation_token);
-                (
-                    "nexusOperationExecutionFailureInfo",
-                    JsonValue::Object(value),
-                )
-            }
-            FailureInfo::NexusHandlerFailureInfo(info) => {
-                let mut value = JsonMap::new();
-                insert_string(&mut value, "type", &info.r#type);
-                insert_enum::<enums_proto::NexusHandlerErrorRetryBehavior>(
-                    &mut value,
-                    "retryBehavior",
-                    info.retry_behavior,
-                );
-                ("nexusHandlerFailureInfo", JsonValue::Object(value))
-            }
-        };
-        object.insert(name.to_owned(), value);
-    }
-    JsonValue::Object(object)
-}
-
-fn payload_json(payload: &common_proto::Payload) -> JsonValue {
-    let mut object = JsonMap::new();
-    if !payload.metadata.is_empty() {
-        object.insert(
-            "metadata".to_owned(),
-            JsonValue::Object(
-                payload
-                    .metadata
-                    .iter()
-                    .map(|(name, value)| {
-                        (
-                            name.clone(),
-                            JsonValue::String(
-                                base64::engine::general_purpose::STANDARD.encode(value),
-                            ),
-                        )
-                    })
-                    .collect(),
-            ),
-        );
-    }
-    if !payload.data.is_empty() {
-        object.insert(
-            "data".to_owned(),
-            JsonValue::String(base64::engine::general_purpose::STANDARD.encode(&payload.data)),
-        );
-    }
-    if !payload.external_payloads.is_empty() {
-        object.insert(
-            "externalPayloads".to_owned(),
-            JsonValue::Array(
-                payload
-                    .external_payloads
-                    .iter()
-                    .map(|details| json!({"sizeBytes": details.size_bytes.to_string()}))
-                    .collect(),
-            ),
-        );
-    }
-    JsonValue::Object(object)
-}
-
-fn insert_payloads(
-    object: &mut JsonMap<String, JsonValue>,
-    name: &str,
-    payloads: Option<&common_proto::Payloads>,
-) {
-    if let Some(payloads) = payloads {
-        object.insert(
-            name.to_owned(),
-            json!({
-                "payloads": payloads.payloads.iter().map(payload_json).collect::<Vec<_>>()
-            }),
-        );
-    }
-}
-
-fn insert_duration(
-    object: &mut JsonMap<String, JsonValue>,
-    name: &str,
-    duration: Option<&prost_types::Duration>,
-) {
-    if let Some(duration) = duration {
-        let value = if duration.nanos == 0 {
-            format!("{}s", duration.seconds)
-        } else {
-            let fractional = format!("{:09}", duration.nanos.unsigned_abs());
-            let fractional = fractional.trim_end_matches('0');
-            if duration.seconds == 0 && duration.nanos < 0 {
-                format!("-0.{fractional}s")
-            } else {
-                format!("{}.{fractional}s", duration.seconds)
-            }
-        };
-        object.insert(name.to_owned(), JsonValue::String(value));
-    }
-}
-
-fn insert_string(object: &mut JsonMap<String, JsonValue>, name: &str, value: &str) {
-    if !value.is_empty() {
-        object.insert(name.to_owned(), JsonValue::String(value.to_owned()));
-    }
-}
-
-fn insert_bool(object: &mut JsonMap<String, JsonValue>, name: &str, value: bool) {
-    if value {
-        object.insert(name.to_owned(), JsonValue::Bool(value));
-    }
-}
-
-fn insert_i64(object: &mut JsonMap<String, JsonValue>, name: &str, value: i64) {
-    if value != 0 {
-        object.insert(name.to_owned(), JsonValue::String(value.to_string()));
-    }
-}
-
-trait ProtoEnumName: TryFrom<i32> {
-    fn proto_name(&self) -> &'static str;
-}
-
-impl ProtoEnumName for enums_proto::ApplicationErrorCategory {
-    fn proto_name(&self) -> &'static str {
-        self.as_str_name()
-    }
-}
-
-impl ProtoEnumName for enums_proto::TimeoutType {
-    fn proto_name(&self) -> &'static str {
-        self.as_str_name()
-    }
-}
-
-impl ProtoEnumName for enums_proto::RetryState {
-    fn proto_name(&self) -> &'static str {
-        self.as_str_name()
-    }
-}
-
-impl ProtoEnumName for enums_proto::NexusHandlerErrorRetryBehavior {
-    fn proto_name(&self) -> &'static str {
-        self.as_str_name()
-    }
-}
-
-fn insert_enum<E>(object: &mut JsonMap<String, JsonValue>, name: &str, value: i32)
-where
-    E: ProtoEnumName,
-{
-    if value != 0
-        && let Ok(value) = E::try_from(value)
-    {
-        object.insert(
-            name.to_owned(),
-            JsonValue::String(value.proto_name().to_owned()),
-        );
-    }
 }
 
 fn record_terminal(
@@ -2184,7 +1875,6 @@ impl HandlerError {
             details: Some(handler_error_details(
                 &self.error_type,
                 self.retryable_override,
-                None,
             )),
             cause: None,
         });
@@ -2212,7 +1902,8 @@ impl HandlerError {
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
-    use tokeira_runtime::nexus::InMemoryNexusEndpointStore;
+    use tokeira_runtime::nexus::NexusEndpointStore as _;
+    use tokeira_storage::InMemoryStore;
 
     use crate::namespace_cache::{InMemoryNamespaceCache, ResolvedNamespace};
 
@@ -2286,7 +1977,7 @@ mod tests {
         let broker = NexusTaskBroker::default();
         let handler = NexusHttpHandler::new(
             namespaces,
-            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusEndpointRegistry::default(),
             broker.clone(),
             NexusHttpWaiterRegistry::default(),
             Arc::new(RecordingAuthorizer {
@@ -2375,8 +2066,9 @@ mod tests {
                 failure_proto::failure::FailureInfo::NexusHandlerFailureInfo(
                     failure_proto::NexusHandlerFailureInfo {
                         r#type: "BAD_REQUEST".into(),
-                        retry_behavior: enums_proto::NexusHandlerErrorRetryBehavior::NonRetryable
-                            as i32,
+                        retry_behavior:
+                            tokeira_proto::enums::NexusHandlerErrorRetryBehavior::NonRetryable
+                                as i32,
                     },
                 ),
             ),
@@ -2426,15 +2118,16 @@ mod tests {
         );
     }
 
+    /// The endpoint is made in the store, as another node does it.
     #[tokio::test]
-    async fn http_dispatch_sees_a_just_created_endpoint() {
-        let store = Arc::new(InMemoryNexusEndpointStore::new());
+    async fn http_dispatch_sees_an_endpoint_that_another_node_just_created() {
+        let store = Arc::new(InMemoryStore::default());
         let cache = Arc::new(InMemoryNamespaceCache::new());
         let namespace = ResolvedNamespace::default();
         cache.insert(namespace.clone()).await.unwrap();
         let handler = NexusHttpHandler::new(
             cache,
-            store.clone(),
+            NexusEndpointRegistry::new(store.clone()),
             Default::default(),
             Default::default(),
             Arc::new(PermissiveNexusHttpAuthorizer),
@@ -2452,6 +2145,7 @@ mod tests {
                 },
                 0,
             )
+            .await
             .unwrap();
         let path = format!(
             "/nexus/endpoints/{}/services/service/operation",
@@ -2463,6 +2157,40 @@ mod tests {
         assert!(NexusHttpHandler::recognizes_path(
             "/namespaces/default/nexus/callback"
         ));
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_lookup_without_an_answer_is_not_taken_for_a_missing_endpoint() {
+        let handler = |endpoints| {
+            NexusHttpHandler::new(
+                Arc::new(InMemoryNamespaceCache::new()),
+                endpoints,
+                Default::default(),
+                Default::default(),
+                Arc::new(PermissiveNexusHttpAuthorizer),
+            )
+        };
+        let silent = crate::nexus_endpoint::tests::Failing(|| anyhow::anyhow!("connection reset"));
+        for (endpoints, status, message) in [
+            (
+                NexusEndpointRegistry::default(),
+                404,
+                "nexus endpoint not found",
+            ),
+            (
+                NexusEndpointRegistry::new(Arc::new(silent)),
+                500,
+                "internal error",
+            ),
+        ] {
+            let path = "/nexus/endpoints/00000000-0000-0000-0000-000000000001/services/s/o";
+            let response = handler(endpoints)
+                .handle(start_request(path.to_owned(), b"\"input\"".to_vec()))
+                .await;
+            assert_eq!(response.status, status);
+            let failure: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+            assert_eq!(failure["message"], message);
+        }
     }
 
     #[test]
@@ -2704,7 +2432,7 @@ mod tests {
             .unwrap();
         let handler = NexusHttpHandler::new(
             namespaces,
-            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusEndpointRegistry::default(),
             NexusTaskBroker::default(),
             NexusHttpWaiterRegistry::default(),
             Arc::new(RecordingAuthorizer {
@@ -2737,7 +2465,7 @@ mod tests {
             .unwrap();
         let handler = NexusHttpHandler::new(
             namespaces,
-            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusEndpointRegistry::default(),
             NexusTaskBroker::default(),
             NexusHttpWaiterRegistry::default(),
             policy.clone(),
@@ -2775,7 +2503,7 @@ mod tests {
             .expect("namespace");
         let handler = NexusHttpHandler::new(
             namespaces,
-            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusEndpointRegistry::default(),
             NexusTaskBroker::default(),
             NexusHttpWaiterRegistry::default(),
             Arc::new(RecordingAuthorizer {
@@ -2817,7 +2545,7 @@ mod tests {
         ] {
             namespaces.insert(namespace).await.expect("namespace");
         }
-        let endpoints = Arc::new(InMemoryNexusEndpointStore::new());
+        let endpoints = NexusEndpointRegistry::default();
         let endpoint = endpoints
             .create(
                 tokeira_runtime::nexus::NexusEndpointSpec {
@@ -2831,6 +2559,7 @@ mod tests {
                 },
                 0,
             )
+            .await
             .expect("endpoint");
         let handler = |decision| {
             let authorizer = Arc::new(RecordingAuthorizer {
@@ -3049,7 +2778,7 @@ mod tests {
         let broker = NexusTaskBroker::default();
         let handler = NexusHttpHandler::new(
             namespaces,
-            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusEndpointRegistry::default(),
             broker.clone(),
             NexusHttpWaiterRegistry::default(),
             Arc::new(RecordingAuthorizer {
@@ -3406,7 +3135,7 @@ mod tests {
                 });
                 let handler = NexusHttpHandler::new(
                     namespaces,
-                    Arc::new(InMemoryNexusEndpointStore::new()),
+                    NexusEndpointRegistry::default(),
                     broker.clone(),
                     NexusHttpWaiterRegistry::default(),
                     authorizer.clone(),

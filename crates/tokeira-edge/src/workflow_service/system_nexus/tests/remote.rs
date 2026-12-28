@@ -516,9 +516,6 @@ async fn seed(
             .await
             .unwrap();
     }
-    tokeira_storage::prepare_execution_placement(store.as_ref())
-        .await
-        .unwrap();
     (store, caller, source, op)
 }
 

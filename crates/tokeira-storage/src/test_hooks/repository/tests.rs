@@ -376,6 +376,21 @@ async fn publication_preserves_raw_serialization_and_records_all_participants() 
 }
 
 #[tokio::test]
+async fn prepare_to_take_forwards_through_arc_and_hooks() {
+    let (_, repo, hook) = fixture();
+    let shared = Arc::new(repo);
+    in_task(TaskKey::root("prepare"), async {
+        LeaseRepository::prepare_to_take(&shared).await.unwrap();
+        hook.fault(StoreFault::SerializationConflict);
+        assert!(LeaseRepository::prepare_to_take(&shared).await.is_err());
+    })
+    .await;
+    let calls = hook.entries.lock().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert!(calls.iter().all(|call| call.method == "prepare_to_take"));
+}
+
+#[tokio::test]
 async fn lease_faults_preserve_context_and_real_epoch_changes() {
     for operation in ["try_acquire_bundle", "renew_bundle", "relinquish_bundle"] {
         for fault in FAULTS {
@@ -462,8 +477,6 @@ async fn passthrough_keeps_results_history_and_order_and_sync_never_takes_faults
             repo.commit_concurrency_ceiling(),
             store.commit_concurrency_ceiling()
         );
-        assert_eq!(repo.outbound_ready(), store.outbound_ready());
-        assert_eq!(repo.placement_ready(), store.placement_ready());
         assert_eq!(repo.recovery_is_empty(), store.recovery_is_empty());
         assert_eq!(repo.bundle_lease_duration(), store.bundle_lease_duration());
         assert_io(
@@ -497,13 +510,13 @@ async fn passthrough_keeps_results_history_and_order_and_sync_never_takes_faults
     assert!(entries[0].resources.contains(&ResourceKey::Run(run)));
     assert_eq!(entries[0].key.ordinal, 0);
     assert_eq!(entries[1].key.ordinal, 1);
-    assert_eq!(entries[3].key.ordinal, 8);
+    assert_eq!(entries[3].key.ordinal, 6);
     assert!(
         entries
             .iter()
             .all(|entry| entry.key.task == TaskKey::root("request"))
     );
-    assert_eq!(hook.synchronous.lock().unwrap().len(), 5);
+    assert_eq!(hook.synchronous.lock().unwrap().len(), 3);
     assert_eq!(hook.completions.lock().unwrap().len(), entries.len());
 }
 
@@ -594,7 +607,7 @@ async fn rejected_lease_is_not_replaced_by_an_ambiguous_write() {
 }
 
 #[tokio::test]
-async fn repair_conflicts_and_placement_retry_keep_backend_result_types() {
+async fn repair_conflicts_keep_backend_result_types() {
     let (store, repo, hook) = fixture();
     let run = start().next_state.run_key;
     let before = store.snapshot().await.unwrap();
@@ -613,16 +626,6 @@ async fn repair_conflicts_and_placement_retry_keep_backend_result_types() {
                 .unwrap_err()
                 .is::<crate::ActivityDispatchRepairConflict>()
         );
-        for fault in [
-            StoreFault::SerializationConflict,
-            StoreFault::TimeoutBeforeApply,
-        ] {
-            hook.fault(fault);
-            assert!(matches!(
-                repo.prepare_placement_page().await.unwrap(),
-                crate::PlacementPage::Retry { .. }
-            ));
-        }
     })
     .await;
     assert_eq!(store.snapshot().await.unwrap(), before);

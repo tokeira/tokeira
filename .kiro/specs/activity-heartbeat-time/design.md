@@ -291,7 +291,7 @@ Unknown tags SHALL be ignored.
 | Snapshot with a malformed Snapshot_Extension | `SnapshotError::Extension`, or `SnapshotError::TrailingBytes` when the bytes do not open with the magic | Engine startup fails with the restore error, as for any undecodable snapshot |
 | Heartbeat_Section entry for an activity the state does not hold | None, skipped | None |
 | Unknown extension tag | None, ignored | None |
-| A 0.2.0–0.5.1 node reads a blob with a State_Extension | None; that node ignores the extension | The node does not see the times. When it rewrites the run, the times are lost |
+| A 0.2.0–0.5.1 node reads a blob with a State_Extension | `BlobFormatError` in that release: every blob that a release has written with an extension has a later envelope version | That node can't load the run, so it can't rewrite it without the times |
 | A 0.2.0–0.5.1 engine restores a snapshot with a Snapshot_Extension | `SnapshotError::TrailingBytes` in that release | That engine refuses to start |
 
 ## Testing Strategy

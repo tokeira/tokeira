@@ -208,7 +208,7 @@ No request gains a new validation error.
   - Every later addition would need yet another version.
 
   The appended extension relies on Pre-Extension_Readers ignoring bytes after the State_Layout. That is fixed released behaviour: every release from 0.2.0 to 0.5.1 uses postcard 1.1.3's `from_bytes`, checked at each tag. This feature's own reader is strict about the extension's framing.
-- **Mixed versions.** A 0.2.0–0.5.1 node that is still running when this release is deployed reads every run. When it rewrites a run, the run loses its times and behaves as before this feature until its next heartbeat.
+- **Mixed versions.** No 0.2.0–0.5.1 node rewrites a run that holds times. The extension shipped in 0.6.0 together with the later envelope version, which those releases refuse. Every release since then keeps the times.
 - **Rollback.** A rollback to 0.5.1 on DSQL is already refused, because recovery-index's migrations exceed 0.5.1's maximum readable schema version. Embedded engines of 0.2.0–0.5.1 refuse a snapshot that carries a Snapshot_Extension, as trailing bytes (`memory.rs:413-415`). Snapshots without one stay readable by those releases.
 - **Why the snapshot keeps version 4.** A version bump would make every embedded engine's existing snapshot unrestorable after the upgrade (inmemory-store-snapshots Requirement 2.2), discarding its workflows. The snapshot document does not change, so the bump rule in `memory.rs` does not apply. The extension is the only new data, and earlier releases refuse it loudly.
 - **Follow-up, not required:** blob-size limits on heartbeat details, matching `frontend/workflow_handler.go:1804-1822`.

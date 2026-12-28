@@ -17,6 +17,7 @@ use super::*;
 use crate::{
     buffered_queries::QueryAnswers,
     deployment_registry::RoutingSnapshot,
+    retry::compute_retry_backoff,
     runtime::routing_change::settle_workflow_tasks,
     successor::{
         LegacyInheritance, SuccessorCause, SuccessorPlan, SuccessorStartedEvent, SuccessorTiming,
@@ -626,8 +627,8 @@ pub(crate) fn routing_config_target(
 
 /// Return the selected routing target and the revision belonging to that target.
 ///
-/// The selected config supplies its own revision. An absent or legacy
-/// answer has revision zero even if another target advanced the aggregate.
+/// The selected config supplies its own revision. An absent answer has
+/// revision zero even if another target advanced the aggregate.
 /// Borrowing that revision could clear a newer decline on a stale match.
 /// common/worker_versioning/worker_versioning.go:899-907,917-934,1039-1066 @ v1.32.0
 fn routing_config_target_with_revision(
@@ -1058,9 +1059,13 @@ where
         timeout_after: tokio::time::Duration,
     ) -> Result<Option<StartedWorkflowTask>> {
         self.ready().await?;
-        let _demand = self.register_workflow_poll(&queue);
+        let mut demand = self.register_workflow_poll(&queue);
         let deadline = tokio::time::Instant::now() + timeout_after;
         loop {
+            // After a stale copy the poll needs another task, and discovery is told.
+            if let Some(demand) = &mut demand {
+                demand.waits();
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             let polled = match self
                 .broker
@@ -1076,6 +1081,9 @@ where
                     return Ok(None);
                 }
             };
+            if let Some(demand) = &mut demand {
+                demand.has_task();
+            }
 
             match polled {
                 WorkflowPollResult::Queued(offered, entered_at) => {
@@ -1153,6 +1161,7 @@ where
             timeout_after,
             None,
             &super::fixed_poll_wait(timeout_after),
+            std::future::pending(),
         )
         .await
     }
@@ -1167,6 +1176,9 @@ where
     /// matching computes each `pollTask`'s wait and jitter anew
     /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`). No wait
     /// runs past `caller_deadline`, or without one, past the end of the first.
+    ///
+    /// `moved` ends the wait when another node has taken the queue over. It never
+    /// ends a start: a task that was matched before is answered.
     #[allow(clippy::too_many_arguments)]
     pub async fn poll_workflow_activation_within(
         &self,
@@ -1177,11 +1189,16 @@ where
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
         rewait: &(dyn Fn() -> tokio::time::Duration + Send + Sync),
+        moved: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Option<WorkflowActivation>> {
+        tokio::pin!(moved);
+        let mut queue_moved = false;
         // Polls create demand before the first take, even if no publication ever
         // reached matching. Sticky polls retain their notification/timer path.
         self.ready().await?;
-        let _demand = (!is_sticky).then(|| self.register_workflow_poll(&queue));
+        let mut demand = (!is_sticky)
+            .then(|| self.register_workflow_poll(&queue))
+            .flatten();
         let mut deadline = tokio::time::Instant::now() + timeout_after;
         // v1.32.0 refuses a poll without a deadline, and every fresh wait ends
         // by the caller's (service/frontend/workflow_handler.go:1071-1077,
@@ -1191,27 +1208,44 @@ where
         // keep coming back cannot hold the poll open for ever.
         let last_deadline = caller_deadline.unwrap_or(deadline);
         loop {
+            // The queue left as this poll took its last task, and the task turned out
+            // stale. No other task comes here, and `moved` can't be awaited twice.
+            if queue_moved {
+                return Ok(None);
+            }
+            // After a task that didn't start here the poll needs another one, and
+            // discovery is told.
+            if let Some(demand) = &mut demand {
+                demand.waits();
+            }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            let polled = match self
+            let left = async {
+                moved.as_mut().await;
+                queue_moved = true;
+            };
+            let polled = self
                 .broker
-                .poll_workflow_activation_with_kind(
+                .poll_workflow_activation_until_moved(
                     &queue,
                     normal_queue.as_ref(),
                     is_sticky,
                     &worker_identity,
                     remaining,
+                    left,
                 )
-                .await?
-            {
-                Some(polled) => {
-                    self.delivery_metrics.record_poll_success(&queue);
-                    polled
-                }
-                None => {
+                .await?;
+            let Some(polled) = polled else {
+                // A poll that ended because its queue left says nothing about how
+                // often polls here find work.
+                if !queue_moved {
                     self.delivery_metrics.record_poll_timeout(&queue);
-                    return Ok(None);
                 }
+                return Ok(None);
             };
+            self.delivery_metrics.record_poll_success(&queue);
+            if let Some(demand) = &mut demand {
+                demand.has_task();
+            }
 
             match polled {
                 WorkflowPollResult::Queued(offered, entered_at) => {
@@ -2169,32 +2203,36 @@ where
             ));
         }
         // Retry precedes cron even when a policy exists. A declined retry is
-        // still the failed event's RetryState (workflow_task_completed_handler.go:
-        // 779-809 @ v1.31.0), not proof that the chain ends.
-        let retry = if matches!(close, WorkflowCommand::FailWorkflow { .. }) {
-            self.retry_continuation_for_completion(&state, req, started.recorded_expiration)
-        } else {
-            None
+        // still the failed event's RetryState, not proof that the chain ends
+        // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:
+        // 887-919 @ v1.32.0).
+        let declined = match close {
+            WorkflowCommand::FailWorkflow { failure } => {
+                match workflow_retry(&state, failure, started.recorded_expiration, req.now) {
+                    Ok(backoff) => {
+                        let new_run_id = RunId(self.identities.next_uuid());
+                        let timing = SuccessorTiming {
+                            now: req.now,
+                            backoff,
+                        };
+                        return Ok((
+                            Some(RetryContinuation::Retry { new_run_id }),
+                            None,
+                            Some(SuccessorPlan::Retry {
+                                started,
+                                timing,
+                                cause: SuccessorCause::WorkflowTask,
+                            }),
+                        ));
+                    }
+                    Err(retry_state) => Some(retry_state),
+                }
+            }
+            _ => None,
         };
-        if matches!(retry, Some(RetryContinuation::Retry { .. })) {
-            let policy = state
-                .retry_policy
-                .as_ref()
-                .expect("selected retry requires a policy");
-            let timing = SuccessorTiming {
-                now: req.now,
-                backoff: retry_backoff(policy, state.attempt),
-            };
-            return Ok((
-                retry,
-                None,
-                Some(SuccessorPlan::Retry {
-                    started,
-                    timing,
-                    cause: SuccessorCause::WorkflowTask,
-                }),
-            ));
-        }
+        let terminal = |declined: Option<RetryState>| {
+            declined.map(|retry_state| RetryContinuation::Terminal { retry_state })
+        };
         if let Some(schedule) = started.cron_schedule.as_deref().filter(|s| !s.is_empty()) {
             let scheduled_time = deadline_after(
                 state.started_at,
@@ -2207,14 +2245,11 @@ where
             let Some(backoff) =
                 crate::schedule::cron_backoff_for_next_schedule(schedule, scheduled_time, req.now)
             else {
-                return Ok((retry, None, None));
-            };
-            let failure_retry_state = match retry {
-                Some(RetryContinuation::Terminal { retry_state }) => retry_state,
-                _ => RetryState::RetryPolicyNotSet,
+                return Ok((terminal(declined), None, None));
             };
             let cron = CronContinuation {
-                failure_retry_state,
+                // A completed run doesn't record it.
+                failure_retry_state: declined.unwrap_or(RetryState::RetryPolicyNotSet),
                 new_run_id: RunId(self.identities.next_uuid()),
                 first_workflow_task_backoff: backoff,
                 input: started.input.clone(),
@@ -2234,61 +2269,7 @@ where
                 }),
             ));
         }
-        Ok((retry, None, None))
-    }
-
-    /// Evaluate the workflow retry decision for a WFT completion that fails the
-    /// run, returning the [`RetryContinuation`] to record on
-    /// `WorkflowExecutionFailed`, or `None` when no retry continuation applies (no
-    /// `FailWorkflow` command, or no retry policy — the kernel maps those to the
-    /// terminal `RetryPolicyNotSet`).
-    ///
-    /// Mirrors `service/history/workflow/retry.go:32-116` +
-    /// `mutable_state_impl.go:1630 @ v1.31.0`: a run with a retry policy retries on
-    /// failure unless the failure is non-retryable, the maximum attempts are
-    /// reached, or the successor's first attempt would begin strictly after the
-    /// workflow-execution deadline. The evaluation (failure decoding, wall clock,
-    /// backoff) is a runtime concern; the kernel only records the outcome (Req 2.1).
-    fn retry_continuation_for_completion(
-        &self,
-        state: &WorkflowState,
-        req: &WorkflowTaskCompletedRequest,
-        recorded_expiration: Option<time::OffsetDateTime>,
-    ) -> Option<RetryContinuation> {
-        let failure = req.commands.iter().find_map(|command| match command {
-            WorkflowCommand::FailWorkflow { failure } => Some(failure.clone()),
-            _ => None,
-        })?;
-        let policy = state.retry_policy.as_ref()?;
-
-        if !workflow_failure_is_retryable(&failure, &policy.non_retryable_error_types) {
-            return Some(RetryContinuation::Terminal {
-                retry_state: RetryState::NonRetryableFailure,
-            });
-        }
-        // `maximum_attempts == 0` means unlimited (v1.31.0 NoInterval semantics).
-        if policy.maximum_attempts > 0 && state.attempt >= policy.maximum_attempts {
-            return Some(RetryContinuation::Terminal {
-                retry_state: RetryState::MaximumAttemptsReached,
-            });
-        }
-        // Equality permits retry. Checked addition keeps overflow beyond
-        // even the last representable deadline (service/history/workflow/
-        // mutable_state_impl.go:1773-1782 and service/history/workflow/retry.go:108-111 @ v1.32.0).
-        let backoff = retry_backoff(policy, state.attempt);
-        if let Some(deadline) = state.execution_expiration(recorded_expiration)
-            && req
-                .now
-                .checked_add(backoff)
-                .is_none_or(|next| next > deadline)
-        {
-            return Some(RetryContinuation::Terminal {
-                retry_state: RetryState::Timeout,
-            });
-        }
-        Some(RetryContinuation::Retry {
-            new_run_id: RunId(self.identities.next_uuid()),
-        })
+        Ok((terminal(declined), None, None))
     }
 
     /// Atomically transition a polled workflow task into the Started state.
@@ -2326,14 +2307,16 @@ where
             // acquisition. Racing retirement here can discard a committed start
             // and strand the task until its timeout (service/matching/matching_engine.go
             // @ v1.31.0, recordWorkflowTaskStarted).
-            self.route_polled_workflow_task(
-                offered,
-                stamp.execution_home,
-                entered_at,
-                worker_identity,
-            )
-            .instrument(span.clone())
-            .await
+            let start = |offered| {
+                self.route_polled_workflow_task(
+                    offered,
+                    stamp.execution_home,
+                    entered_at,
+                    worker_identity,
+                )
+                .instrument(span.clone())
+            };
+            self.broker.start_taken(offered, &stamp, start).await
         };
         if result.as_ref().is_err_and(|error| {
             error
@@ -2344,8 +2327,9 @@ where
         }) {
             self.broker.refuse_offer(offer_key, offered_queue).await;
         }
-        // Ambiguous failures and cancelled futures keep only the bounded lease.
-        // A late outcome cannot remove a replacement admitted after that lease.
+        // Ambiguous failures keep only the bounded lease. The task isn't given to the next
+        // poll at once, or polls would try it again without a pause. A late outcome cannot
+        // remove a replacement admitted after that lease.
         if result.is_ok()
             || result.as_ref().is_err_and(|error| {
                 is_stale_workflow_task_start(error) || is_withdrawn_workflow_task_start(error)
@@ -2975,20 +2959,85 @@ fn workflow_failure_is_retryable(failure: &Payload, non_retryable_types: &[Strin
     }
 }
 
-/// Exponential retry backoff for the attempt-N+1 successor:
-/// `initial_interval × backoff_coefficient^(attempt-1)`, capped by
-/// `maximum_interval` when set (`retry.go @ v1.31.0`). Wall-clock-free and
-/// deterministic, so the retry decision and the successor start compute the same
-/// delay without threading it through the kernel.
-pub(crate) fn retry_backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
-    let exponent = attempt.saturating_sub(1) as f64;
-    let seconds =
-        policy.initial_interval.as_seconds_f64() * policy.backoff_coefficient.powf(exponent);
-    let capped = match policy.maximum_interval {
-        Some(max) if max.as_seconds_f64() > 0.0 => seconds.min(max.as_seconds_f64()),
-        _ => seconds,
+/// How long the successor of `attempt` waits, or `None` if there is no interval and the
+/// chain ends as timed out.
+///
+/// A workflow waits the same interval as an activity with its policy
+/// ([`compute_retry_backoff`]), unless its failure asks for another delay. The policy's
+/// maximum bounds a workflow's requested delay too, where an activity's replaces the
+/// maximum as well (service/history/workflow/retry.go:46-51 and
+/// service/history/workflow/mutable_state_impl.go:6823-6841 @ v1.32.0).
+///
+/// From the second retry on, a coefficient that is not a number gives no interval, and a
+/// requested delay can be zero or negative. The maximum stands in for each of these.
+/// Without a maximum the retries end instead of going on with no interval between them
+/// (service/history/workflow/retry.go:99-107 @ v1.32.0).
+pub(crate) fn retry_backoff(
+    policy: &RetryPolicy,
+    attempt: u32,
+    requested: Option<Duration>,
+) -> Option<Duration> {
+    let maximum = policy.maximum_interval.unwrap_or_default();
+    let backoff = match requested {
+        Some(delay) if !maximum.is_zero() && (!delay.is_positive() || delay > maximum) => maximum,
+        Some(delay) => delay,
+        None => compute_retry_backoff(policy, attempt),
     };
-    Duration::saturating_seconds_f64(capped.max(0.0))
+    Some(backoff).filter(|backoff| backoff.is_positive())
+}
+
+/// The delay that a failure asks for before the next attempt. Only an application failure
+/// can ask for one, and only the outer failure counts, not its causes
+/// (service/history/workflow/retry.go:55-68 @ v1.32.0).
+fn requested_retry_delay(failure: &Payload) -> Option<Duration> {
+    match Failure::decode(failure.data.as_slice()).ok()?.failure_info {
+        Some(FailureInfo::ApplicationFailureInfo(app)) => app
+            .next_retry_delay
+            .as_ref()
+            .map(tokeira_proto::conversions::common::duration_value),
+        _ => None,
+    }
+}
+
+/// Whether a retry follows a run that failed or ran out of its run timeout: how long the
+/// new run waits, or why there is none, which the close event records.
+///
+/// Both closes ask here, so a policy means the same for both: the failure types it
+/// excludes, its attempts, its intervals and the chain's deadline, in this order
+/// (service/history/workflow/mutable_state_impl.go:1763-1784,
+/// service/history/workflow/retry.go:30-113 and
+/// service/history/timer_queue_active_task_executor.go:685-695 @ v1.32.0).
+///
+/// The answer depends on the clock, so it is given once, before the close commits. The
+/// kernel records the outcome and the new run's start carries the delay; neither replay
+/// nor recovery asks again.
+pub(crate) fn workflow_retry(
+    state: &WorkflowState,
+    failure: &Payload,
+    recorded_expiration: Option<time::OffsetDateTime>,
+    now: time::OffsetDateTime,
+) -> Result<Duration, RetryState> {
+    let Some(policy) = &state.retry_policy else {
+        return Err(RetryState::RetryPolicyNotSet);
+    };
+    if !workflow_failure_is_retryable(failure, &policy.non_retryable_error_types) {
+        return Err(RetryState::NonRetryableFailure);
+    }
+    // A maximum of zero attempts means that there is no limit.
+    if policy.maximum_attempts > 0 && state.attempt.max(1) >= policy.maximum_attempts {
+        return Err(RetryState::MaximumAttemptsReached);
+    }
+    let backoff = retry_backoff(policy, state.attempt, requested_retry_delay(failure))
+        .ok_or(RetryState::Timeout)?;
+    // A retry may start exactly at the deadline. Checked addition keeps a start past the
+    // last date that can be written after any deadline (service/history/workflow/
+    // mutable_state_impl.go:1773-1782 and service/history/workflow/retry.go:108-111 @ v1.32.0).
+    if let Some(deadline) = state.execution_expiration(recorded_expiration)
+        && now.checked_add(backoff).is_none_or(|next| next > deadline)
+    {
+        return Err(RetryState::Timeout);
+    }
+    Ok(backoff)
 }
 
 /// The server failure persisted on an invalid-command `WorkflowTaskFailed`
@@ -3068,7 +3117,7 @@ pub(crate) fn build_retry_successor_start(
     let successor_run_key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
     // Chain origin propagates so execution-level timeouts and lineage queries
     // span the whole retry chain, not just this hop.
-    let first_execution_run_id = Some(state.first_execution_run_id.unwrap_or(state.run_id));
+    let first_execution_run_id = Some(state.first_run());
     let first_run_started_at = Some(state.first_run_started_at.unwrap_or(state.started_at));
     // Root identity only propagates within a child lineage.
     let (root_workflow_id, root_run_id) = if state.parent_run_key.is_some() {
@@ -3099,7 +3148,10 @@ pub(crate) fn build_retry_successor_start(
         versioning_override: state.versioning_override().cloned(),
         workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),
-        user_metadata: state.user_metadata.clone(),
+        // The summary and details describe the start that set them, so no later
+        // run gets them (SetupNewWorkflowForRetryOrCron in
+        // service/history/workflow/retry.go @ v1.32.0).
+        user_metadata: None,
         links: started.links.clone(),
         on_conflict_options: None,
         priority: state.priority.clone(),
@@ -3130,7 +3182,9 @@ pub(crate) fn build_retry_successor_start(
         parent_initiated_event_id: state.parent_initiated_event_id,
         root_workflow_id,
         root_run_id,
-        original_execution_run_id: Some(state.original_execution_run_id.unwrap_or(state.run_id)),
+        // The new run is its own original run, which the kernel records
+        // (service/history/workflow/mutable_state_impl.go:2929-2936 @ v1.32.0).
+        original_execution_run_id: None,
         continued_failure,
         last_completion_result,
         first_run_started_at,
@@ -3246,7 +3300,7 @@ pub(crate) fn build_cron_successor_start(
     last_completion_result: Option<Payloads>,
 ) -> StartRequest {
     let successor_run_key = RunKey::derive(state.namespace_id, &state.workflow_id, new_run_id);
-    let first_execution_run_id = Some(state.first_execution_run_id.unwrap_or(state.run_id));
+    let first_execution_run_id = Some(state.first_run());
     let first_run_started_at = Some(state.first_run_started_at.unwrap_or(state.started_at));
     let (root_workflow_id, root_run_id) = if state.parent_run_key.is_some() {
         (state.root_workflow_id.clone(), state.root_run_id)
@@ -3274,7 +3328,10 @@ pub(crate) fn build_cron_successor_start(
         versioning_override: state.versioning_override().cloned(),
         workflow_start_delay: timing.minimum_backoff(state),
         completion_callbacks: state.completion_callbacks.clone(),
-        user_metadata: state.user_metadata.clone(),
+        // The summary and details describe the start that set them, so no later
+        // run gets them (SetupNewWorkflowForRetryOrCron in
+        // service/history/workflow/retry.go @ v1.32.0).
+        user_metadata: None,
         links: started.links.clone(),
         on_conflict_options: None,
         priority: state.priority.clone(),
@@ -3300,7 +3357,8 @@ pub(crate) fn build_cron_successor_start(
         parent_initiated_event_id: state.parent_initiated_event_id,
         root_workflow_id,
         root_run_id,
-        original_execution_run_id: Some(state.original_execution_run_id.unwrap_or(state.run_id)),
+        // As for a retry, the new run is its own original run.
+        original_execution_run_id: None,
         continued_failure,
         last_completion_result,
         first_run_started_at,
@@ -3343,6 +3401,7 @@ pub(crate) mod tests {
         ContinueAsNewVersioningBehavior, Kernel, LoadedRun, StartWorkflowTaskRequest,
         VersionTarget, WorkflowVersioningInfo,
     };
+    use tokeira_proto::{conversions::common::failure_to_payload, failure::ApplicationFailureInfo};
     use tokeira_storage::{
         BuildId as StorageBuildId, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
         InMemoryStore, VersionTaskQueue,
@@ -3678,10 +3737,12 @@ pub(crate) mod tests {
             maximum_attempts: 0,
             non_retryable_error_types: Vec::new(),
         };
-        assert_eq!(retry_backoff(&policy, 1), Duration::seconds(1));
-        assert_eq!(retry_backoff(&policy, 2), Duration::seconds(2));
-        assert_eq!(retry_backoff(&policy, 3), Duration::seconds(4));
-        assert_eq!(retry_backoff(&policy, 6), Duration::seconds(10));
+        for (attempt, seconds) in [(1, 1), (2, 2), (3, 4), (6, 10)] {
+            assert_eq!(
+                retry_backoff(&policy, attempt, None),
+                Some(Duration::seconds(seconds))
+            );
+        }
 
         // TestWorkflowRetry uses coefficient 1.0 → a constant 1s backoff per attempt.
         let flat = RetryPolicy {
@@ -3691,8 +3752,66 @@ pub(crate) mod tests {
             maximum_attempts: 3,
             non_retryable_error_types: Vec::new(),
         };
-        assert_eq!(retry_backoff(&flat, 1), Duration::seconds(1));
-        assert_eq!(retry_backoff(&flat, 3), Duration::seconds(1));
+        assert_eq!(retry_backoff(&flat, 1, None), Some(Duration::seconds(1)));
+        assert_eq!(retry_backoff(&flat, 3, None), Some(Duration::seconds(1)));
+    }
+
+    // service/history/workflow/retry.go:46-68,99-107 @ v1.32.0
+    #[test]
+    fn a_failures_requested_delay_replaces_the_interval_but_not_the_maximum() {
+        let asking = |(seconds, nanos)| Failure {
+            failure_info: Some(FailureInfo::ApplicationFailureInfo(
+                ApplicationFailureInfo {
+                    next_retry_delay: Some(prost_types::Duration { seconds, nanos }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        let seconds = |seconds| Some(Duration::seconds(seconds));
+        let longest = Some(Duration::nanoseconds(i64::MAX));
+        for (requested, maximum_interval, expected) in [
+            ((30, 0), seconds(100), seconds(30)),
+            ((100, 0), seconds(100), seconds(100)),
+            ((100, 1), seconds(100), seconds(100)),
+            ((0, 0), seconds(100), seconds(100)),
+            ((-30, 0), seconds(100), seconds(100)),
+            ((i64::MAX, 0), seconds(100), seconds(100)),
+            ((30, 0), None, seconds(30)),
+            ((i64::MAX, 0), None, longest),
+            ((0, 0), None, None),
+            ((0, 0), seconds(0), None),
+            ((-30, 0), None, None),
+            ((i64::MIN, 0), None, None),
+        ] {
+            let failure = failure_to_payload(&asking(requested));
+            let policy = RetryPolicy {
+                initial_interval: Duration::seconds(1),
+                backoff_coefficient: 2.0,
+                maximum_interval,
+                maximum_attempts: 0,
+                non_retryable_error_types: Vec::new(),
+            };
+            for attempt in [1, 2, 9] {
+                assert_eq!(
+                    retry_backoff(&policy, attempt, requested_retry_delay(&failure)),
+                    expected,
+                    "{requested:?} up to {maximum_interval:?}, attempt {attempt}"
+                );
+            }
+        }
+        // A failure of another kind, a cause, and bytes that aren't a failure ask for nothing.
+        let wrapped = Failure {
+            cause: Some(Box::new(asking((30, 0)))),
+            ..Default::default()
+        };
+        for failure in [
+            server_failure_payload("no delay"),
+            failure_to_payload(&wrapped),
+            Payload::new(vec![0xff]),
+        ] {
+            assert_eq!(requested_retry_delay(&failure), None);
+        }
     }
 
     proptest! {
@@ -5005,6 +5124,27 @@ pub(crate) mod tests {
             current_version_revision_number: 100,
             ramping_version_revision_number: 100,
         }
+    }
+
+    /// Whether the run's owner refuses the task that another queue home offers
+    /// from `queue`. An error of any other kind doesn't count as a refusal.
+    pub(crate) fn owner_refuses_offer(
+        state: &WorkflowState,
+        queue: QueueKey,
+        routing: &StoredRoutingConfig,
+    ) -> bool {
+        let offer = DispatchableWorkflowTask {
+            run_key: state.run_key,
+            logical_seq: LogicalTaskSeq(1),
+            queue,
+            sticky_preferred: None,
+            normal_queue: None,
+            sticky_deadline: None,
+            priority: None,
+            order: None,
+        };
+        resolve_start_target(state, 0, ShardId(0), &offer, true, Some(routing))
+            .is_err_and(|error| error.is::<crate::WorkflowOfferRejected>())
     }
 
     pub(crate) fn open_state(

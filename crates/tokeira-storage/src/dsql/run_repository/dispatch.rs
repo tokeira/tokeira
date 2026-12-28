@@ -339,14 +339,27 @@ impl DsqlRunRepository {
             .fetch_all(permit.connection()?)
             .await?;
             metrics::record_dsql_rows_read("list_dispatchable_workflow_tasks", rows.len());
-            // A run deleted since the scan read it has nothing to dispatch.
-            let rows = super::run_value_parts::whole_states(&mut permit, rows)
-                .await?
-                .into_iter()
-                .filter_map(|(run_key, state_data)| Some((run_key, state_data?)))
-                .collect();
-
-            collect_dispatchable_workflow_tasks(rows, Some(queue), limit)
+            // A state in parts or pages can prove unreadable here, before the envelope
+            // decoder below sees the run. Whichever finds it, the run's backlog stays
+            // hidden from has_deployment_task_queue_pressure. A database failure
+            // still prevents a complete answer from this node.
+            let mut readable = Vec::with_capacity(rows.len());
+            for (key, first, count) in rows {
+                match super::run_value_parts::whole_state(&mut permit, RunKey(key), first, count)
+                    .await
+                {
+                    Ok(Some(bytes)) => readable.push((key, bytes)),
+                    Ok(None) => {}
+                    Err(error)
+                        if crate::codec::skip_unreadable_run(
+                            RunKey(key),
+                            "workflow republishing",
+                            &error,
+                        ) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            collect_dispatchable_workflow_tasks(readable, Some(queue), limit)
         })
     }
 
@@ -540,7 +553,19 @@ pub(super) fn collect_dispatchable_workflow_tasks(
         // Administrative republishing includes speculative tasks, which have
         // no workflow_dispatch row. Derive these hints from authoritative state;
         // normal polling uses the bounded workflow_dispatch discovery path.
-        let state = codec::decode_workflow_state(RunKey(run_key), &state_data)?;
+        let state = match codec::decode_workflow_state(RunKey(run_key), &state_data) {
+            Ok(state) => state,
+            Err(error)
+                if crate::codec::skip_unreadable_run(
+                    RunKey(run_key),
+                    "workflow republishing",
+                    &error,
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         let Some(task) = dispatchable_workflow_task(&state) else {
             continue;
         };

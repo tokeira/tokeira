@@ -12,9 +12,7 @@ use http::{HeaderMap, HeaderValue};
 use prost::Message as _;
 use temporalio_client::{Connection, ConnectionOptions};
 use tokeira_engine::{
-    EmbeddedEngineConfig, EmbeddedEngineStartError, Engine, InMemoryStore, InProcessGrpcRequest,
-    OutboundPreparationError, SnapshotError, SnapshotPolicyConfig, TemporalEndpoint, TokeiraConfig,
-    apply_outbound_recovery, plan_outbound_recovery, restore_maintenance_snapshot,
+    Engine, InProcessGrpcRequest, SnapshotPolicyConfig, TemporalEndpoint, TokeiraConfig,
 };
 use tokeira_proto::{
     common::{WorkflowExecution, WorkflowType},
@@ -25,8 +23,6 @@ use tokeira_proto::{
         StartWorkflowExecutionRequest, StartWorkflowExecutionResponse,
     },
 };
-use tokeira_storage::{LeaseOutcome, LeaseRepository, RunRepository};
-use tokeira_types::ShardId;
 
 const WORKFLOW_SERVICE: &str = "temporal.api.workflowservice.v1.WorkflowService";
 static TEST_SNAPSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -334,84 +330,6 @@ async fn interval_snapshot_is_written_before_shutdown_and_restores() -> Result<(
 }
 
 #[tokio::test]
-async fn maintenance_snapshot_errors_downcast_through_the_engine_api() -> Result<()> {
-    let error = restore_maintenance_snapshot(&[]).await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<SnapshotError>(),
-        Some(SnapshotError::Decode(_))
-    ));
-    let error = restore_maintenance_snapshot(&[0]).await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<SnapshotError>(),
-        Some(SnapshotError::VersionMismatch { .. })
-    ));
-    let mut bytes = InMemoryStore::default().snapshot().await?;
-    bytes.push(0);
-    let error = restore_maintenance_snapshot(&bytes).await.unwrap_err();
-    assert!(matches!(
-        error.downcast_ref::<SnapshotError>(),
-        Some(SnapshotError::TrailingBytes(1))
-    ));
-    Ok(())
-}
-
-#[tokio::test]
-async fn interrupted_snapshot_reports_outbound_recovery_before_runtime_start() -> Result<()> {
-    let path = TestSnapshotPath::new("outbound")?;
-    let store = InMemoryStore::default().with_lease_duration(time::Duration::minutes(1));
-    let plan = plan_outbound_recovery(&store, &[]).await?;
-    let mut first =
-        apply_outbound_recovery(&InMemoryStore::default(), &plan.digest, true, &[]).await?;
-    first.revision = 1;
-    first.complete = false;
-    store
-        .commit_outbound_upgrade_page(None, first, None)
-        .await?;
-    assert!(matches!(
-        store
-            .try_acquire_bundle(ShardId(0), "previous".into(), "previous:1".into())
-            .await?,
-        LeaseOutcome::Acquired { .. }
-    ));
-    tokio::fs::write(&path.file, store.snapshot().await?).await?;
-    let config = EmbeddedEngineConfig {
-        server: snapshot_config(&path.file, 60_000),
-        ..Default::default()
-    };
-    let error = Engine::start_with_embedded_config(config.clone())
-        .await
-        .err()
-        .context("interrupted recovery allowed startup")?;
-    assert!(matches!(
-        error,
-        EmbeddedEngineStartError::OutboundRecoveryRequired(OutboundPreparationError::Incomplete)
-    ));
-
-    let bytes = tokio::fs::read(&path.file).await?;
-    let unprepared = InMemoryStore::from_snapshot(&bytes)?;
-    assert_eq!(unprepared.outbound_upgrade_status().await?.live_leases, 1);
-    let refusal = apply_outbound_recovery(&unprepared, &plan.digest, true, &[])
-        .await
-        .unwrap_err();
-    assert!(refusal.to_string().contains("live leases"));
-
-    let restored = restore_maintenance_snapshot(&bytes).await?;
-    assert_eq!(restored.outbound_upgrade_status().await?.live_leases, 0);
-    assert_eq!(unprepared.outbound_upgrade_status().await?.live_leases, 1);
-    assert!(
-        apply_outbound_recovery(&restored, &plan.digest, true, &[])
-            .await?
-            .complete
-    );
-    tokio::fs::write(&path.file, restored.snapshot().await?).await?;
-    Engine::start_with_embedded_config(config)
-        .await?
-        .shutdown()
-        .await?;
-    Ok(())
-}
-
-#[tokio::test]
 async fn corrupt_snapshot_refuses_boot_instead_of_starting_empty() -> Result<()> {
     let snapshot = TestSnapshotPath::new("corrupt-snapshot")?;
     std::fs::write(&snapshot.file, b"not a tokeira snapshot")?;
@@ -518,5 +436,42 @@ async fn served_in_memory_snapshot_round_trips_across_listener_restarts() -> Res
     .into_inner();
     assert!(!task.task_token.is_empty());
     second.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn preparing_in_memory_is_refused() {
+    let error = Engine::prepare_successor(Default::default())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("prepare_successor"), "{error}");
+    #[cfg(feature = "chasm-extensions")]
+    assert!(
+        Engine::builder(Default::default())
+            .prepare_successor()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("prepare_successor")
+    );
+}
+
+#[tokio::test]
+async fn the_server_successor_setting_is_refused_before_preparation() {
+    let mut config = tokeira_engine::EmbeddedEngineConfig::default();
+    config.server.runtime.successor = true;
+    let error = Engine::prepare_successor(config).await.unwrap_err();
+    assert!(error.to_string().contains("runtime.successor"), "{error}");
+}
+
+#[tokio::test]
+async fn an_engine_in_memory_never_receives_a_request() -> Result<()> {
+    let engine = Engine::start().await?;
+    tokio::select! {
+        biased;
+        owner = engine.handover_requested() => panic!("unexpected request from {owner}"),
+        () = tokio::task::yield_now() => {}
+    }
+    engine.shutdown().await?;
     Ok(())
 }

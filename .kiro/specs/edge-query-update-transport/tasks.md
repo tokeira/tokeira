@@ -56,6 +56,10 @@ The implementation has two phases:
   - [x] 5.1 Implement `respond_query_task_completed` edge method and gRPC handler
     - _Requirements: 9.1, 9.2, 9.3, 9.4_
 
+  - [x] 5.2 Bound query time and answer missing worker tokens
+    - _Requirements: 1.12, 9.3, 13.4_
+    - DONE. Wire tests cover short, absent and long deadlines, a local retry, and expired replies locally and through another node.
+
 - [x] 6. Checkpoint — Ensure all tests pass
 
 - [x] 7. Wire update transport into poll and completion paths
@@ -170,8 +174,8 @@ The implementation has two phases:
   - Verify: signal(5) → query returns 5 → update(10) returns old=5 → result=10
   - _Requirements: 13.1, 13.2, 13.3, 13.4, 14.1, 14.2, 14.3, 14.4_
 
-- [x] 21. Let go of a query with its caller
-  - `query_workflow` holds a `WaitingCaller` while it waits; its end makes the `PendingQueryStore` drop the entries that no caller waits on
+- [x] 21. Let go of a query when matching ends
+  - The matching attempt holds a `WaitingCaller` while it waits, and its end makes the `PendingQueryStore` drop the entries that no caller waits on
   - No entry is made for a caller that has left already
   - DONE. `no_entry_outlives_the_callers` (Property 3) lets callers leave in any order, `a_query_without_its_caller_is_not_held` covers one that left first, and `a_query_without_an_answer_leaves_nothing_in_the_store` a hang-up and a timeout through `query_workflow`
   - _Requirements: 2.8_
@@ -184,6 +188,14 @@ The implementation has two phases:
   - [x] 22.2 Read the run again once a query is in the registry
     - _Requirements: 4.8_
     - DONE. `a_query_that_missed_the_end_of_its_task_goes_to_a_worker` ends the task between the query's first read and the registry.
+
+- [x] 23. Apply query rejection before readiness
+  - _Requirements: 1.9–1.11_
+  - DONE. Exact and current run tests cover termination and unrecognised values. Completion, pause and a close during the wait exercise admission separately from release.
+
+- [x] 24. Keep sticky replies live and distinguish missing workers from invalid replies
+  - _Requirements: 1.12–1.13, 2.8, 9.3, 9.5_
+  - DONE. Tests cover short caller deadlines, long polls still waiting, absent polls, an older home, shutdown during a sticky attempt, invalid tokens and replies to expired tasks.
 
 ## Architectural Follow-Up (Not in Scope)
 

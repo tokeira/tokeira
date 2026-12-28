@@ -344,7 +344,12 @@ async fn check_matrix(suffix: Vec<u8>, excess: usize, task_id: String, lookup: b
     let h = Harness::new();
     let activity = standalone_task(&h, &task_id).await;
     let workflow = workflow_token(RunKey::new(), DEFAULT_NAMESPACE_ID);
-    let query = format!("query-task:{}:{task_id}", DEFAULT_NAMESPACE_ID.0).into_bytes();
+    let query = format!(
+        "query-task:{}:queue:{}",
+        DEFAULT_NAMESPACE_ID.0,
+        uuid::Uuid::nil()
+    )
+    .into_bytes();
     let nexus = NexusTaskToken {
         namespace_id: DEFAULT_NAMESPACE_ID.0.to_string(),
         task_queue: "queue".into(),
@@ -406,8 +411,10 @@ async fn check_matrix(suffix: Vec<u8>, excess: usize, task_id: String, lookup: b
                     } else {
                         match action {
                             Action::RecordActivityTaskHeartbeat
-                            | Action::RespondWorkflowTaskCompleted
-                            | Action::RespondQueryTaskCompleted => None,
+                            | Action::RespondWorkflowTaskCompleted => None,
+                            Action::RespondQueryTaskCompleted => {
+                                Some((Code::NotFound, "query task not found, or already expired"))
+                            }
                             Action::RespondNexusTaskCompleted => {
                                 Some((Code::NotFound, "Nexus task not found or already expired"))
                             }
@@ -447,6 +454,11 @@ impl EdgeRouter for LocalOwner {
         _: TaskKind,
     ) -> EdgeResult<RouteTarget> {
         unreachable!()
+    }
+
+    async fn route_nexus_reply(&self, _: NamespaceId, queue: &str) -> EdgeResult<RouteTarget> {
+        assert_eq!(queue, "queue");
+        Ok(RouteTarget::Local)
     }
 }
 
@@ -500,6 +512,7 @@ async fn workflow_reply_local_fallback_reuses_admission() {
     .await
     .unwrap();
     policy.check(Action::RespondActivityTaskCompleted, Some("default"));
+    // One question decides both where the reply goes and whether this node takes it.
     assert_eq!(router.0.load(Ordering::SeqCst), 3);
     let next = runtime
         .poll_workflow_task(

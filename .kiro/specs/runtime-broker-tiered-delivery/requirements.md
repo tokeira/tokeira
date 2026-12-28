@@ -55,7 +55,7 @@ All behaviour claims in this spec are verified against the local checkout at `..
   and its gRPC mapping to the proto `query` field.
 - Reuse of the existing `respond_query_task_completed` + `PendingQueryStore` (`LEGACY_QUERY_ID`)
   machinery to close the loop.
-- Explicit broker delivery tiers (sticky / live / backlog) with documented promotion rules,
+- Explicit broker delivery tiers (sticky / live / backlog) with documented rules for choosing the queue,
   consolidating the current ad-hoc sticky/general maps and the separate query channel.
 
 ### Deferred / Non-goals
@@ -76,8 +76,7 @@ All behaviour claims in this spec are verified against the local checkout at `..
   identified by a query task token, answered via `RespondQueryTaskCompleted`.
 - **Sticky tier** — tasks reserved for the run's cached worker (the sticky task queue).
 - **Live tier** — tasks immediately pollable by any matching worker (today's "general").
-- **Backlog tier** — in-memory readiness awaiting a poller / promotion (today's expired-sticky
-  promotion path).
+- **Backlog tier** — in-memory readiness awaiting a poller.
 
 ## Requirements
 
@@ -95,10 +94,13 @@ answered, so that consistent/idle queries do not time out.
    queue, THE poll SHALL wake and return a query-bearing response rather than waiting out its timeout.
 3. THE query-bearing poll response SHALL carry a query task token and the query payload such that the
    worker answers via `RespondQueryTaskCompleted`.
-4. WHEN the worker answers, THE original `QueryWorkflow` caller SHALL receive the result before its
-   deadline (no `query timed out`).
+4. WHEN the worker answers while the caller still waits, THE service SHALL return the result to the original `QueryWorkflow` caller.
 5. THE direct (quiescent) query path SHALL NOT require the standard SDK to call any RPC other than
    `PollWorkflowTaskQueue` and `RespondQueryTaskCompleted`.
+
+6. WHEN a matching attempt ends before a worker takes it, THE broker SHALL withdraw its offer without waiting for another poll. A normal attempt ends with its caller. A sticky attempt keeps its own window.
+7. WHEN a poll claims a query, THE broker SHALL check the attempt's channel and deadline under the lock that removes the offer. WHEN a worker already holds the task, THE service SHALL accept its reply through the usual completion path.
+8. WHEN a query enters its last second without a match or a poll in the last twenty seconds on the selected queue, THE broker SHALL withdraw the offer only if no eligible poll is waiting and no worker has claimed it. WHEN routing changes in that second, THE broker SHALL apply the same rule to the new queue.
 
 ### Requirement 2: Sticky-first query routing with normal-queue fallback
 
@@ -107,13 +109,15 @@ worker, so that queries are fast and do not force full-history replays.
 
 #### Acceptance Criteria
 
-1. WHERE a run has a live sticky affinity (sticky worker present and not expired), THE broker SHALL
-   route the query to the sticky tier first, matching only the sticky worker.
-2. IF the sticky worker does not take the query within the sticky schedule-to-start window, THEN THE
-   broker SHALL fall back to delivering the query on the normal (live) tier to any matching worker,
-   mirroring `queryworkflow/api.go:377-410 @ v1.31.0`.
+1. WHERE a run has a live sticky affinity (it names a sticky worker that has polled recently, however
+   old the affinity is), THE broker SHALL route the query to the sticky tier first, matching only the
+   sticky worker.
+2. IF the sticky worker does not answer within the sticky schedule-to-start window or the home cannot take the call, THEN THE owner SHALL withdraw the offer and use the remaining time for a separate normal offer (`service/history/api/queryworkflow/api.go:350-410 @ v1.32.0`).
 3. WHERE a run has no live sticky affinity, THE query SHALL be delivered on the normal tier directly.
 4. THE fallback SHALL NOT duplicate the query (at most one worker answers a given query task id).
+
+5. WHEN the routing listing changes or expires, THE runtime SHALL read the listing while the offer stands. IF the selected worker version or sticky eligibility changes, THEN THE runtime SHALL withdraw the unclaimed offer and choose the worker origin again from the same run directive. OTHERWISE THE query SHALL keep its ID and position. IF the read fails, THEN THE runtime SHALL wait one second and try again within the same deadline.
+6. WHEN a worker takes the query concurrently, THE broker SHALL let only the winner remove the offer. WHEN the run is pinned, THE broker SHALL keep its pin.
 
 ### Requirement 3: Query-task representation on the poll response
 
@@ -143,8 +147,7 @@ change is contained and consistent.
 
 1. THE direct query path SHALL register the caller's `response_tx` in `PendingQueryStore` keyed by the
    query task token (using `LEGACY_QUERY_ID`).
-2. THE existing `respond_query_task_completed` handler SHALL resolve the caller without modification
-   beyond what Requirement 3 requires.
+2. WHEN a reply reaches another node, THE service SHALL route it once to the actual poll queue's home and resolve the caller by the original token.
 3. THE change SHALL NOT regress the consistent-query path (`workflow_task_decorations` /
    `RespondWorkflowTaskCompleted.query_results`).
 
@@ -156,11 +159,17 @@ behaviour is understandable without reverse-engineering ad-hoc maps.
 #### Acceptance Criteria
 
 1. THE broker SHALL expose explicit sticky / live / backlog tiers (naming the current
-   `sticky_ready` / `general_ready` and the expired-sticky promotion path), with the query tier
-   integrated into the same poll/match path rather than a separate channel.
-2. THE promotion rules SHALL be documented inline: a sticky task whose affinity expires (or has no
-   preferred worker) is promoted to the live tier; a query follows the same sticky-first / live
-   fallback as Requirement 2.
+   `sticky_ready` / `general_ready`), with the query tier integrated into the same poll/match path
+   rather than a separate channel.
+2. THE rules for the choice of the queue SHALL be documented inline. THE queue SHALL be chosen each
+   time a workflow task is offered. WHILE the preferred worker is waiting in a poll of the sticky
+   queue, or has polled it within the last ten seconds, the task SHALL go to the sticky tier. IF the
+   task has no preferred worker, or that worker is unavailable or has shut down, or the run's routing
+   now selects another worker version, THEN the task SHALL go to the live tier of the normal queue. A
+   schedule-to-start deadline that passes SHALL NOT move the task to the live tier. It SHALL time the
+   task out in the run, which clears the affinity and schedules a new task on the normal queue. A
+   fallback to the normal queue SHALL NOT extend the deadline. A query follows the same sticky-first /
+   live fallback as Requirement 2.
 3. THE refactor SHALL preserve existing workflow-task delivery semantics: no change to which worker
    may take a sticky vs live workflow task, and no double-delivery.
 
@@ -193,5 +202,6 @@ and tier behaviour cannot silently regress.
 2. A test SHALL assert sticky-first routing and normal-queue fallback after the sticky window, with
    at-most-once delivery.
 3. A test SHALL assert the consistent-query (buffered) path still works (no regression).
-4. Property tests SHALL cover at-most-once query answer and tier promotion (sticky-expiry → live).
+4. Property tests SHALL cover at-most-once query answer and the choice between the sticky and the
+   normal queue from the worker's availability.
 5. Tests SHALL NOT require Docker, AWS, live DSQL, network access, or the OpenAI API.

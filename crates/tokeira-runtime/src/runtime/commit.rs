@@ -28,6 +28,39 @@ use tokeira_observability::{
 };
 use tokeira_types::WorkflowId;
 
+/// A deletion can repeat admission without the caller that holds the runtime.
+/// It must still observe the same drain and ownership checks as any submission.
+pub(super) fn check_admission(
+    shard_owner: &RwLock<ShardOwner>,
+    drain: &RuntimeDrain,
+    shard_id: ShardId,
+    command: &Command,
+) -> Result<()> {
+    // Drain check precedes the active check on purpose: a draining shard is
+    // still Active, so without this an external request would slip through
+    // and reopen work the drain is trying to quiesce.
+    if drain.is_draining() && is_externally_routed_command(command) {
+        let current_epoch = shard_owner
+            .read()
+            .expect("shard_owner lock poisoned")
+            .epoch_of(shard_id)
+            .unwrap_or(ShardEpoch::ZERO);
+        runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::SubmitDrain);
+        mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+        return Err(NotShardOwner::local(shard_id, current_epoch).into());
+    }
+    {
+        let owner = shard_owner.read().expect("shard_owner lock poisoned");
+        if !owner.is_active(shard_id) {
+            let current_epoch = owner.epoch_of(shard_id).unwrap_or(ShardEpoch::ZERO);
+            runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::SubmitInactive);
+            mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
+            return Err(NotShardOwner::local(shard_id, current_epoch).into());
+        }
+    }
+    Ok(())
+}
+
 impl<R> TokeiraRuntime<R>
 where
     R: RunRepository + 'static,
@@ -192,31 +225,7 @@ where
         Box::pin(async move {
             self.ready().await?;
             let shard_id = self.command_home(run_key, &command).await?;
-            // Drain check precedes the active check on purpose: a draining shard is
-            // still Active, so without this an external request would slip through
-            // and reopen work the drain is trying to quiesce.
-            if self.runtime_drain.is_draining() && is_externally_routed_command(&command) {
-                let current_epoch = self
-                    .shard_owner
-                    .read()
-                    .expect("shard_owner lock poisoned")
-                    .epoch_of(shard_id)
-                    .unwrap_or(ShardEpoch::ZERO);
-                runtime_metrics::record_not_shard_owner(NotShardOwnerOperationLabel::SubmitDrain);
-                mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
-                return Err(NotShardOwner::local(shard_id, current_epoch).into());
-            }
-            {
-                let owner = self.shard_owner.read().expect("shard_owner lock poisoned");
-                if !owner.is_active(shard_id) {
-                    let current_epoch = owner.epoch_of(shard_id).unwrap_or(ShardEpoch::ZERO);
-                    runtime_metrics::record_not_shard_owner(
-                        NotShardOwnerOperationLabel::SubmitInactive,
-                    );
-                    mark_error_biased_sample(ErrorBiasedSamplingReason::NotShardOwner);
-                    return Err(NotShardOwner::local(shard_id, current_epoch).into());
-                }
-            }
+            check_admission(&self.shard_owner, &self.runtime_drain, shard_id, &command)?;
             let reservation = match reservation {
                 Some(reservation) => reservation,
                 None => self.pick_lane(run_key).reserve(run_key)?,
@@ -524,8 +533,8 @@ where
     }
 
     async fn command_home(&self, run_key: RunKey, command: &Command) -> Result<ShardId> {
-        // New executions have no stored identity. Every other command shares
-        // the lane's ordinary loaded state instead of reading a second copy.
+        // New executions have no stored identity. Every other command takes it
+        // from the lane's cache or, on a cold one, as `shard_id_for` says.
         match command {
             Command::Start(start) => {
                 Ok(self.home_for_identity(start.namespace_id, &start.workflow_id))
@@ -540,12 +549,53 @@ where
         }
     }
 
-    /// Resolve identity through the lane's cache so routing shares its cold load.
+    /// The run's home, from the lane's cache or by the cold load that the command
+    /// after it shares. In a fleet, a run that another node holds is refused
+    /// before that load.
     pub(super) async fn shard_id_for(&self, run_key: RunKey) -> Result<ShardId> {
+        self.refuse_run_elsewhere(run_key).await?;
         let (namespace, workflow) = self
             .pick_lane(run_key)
             .execution_identity(run_key, self.repo.as_ref())
             .await?;
         Ok(self.home_for_identity(namespace, &workflow))
+    }
+
+    /// Refuse a run whose home this node doesn't hold, before anything loads
+    /// the run.
+    ///
+    /// While shards move between releases, a newer one may have written the run
+    /// in a form that this node can't decode. Its owner can, so the caller must
+    /// hear that the shard is elsewhere, not that the run is broken. The cost is
+    /// one primary-key read when the lane doesn't have the run cached, and
+    /// nothing in a process that holds every home.
+    ///
+    /// A pass proves nothing, since the shard can move straight after it: the
+    /// lane's admission and the storage fence stay the authority for a write.
+    pub(super) async fn refuse_run_elsewhere(&self, run_key: RunKey) -> Result<()> {
+        if !self
+            .shard_owner
+            .read()
+            .expect("shard_owner lock poisoned")
+            .shares_homes()
+        {
+            return Ok(());
+        }
+        let identity = match self.pick_lane(run_key).cached_identity(run_key) {
+            Some(identity) => Some(identity),
+            None => {
+                tokeira_storage::read_probe::scope(
+                    "execution-owner/admission-cache",
+                    self.repo.load_run_identity(run_key),
+                )
+                .await?
+            }
+        };
+        // An unknown run has no home. The caller's own load reports it missing.
+        let Some((namespace, workflow)) = identity else {
+            return Ok(());
+        };
+        self.epoch_for_completion_home(self.home_for_identity(namespace, &workflow))
+            .map(drop)
     }
 }

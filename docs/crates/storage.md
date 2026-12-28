@@ -38,30 +38,40 @@ persistence.
 
 ## Invariants
 
-- Workflow commits are fenced by the expected transition sequence and shard
-  ownership epoch.
+- All DSQL statements share one connection pool. When statements wait,
+  the [connection director](../architecture/060-connection-management.md)
+  chooses whose turn comes next.
+- Each workflow commit checks the expected transition sequence. A node of a
+  fleet also checks the owner of the shard and its epoch, a number that
+  grows each time the shard changes hands. A process running alone holds
+  an exclusive claim on the store instead.
 - History, state, deduplication, audit, and the versioned projection record for a
   transition commit atomically.
-- Workflow-state and history-batch blobs carry a versioned envelope; a blob of any
-  other version fails to decode with `BlobFormatError` instead of being
-  reinterpreted under the current layout. The state is also read under the version
-  before the current one, which has the same layout.
+- A run's state and each history batch begin with an envelope, a prefix
+  that names the version of the layout. No value is read under another
+  layout than its own. Readers accept the supported older versions. A
+  newer, unknown version raises `UnknownStoredForm`, because a node of a
+  newer release can read it. A value without an envelope is damaged, or
+  older than the envelopes, and raises `BlobFormatError`.
+- Every event stays readable by Tokeira 0.9.1. Extra details follow the
+  last event of the batch, even after the upgrade finishes.
 - An activity's input and header live only in its ActivityTaskScheduled event. The
   state keeps their positions as retired fields, written empty, and drops what an
   earlier release wrote there; dispatch rows write `input_data` empty and no read
   selects it; backlog entries keep the input's position, written empty.
   `read_history_event` reads one event with one lookup, which on DSQL returns only
   the batch that holds it.
-- Data kept outside `WorkflowState`'s positional layout, such as each activity's
-  last heartbeat time, travels in a state extension written after the state:
-  a magic, then tagged sections. A state with nothing to carry writes no
-  extension, so its blob is byte-identical to one written before the extension
-  existed. A release that knows the envelope version decodes the state and ignores
-  the extension; this reader rejects a malformed extension with
-  `StateExtensionError` and ignores sections it does not know. A section may carry
-  only data whose absence is safe; anything else, and any change to the
-  positional layout, needs a new envelope version. In-memory snapshots carry each
-  run's extension after their document.
+- New state travels in an extension: optional tagged sections after the
+  fields that 0.9.1 reads in order. A run with nothing to put there has no
+  extension. 0.9.1 skips the extension and must still derive the same
+  workflow and activity dispatch rows. It can't write the run once the
+  shard has moved. Any release that can still write a run must be able to
+  lose a section that it doesn't know. A malformed extension raises
+  `StateExtensionError`. Snapshots of the in-memory store carry each run's
+  extension too.
+- Namespaces, standalone activities and worker deployments can be
+  rewritten by any node. Their writers share the store's decision on
+  [which forms they can use](../architecture/050-dsql-storage.md#shared-forms).
 - Each commit accounts the run's persisted history size in the same transaction
   as the batch it appends (`RunHistoryStats`); readers consult that statistic and
   never re-read history to derive it.
@@ -79,25 +89,25 @@ persistence.
 
 ## The current-execution pointer, and moving onto it
 
-`chasm_current_execution` holds one row per live execution, primary-keyed by
-namespace, archetype and business id, with an async index for scanning Running
+`chasm_current_execution` holds one row for the latest run of each business id,
+primary-keyed by namespace, archetype and business id, with an async index for scanning Running
 pointers in that order. `scan_current_executions` pages over it, which is how the
 runtime rebuilds pending effects and armed timers after a restart.
 
-It replaces the archetype-blind `chasm_current_run`, and the move is designed to
-be invisible:
+A run can lose its business id to a newer one while it still has effects pending, such
+as a completion callback. The start that takes the id then writes a second row for the
+older run, in the same transaction. That row stands under a namespace id that no
+namespace has, so no lookup by business id meets it. The scan lists it with the run's own
+key, and the runtime removes it with `forget_replaced_execution` once the run is closed
+or gone. A deletion of the run removes it too.
 
-- `backfill_current_executions` copies legacy rows under an archetype id, bounded
-  per transaction and idempotent, and is repeated until it copies nothing. It runs
-  at engine start for the activity archetype.
-- Until the backfill completes, `current_run` reads the new table first and falls
-  back to the old one — and only when the legacy run's root node actually carries
-  the requested archetype id, so the fallback cannot answer for another archetype.
-- On completion a marker row in `chasm_backfill_marker` retires the fallback. The
-  in-memory repository mirrors the same pointer and marker checks.
+`namespace_executions` lists what a namespace holds, page by page, from the root nodes.
+The deletion of a namespace deletes what it finds there.
 
-`chasm_current_run` itself is left in place; dropping it is a later migration, so
-a rollback still has its rows.
+A bare business id resolves only through `chasm_current_execution`. A served
+store needs the completion row in `chasm_backfill_marker` before startup.
+If it is missing, start Tokeira 0.9.1 to finish the conversion first.
+The old `chasm_current_run` table stays in the schema for earlier releases.
 
 ## It does not own
 

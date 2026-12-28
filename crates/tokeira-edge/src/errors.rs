@@ -9,8 +9,23 @@
 use http::StatusCode;
 use thiserror::Error;
 use tokeira_build_info::TEMPORAL_SERVER_COMPAT;
-use tokeira_storage::NamespaceState;
+use tokeira_storage::{
+    ConflictsExhausted, NamespaceState,
+    codec::{UnknownStoredForm, is_undecodable},
+};
 use tokeira_types::{BundleId, IncarnationId, ShardEpoch};
+
+/// The public answer to a call that needs a record in a form this node doesn't
+/// know. It names neither the record nor the node.
+const UNREADABLE_STORED_DATA: &str = "stored data is not readable by this node, please retry";
+
+/// The public answer to a call that met a conflict in all of its tries. It
+/// changed nothing, and v1.32.0 answers a failed write condition with
+/// UNAVAILABLE as well (`service/history/handler.go:2291-2294 @ v1.32.0`).
+///
+/// The text says no more than what holds for every cause: another write to the
+/// same data, or a change of the schema, after which DSQL refuses a read too.
+pub(crate) const CONFLICTS_EXHAUSTED: &str = "other changes to the store came first, please retry";
 
 /// The states every call accepts unless v1.31.0 names the call
 /// (`common/rpc/interceptor/namespace_validator.go:53-56 @ v1.31.0`).
@@ -288,6 +303,8 @@ pub enum EdgeError {
     #[error("too many concurrent long polls")]
     TooManyLongPolls,
 
+    /// Another node holds the run's shard. The public answer is that of
+    /// [`EdgeError::NotShardOwner`]; `target` is for this process alone.
     #[error("request routed to remote target `{target}` but forwarding is not wired yet")]
     RemoteRouteUnsupported { target: String },
 
@@ -295,13 +312,18 @@ pub enum EdgeError {
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
 
-    /// The database didn't answer, so whether the call took effect isn't known. UNAVAILABLE,
-    /// as the stores of v1.32.0 turn a failed database call into that status
+    /// The database didn't answer, so whether the call took effect isn't known, or this node
+    /// has closed its connection to it. UNAVAILABLE, as the stores of v1.32.0 turn a failed
+    /// database call into that status
     /// (`common/persistence/sql/common.go:52-80, 128-137 @ v1.32.0`). A variant of its own
     /// lets a batch wait for the database as it waits for a workflow's owner.
     #[error("{0}")]
     StoreUnavailable(String),
 
+    /// The runtime doesn't hold the run's shard, or lost it before the write.
+    /// Clients see UNAVAILABLE with v1.32.0's text for it
+    /// (common/rpc/interceptor/frontend_service_error.go:39-44 @ v1.32.0); this
+    /// message and the fields are for the log and for routing metadata.
     #[error(
         "not shard owner for bundle {bundle_id:?}: current_epoch={current_epoch:?}, current_owner={current_owner_node_id:?}"
     )]
@@ -321,6 +343,15 @@ pub enum EdgeError {
 pub type EdgeResult<T> = Result<T, EdgeError>;
 
 impl EdgeError {
+    /// History deserialization failures become DATA_LOSS inside the service.
+    /// Only the log may identify the run, even when the request named another.
+    /// See common/rpc/interceptor/service_error_interceptor.go:47-52 and
+    /// common/rpc/interceptor/frontend_service_error.go:43-44 @ v1.32.0.
+    pub(crate) fn history_data_loss(error: &impl std::fmt::Debug) -> Self {
+        tracing::error!(?error, "cannot decode stored history or execution state");
+        Self::ServiceUnavailable("internal history service error".to_owned())
+    }
+
     /// The error for a failed database read.
     ///
     /// An unclassified failure or an outage becomes UNAVAILABLE, which the caller can
@@ -380,8 +411,8 @@ impl EdgeError {
             | EdgeError::ServerVersionNotSupported { .. } => StatusCode::PRECONDITION_FAILED,
             EdgeError::NamespaceAlreadyExists(_) => StatusCode::CONFLICT,
             EdgeError::TooManyLongPolls => StatusCode::TOO_MANY_REQUESTS,
-            EdgeError::RemoteRouteUnsupported { .. } => StatusCode::BAD_GATEWAY,
-            EdgeError::ServiceUnavailable(_)
+            EdgeError::RemoteRouteUnsupported { .. }
+            | EdgeError::ServiceUnavailable(_)
             | EdgeError::StoreUnavailable(_)
             | EdgeError::NotShardOwner { .. } => StatusCode::SERVICE_UNAVAILABLE,
             EdgeError::FailedPrecondition(_) => StatusCode::PRECONDITION_FAILED,
@@ -446,6 +477,28 @@ impl EdgeError {
     }
 }
 
+impl From<tokeira_storage::UpgradeNotFinished> for EdgeError {
+    /// A change that nodes of the release before couldn't read. Clients retry
+    /// UNAVAILABLE, and the call succeeds once the upgrade is finished.
+    fn from(refused: tokeira_storage::UpgradeNotFinished) -> Self {
+        Self::ServiceUnavailable(refused.to_string())
+    }
+}
+
+impl From<tokeira_runtime::nexus::NexusEndpointLookupError> for EdgeError {
+    /// Nobody knows whether the endpoint exists, so the caller has to try again.
+    fn from(failed: tokeira_runtime::nexus::NexusEndpointLookupError) -> Self {
+        if failed
+            .cause()
+            .is::<tokeira_storage::PersistenceCapacityExhausted>()
+        {
+            return Self::PersistenceLimitExceeded;
+        }
+        tracing::warn!(error = ?failed.cause(), "a Nexus endpoint lookup got no answer");
+        Self::ServiceUnavailable(failed.to_string())
+    }
+}
+
 impl From<anyhow::Error> for EdgeError {
     fn from(value: anyhow::Error) -> Self {
         // Batch dispatch also lists workflows. Unwrap here so typed causes
@@ -466,6 +519,38 @@ impl From<anyhow::Error> for EdgeError {
             }
             Err(value) => value,
         };
+        // The refusal stands next to the write, below whatever context the
+        // layers above add. Its own text is what the caller gets.
+        if let Some(refused) = value
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<tokeira_storage::UpgradeNotFinished>())
+        {
+            return Self::from(*refused);
+        }
+        // Nodes of two releases share the store while a fleet is upgraded. This
+        // one can't read what a newer one wrote, but the caller's next attempt
+        // can reach a node that does. Which record it was stays in the log.
+        if UnknownStoredForm::in_chain(&value).is_some() {
+            tracing::warn!(error = ?value, "stored data has a form this release does not read");
+            return Self::ServiceUnavailable(UNREADABLE_STORED_DATA.to_owned());
+        }
+        // Namespace metadata is decoded in the frontend. Its outer interceptor
+        // converts the failure after the history error mask has run
+        // (service/frontend/namespace_handler.go:330-337, service/frontend/fx.go:285-291
+        // and common/rpc/interceptor/service_error_interceptor.go:47-52 @ v1.32.0).
+        // Any other call that has to read a damaged namespace gets the same answer, such
+        // as a start or a poll that finds it in no cache. v1.32.0 says NOT_FOUND there
+        // for every failed read, with a note that it should return the actual error
+        // (common/namespace/nsregistry/registry.go:848-862 @ v1.32.0).
+        if let Some(error) = value.downcast_ref::<tokeira_storage::NamespaceDecodeError>() {
+            tracing::error!(?value, "cannot decode stored namespace");
+            return Self::ForwardedStatus(Box::new(tonic::Status::data_loss(error.to_string())));
+        }
+        // A valid envelope with a truncated body can fail directly in
+        // postcard. Deployment failures have their own RegistryError path.
+        if is_undecodable(&value) {
+            return Self::history_data_loss(&value);
+        }
         if let Some(error) = value.downcast_ref::<tokeira_storage::NamespaceWriteError>() {
             return match error {
                 tokeira_storage::NamespaceWriteError::NameExists(name) => {
@@ -479,6 +564,11 @@ impl From<anyhow::Error> for EdgeError {
         }
         if value.is::<tokeira_storage::PersistenceCapacityExhausted>() {
             return Self::PersistenceLimitExceeded;
+        }
+        if let Some(closed) = value.downcast_ref::<tokeira_storage::StorageClosed>() {
+            // A node that stops may still hold a workflow's shard for a moment. A batch
+            // that asks it then waits for the next owner.
+            return Self::StoreUnavailable(closed.to_string());
         }
         if let Some(refused) = value.downcast_ref::<tokeira_runtime::NewRunRefused>() {
             return Self::BadRequest(refused.message.clone());
@@ -765,6 +855,9 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::BadRequest(invalid.to_string());
         }
+        if value.is::<tokeira_runtime::NoRecentQueryPoller>() {
+            return Self::FailedPrecondition(value.to_string());
+        }
         // A query that outlived its deadline surfaces v1.31.0's frontend
         // rewrite (workflow_handler.go:3178-3180).
         if value
@@ -890,6 +983,12 @@ impl From<anyhow::Error> for EdgeError {
                 {
                     return Self::ServiceUnavailable(failed.to_string());
                 }
+                // Consulted this late for the same reason. What gave up, and on
+                // which run, stays in the log.
+                if ConflictsExhausted::in_chain(&value) {
+                    tracing::warn!(error = ?value, "a call met a conflict in all of its tries");
+                    return Self::ServiceUnavailable(CONFLICTS_EXHAUSTED.to_owned());
+                }
                 let message = value.to_string();
                 if tokeira_storage::is_store_outage(&value) {
                     Self::StoreUnavailable(message)
@@ -924,6 +1023,90 @@ mod tests {
                 status.message(),
                 format!("something went wrong, please retry ({hash})")
             );
+        }
+    }
+
+    /// The layers between the refusal and the caller may add context.
+    #[test]
+    fn a_change_that_waits_for_an_upgrade_is_unavailable() {
+        let refused = tokeira_storage::UpgradeNotFinished;
+        for error in [
+            EdgeError::from(refused),
+            EdgeError::from(anyhow::Error::new(refused)),
+            EdgeError::from(
+                anyhow::Error::new(refused)
+                    .context("encode the namespace")
+                    .context("replace the namespace"),
+            ),
+            EdgeError::from(anyhow::Error::new(tokeira_runtime::RegistryError::from(
+                refused,
+            ))),
+        ] {
+            let status = tonic::Status::from(error);
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(
+                status.message(),
+                "the upgrade isn't finished, please retry later"
+            );
+        }
+    }
+
+    /// An SDK sends an UNAVAILABLE call again and takes INTERNAL as final.
+    #[test]
+    fn a_write_that_lost_every_try_is_unavailable() {
+        let exhausted = ConflictsExhausted { write: "lane" };
+        for error in [
+            anyhow::Error::new(exhausted),
+            anyhow::Error::new(exhausted).context("delete run-7: expected seq 4, found 5"),
+        ] {
+            let status = tonic::Status::from(EdgeError::from(error));
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(status.message(), CONFLICTS_EXHAUSTED);
+        }
+    }
+
+    #[test]
+    fn a_damaged_namespace_is_data_loss_at_the_frontend() {
+        for bytes in [&[][..], &[0], &[1], &[2]] {
+            let error = tokeira_storage::decode_namespace_document(bytes).unwrap_err();
+            let status = tonic::Status::from(EdgeError::from(error.context("load namespace ns-7")));
+            assert_eq!(status.code(), tonic::Code::DataLoss);
+            assert!(!status.message().contains("ns-7"));
+        }
+        let future = tokeira_storage::decode_namespace_document(&[3]).unwrap_err();
+        let status = tonic::Status::from(EdgeError::from(future));
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), UNREADABLE_STORED_DATA);
+    }
+
+    #[test]
+    fn a_damaged_deployment_keeps_its_masked_internal_answer() {
+        let error = tokeira_runtime::RegistryError::Internal("private record bytes".into());
+        let status = tonic::Status::from(EdgeError::from(anyhow::Error::new(error)));
+        assert_eq!(status.code(), tonic::Code::Internal);
+        assert!(!status.message().contains("private record bytes"));
+    }
+
+    #[test]
+    fn a_damaged_split_value_fails_the_call_without_naming_the_run() {
+        let run = uuid::Uuid::new_v4().to_string();
+        let damaged = tokeira_storage::value_parts::join(
+            || format!("workflow_hot.state_data of run {run}"),
+            vec![1],
+            Some(2),
+            Vec::new(),
+        )
+        .expect_err("a part is missing");
+        assert!(damaged.to_string().contains(&run), "the log names the run");
+        for error in [
+            anyhow::Error::new(damaged.clone()),
+            anyhow::Error::new(damaged).context(format!("loading run {run}")),
+        ] {
+            let status = tonic::Status::from(EdgeError::from(error));
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(status.message(), "internal history service error");
+            assert!(!status.message().contains(&run), "{status:?}");
+            assert!(!status.message().contains("workflow_hot"), "{status:?}");
         }
     }
 

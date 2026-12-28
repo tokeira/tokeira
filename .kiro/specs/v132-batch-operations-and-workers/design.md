@@ -286,6 +286,11 @@ retryable (it is neither the pinned-version text nor a non-retryable application
 as one failure. The client retry above does not apply: `INVALID_ARGUMENT` is not a load
 refusal.
 
+**Batches while a store in use is upgraded.** A node of release 0.9.1 never reads a batch
+of this release. Asked to describe or stop one, it answers that the job doesn't exist. It
+leaves the batch out of its list. It accepts a start with the same job ID as a new batch
+and runs it (`crates/tokeira-runtime/src/batch.rs:243-263 @ v0.9.1`).
+
 ### Durable batches (Requirement 17)
 
 #### The record
@@ -377,7 +382,17 @@ other.
   batch is therefore found within about 31 seconds of its node's last renewal, hardly
   later than the workflows of that node, and goes on once those found before it are taken
   over. A node that shuts down releases its leases, and nothing tells the others: its
-  batches go on when another node looks, within about a second. A batch that a node fails
+  batches go on when another node looks, within about a second. A `tokeirad` begins no
+  further attempt from the start of its shutdown. It has at most five seconds for the
+  attempts under way and the releases, in the time that its open calls get to end. A
+  shutdown without open calls can take those five seconds as well, if an attempt is slow or
+  the store doesn't answer. A `tokeirad` without a controller gives back its claim on the
+  store only after that (`crates/tokeira-engine/src/server_stop.rs`), and the next process
+  goes on with the batches once it has tried each of its shards. An embedded engine goes on
+  with its batches until its open calls have ended or were dropped, and has what is left of
+  the 30 seconds of its shutdown for the rest (`Engine::shutdown`,
+  `crates/tokeira-engine/src/lib.rs`). A release that doesn't reach the store in time leaves
+  the lease to lapse, up to 30 seconds after its last renewal. A batch that a node fails
   to take over is tried again with the next look. Only if the node can't read its request
   do the waits grow, each twice as long as the last, up to a minute, because a request may
   be large and is loaded for every try. A claim that fails is asked for once more at once.
@@ -417,7 +432,8 @@ retried. When it is another node, the target is sent there
   receiving node trusts it with that, as it trusts any node that holds the cluster's peer
   key.
 - **Bounds.** The call ends with its attempt's deadline. A node applies up to 64 such
-  targets at a time; others wait for their turn within their deadline. It keeps the
+  targets at a time. Others wait for their turn within their deadline. A deletion
+  that continues after a timeout keeps its place until the work ends. The node keeps the
   requests of the 16 batches it read last, so that a large request isn't read for every
   target.
 - **Answers.** A refusal arrives with its status and message, and is classified as if it
@@ -510,7 +526,8 @@ which no client starts anything, and no limit is set there.
   namespace has as many records as it had batches within its retention.
 - **Memory.** A batch holds its request and one page of targets, however many it has.
 - **A node's start** waits for nothing here. Both of its first looks run in the
-  background.
+  background. In a process that runs alone they begin once it has tried each of its
+  shards, because the targets need them.
 - **A takeover** doesn't wait for finished batches or for those that go on, however many
   there are. A look needs a few store calls for each batch that it takes over.
 - **Waiting.** A batch that waits for its pace, a retry, its lease, visibility or a node's
@@ -544,25 +561,26 @@ the worker targets and confirms local ownership. The marker can suppress
 polling or shutdown effects. It grants no heartbeat permission. Only a
 failed insertion counts as a store error.
 
-**Nexus during rolling upgrades.** A remote observation always travels as
-`RecordWorkerHeartbeat`. An owner that ignores the marker can accept a
-heartbeat safely. If it received a poll instead, it could match a task
-to the background sender and the worker would never receive that task.
-The remote owner therefore authorizes `RecordWorkerHeartbeat` until the
-release floor in `.kiro/specs/online-upgrades/` guarantees that every
-node recognizes an observation under `PollNexusTaskQueue`. At that point
-the owner authorizes the outer poll action.
+**Nexus observations.** A remote observation always travels as
+`RecordWorkerHeartbeat`, and the remote owner authorizes that method.
+While a store in use is upgraded (`.kiro/specs/online-upgrades/`), the
+owner can be a node of release 0.9.1. That node ignores the marker. It
+records a heartbeat safely, but if it received a poll instead, it could
+match a task to the background sender and the worker would never receive
+that task. The method stays the same after the upgrade, so no node has
+to know which release the owner runs.
 
-Until then, whether Tokeira records a Nexus observation can depend on
+Whether Tokeira records a Nexus observation can therefore depend on
 which node owns the registry. For example, suppose a custom authorizer
 allows `PollNexusTaskQueue` but denies `RecordWorkerHeartbeat`. Tokeira
 records the observation when the entry node owns the registry and drops
 it when the owner is remote. The poll continues in both cases.
 
-**Shutdown during rolling upgrades.** A remote shutdown heartbeat keeps
+**Shutdown heartbeats.** A remote shutdown heartbeat keeps
 the `ShutdownWorker` method. The entry node checks the live poll session
 for a scoped worker. An owner that recognizes the marker only records
-the heartbeat. An older owner denies a scoped shutdown without a matching
+the heartbeat. A node of release 0.9.1 doesn't recognize it. As owner
+it denies a scoped shutdown without a matching
 local session. When admitted, it records the heartbeat, unloads the
 named sticky queue for that identity and cancels that worker's polls on
 the named queue. These are the requested shutdown effects, and none can

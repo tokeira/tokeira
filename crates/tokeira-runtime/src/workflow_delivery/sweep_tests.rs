@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     activity_discovery::{ActivityDiscovery, ActivityDiscoveryRegistry, ActivitySource},
     broker::{InMemoryActivityBroker, WorkflowPollResult},
-    discovery::{DiscoveryRegistry, WorkflowSource, run_discovery},
+    discovery::{DiscoveryRegistry, WorkflowSource, run_discovery, tests::Reported},
     runtime::repair_tests::{Point, Repo, StickyPageGate},
     workflow_delivery::tests::{clock, home, node, queue, recent, runtime, stored},
 };
@@ -22,6 +22,7 @@ use tokeira_storage::{InMemoryStore, WriteFence};
 use tokeira_types::{ShardEpoch, StickyAffinity, WorkerIdentity};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+use tracing_subscriber::layer::SubscriberExt as _;
 
 fn counter(recorder: &DebuggingRecorder, name: &str, reason: Option<&str>) -> u64 {
     recorder
@@ -495,7 +496,7 @@ proptest! {
                 prop_assert!(read_page(&delivery, &acquisition, None).await.is_err()); }
             let mut filler = offers[0].hint.task.clone(); filler.queue = queue(0); filler.sticky_preferred = None; filler.normal_queue = None;
             for key in 1000..1256 { filler.run_key = RunKey(uuid::Uuid::from_u128(key));
-                prop_assert_eq!(delivery.broker.admit_workflow_offer(filler.clone(), OfferSource::Local, None, None, false).await, OfferAdmission::Admitted); }
+                prop_assert_eq!(delivery.broker.admit_workflow_offer(filler.clone(), OfferSource::Discovered, None, None, false).await, OfferAdmission::Admitted); }
             prop_assert_eq!(read_page(&delivery, &acquisition, None).await.unwrap(), None);
             for offer in &offers { prop_assert!(delivery.broker.try_claim_workflow_task(&queue(0), offer.hint.task.run_key).await.is_none()); }
             tokio::time::advance(Duration::from_secs(5)).await;
@@ -636,6 +637,77 @@ proptest! {
             Ok(())
         })?;
     }
+}
+
+#[test]
+fn an_unreadable_run_is_passed_over_and_counted() {
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        runtime().block_on(async {
+            let repo = Arc::new(InMemoryStore::default());
+            let clock = clock();
+            let unreadable = seed(&repo, 1, clock.as_ref(), sender::TOTAL).await;
+            let damaged = seed(&repo, 2, clock.as_ref(), sender::TOTAL).await;
+            let behind = seed(&repo, 3, clock.as_ref(), sender::TOTAL).await;
+            repo.replace_state_blob(damaged.hint.task.run_key, Vec::new())
+                .await;
+            repo.replace_state_blob(
+                unreadable.hint.task.run_key,
+                crate::discovery::tests::unreadable_state(),
+            )
+            .await;
+            let delivery = node(repo, &(0..8).map(ShardId).collect::<Vec<_>>(), clock);
+            let acquisition = delivery.acquisition(ShardId(0)).unwrap();
+            assert_eq!(
+                read_page(&delivery, &acquisition, None).await.unwrap(),
+                None
+            );
+            for (offer, recovered) in [(unreadable, false), (damaged, false), (behind, true)] {
+                let claimed = delivery
+                    .broker
+                    .try_claim_workflow_task(&queue(0), offer.hint.task.run_key)
+                    .await;
+                assert_eq!(claimed.is_some(), recovered);
+            }
+            stop(&delivery).await;
+        });
+    });
+    assert_eq!(
+        counter(
+            &recorder,
+            crate::metrics::WORKFLOW_OFFER_SWEEP_SKIPPED_TOTAL,
+            Some("unreadable")
+        ),
+        2
+    );
+}
+
+/// Each pass over the home meets the runs again.
+#[tokio::test(start_paused = true)]
+async fn an_unreadable_run_is_logged_once_by_all_passes() {
+    let reported = Reported::default();
+    let _logging =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(reported.clone()));
+    let repo = Arc::new(InMemoryStore::default());
+    let clock = clock();
+    let mut runs = Vec::new();
+    for (key, bytes) in [
+        (1, Vec::new()),
+        (2, crate::discovery::tests::unreadable_state()),
+    ] {
+        let offer = seed(&repo, key, clock.as_ref(), sender::TOTAL).await;
+        let run = offer.hint.task.run_key;
+        repo.replace_state_blob(run, bytes).await;
+        runs.push(format!("{run:?}"));
+    }
+    let delivery = node(repo, &(0..8).map(ShardId).collect::<Vec<_>>(), clock);
+    let acquisition = delivery.acquisition(ShardId(0)).unwrap();
+    for _ in 0..3 {
+        let end = read_page(&delivery, &acquisition, None).await.unwrap();
+        assert_eq!(end, None);
+    }
+    assert_eq!(*reported.0.lock().unwrap(), runs);
+    stop(&delivery).await;
 }
 
 #[cfg(feature = "test-support")]

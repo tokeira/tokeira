@@ -20,6 +20,7 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 | `activity-executions` — Activity execution management | implemented | in-surface | general-availability | enabled | enabled | toml: `policy.compatibility.enable_standalone_activities = true` | namespace / startup-static |
 | `activity-management` — Workflow-scoped activity management | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `activity-task-lifecycle` — Activity task lifecycle | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
+| `archived-visibility` — Archived visibility | implemented | in-surface | general-availability | disabled | disabled | unavailable | cluster / immutable |
 | `authorization` — Authentication, authorization, and principal attribution | implemented | in-surface | general-availability | disabled | disabled | toml: `policy.authorization` | cluster / startup-static |
 | `aws-iam-bearer-authorization` — AWS IAM bearer authorization | implemented | not-applicable | not-applicable | not-applicable | disabled | toml: `policy.authorization.aws_iam` | cluster / startup-static |
 | `batch-operations` — Batch operations | experimental | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
@@ -88,6 +89,14 @@ Activity polling, heartbeats, and terminal responses exist, but strict Temporal 
 - Prerequisites: none
 - Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
 
+### Archived visibility (`archived-visibility`)
+
+The default refusal only. After namespace validation ListArchivedWorkflowExecutions returns INVALID_ARGUMENT with ‘Cluster is not configured for visibility archival.’, as Temporal v1.32.0 does on a cluster without visibility archival. A page size over 10000 is refused first, with ‘PageSize is larger than allowed 10000.’.
+
+- Guidance: Visibility archival is not available. There is no setting to enable it.
+- Prerequisites: none
+- Evidence: test `crates/tokeira-edge/src/grpc/workflow_service/tests/visibility.rs::archived_listing_is_refused_without_reading_the_store`; manual-review `service/frontend/workflow_handler.go:2768-2784 @ v1.32.0`; manual-review `common/archiver/archival_metadata.go:155-163,188-192 @ v1.32.0`
+
 ### Authentication, authorization, and principal attribution (`authorization`)
 
 Presence-enabled JWT authentication, authorization, namespace/task-queue access classification, and durable principal attribution match the configured v1.31.0 behavior.
@@ -154,7 +163,7 @@ WorkflowService and OperatorService google.api.http annotations are discovered f
 
 ### Legacy visibility (`legacy-visibility`)
 
-The deprecated ScanWorkflowExecutions RPC is excluded; the still-served ListOpen, ListClosed, and ListArchived RPCs belong to the ordinary visibility feature.
+The deprecated ScanWorkflowExecutions RPC is excluded; the still-served ListOpen and ListClosed RPCs belong to the ordinary visibility feature.
 
 - Guidance: Excluded because Temporal v1.31.0 marks this surface deprecated and provides a GA replacement.
 - Prerequisites: none
@@ -432,7 +441,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `infrastructure.dsql.admin_role_arn` | infrastructure | `<unset>` | no | yes | — | Provisioning identity for DSQL administrative operations. |
 | `infrastructure.dsql.conn_lease_table` | infrastructure | `<unset>` | no | yes | — | No longer used; still accepted so existing configurations load, ignored with a warning at startup. |
 | `infrastructure.dsql.endpoint` | infrastructure | `<unset>` | yes | yes | — | Required when storage is dsql; normally written by the provisioner. |
-| `infrastructure.dsql.migration_policy` | infrastructure | `<unset>` | no | yes | — | Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused. |
+| `infrastructure.dsql.migration_policy` | infrastructure | `<unset>` | no | yes | — | On a served DSQL store, unset or automatic prepares missing migrations. validate_only refuses to start if any are missing. Create empty stores with tkr schema setup. |
 | `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. It also needs servicequotas:GetServiceQuota on the DSQL connection quota, and a hard open-file limit of at least 65,536 to hold its fair share of the cluster's connections; see What the Engine Needs Where It Runs in docs/architecture/060-connection-management.md. |
 | `infrastructure.dsql.readonly_role_arn` | infrastructure | `<unset>` | no | yes | — | Read-only identity for inspection tooling. |
 | `infrastructure.dsql.region` | infrastructure | `<unset>` | no | yes | — | Optional DSQL signing region; defaults to infrastructure.region. |
@@ -461,7 +470,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `infrastructure.placement.bundle_count` | infrastructure | `1` | no | yes | — | Placement bundle count; must equal shard_count. Unequal counts fail startup; automatic repartitioning is not supported. |
 | `infrastructure.placement.controller_endpoint` | infrastructure | `<unset>` | no | yes | — | Placement-controller endpoint; absence selects the single-node path. |
 | `infrastructure.placement.hash_version` | infrastructure | `1` | no | yes | — | Pinned placement hash algorithm version. |
-| `infrastructure.placement.heartbeat_interval_ms` | infrastructure | `5000` | no | yes | — | Node membership heartbeat interval. |
+| `infrastructure.placement.heartbeat_interval_ms` | infrastructure | `5000` | no | yes | — | Time between a node's heartbeats to its placement controller; above 5000 it acts as 5000. |
 | `infrastructure.placement.node_host` | infrastructure | `"127.0.0.1"` | no | yes | — | Advertised node host; TOKEIRA_NODE_HOST may supply a per-pod value. |
 | `infrastructure.placement.node_port` | infrastructure | `<unset>` | no | yes | — | Advertised node port; defaults to the gRPC listener port. |
 | `infrastructure.placement.partition_count` | infrastructure | `16` | no | yes | — | Storage partition count; the DSQL profile promotes the legacy default to 4. |
@@ -507,18 +516,19 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `policy.nexus_completion.retry_max_attempts` | Tokeira native | `0` | no | yes | `nexus-task-transport` | Zero preserves v1.31.0's unbounded retry horizon; positive values impose a safety cap. |
 | `policy.nexus_completion.retry_max_interval_ms` | stock parity | `3600000` | no | yes | `nexus-task-transport` | Maximum asynchronous Nexus completion retry interval. |
 | `policy.nexus_completion.system_callback_url` | Tokeira native | `"http://127.0.0.1:7253"` | no | yes | `nexus-task-transport` | Callback URL that must be reachable from Nexus workers. |
-| `policy.nexus_endpoint_limits.description_max_size` | stock parity | `20000` | no | yes | `nexus-admin` | Maximum encoded Nexus endpoint description size. |
-| `policy.nexus_endpoint_limits.external_url_max_length` | stock parity | `4096` | no | yes | `nexus-admin` | Maximum external Nexus URL length. |
+| `policy.nexus_endpoint_limits.description_max_size` | stock parity | `20000` | no | yes | `nexus-admin` | Maximum encoded Nexus endpoint description size in bytes, at most 983,040. |
+| `policy.nexus_endpoint_limits.external_url_max_length` | stock parity | `4096` | no | yes | `nexus-admin` | Maximum external Nexus URL length in bytes, at most 983,040. |
 | `policy.nexus_endpoint_limits.list_default_page_size` | stock parity | `100` | no | yes | `nexus-admin` | Default Nexus endpoint list page size. |
 | `policy.nexus_endpoint_limits.list_max_page_size` | stock parity | `1000` | no | yes | `nexus-admin` | Maximum Nexus endpoint list page size. |
 | `policy.nexus_endpoint_limits.name_max_length` | stock parity | `200` | no | yes | `nexus-admin` | Maximum Nexus endpoint name length. |
-| `policy.nexus_endpoint_limits.task_queue_max_length` | stock parity | `1000` | no | yes | `nexus-admin` | Maximum Nexus worker task-queue name length. |
+| `policy.nexus_endpoint_limits.task_queue_max_length` | stock parity | `1000` | no | yes | `nexus-admin` | Maximum Nexus worker task-queue name length in bytes, at most 983,040. |
 | `policy.quotas.max_signal_payload_bytes` | configured parity | `4194304` | no | yes | `workflow-signal` | Maximum admitted signal payload size. |
 | `policy.quotas.max_workflow_timeout_seconds` | configured parity | `315360000` | no | yes | `workflow-start` | Maximum admitted workflow execution timeout. |
 | `policy.snapshot.interval_ms` | Tokeira native | `<unset>` | yes | yes | — | Positive cadence for refreshing the embedded-engine snapshot file. |
 | `policy.snapshot.location` | Tokeira native | `<unset>` | yes | yes | — | Embedded-engine snapshot file; the optional section is disabled when absent. |
 | `policy.task_queues.enable_fairness` | configured parity | `false` | no | yes | `user-fairness` | Opt in to weighted User Fairness; priority remains enabled. |
 | `policy.worker_compute.enabled` | Tokeira native | `false` | no | yes | `worker-compute-controller` | Enable the experimental remote Worker Compute Controller; configured providers may create billable capacity. |
+| `runtime.successor` | Tokeira native | `false` | no | yes | — | Wait without a limit for the process that holds the store, and take over as soon as it has stopped. Without it a start beside another process gives up after 80 seconds. It may stay set: a process that finds nobody starts as usual. But a second process that was started by mistake then waits too, and takes over when the first one stops, which upgrades the store if the second is newer. Only on DSQL and without infrastructure.placement.controller_endpoint. Remove the section before you go back to a release before 1.32, which refuses it. |
 
 ## Scoped Worker authorization
 

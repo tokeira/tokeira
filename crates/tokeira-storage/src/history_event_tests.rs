@@ -10,13 +10,26 @@
 //! sequence to distinguish an initiation in the copied prefix from one committed
 //! after the fork.
 
+use std::collections::BTreeSet;
+
 use proptest::prelude::*;
-use tokeira_kernel::LoadedRun;
-use tokeira_types::{RunId, RunKey, TransitionSeq};
+use tokeira_kernel::{ActivityOp, BufferedEvent, HistoryEventKind, LoadedRun, WorkflowState};
+use tokeira_types::{
+    NamespaceId, Payload, QueueKey, RunId, RunKey, ShardId, TaskKind, TransitionSeq, WorkflowId,
+};
 
 use crate::{
     InMemoryStore, RunRepository,
-    bulk_write_tests::{Backend, commit_base, materialize, signal, timer},
+    bulk_write_tests::{
+        Backend, commit, commit_base, commit_base_of_events, materialize, materialize_and_check,
+        signal, timer,
+    },
+    codec::{self, history_details_tests::events_with_details},
+    memory::projection_accumulator_tests::{
+        activity_fixture, applied, following, fresh_transition,
+    },
+    previous_release,
+    value_parts::PART_BYTES,
     write_budget::{MAX_BYTES_PER_TRANSACTION, MAX_RESET_BATCH_BYTES},
 };
 
@@ -104,6 +117,103 @@ pub(crate) async fn read_from_a_reset_successors_copied_batches(backend: &impl B
     assert_each_event_reads(backend, successor).await;
 }
 
+/// Everything that an event can hold and 0.9.1 has no place for, in one batch of a
+/// few bytes and in one of three parts. Each read gives the exact events, and so
+/// does each read of the copy that a reset makes. Returns the run and the copy.
+pub(crate) async fn read_events_with_details(backend: &impl Backend) -> [RunKey; 2] {
+    // A run has one start and one end, which the fixture writes. The details of
+    // the others are in the codec's own tests.
+    let mut small = events_with_details();
+    small.retain(|event| {
+        !matches!(
+            event.kind,
+            HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
+                | HistoryEventKind::WorkflowExecutionContinuedAsNew { .. }
+        )
+    });
+    let mut large = small.clone();
+    large[0].kind = signal(0, 2 * PART_BYTES);
+
+    let start = fresh_transition(RunKey::new());
+    let chunks = vec![small.clone(), large.clone()];
+    let (base, fork) = Box::pin(commit_base_of_events(backend, start, chunks)).await;
+    let copy = materialize_and_check(backend, &base, fork).await;
+    for run_key in [base.run_key, copy] {
+        assert_each_event_reads(backend, run_key).await;
+        let repo = backend.repo();
+        // The first workflow task has four events.
+        let read = repo.read_history(run_key, 4, small.len() * 2).await;
+        let read = read.expect("reads the history");
+        assert_eq!(read.len(), small.len() * 2);
+        for (read, written) in read.iter().zip(small.iter().chain(&large)) {
+            assert_eq!(read.kind, written.kind);
+            assert_eq!(read.event_group_markers, written.event_group_markers);
+            assert_eq!(read.user_metadata, written.user_metadata);
+        }
+    }
+    [base.run_key, copy]
+}
+
+/// Two runs that each have an activity to start, one behind the other in its
+/// queue. The first one's worker has the workflow task, and until that ends a
+/// cancelled Nexus operation waits in the run's state.
+pub(crate) async fn runs_behind_a_waiting_cancellation(
+    backend: &impl Backend,
+) -> [WorkflowState; 2] {
+    let namespace_id = NamespaceId::new();
+    let activity = activity_fixture();
+    let mut runs = Vec::new();
+    for name in ["front", "behind"] {
+        let mut start = fresh_transition(RunKey::new());
+        start.next_state.namespace_id = namespace_id;
+        start.next_state.workflow_id = WorkflowId(name.into());
+        let mut next = following(&applied(commit(backend, start).await));
+        let state = &mut next.next_state;
+        state
+            .activities
+            .insert(activity.activity_id.clone(), activity.clone());
+        if name == "front" {
+            let task = state.pending_workflow_task.as_mut().expect("a new run's");
+            task.started_event_id = Some(2);
+            task.started_at = Some(task.scheduled_at);
+            state.buffered_events = vec![BufferedEvent {
+                admitted_at: state.started_at,
+                kind: HistoryEventKind::NexusOperationCanceledWithFailure {
+                    operation_id: "operation".into(),
+                    scheduled_event_id: 1,
+                    failure: Payload::new("canceled"),
+                },
+                principal: None,
+            }];
+        }
+        next.activity_ops = vec![ActivityOp::Upsert(activity.clone())].into();
+        runs.push(applied(commit(backend, next).await));
+    }
+    let queue = QueueKey {
+        namespace_id,
+        task_queue: activity.task_queue,
+        task_kind: TaskKind::Activity,
+        deployment: None,
+        build_id: None,
+    };
+    let listed = backend
+        .repo()
+        .list_all_dispatchable_activity_tasks(&queue, 10)
+        .await
+        .expect("lists the queue");
+    let listed: BTreeSet<_> = listed.iter().map(|task| task.run_key.0).collect();
+    assert_eq!(listed, runs.iter().map(|run| run.run_key.0).collect());
+    for run in &runs {
+        let loaded = backend.repo().load_run(run.run_key).await;
+        let LoadedRun::Existing(read) = loaded.expect("loads the run") else {
+            panic!("a stored run")
+        };
+        assert_eq!(read.buffered_events, run.buffered_events);
+    }
+    runs.try_into().expect("two runs")
+}
+
 async fn assert_sequences(backend: &impl Backend, run: RunKey, expected: &[TransitionSeq]) {
     for (id, sequence) in std::iter::once(None)
         .chain(expected.iter().copied().map(Some))
@@ -177,6 +287,21 @@ async fn memory_read_from_a_reset_successors_copied_batches() {
         &InMemoryStore::default(),
     ))
     .await;
+}
+
+#[tokio::test]
+async fn memory_read_events_with_details() {
+    Box::pin(read_events_with_details(&InMemoryStore::default())).await;
+}
+
+#[tokio::test]
+async fn memory_runs_behind_a_waiting_cancellation() {
+    for run in runs_behind_a_waiting_cancellation(&InMemoryStore::default()).await {
+        let bytes = codec::encode_workflow_state(&run).unwrap();
+        let older = previous_release::decode_workflow_state(run.run_key, &bytes).unwrap();
+        let rows = previous_release::derive_activity_dispatch(&older, ShardId(0)).unwrap();
+        assert_eq!(rows.len(), 1, "0.9.1 finds the run's work");
+    }
 }
 
 #[tokio::test]

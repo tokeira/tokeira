@@ -73,6 +73,10 @@ pub struct ManualOptions {
     /// `emergency.start_admission` for this stack; `on` by default, as in
     /// production.
     pub start_admission: super::StartAdmission,
+    /// The stores of the standalone activities and of visibility, for a test that
+    /// looks into them or lets another stack take over.
+    #[cfg(test)]
+    pub activity_stores: Option<super::chasm_extensions::ActivityStores>,
 }
 
 /// Build through the production graph with explicit fixture feature selection.
@@ -95,7 +99,13 @@ pub async fn build_manual_stack_with_options(
         Arc::new(config),
         options.store.unwrap_or_default(),
         false,
-        super::ChasmExtensions::default(),
+        super::ChasmExtensions {
+            #[cfg(test)]
+            test_storage: options
+                .activity_stores
+                .map(|(activities, visibility)| (activities as _, visibility)),
+            ..Default::default()
+        },
         None,
         clock,
         construction,

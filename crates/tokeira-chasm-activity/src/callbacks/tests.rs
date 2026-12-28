@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     ActivityEvent, ActivityExecution, ActivityStatus, TimeoutType, due_callback_retries,
-    lifecycle_for, lifecycle_of, next_callback_retry_deadline,
+    lifecycle_for, lifecycle_for_start, lifecycle_of, next_callback_retry_deadline,
     tasks::{
         CallbackRetryHandler, CallbackRetryValidator, DeliverCallbackHandler,
         DeliverCallbackValidator,
@@ -311,6 +311,16 @@ fn lifecycle_waits_for_every_callback_for_every_activity_status() {
                 },
             ];
             assert_eq!(lifecycle_of(&state), LifecycleState::Running);
+            // A start waits for none of them, unless a component of this server does.
+            assert_eq!(lifecycle_for_start(&state), lifecycle_for(status));
+            let nexus = activity_callback::Target::Nexus(Default::default());
+            state.callbacks[0].target = Some(nexus);
+            assert_eq!(lifecycle_for_start(&state), lifecycle_for(status));
+            let internal = activity_callback::Target::Internal(Default::default());
+            state.callbacks[0].target = Some(internal);
+            assert_eq!(lifecycle_for_start(&state), LifecycleState::Running);
+            state.callbacks[0].state = CallbackState::Succeeded as i32;
+            assert_eq!(lifecycle_for_start(&state), lifecycle_for(status));
         }
         state.callbacks = [CallbackState::Succeeded, CallbackState::Failed]
             .into_iter()

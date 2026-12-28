@@ -13,7 +13,7 @@ use crate::{
     activity_dispatch_tests::pending_activity,
     codec::{
         child_tests::{child, deadline_start, external_event, reason_event, rows},
-        encode_history_events, encode_workflow_state,
+        encode_workflow_state,
     },
 };
 
@@ -127,14 +127,12 @@ async fn check_snapshot_cases(
             };
             *target_revision_number = 9;
         }
-        let live = inner
-            .runs
-            .entry(key)
-            .or_insert_with(|| Box::new(sample_state(key)));
+        let mut live = sample_state(key);
         if inherited {
             live.inherited_build_id = Some(BuildId("b".into()));
         }
         live.children.insert(5, child(5, "x"));
+        inner.seed_snapshot_run(live);
     }
     let legacy = if inherited || stamp || successor {
         9
@@ -144,17 +142,13 @@ async fn check_snapshot_cases(
     check_restore(&store, legacy).await;
     let mut closed = run_at_close(count);
     let closed_key = closed.run_key;
-    store
-        .inner
-        .lock()
-        .await
-        .runs
-        .insert(closed_key, Box::new(closed.clone()));
+    store.inner.lock().await.seed_snapshot_run(closed.clone());
     let restored = check_restore(&store, 10).await;
     assert_eq!(*restored.inner.lock().await.runs[&closed_key], closed);
     {
         let mut inner = store.inner.lock().await;
         inner.runs.remove(&closed_key);
+        inner.run_shard_map.remove(&closed_key);
         inner
             .retained_runs
             .insert(closed_key, encode_workflow_state(&closed).unwrap());
@@ -198,7 +192,7 @@ async fn check_snapshot_cases(
             _ => closed.closed_children_for_describe.as_mut().unwrap()[0].initiated_event_id = 0,
         }
         let trailer = snapshot_extension(&inner, 10).unwrap();
-        inner.runs.insert(closed_key, Box::new(closed));
+        inner.seed_snapshot_run(closed);
         let mut bytes = postcard::to_allocvec(&(10u32, SnapshotDocV10::capture(&inner))).unwrap();
         bytes.extend(trailer);
         assert!(InMemoryStore::from_snapshot(&bytes).is_err());
@@ -265,12 +259,7 @@ async fn check_restored_operations(started: bool, buffered: bool, reverse: bool,
         entries.reverse();
     }
     run.children.extend(entries);
-    store
-        .inner
-        .lock()
-        .await
-        .runs
-        .insert(key, Box::new(run.clone()));
+    store.inner.lock().await.seed_snapshot_run(run.clone());
     {
         let inner = store.inner.lock().await;
         let mut v8 = postcard::to_allocvec(&(8u32, SnapshotDocV8Write::capture(&inner))).unwrap();
@@ -372,7 +361,7 @@ async fn external_history_in_either_copy_selects_snapshot_nine() {
 }
 
 // A recorded deadline needs version 9 and repeated child IDs need version 10.
-// With both, the higher version carries the same history layout as storage.
+// With both, the higher version still carries the events with all their fields.
 #[tokio::test]
 async fn deadlines_and_repeated_children_share_one_snapshot() {
     let key = RunKey(Uuid::nil());
@@ -405,12 +394,15 @@ async fn deadlines_and_repeated_children_share_one_snapshot() {
                 } else {
                     inner.history.insert(key, events.clone());
                 }
-                inner.runs.insert(key, Box::new(run.clone()));
+                inner.seed_snapshot_run(run.clone());
                 drop(inner);
                 let bytes = store.snapshot().await.unwrap();
-                let batch = encode_history_events(&events).unwrap();
-                let (_, layout) = postcard::take_from_bytes::<u32>(&batch).unwrap();
-                assert!(bytes.windows(layout.len()).any(|bytes| bytes == layout));
+                let layout = postcard::to_allocvec(&events).unwrap();
+                assert!(
+                    bytes
+                        .windows(layout.len())
+                        .any(|bytes| bytes == layout.as_slice())
+                );
                 let restored = check_restore(&store, if repeated { 10 } else { 9 }).await;
                 let image = restored.inner.lock().await;
                 let restored_events = if audit {

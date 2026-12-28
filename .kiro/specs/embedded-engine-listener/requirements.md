@@ -252,9 +252,11 @@ listener to stop.
 5.7 WHEN an `EngineListener` is dropped without `shutdown`, THE listener SHALL stop
 accepting connections and release its socket when its task exits.
 
-5.8 WHEN a listener stops, THE listener SHALL reset every in-flight call with
-`UNAVAILABLE`, the outcome a worker sees on a connection reset, so that a parked long poll
-never holds the drain until its poll timeout.
+5.8 WHEN a host stops or drops a listener, THE listener SHALL reset every in-flight call
+with `UNAVAILABLE`, the outcome a worker sees on a connection reset. WHEN Engine Shutdown
+stops it, THE engine SHALL answer every parked long poll as at the end of its own time, give
+the other in-flight calls 5 seconds, and only then reset those that are left. A parked long
+poll SHALL never hold the drain until its poll timeout.
 
 5.9 WHEN a listener has stopped, THE engine SHALL hold no task, socket, or registration
 for it.

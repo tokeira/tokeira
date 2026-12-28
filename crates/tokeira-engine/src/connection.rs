@@ -4,6 +4,7 @@
 //! (`go.mod @ v1.31.0`), so Go's accepted-socket defaults are part of the baseline.
 //! Tonic 0.14.9 applies its server TCP options only when it binds the listener;
 //! our pre-bound listeners must apply them through [`TcpIncoming`] instead.
+//! [`tcp_incoming`] does that, and keeps a listener going when an accept fails.
 //!
 //! The gRPC listeners also take the frontend's keepalive pings and connection age limit
 //! (`service/frontend/fx.go` and `common/dynamicconfig/constants.go @ v1.31.0`),
@@ -39,9 +40,20 @@
 //! budget. grpc-go's own windows, 64 KiB grown by bandwidth estimation, are not
 //! copied: under h2 that start would cut the budget to 32 KiB.
 
-use std::time::Duration;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll, ready},
+    time::Duration,
+};
 
-use tokio::net::TcpListener;
+use tokeira_observability::AcceptFailures;
+use tokio::{
+    net::{TcpListener, TcpSocket, ToSocketAddrs, lookup_host},
+    time::{Instant, Sleep},
+};
+use tokio_stream::Stream;
+use tokio_util::sync::CancellationToken;
 use tonic::transport::{Server, server::TcpIncoming};
 
 /// Disable Nagle buffering, as Go does in `newTCPConn`
@@ -65,6 +77,17 @@ pub(crate) struct Http2Limits {
     max_connection_age: Duration,
 }
 
+impl Http2Limits {
+    /// These limits, for a listener that asks its clients to connect again after
+    /// `age`.
+    pub(crate) const fn with_connection_age(self, age: Duration) -> Self {
+        Self {
+            max_connection_age: age,
+            ..self
+        }
+    }
+}
+
 /// Temporal's frontend defaults, also used on the peer routes sharing our listeners.
 pub(crate) const FRONTEND_HTTP2_LIMITS: Http2Limits = Http2Limits {
     // `frontend.keepAliveTime` (`service/frontend/fx.go`,
@@ -78,13 +101,149 @@ pub(crate) const FRONTEND_HTTP2_LIMITS: Http2Limits = Http2Limits {
     max_connection_age: Duration::from_secs(5 * 60),
 };
 
-/// Apply Go's socket defaults to every accepted TCP stream, including HTTP/1.
-pub(crate) fn tcp_incoming(listener: TcpListener) -> TcpIncoming {
-    TcpIncoming::from(listener)
+/// Connections that may wait to be accepted, as in [`TcpListener::bind`].
+const LISTEN_BACKLOG: u32 = 128;
+
+/// Take an address without accepting connections on it.
+///
+/// A node takes its gRPC address before it takes shards, so that one it can't
+/// have ends the start in time. Nobody can connect to it until [`listen`]: Linux
+/// refuses at once, and macOS drops the request, so that the caller waits until
+/// it gives up. A socket that listened would accept connections in the kernel,
+/// long before the node can answer: callers would wait rather than try another
+/// node, and a health check that only connects would pass.
+pub(crate) async fn reserve(addr: impl ToSocketAddrs) -> io::Result<TcpSocket> {
+    let mut failure = None;
+    for addr in lookup_host(addr).await? {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        // As `TcpListener::bind` does: a restarted node gets its address back
+        // while connections of the process before it still linger. On Windows
+        // the option means something else.
+        #[cfg(not(windows))]
+        socket.set_reuseaddr(true)?;
+        match socket.bind(addr) {
+            Ok(()) => return Ok(socket),
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(failure.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the name resolves to no address",
+        )
+    }))
+}
+
+/// How long [`reserve_when_free`] tries, and how often.
+const FREED_WITHIN: Duration = Duration::from_secs(5);
+const RESERVE_RETRY_INTERVAL: Duration = Duration::from_millis(250);
+
+/// [`reserve`] an address that the process before this one may still have.
+///
+/// 0.9.1 closes the listener for completions before it releases its claim, but
+/// in a task that nobody waits for. A successor on the same host can therefore
+/// have the claim an instant before the address is free, so for [`FREED_WITHIN`]
+/// it tries again. `ending` ends that sooner, and the error stays.
+pub(crate) async fn reserve_when_free(
+    addr: impl ToSocketAddrs,
+    ending: &CancellationToken,
+) -> io::Result<TcpSocket> {
+    let began = Instant::now();
+    loop {
+        match reserve(&addr).await {
+            Err(error)
+                if error.kind() == io::ErrorKind::AddrInUse
+                    && began.elapsed() < FREED_WITHIN
+                    && !ending.is_cancelled() => {}
+            answer => return answer,
+        }
+        tokio::select! {
+            () = ending.cancelled() => {}
+            () = tokio::time::sleep(RESERVE_RETRY_INTERVAL) => {}
+        }
+    }
+}
+
+/// Accept connections on a reserved address.
+///
+/// This fails if another process listens there by now. On macOS a reservation
+/// keeps others off the address. On Linux it doesn't: another process that sets
+/// `SO_REUSEADDR` too, as most servers do, may bind the address and listen on
+/// it at any time until this one listens (socket(7)).
+pub(crate) fn listen(socket: TcpSocket) -> io::Result<TcpListener> {
+    socket.listen(LISTEN_BACKLOG)
+}
+
+/// The connections of `listener`, each with Go's socket defaults, including
+/// those that carry HTTP/1. It gives no error and never ends: see [`Accepted`].
+pub(crate) fn tcp_incoming(listener: TcpListener) -> Accepted<TcpIncoming> {
+    let name = match listener.local_addr() {
+        Ok(addr) => format!("the listener on {addr}"),
+        Err(_) => "a listener".to_owned(),
+    };
+    let incoming = TcpIncoming::from(listener)
         .with_nodelay(Some(TCP_NODELAY))
         .with_keepalive(Some(TCP_KEEPALIVE_IDLE))
         .with_keepalive_interval(Some(TCP_KEEPALIVE_INTERVAL))
-        .with_keepalive_retries(Some(TCP_KEEPALIVE_RETRIES))
+        .with_keepalive_retries(Some(TCP_KEEPALIVE_RETRIES));
+    Accepted::new(incoming, name)
+}
+
+/// The connections that `incoming` accepts. A failed accept is noted and waited
+/// out here, and never passed on.
+///
+/// Whoever serves the connections would go on at once: tonic 0.14.9 does so for
+/// every error, and logs it only at its trace level
+/// (`src/transport/server/mod.rs`, `serve_internal`). In a process without a free
+/// file that keeps a processor busy, and nobody learns why callers wait. Temporal's
+/// server waits as well: grpc-go for 5 ms at first and up to a second
+/// (`server.go:932-948 @ v1.83.2`). The wait is part of the stream, so a server
+/// that stops and drops it ends the wait too.
+#[derive(Debug)]
+pub(crate) struct Accepted<S> {
+    incoming: S,
+    failures: AcceptFailures,
+    /// The wait after a failure, while it lasts.
+    wait: Option<Pin<Box<Sleep>>>,
+}
+
+impl<S> Accepted<S> {
+    fn new(incoming: S, listener: String) -> Self {
+        Self {
+            incoming,
+            failures: AcceptFailures::new(listener),
+            wait: None,
+        }
+    }
+}
+
+impl<S, T> Stream for Accepted<S>
+where
+    S: Stream<Item = io::Result<T>> + Unpin,
+{
+    /// Always `Ok`. It is a result because tonic takes a stream of results.
+    type Item = io::Result<T>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+        loop {
+            if let Some(wait) = &mut this.wait {
+                ready!(wait.as_mut().poll(cx));
+                this.wait = None;
+            }
+            match ready!(Pin::new(&mut this.incoming).poll_next(cx)) {
+                Some(Err(error)) => {
+                    let wait = this.failures.note(&error);
+                    this.wait = wait.map(|wait| Box::pin(tokio::time::sleep(wait)));
+                }
+                accepted => return Poll::Ready(accepted),
+            }
+        }
+    }
 }
 
 /// Apply frontend pings and connection retirement without altering the layer stack.
@@ -98,11 +257,12 @@ pub(crate) fn apply_client_limits<L>(server: Server<L>, limits: Http2Limits) -> 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
-        future::Future,
+        future::{Future, ready},
         io,
-        pin::Pin,
+        net::SocketAddr,
+        pin::{Pin, pin},
         sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
@@ -128,11 +288,119 @@ mod tests {
     use tokio_stream::StreamExt;
     use tonic::{
         body::Body,
+        service::Routes,
         transport::server::{Connected, TcpConnectInfo},
     };
     use tower::{Service, layer::layer_fn};
 
     use super::*;
+
+    /// Run `meanwhile` and check that nobody accepts a connection to `addr`
+    /// before it ends.
+    ///
+    /// On macOS a caller waits for seconds before it learns that, so this
+    /// doesn't wait for it. Instead `meanwhile` must make a loopback connection
+    /// of its own. The one to `addr` was asked for earlier, so it would be there
+    /// by then if the address listened.
+    pub(crate) async fn accepts_nobody<T>(
+        addr: SocketAddr,
+        meanwhile: impl Future<Output = T>,
+    ) -> T {
+        let mut connecting = pin!(TcpStream::connect(addr));
+        // This sends the request.
+        let mut connected = by_now(&mut connecting).await;
+        let result = meanwhile.await;
+        if connected.is_none() {
+            connected = by_now(&mut connecting).await;
+        }
+        if let Some(connected) = connected {
+            let error = connected.expect_err("nobody listens");
+            assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        }
+        result
+    }
+
+    async fn by_now<F: Future + Unpin>(future: &mut F) -> Option<F::Output> {
+        tokio::select! {
+            biased;
+            output = future => Some(output),
+            () = ready(()) => None,
+        }
+    }
+
+    async fn connect(listener: &TcpListener) {
+        let addr = listener.local_addr().unwrap();
+        let (connected, accepted) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        connected.unwrap();
+        accepted.unwrap();
+    }
+
+    /// `EMFILE`, on Linux as on macOS.
+    fn no_free_file<T>() -> io::Result<T> {
+        Err(io::Error::from_raw_os_error(24))
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_listener_goes_on_after_connections_it_could_not_accept() {
+        let reset = || Err(io::ErrorKind::ConnectionReset.into());
+        let connections = [
+            reset(),
+            Ok(1),
+            no_free_file(),
+            reset(),
+            no_free_file(),
+            Ok(2),
+        ];
+        let mut accepted = Accepted::new(tokio_stream::iter(connections), "a listener".to_owned());
+        let began = tokio::time::Instant::now();
+
+        assert_eq!(accepted.next().await.unwrap().unwrap(), 1);
+        assert_eq!(began.elapsed(), Duration::ZERO, "one connection's error");
+        assert_eq!(accepted.next().await.unwrap().unwrap(), 2);
+        assert_eq!(began.elapsed(), Duration::from_millis(200));
+        assert!(accepted.next().await.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_a_server_that_waits_to_accept() {
+        let none = tokio_stream::iter(std::iter::repeat_with(no_free_file::<TcpStream>));
+        let accepted = Accepted::new(none, "a listener".to_owned());
+        let began = tokio::time::Instant::now();
+        // In the middle of a wait.
+        let stop = tokio::time::sleep(Duration::from_millis(250));
+        Server::builder()
+            .serve_with_incoming_shutdown(Routes::default(), accepted, stop)
+            .await
+            .unwrap();
+        assert_eq!(began.elapsed(), Duration::from_millis(250));
+    }
+
+    #[tokio::test]
+    async fn a_reserved_address_accepts_nobody_until_it_listens() {
+        let socket = reserve("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        accepts_nobody(addr, connect(&other)).await;
+
+        let listener = listen(socket).unwrap();
+        connect(&listener).await;
+        let taken = reserve(addr).await.unwrap_err();
+        assert_eq!(taken.kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_tries_for_an_address() {
+        let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (addr, ending) = (old.local_addr().unwrap(), CancellationToken::new());
+        let began = tokio::time::Instant::now();
+        let stop = async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            ending.cancel();
+        };
+        let (tried, ()) = tokio::join!(reserve_when_free(addr, &ending), stop);
+        assert_eq!(tried.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+        assert_eq!(began.elapsed().as_secs(), 1);
+    }
 
     #[derive(Debug)]
     struct DropObservedIo {

@@ -185,7 +185,9 @@ fn repository_adapters_forward_every_declared_method() {
     declarations.extend(traits(include_str!(
         "../../tokeira-edge/src/operator_service.rs"
     )));
-    declarations.extend(traits(include_str!("../../tokeira-runtime/src/nexus.rs")));
+    declarations.extend(traits(include_str!(
+        "../../tokeira-storage/src/nexus_endpoint.rs"
+    )));
     assert_forwarding(api, "Arc", &declarations);
     assert_forwarding(
         include_str!("../../tokeira-edge/src/history_wait.rs"),

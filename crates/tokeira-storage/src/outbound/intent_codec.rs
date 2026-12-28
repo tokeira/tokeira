@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 #[cfg(any(feature = "dsql", test))]
-use anyhow::{bail, ensure};
+use anyhow::ensure;
 
 use super::IntentPayload;
 
@@ -47,7 +47,13 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<IntentPayload> {
     let (payload, trailing) = match version {
         1 => v1::decode(rest)?,
         VERSION => postcard::take_from_bytes::<IntentPayload>(rest)?,
-        _ => bail!("unsupported outbound intent payload version {version}"),
+        _ => {
+            return Err(crate::codec::unsupported_version(
+                "outbound intent payload",
+                version,
+                VERSION,
+            ));
+        }
     };
     ensure!(
         trailing.is_empty(),
@@ -92,6 +98,18 @@ pub(crate) mod tests {
             "6962757465640001036a777405616c696365e41e0100000000000000e41e01000000000000000000",
             "000001010101640370696e000054000000000100",
         ))
+    }
+
+    #[test]
+    fn an_intent_is_unknown_only_above_its_version() {
+        let unknown = |bytes: &[u8]| {
+            let error = decode(bytes).unwrap_err();
+            crate::codec::UnknownStoredForm::in_chain(&error).map(|form| form.found)
+        };
+        assert_eq!(unknown(&[VERSION as u8 + 1]), Some(VERSION + 1));
+        for damaged in [&[][..], &[0], &[1], &[VERSION as u8]] {
+            assert_eq!(unknown(damaged), None);
+        }
     }
 
     #[test]

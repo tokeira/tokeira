@@ -4,6 +4,7 @@
 
 use std::{
     collections::BTreeSet,
+    pin::Pin,
     sync::{Arc, RwLock},
 };
 
@@ -14,7 +15,10 @@ use tokeira_kernel::{
     LoadedRun, StartRequest, VersioningOverride, WorkerDeploymentVersionRef,
     WorkflowIdConflictPolicy, WorkflowIdReusePolicy, WorkflowState, WorkflowVersioningInfo,
 };
-use tokeira_storage::{CommitResult, OperationRow, RecoveryError, RunRepository};
+use tokeira_storage::{
+    CommitResult, OperationRow, RecoveryError, RunRepository,
+    codec::{holds_binary_metadata, skip_unreadable_run},
+};
 use tokeira_types::{
     BuildId, ExecutionRef, ExecutionStatus, RequestContext, RequestId, RunId, RunKey,
 };
@@ -111,7 +115,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 )
                 .await;
         }
-        let lane = self.pick_lane(source.run_key);
+        let lane = self.pick_lane(source.run_key)?;
         let mut retries = 0;
         let explicit = event.kind.child_versioning_override();
         let registry = self.deployment_registry();
@@ -161,7 +165,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     anyhow::bail!("current reset child is temporarily unavailable");
                 };
                 if self.can_reconnect(&source, &child).await? {
-                    let first = child.first_execution_run_id.unwrap_or(child.run_id);
+                    let first = self.chain_start(&child).await?;
                     let release = owes_release(&child, initiating_event, first)
                         && self
                             .child_belongs_to(&source, &child, initiating_event)
@@ -379,6 +383,11 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                     authority(&row),
                     &attempt,
                     owner,
+                    // An owner that runs 0.9.1 ends the running child at once
+                    // and leaves the start to a second delivery. If it then
+                    // declined that start, nothing would run until the shard
+                    // has moved. So both ask the same question.
+                    async { start_loses_in_0_9_1(&event.kind, &seed) },
                 )
                 .await?;
                 if let LoadedRun::Existing(child) = self.repo.load_outbound_source(target).await? {
@@ -427,6 +436,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 },
                 &attempt,
                 owner,
+                async { start_loses_in_0_9_1(&event.kind, &seed) },
             )
             .await;
         // Verify even Applied/Duplicate: a request-ID collision or lost transport
@@ -478,7 +488,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
     ) -> Result<()> {
         ensure!(
             child.run_id == seed.child_run_id
-                && child.first_execution_run_id.unwrap_or(child.run_id) == seed.child_run_id
+                && child.first_run() == seed.child_run_id
                 && source
                     .children
                     .get(&initiation)
@@ -647,6 +657,64 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .is_some_and(|parent| parent.run_key == source.run_key))
     }
 
+    /// Whether `known`, the run that a parent knows a child by, began `child`'s chain.
+    ///
+    /// 0.9.1 took a run that it had reset from a child for the first of a chain. The
+    /// next run of that chain names it so, and so does a parent that was reset and
+    /// found it. The rows of the named runs settle these cases while the store has
+    /// them. The child's own original run and the run that it continues are always
+    /// runs of its chain, in both releases, so they serve after retention too. A
+    /// name that matches in none of these ways belongs to another chain.
+    ///
+    /// A row that can't be read is an error here, because a "no" settles the work
+    /// for good.
+    pub(super) async fn began_chain(&self, known: RunId, child: &WorkflowState) -> Result<bool> {
+        let first = child.first_run();
+        if known == first
+            || child.original_execution_run_id == Some(known)
+            || self.chain_of(known, child).await? == self.chain_of(first, child).await?
+        {
+            return Ok(true);
+        }
+        let start = self.delivery_event(child.run_key, 1).await?;
+        Ok(start.kind.continued_run() == Some(known))
+    }
+
+    /// The run to record as the first of `child`'s chain where the parent has no name
+    /// for the child yet.
+    ///
+    /// If the row of that run can't be read, the name in the child's own row has to do.
+    /// Every later run of the chain has the same name, and a damaged run may not hold
+    /// up a parent and a child that are sound.
+    pub(super) async fn chain_start(&self, child: &WorkflowState) -> Result<RunId> {
+        let first = child.first_run();
+        let key = RunKey::derive(child.namespace_id, &child.workflow_id, first);
+        match self.chain_of(first, child).await {
+            Err(error) if skip_unreadable_run(key, "child chain", &error) => Ok(first),
+            start => start,
+        }
+    }
+
+    /// The first run of the chain in which `run` stands, a run of `child`'s workflow
+    /// ID. A run that is gone from the store can only stand for itself.
+    ///
+    /// Few deliveries need this read. Its future is boxed here, so that the state it
+    /// loads doesn't make every delivery's future larger. A build without optimization
+    /// copies those futures on the stack at each level.
+    pub(super) fn chain_of(
+        &self,
+        run: RunId,
+        child: &WorkflowState,
+    ) -> Pin<Box<dyn Future<Output = Result<RunId>> + Send + '_>> {
+        let key = RunKey::derive(child.namespace_id, &child.workflow_id, run);
+        Box::pin(async move {
+            Ok(match self.repo.load_outbound_source(key).await? {
+                LoadedRun::Existing(state) => state.first_run(),
+                LoadedRun::Absent => run,
+            })
+        })
+    }
+
     /// Restore release obligations omitted by history replay only after checking
     /// the real child. The original gate remains the authority on the child run.
     pub(crate) async fn prepare_reset_child_releases(
@@ -725,7 +793,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             || child.namespace_id != release.namespace_id
             || child.workflow_id != release.workflow_id
             || child.run_id != release.child_run_id
-            || child.first_execution_run_id.unwrap_or(child.run_id) != release.child_run_id
+            || child.first_run() != release.child_run_id
             || !self
                 .child_belongs_to(source, child, release.initiating_event)
                 .await?
@@ -757,6 +825,13 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
             .and_then(|outbound| outbound.child_releases.get(&initiation))
             .ok_or(RecoveryError::Obsolete)?
             .clone();
+        // The row is there from the start's confirmation on. While the parent's workflow
+        // task runs, the Started event waits for the task's end, and until then nothing
+        // proves the start. That is no failure: the commit that writes the event names
+        // the release again, and a wait set here would only hold it back.
+        if release.parent_started_event_id.is_none() {
+            return Ok(());
+        }
         let target = RunKey::derive(
             release.namespace_id,
             &release.workflow_id,
@@ -780,6 +855,8 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                 authority(&row),
                 &attempt,
                 owner,
+                // A release holds only identifiers.
+                async { Ok(false) },
             )
             .await?;
         }
@@ -798,7 +875,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
                         && gate.first_child_run_id == release.child_run_id),
             "child release remains unverified"
         );
-        let lane = self.pick_lane(row.incarnation.key.source_run);
+        let lane = self.pick_lane(row.incarnation.key.source_run)?;
         let mut retries = 0;
         loop {
             attempt.validate(owner)?;
@@ -835,7 +912,7 @@ impl<R: RunRepository + 'static> RuntimeDispatchPublisher<R> {
 fn owes_release(child: &WorkflowState, initiation: i64, first: RunId) -> bool {
     child.is_open()
         && child.run_id == first
-        && child.first_execution_run_id.unwrap_or(child.run_id) == first
+        && child.first_run() == first
         && child.parent_initiated_event_id == initiation
         && child
             .outbound
@@ -893,6 +970,38 @@ fn legacy_child_seed(
         most_recent_worker_version_stamp: legacy.stamp,
         ..Default::default()
     })
+}
+
+/// The parent's assigned build in a seed, which [`legacy_child_seed`] stores as
+/// a version without a deployment name.
+fn bare_build(seed: &ChildStartSeed) -> Option<BuildId> {
+    seed.versioning_info
+        .as_ref()?
+        .deployment_version
+        .as_ref()
+        .filter(|v| v.deployment_name.is_empty() && !v.build_id.is_empty())
+        .map(|v| BuildId(v.build_id.clone()))
+}
+
+/// Whether an owner that runs 0.9.1 would start this child with a loss that
+/// stays. It starts a child without the override that the parent chose, and it
+/// takes a bare build for a deployment without a name. Either way the child
+/// stays on the wrong version for good. And it copies the input, the header and
+/// the memo into the child as it reads them, with altered text in the place of
+/// metadata that isn't UTF-8. The child's worker could never decode them.
+///
+/// The flag `inherit_build_id` alone isn't a reason. The Go SDK sets it on each
+/// child that uses its parent's task queue, and without an assigned build it
+/// changes nothing, so nearly every child would wait for nothing. A worker's
+/// stamp isn't a reason either. The child's state keeps it, and only its start
+/// event lacks it. Nor are the summary and details that the parent set, because
+/// they are only shown, and the parent's own event keeps them. An inherited
+/// one-time override needs no look: 0.9.1 doesn't see a seed that holds one, so
+/// it doesn't start the child.
+fn start_loses_in_0_9_1(event: &HistoryEventKind, seed: &ChildStartSeed) -> Result<bool> {
+    Ok(event.child_versioning_override().is_some()
+        || bare_build(seed).is_some()
+        || holds_binary_metadata(event)?)
 }
 
 /// Hydrate the accepted child recipe using only its persisted winning seed.
@@ -1000,12 +1109,7 @@ pub(super) fn child_start_request(
             detail: "child seed is not committed",
         })?;
     let target = RunKey::derive(namespace_id, child_workflow_id, seed.child_run_id);
-    let build_id = seed
-        .versioning_info
-        .as_ref()
-        .and_then(|info| info.deployment_version.as_ref())
-        .filter(|v| v.deployment_name.is_empty() && !v.build_id.is_empty())
-        .map(|v| BuildId(v.build_id.clone()));
+    let build_id = bare_build(seed);
     Ok(StartRequest {
         advice_policy: crate::runtime::continue_as_new_advice_policy(),
         run_key: target,
@@ -1029,7 +1133,10 @@ pub(super) fn child_start_request(
                 crate::schedule::cron_backoff_for_next_schedule(schedule, now, now)
             }),
         completion_callbacks: Vec::new(),
-        user_metadata: None,
+        // The summary and details that the parent's command set for this child
+        // (startWorkflow in service/history/transfer_queue_active_task_executor.go
+        // @ v1.32.0).
+        user_metadata: event.user_metadata.clone(),
         links: Vec::new(),
         on_conflict_options: None,
         priority: seed.effective_priority.clone(),
@@ -1050,7 +1157,11 @@ pub(super) fn child_start_request(
         initiator: None,
         attempt: 1,
         continued_execution_run_id: None,
-        first_execution_run_id: None,
+        // Every start but a successor's begins its own chain
+        // (service/history/workflow/mutable_state_impl.go:2893-2904 @ v1.32.0).
+        // A reset copies this event, so the parent knows the new run as this
+        // child only if the event names it.
+        first_execution_run_id: Some(seed.child_run_id),
         parent_run_key: Some(source.run_key),
         parent_workflow_id: Some(source.workflow_id.clone()),
         parent_run_id: Some(source.run_id),

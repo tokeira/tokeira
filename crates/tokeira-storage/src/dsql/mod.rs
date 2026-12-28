@@ -31,7 +31,10 @@ pub(crate) mod ledger;
 pub(crate) mod look_plan_tests;
 pub mod migration;
 pub mod namespace;
+pub mod nexus_endpoint;
 pub mod operation;
+#[cfg(test)]
+mod previous_release;
 pub(crate) mod process_limits;
 pub(crate) mod projection_image_parts;
 pub mod projection_log;
@@ -45,6 +48,8 @@ pub mod schedule;
 pub mod schema_compatibility;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod schema_state_for_tests;
+pub mod shared_forms;
+mod store_upgrade;
 pub mod task_queue_config;
 pub mod validation;
 pub use crate::value_parts;
@@ -61,12 +66,15 @@ pub use connection_factory::*;
 pub use control_lease::*;
 pub use migration::*;
 pub use namespace::*;
-pub use operation::{OperationOutcome, in_operation};
+pub use nexus_endpoint::*;
+pub use operation::{OperationOutcome, in_operation, is_store_fault};
 pub use projection_log::*;
 pub use reservoir::*;
 pub use run_repository::*;
 pub use schedule::*;
 pub use schema_compatibility::*;
+pub use shared_forms::*;
+pub use store_upgrade::{StoreUpgradeRefusal, check_store_upgrade};
 pub use task_queue_config::*;
 pub use validation::*;
 pub use worker_compute_repository::*;
@@ -94,9 +102,11 @@ pub struct DsqlStore {
     run_repository: run_repository::DsqlRunRepository,
     /// Worker Deployment registry repository backed by DSQL.
     worker_deployment_repository: worker_deployment_repository::DsqlWorkerDeploymentRepository,
+    /// See [`Self::with_new_parts`].
+    config: StoreFoundationConfig,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct StoreFoundationConfig {
     migration: config::MigrationConfig,
     shard_count: u32,
@@ -148,6 +158,20 @@ impl DsqlStore {
         config: config::DsqlPoolConfig,
         ddb_client: aws_sdk_dynamodb::Client,
     ) -> anyhow::Result<Self> {
+        Self::connect_until(auth, config, ddb_client, std::future::pending()).await
+    }
+
+    /// [`Self::connect`], for a process that can be told to `stop` while it
+    /// connects. The reservoir's warmup ends then, and the store is returned
+    /// with the connections that it has by that time, for the caller to
+    /// [shut down](Self::shutdown). Dropping this future instead would leave the
+    /// node's entry in the fleet's ledger until it lapses.
+    pub async fn connect_until(
+        auth: config::DsqlAuthConfig,
+        config: config::DsqlPoolConfig,
+        ddb_client: aws_sdk_dynamodb::Client,
+        stop: impl Future<Output = ()>,
+    ) -> anyhow::Result<Self> {
         config.validate()?;
         auth.validate()?;
         let region = auth.resolved_region().ok_or_else(|| {
@@ -174,12 +198,13 @@ impl DsqlStore {
             &region,
         )
         .await;
-        let reservoir = reservoir::Reservoir::start(
+        let reservoir = reservoir::Reservoir::start_until(
             config.reservoir.clone(),
             factory,
             ledger,
             Arc::new(process_limits::ProcessLimits::start()?),
             reservoir::WarmupDeadline::new(std::time::Instant::now() + reservoir::WARMUP_TIMEOUT),
+            stop,
         )
         .await?;
         let director = connection::DsqlConnectionDirector::start(reservoir)?;
@@ -315,12 +340,23 @@ impl DsqlStore {
         Self::from_director(director, StoreFoundationConfig::from(config)).await
     }
 
+    /// A store with the same configuration over the same connections, and with
+    /// repositories of its own.
+    ///
+    /// [`Self::into_parts`] gives a store's repositories away, and a run
+    /// repository takes the process's owner claim only once. A process that
+    /// has to give up its claim before it serves builds itself again with these,
+    /// without connecting again.
+    pub async fn with_new_parts(&self) -> anyhow::Result<Self> {
+        Self::from_director(Arc::clone(&self.director), self.config.clone()).await
+    }
+
     async fn from_director(
-        director: connection::DsqlConnectionDirector,
+        director: impl Into<Arc<connection::DsqlConnectionDirector>>,
         config: StoreFoundationConfig,
     ) -> anyhow::Result<Self> {
-        let director = Arc::new(director);
-        let migration_runner = migration::MigrationRunner::new(config.migration);
+        let director = director.into();
+        let migration_runner = migration::MigrationRunner::new(config.migration.clone());
         let run_repository = run_repository::DsqlRunRepository::new(
             Arc::clone(&director),
             config.shard_count,
@@ -339,6 +375,7 @@ impl DsqlStore {
             projection_log,
             run_repository,
             worker_deployment_repository,
+            config,
         })
     }
 

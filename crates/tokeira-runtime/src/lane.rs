@@ -8,7 +8,9 @@
 //! from the front of its queue. That is the per-execution exclusion v1.31.0
 //! keeps with a weight-one lock on each workflow context (`ContextImpl.Lock`,
 //! `service/history/workflow/context.go @ v1.31.0`), so no other per-run
-//! locking is needed.
+//! locking is needed. The start of a workflow task is the one command that a
+//! lane may leave out: if its poll has gone away before the commit begins, the
+//! lane goes on with the run's next command.
 //!
 //! Different runs on one lane are not serialised. Their activations run
 //! concurrently, each holding one of the node's activation slots, which every
@@ -57,7 +59,8 @@ use tokeira_observability::{
     mark_error_biased_sample,
 };
 use tokeira_storage::{
-    CommitResult, PairCommitResult, RequestRecord, RunRepository, metrics as storage_metrics,
+    CommitResult, ConflictsExhausted, PairCommitResult, RequestRecord, RunRepository,
+    metrics as storage_metrics,
 };
 use tokeira_types::{NamespaceId, RunId, RunKey, ShardId, WorkflowId, execution_home_bundle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -79,6 +82,7 @@ use crate::{
     buffered_queries::QueryAnswers,
     close_attempts::CloseAttempts,
     metrics as runtime_metrics,
+    outbound::{announced::added_by, driver::Work as OutboundWork},
     runtime::SignalWithStartResult,
     shard::ShardOwner,
     successor::{SuccessorPlan, build_successor_start},
@@ -161,6 +165,20 @@ pub trait DispatchPublisher: Send + Sync {
         ops: &[DispatchOp],
     ) -> Result<()> {
         self.publish(committed.run_key, execution_home, ops).await
+    }
+
+    /// Name the work for other workflows that a commit of the run has just added, so
+    /// that the outbound driver tries it without waiting for its round.
+    ///
+    /// Call it only after the commit. It is a hint: the work is in the store, and a
+    /// publisher that drops the hint delays the work until the round comes by. The
+    /// default does so.
+    fn announce_outbound(
+        &self,
+        _run_key: RunKey,
+        _execution_home: ShardId,
+        _work: Vec<OutboundWork>,
+    ) {
     }
 
     /// Settle the queries that wait for a workflow task of the run, now that
@@ -490,6 +508,10 @@ impl SubmitReservation {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
         message.reserve_poller = reserve_poller;
+        if let Some(WorkflowCheck::Delete(deletion)) = &check {
+            // The tracked deletion submits from a different task than the RPC.
+            message.trace_context.clone_from(&deletion.origin);
+        }
         message.workflow_check = check;
         message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
@@ -701,6 +723,20 @@ impl LaneHandle {
         self.reserve(run_key)?.submit(command, reserve_poller).await
     }
 
+    /// The run's identity if the lane has its state cached, with no read.
+    ///
+    /// The cache first drops images from before an ownership change, as an
+    /// activation does, so an answer also means that the image is still in use.
+    pub(crate) fn cached_identity(&self, run_key: RunKey) -> Option<(NamespaceId, WorkflowId)> {
+        let generation = self.shared.owner_generation();
+        let mut state = self.shared.lock();
+        state.cache.synchronize_to(generation);
+        state
+            .cache
+            .get_with(run_key, loaded_execution_identity)?
+            .ok()
+    }
+
     /// Resolve routing identity from the lane's cache, or by a load in the
     /// caller's task, so a lookup never waits for an activation.
     ///
@@ -769,7 +805,7 @@ enum SuccessorEffect {
 struct CommittedSuccessor {
     state: tokeira_kernel::WorkflowState,
     dispatch: SmallVec<[DispatchOp; 4]>,
-    history: SmallVec<[HistoryEvent; 8]>,
+    history: SmallVec<[HistoryEvent; 1]>,
 }
 
 // Scope the whole command, including post-commit publication, without allocating
@@ -830,8 +866,18 @@ pub(crate) enum WorkflowCheck {
     /// for a completion, and the task and its start for both
     /// (service/history/api/respondworkflowtaskfailed/api.go:61-69 @ v1.32.0).
     FailedAttempt(u32),
+    /// Deleting an open run first terminates it. Only this commit may
+    /// clear the buffered queries in place of dispatching them on close.
+    Delete(Arc<crate::runtime::DeletionProgress>),
     /// A late refusal must never clear a successor's sticky cache.
     ResetSpeculativeSticky(tokeira_types::WorkflowTaskToken),
+    /// A later recorded task protects a renewed affinity. A discarded
+    /// speculative task or late completion can renew the same affinity
+    /// without advancing the recorded start, so a reset can still clear it.
+    ResetQuerySticky {
+        previous_started_event_id: i64,
+        affinity: tokeira_types::StickyAffinity,
+    },
     /// The run that a start's caller saw as the workflow's current one. It joins
     /// the start's transition, and the store compares it in the commit.
     Create(CurrentRunSeen),
@@ -911,6 +957,22 @@ impl WorkflowCheck {
                 }
                 Ok(())
             }
+            Self::ResetQuerySticky {
+                previous_started_event_id,
+                affinity,
+            } => {
+                // Run on every OCC retry. A separate read before submitting
+                // ResetSticky would let a completion race the reset.
+                if let LoadedRun::Existing(state) = loaded
+                    && state.status == tokeira_types::ExecutionStatus::Running
+                    && state.previous_started_event_id == *previous_started_event_id
+                    && state.sticky.as_ref() == Some(affinity)
+                {
+                    Ok(())
+                } else {
+                    Err(KernelRejected(tokeira_kernel::Reject::WorkflowTaskTokenMismatch).into())
+                }
+            }
             Self::ResetSpeculativeSticky(token) => {
                 if !crate::runtime::workflow_task::speculative_sticky_matches(loaded, token) {
                     return Err(
@@ -924,6 +986,7 @@ impl WorkflowCheck {
             | Self::SignalRecord(_)
             | Self::Admission(_)
             | Self::RefusedCompletion(_)
+            | Self::Delete(_)
             | Self::Options {
                 inferred_at: None, ..
             } => Ok(()),
@@ -1908,6 +1971,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                 cache,
                 &mut write_admission,
                 clock,
+                Some(&message.reply_tx),
             ))
             .instrument(processing_span.clone())
             .await;
@@ -1960,6 +2024,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                         cache,
                         &mut write_admission,
                         clock,
+                        None,
                     ))
                     .instrument(processing_span.clone())
                     .await;
@@ -1986,16 +2051,25 @@ async fn run_activation_with_cache<K, R, P, C>(
                     .as_ref()
                     .is_some_and(|effects| effects.had_nexus)
             });
-            let result = result.map(LaneOutcome::into_effects);
+            let result = result.map(|mut outcome| {
+                let outbound = outcome
+                    .effects
+                    .as_mut()
+                    .map(|it| std::mem::take(&mut it.outbound));
+                (outcome.into_effects(), outbound.unwrap_or_default())
+            });
             let stop_draining = result.is_err() || breach.is_some();
             let mut replacement_state = None;
             let reply = match result {
                 Ok((
-                    commit_result,
-                    mut dispatch_ops,
-                    history_events,
-                    activity_starts,
-                    heartbeat_timed_out,
+                    (
+                        commit_result,
+                        mut dispatch_ops,
+                        history_events,
+                        activity_starts,
+                        heartbeat_timed_out,
+                    ),
+                    outbound,
                 )) => {
                     // Only an applied transition has post-commit effects. Derive
                     // their home from that state, with no run-hash fallback for a
@@ -2308,7 +2382,15 @@ async fn run_activation_with_cache<K, R, P, C>(
                             .as_ref()
                             .filter(|_| closes_started_task)
                             .and_then(WorkflowCheck::query_answers);
-                        publisher.settle_queries(new_state, answers);
+                        // Deletion terminates first (service/history/api/deleteworkflow/api.go:49-81
+                        // @ v1.32.0). The ordinary close path would turn a buffered query
+                        // into a direct offer before cleanup could clear it. Decide here,
+                        // after the fenced commit, even if the delete caller has left.
+                        if let Some(WorkflowCheck::Delete(deletion)) = &message.workflow_check {
+                            deletion.terminated(message.run_key);
+                        } else {
+                            publisher.settle_queries(new_state, answers);
+                        }
                     }
                     if reserved_start_has_direct_delivery(&committed_command) {
                         // A start that reserved a waiting poller will hand the
@@ -2316,6 +2398,13 @@ async fn run_activation_with_cache<K, R, P, C>(
                         // broker-enqueue op to avoid scheduling the same WFT twice.
                         dispatch_ops
                             .retain(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. }));
+                    }
+                    // Only an applied commit has any, and an ordinary close has no other
+                    // dispatch to publish.
+                    if !outbound.is_empty()
+                        && let Some(shard_id) = shard_id
+                    {
+                        publisher.announce_outbound(message.run_key, shard_id, outbound);
                     }
                     // Route from the state this activation just committed: the lane
                     // holds the run until the publish returns, so a reload would read
@@ -2543,7 +2632,7 @@ async fn handle_message<K, R>(
 ) -> Result<(
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
 )>
 where
     K: Kernel + Send + Sync + 'static,
@@ -2629,7 +2718,7 @@ async fn handle_message_with_cache<K, R, C>(
 ) -> Result<(
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
     SmallVec<[String; 4]>,
     bool,
 )>
@@ -2681,7 +2770,7 @@ async fn handle_message_with_successor<K, R, C>(
 ) -> Result<(
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
     SmallVec<[String; 4]>,
     bool,
 )>
@@ -2708,6 +2797,7 @@ where
         cache,
         write_admission,
         clock,
+        None,
     ))
     .await
     .map(LaneOutcome::into_effects)
@@ -2720,7 +2810,7 @@ fn without_commit_effects(
 ) -> (
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
     SmallVec<[String; 4]>,
     bool,
 ) {
@@ -2749,17 +2839,19 @@ struct CommitEffects {
     nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
     timer_due: Option<time::OffsetDateTime>,
     dispatch_ops: SmallVec<[DispatchOp; 4]>,
-    history_events: SmallVec<[HistoryEvent; 8]>,
+    history_events: SmallVec<[HistoryEvent; 1]>,
     activity_starts: SmallVec<[String; 4]>,
     fabricated_activity_start: bool,
     heartbeat_timed_out: bool,
+    // What the commit adds for the outbound driver.
+    outbound: Vec<OutboundWork>,
 }
 
 // The successor's effects, cloned before the pair takes the successor.
 struct SuccessorEffects {
     timer_due: Option<time::OffsetDateTime>,
     dispatch: SmallVec<[DispatchOp; 4]>,
-    history: SmallVec<[HistoryEvent; 8]>,
+    history: SmallVec<[HistoryEvent; 1]>,
 }
 
 impl LaneOutcome {
@@ -2775,7 +2867,7 @@ impl LaneOutcome {
     ) -> (
         CommitResult,
         SmallVec<[DispatchOp; 4]>,
-        SmallVec<[HistoryEvent; 8]>,
+        SmallVec<[HistoryEvent; 1]>,
         SmallVec<[String; 4]>,
         bool,
     ) {
@@ -2835,6 +2927,7 @@ fn commit_effects(
     command: &Command,
     nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
     had_nexus: bool,
+    outbound: Vec<OutboundWork>,
 ) -> Box<CommitEffects> {
     Box::new(CommitEffects {
         had_nexus,
@@ -2851,7 +2944,33 @@ fn commit_effects(
             ActivityOp::Upsert(activity) if activity.started_event_id.is_some())
             }),
         heartbeat_timed_out: transition.workflow_task_heartbeat_timed_out,
+        outbound,
     })
+}
+
+// What `transition` adds for the outbound driver, with the start of a `successor` that the
+// store keeps with it. The kernel took the image that the command applied to, and a close
+// needs that image's children, so take it from the cache again. If it isn't there any
+// more, name nothing: the round finds the rows.
+fn outbound_work<C: ActivationCache>(
+    transition: &tokeira_kernel::Transition,
+    successor: Option<&StartRequest>,
+    had_children: bool,
+    cache: &mut C,
+    home: ShardId,
+    shard_owner: &RwLock<ShardOwner>,
+) -> Vec<OutboundWork> {
+    let before = if had_children && !transition.next_state.is_open() {
+        match cache.get(transition.next_state.run_key) {
+            Some(LoadedRun::Existing(state)) if state.transition_seq == transition.expected_seq => {
+                Some(state)
+            }
+            _ => return Vec::new(),
+        }
+    } else {
+        None
+    };
+    added_by(before.as_ref(), transition, successor, home, shard_owner)
 }
 
 fn boxed_successor_start(
@@ -2984,6 +3103,7 @@ async fn handle_message_with_replacement<K, R, C>(
     cache: &mut C,
     write_admission: &mut Option<crate::serving_gate::WritePermit>,
     clock: &dyn Clock,
+    reply: Option<&oneshot::Sender<Result<CommitResult>>>,
 ) -> Result<LaneOutcome>
 where
     K: Kernel + Send + Sync + 'static,
@@ -3006,7 +3126,17 @@ where
         .map(|submission| &submission.attempt)
         .or_else(|| observed.map(|submission| &submission.attempt))
         .map(|attempt| (attempt.acquisition.clone(), attempt.fence.clone()));
+    // A start is for the poll that waits for its answer. Committed for nobody, it would
+    // keep the task from every worker until its start-to-close timeout. In v1.32.0 a start
+    // that waits for the workflow ends with its poll as well
+    // (service/history/workflow/cache/cache.go:327-357 @ v1.32.0). Every other command
+    // counts whether or not its caller still waits.
+    let start_reply = reply.filter(|_| matches!(command, Command::WorkflowTaskStarted(_)));
+    let nobody_waits = || start_reply.is_some_and(oneshot::Sender::is_closed);
     loop {
+        if nobody_waits() {
+            break;
+        }
         let transition_span = tracing::info_span!(
             "kernel.transition",
             command_type = command_type_name(&command),
@@ -3190,6 +3320,7 @@ where
         let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
         let had_nexus =
             matches!(&loaded, LoadedRun::Existing(run) if !run.pending_nexus_operations.is_empty());
+        let had_children = matches!(&loaded, LoadedRun::Existing(run) if !run.children.is_empty());
         let nexus_metric = runtime_metrics::NexusOperationMetric::for_attempt(&loaded, command);
         let mut transition = match apply_attempt(
             kernel,
@@ -3299,13 +3430,31 @@ where
                 new_state: transition.next_state,
             }));
         }
-        let effects = commit_effects(&transition, command, nexus_metric, had_nexus);
+        let mut effects = commit_effects(
+            &transition,
+            command,
+            nexus_metric,
+            had_nexus,
+            outbound_work(
+                &transition,
+                None,
+                had_children,
+                cache,
+                execution_home_bundle,
+                shard_owner,
+            ),
+        );
 
         let successor_start = if replacement.is_none() && outbound.is_none() {
             boxed_successor_start(&transition, successor_plan, successor_now)?
         } else {
             None
         };
+        // The last look, with nothing awaited between it and the commit. A commit under way
+        // is never dropped: it may have landed, and its timeout is tracked only after it.
+        if nobody_waits() {
+            break;
+        }
         let commit_result = if replacement.is_some() || successor_start.is_some() {
             // Temporal rejects a completion whose new run cannot be set up:
             // workflow_task_completed_handler.go:1029-1039, 1354-1369 @ v1.31.0.
@@ -3376,15 +3525,20 @@ where
                         .await
                         .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
                     } else {
-                        successor_fallback(
-                            repo,
-                            run_key,
-                            transition,
-                            successor_start.expect("continuation has a start request"),
-                            fence,
-                        )
-                        .await
-                        .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                        // The store keeps the new run's start with the close. That takes
+                        // room, so the children's rows may no longer fit beside it.
+                        let start = successor_start.expect("continuation has a start request");
+                        effects.outbound = outbound_work(
+                            &transition,
+                            Some(&start),
+                            had_children,
+                            cache,
+                            execution_home_bundle,
+                            shard_owner,
+                        );
+                        successor_fallback(repo, run_key, transition, start, fence)
+                            .await
+                            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
                     }
                 }
             }
@@ -3500,12 +3654,21 @@ where
                     mark_error_biased_sample(ErrorBiasedSamplingReason::OccRetryExhausted);
                     tracing::warn!(?run_key, conflicts = attempts + 1, %reason,
                     "lane OCC retry exhausted");
-                    return Err(anyhow!("lane OCC retry exhausted"));
+                    return Err(ConflictsExhausted { write: "lane" }.into());
                 }
                 attempts += 1;
             }
         }
     }
+    tracing::debug!(
+        run_key = %run_key.0,
+        "the poll of a workflow task went away, so its start isn't committed"
+    );
+    // Not an error, which would end the run's turn. Its next command is often the start for
+    // the poll that has the task now.
+    Ok(LaneOutcome::bare(CommitResult::Conflict {
+        reason: "nobody waits for this start of a workflow task".into(),
+    }))
 }
 
 // Lane-owned starts are completion starts: scheduling emits an unstarted upsert
@@ -4641,6 +4804,16 @@ mod tests {
             Ok(loaded)
         }
 
+        async fn load_run_identity(
+            &self,
+            _run_key: RunKey,
+        ) -> Result<Option<(tokeira_types::NamespaceId, tokeira_types::WorkflowId)>> {
+            Ok(match &self.state.lock().await.loaded {
+                LoadedRun::Existing(state) => Some((state.namespace_id, state.workflow_id.clone())),
+                LoadedRun::Absent => None,
+            })
+        }
+
         async fn read_history(
             &self,
             _run_key: RunKey,
@@ -4944,6 +5117,10 @@ mod tests {
 
     #[async_trait]
     impl LeaseRepository for MockRepo {
+        async fn prepare_to_take(&self) -> Result<()> {
+            Ok(())
+        }
+
         fn bundle_lease_duration(&self) -> Option<time::Duration> {
             None
         }
@@ -5647,7 +5824,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.1, SmallVec::<[DispatchOp; 4]>::new());
-        assert_eq!(result.2, SmallVec::<[HistoryEvent; 8]>::new());
+        assert_eq!(result.2, SmallVec::<[HistoryEvent; 1]>::new());
         assert_eq!(result.0, CommitResult::Applied { new_state: state });
         let (load_calls, commit_calls, _) = repo.snapshot().await;
         assert_eq!(load_calls, 1);

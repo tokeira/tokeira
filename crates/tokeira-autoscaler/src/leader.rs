@@ -27,14 +27,8 @@ use std::{fmt, sync::Arc};
 
 use anyhow::Result;
 use time::Duration;
-use tokeira_storage::{LeaseOutcome, LeaseRepository};
+use tokeira_storage::{LeaseOutcome, LeaseRepository, lease::AUTOSCALER_LEASE_BUNDLE};
 use tokeira_types::{ShardEpoch, ShardId};
-
-/// Dedicated bundle used for the autoscaler singleton lease.
-///
-/// Uses the top of the u32 range to avoid collision with runtime placement
-/// bundles which occupy the lower range.
-pub(crate) const AUTOSCALER_LEASE_BUNDLE: ShardId = ShardId(u32::MAX);
 
 pub struct AutoscalerLeader {
     lease_repo: Arc<dyn LeaseRepository>,

@@ -241,9 +241,6 @@ async fn deliver_both(
     )
     .await
     .unwrap();
-    tokeira_storage::prepare_execution_placement(&repo)
-        .await
-        .unwrap();
     repo.try_acquire_bundle(source_home, "source".into(), "source:1".into())
         .await
         .unwrap();
@@ -276,12 +273,6 @@ async fn deliver_both(
     let snapshot = repo.snapshot().await.unwrap();
     let local_store = Arc::new(InMemoryStore::from_snapshot(&snapshot).unwrap());
     let remote_store = Arc::new(InMemoryStore::from_snapshot(&snapshot).unwrap());
-    tokeira_storage::prepare_execution_placement(local_store.as_ref())
-        .await
-        .unwrap();
-    tokeira_storage::prepare_execution_placement(remote_store.as_ref())
-        .await
-        .unwrap();
     let local = receiver(local_store.clone(), destination_home);
     let remote = receiver(remote_store.clone(), destination_home);
     let accepted = mutation == 0 && (!child_only || parent == Parent::Source);
@@ -305,12 +296,19 @@ async fn deliver_both(
             phase: DeliveryPhase::External,
             destination: target.run_key,
             destination_home: claimed_home,
+            exact: false,
         };
         let local_result = local
             .outbound_publisher
             .receive_outbound(&reference, attempt.clone(), &local.shard_owner)
             .await;
-        let remote_result = remote.deliver_outbound_reference(reference.clone()).await;
+        // A receiver of this release does the same work for an exact reference.
+        let remote_result = remote
+            .deliver_outbound_reference(OutboundDeliveryReference {
+                exact: true,
+                ..reference.clone()
+            })
+            .await;
         prop_assert_eq!(
             matches!(remote_result, OutboundDeliveryOutcome::Applied { .. }),
             accepted

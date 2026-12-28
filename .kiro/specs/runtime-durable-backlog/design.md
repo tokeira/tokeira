@@ -358,6 +358,8 @@ When the drain loop receives a `BacklogEntry`, it reconstructs the dispatchable 
 
 ### Property 2: Sticky promotion preserves original timestamp
 
+> Replaced by [workflow-dispatch](../workflow-dispatch/requirements.md#requirement-7-recoverable-sticky-dispatch) Requirement 7, which gives the pending task a deadline and the affinity no expiry. The `sticky_expires_at` above has gone with it.
+
 *For any* sticky workflow task that is promoted from the sticky tier to the general tier (due to sticky expiry or non-matching poller), the `entered_at` timestamp in the general tier SHALL equal the original `entered_at` timestamp from when the task first entered the sticky tier.
 
 **Validates: Requirements 1.3**

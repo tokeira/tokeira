@@ -136,12 +136,37 @@ do not change that report field or retarget the pool. No configuration fields or
 dependencies are added by this correction. Consumers using a different intended
 locator must update the existing field before restarting.
 
+## Replacing a DSQL engine
+
+Call `Engine::prepare_successor(config).await?` while the old engine serves.
+This warms a second pool and prepares the schema without taking ownership. It never
+creates a cluster: a missing descriptor file is an error that names its path.
+Then await `old.shutdown()`. If it returns an error, log that and go on, because the
+old engine has ended either way. Then call `prepared.take_over().await?`.
+Awaiting takeover first waits forever with 0.9.1, with an engine of the same release,
+and with one whose host doesn't listen for the request. The store admits one
+owner at a time. Budget for both pools until shutdown completes.
+
+Reconnect clients to the returned engine. The gap lasts from shutdown until
+the first shard answers. Recovery time can grow with open runs. Takeover
+returns after recording the migrations, while recovering shards can still
+answer UNAVAILABLE. A host using its own CHASM registrations can prepare
+through `EngineBuilder::prepare_successor`.
+
+On later upgrades `engine.handover_requested().await` tells the host who
+asked. The host calls `shutdown` and starts another engine if no successor
+follows. See the [embedded upgrade guide](../../docs/crates/engine.md#replacing-an-embedded-engine-on-dsql).
+
 ## Optional snapshots
 
 The embedded store remains ephemeral unless snapshot policy is present. A
 configured engine restores an existing snapshot before runtime recovery, replaces
 the file atomically on the configured interval, and writes one final snapshot from
-`Engine::shutdown`.
+`Engine::shutdown`. That snapshot has 30 seconds, after the 30 that the rest of the
+shutdown can take. If the disk is slower, the shutdown reports
+`EmbeddedShutdownFailure::Snapshot`. The file then keeps the snapshot before it, and
+what changed since that one is lost. The one exception is a write whose last step, the
+rename of the finished file, had already begun: it can still take effect later.
 
 ```rust,no_run
 use std::path::PathBuf;

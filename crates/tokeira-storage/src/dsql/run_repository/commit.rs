@@ -43,7 +43,7 @@ impl DsqlRunRepository {
             tokeira.dsql_class = "commit",
             tokeira.shard_id = shard_id.0,
         );
-        measure_commit(&self.signals, async move {
+        let result = measure_commit(&self.signals, async move {
             record_dsql_commit_operation!(self, "commit_transition", Some(shard_id), {
                 // Validate i64 conversions before acquiring a connection or starting a
                 // transaction. This prevents mid-transaction failures from overflow on
@@ -124,13 +124,8 @@ impl DsqlRunRepository {
                     // Commit the locked source/target/fence reads to validate
                     // the observation. Rewriting a no-op would collide with the
                     // projection image already stored at this sequence.
-                    return match tx.commit().await {
-                        Ok(()) => Ok(CommitResult::Applied { new_state: state }),
-                        Err(error) if Self::is_serialization_failure(&error) => Ok(CommitResult::Conflict {
-                            reason: "DSQL serialization conflict validating outbound observation".into(),
-                        }),
-                        Err(error) => Err(error.into()),
-                    };
+                    tx.commit().await?;
+                    return Ok(CommitResult::Applied { new_state: state });
                 }
 
                 for op in &transition.request_dedupe_ops {
@@ -243,30 +238,22 @@ impl DsqlRunRepository {
                             .bind(incarnation.requested_event).bind(i64::from(incarnation.attempt)).execute(&mut *tx).await?;
                     }
                 }
-                match tx.commit().await {
-                    Ok(()) => {
-                        metrics::record_dsql_commit_retries(0);
-                        Ok(CommitResult::Applied { new_state: state })
-                    }
-                    // Aurora DSQL can reject a transaction at commit because another
-                    // transaction won serialization. The runtime already knows how to
-                    // reload and retry `Conflict`, so normalize SQLSTATE 40001 here.
-                    Err(err) if Self::is_serialization_failure(&err) => {
-                        Ok(CommitResult::Conflict {
-                            reason: "DSQL serialization conflict".to_owned(),
-                        })
-                    }
-                    Err(err) => {
+                tx.commit().await.inspect_err(|error| {
+                    // A lost serialization race is contention, not a failed commit.
+                    if !Self::is_serialization_failure(error) {
                         tokeira_observability::mark_error_biased_sample(
                             tokeira_observability::ErrorBiasedSamplingReason::StorageCommitError,
                         );
-                        Err(err.into())
                     }
-                }
+                })?;
+                metrics::record_dsql_commit_retries(0);
+                Ok(CommitResult::Applied { new_state: state })
             })
         })
         .instrument(span)
-        .await
+        .await;
+        // The runtime already knows how to reload and retry `Conflict`.
+        conflict_of(result, |reason| CommitResult::Conflict { reason })
     }
 
     pub(super) async fn do_commit_transition_for_bundle(

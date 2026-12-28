@@ -124,7 +124,8 @@ pub(crate) fn continue_as_new_start(
             // scheduling intent survive the hop
             // (`service/history/workflow/mutable_state_impl.go:2480,2573 @ v1.31.0`).
             completion_callbacks: new_state.completion_callbacks.clone(),
-            user_metadata: new_state.user_metadata.clone(),
+            // As in the runtime's builder: no later run gets the metadata.
+            user_metadata: None,
             links: Vec::new(),
             on_conflict_options: None,
             priority: new_state.priority.clone(),
@@ -162,11 +163,8 @@ pub(crate) fn continue_as_new_start(
             parent_initiated_event_id: new_state.parent_initiated_event_id,
             root_workflow_id,
             root_run_id,
-            original_execution_run_id: Some(
-                new_state
-                    .original_execution_run_id
-                    .unwrap_or(new_state.run_id),
-            ),
+            // Not the old builder's: it carried the first run's ID on.
+            original_execution_run_id: None,
             continued_failure: new_state.close_failure.clone(),
             // Cron carries the last SUCCESSFUL result
             // forward even across a failed run; the

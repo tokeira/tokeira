@@ -319,6 +319,34 @@ proptest! {
     }
 }
 
+/// 0.9.1 stored no first run for a child, nor for a run that it reset from one. The next run
+/// is its own original run, so if it doesn't name the chain's first run, no row does.
+#[test]
+fn the_run_after_a_reset_child_names_the_first_run_of_its_chain() {
+    let mut state = sample_state(RunKey::new());
+    state.retry_policy = Some(policy());
+    let first = RunId::new();
+    for (stored, original, expected) in [
+        (Some(first), Some(state.run_id), first),
+        (Some(first), Some(RunId::new()), first),
+        (None, Some(first), first),
+        (None, Some(state.run_id), state.run_id),
+        (None, None, state.run_id),
+    ] {
+        state.first_execution_run_id = stored;
+        state.original_execution_run_id = original;
+        for kind in 0..5 {
+            let plan = plan(&state, kind, Payloads::default(), None, state.started_at);
+            let start =
+                build_successor_start(&closing(&state, kind), plan.as_ref(), state.started_at)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(start.first_execution_run_id, Some(expected), "kind {kind}");
+            assert_eq!(start.original_execution_run_id, None, "kind {kind}");
+        }
+    }
+}
+
 struct FrozenClose(Transition);
 impl Kernel for FrozenClose {
     fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject> {
@@ -364,6 +392,7 @@ async fn rejected_replacement_leaves_incumbent_uncommitted() {
         &mut LaneCache::new(&LaneConfig::default()),
         &mut None,
         &SystemClock,
+        None,
     )
     .await;
     assert!(result.is_err());

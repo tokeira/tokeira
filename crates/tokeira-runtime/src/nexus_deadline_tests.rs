@@ -151,6 +151,7 @@ fn callback_due_follows_lifecycle() {
         entry.timing = Some(CompletionCallbackTiming {
             state: state.clone(),
             next_attempt_at: Some(now),
+            waits: None,
         });
         match state {
             tokeira_kernel::CallbackState::BackingOff => {
@@ -162,6 +163,7 @@ fn callback_due_follows_lifecycle() {
     entry.timing = Some(CompletionCallbackTiming {
         state: tokeira_kernel::CallbackState::BackingOff,
         next_attempt_at: None,
+        waits: None,
     });
     assert_eq!(callback_due_at(&entry), None);
     entry.timing.as_mut().unwrap().next_attempt_at =
@@ -199,6 +201,7 @@ async fn nexus_and_callback_notify_only_earlier_deadlines() {
             timing: Some(CompletionCallbackTiming {
                 state: tokeira_kernel::CallbackState::BackingOff,
                 next_attempt_at: Some(due),
+                waits: None,
             }),
         });
         assert_eq!(notified(&nexus.wake).await, earlier);
@@ -276,7 +279,7 @@ proptest! {
         for delay in &delays {
             let mut op = operation(now); op.schedule_to_close_timeout = Some(Duration::milliseconds(*delay));
             nexus.insert(entry(&op));
-            callbacks.insert(CompletionCallbackTrackingEntry { run_key: RunKey::new(), shard_id: ShardId(0), callback_index: 0, timing: Some(CompletionCallbackTiming { state: tokeira_kernel::CallbackState::BackingOff, next_attempt_at: Some(now + Duration::milliseconds(*delay)) }) });
+            callbacks.insert(CompletionCallbackTrackingEntry { run_key: RunKey::new(), shard_id: ShardId(0), callback_index: 0, timing: Some(CompletionCallbackTiming { state: tokeira_kernel::CallbackState::BackingOff, next_attempt_at: Some(now + Duration::milliseconds(*delay)), waits: None }) });
         }
         let interval = std::time::Duration::from_millis(maximum);
         let expected = interval.min(std::time::Duration::from_millis(*delays.iter().min().unwrap() as u64));

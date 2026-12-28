@@ -222,6 +222,7 @@ pub(super) async fn commit_winner(
         start.run_id = run_id;
         start.run_key = run_key;
         start.first_execution_run_id = first;
+        start.original_execution_run_id = Some(run_id);
         Command::SignalWithStart(start)
     } else {
         let id = if holding == Holding::Start {
@@ -233,6 +234,7 @@ pub(super) async fn commit_winner(
         start.run_id = run_id;
         start.run_key = run_key;
         start.first_execution_run_id = first;
+        start.original_execution_run_id = Some(run_id);
         start.now = now;
         Command::Start(start)
     };

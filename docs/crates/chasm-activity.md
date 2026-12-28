@@ -33,15 +33,19 @@ State lives in the activity root itself rather than in a separate component
 `Internal` — another component in the same engine, applied in process — or
 `Nexus`, delivered over HTTP by an edge executor.
 
-Two rules are worth stating on their own.
+Three rules are worth stating on their own.
 
 - **Delivery does not change the outcome.** Status and close time are the
   activity's public result and are settled independently of whether a callback
   has been delivered.
-- **A terminal activity stays Running until its callbacks settle.**
+- **The stored lifecycle stays Running until the callbacks settle.**
   `lifecycle_of` reports `Running` while any callback is unsettled, so the
   Running-execution rebuild scan keeps finding the activity and can re-deliver
   after a restart. Without callbacks it is exactly `lifecycle_for`.
+- **The ID is free as soon as the activity has closed.** A start with the same ID asks
+  `lifecycle_for_start`, which goes by the status and ignores callbacks to receivers
+  outside the engine. Only an `Internal` callback keeps the ID taken, because the
+  component that waits for it recognizes the activity by the ID's latest run.
 
 Callbacks are gated: `ActivityConfig::enable_callbacks` is off by default,
 matching upstream's `activity.enableCallbacks` at `v1.32.0`. Attachment is

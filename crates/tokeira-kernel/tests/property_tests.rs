@@ -464,9 +464,9 @@ fn arb_annotations() -> impl Strategy<Value = CommandAnnotations> {
         prop::option::of(metadata),
     )
         .prop_map(|(event_group_markers, user_metadata)| CommandAnnotations {
-            nexus_header: Default::default(),
             event_group_markers,
             user_metadata,
+            ..Default::default()
         })
 }
 

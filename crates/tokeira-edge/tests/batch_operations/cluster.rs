@@ -31,6 +31,8 @@ use tokeira_proto::{
         batch::v1 as batch,
         common::v1::{Payload as WirePayload, Payloads as WirePayloads, WorkflowExecution},
         enums::v1::BatchOperationState as WireState,
+        schedule::v1::{Schedule, ScheduleAction, schedule_action::Action},
+        workflow::v1::NewWorkflowExecutionInfo,
     },
     workflowservice::{
         self as wire, start_batch_operation_request::Operation,
@@ -76,6 +78,8 @@ pub(crate) struct OpenWorkflows {
     pub(crate) errors: Mutex<VecDeque<anyhow::Error>>,
     /// The query and the token of each list.
     pub(crate) lists: Mutex<Vec<(Option<String>, Option<String>)>>,
+    /// How many deleted runs were reported.
+    pub(crate) deleted: AtomicUsize,
 }
 
 impl OpenWorkflows {
@@ -177,6 +181,7 @@ impl VisibilityApi for OpenWorkflows {
     }
 
     async fn apply_deletion(&self, _tombstone: tokeira_storage::ProjectionRecord) -> Result<()> {
+        self.deleted.fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 }
@@ -358,6 +363,18 @@ impl Cluster {
         runtime: RecordingRuntime,
         router: Arc<dyn EdgeRouter>,
     ) -> Node {
+        self.node_with_stores(host, ScheduleStore::default(), tasks, runtime, router)
+            .await
+    }
+
+    async fn node_with_stores(
+        &self,
+        host: BatchHost,
+        schedules: ScheduleStore,
+        tasks: RuntimeShutdownHandle,
+        runtime: RecordingRuntime,
+        router: Arc<dyn EdgeRouter>,
+    ) -> Node {
         let runtime = Arc::new(runtime);
         let batches = Arc::new(host);
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
@@ -386,7 +403,7 @@ impl Cluster {
                 tokeira_edge::HistoryWaitRegistry::default(),
                 WorkerRegistry::default(),
                 Arc::new(tokeira_runtime::InMemoryHeartbeatStore::default()),
-                Arc::new(ScheduleStore::default()),
+                Arc::new(schedules),
                 Arc::new(tokeira_runtime::InMemoryTaskQueueConfigStore::default()),
                 batches.clone(),
             );
@@ -669,4 +686,99 @@ fn start_request(workflow_id: &str, now: OffsetDateTime) -> StartRequest {
         eager_execution_accepted: false,
         inherited_versioning_info: None,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn local_batches_and_schedules_never_enter_the_shared_lists() {
+    let (cluster, targets) = Cluster::with_workflows(1).await;
+    let process = |name: &'static str, local: bool| {
+        let tasks = RuntimeShutdownHandle::new();
+        // A private repository models the two process-local maps in
+        // batch.rs and schedule.rs at v0.9.1. All nodes see the same runs.
+        let jobs = if local {
+            Arc::new(InMemoryStore::default())
+        } else {
+            cluster.store.clone()
+        };
+        cluster.node_with_stores(
+            BatchHost::new(jobs.clone(), name, tasks.clone()),
+            ScheduleStore::new(jobs, name, false, tasks.clone()),
+            tasks,
+            RecordingRuntime::default(),
+            Arc::new(LocalOnlyRouter),
+        )
+    };
+    async fn fill(node: &Node, name: &str, targets: &[WorkflowExecution]) {
+        node.start(listed(name, signal(), targets.to_vec()))
+            .await
+            .unwrap();
+        let schedule = Schedule {
+            spec: Some(Default::default()),
+            action: Some(ScheduleAction {
+                action: Some(Action::StartWorkflow(NewWorkflowExecutionInfo {
+                    workflow_id: format!("scheduled-{name}"),
+                    workflow_type: Some(tokeira_proto::common::WorkflowType {
+                        name: "test".into(),
+                    }),
+                    task_queue: Some(tokeira_proto::taskqueue::TaskQueue {
+                        name: "queue".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                })),
+            }),
+            ..Default::default()
+        };
+        node.grpc
+            .create_schedule(Request::new(wire::CreateScheduleRequest {
+                namespace: "default".into(),
+                schedule_id: name.into(),
+                request_id: name.into(),
+                schedule: Some(schedule),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+    }
+    async fn check(node: &Node, expected: &[&str]) {
+        let batches = node.list().await;
+        let schedules = node
+            .grpc
+            .list_schedules(Request::new(wire::ListSchedulesRequest {
+                namespace: "default".into(),
+                maximum_page_size: 10,
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner()
+            .schedules;
+        assert_eq!(
+            batches
+                .iter()
+                .map(|b| b.job_id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            schedules
+                .iter()
+                .map(|s| s.schedule_id.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    let old = process("old", true).await;
+    fill(&old, "local", &targets).await;
+    check(&old, &["local"]).await;
+    let new = process("new", false).await;
+    check(&new, &[]).await;
+    fill(&new, "shared", &targets).await;
+    check(&old, &["local"]).await;
+    check(&new, &["shared"]).await;
+    old.shut_down().await;
+    new.shut_down().await;
+    let replacement = process("replacement", false).await;
+    check(&replacement, &["shared"]).await;
+    replacement.shut_down().await;
 }

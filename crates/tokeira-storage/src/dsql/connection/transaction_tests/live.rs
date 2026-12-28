@@ -122,7 +122,9 @@ async fn dsql_transaction_start_cancellation_and_preservation() -> Result<()> {
         .idle_timeout(None)
         .connect(&url)
         .await?;
-    MigrationRunner::embedded().apply(&pool).await?;
+    MigrationRunner::embedded()
+        .apply(&pool, crate::dsql::DsqlPoolConfig::default().shard_count)
+        .await?;
     let creations = Arc::new(AtomicUsize::new(0));
     // At its starting size the reservoir keeps no place for rotation, so it
     // opens exactly its five connections and nothing more until one leaves.

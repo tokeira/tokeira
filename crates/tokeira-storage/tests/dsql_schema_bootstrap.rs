@@ -7,6 +7,9 @@
 //! the exact metadata left by the failed startup. Neither case performs destructive
 //! cleanup or downgrades a database after an interrupted run.
 
+#[path = "support/creation.rs"]
+mod creation;
+
 use std::time::{Duration as StdDuration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
@@ -19,6 +22,8 @@ use tokeira_storage::dsql::{
 };
 
 const DISPOSABLE_ACKNOWLEDGEMENT: &str = "MUTATE_DISPOSABLE_EMPTY_DATABASE";
+/// No node serves these stores. Creation records some count all the same.
+const SHARD_COUNT: u32 = 8;
 
 #[tokio::test]
 #[ignore = "mutates an explicitly acknowledged disposable DSQL database; set TOKEIRA_DSQL_SCHEMA_BOOTSTRAP_TEST_DATABASE_URL and TOKEIRA_DSQL_SCHEMA_BOOTSTRAP_TEST_ACK"]
@@ -81,6 +86,7 @@ async fn token_zero_empty_ledger_state_converges_through_the_embedded_target() -
             &mut connection,
             &ControlLeaseAcquireRequest {
                 claim_name: "schema-migration".to_owned(),
+                holder_release: None,
                 cluster,
                 owner_id: format!("schema-bootstrap-{}", uuid::Uuid::new_v4()),
                 lease_duration: Duration::minutes(5),
@@ -96,6 +102,7 @@ async fn token_zero_empty_ledger_state_converges_through_the_embedded_target() -
         .apply_decision(
             &mut connection,
             &restart_decision,
+            SHARD_COUNT,
             &leases,
             &mut migration_guard,
             &migration_gate,
@@ -122,7 +129,7 @@ async fn token_zero_empty_ledger_state_converges_through_the_embedded_target() -
             legacy_backfill: false,
         }
     );
-    Ok(())
+    creation::check(&mut connection, &database_url, SHARD_COUNT).await
 }
 
 #[tokio::test]
@@ -185,6 +192,7 @@ async fn v68_upgrade_installs_chasm_tables_and_reaches_the_target() -> Result<()
             &mut connection,
             &ControlLeaseAcquireRequest {
                 claim_name: "schema-migration".to_owned(),
+                holder_release: None,
                 cluster,
                 owner_id: format!("schema-upgrade-{}", uuid::Uuid::new_v4()),
                 lease_duration: Duration::minutes(5),
@@ -195,7 +203,14 @@ async fn v68_upgrade_installs_chasm_tables_and_reaches_the_target() -> Result<()
         .await?;
     let gate = OwnershipAdmissionGate::for_guard(&guard);
     let application = runner
-        .apply_decision(&mut connection, &decision, &leases, &mut guard, &gate)
+        .apply_decision(
+            &mut connection,
+            &decision,
+            SHARD_COUNT,
+            &leases,
+            &mut guard,
+            &gate,
+        )
         .await;
     let release = leases.release(&mut connection, &guard, &gate).await;
     assert_eq!(application?.applied, usize::try_from(target - 68)?);
@@ -302,5 +317,12 @@ async fn verify_target_boundary(
     .await?;
     assert_eq!(u32::try_from(schema_version)?, contract.target_version);
     assert_eq!(digest, contract.migration_set_digest);
+    let finished: bool = sqlx::query_scalar(
+        "SELECT finished_at IS NOT NULL FROM store_upgrade WHERE data_version = $1",
+    )
+    .bind(i32::try_from(tokeira_types::data_version::DATA_VERSION.0)?)
+    .fetch_one(&mut *connection)
+    .await?;
+    assert!(finished);
     Ok(())
 }

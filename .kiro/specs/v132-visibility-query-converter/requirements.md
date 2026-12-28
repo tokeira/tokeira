@@ -790,7 +790,7 @@ in development and in production, including the error that tells me how to fix i
       `VALUES`, then `FOR` or `FROM` and a table name. `NEXT VALUE` means one.
     - A system variable starting with `@@` is one identifier, including
       embedded dots, single quotes, double quotes and backquotes.
-19. WHEN workflow List, Scan, archived List, Count or activity List or Count
+19. WHEN workflow List, Scan, Count or activity List or Count
     encounters an unclassified error executing the SQL, THE endpoint SHALL
     return `UNAVAILABLE` with the operation prefix in 13.7. For example,
     Scan uses `ListWorkflowExecutions operation failed.` and a grouped

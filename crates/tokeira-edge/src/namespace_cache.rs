@@ -200,11 +200,17 @@ pub trait NamespaceCache: Send + Sync + 'static {
         Err(anyhow!("atomic namespace rename is not supported"))
     }
 
-    /// Remove by immutable ID after reclaim. A missing record is already done;
-    /// a later registration reusing its name must never be removed.
-    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
-        let _ = namespace_id;
-        Err(anyhow!("namespace removal by ID is not supported"))
+    /// Remove `namespace` after its reclaim, only while it is stored exactly as the
+    /// caller read it. A missing record is already done, and a later registration that
+    /// reuses the name is another record.
+    ///
+    /// # Errors
+    ///
+    /// [`NamespaceWriteError::Conflict`] when the record under this ID is another one:
+    /// its deletion was repeated, or `default` was registered again under its fixed ID.
+    async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
+        let _ = namespace;
+        Err(anyhow!("conditional namespace removal is not supported"))
     }
 
     /// Remove and return a namespace record by its current name.
@@ -371,11 +377,15 @@ impl NamespaceCache for InMemoryNamespaceCache {
         Ok(())
     }
 
-    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
-        self.inner
-            .write()
-            .await
-            .retain(|_, namespace| namespace.namespace_id != namespace_id);
+    async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
+        let mut inner = self.inner.write().await;
+        let stored = inner
+            .values()
+            .find(|stored| stored.namespace_id == namespace.namespace_id);
+        if stored.is_some_and(|stored| stored != namespace) {
+            return Err(NamespaceWriteError::Conflict.into());
+        }
+        inner.retain(|_, stored| stored.namespace_id != namespace.namespace_id);
         Ok(())
     }
 

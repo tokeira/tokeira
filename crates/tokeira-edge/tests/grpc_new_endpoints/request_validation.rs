@@ -70,6 +70,9 @@ const QUEUE: &str = "validation";
 #[cfg(feature = "test-support")]
 #[path = "current_run.rs"]
 mod current_run;
+#[cfg(feature = "test-support")]
+#[path = "shard_answers.rs"]
+mod shard_answers;
 
 const WORKFLOW: &str = "validation";
 const ACTIVITY: &str = "activity";
@@ -2920,6 +2923,10 @@ struct DeploymentWrites {
     store: Arc<InMemoryStore>,
     fail_listing: AtomicBool,
     fail_registration: AtomicBool,
+    #[cfg(feature = "dsql-integration")]
+    refusals: AtomicUsize,
+    #[cfg(feature = "dsql-integration")]
+    stored: std::sync::Mutex<Option<Vec<u8>>>,
     writes: AtomicUsize,
     draining: Notify,
     stall: bool,
@@ -2931,6 +2938,25 @@ impl WorkerDeploymentRepository for DeploymentWrites {
         if self.fail_registration.load(Ordering::Relaxed) {
             anyhow::bail!("deployment storage failed");
         }
+        #[cfg(feature = "dsql-integration")]
+        {
+            tokeira_storage::dsql::run_repository::repeat_read_for_test(|| {
+                if self
+                    .refusals
+                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1))
+                    .is_ok()
+                {
+                    return tokeira_storage::test_hooks::repository::backend_fault(
+                        tokeira_storage::test_hooks::StoreFault::SerializationConflict,
+                    );
+                }
+                Ok(())
+            })
+            .await?;
+            if let Some(bytes) = self.stored.lock().unwrap().as_ref() {
+                return tokeira_storage::dsql::codec::decode_worker_deployment(bytes).map(Some);
+            }
+        }
         self.store.load_deployment(key).await
     }
 
@@ -2940,6 +2966,10 @@ impl WorkerDeploymentRepository for DeploymentWrites {
         expected: Option<ConflictToken>,
     ) -> Result<DeploymentCasResult> {
         self.writes.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "dsql-integration")]
+        if let Some(bytes) = self.stored.lock().unwrap().as_mut() {
+            *bytes = tokeira_storage::dsql::codec::encode_worker_deployment(&record)?;
+        }
         let draining = record
             .versions
             .values()
@@ -2997,6 +3027,10 @@ async fn observe_deployment_writes(
         store: store.clone(),
         fail_listing: AtomicBool::new(false),
         fail_registration: AtomicBool::new(false),
+        #[cfg(feature = "dsql-integration")]
+        refusals: AtomicUsize::new(0),
+        #[cfg(feature = "dsql-integration")]
+        stored: Default::default(),
         writes: AtomicUsize::new(0),
         draining: Notify::new(),
         stall,
@@ -3516,6 +3550,98 @@ async fn deployment_queues_observed(stall: bool) -> (WorkflowServiceGrpc, Arc<De
         .await
         .unwrap();
     observe_deployment_writes(store, stall).await
+}
+
+#[cfg(feature = "dsql-integration")]
+#[tokio::test]
+async fn deployment_reads_repeat_refusals_and_preserve_a_later_suffix() {
+    let (grpc, writes) = deployment_queues_observed(false).await;
+    let describe = async || {
+        grpc.describe_worker_deployment(Request::new(
+            workflowservice::DescribeWorkerDeploymentRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+            },
+        ))
+        .await
+    };
+    writes.refusals.store(1, Ordering::Relaxed);
+    describe().await.unwrap();
+    writes.refusals.store(6, Ordering::Relaxed);
+    let refused = describe().await.unwrap_err();
+    assert_eq!(refused.code(), Code::ResourceExhausted);
+    assert_eq!(
+        refused.message(),
+        "too many requests issued to Worker Deployment 'd'. Please try again later"
+    );
+    assert_eq!(writes.refusals.swap(0, Ordering::Relaxed), 1);
+
+    let record = writes
+        .store
+        .load_deployment(&DeploymentKey {
+            namespace_id: tokeira_types::DEFAULT_NAMESPACE_ID,
+            deployment_name: DeploymentName("d".into()),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let mut bytes = tokeira_storage::dsql::codec::encode(&record).unwrap();
+    bytes.extend([255, 1, 2]);
+    *writes.stored.lock().unwrap() = Some(bytes.clone());
+    let before = writes.store.snapshot().await.unwrap();
+    let count = writes.writes.load(Ordering::Relaxed);
+    let read = describe().await.unwrap_err();
+    let change = grpc
+        .set_worker_deployment_current_version(Request::new(
+            workflowservice::SetWorkerDeploymentCurrentVersionRequest {
+                namespace: "default".into(),
+                deployment_name: "d".into(),
+                build_id: "b1".into(),
+                identity: "operator".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    for status in [read, change] {
+        assert_eq!(status.code(), Code::Unavailable, "{status:?}");
+        assert_eq!(
+            status.message(),
+            "stored data is not readable by this node, please retry"
+        );
+    }
+    assert_eq!(writes.writes.load(Ordering::Relaxed), count);
+    assert_eq!(*writes.stored.lock().unwrap(), Some(bytes));
+    assert_eq!(writes.store.snapshot().await.unwrap(), before);
+
+    // Metadata that no longer fits is the caller's to change, so the caller reads how.
+    let bytes = tokeira_storage::dsql::codec::encode_worker_deployment(&record).unwrap();
+    *writes.stored.lock().unwrap() = Some(bytes.clone());
+    let too_large = grpc
+        .update_worker_deployment_version_metadata(Request::new(
+            workflowservice::UpdateWorkerDeploymentVersionMetadataRequest {
+                namespace: "default".into(),
+                deployment_version: Some(deployment_version("d", "b1")),
+                upsert_entries: [(
+                    "notes".to_owned(),
+                    Payload {
+                        data: vec![0; 1_100_000],
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+                identity: "operator".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap_err();
+    assert_eq!(too_large.code(), Code::FailedPrecondition, "{too_large:?}");
+    assert!(
+        too_large.message().contains("Reduce version metadata"),
+        "{too_large:?}"
+    );
+    assert_eq!(*writes.stored.lock().unwrap(), Some(bytes));
 }
 
 fn route_to(form: &str, build: &str) -> RouteOverride {
@@ -4056,11 +4182,7 @@ async fn restore_without_worker_observations(
     *runs = codec::encode(&entries).unwrap();
     bytes.truncate(offset);
     bytes.extend(codec::encode(&(SNAPSHOT_EXTENSION_MAGIC, sections)).unwrap());
-    let restored = Arc::new(InMemoryStore::from_snapshot(&bytes).unwrap());
-    tokeira_storage::prepare_execution_placement(restored.as_ref())
-        .await
-        .unwrap();
-    restored
+    Arc::new(InMemoryStore::from_snapshot(&bytes).unwrap())
 }
 
 #[tokio::test]

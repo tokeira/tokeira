@@ -73,8 +73,9 @@ Show the four defects first, on both stores, with tests that fail on the current
 - [x] 6. Runtime
   - [x] 6.1 Add the purger, started with the runtime's other loops
     - _Requirements: 2.5, 2.9_
-  - [x] 6.2 Make `delete_workflow` return after the first transaction, which it runs with the handoff to the purger in a task the caller's cancellation doesn't stop. Add `DeleteWorkflowRequest::purge_inline`, set by the batch delete and the namespace's reclaim, which purges before returning and hands a failed purge to the purger
+  - [x] 6.2 Keep caller departure from cancelling an admitted deletion. Wait for the inline purge for a batch or namespace deletion.
     - _Requirements: 2.5, 2.6_
+    - DONE. The runtime tracks the deletion and warns if termination commits without confirmed removal. Tests cover caller departure, the receiving gate's place, silent reads, trace lifetime and shutdown.
   - [x] 6.3 Hand a failed materialization's successor to the purger from the lane
     - _Requirements: 2.9_
     - DONE: the lane purges the successor itself before it answers, since it runs the materialization and holds no purger handle, and `reset_workflow` then hands the successor to the purger, which retries a purge that failed.

@@ -49,6 +49,7 @@ enum Behavior {
 /// unreachable — the callback handler never calls them.
 struct FakeRuntime {
     behavior: Behavior,
+    upgrade_unfinished: bool,
     calls: Mutex<Vec<(RunKey, String, i64, NexusResolution)>>,
 }
 
@@ -56,6 +57,7 @@ impl FakeRuntime {
     fn new(behavior: Behavior) -> Self {
         Self {
             behavior,
+            upgrade_unfinished: false,
             calls: Mutex::new(Vec::new()),
         }
     }
@@ -67,6 +69,10 @@ impl FakeRuntime {
 
 #[async_trait]
 impl WorkflowRuntimeApi for FakeRuntime {
+    fn upgrade_unfinished(&self) -> bool {
+        self.upgrade_unfinished
+    }
+
     async fn resolve_nexus_operation(
         &self,
         run_key: RunKey,
@@ -225,6 +231,7 @@ impl WorkflowRuntimeApi for FakeRuntime {
         _execution: ExecutionRef,
         _query_type: String,
         _query_args: Payloads,
+        _reject_condition: tokeira_proto::enums::QueryRejectCondition,
         _timeout: std::time::Duration,
     ) -> Result<QueryResult> {
         unreachable!()
@@ -313,6 +320,7 @@ proptest! {
     ) {
         let run_key = RunKey(Uuid::from_u128(run));
         let request = NexusTaskRequest::StartOperation {
+            endpoint: "endpoint".into(),
             service: "service".into(),
             operation: "operation".into(),
             request_id: operation_id.clone(),
@@ -321,7 +329,7 @@ proptest! {
             callback_url: Some(SYSTEM_CALLBACK_URL.into()),
             callback_token: Some(encoded_token(run_key, &operation_id, event_id)),
         };
-        let wire = nexus_task_to_proto_request(&request, time::OffsetDateTime::UNIX_EPOCH).unwrap();
+        let wire = nexus_task_to_proto_request(&request).unwrap();
         let Some(Variant::StartOperation(start)) = wire.variant else {
             panic!("expected a start operation");
         };
@@ -755,80 +763,88 @@ async fn wrong_version_token_is_bad_request() {
     assert!(runtime.calls().is_empty());
 }
 
+/// The messages of `completionHTTPHandler.ServeHTTP`
+/// (`common/nexus/nexusrpc/completion.go:257-303 @ v1.32.0`), and of the handler behind it
+/// for a result (`service/frontend/nexus_completion_http_handler.go:219-224 @ v1.32.0`).
 #[tokio::test]
-async fn missing_state_header_is_bad_request() {
+async fn a_completion_that_cannot_be_read_is_refused_in_the_words_of_v1_32_0() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
     let token = encoded_token(RunKey::new(), "op-7", 29);
-
-    let response = handle_nexus_callback(
-        &runtime,
-        Some(&token),
-        None,
-        None,
-        &nexus_content_type_header(None),
-        b"",
-    )
-    .await;
-
-    assert_eq!(response.status, 400);
-    assert!(runtime.calls().is_empty());
-}
-
-#[tokio::test]
-async fn unknown_state_is_bad_request() {
-    let runtime = FakeRuntime::new(Behavior::Accepted);
-    let token = encoded_token(RunKey::new(), "op-8", 31);
-
-    let response = handle_nexus_callback(
-        &runtime,
-        Some(&token),
-        None,
-        Some("running"),
-        &nexus_content_type_header(None),
-        b"",
-    )
-    .await;
-
-    assert_eq!(response.status, 400);
-    assert!(runtime.calls().is_empty());
-}
-
-#[tokio::test]
-async fn failed_without_json_content_type_is_bad_request() {
-    let runtime = FakeRuntime::new(Behavior::Accepted);
-    let token = encoded_token(RunKey::new(), "op-9", 37);
-
-    let response = handle_nexus_callback(
-        &runtime,
-        Some(&token),
-        None,
-        Some("failed"),
-        // Missing the required `application/json` content type.
-        &nexus_content_type_header(None),
-        &failure_body("boom"),
-    )
-    .await;
-
-    assert_eq!(response.status, 400);
-    assert!(runtime.calls().is_empty());
-}
-
-#[tokio::test]
-async fn failed_with_malformed_body_is_bad_request() {
-    let runtime = FakeRuntime::new(Behavior::Accepted);
-    let token = encoded_token(RunKey::new(), "op-10", 41);
-
-    let response = handle_nexus_callback(
-        &runtime,
-        Some(&token),
-        None,
-        Some("failed"),
-        &nexus_content_type_header(Some("application/json")),
-        b"{ this is not valid json",
-    )
-    .await;
-
-    assert_eq!(response.status, 400);
+    let json = Some("application/json");
+    for (state, content_type, body, message) in [
+        (None, None, "", r#"invalid request operation state: """#),
+        (
+            Some("run\"ning"),
+            json,
+            "{}",
+            r#"invalid request operation state: "run\"ning""#,
+        ),
+        (
+            Some("failed"),
+            None,
+            "{}",
+            r#"invalid request content type: """#,
+        ),
+        (
+            Some("canceled"),
+            Some(r#"text/plain; charset="x""#),
+            "{}",
+            r#"invalid request content type: "text/plain; charset=\"x\"""#,
+        ),
+        (
+            Some("failed"),
+            json,
+            "{ this is not valid json",
+            "failed to decode Failure from request body",
+        ),
+        (
+            Some("succeeded"),
+            Some("application/x-temporal-payload"),
+            "\u{7f}",
+            "invalid result content",
+        ),
+    ] {
+        let response = handle_nexus_callback(
+            &runtime,
+            Some(&token),
+            None,
+            state,
+            &nexus_content_type_header(content_type),
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(response, CallbackResponse::bad_request(message));
+    }
+    // 0.9.1 tries again after a 413 only, and its form of a failure can be the larger one.
+    let upgrading = FakeRuntime {
+        upgrade_unfinished: true,
+        ..FakeRuntime::new(Behavior::Accepted)
+    };
+    for (state, message, during_an_upgrade) in [
+        (
+            Some("failed"),
+            "failed to read Failure from request body",
+            413,
+        ),
+        (
+            Some("canceled"),
+            "failed to read Failure from request body",
+            413,
+        ),
+        (Some("succeeded"), "invalid result content", 400),
+        (None, r#"invalid request operation state: """#, 400),
+    ] {
+        let refusal = CallbackResponse::bad_request(message);
+        assert_eq!(tokeira_edge::unreadable_body(state), refusal);
+        assert_eq!(tokeira_edge::oversized_body(&runtime, state), refusal);
+        assert_eq!(
+            tokeira_edge::oversized_body(&upgrading, state),
+            CallbackResponse {
+                status: during_an_upgrade,
+                ..refusal
+            }
+        );
+    }
     assert!(runtime.calls().is_empty());
 }
 

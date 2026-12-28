@@ -206,8 +206,7 @@ mod tests {
     };
     use tokeira_proto::public::temporal::api::{common::v1::Payload, nexus::v1 as nexus};
     use tokeira_runtime::{
-        NexusHttpTaskRequestVariant, NexusTaskBroker, NexusTaskRequest,
-        nexus::InMemoryNexusEndpointStore,
+        NexusEndpointRegistry, NexusHttpTaskRequestVariant, NexusTaskBroker, NexusTaskRequest,
     };
     use tokeira_types::{DEFAULT_NAMESPACE_ID, TaskQueueName};
 
@@ -244,7 +243,7 @@ mod tests {
             .expect("namespace");
         Arc::new(NexusHttpHandler::new(
             namespaces,
-            Arc::new(InMemoryNexusEndpointStore::new()),
+            NexusEndpointRegistry::default(),
             broker,
             NexusHttpWaiterRegistry::default(),
             Arc::new(PermissiveNexusHttpAuthorizer),

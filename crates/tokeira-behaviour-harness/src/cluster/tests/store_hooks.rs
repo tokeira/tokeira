@@ -165,7 +165,6 @@ fn every_example_preserves_responses_and_records_repeatable_store_keys() {
                 let mut calls = hook.calls.lock().unwrap().clone();
                 assert!(!calls.is_empty());
                 assert_eq!(calls.len(), hook.records().len());
-                assert!(calls.iter().any(|c| c.method == "placement_ready"));
                 for call in &calls {
                     assert!(!call.key.task.0.is_empty());
                     assert!(!call.resources.is_empty(), "{}", call.method);

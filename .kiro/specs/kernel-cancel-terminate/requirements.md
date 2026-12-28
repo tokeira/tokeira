@@ -28,7 +28,7 @@ The three workflow commands are issued by workflow code within `WorkflowTaskComp
 - **LoadedRun**: Either `Absent` (run does not exist) or `Existing(WorkflowState)`.
 - **TransitionBuilder**: Internal helper that assembles a Transition by emitting events with contiguous IDs and incrementing transition_seq exactly once on `finish()`.
 - **PendingWorkflowTask**: The authoritative record that a WFT exists for the run, tracking logical_seq, scheduled/started event IDs, and attempt count.
-- **StickyAffinity**: Worker preference recorded on run state when a worker provides a sticky_ttl during WorkflowTaskStarted.
+- **StickyAffinity**: Worker preference recorded on run state: the worker identity, queue and schedule-to-start timeout accepted at completion.
 - **WFT**: Workflow Task — the unit of work dispatched to a worker for executing workflow code.
 - **Event_ID**: User-visible monotonic position in workflow history, assigned by the Kernel at emit time.
 - **Transition_Seq**: Internal fence/checkpoint number for committed state transitions.

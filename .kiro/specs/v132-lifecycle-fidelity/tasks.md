@@ -605,8 +605,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   - [x] 11.1 Keep separate execution and run fields through start, signal,
     schedule, child and successor creation.
     - DONE. Requests and events keep explicit zeros. Live state and replay
-      project only positive limits. The release floor rule specifies the
-      older representation and the effect of an unlowered zero.
+      project only positive limits.
     - _Requirements: 28.7–28.15_
   - [x] 11.2 Check Property 32 for omitted, zero and positive durations.
     - DONE. `zero_timeout_admission_and_deadlines` generates both fields
@@ -619,7 +618,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
     - _Requirements: 28.6–28.15_
   - [x] 11.4 Check for deferred timeout handling.
     - DONE. The start and successor paths use recorded fields without
-      a chain walk. The release floor rule is in the design.
+      a chain walk.
     - _Requirements: 28.11–28.15_
   - [x] 11.5 Return the selected run's timeout fields in Describe.
     - DONE. The engine uses positive limits from state or reads event 1
@@ -634,8 +633,9 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
 
   - [x] 11.7 Store the execution deadline and preserve earlier starts.
     - DONE. Only a recorded deadline selects the appended variant.
-      Frozen bytes check both earlier forms. An unlimited start keeps
-      TKH2 and snapshot version 8 when no other field needs a newer layout.
+      Frozen bytes check both earlier forms. A start without a limit keeps
+      its bytes and snapshot version 8 when no other field needs more.
+      An explicit limit of zero needs snapshot version 9.
     - _Requirements: 28.17–28.19_
   - [x] 11.8 Test Property 33 and deadline propagation through every start.
     - DONE. Generated starts check rounding. Examples cover child transfer,
@@ -696,6 +696,25 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
       a restore response from the pre-commit read and a reset whose
       scheduled event lacks the current policy.
     - _Requirements: 29.14, 29.17, 29.18_
+  - [x] 12.12 Use one retry decision for a failed run and for a run timeout.
+    - DONE. Runtime and wire checks cover the requested delay with its bounds,
+      excluded types, used attempts, cron runs, both timeouts and an engine
+      restored from its store.
+    - _Requirements: 29.19, 29.20, 29.21_
+  - [x] 12.13 Name the first, original and continued run of every start.
+    - DONE. Wire checks cover a start with and without a signal, a schedule,
+      a child, a retry, a cron run, a continue-as-new run, a reset and a
+      reset of its run, all but the schedule on an engine restored from its
+      store. Runtime checks cover the rows of 0.9.1.
+    - _Requirements: 29.22, 29.23_
+  - [x] 12.14 Know a child that 0.9.1 reset by the first run of its chain.
+    - DONE. Runtime checks build the rows of 0.9.1 for a reset child, the
+      runs after it and a reset parent. They cover the result, each close
+      policy, a parent's reset, a stranger with the same workflow ID, earlier
+      runs that are gone or damaged and a node of 0.9.1 that owns the target.
+      A wire check covers Describe and the parent's result on an engine
+      restored from its store.
+    - _Requirements: 29.24_
 - [x] 13. Hold deliveries to an unavailable destination.
   - [x] 13.1 Bound the local breaker and test Property 35.
     - DONE. A model checks admissions, clock steps, late outcomes and
@@ -1599,6 +1618,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   "12.1": ["11.10"], "12.2": ["11.10"], "12.3": ["11.8"],
   "12.4": [], "12.5": [], "12.6": ["11.8"], "12.7": ["12.1", "12.2"],
   "12.8": ["12.4"], "12.9": ["12.7"], "12.10": ["12.7"], "12.11": ["12.9"],
+  "12.12": [], "12.13": ["12.12"], "12.14": ["12.13"],
   "13.1": [], "13.2": ["13.1"], "13.3": ["13.2"],
   "25.1": ["1.30"], "25.2": ["1.29"], "25.3": ["25.1"],
   "25.4": ["25.1"], "25.5": ["25.1"], "25.6": ["25.5"],
@@ -1909,8 +1929,8 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   `service/history/workflow/update/registry.go:189-204, 238-281`;
   `service/history/historybuilder/event_factory.go:432-474`;
   `service/history/ndc/workflow_resetter.go:970-1013 @ v1.32.0`). The three event
-  forms are appended to `HistoryEventKind`; the earlier forms are read and not
-  written, and a release without the three cannot read a batch that holds one.
+  forms are appended to `HistoryEventKind`. A stored batch holds the earlier form in
+  the place of each, so that release 0.9.1 can read it, and the rest beside it.
   Property 24 runs 256 cases in
   `crates/tokeira-kernel/tests/admitted_updates_after_restart.rs` and 256 over reset
   reapply in `crates/tokeira-runtime/src/lane/tests/reset_reapply_updates.rs`.

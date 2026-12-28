@@ -105,7 +105,7 @@ the parent's or predecessor's accumulator through versioning info.
 
 | State | Meaning | Encoding | Source |
 |---|---|---|---|
-| `None` | Legacy/unseeded state; not an input to an applying commit | No tag 3 | Requirements 2.4, 2.17 |
+| `None` | Unseeded state, such as a converted run's until its next write; not an input to an applying commit | No tag 3 | Requirements 2.4, 2.17 |
 | `Some([])` | Ready, no accumulated keyword-list entries | Tag 3 with encoded empty vector | Requirements 2.5-2.6, 2.13, 2.16 |
 | `Some(values)` | Ready, preceding image's ordered list | Tag 3 with exactly those strings | Requirements 2.1-2.3, 3.1 |
 
@@ -130,9 +130,10 @@ Do not newly reject an otherwise valid section solely because its values repeat.
 `snapshot_extension` already nests each run's `encode_state_extension` result in
 the snapshot's run-state section. Reuse that path and `apply_snapshot_extension`;
 do not add another snapshot tag or change `SnapshotDoc.runs`' positional layout.
-Legacy decoders continue to ignore this new run-state section when they can read
-the surrounding snapshot format; the mixed-writer tests use the supported
-pre-accumulator codec, not an assumed older snapshot format.
+0.9.x reads and writes this section. In the tests it writes through copies of 0.9.1's
+own decoders and encoders (`crates/tokeira-storage/src/previous_release/`). The frozen
+codec of the releases before 0.6.0, which have no section, writes only the past of a
+converted run.
 
 ## Components and interfaces
 
@@ -306,8 +307,8 @@ and [DSQL client transaction parameters](https://docs.aws.amazon.com/aurora-dsql
 This intentionally retains the cross-partition lookup **only on an unseeded load**.
 A full-primary-key lookup computed from today's partition count can miss a legacy
 row. No index or partition-history registry is introduced to optimize this one
-migration path. A load can repeat it after eviction before persistence or after a
-legacy writer drops the section. It is not promised to happen once per run forever.
+migration path. A load repeats it after each eviction until a transition has written
+the list. From then on no writer drops the section, so the run isn't seeded again.
 
 Do not add a `transition_seq <= loaded_seq` predicate: a newer image in the same
 snapshot is an inconsistency to report, not a row to hide. Validate the row sequence
@@ -368,19 +369,27 @@ or protocol field is required.
 
 ## Recovery, mixed writers and later deletion
 
-The new writer's image is identical to the baseline image. Therefore an old writer
-can consume that image, ignore tag 3 and produce the next baseline image; a new
-reader can then seed from it. This compatibility argument depends on retaining the
-latest image, and on leaving the deferred behavioural corrections out of this slice.
+The writer beside this release is 0.9.x. It reads and writes tag 3, seeds a missing
+list when it loads a run, and refuses to commit a run without one. So whichever of the
+two releases wrote a run last, its state has the list, and the next load by either
+needs no image.
 
-Later deletion must enforce both requirements: no legacy writer or rollback can
-rewrite an affected run, and that run's **stored** state has tag 3. A ready lane
-copy, a minimum binary version alone, or a no-op response proves neither condition.
-This design provides no deletion eligibility API, since the later work must decide
-how it proves those conditions without racing a writer.
+A release before 0.6.0 is no such writer. It has no tag 3 and would drop the list. But
+it can't read a run that 0.9.1 has written or converted, and the conversion needs every
+writer stopped. What such a release leaves is the converted run: 0.9.1 has added the
+outbound part and one transition, and nothing has put the list into the state yet. Each
+load seeds that run from its image, or on DSQL from its applied value if that is newer,
+until its next write.
+
+Later deletion must enforce both requirements: no writer that drops the list can
+rewrite an affected run, and that run's **stored** state has tag 3, or on DSQL its
+applied value is at least as new as the image. A ready lane copy, a minimum binary
+version alone, or a no-op response proves neither condition. This design provides no
+deletion eligibility API. [projection-passes](../projection-passes/bugfix.md) proves
+those conditions without racing a writer.
 
 Once both conditions hold, ordinary commits can continue after every old applied
-image has been removed. For a legacy run whose recovery image was already lost,
+image has been removed. For a converted run whose recovery image was already lost,
 the empty seed matches the baseline's missing-image result; history reconstruction
 would change the selected preservation contract and is not added here.
 
@@ -448,11 +457,12 @@ malformed tag-3 payloads or framing SHALL fail rather than return decoded state.
 
 ### Property 6: restart, legacy writers and pruning
 
-*For any* baseline-equivalent sequence of eviction, restart, legacy writer cycles
-and successful new commits, the next new commit SHALL retain the baseline list.
-Seeding discarded before persistence SHALL not count as durable readiness. Once
-legacy writers are excluded and the run is durably ready, deleting all applied
-images SHALL leave later images identical to a control run with images retained.
+*For any* run, a converted one included, and *any* sequence of evictions, restarts and
+successful commits by this release and by 0.9.1, each load SHALL return the run's
+list, and each commit SHALL store it and write it in the image. Seeding discarded
+before persistence SHALL not count as durable readiness. Once the run is durably
+ready, deleting all applied images SHALL leave later images identical to a control run
+with images retained, and a write by 0.9.1 SHALL keep the list.
 
 **Validates: Requirements 1.3, 2.14, 2.15, 2.20, 4.1, 4.2.**
 
@@ -509,7 +519,7 @@ production test switches or modified shared configuration are needed.
 | 3 | Kernel `tests/golden_tests.rs`, storage reset contracts on both backends, runtime successor tests in `runtime/workflow_task.rs` and reset bookkeeping in `src/projection_accumulator_tests.rs` |
 | 4 | Seed-helper and memory load contracts in `tokeira-storage/src/projection_accumulator_tests.rs`; DSQL legacy loads and channel-coordinated snapshot schedules in `src/dsql/run_repository/projection_accumulator_tests.rs` |
 | 5 | Existing codec and snapshot test modules in `codec.rs` and `memory.rs` |
-| 6 | Shared memory/DSQL survival contracts, frozen reader/writer in `tokeira-storage/src/projection_accumulator_legacy_codec.rs`, and runtime lane eviction/reload tests |
+| 6 | Shared memory/DSQL survival contracts, 0.9.1's decoders and encoders in `tokeira-storage/src/previous_release/`, the frozen writer of a converted run's past in `tokeira-storage/src/projection_accumulator_legacy_codec.rs`, and runtime lane eviction/reload tests |
 | 7 | Memory/DSQL repository contracts and runtime lane OCC tests; deletion tests for both stores |
 | 8 | Both repository contracts and `tokeira-runtime/tests/runtime_run_growth.rs` |
 
@@ -550,11 +560,12 @@ Named regressions supplement the properties:
   seed and statistics always come from one accepted snapshot.
 - Snapshot immediately after seed-only load still represents an unseeded durable
   run; snapshot after successful commit preserves the section across restart.
-- An actual legacy cycle reads a new state while ignoring tag 3, uses the old
-  projection merge, writes without tag 3, and is then reseeded by the new reader.
-- Negative pruning controls show why each retention prerequisite is necessary:
-  prune an unseeded run after excluding old writers, or prune a seeded run before
-  a legacy rewrite. The positive pruning property excludes both schedules.
+- A converted run has no tag 3, and its latest image is one transition older than its
+  state. The first load seeds the list from that image, and the first write by either
+  release stores it.
+- 0.9.1 writes a durably ready run whose images are all gone: the list stays.
+- A negative pruning control shows why readiness is necessary: an unseeded run whose
+  images are gone, and which has no applied value, starts with an empty list.
 - Growth at exactly the threshold succeeds; one encoded byte above it produces
   the existing breach response. Include the framing overhead of `Some([])`.
 

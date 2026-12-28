@@ -5,7 +5,6 @@ use super::*;
 use crate::runtime::workflow_task::{
     directive_target_with_revision, routing_config_target, tests::open_state,
 };
-use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use std::sync::RwLock;
 use tokeira_kernel::{
     OperationIncarnation, OperationKey, OperationKind, VersioningBehavior, WorkflowVersioningInfo,
@@ -450,6 +449,7 @@ async fn a_read_goes_on_for_the_others_when_the_caller_that_began_it_goes_away()
 
 fn cancel_request() -> crate::NexusTaskRequest {
     crate::NexusTaskRequest::CancelOperation {
+        endpoint: "endpoint".into(),
         service: "service".into(),
         operation: "cancel".into(),
         operation_id: "operation".into(),
@@ -2015,6 +2015,7 @@ async fn skipped_activity_and_nexus_keep_their_split_when_the_workflow_queue_rec
             queue.clone(),
             "waiter".into(),
             crate::NexusTaskRequest::CancelOperation {
+                endpoint: "endpoint".into(),
                 service: "svc".into(),
                 operation: "cancel".into(),
                 operation_id: "op".into(),
@@ -2193,7 +2194,8 @@ async fn legacy_answers_survive_an_unrelated_change_and_snapshot_restart() {
     let restored =
         Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap());
     let registry = registry_for_store_at(restored.clone(), OffsetDateTime::UNIX_EPOCH);
-    for (queue, current, ramp) in [("c", 1, 0), ("both", 2, 2), ("r", 0, 2)] {
+    // Without deliveries, the last change counts for every queue.
+    for (queue, current, ramp) in [("c", 2, 0), ("both", 2, 2), ("r", 0, 2)] {
         let config = answer(&registry, ns, queue).await;
         assert_eq!(
             (
@@ -2206,19 +2208,10 @@ async fn legacy_answers_survive_an_unrelated_change_and_snapshot_restart() {
         assert_eq!(config.ramping_version.is_some(), ramp > 0);
     }
     let before = answer(&registry, ns, "c").await;
-    let recorder = DebuggingRecorder::new();
-    let _guard = metrics::set_default_local_recorder(&recorder);
     registry
         .set_ramping_version(set_ramping_cmd(ns, "d", Some("R"), 50.0, None))
         .await
         .unwrap();
-    register(&registry, ns, &[("C", "new")]).await;
-    let counters = recorder.snapshotter().snapshot().into_vec();
-    let (_, _, _, value) = counters
-        .iter()
-        .find(|(key, ..)| key.key().name() == crate::metrics::QUEUE_ROUTING_RESEEDS_TOTAL)
-        .unwrap();
-    assert!(matches!(value, DebugValue::Counter(1)));
     let snapshot = restored.snapshot().await.unwrap();
     let registry = registry_for_store_at(
         Arc::new(InMemoryStore::from_snapshot(&snapshot).unwrap()),
@@ -2292,21 +2285,15 @@ impl ModelQueue {
         sender.is_some_and(|build| self.members.contains(build))
     }
 
-    fn seed(&mut self, mut route: ModelRoute, current_revision: i64, ramp_revision: i64) {
+    /// Without deliveries, the last change counts for every queue. Only the
+    /// current version's queues have an unversioned ramp.
+    fn seed(&mut self, mut route: ModelRoute) {
         if self.members.is_empty() {
             return;
         }
-        let has_current = route.current.is_none() || self.receives(route.current);
-        if route.ramp.is_none() && !has_current {
+        if route.ramp.is_none() && route.current.is_some() && !self.receives(route.current) {
             route.percentage = 0;
         }
-        let has_ramp = self.receives(route.ramp) || (route.ramp.is_none() && route.percentage > 0);
-        route.revision = match (has_current, has_ramp) {
-            (true, true) => route.revision,
-            (true, false) => current_revision,
-            (false, true) => ramp_revision,
-            (false, false) => 0,
-        };
         self.route = route;
     }
 
@@ -2394,8 +2381,6 @@ async fn run_sequence(operations: Vec<(u8, usize, usize, u8)>) {
     .await;
     let mut latest = ModelRoute::default();
     let key = deployment_key(ns, "d");
-    let mut current_revision = 0;
-    let mut ramp_revision = 0;
     let keys: Vec<_> = ["alpha", "beta", "gamma"]
         .into_iter()
         .flat_map(|name| {
@@ -2426,7 +2411,7 @@ async fn run_sequence(operations: Vec<(u8, usize, usize, u8)>) {
                 DeploymentCasResult::Applied { .. }
             ));
             for q in &mut queues {
-                q.seed(latest, current_revision, ramp_revision);
+                q.seed(latest);
             }
         } else if action >= 6 {
             registry
@@ -2479,9 +2464,7 @@ async fn run_sequence(operations: Vec<(u8, usize, usize, u8)>) {
                 latest.current = target;
                 latest.current_set = true;
                 latest.revision += 1;
-                current_revision = latest.revision;
                 if latest.ramp == target {
-                    ramp_revision = latest.revision;
                     latest.ramp = None;
                     latest.percentage = 0;
                 }
@@ -2507,10 +2490,6 @@ async fn run_sequence(operations: Vec<(u8, usize, usize, u8)>) {
                 latest.ramp = target;
                 latest.percentage = percentage;
                 latest.revision += 1;
-                ramp_revision = latest.revision;
-                if old.ramp.is_none() && old.percentage > 0 && target.is_none() && percentage == 0 {
-                    current_revision = latest.revision;
-                }
                 for q in &mut queues {
                     let clearing = target.is_none() && percentage == 0;
                     let sent = if clearing {

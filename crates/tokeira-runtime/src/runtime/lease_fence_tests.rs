@@ -9,10 +9,17 @@ use std::{
 };
 
 use tokeira_clock::Clock;
-use tokeira_storage::{InMemoryStore, LeaseOutcome, LeaseRepository};
+use tokeira_storage::{
+    CallFault, InMemoryStore, LeaseCall, LeaseOutcome, LeaseRepository, PlannedFault,
+};
 use tokeira_types::{Memo, RequestId, SearchAttributes, WorkflowId, WorkflowType};
 
-use super::*;
+use super::{
+    completion_inline_tests::completion,
+    repair_tests::{Point, Repo},
+    reply_after_move_tests::{start, try_reset_past_the_first_task, workflow_task},
+    *,
+};
 
 /// The execution home of every run in these tests: the store has one shard.
 pub(super) const HOME: ShardId = ShardId(0);
@@ -24,13 +31,13 @@ pub(super) const NODE_B: &str = "lease-fence-node-b";
 /// A clock that follows tokio's paused time from when it was made, so a store
 /// on it judges lease expiry on the time a test advances.
 #[derive(Debug)]
-struct PausedTokioClock {
+pub(super) struct PausedTokioClock {
     started_at: OffsetDateTime,
     started: tokio::time::Instant,
 }
 
 impl PausedTokioClock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             started_at: OffsetDateTime::now_utc(),
             started: tokio::time::Instant::now(),
@@ -47,15 +54,16 @@ impl Clock for PausedTokioClock {
 /// A controller-managed runtime over `store` that fences its writes with the
 /// leases it acquires as `NODE_A`.
 pub(super) fn fenced_runtime(store: Arc<InMemoryStore>) -> Arc<TokeiraRuntime<InMemoryStore>> {
-    Arc::new(fenced_node(store, NODE_A))
+    Arc::new(fenced_node(store, NODE_A, tokeira_clock::system_clock()))
 }
 
-/// [`fenced_runtime`] under the lease owner `identity`, so several nodes can
-/// share one store.
-pub(super) fn fenced_node(
-    store: Arc<InMemoryStore>,
-    identity: &str,
-) -> TokeiraRuntime<InMemoryStore> {
+/// [`fenced_runtime`] for the node `owner`, which goes by `clock`. Several nodes
+/// can share one store.
+pub(super) fn fenced_node<R: RunRepository + 'static>(
+    store: Arc<R>,
+    owner: &str,
+    clock: Arc<dyn Clock>,
+) -> TokeiraRuntime<R> {
     TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
         store,
         1,
@@ -71,11 +79,11 @@ pub(super) fn fenced_node(
         Arc::new(NoopNexusHttpClient),
         NexusCompletionDeps::default(),
         1,
-        identity.to_owned(),
+        owner.to_owned(),
         "127.0.0.1:7233".to_owned(),
         false,
         None,
-        tokeira_clock::system_clock(),
+        clock,
     )
 }
 
@@ -167,7 +175,7 @@ fn request_context(id: &str) -> RequestContext {
     }
 }
 
-fn signal(index: usize) -> Command {
+pub(super) fn signal(index: usize) -> Command {
     Command::Signal(SignalRequest {
         signal_name: "lease-fence".to_owned(),
         input: Payloads::default(),
@@ -284,6 +292,187 @@ async fn a_lost_fence_ends_a_deletion() {
     );
 }
 
+/// When another node takes over the home of a run that is being reset.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Taken {
+    BeforeTheReset,
+    /// After a try that has left its preparation behind.
+    BeforeAnotherTry,
+    BeforeThePublication,
+    /// After a publication that found the run changed.
+    AfterAConflict,
+    AfterThePublication,
+}
+
+/// A reset makes several fenced transactions. Whichever of them finds the fence
+/// lost, the reset ends as `NotShardOwner`, so its caller sends it again. The
+/// repeat at the next owner answers with the one reset, also if the first call
+/// had published it.
+// Feature: bundle-lease-fence, Property 4: A lost fence is final
+#[tokio::test]
+async fn a_lost_fence_ends_a_reset_and_a_repeat_answers_with_the_one() {
+    for taken in [
+        Taken::BeforeTheReset,
+        Taken::BeforeAnotherTry,
+        Taken::BeforeThePublication,
+        Taken::AfterAConflict,
+        Taken::AfterThePublication,
+    ] {
+        let store = InMemoryStore::with_shard_count(1);
+        let repo = Arc::new(Repo::with_inner(store.clone()));
+        let node = fenced_node(repo.clone(), NODE_A, tokeira_clock::system_clock());
+        let epoch = node.acquire_shard(HOME).await.unwrap();
+        let queue = start(&node).await;
+        let run = workflow_task(&node, &queue).await;
+        node.complete_workflow_task(completion(&run, false))
+            .await
+            .unwrap();
+        let current = async || {
+            let namespace = run.origin.namespace_id;
+            let current = store.find_latest_run(namespace, &run.workflow_id).await;
+            current.unwrap().unwrap()
+        };
+
+        let (answer, taken_at) = match taken {
+            Taken::BeforeTheReset | Taken::BeforeAnotherTry => {
+                if taken == Taken::BeforeAnotherTry {
+                    *repo.fail.lock().unwrap() = Some(Point::Prepared);
+                    try_reset_past_the_first_task(&node, &run)
+                        .await
+                        .unwrap_err();
+                }
+                let taken_at = take_over_behind_its_back(&store, epoch).await;
+                (try_reset_past_the_first_task(&node, &run).await, taken_at)
+            }
+            Taken::BeforeThePublication | Taken::AfterAConflict | Taken::AfterThePublication => {
+                let (prepared, publish) = repo.pause(Point::Prepared);
+                let steps = async {
+                    prepared.await.unwrap();
+                    if taken == Taken::BeforeThePublication {
+                        let taken_at = take_over_behind_its_back(&store, epoch).await;
+                        publish.send(()).unwrap();
+                        return taken_at;
+                    }
+                    if taken == Taken::AfterAConflict {
+                        node.submit(run.run_key, signal(0)).await.unwrap();
+                    }
+                    let (published, go_on) = repo.pause(Point::Published);
+                    publish.send(()).unwrap();
+                    published.await.unwrap();
+                    let taken_at = take_over_behind_its_back(&store, epoch).await;
+                    go_on.send(()).unwrap();
+                    taken_at
+                };
+                tokio::join!(try_reset_past_the_first_task(&node, &run), steps)
+            }
+        };
+        let refused = answer.unwrap_err();
+        assert_eq!(
+            refused.downcast_ref(),
+            Some(&NotShardOwner::local(HOME, taken_at)),
+            "{taken:?}: {refused:?}"
+        );
+        assert!(!node.shard_owner.read().unwrap().is_active(HOME));
+
+        let after_the_first = current().await;
+        assert_eq!(
+            after_the_first != run.run_key,
+            taken == Taken::AfterThePublication,
+            "{taken:?}"
+        );
+        let next = fenced_node(repo.clone(), NODE_B, tokeira_clock::system_clock());
+        next.acquire_shard(HOME).await.unwrap();
+        let mut answers = Vec::new();
+        for _ in 0..2 {
+            let run_id = try_reset_past_the_first_task(&next, &run).await.unwrap();
+            answers.push(RunKey::derive(
+                run.origin.namespace_id,
+                &run.workflow_id,
+                run_id,
+            ));
+            assert_eq!(current().await, *answers.last().unwrap(), "{taken:?}");
+        }
+        if taken == Taken::AfterThePublication {
+            answers.push(after_the_first);
+        }
+        answers.dedup();
+        assert_eq!(answers.len(), 1, "{taken:?}");
+        assert_ne!(answers[0], run.run_key, "{taken:?}");
+    }
+}
+
+/// A runtime that owns `HOME` and has one run.
+async fn owner_of_a_run() -> (
+    Arc<InMemoryStore>,
+    Arc<TokeiraRuntime<InMemoryStore>>,
+    RunKey,
+) {
+    let store = Arc::new(InMemoryStore::with_shard_count(1));
+    let runtime = fenced_runtime(store.clone());
+    runtime.acquire_shard(HOME).await.unwrap();
+    let request = start_request();
+    let run_key = request.run_key;
+    runtime.start_workflow(request).await.unwrap();
+    (store, runtime, run_key)
+}
+
+/// Give the shard up while `answer` waits in the lane of its run. The sender must
+/// not hear that it is recorded, because it would never send it again.
+async fn assert_refused_when_the_shard_leaves(
+    store: &InMemoryStore,
+    runtime: &TokeiraRuntime<InMemoryStore>,
+    run_key: RunKey,
+    answer: impl Future<Output = Result<bool>>,
+) {
+    let before = store.snapshot().await.unwrap();
+    let (answered, ()) = tokio::join!(
+        biased;
+        answer,
+        async {
+            assert_eq!(runtime.pick_lane(run_key).queued_depth(), 1);
+            runtime.relinquish_shard(HOME).await;
+        }
+    );
+    let error = answered.expect_err("nothing is recorded");
+    let refused = error
+        .downcast_ref::<NotShardOwner>()
+        .unwrap_or_else(|| panic!("{error:?}"));
+    assert_eq!(refused.bundle_id, HOME);
+    assert_eq!(store.snapshot().await.unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_completion_whose_shard_leaves_while_it_waits_is_refused() {
+    let (store, runtime, run_key) = owner_of_a_run().await;
+    let completion = tokeira_kernel::NexusResolution::CompletionReceived {
+        namespace_id: None,
+        workflow_id: None,
+        operation_token: String::new(),
+        start_time: None,
+        start_links: Vec::new(),
+        outcome: tokeira_kernel::NexusCompletionOutcome::Succeeded {
+            result: Payloads::default(),
+        },
+    };
+    let answer =
+        runtime.resolve_nexus_operation(run_key, "operation".to_owned(), 5, None, completion);
+    assert_refused_when_the_shard_leaves(&store, &runtime, run_key, answer).await;
+}
+
+#[tokio::test]
+async fn a_cancellation_attempt_whose_shard_leaves_while_it_waits_is_refused() {
+    let (store, runtime, run_key) = owner_of_a_run().await;
+    let answer = runtime.record_nexus_cancellation_attempt(
+        run_key,
+        "operation".to_owned(),
+        5,
+        6,
+        1,
+        tokeira_kernel::NexusCancellationAttemptOutcome::Succeeded,
+    );
+    assert_refused_when_the_shard_leaves(&store, &runtime, run_key, answer).await;
+}
+
 /// An owner whose lease lapses without renewal stops admitting writes at its
 /// local deadline, without dispatch reconciliation, under a steady write load.
 /// Another node then takes the home over.
@@ -339,6 +528,32 @@ async fn a_lapsed_owner_admits_nothing_and_is_taken_over() {
         },
         "the takeover of the lapsed lease"
     );
+}
+
+/// One renewal that the store never answers is given up and asked for again, so
+/// the owner keeps the home, at its epoch, for longer than its lease lasts.
+#[tokio::test(start_paused = true)]
+async fn a_renewal_without_an_answer_costs_nothing() {
+    for applied in [false, true] {
+        let store = InMemoryStore::with_shard_count(1)
+            .with_lease_duration(Duration::seconds(10))
+            .with_clock(Arc::new(PausedTokioClock::new()));
+        store.plan_lease_fault(
+            PlannedFault::next(LeaseCall::Renew, CallFault::Hang { applied }).after(1),
+        );
+        let runtime = fenced_runtime(Arc::new(store.clone()));
+        let epoch = runtime.acquire_shard(HOME).await.unwrap();
+        for second in 0..30 {
+            tokio::time::sleep(StdDuration::from_secs(1)).await;
+            assert!(
+                runtime.shard_owner.read().unwrap().is_active(HOME),
+                "the owner lost the home after {second} s"
+            );
+        }
+        assert_eq!(runtime.shard_owner.read().unwrap().owns(HOME), Some(epoch));
+        let given_up = store.take_lease_fault_news().last().unwrap().given_up;
+        assert!(given_up);
+    }
 }
 
 mod system_nexus {

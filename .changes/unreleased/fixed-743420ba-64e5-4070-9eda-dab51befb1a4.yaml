@@ -1,0 +1,5 @@
+kind: fixed
+body: An activity now starts if its retry policy's backoff coefficient is infinite or not a number. Every poll for it used to fail, so it never ran.
+time: 2026-12-26T16:35:01+00:00
+custom:
+    Slice: 743420ba-64e5-4070-9eda-dab51befb1a4

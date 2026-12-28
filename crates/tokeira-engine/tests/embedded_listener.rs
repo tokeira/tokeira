@@ -1311,7 +1311,7 @@ async fn a_call_past_its_deadline_is_answered_deadline_exceeded_on_the_wire() ->
 
 // Feature: embedded-engine-listener, Property 5: engine shutdown drains listeners first
 #[tokio::test]
-async fn engine_shutdown_resets_parked_long_polls_within_the_deadline() -> Result<()> {
+async fn engine_shutdown_answers_parked_long_polls_within_the_deadline() -> Result<()> {
     let (engine, _listener, in_process, network) = start_engine_with_listener().await?;
 
     let parked = {
@@ -1359,7 +1359,7 @@ async fn engine_shutdown_resets_parked_long_polls_within_the_deadline() -> Resul
     .await
     .context("the parked poller never became visible")?;
 
-    // A second poll the client abandons: the reset must release it too.
+    // A second poll the client abandons: it must not hold the shutdown up either.
     let abandoned = {
         let network = network.clone();
         tokio::spawn(async move {
@@ -1392,10 +1392,71 @@ async fn engine_shutdown_resets_parked_long_polls_within_the_deadline() -> Resul
     let outcome = tokio::time::timeout(STEP, parked)
         .await
         .context("the parked poll must be released by shutdown")??;
+    let answer = outcome.context("the poll is answered as at the end of its own time")?;
+    ensure!(answer.task_token.is_empty(), "no task: {answer:?}");
+    Ok(())
+}
+
+/// Idle workers take none of the 5 seconds that a shutdown gives calls at work.
+#[tokio::test]
+async fn an_embedded_shutdown_with_idle_polls_is_quick() -> Result<()> {
+    const EACH: usize = 5;
+    let (engine, _listener, in_process, network) = start_engine_with_listener().await?;
+    let mut polls = tokio::task::JoinSet::new();
+    for transport in [&in_process, &network] {
+        for worker in 0..EACH {
+            let transport = transport.clone();
+            let request = PollWorkflowTaskQueueRequest {
+                namespace: "default".to_owned(),
+                task_queue: Some(task_queue("idle-queue")),
+                identity: format!("{}-{worker}", transport.label()),
+                ..Default::default()
+            };
+            polls.spawn(async move {
+                transport
+                    .unary::<_, PollWorkflowTaskQueueResponse>(
+                        "PollWorkflowTaskQueue",
+                        request,
+                        &[POLL_DEADLINE],
+                    )
+                    .await
+            });
+        }
+    }
+    tokio::time::timeout(STEP, async {
+        loop {
+            let described: DescribeTaskQueueResponse = in_process
+                .unary(
+                    "DescribeTaskQueue",
+                    DescribeTaskQueueRequest {
+                        namespace: "default".to_owned(),
+                        task_queue: Some(task_queue("idle-queue")),
+                        ..Default::default()
+                    },
+                    &[],
+                )
+                .await
+                .expect("describe task queue");
+            if described.pollers.len() == 2 * EACH {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("the polls never became visible")?;
+
+    let started = std::time::Instant::now();
+    engine.shutdown().await.context("no cleanup fails")?;
     ensure!(
-        outcome.is_err(),
-        "a reset long poll must not return a task: {outcome:?}"
+        started.elapsed() < Duration::from_secs(4),
+        "the polls held the shutdown up for {:?}",
+        started.elapsed()
     );
+    while let Some(answer) = polls.join_next().await {
+        let answer = answer?.context("the poll is answered as at the end of its own time")?;
+        ensure!(answer.task_token.is_empty(), "no task: {answer:?}");
+    }
     Ok(())
 }
 

@@ -1,6 +1,6 @@
 //! Placement routing snapshots shared by controller, edge, and runtime.
 
-use std::{collections::HashMap, str::FromStr};
+use std::{collections::HashMap, num::NonZeroUsize, str::FromStr};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -9,6 +9,19 @@ use crate::{
     BundleId, GenerationCounter, IncarnationId, PlacementConfig, QueuePartition, QueuePartitionKey,
     ShardEpoch, ShardId,
 };
+
+/// Shards a node acquires and recovers at once, at boot without a placement
+/// controller, and when a controller's directive hands it several.
+///
+/// The history host uses ten concurrent acquisitions by default
+/// (service/history/shard/controller_impl.go:443-457 and
+/// common/dynamicconfig/constants.go:1939-1942 @ v1.32.0).
+/// Each shard has its own lease, writer barrier and sweep,
+/// so the order shards recover in changes nothing. The bound keeps what a node
+/// holds at once to ten shards' pages of decoded runs and the repairs they
+/// start. Class admission then paces those repairs to the node's connections.
+pub const SHARDS_RECOVERED_AT_ONCE: NonZeroUsize =
+    NonZeroUsize::new(10).expect("a node recovers shards");
 
 /// Network endpoint for a runtime incarnation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

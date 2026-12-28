@@ -569,6 +569,23 @@ pub fn apply(
     }
 
     state.set_status(to);
+    // Every node serves every standalone activity, and one of 0.9.1 answers and
+    // calls back from the outcome's field alone. Its next write drops the field
+    // of the last attempt, and with it a failure that is only there
+    // (`terminal_outcome`, `crates/tokeira-chasm-activity/src/statemachine.rs
+    // @ v0.9.1`). When the last attempt's failure is the outcome, move it: that
+    // is the form 0.9.1 writes itself, and `attempt_failure` finds it there. A
+    // second copy could take the activity over DSQL's 10 MiB a transaction. A
+    // transition that has set the outcome's field keeps two different failures.
+    if !from.is_terminal()
+        && matches!(to, ActivityStatus::Failed | ActivityStatus::TimedOut)
+        && state.failure_payload.is_empty()
+        && let Some(failure) = state
+            .attempt_failure_payload
+            .take_if(|failure| !failure.is_empty())
+    {
+        state.failure_payload = failure;
+    }
     if to.is_terminal() {
         callbacks::schedule_standby(state, ctx)?;
     }
@@ -665,7 +682,7 @@ fn encode_task<T: serde::Serialize>(task: &T) -> Result<Vec<u8>, ChasmError> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tokeira_chasm::{Context, ExecutionInfo, ExecutionKey};
 
@@ -765,14 +782,14 @@ mod tests {
     }
 
     /// A minimal transition context that records scheduled tasks.
-    struct TestCtx {
+    pub(crate) struct TestCtx {
         key: ExecutionKey,
-        now: i64,
+        pub(crate) now: i64,
         tasks: Vec<(TaskKind, u32, Vec<u8>, Option<i64>)>,
     }
 
     impl TestCtx {
-        fn new(now: i64) -> Self {
+        pub(crate) fn new(now: i64) -> Self {
             Self {
                 key: ExecutionKey::new("ns", "act-1", "run-1"),
                 now,

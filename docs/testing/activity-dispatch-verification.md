@@ -45,11 +45,11 @@ Keep credentials out of command lines, saved logs and source archives.
 
 ```sh
 cargo nextest run -p tokeira-storage --features dsql-integration --locked --profile dsql-live --test-threads 1 --no-tests fail -E 'test(activity_dispatch_live_)'
-# Separate empty database, after schema bootstrap and before any lease/preparation test; it prepares 4096 homes:
+# Use a separate empty database with the schema installed and 4096 homes.
 cargo nextest run -p tokeira-runtime --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(activity_dispatch_live_acquisition_spans_recovery_pages)'
-# Isolated empty eight-home database; read counts bootstrap schema and placement first:
+# Read counts bootstrap the schema on an isolated empty eight-home database.
 cargo nextest run -p tokeira-edge --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(activity_dispatch_live_read_counts)'
-# The same cleaned eight-home database, in this order; each prepares placement before any lease:
+# Run these serially on the same cleaned eight-home database.
 cargo nextest run -p tokeira-engine --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(activity_queue_home_live_recovery)'
 cargo nextest run -p tokeira-engine --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(activity_queue_home_live_retirement)'
 cargo nextest run -p tokeira-engine --features dsql-integration --locked --profile dsql-live --run-ignored all --no-tests fail -E 'test(activity_queue_home_live_competing_starts)'
@@ -58,7 +58,7 @@ cargo nextest run -p tokeira-engine --features dsql-integration --locked --profi
 
 Run these selections serially in separate commands; a filter does not establish
 order. The four engine entries require an already bootstrapped isolated database,
-prepare eight homes before taking leases, and purge their runs and release their
+take leases on eight homes, and purge their runs and release their
 leases after each case. Each executes 100 generated cases through authenticated
 internal gRPC. Keep this database separate from the 4096-home acquisition and
 shared storage fixtures.
@@ -108,49 +108,39 @@ separate from the start totals:
 | Publication / `outside-start` | 2 | 2 | 2 |
 | Acquisition and offer / `outside-start`, discovered | 1 | 1 | 16 |
 | Acquisition and offer / `outside-start`, pushed | 2 | 2 | 21 |
-| Acquisition and offer / `execution-owner/admission-cache`, warm only | 1 | 1 | 5 |
+| Acquisition and offer / `execution-owner/admission-cache`, warm only | 1 | 2 | 6 |
 
 Publication is identical in all 16 combinations; each read is one `hot-state-fast`
 statement. During acquisition and offer, each split read adds
 `begin-read-snapshot`, `hot-state-snapshot` and `commit-read-snapshot` to
 `hot-state-fast`. Split state also adds one `value-parts` statement to the warm
 admission-cache read, and 12 to `outside-start` when discovered or 13 when pushed.
-Cold acquisition has no admission-cache read. These are measured background
-counts, additional to the asserted start/replay totals.
+One of the warm admission-cache statements is `run-identity`: it finds the run's
+home before the owner loads the run, and it reads no state. Cold acquisition has
+no admission-cache read.
+
+The two SQL statement counts in the warm admission-cache row, 2 and 6, were worked
+out from the code and not measured. The live runs measured 1 and 5, before
+`run-identity` was added. All the other counts in the table are measured. They are
+background counts, additional to the asserted start/replay totals.
 
 ## Rollout and rollback
 
-Activity queue-home push adds no upgrade or rollback step: it uses the existing
-peer credentials and adds no migration, persisted format or installation step.
-An older peer answers `Unimplemented`, which ends the push attempt, and discovery
-covers the task. The steps below are unchanged.
+Follow [Upgrading Tokeira](../operations/upgrades.md) for the backup,
+rollout and way back. Nodes of Tokeira 0.9.1 and of this release can
+serve together. Once a new node has recorded this release's migrations,
+0.9.1 can't start on the store, and going back requires the backup.
 
-1. Stop every old runtime/edge node and retain a recoverable pre-upgrade database.
-   Mixed-version serving is unsupported for this cutover.
-2. Apply forward migrations V128–V132 in order and wait for both asynchronous
-   index builds. The locked V1–V127 prefix is unchanged. Validate the schema
-   contract before starting new nodes.
-3. Deploy TKW4/snapshot-8 capable binaries together. Existing positional state
-   payloads and supported legacy formats remain readable; tag 7 carries activity
-   start receipts. Acquisition repairs legacy NULL queue digests and missing or
-   obsolete slots before serving.
-4. Remove `RuntimeConfig.backlog`, `BacklogConfig` (activity grace window, scan
-   interval, drain interval and batch limit) and
-   `ActivityTimeoutScannerConfig.max_dispatch_reconciliations_per_scan` from
-   embedded callers. Timeout and retry-eligibility scanning remain required.
-5. Retain `dispatch_backlog`. Bounded disposal can defer unknown/corrupt copies;
-   deferred rows are not delivery authority and must not be blindly dropped.
-
-Once TKW4 state or a version-8 snapshot is written, an old reader is not a
-rollback target, even if that state has no activity start receipt. Roll back
-with a binary that understands the new schema/state formats, or restore the
-pre-upgrade database with its matching binaries after stopping every node. Do
-not reverse migrations or reuse old volatile offers across the cutover.
+A node pushes a waiting activity to the home of its task queue, the node
+that hands the queue's tasks to workers. If that node answers
+`UNIMPLEMENTED`, the sender ends the attempt, and the queue home still
+finds the task in `activity_dispatch`. When a shard moves, its new owner
+repairs missing or obsolete rows before it serves the shard. Other shards
+keep serving. Recovery takes longer with more open runs.
 
 ## Verification receipt
 
-Verification completed against the approved stopped-upgrade
-contract. Source archives/manifests, immutable nextest archive identities, result logs,
+Source archives/manifests, immutable nextest archive identities, result logs,
 query plans, read reports and failed-attempt receipts are retained in the private
 delivery evidence. Resource identities and credentials are excluded from this
 public receipt. The task base is

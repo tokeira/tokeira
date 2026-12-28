@@ -80,27 +80,17 @@ that advances the run's row. Index rows SHALL hold only what queries match. The 
 load's used-versions seed (projection-passes criterion 2.4) SHALL read the value from there, at the run's current
 version.
 
-2.6 WHEN an operator runs `tokeirad storage visibility-upgrade plan`, THE command SHALL
-read the published versions and report counts, estimated reads and writes and a digest
-without writing data or exposing payloads. It SHALL list up to 100 keys with versions
-per case and up to 100 unresolved keys overall, with full counts. Every key SHALL
-contribute to the digest. For example, a change to the 101st key changes the digest.
+2.6 The releases from 0.7.0 to 0.9.1 copy the rows of the old index into the new tables and record when that is
+complete. A later release SHALL NOT contain the copy, and SHALL refuse a store on which it isn't recorded as complete
+(`online-upgrades`, Requirement 18).
 
-WHEN the upgrade is complete, THE command SHALL report completion without writing,
-even with live leases. WHEN work remains and the operator supplies the reviewed
-digest and confirms all writers are stopped, THE
-command SHALL refuse live leases, a changed digest or unresolved runs. Otherwise it SHALL
-copy the legacy index, recover missing Text values then build ordered words, in that order.
-For example, a newer activity root supplies a full publication. A root older than
-visibility or a stored token that disagrees with state blocks apply.
-Each step SHALL record its own durable cursor and completion, retry conflicts and resume
-on the same command. Transactions SHALL write at most 2,500 rows and batches of bound
-rows SHALL contain at most 128 rows per statement.
+Text values that a release up to 0.9.1 didn't store, and the ordered words, SHALL be restored in the background while
+nodes serve, by the visibility pass of `online-upgrades`, Requirements 13 and 14. Every statement of the pass that
+writes cells or values SHALL write at most 128 of each. A store that a release with the ordered words creates SHALL
+have the copy and the pass recorded as complete from its creation.
 
-2.7 WHEN either DSQL engine starts, THE engine SHALL check completion before claiming
-ownership. An incomplete nonempty database SHALL fail immediately with the maintenance
-command and operations page. An empty database SHALL establish completion with fixed
-probes. Neither engine SHALL convert stored data at startup. Memory needs no maintenance.
+2.7 Neither DSQL engine SHALL convert stored visibility data at its start, and none SHALL refuse a store because the
+pass hasn't restored everything yet. The in-memory store needs no pass.
 
 ### Unchanged Behavior (Regression Prevention)
 

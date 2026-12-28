@@ -21,7 +21,7 @@ The work is organized into seven components:
 │  ─ publisher.rs: threads parent_namespace_id, parent_run_id,     │
 │    parent_initiated_event_id into StartRequest for child starts  │
 │  ─ lane.rs: reads predecessor close_failure, close_result,       │
-│    original_execution_run_id for continue-as-new successors      │
+│    first_execution_run_id for continue-as-new successors         │
 └──────────────────────────────┬──────────────────────────────────┘
                                │ StartRequest / ContinueAsNew command
 ┌──────────────────────────────▼──────────────────────────────────┐
@@ -81,7 +81,7 @@ WorkflowExecutionStarted {
 }
 ```
 
-The kernel's `apply_start` method populates these from the `StartRequest`. For `original_execution_run_id`, if the `StartRequest` field is `None` (first run), the kernel sets it to `Some(req.run_id)`.
+The kernel's `apply_start` method populates these from the `StartRequest`. For `original_execution_run_id`, if the `StartRequest` field is `None`, the kernel sets it to `Some(req.run_id)`. No start names another run there, except a start that 0.9.1 stored and this release carries out: a retry, cron or continue-as-new run in it names its chain's first run. Otherwise only a reset makes a run whose original run is another one, because it copies the start event.
 
 **Files changed:**
 - `crates/tokeira-kernel/src/event.rs` — add 7 fields to `WorkflowExecutionStarted`
@@ -240,7 +240,7 @@ WorkflowCommand::RequestCancelExternalWorkflowExecution {
 
 ### Component 5: Runtime — Thread parent metadata and predecessor state
 
-**Problem:** The runtime's `handle_start_child_workflow` in `publisher.rs` doesn't populate `parent_run_id`, `parent_namespace_id`, or `parent_initiated_event_id` on the `StartRequest`. The runtime's continue-as-new path in `lane.rs` doesn't read the predecessor's `close_failure`, `close_result`, or `original_execution_run_id`.
+**Problem:** The runtime's `handle_start_child_workflow` in `publisher.rs` doesn't populate `parent_run_id`, `parent_namespace_id`, or `parent_initiated_event_id` on the `StartRequest`. The runtime's continue-as-new path in `lane.rs` doesn't read the predecessor's `close_failure`, `close_result`, or `first_execution_run_id`.
 
 **Design:**
 
@@ -260,7 +260,8 @@ let start_request = StartRequest {
     parent_run_id: Some(parent_run_id),           // NEW
     parent_namespace_id: Some(namespace_id),       // NEW — parent's namespace
     parent_initiated_event_id: initiated_event_id, // NEW
-    original_execution_run_id: None,               // child starts a new chain
+    first_execution_run_id: Some(child_run_id),    // child starts a new chain
+    original_execution_run_id: None,               // the kernel sets the run's own ID
     continued_failure: None,
     last_completion_result: None,
     // ...
@@ -274,9 +275,8 @@ The lane already reads the `WorkflowExecutionContinuedAsNew` event to extract su
 ```rust
 let start_request = StartRequest {
     // ... existing fields ...
-    original_execution_run_id: Some(
-        new_state.original_execution_run_id.unwrap_or(new_state.run_id)
-    ),
+    first_execution_run_id: Some(new_state.first_run()), // the original run stands in for a missing one
+    original_execution_run_id: None,               // the kernel sets the run's own ID
     continued_failure: new_state.close_failure.clone(),
     last_completion_result: new_state.close_result.clone().map(|r| r),
     retry_policy: can_event.retry_policy.clone(),  // from CAN event (command override resolved by kernel)
@@ -679,7 +679,7 @@ status or read predecessor state. Property 5 below has the same ownership bounda
 No new error paths are introduced. All changes add data to existing success paths:
 
 - Parent metadata fields default to `None`/0 when not a child workflow — the serializer produces empty/default proto values, which is correct.
-- `original_execution_run_id` defaults to `Some(run_id)` for the first run — the kernel handles this in `apply_start`.
+- `original_execution_run_id` defaults to `Some(run_id)` for every start — the kernel handles this in `apply_start`.
 - `continued_failure` and `last_completion_result` default to `None` — the serializer produces absent proto fields, which is correct.
 - `retry_policy` on `ContinuedAsNew` is internal only; no corresponding proto field exists.
 - `initiator` defaults to `ContinueAsNewInitiator::Workflow` — the serializer produces the correct proto enum value.

@@ -28,6 +28,17 @@ pub struct RuntimeRegistration {
     pub version: ::prost::alloc::string::String,
     #[prost(string, tag = "6")]
     pub build_id: ::prost::alloc::string::String,
+    /// The generation of stored data that this node reads and writes. For the
+    /// controller, which must tell the nodes of a new release from those of the
+    /// one before. A node of 0.9.x sends none, which reads as 0.
+    #[prost(uint32, tag = "7")]
+    pub data_version: u32,
+    /// The number of this stream since the node started, from 1. A node opens a
+    /// new stream whenever it loses one, perhaps to another controller. For the
+    /// controllers, which must tell what a node said on an earlier stream from
+    /// what it says now. 0 when the node sends none.
+    #[prost(uint64, tag = "8")]
+    pub stream: u64,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct RuntimeHeartbeat {
@@ -49,6 +60,39 @@ pub struct RuntimeHeartbeat {
     pub drain_state: i32,
     #[prost(message, repeated, tag = "9")]
     pub lane_pressures: ::prost::alloc::vec::Vec<LanePressure>,
+    /// The shards this node answers for: recovered and active. `owned_bundles`
+    /// also lists a shard from the moment its lease is taken, before its recovery
+    /// has finished. For the controller, which must tell a shard that serves from
+    /// one that is still silent.
+    #[prost(uint32, repeated, tag = "10")]
+    pub serving_bundles: ::prost::alloc::vec::Vec<u32>,
+    /// The shards whose take on this node hasn't ended, those still waiting to
+    /// begin included. Each of them still owes an outcome. For the controller,
+    /// which must not offer such a shard elsewhere.
+    #[prost(uint32, repeated, tag = "11")]
+    pub taking_bundles: ::prost::alloc::vec::Vec<u32>,
+    /// How each take ended that has ended since the last heartbeat. For the
+    /// controller, as the answer to its offers. A heartbeat can be lost with its
+    /// connection, so a controller that needs the state rather than the event
+    /// reads `serving_bundles` and `last_take`, which every heartbeat repeats.
+    #[prost(message, repeated, tag = "12")]
+    pub take_outcomes: ::prost::alloc::vec::Vec<TakeOutcome>,
+    /// How this node's latest take ended, repeated in every heartbeat. A refused
+    /// take doesn't change it. For the controller, which must tell a node that
+    /// can take shards from one whose takes fail.
+    #[prost(enumeration = "LastTake", tag = "13")]
+    pub last_take: i32,
+}
+/// How a node's take of one shard ended.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TakeOutcome {
+    #[prost(uint32, tag = "1")]
+    pub bundle_id: u32,
+    #[prost(enumeration = "TakeResult", tag = "2")]
+    pub result: i32,
+    /// What went wrong, at most 1,024 bytes. Empty unless `result` is FAILED.
+    #[prost(string, tag = "3")]
+    pub error: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, ::prost::Message)]
 pub struct LanePressure {
@@ -107,6 +151,12 @@ pub struct DesiredPlacementDirective {
     pub acquire_bundles: ::prost::alloc::vec::Vec<u32>,
     #[prost(uint32, repeated, tag = "2")]
     pub relinquish_bundles: ::prost::alloc::vec::Vec<u32>,
+    /// The sending controller's data version. For the node, which obeys no
+    /// placement of a controller that is behind its own: the controller it asked
+    /// before it registered can be another one behind the same address. A
+    /// controller of 0.9.x sends none, which reads as 0.
+    #[prost(uint32, tag = "3")]
+    pub data_version: u32,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct SubscribeRoutingRequest {}
@@ -269,6 +319,86 @@ pub struct DescribeNodeDrainResponse {
     pub known: bool,
     #[prost(enumeration = "NodeDrainState", tag = "2")]
     pub state: i32,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DescribeControllerRequest {}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DescribeControllerResponse {
+    /// The generation of stored data that this controller's release reads and
+    /// writes. For the node, which registers only if it isn't below its own.
+    #[prost(uint32, tag = "1")]
+    pub data_version: u32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TakeResult {
+    Unspecified = 0,
+    /// The shard is recovered and active on the node.
+    Serves = 1,
+    /// The node tried and couldn't. It holds the shard no longer.
+    Failed = 2,
+    /// The node didn't try, or was told to stop trying: another node holds the
+    /// lease, the node is draining, or the controller took the shard back. The
+    /// node did nothing wrong, and it holds the shard no longer.
+    Refused = 3,
+}
+impl TakeResult {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TAKE_RESULT_UNSPECIFIED",
+            Self::Serves => "TAKE_RESULT_SERVES",
+            Self::Failed => "TAKE_RESULT_FAILED",
+            Self::Refused => "TAKE_RESULT_REFUSED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TAKE_RESULT_UNSPECIFIED" => Some(Self::Unspecified),
+            "TAKE_RESULT_SERVES" => Some(Self::Serves),
+            "TAKE_RESULT_FAILED" => Some(Self::Failed),
+            "TAKE_RESULT_REFUSED" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum LastTake {
+    /// The node doesn't report its takes, as nodes before these fields don't.
+    Unspecified = 0,
+    /// No take has ended on this node yet, apart from refused ones.
+    None = 1,
+    Served = 2,
+    Failed = 3,
+}
+impl LastTake {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "LAST_TAKE_UNSPECIFIED",
+            Self::None => "LAST_TAKE_NONE",
+            Self::Served => "LAST_TAKE_SERVED",
+            Self::Failed => "LAST_TAKE_FAILED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "LAST_TAKE_UNSPECIFIED" => Some(Self::Unspecified),
+            "LAST_TAKE_NONE" => Some(Self::None),
+            "LAST_TAKE_SERVED" => Some(Self::Served),
+            "LAST_TAKE_FAILED" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -572,6 +702,38 @@ pub mod placement_controller_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Which data a controller's release can read. Asked by a node before it
+        /// registers. A controller of 0.9.x doesn't know the call and answers
+        /// UNIMPLEMENTED, which the node reads as data version 0.
+        pub async fn describe_controller(
+            &mut self,
+            request: impl tonic::IntoRequest<super::DescribeControllerRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DescribeControllerResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.controller.v1.PlacementController/DescribeController",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.controller.v1.PlacementController",
+                        "DescribeController",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -642,6 +804,16 @@ pub mod placement_controller_server {
             request: tonic::Request<super::DescribeNodeDrainRequest>,
         ) -> std::result::Result<
             tonic::Response<super::DescribeNodeDrainResponse>,
+            tonic::Status,
+        >;
+        /// Which data a controller's release can read. Asked by a node before it
+        /// registers. A controller of 0.9.x doesn't know the call and answers
+        /// UNIMPLEMENTED, which the node reads as data version 0.
+        async fn describe_controller(
+            &self,
+            request: tonic::Request<super::DescribeControllerRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DescribeControllerResponse>,
             tonic::Status,
         >;
     }
@@ -1004,6 +1176,55 @@ pub mod placement_controller_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = DescribeNodeDrainSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.controller.v1.PlacementController/DescribeController" => {
+                    #[allow(non_camel_case_types)]
+                    struct DescribeControllerSvc<T: PlacementController>(pub Arc<T>);
+                    impl<
+                        T: PlacementController,
+                    > tonic::server::UnaryService<super::DescribeControllerRequest>
+                    for DescribeControllerSvc<T> {
+                        type Response = super::DescribeControllerResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::DescribeControllerRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as PlacementController>::describe_controller(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = DescribeControllerSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(

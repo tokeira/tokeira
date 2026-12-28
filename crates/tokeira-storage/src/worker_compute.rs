@@ -1119,7 +1119,8 @@ mod tests {
     mod document {
         use super::*;
         use crate::dsql::codec::{
-            decode_worker_compute_controller as decode, encode_worker_compute_controller as encode,
+            UnknownStoredForm, decode_worker_compute_controller as decode,
+            encode_worker_compute_controller as encode,
         };
 
         const V1: &[u8] = &[
@@ -1173,11 +1174,12 @@ mod tests {
         fn controller_v3_is_refused_by_name() {
             let mut bytes = V1.to_vec();
             bytes[0] = 3;
-            assert!(
-                decode(&bytes)
-                    .unwrap_err()
-                    .to_string()
-                    .contains("controller format version 3")
+            assert_eq!(
+                UnknownStoredForm::in_chain(&decode(&bytes).unwrap_err()),
+                Some(&UnknownStoredForm {
+                    kind: "worker compute controller format",
+                    found: 3,
+                })
             );
         }
     }

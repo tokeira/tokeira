@@ -6,9 +6,14 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Default long-poll timeout (`activity.longPollTimeout = 20s @ v1.31.0`).
-const DEFAULT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(20);
-/// Default long-poll buffer (`activity.longPollBuffer = 1s @ v1.31.0`).
+/// The longest wait that a client of v1.32.0 sees. The setting there,
+/// `activity.longPollTimeout`, is 60 seconds, and it takes no effect: the frontend
+/// passes each call on with a limit of 30 seconds, and the wait ends the buffer of one
+/// second before that limit (`chasm/lib/activity/config.go:17-21`,
+/// `chasm/lib/activity/gen/activitypb/v1/service_client.pb.go:179`,
+/// `client/history/client.go:34`, `chasm/lib/activity/handler.go:267-272 @ v1.32.0`).
+const DEFAULT_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(29);
+/// v1.32.0's `activity.longPollBuffer` (`common/constants.go:39 @ v1.32.0`).
 const DEFAULT_LONG_POLL_BUFFER: Duration = Duration::from_secs(1);
 
 fn default_enable_standalone() -> bool {
@@ -47,10 +52,11 @@ pub struct ActivityConfig {
     /// the v1.31.0 wire surface independently of standalone activity admission.
     #[serde(default)]
     pub enable_callbacks: bool,
-    /// How long a poll blocks before returning empty. Default 20s.
+    /// How long a poll waits at most before it answers empty. Default 29s.
     #[serde(default = "default_long_poll_timeout")]
     pub long_poll_timeout: Duration,
-    /// Slack subtracted from the timeout so a client can resubmit. Default 1s.
+    /// How long before the caller's deadline a poll answers empty, so that the caller
+    /// still gets the answer and asks again. Default 1s.
     #[serde(default = "default_long_poll_buffer")]
     pub long_poll_buffer: Duration,
 }
@@ -77,7 +83,8 @@ mod tests {
         assert!(config.enable_standalone);
         assert!(!config.enable_callbacks);
         assert_eq!(config.max_callbacks_per_execution, 2000);
-        assert_eq!(config.long_poll_timeout, Duration::from_secs(20));
+        // The 30 seconds that v1.32.0 gives the call, less the buffer.
+        assert_eq!(config.long_poll_timeout, Duration::from_secs(29));
         assert_eq!(config.long_poll_buffer, Duration::from_secs(1));
     }
 

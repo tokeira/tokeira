@@ -19,6 +19,15 @@
 //! outlive a failed queue check without taking traffic
 //! (`service/history/api/multioperation/api.go:344-374` and
 //! `service/worker/workerdeployment/workflow.go:869-888,946-957,1031-1049,1371-1406 @ v1.32.0`).
+//!
+//! # While a store is upgraded from 0.9.1
+//!
+//! A deployment belongs to no shard, so nodes of both releases read it and write
+//! it back. Until the upgrade is finished ([`SharedForms`]), the registry stores
+//! only the fields that 0.9.1 has and answers from them. It refuses the two
+//! changes that they can't hold: payload metadata that isn't text, and a ramp
+//! that leaves the share of unversioned workers behind on some queues. The first
+//! write after the finish adds each queue's route and the public token.
 
 mod pollers;
 mod registration;
@@ -27,7 +36,7 @@ pub use pollers::{PeerPollRecords, PeerPolls};
 
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fmt,
     future::Future,
     sync::{Arc, Mutex, OnceLock},
@@ -38,12 +47,13 @@ use time::{Duration, OffsetDateTime};
 use tokeira_clock::{Clock, system_clock};
 use tokeira_storage::{
     BuildId, ComputeConfig, ComputeConfigScalingGroup, ComputeProvider, ComputeScaler,
-    ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DeploymentTaskQueueType,
-    DrainageInfo, PersistenceCapacityExhausted, RoutingConfigUpdateState, RunRepository,
+    ConflictToken, ConflictsExhausted, DeploymentCasResult, DeploymentKey, DeploymentName,
+    DeploymentTaskQueueType, DeploymentTooLarge, DrainageInfo, PersistenceCapacityExhausted,
+    RoutingConfigUpdateState, RunRepository, SharedForms, SharedFormsHandle, StorageClosed,
     StoredQueueRouting, StoredRoutingConfig, StoredVersion, StoredWorkerDeployment,
-    VersionDrainageStatus, VersionMetadata, VersionTaskQueue, WorkerComputeProviderCheck,
-    WorkerDeploymentRepository, WorkerDeploymentVersionKey, WorkerDeploymentVersionStatus,
-    is_store_outage,
+    UpgradeNotFinished, VersionDrainageStatus, VersionMetadata, VersionTaskQueue,
+    WorkerComputeProviderCheck, WorkerDeploymentRepository, WorkerDeploymentVersionKey,
+    WorkerDeploymentVersionStatus, codec::UnknownStoredForm, is_store_outage,
 };
 use tokeira_types::{
     BuildId as RuntimeBuildId, ControllerInstanceKey, DeploymentId, NamespaceId, Payload,
@@ -572,6 +582,7 @@ impl Drop for RoutingLoad {
                     .is_none_or(|old| snapshot.newer_than(old))
             {
                 entry.last_good = Some(snapshot.clone());
+                entry.remember_routed(&snapshot.records);
                 if let Some(delivery) = entry.first_delivery.take() {
                     delivery.cancel();
                 }
@@ -595,6 +606,15 @@ impl Drop for RoutingLoad {
     }
 }
 
+/// What a write adds to a deployment whose record has no routes
+/// ([`DeploymentRegistry::seed_queue_routes`]).
+#[derive(Clone, Copy)]
+struct SeededRoutes {
+    queue_count: usize,
+    /// The record had routes before.
+    lost: bool,
+}
+
 #[derive(Default)]
 struct NamespaceRouting {
     idle_until: Option<Instant>,
@@ -605,6 +625,12 @@ struct NamespaceRouting {
     initializing: Option<Arc<OnceCell<Arc<RoutingSnapshot>>>>,
     first_delivery: Option<CancellationToken>,
     invalidated: CancellationToken,
+    /// The deployments that a listing has shown with routes for their queues. No
+    /// write of this release takes the route from a queue that a version still
+    /// serves, so a record that later has none has lost them
+    /// ([`DeploymentRegistry::seed_queue_routes`]). It holds only names of the
+    /// last listing, and goes with this entry.
+    routed: HashSet<DeploymentName>,
 }
 
 impl NamespaceRouting {
@@ -629,6 +655,21 @@ impl NamespaceRouting {
         self.invalidated = CancellationToken::new();
         self.load = None;
         self.initializing = None;
+    }
+
+    /// Add the deployments with routes in `records`, a whole listing in the order
+    /// of names, and drop those that are gone. One that is listed without routes
+    /// stays: the next write is to say that it has lost them.
+    fn remember_routed(&mut self, records: &[StoredWorkerDeployment]) {
+        self.routed.retain(|name| {
+            let listed = records.binary_search_by(|record| record.name.cmp(name));
+            listed.is_ok()
+        });
+        for record in records {
+            if !record.queue_routing.is_empty() && !self.routed.contains(&record.name) {
+                self.routed.insert(record.name.clone());
+            }
+        }
     }
 
     fn active(&self, now: Instant) -> bool {
@@ -769,12 +810,15 @@ pub struct DeploymentRegistry {
     shutdown: Option<crate::RuntimeShutdownHandle>,
     identities: Arc<dyn tokeira_types::IdentitySource>,
     repository: Arc<dyn WorkerDeploymentRepository>,
+    shared_forms: SharedFormsHandle,
     run_repository: Option<Arc<dyn RunRepository>>,
     worker_registry: WorkerRegistry,
     clock: Arc<dyn Clock>,
     membership_cache: Arc<Mutex<MembershipCache>>,
     routing_cache: Arc<Mutex<RoutingCache>>,
     registrations: Arc<registration::Registrations>,
+    /// Cancelled by [`Self::stop_polls`], and shared by every clone.
+    polls_stopped: CancellationToken,
     worker_compute: Arc<OnceLock<WorkerComputeReconciler>>,
     worker_compute_reconcile_sink: Arc<Mutex<Arc<dyn WorkerComputeReconcileSink>>>,
     peer_poll_records: Arc<OnceLock<Arc<dyn PeerPollRecords>>>,
@@ -806,12 +850,14 @@ impl DeploymentRegistry {
             shutdown: None,
             identities: Arc::new(tokeira_types::RandomIdentities),
             repository,
+            shared_forms: SharedFormsHandle::new(SharedForms::Current),
             run_repository: None,
             worker_registry,
             clock,
             membership_cache: Arc::default(),
             routing_cache: Arc::default(),
             registrations: Arc::default(),
+            polls_stopped: CancellationToken::new(),
             worker_compute: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
@@ -843,12 +889,14 @@ impl DeploymentRegistry {
             shutdown: None,
             identities: Arc::new(tokeira_types::RandomIdentities),
             repository,
+            shared_forms: SharedFormsHandle::new(SharedForms::Current),
             run_repository: Some(run_repository),
             worker_registry,
             clock,
             membership_cache: Arc::default(),
             routing_cache: Arc::default(),
             registrations: Arc::default(),
+            polls_stopped: CancellationToken::new(),
             worker_compute: Arc::default(),
             worker_compute_reconcile_sink: Arc::new(Mutex::new(Arc::new(
                 DisabledWorkerComputeSink,
@@ -1139,6 +1187,14 @@ impl DeploymentRegistry {
             build_id,
             task_queue_family_name(task_queue),
         )
+    }
+
+    /// Follow the process's one answer about which forms of shared data it may
+    /// write. A registry that isn't given it writes every form of this release.
+    #[must_use]
+    pub fn with_shared_forms(mut self, shared_forms: SharedFormsHandle) -> Self {
+        self.shared_forms = shared_forms;
+        self
     }
 
     /// Attach background writes to the owning runtime's cancellation and join boundary.
@@ -2082,14 +2138,24 @@ impl DeploymentRegistry {
                 namespace_id: record.namespace_id,
                 deployment_name: record.name.clone(),
             };
-            self.refresh_due_deployment_drainage(&key).await?;
-            if let Some(refreshed) = self
-                .repository
-                .load_deployment(&key)
-                .await
-                .map_err(RegistryError::from_storage_error)?
-            {
-                *record = refreshed;
+            // A listing can keep a later deployment's prefix. Both the
+            // drainage update and its reread need the full record, which
+            // can also have changed form since the page was read.
+            let refresh = async {
+                self.refresh_due_deployment_drainage(&key).await?;
+                self.repository
+                    .load_deployment(&key)
+                    .await
+                    .map_err(RegistryError::from_storage_error)
+            };
+            match refresh.await {
+                Ok(Some(refreshed)) => *record = refreshed,
+                Ok(None)
+                | Err(RegistryError::UnknownForm(UnknownStoredForm {
+                    kind: "worker deployment suffix",
+                    ..
+                })) => {}
+                Err(error) => return Err(error),
             }
         }
         let mut deployments: Vec<_> = records
@@ -2161,6 +2227,8 @@ impl DeploymentRegistry {
                         version_limit_message(&cmd.deployment_name, &cmd.build_id, max_versions),
                     ));
                 }
+                let groups = cmd.compute_config.scaling_groups.values();
+                self.check_metadata_is_text(record, groups.flat_map(compute_details))?;
                 // Version writes leave the deployment modifier intact. An identity
                 // copied up to the parent could turn a routing retry into a write.
                 // service/worker/workerdeployment/workflow.go:627-635,650-663 and
@@ -2555,6 +2623,8 @@ impl DeploymentRegistry {
                         &cmd.removals,
                     )?;
                     validate_compute_config_shape(&version_record.compute_config)?;
+                    let groups = cmd.updates.values().map(|update| &update.scaling_group);
+                    self.check_metadata_is_text(record, groups.flat_map(compute_details))?;
                     if !cmd.request_id.is_empty() {
                         version_record
                             .compute_config_request_ids
@@ -2707,6 +2777,7 @@ impl DeploymentRegistry {
                 if !record.versions.contains_key(&version.build_id) {
                     return Err(RegistryError::NotFound);
                 }
+                self.check_metadata_is_text(record, cmd.upsert_entries.values())?;
 
                 let mut next = record.clone();
                 let view = {
@@ -2913,6 +2984,108 @@ impl DeploymentRegistry {
         Ok(())
     }
 
+    /// Give a loaded record the queue routes that it lacks.
+    ///
+    /// Until the end of an upgrade no record has them, so the first write after it
+    /// adds them to each deployment, and nothing is lost. Later on, a process that
+    /// doesn't know them must have written the record, and a share that an earlier
+    /// change had left behind may be gone with them. Both records look the same.
+    /// Only a process that has listed the routes before can tell, so one that
+    /// started or came to the namespace after a loss takes it for the first case.
+    ///
+    /// It asks before the write. A listing that begins right after the commit can
+    /// end before the writer has its answer. It shows the routes of this very
+    /// write, which would then look like a loss.
+    fn seed_queue_routes(
+        &self,
+        key: &DeploymentKey,
+        record: &mut StoredWorkerDeployment,
+    ) -> Option<SeededRoutes> {
+        let queue_count = seed_legacy_queue_routes(record)?;
+        let lost = self
+            .routing_cache
+            .lock()
+            .expect("routing cache lock poisoned")
+            .namespaces
+            .get(&key.namespace_id)
+            .is_some_and(|entry| entry.routed.contains(&key.deployment_name));
+        Some(SeededRoutes { queue_count, lost })
+    }
+
+    /// Say that a write has given a deployment the queue routes that its record
+    /// lacked, and count it if they were lost.
+    ///
+    /// Call it only for the write that wins: a failed one stores nothing, and a
+    /// racing writer would be counted twice. Names stay out of the metric's labels,
+    /// because nothing bounds them.
+    fn report_seeded_routes(&self, key: &DeploymentKey, seeded: Option<SeededRoutes>) {
+        let Some(SeededRoutes { queue_count, lost }) = seeded else {
+            return;
+        };
+        let (namespace, deployment) = (key.namespace_id, &key.deployment_name.0);
+        if lost {
+            metrics::counter!(crate::metrics::QUEUE_ROUTING_RESEEDS_TOTAL).increment(1);
+            tracing::warn!(
+                ?namespace,
+                %deployment,
+                queue_count,
+                "Rebuilt queue routing from the deployment's own fields, because its record has \
+                 lost it. A queue may have lost a retained ramp. Finish the rollout before \
+                 changing routing."
+            );
+        } else {
+            tracing::info!(
+                ?namespace,
+                %deployment,
+                queue_count,
+                "Added queue routing from the deployment's own fields, because its record had \
+                 none. This is expected once for each deployment after an upgrade."
+            );
+        }
+    }
+
+    /// Which forms a write that replaces `loaded` may use.
+    ///
+    /// A queue's route and the public token are stored behind what 0.9.1 knows.
+    /// A deployment that has one of them was written by a node that had seen the
+    /// end of the upgrade. This process may not have seen it yet, and must not
+    /// drop them: callers hold that token, and only the routes know a share that
+    /// an earlier change left behind.
+    fn write_forms(&self, loaded: Option<&StoredWorkerDeployment>) -> SharedForms {
+        match loaded {
+            Some(record)
+                if !record.queue_routing.is_empty() || record.public_conflict_token.is_some() =>
+            {
+                SharedForms::Current
+            }
+            _ => self.shared_forms.get(),
+        }
+    }
+
+    /// Refuse a call that brings payload metadata which isn't UTF-8 while a node
+    /// of 0.9.1 may be left. Metadata values are text there, so it couldn't read
+    /// the deployment, nor list the namespace that the deployment is in.
+    ///
+    /// Ask after every other check of the call. The answer can only change from
+    /// a refusal to none, so it needn't be the one that the write goes by.
+    fn check_metadata_is_text<'a>(
+        &self,
+        loaded: &StoredWorkerDeployment,
+        payloads: impl IntoIterator<Item = &'a Payload>,
+    ) -> Result<(), UpgradeNotFinished> {
+        let is_text = |payload: &Payload| {
+            let mut values = payload.metadata.values();
+            values.all(|value| std::str::from_utf8(value).is_ok())
+        };
+        if self.write_forms(Some(loaded)) == SharedForms::Current
+            || payloads.into_iter().all(is_text)
+        {
+            Ok(())
+        } else {
+            Err(UpgradeNotFinished)
+        }
+    }
+
     // Explicit creation and update-with-start both count deployments only
     // for a new name. Like the visibility count, this check can race with
     // starts under other names. A concurrent creator of the same name gets
@@ -2920,9 +3093,19 @@ impl DeploymentRegistry {
     // service/worker/workerdeployment/client.go:376-382,1184-1202,1521-1535,1566-1584 @ v1.32.0
     async fn put_deployment(
         &self,
-        record: StoredWorkerDeployment,
+        mut record: StoredWorkerDeployment,
         expected: Option<ConflictToken>,
+        forms: SharedForms,
     ) -> Result<DeploymentCasResult, RegistryError> {
+        if forms == SharedForms::Previous {
+            // 0.9.1 ignores these two, and its next write drops them. An answer
+            // that depends on them would change at a moment that nobody chose.
+            // Without them, both releases answer from the same fields: the
+            // routing configuration, the versions' queues and the generation.
+            // This is the one place that every write goes through.
+            record.queue_routing.clear();
+            record.public_conflict_token = None;
+        }
         if expected.is_none() {
             let limit = max_deployments_per_namespace();
             let count = self
@@ -2992,20 +3175,25 @@ impl DeploymentRegistry {
                 .await
                 .map_err(RegistryError::from_storage_error)?;
             let expected = loaded.as_ref().map(|record| record.conflict_token);
-            // Freeze the observed public value before a version-only write can
-            // advance the generation, including the first write to a legacy record.
-            // A manager change clears it to use the winning write's generation.
-            // service/worker/workerdeployment/workflow.go:666-693,718-741,1209-1217,1291-1299 @ v1.32.0
-            if let Some(record) = &mut loaded {
+            let now = self.now();
+            let forms = self.write_forms(loaded.as_ref());
+            let mut seeded = None;
+            // Neither is stored in the older form. The token of a write is then
+            // its own generation, the only one that a reader can find.
+            if forms == SharedForms::Current
+                && let Some(record) = &mut loaded
+            {
+                // Freeze the observed public value before a version-only write can
+                // advance the generation, including the first write to a legacy record.
+                // A manager change clears it to use the winning write's generation.
+                // service/worker/workerdeployment/workflow.go:666-693,718-741,1209-1217,1291-1299 @ v1.32.0
                 record
                     .public_conflict_token
                     .get_or_insert(record.conflict_token);
+                // Capture the old memberships before a registration or eviction
+                // can change which targets a document without deliveries implies.
+                seeded = self.seed_queue_routes(key, record);
             }
-            let now = self.now();
-
-            // Capture the old memberships before a registration or eviction
-            // can change which targets a document without deliveries implies.
-            let seeded = loaded.as_mut().and_then(seed_legacy_queue_routes);
             match validate(loaded.as_ref(), now)? {
                 RegistryMutation::Unchanged(value) => {
                     return Ok(RegistryCommit {
@@ -3018,10 +3206,10 @@ impl DeploymentRegistry {
                 }
                 RegistryMutation::Put(record, value) => {
                     let public = record.public_conflict_token;
-                    match self.put_deployment(record, expected).await? {
+                    match self.put_deployment(record, expected, forms).await? {
                         DeploymentCasResult::Applied { token } => {
                             self.invalidate_routing(key.namespace_id);
-                            report_seeded_routes(key, seeded);
+                            self.report_seeded_routes(key, seeded);
                             return Ok(RegistryCommit {
                                 conflict_token: Some(token),
                                 public_conflict_token: public.or(Some(token)),
@@ -3072,6 +3260,7 @@ impl DeploymentRegistry {
                 .await
                 .map_err(RegistryError::from_storage_error)?;
             let now = self.now();
+            let forms = self.write_forms(loaded.as_ref());
             let mut next = match loaded {
                 Some(record) => record,
                 None if allow_no_pollers => {
@@ -3082,7 +3271,7 @@ impl DeploymentRegistry {
                     // service/worker/workerdeployment/workflow.go:281-295 @ v1.32.0
                     let mut record =
                         auto_created_deployment(key.namespace_id, &key.deployment_name, now);
-                    let result = self.put_deployment(record.clone(), None).await?;
+                    let result = self.put_deployment(record.clone(), None, forms).await?;
                     let DeploymentCasResult::Applied { token } = result else {
                         continue;
                     };
@@ -3120,7 +3309,11 @@ impl DeploymentRegistry {
                 )));
             }
             validate_manager_identity(&next, identity)?;
-            let seeded = seed_legacy_queue_routes(&mut next);
+            // The older form has no routes to rebuild, so nothing is reported.
+            let seeded = match forms {
+                SharedForms::Current => self.seed_queue_routes(key, &mut next),
+                SharedForms::Previous => None,
+            };
             if let Some(version) = missing {
                 let created = create_routing_version(&mut next, version, now, &mut pollers);
                 if created.is_err() && pollers.ask(key).await {
@@ -3150,6 +3343,12 @@ impl DeploymentRegistry {
                     Err(error)
                 }
                 Ok(()) => {
+                    // The older form can't hold what this change leaves behind.
+                    // Every other refusal comes first, and this one writes
+                    // nothing, not even a version that the call would create.
+                    if forms == SharedForms::Previous && leaves_a_share_behind(&next, change) {
+                        return Err(UpgradeNotFinished.into());
+                    }
                     // The winning generation becomes public even if only the
                     // modifier changed. No generation is predicted before CAS.
                     next.public_conflict_token = None;
@@ -3162,10 +3361,10 @@ impl DeploymentRegistry {
                     Ok(deployment_view(&next))
                 }
             };
-            match self.put_deployment(next, Some(expected)).await? {
+            match self.put_deployment(next, Some(expected), forms).await? {
                 DeploymentCasResult::Applied { token } => {
                     self.invalidate_routing(key.namespace_id);
-                    report_seeded_routes(key, seeded);
+                    self.report_seeded_routes(key, seeded);
                     let mut view = result?;
                     view.conflict_token = token;
                     return Ok((view, previous));
@@ -3556,6 +3755,17 @@ pub enum RegistryError {
     /// Shutdown cancels waiters and held polls without another registration attempt.
     #[error("context canceled")]
     RegistrationCancelled,
+    /// This node has closed its store, because it stops or lost its claim. The
+    /// same request can be tried again on another node.
+    #[error(transparent)]
+    StorageClosed(StorageClosed),
+    /// A later release wrote this record, and a node of that release can read it. The
+    /// text doesn't name the record.
+    #[error(transparent)]
+    UnknownForm(UnknownStoredForm),
+    /// The store refused every try because of other changes. Nothing was written.
+    #[error(transparent)]
+    Conflicts(ConflictsExhausted),
     /// An update failure whose message must be masked at the frontend.
     #[error("{0}")]
     Internal(String),
@@ -3571,6 +3781,11 @@ pub enum RegistryError {
     StoreAtCapacity(#[from] PersistenceCapacityExhausted),
     #[error("invalid worker deployment argument: {0}")]
     InvalidArgument(String),
+    /// A node of the release before may be left, and it couldn't read what the
+    /// call stores. Nothing was written, and the same call succeeds once the
+    /// upgrade is finished.
+    #[error(transparent)]
+    UpgradeNotFinished(#[from] UpgradeNotFinished),
 }
 
 impl RegistryError {
@@ -3579,14 +3794,34 @@ impl RegistryError {
     /// The second is a fault of the server, such as a record that can't be read. It must
     /// never look like a refusal of the request.
     fn from_storage_error(error: anyhow::Error) -> Self {
+        // A provider check that couldn't look up its endpoint holds the store's error inside.
+        let lookup = error.downcast_ref::<crate::nexus::NexusEndpointLookupError>();
+        let error = lookup.map_or(&error, |lookup| lookup.cause());
+        if let Some(closed) = error.downcast_ref::<StorageClosed>() {
+            return Self::StorageClosed(*closed);
+        }
         if error.is::<PersistenceCapacityExhausted>() {
             return PersistenceCapacityExhausted.into();
         }
-        let message = format!("registry storage operation failed: {error}");
-        if is_store_outage(&error) {
-            Self::StoreUnavailable(message)
+        if let Some(form) = UnknownStoredForm::in_chain(error) {
+            return Self::UnknownForm(form.clone());
+        }
+        if ConflictsExhausted::in_chain(error) {
+            return Self::Conflicts(ConflictsExhausted {
+                write: "worker deployment registry",
+            });
+        }
+        // The text says what to change, so the caller must be able to read it.
+        if let Some(refusal) = error.downcast_ref::<DeploymentTooLarge>() {
+            return Self::FailedPrecondition(refusal.to_string());
+        }
+        if is_store_outage(error) {
+            // A client reads this text.
+            Self::StoreUnavailable(format!("registry storage operation failed: {error}"))
         } else {
-            Self::Internal(message)
+            // This one is for the log, and only the cause says what is wrong with a
+            // damaged record. The context above it says which record it is.
+            Self::Internal(format!("registry storage operation failed: {error:#}"))
         }
     }
 }
@@ -4026,43 +4261,30 @@ fn recompute_version_drainage(
     has_open_pinned_workflows: bool,
     now: OffsetDateTime,
 ) -> bool {
-    // The drainage lifecycle is driven entirely by open pinned workflows: a drained
-    // version that still has open pinned workflows is DRAINING, and once none remain it
-    // is DRAINED. last_changed_time advances only on a status flip; last_checked_time
-    // advances on every recompute so callers can tell a fresh check from a stale one.
-    let drainage_status = if has_open_pinned_workflows {
-        VersionDrainageStatus::Draining
-    } else {
-        VersionDrainageStatus::Drained
+    // Another call can have stored its answer since this one read the runs. Only a version
+    // that is still DRAINING takes this answer, so that a late one never turns DRAINED
+    // back (`refreshDrainageInfo` in
+    // service/worker/workerdeployment/version_workflow.go:1138-1141 @ v1.32.0).
+    let Some(info) = version
+        .drainage_info
+        .as_mut()
+        .filter(|info| info.status == VersionDrainageStatus::Draining)
+    else {
+        return false;
     };
+    // A version is DRAINED once no open workflow is pinned to it. last_changed_time
+    // advances only then; last_checked_time advances on every check, so callers can tell
+    // a fresh one from a stale one.
+    let mut changed = info.last_checked_time != now;
+    info.last_checked_time = now;
     let version_status = if has_open_pinned_workflows {
         WorkerDeploymentVersionStatus::Draining
     } else {
+        info.status = VersionDrainageStatus::Drained;
+        info.last_changed_time = now;
+        changed = true;
         WorkerDeploymentVersionStatus::Drained
     };
-
-    let mut changed = false;
-    match version.drainage_info.as_mut() {
-        Some(info) => {
-            if info.status != drainage_status {
-                info.status = drainage_status;
-                info.last_changed_time = now;
-                changed = true;
-            }
-            if info.last_checked_time != now {
-                info.last_checked_time = now;
-                changed = true;
-            }
-        }
-        None => {
-            version.drainage_info = Some(DrainageInfo {
-                status: drainage_status,
-                last_changed_time: now,
-                last_checked_time: now,
-            });
-            changed = true;
-        }
-    }
     if version.status != version_status {
         version.status = version_status;
         changed = true;
@@ -4233,6 +4455,37 @@ fn deliver_routing_change(deployment: &mut StoredWorkerDeployment, previous: &St
     }
 }
 
+/// Whether `change` moves the ramp from unversioned workers to a build and leaves
+/// their share behind on a queue: one that the current version serves and the
+/// build doesn't.
+///
+/// Such a change goes out only through the build, so the older share stays on
+/// that queue ([`deliver_routing_change`]). A deployment without deliveries has
+/// one ramp for all its queues and can't say so. It would send the share to the
+/// current version instead.
+///
+/// No other change does this. A ramp to unversioned workers starts, changes and
+/// ends through the current version. A ramp to a build changes through that
+/// build. A new current version goes out through itself and the one before. After
+/// each of them the deployment's own fields name the same build for the queue.
+/// Whether a run that has moved before goes there also depends on the revision
+/// that comes with the answer ([`legacy_queue_route`]).
+fn leaves_a_share_behind(deployment: &StoredWorkerDeployment, change: RoutingChange<'_>) -> bool {
+    let RoutingChange::Ramping(target, _) = change else {
+        return false;
+    };
+    let config = &deployment.routing_config;
+    let queues = |version: &WorkerDeploymentVersionKey| {
+        let version = deployment.versions.get(&version.build_id)?;
+        Some(&version.polled_task_queues)
+    };
+    config.ramping_to_unversioned
+        && target
+            .and_then(queues)
+            .zip(config.current_version.as_ref().and_then(queues))
+            .is_some_and(|(by_target, by_current)| !by_current.is_subset(by_target))
+}
+
 fn serves_queue(
     deployment: &StoredWorkerDeployment,
     build: &BuildId,
@@ -4244,38 +4497,46 @@ fn serves_queue(
         .is_some_and(|v| v.polled_task_queues.contains(queue))
 }
 
-// A deployment without the suffix has no delivery history. Preserve its
-// answers: one eligible target used its own revision, two active targets
-// with revisions shared the deployment revision. Only current could supply
-// an unversioned ramp. Freeze this result before changing the source fields.
+/// What a deployment without deliveries says to `queue`, which one of its
+/// versions serves: its own configuration, as if every change had reached every
+/// queue. A write in the present form stores this answer before it changes the
+/// fields that it comes from.
+///
+/// The answer carries the deployment's own revision, not the one of the version
+/// that it names. A run stays on its build while the queue's revision is lower
+/// than the run's, because the change that moved the run may still be on its way
+/// to that queue (`auto_upgrade_target`). Here nothing is on its way. Neither
+/// the end of a ramp nor its move to another build raises the current version's
+/// revision, so with that one a run that the ramp had taken would stay on the
+/// ramp's build, where no worker may be left.
+///
+/// Deliveries differ from this for one reason: a change doesn't reach a queue
+/// that no version in it serves, so that queue keeps its lower revision. Here
+/// every queue has the revision of the last change. Three things follow:
+///
+/// - An activity on such a queue stays on the build of a run that the change has
+///   moved. Here it follows its queue.
+/// - A pinned run on such a queue that has declined the current version isn't
+///   told of it again. Here each later change of the deployment tells it once
+///   more, and the first write in the present form stores that higher revision.
+/// - An activity that a ramp takes can have a higher revision than its workflow's
+///   queue, and then moves the workflow too
+///   (service/history/api/recordactivitytaskstarted/api.go:231-234 @ v1.32.0).
+///   Here both have the same one, so the workflow follows its own queue.
 fn legacy_queue_route(
     deployment: &StoredWorkerDeployment,
     queue: &VersionTaskQueue,
 ) -> StoredQueueRouting {
     let config = &deployment.routing_config;
     let mut route = delivered_route(config);
-    let serves = |build: &BuildId| serves_queue(deployment, build, queue);
-    let current = route.current.as_ref().is_none_or(serves);
-    if config.ramping_to_unversioned && (!current || route.current.is_none()) {
+    // An unversioned ramp goes out through the current version.
+    let served_by_current = route
+        .current
+        .as_ref()
+        .is_some_and(|build| serves_queue(deployment, build, queue));
+    if config.ramping_to_unversioned && !served_by_current {
         route.ramp_percentage = 0.0;
         route.ramp_percentage_changed_time = None;
-    }
-    let ramp = route
-        .ramping
-        .as_ref()
-        .map_or(route.ramp_percentage > 0.0, serves);
-    let current_revision = if current {
-        config.current_version_revision_number
-    } else {
-        0
-    };
-    let ramp_revision = if ramp {
-        config.ramping_version_revision_number
-    } else {
-        0
-    };
-    if current_revision == 0 || ramp_revision == 0 {
-        route.revision_number = current_revision.max(ramp_revision);
     }
     route
 }
@@ -4294,16 +4555,6 @@ fn seed_legacy_queue_routes(deployment: &mut StoredWorkerDeployment) -> Option<u
     }
     let count = deployment.queue_routing.len();
     (count > 0 && deployment.routing_config.revision_number > 0).then_some(count)
-}
-
-fn report_seeded_routes(key: &DeploymentKey, seeded: Option<usize>) {
-    // Only a winning write materializes the fallback. Counting a failed CAS
-    // would double-count a racing writer. Keep unbounded names out of labels.
-    if let Some(queue_count) = seeded {
-        metrics::counter!(crate::metrics::QUEUE_ROUTING_RESEEDS_TOTAL).increment(1);
-        tracing::warn!(namespace = ?key.namespace_id, deployment = %key.deployment_name.0, queue_count,
-            "Rebuilt missing queue routing from deployment fields. A queue may have lost a retained ramp. Finish the rollout before changing routing.");
-    }
 }
 
 /// Select independently from the deliveries to this queue name and type.
@@ -4475,6 +4726,13 @@ fn apply_compute_config_change(
         compute_config.scaling_groups.remove(name);
     }
     Ok(())
+}
+
+/// The payloads that a scaling group carries.
+fn compute_details(group: &ComputeConfigScalingGroup) -> impl Iterator<Item = &Payload> {
+    let provider = group.provider.as_ref().and_then(|p| p.details.as_ref());
+    let scaler = group.scaler.as_ref().and_then(|s| s.details.as_ref());
+    provider.into_iter().chain(scaler)
 }
 
 fn provider_mut(scaling_group: &mut ComputeConfigScalingGroup) -> &mut ComputeProvider {
@@ -4688,6 +4946,7 @@ mod tests {
     mod queue_routing;
     mod registration;
     mod routing_updates;
+    mod shared_forms;
     mod version_pollers;
 
     use std::{
@@ -5137,6 +5396,120 @@ mod tests {
         );
     }
 
+    /// The run that can't be read is closed and was pinned to another version, but only
+    /// its state could say so.
+    #[tokio::test]
+    async fn a_damaged_run_keeps_a_version_draining_and_fails_no_call() {
+        let store = Arc::new(InMemoryStore::default());
+        let clock = Arc::new(AdjustableClock(Mutex::new(OffsetDateTime::UNIX_EPOCH)));
+        let registry = DeploymentRegistry::with_clock_and_repositories(
+            store.clone(),
+            store.clone(),
+            WorkerRegistry::default(),
+            clock.clone(),
+        );
+        let ns = NamespaceId::new();
+        for build in ["a", "b"] {
+            let mut current = set_current_cmd(ns, "d", Some(build), None);
+            current.allow_no_pollers = true;
+            registry.set_current_version(current).await.unwrap();
+        }
+        let run_key = seed_open_pinned_workflow(&store, ns, "other", "x", "q", "w").await;
+        close_workflow(&store, run_key, "terminate").await;
+        let LoadedRun::Existing(sound) = store.load_run(run_key).await.unwrap() else {
+            panic!("the closed run is stored")
+        };
+        store.replace_state_blob(run_key, Vec::new()).await;
+
+        let key = deployment_key(ns, "d");
+        let drainage = async || {
+            let stored = store.load_deployment(&key).await.unwrap().unwrap();
+            let version = &stored.versions[&BuildId("a".into())];
+            (version.status, version.drainage_info.clone().unwrap())
+        };
+        let queue = TaskQueueName("q".into());
+        for call in ["describe", "list", "query"] {
+            clock.advance(DRAINAGE_REFRESH_INTERVAL);
+            match call {
+                "describe" => drop(registry.describe_deployment(key.clone()).await.unwrap()),
+                "list" => {
+                    let page = list_cmd(ns, 10, String::new());
+                    let page = registry.list_deployments(page).await.unwrap();
+                    assert_eq!(page.deployments.len(), 1);
+                }
+                _ => {
+                    let query = registry.pinned_query_is_blackholed(ns, &queue, "d", "a");
+                    assert!(!query.await.unwrap());
+                }
+            }
+            let checked = DrainageInfo {
+                status: VersionDrainageStatus::Draining,
+                last_changed_time: OffsetDateTime::UNIX_EPOCH,
+                last_checked_time: clock.now(),
+            };
+            assert_eq!(
+                drainage().await,
+                (WorkerDeploymentVersionStatus::Draining, checked),
+                "{call}"
+            );
+        }
+
+        let repaired = tokeira_storage::codec::encode_workflow_state(&sound).unwrap();
+        store.replace_state_blob(run_key, repaired).await;
+        clock.advance(DRAINAGE_REFRESH_INTERVAL);
+        registry.describe_deployment(key.clone()).await.unwrap();
+        assert_eq!(drainage().await.0, WorkerDeploymentVersionStatus::Drained);
+    }
+
+    /// Two nodes check a version. The one that still found an open workflow stores its
+    /// answer last.
+    #[tokio::test]
+    async fn a_late_check_leaves_a_drained_version_drained() {
+        let store = Arc::new(ReactivationStore::default());
+        let runs = store.inner.clone();
+        let ns = NamespaceId::new();
+        let setup = registry_for_store_at(runs.clone(), OffsetDateTime::UNIX_EPOCH);
+        let due = OffsetDateTime::UNIX_EPOCH + DRAINAGE_VISIBILITY_GRACE_PERIOD;
+        for build in ["a", "b"] {
+            let mut current = set_current_cmd(ns, "d", Some(build), None);
+            current.allow_no_pollers = true;
+            setup.set_current_version(current).await.unwrap();
+        }
+        let run_key = seed_open_pinned_workflow(&runs, ns, "d", "a", "q", "w").await;
+        let late = DeploymentRegistry::with_clock_and_repositories(
+            store.clone(),
+            runs.clone(),
+            WorkerRegistry::default(),
+            Arc::new(FixedClock(due)),
+        );
+
+        let key = deployment_key(ns, "d");
+        let late_check = late.describe_deployment(key.clone());
+        tokio::pin!(late_check);
+        tokio::select! {
+            _ = &mut late_check => panic!("the check has an answer to store"),
+            () = store.writing.notified() => {}
+        }
+        close_workflow(&runs, run_key, "terminate").await;
+        let next = registry_for_store_at(runs.clone(), due);
+        next.describe_deployment(key.clone()).await.unwrap();
+        store.release.notify_one();
+        tokio::select! {
+            view = &mut late_check => drop(view.unwrap()),
+            () = store.writing.notified() => panic!("the late check stores its answer again"),
+        }
+
+        let stored = runs.load_deployment(&key).await.unwrap().unwrap();
+        let version = &stored.versions[&BuildId("a".into())];
+        assert_eq!(version.status, WorkerDeploymentVersionStatus::Drained);
+        let drained = DrainageInfo {
+            status: VersionDrainageStatus::Drained,
+            last_changed_time: due,
+            last_checked_time: due,
+        };
+        assert_eq!(version.drainage_info, Some(drained));
+    }
+
     async fn seed_open_pinned_workflow(
         store: &InMemoryStore,
         namespace_id: NamespaceId,
@@ -5542,6 +5915,9 @@ mod tests {
         Internal,
         DeploymentVersionNotReady,
         RegistrationCancelled,
+        StorageClosed,
+        UnknownForm,
+        Conflicts,
         RoutingUnavailable,
         RoutingTimedOut,
         PollersUnknown,
@@ -5551,6 +5927,7 @@ mod tests {
         ResourceExhausted,
         Store,
         InvalidArgument,
+        UpgradeNotFinished,
     }
 
     fn arb_deployment_crud_op() -> impl Strategy<Value = DeploymentCrudOp> {
@@ -5604,6 +5981,9 @@ mod tests {
                 RegistryErrorKind::DeploymentVersionNotReady
             }
             RegistryError::RegistrationCancelled => RegistryErrorKind::RegistrationCancelled,
+            RegistryError::StorageClosed(_) => RegistryErrorKind::StorageClosed,
+            RegistryError::UnknownForm(_) => RegistryErrorKind::UnknownForm,
+            RegistryError::Conflicts(_) => RegistryErrorKind::Conflicts,
             RegistryError::RoutingUnavailable => RegistryErrorKind::RoutingUnavailable,
             RegistryError::RoutingTimedOut => RegistryErrorKind::RoutingTimedOut,
             RegistryError::PollersUnknown(_) => RegistryErrorKind::PollersUnknown,
@@ -5619,6 +5999,7 @@ mod tests {
                 RegistryErrorKind::Store
             }
             RegistryError::InvalidArgument(_) => RegistryErrorKind::InvalidArgument,
+            RegistryError::UpgradeNotFinished(_) => RegistryErrorKind::UpgradeNotFinished,
         }
     }
 
@@ -5634,9 +6015,29 @@ mod tests {
             RegistryError::from_storage_error(full),
             RegistryError::StoreAtCapacity(PersistenceCapacityExhausted)
         );
+        assert_eq!(
+            RegistryError::from_storage_error(StorageClosed.into()),
+            RegistryError::StorageClosed(StorageClosed)
+        );
+        // Another try can succeed, and nothing was written.
+        let refused = backend_fault::<()>(StoreFault::SerializationConflict).unwrap_err();
         assert!(matches!(
-            RegistryError::from_storage_error(anyhow::anyhow!("a record can't be read")),
-            RegistryError::Internal(message) if message.ends_with("a record can't be read")
+            RegistryError::from_storage_error(refused.context("every try was refused")),
+            RegistryError::Conflicts(_)
+        ));
+        let later = UnknownStoredForm {
+            kind: "worker deployment suffix",
+            found: 9,
+        };
+        assert_eq!(
+            RegistryError::from_storage_error(later.clone().into()),
+            RegistryError::UnknownForm(later)
+        );
+        let damaged = anyhow::anyhow!("it ends too early").context("a record can't be read");
+        assert!(matches!(
+            RegistryError::from_storage_error(damaged),
+            RegistryError::Internal(message)
+                if message.ends_with("a record can't be read: it ends too early")
         ));
     }
 

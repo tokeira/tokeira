@@ -498,6 +498,29 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
       stored. They also delete a scheduled, started, cancel-requested and completed
       activity while calls wait for it. Executor tests cover both kinds of completion,
       for a cancel and for a delete, and a child that `0.9.1` started over a limit.
+  - [x] 4.12 Send completion callbacks beside the commits, with shares for each
+    address and namespace, and wake waiting calls at the commit.
+    - _Requirements: 18.10, 20_
+    - DONE. A node of each kind starts with 1,000 pending callbacks to an address that
+      never answers. It serves, times another activity out and calls another address
+      back while they wait. Executor tests cover the timer pass, a waiting call, a
+      delete, a stop and the next start. Sender tests cover the shares, the breaker and
+      when the rest is asked for.
+  - [x] 4.13 Give an activity's ID to the next start as soon as the activity has closed,
+    and keep the earlier run in the outbox scan while it has callbacks to send.
+    - _Requirements: 21_
+    - DONE. Executor tests close an activity in each way with a callback pending, and
+      start its ID again under every policy. The callbacks of the earlier runs go out
+      after a restart, with a quick series of restarts, and when either run is deleted.
+      Property 19 covers the stored rows.
+  - [x] 4.14 Give a call that waits for an activity's outcome or next state 29 seconds,
+    or until a second before its caller's deadline, and leave the run ID out of the
+    empty answer.
+    - _Requirements: 15.12–15.16_
+    - DONE. Tests on a paused clock cover both calls with and without a deadline and
+      with the feature disabled, a change during the wait, a store that refuses or
+      doesn't answer, a change and a deletion on another node, a hundred calls that
+      begin together and the stop of a node.
 
 ## Task Dependency Graph
 
@@ -520,7 +543,7 @@ named suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` bui
   "4.5": ["3.5"], "4.6": ["4.5"], "4.7": ["3.5"], "4.8": ["4.2"],
   "4.9": ["4.8"],
   "4.10": ["4.1", "4.2", "4.4", "4.6", "4.7", "4.9"],
-  "4.11": ["4.6"]
+  "4.11": ["4.6"], "4.12": ["4.11"], "4.13": ["4.12"], "4.14": ["4.12"]
 }
 ```
 

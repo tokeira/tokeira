@@ -551,13 +551,17 @@ All defaults are internal runtime constants, separately named and unit-tested.
 
 | Constant | Default | Purpose |
 |---|---|---|
-| Discovery period | 1 second | Schedule a head pass for continuing demand when no pass is already open. Immediate registration/notification may run sooner. |
+| Discovery period | 1 second | Schedule a head pass for continuing demand when no pass is already open. Immediate registration/notification may run sooner, and so does the pass that follows one which left tasks behind (see *How a pile drains*). |
 | Page size | 64 rows | Bound one SQL result and candidate work unit. |
-| Slice budget | 1 page, at most 64 candidate examinations | Fairly yield storage/CPU to another active range; retain the pass continuation. Hydrate candidates serially, not 64 full states concurrently. |
+| Slice budget | 1 page, at most 64 candidate examinations | Fairly yield storage/CPU to another active range; retain the pass continuation. |
+| Run loads side by side | 8 per page and 8 per node | Find the queues of a page's tasks without loading them one after the other, and without taking the read class from client calls. One after the other while the runs give the polls nothing. |
 | Admission budget | 64 new incarnations per range per pass | Bound new ready/in-flight work, without charging held, stale, or incompatible rows. |
+| Offers beyond the waiting polls | 0, then 1, 2, 4 and so on up to 64 | Have the next task ready for quick workers. The number starts again at 0 when a range has had no pass for a period, so no offer made ahead outlives its retention. |
+| Failed starts | 64 per range and period | A task whose start fails can be offered again at once. After 64 within a period, which begins with the first of them, the pass period applies, so that work which nobody can start is not tried without end. Failures that lie further apart never add up. |
 | Retained limit per physical workflow queue/routing class | 256 incarnations | Bound ready plus in-flight dedupe state across notification and discovery sources. |
+| Places kept from new tasks | the last 64 of the 256, while every waiting poll has an offer | Leave room for a page of the older tasks when workers are the bottleneck. A task that is more urgent than one which lies ready may have them, and so may a sticky task, for no pass finds its row, not even after it has fallen back to the normal queue. |
 | Retained limit per queue home | 8,192 incarnations | Bound the aggregate durable-work broker cache. |
-| Concurrent discovery queries | 8 | Limit pressure on the existing storage director; schedule ranges fairly. |
+| Concurrent discovery queries | 8, of which 4 for ranges that drain | Limit pressure on the existing storage director; schedule ranges fairly, and keep places for the pass that finds a quiet queue's task. |
 | Idle registration grace | 30 seconds | Bridge normal long-poll renewal without abandoning an unfinished pass. |
 | Idle registration cap | 4,096 per home | Bound memory after poll demand stops; active registrations are reference-counted to admitted polls. |
 | Offer lease | 5 seconds | Bound memory-only in-flight suppression after an ambiguous/lost offer. It is not a workflow timeout. |
@@ -567,11 +571,14 @@ All defaults are internal runtime constants, separately named and unit-tested.
 | Legacy cleanup batch | 64 backlog keys, at most 4 MiB accounted write data | Conservative bounded disposal; split further as necessary. |
 
 A slice ends after one page; the logical pass does **not** end because a scan-work
-quantum expired. A pass ends at range exhaustion, 64 successful admissions, lost
-demand/cancellation, unrecoverable page failure, or unavailable admission capacity.
-On an admission-capacity stop, intent stays durable and subsequent capacity wakes
-a new head pass. Do not add a hard examined-row or wall-time cap that repeatedly
-restarts before later rows: such a change requires a new progress argument.
+quantum expired. A pass ends at range exhaustion, 64 successful admissions, once
+every waiting poll has an offer, at lost demand/cancellation, unrecoverable page
+failure, or unavailable admission capacity. A pass that has passed over rows which no
+poll there can have is only suspended when the polls are served: a new one would load
+those runs again before it reached a task. On an admission-capacity stop, intent stays
+durable, and a new head pass starts when a page has room. Do not add a hard
+examined-row or wall-time cap that repeatedly restarts before later rows: such a
+change requires a new progress argument.
 
 At the start of a page, reserve admission capacity fairly across runnable ranges.
 Do not let one range repeatedly reacquire every freed global slot. Release unused
@@ -609,6 +616,95 @@ sufficient capacity, and asserts offer by that pass's completion. It advances an
 injected clock and synchronizes pass boundaries; it does not sleep or assert a
 wall-clock database latency guarantee.
 
+### How a pile drains
+
+A pile is what waits after a restart, after a spell without workers, or while more
+tasks arrive than the workers take. The polls set its pace, not the period:
+
+- A range is read while one of its polls waits and no offer is ready for it. A poll
+  that has taken an offer waits no more, and neither the poll nor the offer counts
+  until the start has ended. If the start fails, the poll waits again.
+- It is also read while the only offers that lie ready are new tasks, which were pushed
+  as they were committed. If those arrive faster than they are done, no poll ever
+  waits, and the pile would never go. The pass then offers a page of older ones. The
+  versions of a task queue share a range, and this holds for each of them by itself:
+  the older tasks of one do nothing for the workers of another. A page stops at the
+  first task whose version has no place left, though. So if more older tasks of one
+  version stand first than that version has places left for, 256 at most, those of
+  another wait behind them until that pile shrinks.
+- A pass that stops with tasks left leaves a *rest*. The next pass then starts as soon
+  as a poll waits without an offer, without the period. A pass that has read the range
+  to its end, or that has failed, leaves none, and the period applies.
+- Each pass starts at the head, so an urgent task that arrives in the meantime goes
+  next. Rows that are offered already are in the page and cost no load of their runs.
+- A queue that is full waits until 64 of its 256 offers have ended. A look for each
+  start that ends would read four pages of offered rows for one new one.
+
+Within a priority the task that was scheduled first goes first, whichever was offered
+first, so an older task that a pass has just offered stands before the new ones. While
+as many offers lie ready as polls wait, a new task may not take the last 64 of the 256
+places of its queue. It stays in storage, like any task that finds its queue full, and
+a pass brings it when its turn comes. While more polls wait than offers lie ready, a
+new task may have any place, and a sticky task always may. Its row is in no range that
+a pass reads, also after it has fallen back to the normal queue, so none would bring it.
+A poll whose client has gone is dropped where it stands and can't take itself off the
+list of those that wait. It leaves a note, which is read before the polls are counted.
+
+Priority comes before age. A new task that is more urgent than one which lies ready
+may have any place too. If the queue or its home has none left, the offer that would go
+last gives way, if it is less urgent and a pass can find its task again. That task
+waits on in storage, and the limits hold. So less urgent tasks that wait for a worker
+don't hold an urgent one back, as in Temporal v1.32.0, where each priority has a reader
+of its own (`service/matching/pri_backlog_manager.go:181-191 @ v1.32.0`). An urgent
+task still waits in storage in these cases:
+
+- No place is left, and no offer of its queue may give way: each is being started, is as
+  urgent, or is a sticky one that has fallen back to the normal queue. No pass finds
+  the last kind again, so it keeps its place.
+- With it the offers of the node would take more than 64 MiB.
+- Its offer was lost on the way to the queue home. While every poll has an offer, no
+  pass looks for it. The next one from the head starts when the offers from storage are
+  taken or have expired, which they do after 5 seconds.
+
+With fairness on, which it is not by default, the order within a priority is that of
+the fair passes. Those are given out as tasks are offered, so older tasks then have
+only a part of the workers for as long as new ones arrive faster than they are done.
+
+An offer remembers the routing that placed it. If the namespace's routing is still the
+same when a later page has the row, the row is known without a look at the run. After
+a change of the Current or Ramping version it is loaded and placed again, so offers
+follow the change within a period and don't have to expire. A change to the run itself,
+such as another pinned version, gives the task a new incarnation, so it can't be hidden
+behind an earlier offer.
+
+Queues share the node by turns of one page. Of the eight places for page reads, the
+ranges that drain have four at most. The other four are for all other ranges, and the
+loop looks again within a tenth of a second after the period of any range is over. So a
+missed publication on a quiet queue is found within a period and that tenth, however
+many queues drain. The eight places for loads are given in the order of asking.
+
+At the worst, eight loads and the pages of the other seven slices are read at once:
+fifteen connections of the class `read`, where it was eight. They are asked for one by
+one from the node's one pool, whose classes take turns. No more than fifteen of them
+stand before a client's read, and nothing is held between two reads. Admission stays
+driven by load, and none of these numbers is a setting.
+
+**Availability effect.** Nothing stops answering while a pile drains, at a start, a
+takeover or an upgrade: a poll or a call never waits for the drain. How long the pile
+itself takes grows with its size. It is the longer of two times: that which the workers
+need, and that of its loads at eight side by side. While the workers are the
+bottleneck, a new task waits behind the older ones of its priority. That wait grows
+with the pile, and more workers shorten it.
+
+**Temporal v1.32.0** reads on in the same way. Its reader asks for the next 1,000 tasks
+whenever 100 or fewer are loaded, without a pause between two reads
+(`service/matching/pri_task_reader.go:149-201`, with the defaults in
+`common/dynamicconfig/constants.go`), and new tasks wait behind the older ones of their
+priority. It reads on from where it was, and orders by priority with a queue for each
+one. Tokeira has one order in storage and starts at its head. A task there names its
+queue. Here the run of a task that follows the Current version is loaded to find it,
+which is why the loads are bounded and not only the pages.
+
 ### Offer lifecycle
 
 Deduplicate all normal durable offers by `(run_key, logical_seq)` across ready and
@@ -622,13 +718,67 @@ hold the same identity; the start transaction is their shared fence.
 | Start succeeds and reply arrives | Release in-flight entry; complete existing delivery path. | Start transaction already removed dispatch. |
 | Definitively stale, closed, paused, or already started | Release entry, continue polling where appropriate. | No consumer write. |
 | Transient failure or ambiguous reply | Keep suppression until lease expiry; retry the same submission only under the existing retry policy, bounded by the 5-second lease. | No claim or retry-counter write. |
-| Poll/transport cancellation before confirmed start | Release or let lease expire; do not hold forever. | None. |
+| Poll goes away before its start has an answer | Offer again at once, in its old place, under the same revision and expiry. | None. If the start was committed all the same, the run refuses the next one. |
 | Lease expiry, ready eviction, broker restart, home retirement | Forget the volatile entry; a later head pass can admit again. | None. |
 
 A start that committed before a lost reply leaves no dispatch row. Rediscovery
 cannot resurrect that incarnation; its persisted started state and recovered
 start-to-close timer lead to a new incarnation. Lease expiry is not permission to
 undo the start. No durable acknowledgement is sent after a successful poll.
+
+A poll is dropped where it stands when its client goes, and its start with it. The task
+goes at once to the next poll that may take it. A sticky task is back in its sticky queue
+then, for its own worker, until it falls back to the normal queue as usual. In v1.32.0
+the start call ends with the poll too, and the task goes back to the matcher in the same
+way (`service/matching/matching_engine.go:783,848-849,3578-3588` and
+`service/matching/pri_task_reader.go:116-130 @ v1.32.0`).
+
+A poll whose time runs out while its start is under way is gone in the same sense. That
+is so at the deadline of its client, or after the 10 seconds that a start may take. The
+offer's lease is shorter than these 10 seconds, so the offer has ended by then, and
+discovery offers the task again as usual.
+
+A run's commands have their turn in its lane one after the other, so a start may have to
+wait there. When the lane comes to a start, it looks whether anybody still waits for the
+answer. It looks again right before each attempt to commit. If nobody waits, it doesn't
+commit the start and goes on with the run's next command. Otherwise the task would belong
+to nobody until its timeout, and the start of the next poll, which often waits right
+behind, would be refused. In v1.32.0 a start that waits for the lock of its workflow also
+ends with its poll (`service/history/workflow/cache/cache.go:327-357 @ v1.32.0`).
+
+- The answer goes to the poll itself, or on the node that owns the run to the handler of
+  the call. That handler ends with the call, and the call ends with the poll.
+- A look reads nothing and waits for nothing.
+- A commit that has begun is never broken off. It may have landed, and the timeout of a
+  started task is watched only after its commit.
+- Only the start of a workflow task depends on who waits. Every other command counts
+  without its caller.
+- A start that is left out changes nothing. A speculative task, whose offer isn't kept,
+  is replaced when the time in which a worker may take it is over, and queries that wait
+  for the next task go with the next start.
+- While the store stands still, a load balancer that keeps cutting polls adds a waiting
+  start with each poll that returns, so about 200 stuck tasks in a lane and one reconnect
+  a second reach the lane's limit of 1,024 commands. Nothing is lost then: until the lane
+  moves again it refuses new commands, and a poll hears `RESOURCE_EXHAUSTED`, or waits on
+  if another node owns the run.
+
+The start may be committed all the same, if the poll goes while the commit is under way
+or its answer is. The broker can't tell, and it doesn't have to. A run starts a
+task only once, so it refuses the next start, which ends the offer, and that poll waits
+on for other work. This takes one more read of the run and one more turn in its lane, and
+one more call if another node owns the run. If the store hasn't answered the first start
+yet, the next one waits for its turn at the run, within its own 10 seconds. It is the
+same in v1.32.0, where the second start waits for the lock of the workflow and is told
+that the task has started (`service/history/api/recordworkflowtaskstarted/api.go:98-111`
+and `service/matching/matching_engine.go:806-808 @ v1.32.0`). The started task belongs to
+the poll that is gone, and only its own timeouts bring it back.
+
+A drop can't wait for the broker's lock. It leaves a note and wakes the discovery loop.
+That loop puts the noted tasks back, unless a take, an eager claim, an admission or a
+pass that reserves room comes first and does so. An offer that has expired or was
+replaced in the meantime has another revision, or none, so an old note can't bring a
+second copy. A start that fails while its poll is still there keeps the lease, or the
+polls would try it again without a pause.
 
 ## Acquisition, Sticky Recovery, and Migration
 
@@ -653,26 +803,18 @@ startup task completes both repair walks and bulk-write recovery; `ready()` repo
 its result, and the engine awaits it before serving. Workflow polls and submissions
 also await this boundary. All recovery trackers retain acquisition scoping.
 
-Legacy reset placement is repaired by a bounded storage upgrade before runtime
-construction, as specified in the approved [placement recovery note](placement-recovery-note.md).
 Before the execution-home fix, `crates/tokeira-storage/src/dsql/run_repository/load.rs @ a0addfa2^1`
-materialized the successor hot row and timers under the run-key shard. The upgrade
-walks every hot key and then every physical timer key, including timers left behind
-after an ordinary commit has already corrected the hot row. It screens identity
-columns in pages of up to 1,000 keys; a relocating page processes at most 64 keys
-within the shared row/byte budgets. Moves and the exclusive continuation update
-commit together through a single versioned marker. Concurrent starters retry lost
-pages with jitter and fresh progress, warning on each retry with its cause and
-consecutive attempt count; no runtime writer, scanner or acquisition starts until
-completion is observed.
+materialized a reset's successor hot row and timers under the run-key shard. The
+releases up to 0.9.1 move such rows to their execution home before runtime
+construction, as the [placement recovery note](placement-recovery-note.md) describes,
+and record when that is complete in `workflow_placement_upgrade`.
 
-Relocation is stopped-cluster storage-upgrade authority, outside per-home dispatch
-repair. Repair still changes only derived dispatch and rejects misplaced authority.
-Every older node must stay stopped. A raw live-lease check also recognizes legacy
-shard encodings, but cannot fence an older node acquiring or renewing afterwards.
-Unexplained placement, invalid relocation identity or conflicting timer payloads
-fail startup with row-specific diagnostics; skipping cannot establish completeness.
-This first-startup delay replaces the failure of an unrelated shard's acquisition.
+Later releases don't move rows. They read that record at their start, and refuse a
+store on which the move isn't complete, or whose recorded shard count isn't theirs,
+before they write anything (`online-upgrades`, component 14). Without the move, a row
+under the wrong shard would fail the acquisition of an unrelated shard.
+
+Repair changes only derived dispatch and rejects misplaced authority.
 
 Outer runtime admission and token epochs use execution-home identity in both
 construction modes. New starts carry namespace/workflow identity directly; bare-run
@@ -838,6 +980,9 @@ owning spec; excluding speculative rows is not permission to remove its timers.
 
 ### Stopped upgrade and legacy cleanup
 
+This is the upgrade to 0.6.0, the first release with `workflow_dispatch`. The step from
+0.9.1 needs no stop (`online-upgrades`).
+
 Upgrade with every node stopped.
 
 Run forward-only migrations, wait for both indexes, then start the new release.
@@ -900,7 +1045,7 @@ implements the following mapping.
 | `ScheduleTask`, `StartToCloseTimeout`, `StickyTimeout`, `Close` | Corresponding fenced kernel/run commits; timeout tracking is reconstructed from state. |
 | `Discover`, `Admit`, `Known` | Queue-home head traversal, admissions after filtering, and ready plus in-flight identity set. |
 | `DeliverNote`, `DeliverStickyNote`, `LoseNote` | Best-effort normal/sticky publications and lost-publication injection; no notification fairness assumed. |
-| `Offer`, `LoseOffer`, `ExpireLease` | Broker take moves ready to in flight; transport cancellation/loss and the bounded lease release suppression without durable writes. |
+| `Offer`, `LoseOffer`, `ExpireLease` | Broker take moves ready to in flight; transport cancellation/loss and the bounded lease release suppression without durable writes. If a poll goes away before its start has an answer, `ExpireLease` comes at once. Its start is `LoseOffer`, or `StartCall` with a lost reply if the run commits it. |
 | `StartCall`, including its reply-loss branch | `start_polled_workflow_task_inner` submits the fenced start; ambiguous success leaves only the authoritative started-task timeout as recovery. |
 | `Complete` | Existing worker-token validation and fenced completion; this feature adds no completion-side acknowledgement. |
 | `BrokerRestart`, `QueueHomeChange`, `RetireHome` | Memory loss, poll re-registration, overlapping homes, and cancellation without durable row deletion. |

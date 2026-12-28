@@ -136,6 +136,12 @@ impl InProcessGrpcService {
         self.admission.begin_shutdown();
     }
 
+    /// Whether a call that comes now is still admitted: not once
+    /// [`Self::begin_shutdown`] has run.
+    pub fn admits_calls(&self) -> bool {
+        self.admission.inner.accepting.load(Ordering::Acquire)
+    }
+
     /// Await every previously admitted handler within the caller's absolute deadline.
     pub async fn drain(&self, deadline: Instant) -> Result<(), InProcessDrainError> {
         self.admission.drain(deadline).await
@@ -154,6 +160,20 @@ impl InProcessGrpcService {
     pub async fn call(
         &self,
         request: InProcessGrpcRequest,
+    ) -> Result<InProcessGrpcResponse, Status> {
+        self.call_until(request, std::future::pending()).await
+    }
+
+    /// Dispatch as [`Self::call`] does, and drop the call once `shut_down`
+    /// completes, for an engine that ends.
+    ///
+    /// The caller then gets `UNAVAILABLE`, unless its handler had finished: a
+    /// drain that waited for that handler has ended by then, and the caller of a
+    /// call that was carried out must learn so.
+    pub async fn call_until(
+        &self,
+        request: InProcessGrpcRequest,
+        shut_down: impl Future<Output = ()>,
     ) -> Result<InProcessGrpcResponse, Status> {
         validate_method_name(&request.service, "service")?;
         validate_method_name(&request.rpc, "rpc")?;
@@ -200,7 +220,7 @@ impl InProcessGrpcService {
         // guard aborts the handler when the caller's future is dropped, so a
         // cancelled callback or long-poll releases its admission permit and
         // other RAII state exactly as an h2 reset does on the network server.
-        let handler = AbortOnDropHandler::new(self.handler_runtime.spawn(async move {
+        let mut handler = AbortOnDropHandler::new(self.handler_runtime.spawn(async move {
             // The guard deliberately lives inside the spawned handler. Caller
             // cancellation aborts this task and drops the guard before the
             // join reports completion, matching transport-level handler drain.
@@ -233,7 +253,22 @@ impl InProcessGrpcService {
             copy_response_headers(&trailers, &mut headers);
             Ok(InProcessGrpcResponse { headers, proto })
         }));
-        match handler.await {
+        let ended = tokio::select! {
+            biased;
+            ended = &mut handler => ended,
+            () = shut_down => {
+                // The task may have finished without this future knowing yet.
+                // Only its own end tells whether it was in time.
+                handler.abort();
+                match handler.await {
+                    Err(join_error) if join_error.is_cancelled() => {
+                        return Err(Status::unavailable("embedded Tokeira engine is shut down"));
+                    }
+                    ended => ended,
+                }
+            }
+        };
+        match ended {
             Ok(result) => result,
             // The handler task ended without producing a result. A panic maps
             // to the same INTERNAL a network server would surface; a
@@ -367,6 +402,13 @@ impl<T> AbortOnDropHandler<T> {
             handle: Some(handle),
         }
     }
+
+    /// End the task at its next await point. Polling this still tells how it ended.
+    fn abort(&self) {
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
+    }
 }
 
 impl<T> std::future::Future for AbortOnDropHandler<T> {
@@ -393,9 +435,7 @@ impl<T> std::future::Future for AbortOnDropHandler<T> {
 
 impl<T> Drop for AbortOnDropHandler<T> {
     fn drop(&mut self) {
-        if let Some(handle) = &self.handle {
-            handle.abort();
-        }
+        self.abort();
     }
 }
 

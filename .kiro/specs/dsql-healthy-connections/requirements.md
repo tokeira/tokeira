@@ -134,7 +134,8 @@ permit wait this spec changes. Its validation runs wait on this spec, because a 
   `maintenance`.
 - **Class_Budget**: the admission that gives each operation a connection for its class.
 - **Visibility writer**: the background work that keeps visibility up to date: the projectors, which apply the
-  projection log, and the scan that repairs a missed row.
+  projection log, the scan that repairs a missed row, and the visibility pass, which after an upgrade completes
+  the rows that an earlier release published.
 - **Turn**: a class's right to the next connection that frees, while every connection is in use and
   operations of more than one class wait.
 - **Round**: one pass over the classes with waiters, in the order `control`, `commit`, `read`, `projection`,
@@ -256,6 +257,7 @@ Sibling requirements this spec replaces:
 | dsql-reservoir-redesign | 8.2: cap the target at the directive's share | 3 |
 | dsql-reservoir-redesign | 8.4: a per-node backoff on `53300` | 2.8, 7 |
 | dsql-reservoir-redesign | 8.5: without a controller, a node holds its configured target | 3 |
+| dsql-reservoir-redesign | 8.1, 8.6, 16.8, where a process limit lowers the target: hold no more than the target, and retire what is above it at once | 4.11, 4.14 |
 | dsql-reservoir-redesign | 9.1, 9.2, 9.6, 9.7: the fixed class split, recomputed from the target, at least five | 12 |
 | dsql-reservoir-redesign | 9.3, 12.1: a class semaphore permit before checkout | 12 |
 | dsql-reservoir-redesign | 3.2, 12.2: every checkout gives up after `CHECKOUT_WAIT` | 14.1, 14.4 |
@@ -391,11 +393,13 @@ nor quietly runs short of connections.
 
 1. WHEN a node starts and its open-file soft limit is below its hard limit, THE Engine SHALL raise the soft
    limit to the hard limit.
-2. THE Engine SHALL NOT open a connection that would leave the process fewer free open files than it uses
-   for everything other than DSQL connections, as it measures them while it runs.
+2. Except for the connections of Requirements 4.9 and 4.10, THE Engine SHALL NOT open a connection that would
+   leave the process fewer free open files than it uses for everything other than DSQL connections, as it
+   measures them while it runs.
 3. THE Engine SHALL measure, while it runs, how much memory one DSQL connection costs the process.
-4. THE Engine SHALL NOT open a connection that would leave the process less free memory than it uses for
-   everything other than DSQL connections, as it measures them while it runs.
+4. Except for the connections of Requirements 4.9 and 4.10, THE Engine SHALL NOT open a connection that would
+   leave the process less free memory than it uses for everything other than DSQL connections, as it measures
+   them while it runs.
 5. WHERE the process has no memory limit of its own, THE Engine SHALL take the host's memory as the process's
    memory limit.
 6. IF a process limit holds a node below its fair share, THEN THE Engine SHALL log one warning that names the
@@ -404,6 +408,27 @@ nor quietly runs short of connections.
    with an error that names the limit, its value and how to raise it.
 8. THE Engine's documentation SHALL name the open-file limit at which Requirement 4.2 does not hold a node
    below its fair share, and how to raise the limit.
+9. WHILE a node serves, THE Engine SHALL keep connections, and open others in place of those that end, up to a
+   number fixed in code and as far as they fit in the process beside everything else, although Requirements
+   4.2 and 4.4 would leave it fewer.
+10. WHILE a node serves, THE Engine SHALL keep one connection for each class, and open another in place of one
+    that ends, however much everything else in the process uses.
+11. WHILE a part of each process limit, fixed in code, is free, THE Engine SHALL close connections for a limit
+    that allows fewer than the node holds only once every measurement for a time fixed in code has allowed
+    fewer, except the one whose turn to be replaced comes in that time. It SHALL close only connections that
+    are not in use.
+12. WHEN a process limit makes a node close connections, THE Engine SHALL log a warning, at most one a minute,
+    that names the limit, its value, how many connections it closes, how many it keeps, and how to raise the
+    limit.
+13. IF THE Engine cannot measure, for the moment, the files or the memory that the process uses, or its memory
+    limit, THEN THE Engine SHALL go by the last measurement it has, and SHALL NOT take the limit for one that
+    is not there. Where it cannot count the files because the process has none free, it SHALL take them all for
+    used.
+14. WHILE less of a process limit is free than the part that Requirement 4.11 names, THE Engine SHALL close
+    connections with each pass over those that are not in use, about once a second, until that part is free
+    again or it holds no more than Requirements 4.2, 4.9 and 4.10 allow. Above the connections of Requirements
+    4.9 and 4.10, and once it has measured what one costs, THE Engine SHALL NOT open one while less than that
+    part of the memory is free.
 
 ### Requirement 5: One ledger for the fleet
 
@@ -610,8 +635,8 @@ ones, to keep renewing the leases of its shards, so that load never moves shards
    deadline, whatever number of connections the node holds.
 2. WHEN the Engine renews a shard's lease, THE Engine SHALL state the end of the lease it holds as the
    deadline.
-3. WHEN the Engine acquires, renews or releases its owner claim, or applies an embedded engine's schema at
-   startup, THE Engine SHALL state the deadline of that attempt.
+3. WHEN the Engine acquires, renews or releases its owner claim, or checks or applies the schema at startup, as
+   a `tokeirad` or as an embedded engine, THE Engine SHALL state the deadline of that attempt.
 4. WHILE the node holds fewer connections than its starting connections, IF an operation that states no
    deadline has waited one second for its admission, THEN THE Engine SHALL end the wait and report that
    persistence capacity is spent.
@@ -620,8 +645,10 @@ ones, to keep renewing the leases of its shards, so that load never moves shards
 6. WHILE two such waits for the last renewal in the line, those renewals' own round trips and the renewer's
    pause fit in one lease, THE Engine SHALL keep the lease of every shard it holds, whatever operations of
    other classes wait.
-7. IF a renewal has not ended by its stated deadline, THEN THE Engine SHALL give that shard up, SHALL log one
-   warning that names it, and SHALL keep the others.
+7. IF DSQL leaves a renewal that has its connection unanswered for four seconds, THEN THE Engine SHALL NOT use
+   that connection again, SHALL renew over another one while the lease lasts, and SHALL NOT count the silence
+   among the failures that give a shard up early. IF no renewal has succeeded by the stated deadline, THEN THE
+   Engine SHALL give that shard up, SHALL log one warning that names it, and SHALL keep the others.
 8. WHEN a shard is released or the node stops, THE Engine SHALL end the wait of that shard's renewal for a
    connection.
 

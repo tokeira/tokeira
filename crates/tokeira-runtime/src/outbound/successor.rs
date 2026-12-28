@@ -36,6 +36,12 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
     fn wakeup(&self) -> Option<Arc<tokio::sync::Notify>> {
         Some(self.publisher.outbound_wake.clone())
     }
+    fn announced(&self) -> Option<&Arc<super::announced::Announced>> {
+        Some(&self.publisher.announced)
+    }
+    fn unmoved_shards(&self) -> Option<&crate::UnmovedShards> {
+        Some(&self.publisher.unmoved_shards)
+    }
     fn operation_kinds(&self) -> &'static [OperationKind] {
         &[
             OperationKind::ChildStart,

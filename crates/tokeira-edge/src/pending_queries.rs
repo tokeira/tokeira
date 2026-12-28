@@ -6,13 +6,12 @@
 //! [`BufferedQueryRegistry`](tokeira_runtime::BufferedQueryRegistry), and the run's
 //! lane gives the worker's answers out, so a lost reply takes no query along.
 //!
-//! No reply comes for many queries: the worker dies, or the caller gives up
-//! first. So an entry must go with its caller, as v1.32.0's waiting caller
-//! removes its own on every way out
-//! (`service/matching/matching_engine.go:1139-1140 @ v1.32.0`). A caller here
-//! can't name its entry, whose key is made when a worker takes the query. It
-//! holds a `WaitingCaller` instead, whose end removes the entries that no
-//! caller waits on any more.
+//! A matching attempt can outlive the public call when the worker has
+//! its own sticky deadline (service/history/api/queryworkflow/api.go:362-398
+//! @ v1.32.0). Its `WaitingCaller` guard releases abandoned tokens after the
+//! reply channel closes. This keeps the lifetime of the matching waiter
+//! (service/matching/matching_engine.go:1137-1140 @ v1.32.0) without making
+//! the runtime interpret tokens created by the edge.
 
 use std::{
     collections::HashMap,
@@ -78,6 +77,10 @@ impl PendingQueryStore {
 
     fn lock(&self) -> MutexGuard<'_, PendingQueries> {
         self.inner.lock().expect("pending query store poisoned")
+    }
+
+    pub(crate) fn contains(&self, token: &[u8]) -> bool {
+        self.lock().tasks.contains_key(token)
     }
 
     #[cfg(test)]

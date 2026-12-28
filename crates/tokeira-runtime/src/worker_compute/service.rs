@@ -4,6 +4,12 @@
 //! reconciliation, demand batching, queue sampling/metrics evaluation, and durable
 //! outbox delivery. Child failures are logged and retried; cancellation closes new
 //! work admission while already-claimed provider attempts finish their sweep.
+//!
+//! A pass goes through every namespace, and the sampler's through every shard's
+//! runs, so cancellation doesn't wait for its end: no other page, namespace or
+//! controller begins. What is under way is finished and not dropped, because the
+//! store may still commit a dropped write after the process has given up its
+//! claim. The next owner's first pass does the rest.
 
 use std::sync::Arc;
 
@@ -128,7 +134,7 @@ async fn run_reconciliation_loop(
     mut hints: mpsc::Receiver<ControllerInstanceKey>,
     shutdown: CancellationToken,
 ) {
-    reconcile_catalog(&reconciler, catalog.as_ref(), clock.now()).await;
+    reconcile_catalog(&reconciler, catalog.as_ref(), clock.now(), &shutdown).await;
     let mut hints_open = true;
     let mut interval = tokio::time::interval_at(
         tokio::time::Instant::now() + CATALOG_RECONCILE_INTERVAL,
@@ -139,7 +145,7 @@ async fn run_reconciliation_loop(
         tokio::select! {
             () = shutdown.cancelled() => return,
             _ = interval.tick() => {
-                reconcile_catalog(&reconciler, catalog.as_ref(), clock.now()).await;
+                reconcile_catalog(&reconciler, catalog.as_ref(), clock.now(), &shutdown).await;
             }
             hint = hints.recv(), if hints_open => {
                 let Some(key) = hint else {
@@ -156,8 +162,9 @@ async fn reconcile_catalog(
     reconciler: &WorkerComputeReconciler,
     catalog: &dyn WorkerComputeNamespaceCatalog,
     now: OffsetDateTime,
+    shutdown: &CancellationToken,
 ) {
-    if let Err(error) = reconciler.reconcile_catalog(catalog, now).await {
+    if let Err(error) = reconciler.reconcile_catalog(catalog, now, shutdown).await {
         tracing::warn!(?error, "worker-compute catalog reconciliation failed");
     }
 }
@@ -231,6 +238,9 @@ async fn run_observation_loop(
 
         let now = clock.now();
         for (key, batch) in batcher.take_due(now) {
+            if shutdown.is_cancelled() {
+                return;
+            }
             let namespace = match catalog.name_for_id(key.namespace_id).await {
                 Ok(Some(name)) => WorkerComputeNamespace {
                     namespace_id: key.namespace_id,
@@ -264,15 +274,18 @@ async fn run_sampling_loop<R>(
 ) where
     R: RunRepository + 'static,
 {
-    sample_and_evaluate(
-        &reconciler,
-        catalog.as_ref(),
-        repository.as_ref(),
-        sampler.as_ref(),
-        clock.now(),
-        active_shards.as_ref(),
-    )
-    .await;
+    let pass = || {
+        sample_and_evaluate(
+            &reconciler,
+            catalog.as_ref(),
+            repository.as_ref(),
+            sampler.as_ref(),
+            clock.now(),
+            active_shards.as_ref(),
+            &shutdown,
+        )
+    };
+    pass().await;
     let mut interval = tokio::time::interval_at(
         tokio::time::Instant::now() + QUEUE_SAMPLE_INTERVAL,
         QUEUE_SAMPLE_INTERVAL,
@@ -281,16 +294,7 @@ async fn run_sampling_loop<R>(
     loop {
         tokio::select! {
             () = shutdown.cancelled() => return,
-            _ = interval.tick() => {
-                sample_and_evaluate(
-                    &reconciler,
-                    catalog.as_ref(),
-                    repository.as_ref(),
-                    sampler.as_ref(),
-                    clock.now(),
-                    active_shards.as_ref(),
-                ).await;
-            }
+            _ = interval.tick() => pass().await,
         }
     }
 }
@@ -302,14 +306,18 @@ async fn sample_and_evaluate<R>(
     sampler: &WorkerComputeQueueSampler<R>,
     now: OffsetDateTime,
     active_shards: &(dyn Fn() -> Vec<ShardId> + Send + Sync),
+    shutdown: &CancellationToken,
 ) where
     R: RunRepository + 'static,
 {
-    if let Err(error) = sampler.sample_once(&active_shards(), now).await {
+    if let Err(error) = sampler.sample_until(shutdown, &active_shards(), now).await {
         tracing::warn!(?error, "worker-compute queue sampling failed");
         return;
     }
-    let namespaces = match catalog.list_active().await {
+    let Some(listed) = shutdown.run_until_cancelled(catalog.list_active()).await else {
+        return;
+    };
+    let namespaces = match listed {
         Ok(namespaces) => namespaces,
         Err(error) => {
             tracing::warn!(?error, "worker-compute metrics namespace lookup failed");
@@ -318,6 +326,9 @@ async fn sample_and_evaluate<R>(
     };
     let mut health_values = Vec::new();
     for namespace in namespaces {
+        if shutdown.is_cancelled() {
+            return;
+        }
         let controllers = match repository.list_controllers(namespace.namespace_id).await {
             Ok(controllers) => controllers,
             Err(error) => {
@@ -326,6 +337,9 @@ async fn sample_and_evaluate<R>(
             }
         };
         for controller in controllers {
+            if shutdown.is_cancelled() {
+                return;
+            }
             if controller.lifecycle != WorkerComputeControllerLifecycle::Active
                 || controller
                     .next_metrics_poll_at
@@ -359,13 +373,16 @@ async fn run_outbox_loop(
     shutdown: CancellationToken,
 ) {
     loop {
-        if shutdown.is_cancelled() {
+        let Some(listed) = shutdown.run_until_cancelled(catalog.list_active()).await else {
             return;
-        }
+        };
         let mut claimed = 0_u64;
-        match catalog.list_active().await {
+        match listed {
             Ok(namespaces) => {
                 for namespace in namespaces {
+                    if shutdown.is_cancelled() {
+                        return;
+                    }
                     match outbox.deliver_namespace_once(namespace.namespace_id).await {
                         Ok(sweep) => claimed = claimed.saturating_add(sweep.claimed),
                         Err(error) => {
@@ -669,6 +686,42 @@ mod tests {
         assert_eq!(health.len(), 1);
         assert!(health[0].last_action_id.is_some());
         assert_eq!(health[0].last_failure_category, None);
+    }
+
+    // An engine that has ended begins no namespace of a sweep.
+    #[tokio::test]
+    async fn a_sweep_ends_with_its_engine() {
+        let namespace_id = NamespaceId::new();
+        let catalog = StaticCatalog {
+            namespace: WorkerComputeNamespace {
+                namespace_id,
+                name: "namespace".to_owned(),
+            },
+        };
+        let deployments = Arc::new(tokeira_storage::InMemoryStore::default());
+        deployments
+            .put_deployment(deployment(namespace_id), None)
+            .await
+            .expect("deployment insert");
+        let controllers = Arc::new(InMemoryWorkerComputeRepository::default());
+        let reconciler = WorkerComputeReconciler::new(
+            deployments,
+            controllers.clone(),
+            NexusEndpointRegistry::default(),
+            IncarnationId::new(),
+        );
+        let sweep = async |stop: CancellationToken| {
+            reconciler
+                .reconcile_catalog(&catalog, OffsetDateTime::UNIX_EPOCH, &stop)
+                .await
+                .expect("sweep");
+            let found = controllers.list_controllers(namespace_id).await;
+            found.expect("controllers").len()
+        };
+        let ended = CancellationToken::new();
+        ended.cancel();
+        assert_eq!(sweep(ended).await, 0);
+        assert_eq!(sweep(CancellationToken::new()).await, 1);
     }
 
     proptest! {

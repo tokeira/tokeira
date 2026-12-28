@@ -23,9 +23,10 @@ A fix whose justification is "it makes the test pass" rather than "v1.31.0 does 
 ## Glossary
 
 - **Nexus endpoint:** Operator-managed endpoint metadata used by Nexus task transport.
-- **Endpoint version:** Monotonic conflict token authored by the endpoint-table owner; used for
-  optimistic update/delete CAS.
-- **Endpoint registry:** Durable store of Nexus endpoint definitions (the `NexusEndpointStore`).
+- **Endpoint version:** Monotonic conflict token authored by the endpoint-table owner; an update has
+  to name the stored one.
+- **Endpoint registry:** Durable store of Nexus endpoint definitions (the `NexusEndpointStore`). All
+  nodes share it (`v132-nexus` Requirement 17).
 - **RequestIssues:** v1.31.0's validation accumulator (`common/rpc`); multiple field issues are
   appended and returned **together** as a single `InvalidArgument` whose message concatenates them
   (`nexus_endpoint_client.go` uses `issues.GetError()`). Validation is not fail-fast on the first
@@ -75,7 +76,7 @@ same gRPC code and message from the collapsed store.
 | Target (Worker) | Stubbed | namespace set **and exists**, task queue ≤ `MaxIDLengthLimit` (1000) | `INVALID_ARGUMENT` (unset/empty/bad TQ), `FAILED_PRECONDITION` (namespace missing) | Registry value |
 | Target (External) | Stubbed | non-empty URL ≤ `NexusEndpointExternalURLMaxLength` (4096), parseable, scheme ∈ {http, https} | `INVALID_ARGUMENT` | Registry value |
 | Description | Stubbed | size ≤ `NexusEndpointDescriptionMaxSize` (20000 bytes) | `INVALID_ARGUMENT` | Registry value |
-| Version token | Stubbed | Monotonic; required `> 0` on delete; CAS on update/delete | `FAILED_PRECONDITION` on mismatch (**not** `ABORTED`) | Registry CAS |
+| Version token | Stubbed | Monotonic; an update has to name the stored one; a delete names any one `> 0` | `FAILED_PRECONDITION` when an update names another (**not** `ABORTED`) | Registry CAS |
 | Pagination | Stubbed | default `NexusEndpointListDefaultPageSize` (100), max `NexusEndpointListMaxPageSize` (1000); name-filter ignores page args | `INVALID_ARGUMENT` on bad page size | Registry scan |
 
 ## Configuration Surface (raise, never hardcode — Implementer mandate rule 3)
@@ -119,7 +120,8 @@ Nexus services.
    (`nexus_endpoint_client.go:147-163 @ v1.31.0`,
    `service/matching/nexus_endpoint_client.go:200-220 @ v1.31.0`).
 5. WHEN `ListNexusEndpoints` is called without a name filter, THE registry SHALL return endpoints in
-   stable order with `(name, id)`-stable pagination bounded by the page-size knobs; WHEN called with
+   the order of their ids, in pages bounded by the page-size knobs
+   (`common/persistence/sql/nexus_endpoint_store.go:117-178 @ v1.31.0`); WHEN called with
    a non-empty `name`, THE registry SHALL ignore `page_size`/`next_page_token`, scan, and return the
    single matching endpoint or an empty list (`nexus_endpoint_client.go:190-310 @ v1.31.0`).
 
@@ -161,9 +163,10 @@ All upsert (create/update) field validation accumulates via `RequestIssues` and 
 6. WHEN an update/delete targets a missing id, THE registry SHALL return `NOT_FOUND` ("error
    updating Nexus endpoint. endpoint ID %v not found" / "error deleting nexus endpoint with ID: %v")
    (`service/matching/nexus_endpoint_client.go:152,218 @ v1.31.0`).
-7. WHEN an update/delete supplies a version that does not equal the stored version, THE registry
+7. WHEN an update supplies a version that does not equal the stored version, THE registry
    SHALL return **`FAILED_PRECONDITION`** "nexus endpoint version mismatch. received: %v expected
-   %v" — **never `ABORTED`** (`service/matching/nexus_endpoint_client.go:155-156 @ v1.31.0`).
+   %v" — **never `ABORTED`** (`service/matching/nexus_endpoint_client.go:155-156 @ v1.31.0`). A
+   delete compares no versions (`service/matching/nexus_endpoint_client.go:202-235 @ v1.31.0`).
 8. WHEN a list request supplies a `page_size` greater than `NexusEndpointListMaxPageSize`, THE
    registry SHALL return `INVALID_ARGUMENT` (`nexus_endpoint_client.go:validatePageSize @ v1.31.0`).
 
@@ -183,11 +186,11 @@ endpoints, so that endpoint admin changes affect future dispatches.
 #### Acceptance Criteria
 
 1. THE runtime endpoint registry SHALL become live-backed by the `NexusEndpointStore` (the source of
-   truth), replacing the static construction-time `Arc<HashMap>`, so that `resolve` reflects current
-   committed state.
+   truth), replacing the static construction-time `Arc<HashMap>`. `v132-nexus` Requirement 17 says
+   how soon `resolve` reflects a committed change, and what it answers when the store is silent.
 2. WHEN an endpoint is created and committed, THE runtime Nexus dispatch lookup SHALL resolve it.
 3. WHEN an endpoint is deleted, THE runtime Nexus dispatch lookup SHALL NOT resolve it for new
-   dispatch.
+   dispatch, at once on the node that deleted it and within 2 seconds on every other.
 4. Runtime reads SHALL use a neutral store trait and SHALL NOT import OperatorService implementation
    types (no edge↔runtime cycle).
 5. THE `resolve` API SHALL return an **owned** `NexusEndpointConfig` (not `Option<&…>`), because a

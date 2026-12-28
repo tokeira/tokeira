@@ -49,6 +49,9 @@ pub(crate) async fn admit(
     Ok(Some(permit))
 }
 
+/// Wait until no writer of the home is left, and keep new ones out while the
+/// permit lives. A home that leaves meanwhile is refused as [`validate`] refuses
+/// it: a reset waits here too, and its caller comes back for the next owner.
 pub(crate) async fn quiesce(
     owner: &Arc<RwLock<ShardOwner>>,
     acquisition: &ShardAcquisition,
@@ -59,7 +62,7 @@ pub(crate) async fn quiesce(
     };
     tokio::select! {
         biased;
-        _ = acquisition.cancel.cancelled() => anyhow::bail!("acquisition cancelled while draining writers"),
+        _ = acquisition.cancel.cancelled() => Err(NotShardOwner::local(acquisition.shard_id, acquisition.epoch).into()),
         permit = barrier.write_owned() => {
             validate(owner, acquisition)?;
             Ok(Some(permit))

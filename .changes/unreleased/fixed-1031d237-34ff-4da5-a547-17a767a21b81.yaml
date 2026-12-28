@@ -1,0 +1,5 @@
+kind: fixed
+body: An engine that stops no longer works through every due schedule, component timer and worker compute namespace first. It finishes only what is under way.
+time: 2026-12-25T00:00:00+00:00
+custom:
+    Slice: 1031d237-34ff-4da5-a547-17a767a21b81

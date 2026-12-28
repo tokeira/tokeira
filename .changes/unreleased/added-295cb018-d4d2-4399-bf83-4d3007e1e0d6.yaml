@@ -1,0 +1,5 @@
+kind: added
+body: The controller reports how many shards have moved to a new release.
+time: 2026-12-23T17:40:52+00:00
+custom:
+    Slice: 295cb018-d4d2-4399-bf83-4d3007e1e0d6

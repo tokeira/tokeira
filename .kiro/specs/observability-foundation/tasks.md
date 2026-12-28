@@ -16,7 +16,7 @@ Establish Tokeira's cross-cutting observability infrastructure in 4 phases: metr
     - Define `ObservabilityConfig` struct with fields: `metrics_enabled`, `metrics_addr`, `otlp_enabled`, `otlp_endpoint`, `otlp_protocol`, `trace_sample_rate`, `log_format`, `log_filter`
     - Implement `install_metrics()` that calls `PrometheusBuilder::new().install_recorder()` and records `tokeira_build_info` gauge with `version`, `commit`, `rustc_version` labels
     - Implement the Prometheus HTTP server (minimal hyper/axum handler calling `handle.render()` on GET `/metrics`) spawned as a dedicated Tokio task
-    - When `metrics_enabled` is false, skip recorder installation and HTTP listener binding
+    - When `metrics_enabled` is false, skip recorder installation. The HTTP listener is bound all the same, and `/metrics` answers with an empty body
     - _Requirements: 1.1.1, 1.1.2, 1.1.3, 1.1.4, 1.1.5, 1.2.1, 1.2.2, 1.2.3, 1.2.4, 1.2.5_
 
   - [x] 1.3 Implement metric naming validation function
@@ -38,7 +38,7 @@ Establish Tokeira's cross-cutting observability infrastructure in 4 phases: metr
     - Test `tokeira_build_info` gauge exists with correct labels after `install_metrics()`
     - Test histogram bucket constants match documented values
     - Test standard label name constants are defined
-    - Test `tokeirad` does not bind metrics port when `metrics_enabled = false`
+    - Test that no recorder is installed when `metrics_enabled = false`, and that `/metrics` answers with an empty body
     - _Requirements: 1.2.4, 1.2.5, 1.3.4, 1.3.5_
 
 - [x] 2. Checkpoint — Ensure all Phase 1 tests pass

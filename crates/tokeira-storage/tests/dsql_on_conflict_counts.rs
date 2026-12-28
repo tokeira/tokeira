@@ -75,7 +75,10 @@ impl Live {
                 ..DsqlPoolConfig::default()
             };
             let store = DsqlStore::from_database_url_for_tests(url.clone(), config).await?;
-            store.migration_runner().apply(&pool).await?;
+            store
+                .migration_runner()
+                .apply(&pool, DsqlPoolConfig::default().shard_count)
+                .await?;
             Ok::<_, anyhow::Error>((pool, store))
         })?;
         Ok(Some(Self {

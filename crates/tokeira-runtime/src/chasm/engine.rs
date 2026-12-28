@@ -27,14 +27,15 @@ use tokeira_chasm::{
     TransitionResult, VersionedTransition, VisibilitySnapshot,
 };
 use tokeira_storage::{
-    ChasmNodeRepository, CurrentRun, ExpectedVersion, NodePersistOutcome, NodeWrite,
-    PersistenceCapacityExhausted, is_store_outage,
+    ChasmNodeRepository, ConflictsExhausted, CurrentRun, ExpectedVersion, NodePersistOutcome,
+    NodeWrite, PersistenceCapacityExhausted, StorageClosed, is_store_outage,
 };
 use tokio::sync::Notify;
+use uuid::Uuid;
 
 use super::{
-    CommitOutcome, Engine, NotifyEvent, PollOutcome, PollRequest, ReadOutcome, StagedTask,
-    StartOutcome, StartRequest, UpdateOutcome, UpdateRequest,
+    CommitOutcome, Engine, NotifyEvent, PollRequest, ReadOutcome, StagedTask, StartOutcome,
+    StartRequest, UpdateOutcome, UpdateRequest,
 };
 
 /// The encoded path of an execution's root component node. The MVP materializes a
@@ -42,17 +43,63 @@ use super::{
 /// whole-execution range scan begins at it.
 pub const ROOT_PATH: &[u8] = b"";
 
-/// Tell a store that a later call can reach from one that no repetition helps.
+/// How often a waiting poll reads its execution although nothing has woken it.
 ///
-/// v1.32.0 passes a store failure to the caller as it is, and its store reports one as
-/// `UNAVAILABLE` (`service/history/chasm_engine.go:1293-1340` and
+/// Every node can commit to every execution, and a commit wakes only the polls of its
+/// own node. In v1.32.0 one node has the execution and all of its polls, so they learn
+/// at once. Each open poll costs one read of the execution in this time.
+const POLL_REREAD_INTERVAL: Duration = Duration::from_secs(10);
+
+/// How long a poll waits before the first of these reads: at random between half of
+/// [`POLL_REREAD_INTERVAL`] and all of it. Many polls begin together, for example when
+/// a node has stopped and its clients poll again. With one interval for all they would
+/// also read together, again and again.
+fn first_reread_interval() -> Duration {
+    let half = POLL_REREAD_INTERVAL / 2;
+    let drawn = Uuid::new_v4().as_u128() % (half.as_millis() + 1);
+    half + Duration::from_millis(drawn as u64)
+}
+
+// Classify stored bytes before the engine turns the cause into text. The
+// history service reports DATA_LOSS to the frontend, which hides the details
+// (common/rpc/interceptor/service_error_interceptor.go:47-52 and
+// common/rpc/interceptor/frontend_service_error.go:43-44 @ v1.32.0).
+pub(super) fn damaged_component(error: &impl std::fmt::Debug) -> ChasmError {
+    tracing::error!(?error, "cannot decode stored component data");
+    ChasmError::Unavailable("internal history service error".into())
+}
+
+/// What a failed call of the node store means to the engine's caller.
+///
+/// The caller may send its request again after a conflict, after a store that this
+/// node has closed because it stops, after one that didn't answer, and after one that
+/// had no connection to spare. Each has a variant of its own, apart from the failures
+/// that no repetition helps. v1.32.0 passes a store failure to the caller as it is,
+/// and its store reports one as `UNAVAILABLE`
+/// (`service/history/chasm_engine.go:1293-1340` and
 /// `common/persistence/sql/common.go:52-80 @ v1.32.0`).
-fn store_error(operation: &str, error: &anyhow::Error) -> ChasmError {
+fn store_error(call: &str, error: &anyhow::Error) -> ChasmError {
+    if let Some(closed) = error.downcast_ref::<StorageClosed>() {
+        return ChasmError::Unavailable(closed.to_string());
+    }
     if error.is::<PersistenceCapacityExhausted>() {
         return ChasmError::StoreAtCapacity;
     }
-    let message = format!("{operation}: {error}");
-    if is_store_outage(error) {
+    if let Some(form) = tokeira_storage::codec::UnknownStoredForm::in_chain(error) {
+        tracing::warn!(call, %form, "stored component needs a newer release");
+        return ChasmError::Unavailable(
+            "stored data is not readable by this node, please retry".into(),
+        );
+    }
+    if tokeira_storage::codec::is_undecodable(error) {
+        return damaged_component(error);
+    }
+    let message = format!("{call}: {error}");
+    // Asked first, because DSQL's own refusal counts as an outage as well, and only a
+    // conflict says that nothing was written.
+    if ConflictsExhausted::in_chain(error) {
+        ChasmError::StoreConflict(message)
+    } else if is_store_outage(error) {
         ChasmError::StoreUnavailable(message)
     } else {
         ChasmError::Internal(message)
@@ -93,6 +140,15 @@ pub trait VisibilitySink: Send + Sync {
         version: VersionedTransition,
         snapshot: VisibilitySnapshot,
     ) -> anyhow::Result<()>;
+
+    /// Remove an execution from lists and counts for good. `version` is newer than any
+    /// transition that the execution has committed, so none of those can bring it back.
+    async fn delete(
+        &self,
+        key: &ExecutionKey,
+        archetype_id: u32,
+        version: VersionedTransition,
+    ) -> anyhow::Result<()>;
 }
 
 /// A [`DispatchSink`] that collects dispatched tasks in memory for tests.
@@ -125,6 +181,8 @@ impl DispatchSink for CollectingDispatchSink {
 pub struct CollectingVisibilitySink {
     /// Every `(execution, snapshot)` pair recorded, in commit order.
     pub recorded: Mutex<Vec<(ExecutionKey, VisibilitySnapshot)>>,
+    /// Every `(execution, version)` that was deleted, in order.
+    pub deleted: Mutex<Vec<(ExecutionKey, VersionedTransition)>>,
 }
 
 #[async_trait]
@@ -140,6 +198,19 @@ impl VisibilitySink for CollectingVisibilitySink {
             .lock()
             .map_err(|_| anyhow::anyhow!("visibility sink mutex poisoned"))?
             .push((key.clone(), snapshot));
+        Ok(())
+    }
+
+    async fn delete(
+        &self,
+        key: &ExecutionKey,
+        _archetype_id: u32,
+        version: VersionedTransition,
+    ) -> anyhow::Result<()> {
+        self.deleted
+            .lock()
+            .map_err(|_| anyhow::anyhow!("visibility sink mutex poisoned"))?
+            .push((key.clone(), version));
         Ok(())
     }
 }
@@ -162,6 +233,15 @@ impl VisibilitySink for NoopVisibilitySink {
     ) -> anyhow::Result<()> {
         Ok(())
     }
+
+    async fn delete(
+        &self,
+        _key: &ExecutionKey,
+        _archetype_id: u32,
+        _version: VersionedTransition,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 /// Whether an external delivery committed its transition or was already obsolete.
@@ -176,16 +256,9 @@ pub enum OutcomeApplied {
 }
 
 /// Engine tuning, characterized by behaviour, not deployment (`AGENTS`
-/// Configuration). `long_poll_buffer` is subtracted from `long_poll_timeout` so a
-/// poll returns [`PollOutcome::Empty`] slightly before the client's deadline,
-/// leaving room to resubmit (Requirement 6.6).
+/// Configuration).
 #[derive(Debug, Clone)]
 pub struct ChasmEngineConfig {
-    /// How long a [`poll_component`](Engine::poll_component) blocks before
-    /// returning empty.
-    pub long_poll_timeout: Duration,
-    /// Slack subtracted from the timeout so the client can resubmit in time.
-    pub long_poll_buffer: Duration,
     /// Bound on optimistic-concurrency reload-and-retry attempts (Requirement
     /// 9.5).
     pub max_commit_retries: u32,
@@ -194,8 +267,6 @@ pub struct ChasmEngineConfig {
 impl Default for ChasmEngineConfig {
     fn default() -> Self {
         Self {
-            long_poll_timeout: Duration::from_secs(20),
-            long_poll_buffer: Duration::from_secs(1),
             max_commit_retries: 16,
         }
     }
@@ -515,6 +586,22 @@ impl ChasmEngine {
             .map_err(|error| store_error("resolve current run", &error))
     }
 
+    /// List at most `limit` executions of a namespace after `after`, open and closed
+    /// and of every archetype
+    /// ([`namespace_executions`](ChasmNodeRepository::namespace_executions)). For the
+    /// deletion of the namespace: visibility could miss one, the nodes can't.
+    pub async fn namespace_executions(
+        &self,
+        namespace_id: &str,
+        after: Option<&ExecutionKey>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionKey>, ChasmError> {
+        self.repo
+            .namespace_executions(namespace_id, after, limit)
+            .await
+            .map_err(|error| store_error("list the namespace's executions", &error))
+    }
+
     /// Resolve the current run for `(namespace_id, archetype_id, business_id)` into
     /// a root [`ComponentRef`]. The pointer names the run; the run's root supplies
     /// the execution clock and its creation stamp, so the reference equals the one
@@ -828,8 +915,8 @@ impl ChasmEngine {
     }
 
     /// Apply the derived effects of a committed transition (Requirement 7.6, 7.8,
-    /// 10.3): dispatch surviving side-effect tasks, arm the single physical timer,
-    /// emit visibility, and wake long-poll waiters.
+    /// 10.3): arm the single physical timer, wake long-poll waiters, dispatch
+    /// surviving side-effect tasks, and emit visibility.
     async fn post_commit(
         &self,
         key: &ExecutionKey,
@@ -842,6 +929,9 @@ impl ChasmEngine {
         // Publish our timer hint first, so a nested transition's newer retry timer
         // is not replaced by this transition's already-obsolete deadline.
         self.arm_timer(key, result.earliest_pure_deadline_unix_nanos);
+        // What a waiting call reads is committed. The effects below write to the store
+        // and may run an embedder's executor, and no caller should wait for those.
+        self.wake_pollers(key);
         if !result.side_effect_tasks.is_empty()
             && let Err(error) = self.dispatch.dispatch(key, result.side_effect_tasks).await
         {
@@ -873,7 +963,6 @@ impl ChasmEngine {
                 );
             }
         }
-        self.wake_pollers(key);
         Ok(())
     }
 
@@ -919,7 +1008,7 @@ impl ChasmEngine {
                 "chasm_execution_wait",
                 execution_hint_resource(key),
                 vec![execution_hint_resource(key)],
-                Rediscovery::Recheck("ChasmEngine::poll_component (next poll)".into()),
+                Rediscovery::Recheck("ChasmEngine::poll_component (next read)".into()),
             );
         }
     }
@@ -996,6 +1085,26 @@ impl ChasmEngine {
         )))
     }
 
+    /// Whether the current run of a business id is closed for a start with the same id,
+    /// and how. The stored lifecycle says when the run's work is over, and that can be
+    /// long after its close: a completion may wait for a receiver that doesn't answer.
+    fn lifecycle_for_start(
+        &self,
+        key: &ExecutionKey,
+        archetype_id: u32,
+        root: &ReadOutcome,
+    ) -> Result<Option<LifecycleState>, ChasmError> {
+        let (Some(LifecycleState::Running), Some(data)) = (root.lifecycle, root.data.as_deref())
+        else {
+            return Ok(root.lifecycle);
+        };
+        let ctx = TransitionContext::new(key.clone(), root.execution_vt, self.now());
+        let lifecycle = self
+            .registry
+            .lifecycle_for_start(archetype_id, data, &ctx)?;
+        Ok(lifecycle.or(root.lifecycle))
+    }
+
     pub(super) async fn start_with_initializer(
         &self,
         req: StartRequest,
@@ -1013,9 +1122,9 @@ impl ChasmEngine {
             let mut req = req.clone();
             // Business-id reuse/conflict enforcement against the current run for this id
             // (`service/history/chasm_engine.go:1014-1090 @ v1.31.0`). The current-run
-            // pointer is the authority; the run's *live* root lifecycle — not the
-            // advisory pointer status — decides live-vs-terminal, so a just-closed run is
-            // governed by the reuse policy rather than the conflict policy.
+            // pointer is the authority; the run's *live* root — not the advisory pointer
+            // status — decides live-vs-terminal, so a just-closed run is governed by the
+            // reuse policy rather than the conflict policy.
             let expected_current = self
                 .current_run(
                     &req.key.namespace_id,
@@ -1030,7 +1139,10 @@ impl ChasmEngine {
                     current.run_id.clone(),
                 );
                 let current_root = self.read_root(&current_key).await?;
-                let current_lifecycle = current_root.as_ref().and_then(|r| r.lifecycle);
+                let current_lifecycle = match current_root.as_ref() {
+                    Some(root) => self.lifecycle_for_start(&current_key, req.archetype_id, root)?,
+                    None => None,
+                };
                 let current_vt = current_root
                     .as_ref()
                     .map(|r| r.execution_vt)
@@ -1263,46 +1375,83 @@ impl Engine for ChasmEngine {
             .ok_or(ChasmError::ExecutionNotFound)
     }
 
-    async fn poll_component(&self, req: PollRequest) -> Result<PollOutcome, ChasmError> {
+    async fn poll_component(&self, req: PollRequest) -> Result<ReadOutcome, ChasmError> {
         let notify = self.poller_notify(&req.key);
-        // tokio's clock, not std's: a simulation pauses and advances tokio time,
-        // and a std deadline judged against it would never arrive.
-        let deadline = tokio::time::Instant::now()
-            + self
-                .config
-                .long_poll_timeout
-                .saturating_sub(self.config.long_poll_buffer);
+        let mut interval = first_reread_interval();
+        let mut prompted = true;
         loop {
             // Register the wake future *before* checking state so a commit between
             // the check and the await is not a lost wakeup.
-            let notified = notify.notified();
+            let mut notified = std::pin::pin!(notify.notified());
 
-            // A deleted execution never advances again. Its waiters learn that now,
-            // not at their deadline (service/history/chasm_engine.go:707-744 @ v1.32.0).
-            let outcome = self.read_component(&req.key).await?;
-            if outcome.execution_vt.staleness_check(&req.since) == Staleness::Advanced {
-                return Ok(PollOutcome::Advanced(outcome));
+            let read = self.read_component(&req.key);
+            let read = if prompted {
+                read.await
+            } else {
+                // A read can hang on a dead connection, and must not hide a commit of
+                // this node meanwhile. Only a read that nothing asked for gives way, so
+                // commits in quick succession can't keep a poll from ever reading.
+                tokio::select! {
+                    biased;
+                    read = read => read,
+                    () = &mut notified => {
+                        prompted = true;
+                        continue;
+                    }
+                }
+            };
+            match read {
+                Ok(outcome)
+                    if outcome.execution_vt.staleness_check(&req.since) == Staleness::Advanced =>
+                {
+                    return Ok(outcome);
+                }
+                Ok(_) => {}
+                // Nothing asked for this read but the interval, so the caller must not
+                // pay for its failure: a short outage of the store would otherwise end
+                // waits that need nothing from it.
+                Err(ChasmError::StoreUnavailable(_) | ChasmError::StoreAtCapacity) if !prompted => {
+                }
+                // A deleted execution never advances again. Its waiters learn that now,
+                // not at their deadline (service/history/chasm_engine.go:707-744 @ v1.32.0).
+                Err(error) => return Err(error),
             }
-
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(PollOutcome::Empty);
-            }
-            let sleep = tokio::time::sleep_until(deadline);
-            tokio::select! {
-                _ = notified => {}
-                _ = sleep => return Ok(PollOutcome::Empty),
-            }
+            prompted = tokio::time::timeout(interval, notified).await.is_ok();
+            interval = POLL_REREAD_INTERVAL;
         }
     }
 
     async fn delete_execution(&self, key: &ExecutionKey) -> Result<(), ChasmError> {
-        self.repo
-            .delete_execution(key)
-            .await
-            .map_err(|error| store_error("delete execution", &error))?;
-        self.arm_timer(key, None);
-        self.wake_pollers(key);
-        Ok(())
+        // The visibility record goes first, as in the reference (`DeleteWorkflowExecution`,
+        // service/history/shard/context_impl.go:919-932 @ v1.32.0). Every other
+        // publication can be rebuilt from the nodes, but this one can't once they are
+        // gone. So a failure here fails the deletion while the caller can still repeat it.
+        let attempts = self.config.max_commit_retries.max(1);
+        for _ in 0..attempts {
+            let (tree, _) = self.load_tree(key).await?;
+            let root = tree.node(ROOT_PATH).map(|root| &root.metadata);
+            if let Some(root) = root {
+                let version = next_vt(tree.execution_vt());
+                self.visibility
+                    .delete(key, root.component_type_id, version)
+                    .await
+                    .map_err(|error| store_error("delete visibility record", &error))?;
+            }
+            // A transition that commits in between has the published version or a newer
+            // one, and its own publication could replace the deletion. The fence keeps
+            // the nodes then, and the next round publishes above that transition.
+            let deleted = self
+                .repo
+                .delete_execution(key, root.map(|root| root.versioned_transition))
+                .await
+                .map_err(|error| store_error("delete execution", &error))?;
+            if deleted == NodePersistOutcome::Applied {
+                self.arm_timer(key, None);
+                self.wake_pollers(key);
+                return Ok(());
+            }
+        }
+        Err(ChasmError::RetriesExhausted { attempts })
     }
 
     async fn notify_execution(
@@ -1320,15 +1469,203 @@ mod tests {
     use super::*;
     use crate::chasm::{
         TypedEngine,
-        test_support::{self as ts, ConflictingStore, Root, Work},
+        test_support::{self as ts, ConflictingStore, Reads, Root, Work},
     };
     use proptest::prelude::*;
     use prost::Message;
     use std::sync::{
         Arc,
-        atomic::{AtomicI64, Ordering},
+        atomic::{AtomicI64, AtomicUsize, Ordering},
     };
     use tokeira_chasm::{BusinessIdPolicy, Task, TaskKind, task_type_id_for_fqn};
+    use tokio::time::{Instant, sleep};
+
+    #[test]
+    fn a_later_component_form_is_retryable_without_reporting_damage() {
+        let error = anyhow::Error::new(tokeira_storage::codec::UnknownStoredForm {
+            kind: "component",
+            found: 2,
+        })
+        .context("loading run-7");
+        assert!(matches!(store_error("load execution", &error),
+            ChasmError::Unavailable(message)
+                if message == "stored data is not readable by this node, please retry"));
+    }
+
+    #[test]
+    fn a_damaged_activity_is_retryable_without_disclosing_its_key() {
+        let damaged = tokeira_storage::value_parts::join_optional(
+            || "chasm_node.data of run run-7".to_owned(),
+            None,
+            Some(2),
+            Vec::new(),
+        )
+        .unwrap_err();
+        let error = anyhow::Error::new(damaged).context("loading run-7");
+        assert!(matches!(store_error("load execution", &error),
+            ChasmError::Unavailable(message) if message == "internal history service error"));
+    }
+
+    #[test]
+    fn a_conflict_of_the_store_is_told_apart_from_its_failures() {
+        let exhausted = ConflictsExhausted { write: "node" };
+        assert!(matches!(
+            store_error("load execution", &exhausted.into()),
+            ChasmError::StoreConflict(_)
+        ));
+        assert!(matches!(
+            store_error("load execution", &StorageClosed.into()),
+            ChasmError::Unavailable(_)
+        ));
+        assert!(matches!(
+            store_error("load execution", &PersistenceCapacityExhausted.into()),
+            ChasmError::StoreAtCapacity
+        ));
+        assert!(matches!(
+            store_error("load execution", &anyhow::anyhow!("no route to host")),
+            ChasmError::Internal(message) if message == "load execution: no route to host"
+        ));
+    }
+
+    /// Like an executor that never returns.
+    struct Hangs;
+
+    #[async_trait]
+    impl DispatchSink for Hangs {
+        async fn dispatch(&self, _: &ExecutionKey, _: Vec<DispatchableTask>) -> anyhow::Result<()> {
+            std::future::pending().await
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_call_wakes_before_the_effects_of_the_commit() {
+        let repo = Arc::new(ConflictingStore::default());
+        let engine = ts::engine(repo, Arc::new(AtomicI64::new(0)), Arc::new(Hangs));
+        let key = ts::key(0);
+        let reference = ts::start(&engine, key.clone()).await;
+        let since = reference.execution_versioned_transition;
+        let work = [Work::<true>::default()];
+        let began = Instant::now();
+        let outcome = tokio::select! {
+            biased;
+            outcome = engine.poll_component(PollRequest { key, since }) => outcome.unwrap(),
+            () = ts::stage(&engine, &reference, &work) => {
+                unreachable!("its effect never ends")
+            }
+        };
+        assert_eq!(
+            outcome.execution_vt.staleness_check(&since),
+            Staleness::Advanced
+        );
+        assert_eq!(began.elapsed(), Duration::ZERO);
+    }
+
+    /// Two nodes on one store, and an execution that both know.
+    async fn two_nodes() -> (Arc<ConflictingStore>, [Arc<ChasmEngine>; 2], ComponentRef) {
+        let repo = Arc::new(ConflictingStore::default());
+        let node = || ts::engine(repo.clone(), Arc::new(AtomicI64::new(0)), ts::sink());
+        let nodes = [node(), node()];
+        let reference = ts::start(&nodes[0], ts::key(0)).await;
+        (repo, nodes, reference)
+    }
+
+    async fn commit(engine: &Arc<ChasmEngine>, reference: &ComponentRef) {
+        ts::stage(engine, reference, &[Work::<true>::default()]).await;
+    }
+
+    /// The execution's next state after `since`, and how long the call waited for it.
+    async fn next_state(
+        engine: &ChasmEngine,
+        since: VersionedTransition,
+    ) -> (Result<ReadOutcome, ChasmError>, Duration) {
+        let began = Instant::now();
+        let request = PollRequest {
+            key: ts::key(0),
+            since,
+        };
+        (engine.poll_component(request).await, began.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn polls_that_began_together_find_the_work_of_another_node_apart() {
+        let (_, [node, other], reference) = two_nodes().await;
+        let since = reference.execution_versioned_transition;
+        let mut polls = tokio::task::JoinSet::new();
+        for _ in 0..100 {
+            let node = node.clone();
+            polls.spawn(async move { next_state(&node, since).await });
+        }
+        // Every poll has begun by then.
+        sleep(Duration::from_millis(1)).await;
+        commit(&other, &reference).await;
+
+        let first_read = Duration::from_secs(5)..=Duration::from_secs(10);
+        let mut seconds = std::collections::BTreeSet::new();
+        for (outcome, elapsed) in polls.join_all().await {
+            outcome.unwrap();
+            assert!(first_read.contains(&elapsed), "{elapsed:?}");
+            seconds.insert(elapsed.as_secs());
+        }
+        assert!(seconds.len() >= 4, "they read only after {seconds:?} s");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_learns_of_a_deletion_by_another_node() {
+        let (_, [node, other], reference) = two_nodes().await;
+        let since = reference.execution_versioned_transition;
+        let target = ts::key(0);
+        let ((outcome, elapsed), deleted) =
+            tokio::join!(next_state(&node, since), other.delete_execution(&target));
+        deleted.unwrap();
+        assert!(matches!(outcome, Err(ChasmError::ExecutionNotFound)));
+        assert!(elapsed <= Duration::from_secs(10), "{elapsed:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_read_after_a_wake_up_can_fail_a_poll() {
+        let (repo, [node, other], reference) = two_nodes().await;
+        let since = reference.execution_versioned_transition;
+        let troubles = async {
+            sleep(Duration::from_secs(1)).await;
+            *repo.reads.lock().unwrap() = Reads::Refused;
+            // The first read without a wake-up has come and gone, the second not.
+            sleep(Duration::from_secs(11)).await;
+            *repo.reads.lock().unwrap() = Reads::Answered;
+            commit(&other, &reference).await;
+        };
+        let ((outcome, elapsed), ()) = tokio::join!(next_state(&node, since), troubles);
+        assert!((15..=20).contains(&elapsed.as_secs()), "{elapsed:?}");
+
+        let since = outcome.unwrap().execution_vt;
+        let target = ts::key(0);
+        let wake = async {
+            *repo.reads.lock().unwrap() = Reads::Refused;
+            node.notify_execution(&target, NotifyEvent::Generic).await
+        };
+        let ((outcome, elapsed), woken) = tokio::join!(next_state(&node, since), wake);
+        woken.unwrap();
+        assert!(matches!(outcome, Err(ChasmError::StoreAtCapacity)));
+        assert_eq!(elapsed, Duration::ZERO);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_wake_up_replaces_a_read_that_hangs() {
+        let (repo, [node, _], reference) = two_nodes().await;
+        let since = reference.execution_versioned_transition;
+        let work = async {
+            sleep(Duration::from_secs(1)).await;
+            *repo.reads.lock().unwrap() = Reads::Unanswered;
+            sleep(Duration::from_secs(11)).await;
+            *repo.reads.lock().unwrap() = Reads::Answered;
+            commit(&node, &reference).await;
+        };
+        let patience = Duration::from_secs(29);
+        let wait = tokio::time::timeout(patience, next_state(&node, since));
+        let (answer, ()) = tokio::join!(wait, work);
+        let (outcome, elapsed) = answer.expect("the poll hears of the commit");
+        outcome.unwrap();
+        assert_eq!(elapsed, Duration::from_secs(12));
+    }
 
     #[tokio::test]
     async fn generic_paths_reject_closed_roots_with_held_work_but_ignore_stale_delivery() {
@@ -1444,6 +1781,82 @@ mod tests {
         assert_eq!(repeated.reference.execution_key, next);
     }
 
+    /// A sink that fails its next deletions, and lets a transition of the execution
+    /// commit right after the first deletion that it takes.
+    #[derive(Default)]
+    struct BusySink {
+        collected: CollectingVisibilitySink,
+        failures: AtomicUsize,
+        transition: Mutex<Option<(Arc<ChasmEngine>, ComponentRef)>>,
+    }
+
+    #[async_trait]
+    impl VisibilitySink for BusySink {
+        async fn record(
+            &self,
+            key: &ExecutionKey,
+            archetype_id: u32,
+            version: VersionedTransition,
+            snapshot: VisibilitySnapshot,
+        ) -> anyhow::Result<()> {
+            self.collected
+                .record(key, archetype_id, version, snapshot)
+                .await
+        }
+
+        async fn delete(
+            &self,
+            key: &ExecutionKey,
+            archetype_id: u32,
+            version: VersionedTransition,
+        ) -> anyhow::Result<()> {
+            let failures = self.failures.load(Ordering::SeqCst);
+            if failures > 0 {
+                self.failures.store(failures - 1, Ordering::SeqCst);
+                anyhow::bail!("the visibility store is unavailable");
+            }
+            self.collected.delete(key, archetype_id, version).await?;
+            let transition = self.transition.lock().unwrap().take();
+            if let Some((engine, reference)) = transition {
+                ts::stage(&engine, &reference, &[Work::<true>::default()]).await;
+            }
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_deletion_is_published_first_and_above_every_transition() {
+        let sink = Arc::new(BusySink::default());
+        let engine = Arc::new(ChasmEngine::new(
+            Arc::new(ConflictingStore::default()),
+            ts::registry(),
+            ts::sink(),
+            sink.clone(),
+        ));
+        let key = ts::key(0);
+        let reference = ts::start(&engine, key.clone()).await;
+        let started = engine.read_component(&key).await.unwrap().execution_vt;
+
+        // An execution that lists would go on showing is not deleted.
+        sink.failures.store(1, Ordering::SeqCst);
+        let error = engine.delete_execution(&key).await.unwrap_err();
+        assert!(matches!(error, ChasmError::Internal(_)));
+        engine.read_component(&key).await.unwrap();
+
+        *sink.transition.lock().unwrap() = Some((engine.clone(), reference));
+        engine.delete_execution(&key).await.unwrap();
+        assert!(matches!(
+            engine.read_component(&key).await,
+            Err(ChasmError::ExecutionNotFound)
+        ));
+        // The transition in between took the version of the first publication.
+        let first = next_vt(started);
+        assert_eq!(
+            *sink.collected.deleted.lock().unwrap(),
+            [(key.clone(), first), (key, next_vt(first))]
+        );
+    }
+
     #[tokio::test]
     async fn atomic_start_retries_pristine_input_and_stops_at_bound() {
         for conflicts in [1, 3] {
@@ -1459,7 +1872,6 @@ mod tests {
                 )
                 .with_config(ChasmEngineConfig {
                     max_commit_retries: 3,
-                    ..Default::default()
                 }),
             );
             let mut calls = 0;

@@ -1,0 +1,9 @@
+# Without this flag a seed doesn't decide a run. Tokio picks the order in which it
+# wakes the readers of a `watch` channel, and polls the branches of a `select!`, with
+# random numbers of its own. Turmoil seeds them from the run's seed, but tokio lets it
+# do so only in a build with `tokio_unstable`.
+#
+# `cfg(all())` holds on every target. Cargo joins these flags with those that the
+# repository's own settings have for one target, and would drop a `[build]` table's.
+[target.'cfg(all())']
+rustflags = ["--cfg", "tokio_unstable"]

@@ -70,7 +70,8 @@ Show the stale writes first, live, with tests that fail on the current code. The
 
 - [x] 7. The live DSQL suite: the exploration cases, a stopped materialization refused after a takeover, a recovery
   switch under a lost lease, the owner's renewals and refreshes beside its writes, and a write that lands first and
-  aborts a takeover, with its rows in `docs/testing/dsql-live-suites.md`
+  aborts a takeover's first attempt, whose next one takes the lease, or is refused if the owner has renewed it, with its
+  rows in `docs/testing/dsql-live-suites.md`
   - _Requirements: 2.1-2.6_
 
 - [x] 8. Align the specs this changes: dsql-shard-leasing's design, commit-fencing-correctness's Property 1 and

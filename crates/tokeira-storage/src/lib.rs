@@ -23,6 +23,7 @@
 pub mod activity_dispatch;
 #[cfg(test)]
 mod activity_dispatch_tests;
+pub mod answer;
 pub mod api;
 #[cfg(test)]
 mod atomic_successors_test_support;
@@ -43,19 +44,23 @@ mod growth;
 mod history_event_tests;
 #[cfg(test)]
 mod large_value_tests;
+pub mod lease;
 #[cfg(test)]
 mod lease_fence_tests;
+#[cfg(test)]
+mod lease_model;
 pub mod memory;
 pub mod metrics;
 pub mod namespace;
+pub mod nexus_endpoint;
 mod outage;
 pub mod outbound;
 pub mod outbound_upgrade;
 pub mod placement_upgrade;
 #[cfg(test)]
-mod placement_upgrade_tests;
-#[cfg(test)]
 mod preservation_property_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod previous_release;
 #[cfg(test)]
 mod projection_accumulator_oracle;
 pub mod read_probe;
@@ -66,9 +71,11 @@ pub mod recovery_index;
 pub mod reported_problems;
 pub mod schedule;
 pub mod schema_contract;
+pub mod shared_forms;
 pub mod signals;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_hooks;
+pub mod upgrade_view;
 
 mod hint;
 #[cfg(test)]
@@ -89,12 +96,15 @@ pub use chasm::*;
 pub use memory::*;
 pub use metrics::*;
 pub use namespace::*;
+pub use nexus_endpoint::*;
 pub use outage::is_store_outage;
 pub use outbound::*;
 pub use placement_upgrade::*;
 pub use record_lease::*;
 pub use recovery_index::*;
+pub use shared_forms::*;
 pub use signals::StorageSignals;
+pub use upgrade_view::*;
 pub use worker_compute::*;
 pub use workflow_dispatch::*;
 

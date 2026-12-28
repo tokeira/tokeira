@@ -24,8 +24,7 @@ use tokeira_projection::{
 };
 use tokeira_proto::enums::{BuildIdTaskReachability as Reachability, DescribeTaskQueueMode};
 use tokeira_runtime::{
-    CreateDeployment, CreateVersion, InMemoryNexusEndpointStore, NexusEndpointRegistry,
-    WorkerComputeReconciler,
+    CreateDeployment, CreateVersion, NexusEndpointRegistry, WorkerComputeReconciler,
 };
 use tokeira_storage::{
     ConflictToken, DeploymentCasResult, DeploymentKey, DeploymentName, DrainageInfo,
@@ -298,7 +297,7 @@ impl Fixture {
                 Arc::new(InMemoryWorkerComputeRepository::default()),
                 calls.clone(),
             )),
-            NexusEndpointRegistry::new(Arc::new(InMemoryNexusEndpointStore::new())),
+            NexusEndpointRegistry::default(),
             IncarnationId::new(),
         ));
         let namespace_id = tokeira_types::DEFAULT_NAMESPACE_ID;

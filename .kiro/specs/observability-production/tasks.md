@@ -108,7 +108,7 @@ Ordering rationale: validation and test scaffolding first, then shared crate ext
   - [x]* 2.1 Unit tests for crate installation semantics
     - Test manifest validation runs before global recorder installation.
     - Test double-install returns a deterministic error.
-    - Test disabled metrics mode does not bind `/metrics` but still permits logging/tracing setup.
+    - Test disabled metrics mode installs no recorder but still permits logging/tracing setup.
     - Test disabled trace export does not require an OTLP endpoint.
     - Test missing required resource attributes in production config returns an error.
     - _Requirements: Per-Process Telemetry Surfaces, Redaction and Sensitive Data Safety_
@@ -248,7 +248,7 @@ Ordering rationale: validation and test scaffolding first, then shared crate ext
     - Test `/healthz` returns healthy when readiness checks are failing.
     - Test `/readyz` returns unhealthy JSON when a required check fails.
     - Test `/readyz` JSON includes check name, status, last update time, and message.
-    - Test `/metrics` is unavailable or returns a clear error when metrics are disabled.
+    - Test `/metrics` answers with an empty body when metrics are disabled.
     - Test graceful shutdown stops the HTTP server without panicking.
     - _Requirements: Health and Readiness Endpoints, Prometheus Endpoint Completeness_
 

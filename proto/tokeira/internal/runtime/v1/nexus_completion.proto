@@ -1,0 +1,48 @@
+syntax = "proto3";
+package tokeira.internal.runtime.v1;
+
+import "google/protobuf/timestamp.proto";
+import "temporal/api/common/v1/message.proto";
+
+// The outcome of a Nexus operation can reach any node, and only the owner of the
+// caller's shard can record it. The node that it reached asks the owner once. The
+// owner never passes the request on.
+service NexusCompletionDelivery {
+  rpc CompleteNexusOperation(CompleteNexusOperationRequest) returns (CompleteNexusOperationResponse);
+}
+
+// The completion as its sender gave it, for the owner to judge as if it had come
+// there first. The first node has authorized the sender.
+message CompleteNexusOperationRequest {
+  // The run that waits for the operation, from the callback token.
+  bytes caller_run_key = 1;
+  string operation_id = 2;
+  int64 scheduled_event_id = 3;
+  // The caller's identity. A token of an earlier release names neither, and the
+  // callback's address may still name the namespace.
+  optional bytes namespace_id = 4;
+  optional string workflow_id = 5;
+  string operation_token = 6;
+  string operation_state = 7;
+  // The Content-* headers, in lower case and without that prefix.
+  map<string, bytes> content_headers = 8;
+  bytes body = 9;
+  // What the handler said about the operation's start.
+  repeated temporal.api.common.v1.Link start_links = 10;
+  google.protobuf.Timestamp start_time = 11;
+}
+
+// An answer of the owner. A node that can't answer for the shard fails the call.
+message CompleteNexusOperationResponse {
+  NexusCompletionOutcome outcome = 1;
+  // Why the request is bad; empty for the other outcomes.
+  string detail = 2;
+}
+
+enum NexusCompletionOutcome {
+  NEXUS_COMPLETION_OUTCOME_UNSPECIFIED = 0;
+  NEXUS_COMPLETION_OUTCOME_RECORDED = 1;
+  // No such operation, or it is already complete.
+  NEXUS_COMPLETION_OUTCOME_NOT_FOUND = 2;
+  NEXUS_COMPLETION_OUTCOME_BAD_REQUEST = 3;
+}

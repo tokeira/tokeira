@@ -13,7 +13,7 @@
 //! transaction that inserts the action, and a request never changes after it, so
 //! every read of an action, each in a transaction, joins the parts it reads there.
 
-use crate::dsql::in_operation;
+use crate::dsql::{in_operation, run_repository::repeat_read};
 use std::{collections::BTreeMap, sync::Arc};
 
 use anyhow::{Result, ensure};
@@ -479,16 +479,17 @@ impl WorkerComputeRepository for DsqlWorkerComputeRepository {
         in_operation(
             tracing::debug_span!("dsql.worker_compute.load_controller"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                let row = sqlx::query(
-                    "SELECT revision, lease_epoch, record_data FROM worker_compute_controller
+                let row = repeat_read!(self.director, |permit| {
+                    Ok(sqlx::query(
+                        "SELECT revision, lease_epoch, record_data FROM worker_compute_controller
                  WHERE namespace_id = $1 AND deployment_name = $2 AND build_id = $3",
-                )
-                .bind(key.namespace_id.0)
-                .bind(&key.deployment_name.0)
-                .bind(&key.build_id.0)
-                .fetch_optional(permit.connection()?)
-                .await?;
+                    )
+                    .bind(key.namespace_id.0)
+                    .bind(&key.deployment_name.0)
+                    .bind(&key.build_id.0)
+                    .fetch_optional(permit.connection()?)
+                    .await?)
+                })?;
                 row.as_ref().map(Self::decode_controller_row).transpose()
             },
         )
@@ -503,18 +504,19 @@ impl WorkerComputeRepository for DsqlWorkerComputeRepository {
         in_operation(
             tracing::debug_span!("dsql.worker_compute.load_provider_checks"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
                 // Retained controllers include deleted builds. Bound the read
                 // to the versions the catalog actually projects on this page.
-                let rows = sqlx::query(
-                    "SELECT revision, lease_epoch, record_data FROM worker_compute_controller
+                let rows = repeat_read!(self.director, |permit| {
+                    Ok(sqlx::query(
+                        "SELECT revision, lease_epoch, record_data FROM worker_compute_controller
                      WHERE namespace_id = $1 AND deployment_name = $2 AND build_id = ANY($3)",
-                )
-                .bind(deployment.namespace_id.0)
-                .bind(&deployment.deployment_name.0)
-                .bind(build_ids)
-                .fetch_all(permit.connection()?)
-                .await?;
+                    )
+                    .bind(deployment.namespace_id.0)
+                    .bind(&deployment.deployment_name.0)
+                    .bind(build_ids)
+                    .fetch_all(permit.connection()?)
+                    .await?)
+                })?;
                 let mut checks = BTreeMap::new();
                 for row in &rows {
                     let record = Self::decode_controller_row(row)?;

@@ -291,6 +291,7 @@ label_enum! {
     pub enum StorageOperationLabel {
         CommitTransition => "commit_transition",
         CommitTransitionForBundle => "commit_transition_for_bundle",
+        Read => "read",
         LoadRun => "load_run",
         ResolveCurrentExecution => "resolve_current_execution",
         AppendProjectionRecord => "append_projection_record",
@@ -361,6 +362,7 @@ mod tests {
                 StorageOperationLabel::CommitTransition.as_str(),
                 "commit_transition",
             ),
+            (StorageOperationLabel::Read.as_str(), "read"),
             (StorageOperationLabel::LoadRun.as_str(), "load_run"),
             (
                 StorageOperationLabel::ResolveCurrentExecution.as_str(),

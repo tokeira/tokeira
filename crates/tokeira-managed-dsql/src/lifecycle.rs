@@ -227,10 +227,38 @@ where
         request: CreateOrRecoverRequest,
         deadline: StartupDeadline,
     ) -> Result<ResolvedCluster, ManagedDsqlError> {
+        self.resolve_managed(request, true, deadline).await
+    }
+
+    /// Recovers the cluster that a ready descriptor names, and never creates one.
+    ///
+    /// For a caller that replaces a running engine. That engine's cluster exists,
+    /// so a descriptor that is missing ([`ManagedDsqlError::MissingDescriptor`]) or
+    /// names no cluster yet ([`ManagedDsqlError::DescriptorNotReady`]) is the wrong
+    /// one. Either is left as it is.
+    pub async fn recover(
+        &self,
+        region: &str,
+        deadline: StartupDeadline,
+    ) -> Result<ResolvedCluster, ManagedDsqlError> {
+        let request = CreateOrRecoverRequest {
+            region: region.to_owned(),
+            tags: BTreeMap::new(),
+        };
+        self.resolve_managed(request, false, deadline).await
+    }
+
+    async fn resolve_managed(
+        &self,
+        request: CreateOrRecoverRequest,
+        may_create: bool,
+        deadline: StartupDeadline,
+    ) -> Result<ResolvedCluster, ManagedDsqlError> {
         loop {
             self.ensure_time(deadline)?;
             let descriptor = match self.descriptors.load().await? {
                 Some(value) => value.into_v1(),
+                None if !may_create => return Err(ManagedDsqlError::MissingDescriptor),
                 None => {
                     let candidate = ClusterDescriptorV1::pending(
                         &request.region,
@@ -250,6 +278,10 @@ where
                 });
             }
             match &descriptor.state {
+                // Asking AWS again with its token could create the cluster only now.
+                ClusterDescriptorState::PendingCreate if !may_create => {
+                    return Err(ManagedDsqlError::DescriptorNotReady);
+                }
                 ClusterDescriptorState::PendingCreate => {
                     let observation = self
                         .create_with_retry(
@@ -552,11 +584,12 @@ pub enum ManagedDsqlError {
         "managed Aurora DSQL descriptor is a destroyed tombstone; explicit new create intent is required"
     )]
     DestroyedTombstone,
-    /// An administrative operation requires an existing descriptor.
+    /// Recovery without creation and administration require an existing descriptor.
     #[error("managed Aurora DSQL cluster descriptor is missing")]
     MissingDescriptor,
-    /// Destruction cannot target a create operation that has not recorded an identity.
-    #[error("managed Aurora DSQL cluster descriptor is not ready for destruction")]
+    /// The create operation has not recorded an identity, so there is no
+    /// cluster to recover or destroy yet.
+    #[error("managed Aurora DSQL cluster descriptor names no cluster yet")]
     DescriptorNotReady,
     /// The supplied confirmation was not derived from the exact observed plan.
     #[error("explicit confirmation of the current destruction plan is required")]
@@ -857,6 +890,49 @@ mod tests {
                 .expect("create lock is not poisoned")
                 .is_empty()
         );
+    }
+
+    /// An engine that is to be replaced has a cluster. A wrong path must not
+    /// lead to a second one, nor leave a descriptor that a later start obeys.
+    #[tokio::test]
+    async fn recovery_without_creation_refuses_a_descriptor_without_a_cluster() {
+        let pending = ClusterDescriptorV1::pending(
+            "eu-west-2",
+            DsqlClientToken::new("durable-test-token").expect("fixture token is valid"),
+        );
+        for descriptor in [None, Some(pending), Some(ready_descriptor("token"))] {
+            let control = FakeControl::new();
+            let store = MemoryStore::default();
+            *store.value.lock().expect("descriptor lock is not poisoned") = descriptor.clone();
+            let time = FakeTime::new();
+            let deadline = StartupDeadline::after(&time, Duration::from_secs(10));
+            let lifecycle = ManagedDsqlLifecycle::new(control.clone(), store.clone(), time);
+            let recovered = lifecycle.recover("eu-west-2", deadline).await;
+            let created = control.created.lock().expect("create lock is not poisoned");
+            assert!(created.is_empty());
+            let left = store.value.lock().expect("descriptor lock is not poisoned");
+            match &descriptor {
+                None => {
+                    assert!(matches!(
+                        recovered,
+                        Err(ManagedDsqlError::MissingDescriptor)
+                    ));
+                    assert!(left.is_none());
+                }
+                Some(before) if before.state == ClusterDescriptorState::PendingCreate => {
+                    assert!(matches!(
+                        recovered,
+                        Err(ManagedDsqlError::DescriptorNotReady)
+                    ));
+                    assert_eq!(left.as_ref(), Some(before));
+                }
+                Some(_) => {
+                    let cluster = recovered.expect("a ready descriptor recovers");
+                    assert_eq!(cluster.action, ClusterAction::Recovered);
+                    assert_eq!(cluster.identity.cluster_id, ID);
+                }
+            }
+        }
     }
 
     #[tokio::test]

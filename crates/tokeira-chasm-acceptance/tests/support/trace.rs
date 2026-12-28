@@ -293,17 +293,17 @@ pub(crate) async fn run(now: i64, script: &[(u8, u8)]) -> Vec<Trace> {
             }
             4 => clock.set(clock.now() + i64::from(argument) * SECOND),
             5 => {
-                stack.sweeper.sweep_once().await;
+                stack.sweep().await;
             }
             6 => {
                 let weak = Arc::downgrade(&stack.engine);
                 drop(stack);
                 assert!(weak.upgrade().is_none());
                 stack = Stack::new(store.clone(), &clock, true);
-                stack.rebuild.rebuild_once().await.unwrap();
+                stack.rebuild().await;
             }
             7 => {
-                stack.rebuild.rebuild_once().await.unwrap();
+                stack.rebuild().await;
             }
             _ => unreachable!(),
         }

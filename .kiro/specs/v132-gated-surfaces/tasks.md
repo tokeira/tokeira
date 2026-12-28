@@ -171,16 +171,15 @@ test task. Corpus checkpoints run the named suites on
     - _Requirements: 9.4, 9.6, 9.7_
     - DONE. The event envelope holds ordered markers and optional metadata.
       Completions carry annotations by command index.
-  - [x] 3.2 History-batch envelope version, written only when needed
+  - [x] 3.2 Store markers and command metadata with their batch, only when needed
     - Follow the umbrella's § Stored history across the delta specs.
-      TKH3 carries markers and command metadata alongside child overrides,
-      routing revisions and Nexus cancellation failures. TKHB and TKH2
-      supply empty markers and no metadata. Use the same layout selection
-      in `encode_history_events` and `reset_history_batches`.
-    - Release note: the runs a rollback can no longer read (design § Data Models).
+      Markers and command metadata stand behind the batch's events. An
+      earlier batch supplies empty markers and no metadata. Use the same
+      encoding in `encode_history_events` and `reset_history_batches`.
+    - Say in design § Data Models what release 0.9.1 reads of these batches.
     - _Requirements: 9.6_
-    - DONE. TKH3 holds batches that need either field. The TKH2 and TKHB
-      fixtures pin the original layout. Reset measures both encodings.
+    - DONE. Section 27 holds both. Fixtures pin the earlier layouts and the
+      section. Reset measures the batch with its sections.
   - [x] 3.3 Kernel attaches markers to the recording event
     - For the sixteen marker-bearing command kinds, put the command's markers and
       `user_metadata` on the first event it records; ignore them for every other kind.
@@ -198,12 +197,12 @@ test task. Corpus checkpoints run the named suites on
     - _Requirements: 9.1–9.6_
     - DONE. `command_annotations_follow_the_recording_event` checks mixed
       commands, immediate cancellation, updates, closes and postcard round trips.
-  - [x] 3.6 Property test: Property 6 — each batch is written in the oldest layout that holds it, and every layout reads
+  - [x] 3.6 Property test: Property 6 — release 0.9.1 reads each batch, and nothing in it is lost
     - Generated batches with and without markers or metadata, plus the frozen fixtures.
-    - Tag: `// Feature: v132-gated-surfaces, Property 6: each batch is written in the oldest layout that holds it, and every layout reads`
+    - Tag: `// Feature: v132-gated-surfaces, Property 6:` and what the test checks of it
     - _Requirements: 9.6_
-    - DONE. `history_uses_the_oldest_lossless_layout` checks the original
-      bytes, version selection, round trips, older readers and reset boundaries.
+    - DONE. `history_keeps_the_bytes_of_the_previous_release` checks the original
+      bytes, the section behind them, round trips, older readers and reset boundaries.
   - [x] 3.7 Reported causes recorded verbatim
     - `WorkflowTaskFailedCause::Reported(i32)`, appended as the last variant; every
       cause number without a named variant maps to it and back; cause 36 keeps

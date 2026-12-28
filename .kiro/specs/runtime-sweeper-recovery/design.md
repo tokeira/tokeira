@@ -185,19 +185,20 @@ Requirements 12.4, 12.7).
 A node without a placement controller recovers up to ten shards at once at
 boot (Requirement 11.8). Each shard's lease, writer barrier and sweep are its
 own. The bound keeps what a boot holds to ten pages of decoded runs and the
-repairs they start. When the node requires every shard and one fails, no
-further shard starts, the others finish, and every shard taken is released
-(Requirement 11.9).
+repairs they start. When one fails, its lease is released and the others go
+on. The failed shard is tried again every 5 seconds, after the shards that
+haven't been tried yet, and answers nothing until a try succeeds (Requirement
+11.9). Neither a `tokeirad` nor an embedded engine ends for it.
 
 A node a placement controller directs to acquire several shards acquires and
 recovers up to ten of them at once too, through the same bound (Requirement
 11.10). It acquires a shard the directive names twice only once: a second
 acquisition of a shard still recovering would supersede the first and cancel
-it. When one acquisition fails, no further one starts, those going finish and
-keep the shards they recover, and the directive fails before relinquishing
-anything; the membership stream reconnects and the controller, whose
-placement is level-triggered, directs the shards still unowned again
-(Requirement 11.11).
+it. Each acquisition runs in a task of its own, beside the membership stream.
+When one fails, the node releases that shard's lease and names the failure in
+its next heartbeat, at once. The stream, the other acquisitions and the
+directive's releases go on, and the controller offers the failed shard again,
+to another node first if one has room (Requirement 11.11).
 
 ### RunRepository Extensions
 
@@ -400,6 +401,7 @@ An update that isn't accepted yet, and a buffered query, live only in the memory
 
 - **Updates.** Each entry of the `UpdateRegistry` names its run's shard. `clear_shard` removes a shard's entries and answers their callers. It runs in `relinquish_shard`, in the cleanup of a lost acquisition, and in `begin_acquisition`. The last covers a node that loses its lease and wins it back before the cleanup ran, since that cleanup leaves the new acquisition alone. An entry kept across another owner's turn would still say that the update was sent and undecided, and the next completion at the node would tell the caller that an update already applied was rejected.
 - **What an update's caller gets.** An accepted update is in history, so its caller gets the stage read from there, as at the end of its wait. Any other caller gets `UpdateAbortedByServer`, which the edge answers as `UNAVAILABLE`.
+- **When the node stops,** `stop_polls` ends every wait for an update with the stage that it has reached, as at the end of its time, while the node gives up its shards. A caller whose update has left with its shard before that stage is read gets the answer above, and never that there is no such update.
 - **Updates of an earlier owner.** The new owner has no entry for an update that was accepted before the move. The first caller that waits for it there makes one from the run's state, so that its wait ends with the outcome or with the hold, as any other (`api-conformance-update-lifecycle` Requirement 2.7).
 - **Buffered queries.** `query_workflow` reads the shard's acquisition before it reads the run, and waits for the answer or for that acquisition's cancellation, which every departure and every new acquisition causes. The wait covers a query that a workflow task has already taken out of the `BufferedQueryRegistry`, which a clearing of the registry would miss. A query that finds no valid acquisition isn't buffered: only the owner starts the task that would answer it.
 
@@ -545,6 +547,8 @@ pub struct NexusTimeoutEntry {
 **Validates: Requirements 6.1, 6.2**
 
 ### Property 8: Expired sticky claims are republished without sticky preference
+
+> Replaced by [workflow-dispatch](../workflow-dispatch/requirements.md#requirement-7-recoverable-sticky-dispatch) Requirement 7, which gives the pending task a deadline and the affinity no expiry.
 
 *For any* run in a shard with an expired sticky claim and a pending workflow task in the scheduled state, after `sweep_shard` completes, the task in the `InMemoryBroker` SHALL have `sticky_preferred = None`.
 

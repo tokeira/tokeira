@@ -227,6 +227,7 @@ impl ContractBackend for InMemoryStore {
         }
         store.bundle_leases.remove(&home);
         store.bundle_lease_expiries.remove(&home);
+        store.bundle_lease_versions.remove(&home);
         Ok(())
     }
 

@@ -4,7 +4,7 @@
 //! and task kind. The data is low-volume control-plane state, independent from
 //! run transitions and reconstructible runtime delivery caches.
 
-use crate::dsql::in_operation;
+use crate::dsql::{in_operation, run_repository::repeat_read};
 use std::sync::Arc;
 
 use anyhow::{Result, ensure};
@@ -117,18 +117,19 @@ impl TaskQueueConfigRepository for DsqlTaskQueueConfigRepository {
         in_operation(
             tracing::debug_span!("dsql.task_queue_config.load_task_queue_config"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                let row = sqlx::query(
-                    "SELECT revision, record_data
+                repeat_read!(self.director, |permit| {
+                    let row = sqlx::query(
+                        "SELECT revision, record_data
                  FROM task_queue_config
                  WHERE namespace_id = $1 AND task_queue = $2 AND task_kind = $3",
-                )
-                .bind(key.namespace_id.0)
-                .bind(&key.task_queue.0)
-                .bind(Self::encode_kind(key.kind))
-                .fetch_optional(permit.connection()?)
-                .await?;
-                row.as_ref().map(Self::decode_row).transpose()
+                    )
+                    .bind(key.namespace_id.0)
+                    .bind(&key.task_queue.0)
+                    .bind(Self::encode_kind(key.kind))
+                    .fetch_optional(permit.connection()?)
+                    .await?;
+                    row.as_ref().map(Self::decode_row).transpose()
+                })
             },
         )
         .await
@@ -161,15 +162,16 @@ impl TaskQueueConfigRepository for DsqlTaskQueueConfigRepository {
         in_operation(
             tracing::debug_span!("dsql.task_queue_config.list_all_task_queue_configs"),
             async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                let rows = sqlx::query(
-                    "SELECT revision, record_data
+                repeat_read!(self.director, |permit| {
+                    let rows = sqlx::query(
+                        "SELECT revision, record_data
                  FROM task_queue_config
                  ORDER BY namespace_id ASC, task_queue ASC, task_kind ASC",
-                )
-                .fetch_all(permit.connection()?)
-                .await?;
-                rows.iter().map(Self::decode_row).collect()
+                    )
+                    .fetch_all(permit.connection()?)
+                    .await?;
+                    rows.iter().map(Self::decode_row).collect()
+                })
             },
         )
         .await
@@ -227,7 +229,9 @@ mod tests {
             return Ok(());
         };
         let pool = sqlx::PgPool::connect(&database_url).await?;
-        MigrationRunner::embedded().apply(&pool).await?;
+        MigrationRunner::embedded()
+            .apply(&pool, test_pool_config().shard_count)
+            .await?;
         pool.close().await;
 
         let namespace_id = NamespaceId::new();

@@ -24,21 +24,77 @@ Temporal’s Event History docs emphasize that event history is what allows work
 
 ## Shard failover
 
-Shard ownership should be fenced by a monotonically increasing epoch.
+A node owns a shard by a lease, a row in the store with the owner and an
+expiry that the owner renews. The lease also holds the **epoch**, a number
+that grows each time the shard is released or changes hands. In a fleet,
+several nodes with a placement controller, every write to a run checks
+the owner and the epoch. So a node that has lost the shard may still have
+it in memory but can't write any more. Renewal leaves the epoch
+unchanged. Renewals use the same connection pool as other work.
 
-On normal operation:
+A new owner gets the shard in two steps. It **takes** the shard by
+writing its name into the lease. Then it **recovers** the shard: it
+[sweeps the open runs](#sweeper-responsibilities), which rebuilds what a
+node keeps only in memory, and then it serves.
 
-- owner renews lease using the control pool,
-- every run transition checks the current shard epoch.
+A controller offers a released shard as soon as it sees the release.
+A node that stops wakes its controller when its membership stream, its
+connection to the controller, ends. A crash leaves the lease behind. The
+controller waits until it has seen the same lease unchanged for a full
+lease duration, 30 seconds by default, before it offers the shard. The
+store decides whether another node can take it.
 
-On owner failure:
+A node of this release [marks each lease](050-dsql-storage.md#coreshard_lease)
+that it takes, so that no node of Tokeira 0.9.1 can take the shard again.
+A marked lease has two expiry times. Tokeira 0.9.1 sees a `lease_expiry`
+far in the future and an owner, even after a release. A node of this
+release uses `held_until` when it is present and `lease_expiry`
+otherwise.
 
-1. lease expires,
-2. a new node acquires the shard and increments epoch,
-3. stale owners may still have memory state, but they can no longer commit,
-4. the new owner runs a sweeper to rebuild volatile delivery state.
+A node can take and recover up to ten shards at once. Each starts serving
+as soon as its own recovery succeeds. Until then, calls for that shard
+get `UNAVAILABLE`, and clients try again. Other shards keep serving. The
+wait grows with the open runs on the shard. Recovery as a whole has no
+time limit.
 
-This is the core protection against split brain.
+### When a take fails
+
+| What happens | What the node does |
+|---|---|
+| A fleet node waits for the record of the migrations or for the lease | Each call has four seconds, including the wait for a connection. A timeout fails the take. If the store wrote the lease anyway, the same node can take the shard again, or the lease lapses. |
+| A lease transaction conflicts with another write | The store client retries up to three more times within the same four seconds. Finding another owner counts as a refusal. |
+| A process running alone gets an error on a lease call | It can make that call up to three times in all within four seconds. |
+| Writes from an earlier time in which this node owned the shard are still running after 30 seconds | A fleet node gives up the take. |
+| A list of the runs to recover gets no answer in 30 seconds | The node asks once more on another connection. A second timeout ends the recovery. |
+| A run is stored in a form that only a newer release can read | The sweep skips that run. Only a node that can read the run can repair or change it. |
+| The repair of a run gets no answer in 30 seconds, or an error that a retry can't mend | No further repair starts. Those that wait for a connection leave the queue. Those that have one get the rest of their 30 seconds. |
+
+Each recovery call gets 30 seconds **after** it gets a connection.
+If recovery fails, the node releases the lease at once and tries that up
+to three times. If no try succeeds, the lease lapses by itself. A
+fleet node reports the failure on its membership stream so the
+[controllers can offer the shard again](035-placement-and-membership.md#moving-shards-to-a-new-release).
+
+### A process running alone
+
+A server without a controller and an embedded engine, which runs inside
+another program, each take every shard. Their writes rely on an exclusive
+claim on the whole store. To exclude one another they check both
+[ownership rows](050-dsql-storage.md#standalone-ownership-in-tokeira_control_lease).
+A clean release lets the next process take over immediately. After a
+crash the claim lasts up to 60 seconds. The next process then waits five
+minutes more before it recovers the shards, so that the last transaction
+of the previous owner has time to end.
+
+A successor is a server that waits to replace the one that runs. It
+listens before it has the store, and calls to it must be retried. During a
+handover, the gap for each shard runs from the time the holder stops
+accepting calls until that shard has recovered. A shard that fails is
+tried again after five seconds. If neither claim has been taken ten
+seconds after the release, a server that handed over takes the store
+back. The host of an embedded engine controls its handover. See
+[replacing a server](../operations/upgrades.md#one-process-running-alone)
+and [replacing an embedded engine](../crates/engine.md#replacing-an-embedded-engine-on-dsql).
 
 ## Lane and actor recovery
 
@@ -65,16 +121,18 @@ This is why actors should park quickly and avoid holding semantic state only in 
 
 ## Sweeper responsibilities
 
-The sweeper is the bridge from durable truth back to volatile delivery state.
+A sweep goes through the runs of a shard that have work to recover, before
+the shard serves. It rebuilds what the node keeps in memory: the timeouts
+of workflows, workflow tasks, activities and Nexus operations, and the
+callbacks still to be delivered. A task that waits for the worker that
+last had the workflow keeps its original deadline. Speculative workflow
+tasks, which the history doesn't show yet, are offered again if no worker
+has started them.
 
-On shard acquisition or restart, it should:
-
-- find runs with pending workflow tasks,
-- find open activity attempts ready to dispatch,
-- identify expired or invalid sticky preferences,
-- republish to live-ready or durable backlog.
-
-The sweeper is also what makes the delivery broker’s ephemeral-first design safe.
+The sweep also checks the rows from which tasks are offered to workers,
+and the rows of outbound operations, against the stored state of the
+runs. It adds what is missing. It reads the rows as well as the runs, so
+it also removes offers for work that has already ended.
 
 ## Timer recovery
 
@@ -90,15 +148,26 @@ This is important because timers are one of the easiest places for duplicate wor
 
 ## Task token safety
 
-A task token should encode enough information to reject stale completions:
+A shard move leaves a started task valid. The new owner accepts a reply
+to a workflow task, **including a speculative workflow task**, or to an
+activity attempt that was running when the shard moved. A node that
+receives the reply can forward it to the owner. If the route changes
+again or the shard isn't serving yet, the worker can retry.
 
-- run key,
-- logical task sequence,
-- started event ID,
-- attempt,
-- owner epoch.
+The stored run decides which task can answer. For a workflow task the
+logical sequence, started event ID and attempt must still match. For an
+activity the owner checks the scheduled event and attempt. A timeout,
+retry or earlier answer can invalidate the token.
 
-If a worker completes a task after failover or retry has already invalidated that token, the runtime/storage path should reject it cleanly without mutating state.
+A token also carries the epoch under which its task started. After a move
+that epoch is older than the new owner's, and the owner accepts the reply
+all the same. A node that has lost the shard can't commit the reply,
+because the store checks the node's lease and not the token. If a fleet
+node sees a token with a newer epoch than its lease has, it has lost the
+shard without noticing. It returns `UNAVAILABLE`, and the worker tries
+again.
+
+A caller that waits at a node for an update or a buffered query when the shard leaves it is answered at once. It gets the stage of an update that history already records as accepted. Otherwise it is told to ask again, and the shard's owner answers it.
 
 This is a major part of making worker failure and failover idempotent.
 
@@ -183,15 +252,15 @@ If any one of those requires in-memory state to be correct, the design is wrong.
 
 ## Operational recovery sequence
 
-A good shard-acquisition sequence is:
+A fleet node renews the lease from the take on, also while it recovers
+the shard. Before it admits commands it does the following, in this order:
 
-1. acquire shard lease and epoch,
-2. start control tasks (lease renewer, timer scanner, sweeper),
-3. rebuild dispatchable work into live-ready/backlog,
-4. admit new commands,
-5. let demand load actors lazily.
+1. It waits for its own writes from an earlier time in which it owned the
+   shard.
+2. It sweeps the shard.
+3. It takes over unfinished writes that span several transactions.
 
-The key is that new owners should not try to rehydrate every actor eagerly.
+Actors load their runs on demand.
 
 ## Future formal model
 
@@ -207,9 +276,7 @@ This is a natural place for TLA+ or Stateright work later.
 
 ## Review questions
 
-1. Should the sweeper rebuild live-ready first and only later write backlog, or immediately materialize backlog after failover?
-2. Do we want snapshot support in the first milestone, or rely on Continue-As-New + hot state only at first?
-3. How aggressively should shard acquisition delay new traffic until sweeper progress reaches a threshold?
+Do we want snapshot support in the first milestone, or rely on Continue-As-New + hot state only at first?
 
 ## References
 

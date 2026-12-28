@@ -1,0 +1,5 @@
+kind: changed
+body: Each time a schedule wakes, its missed-catchup count grows by all times missed since the last one that could run, as in v1.32.0.
+time: 2026-12-18T18:04:05+00:00
+custom:
+    Slice: ff0f5f0e-8cc3-4eaa-ba06-39115b618ea1

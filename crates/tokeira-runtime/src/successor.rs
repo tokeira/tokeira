@@ -2,16 +2,15 @@
 //! Original metadata comes from start history; the closing transition supplies
 //! the actual outcome. Frozen evaluation and start clocks survive OCC and fallback.
 
-use tokeira_kernel::deadline_after;
-
 use anyhow::{Context as _, Result, anyhow, ensure};
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, WorkflowState,
-    WorkflowVersioningInfo, continue_as_new_min_backoff,
+    HistoryEvent, HistoryEventKind, Link, StartRequest, Transition, VersioningBehavior,
+    WorkerVersionStamp, WorkflowState, WorkflowTaskFailedCause, WorkflowVersioningInfo,
+    continue_as_new_successor_backoff,
 };
 use tokeira_storage::RunRepository;
-use tokeira_types::{Headers, Memo, Payloads, RunKey, SearchAttributes};
+use tokeira_types::{BuildId, Headers, Memo, Payloads, RunKey, SearchAttributes};
 
 use crate::runtime::workflow_task::{
     build_cron_successor_start, build_retry_successor_start, workflow_run_timeout_failure,
@@ -19,10 +18,19 @@ use crate::runtime::workflow_task::{
 
 /// History-owned inputs, never substituted with later mutable state.
 /// `SetupNewWorkflowForRetryOrCron` copies these from the started event
-/// (`service/history/workflow/retry.go:278-345 @ v1.31.0`).
+/// (`service/history/workflow/retry.go:274-301 @ v1.32.0`).
 #[derive(Clone, Debug)]
 #[cfg_attr(test, derive(Default))]
 pub(crate) struct SuccessorStartedEvent {
+    /// The exact timestamp survives successive hops after a reset.
+    pub recorded_expiration: Option<OffsetDateTime>,
+    /// The timer projection drops zeros. Retry and cron copy the two fields
+    /// from the start that supplied execution info, preserving omission too
+    /// (service/history/workflow/mutable_state_impl.go:3002-3004 and
+    /// service/history/workflow/retry.go:189,251-253 @ v1.32.0).
+    pub workflow_execution_timeout: Option<Duration>,
+    /// Includes the zero materialized for an unlimited command.
+    pub workflow_run_timeout: Option<Duration>,
     pub input: Payloads,
     pub header: Option<Headers>,
     pub memo: Memo,
@@ -31,12 +39,59 @@ pub(crate) struct SuccessorStartedEvent {
     pub cron_schedule: Option<String>,
     pub last_completion_result: Option<Payloads>,
     pub versioning_info: Option<WorkflowVersioningInfo>,
+    /// The original assignment survives later changes to the routing target.
+    pub inherited_build_id: Option<BuildId>,
 }
 
-/// Both internal encodings implement the same public started-event contract.
+/// A command observes the current assignment. Retry and cron instead
+/// copy the original ID, even if that assignment has since changed
+/// (service/history/workflow/mutable_state_impl.go:2763-2790,
+/// service/history/transfer_queue_active_task_executor.go:965-979 and
+/// service/history/workflow/retry.go:274-301 @ v1.32.0).
+#[derive(Debug, Default)]
+pub(crate) struct LegacyInheritance {
+    /// A bare assignment takes priority over the most recent stamp.
+    pub build: Option<BuildId>,
+    /// Inherited observation, which by itself leaves the run unassigned.
+    pub stamp: Option<WorkerVersionStamp>,
+}
+
+impl LegacyInheritance {
+    /// The caller excludes explicit child overrides before selection.
+    pub(crate) fn command(state: &WorkflowState, requested: bool) -> Self {
+        if !requested || state.effective_behavior() != VersioningBehavior::Unspecified {
+            return Self::default();
+        }
+        Self {
+            build: state.assigned_build_id().cloned(),
+            stamp: Self::source_stamp(state),
+        }
+    }
+
+    /// Retry also uses this rule without checking a command flag.
+    pub(crate) fn source_stamp(state: &WorkflowState) -> Option<WorkerVersionStamp> {
+        if state.assigned_build_id().is_some()
+            || state.effective_behavior() != VersioningBehavior::Unspecified
+        {
+            return None;
+        }
+        // StampIfUsingVersioning checks only the opt-in bit
+        // (common/worker_versioning/worker_versioning.go:174-179 @ v1.32.0).
+        state
+            .versioning_info
+            .as_ref()?
+            .most_recent_worker_version_stamp
+            .as_ref()
+            .filter(|s| s.use_versioning)
+            .cloned()
+    }
+}
+
+/// Legacy starts preserve the durations but have no recorded deadline.
 pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStartedEvent> {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted {
+            workflow_execution_timeout,
             input,
             header,
             memo,
@@ -48,6 +103,19 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             ..
         }
         | HistoryEventKind::WorkflowExecutionStartedV2 {
+            workflow_execution_timeout,
+            input,
+            header,
+            memo,
+            search_attributes,
+            links,
+            cron_schedule,
+            last_completion_result,
+            versioning_info,
+            ..
+        }
+        | HistoryEventKind::WorkflowExecutionStartedV3 {
+            workflow_execution_timeout,
             input,
             header,
             memo,
@@ -58,6 +126,9 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             versioning_info,
             ..
         } => Ok(SuccessorStartedEvent {
+            recorded_expiration: event.kind.recorded_execution_expiration(),
+            workflow_execution_timeout: *workflow_execution_timeout,
+            workflow_run_timeout: event.kind.started_run_timeout(),
             input: input.clone(),
             header: header.clone(),
             memo: memo.clone(),
@@ -66,6 +137,7 @@ pub(crate) fn started_event_inputs(event: &HistoryEvent) -> Result<SuccessorStar
             cron_schedule: cron_schedule.clone(),
             last_completion_result: last_completion_result.clone(),
             versioning_info: versioning_info.clone(),
+            inherited_build_id: event.kind.inherited_build_id().cloned(),
         }),
         _ => Err(anyhow!(
             "required successor history is not a workflow started event"
@@ -96,13 +168,10 @@ pub(crate) struct SuccessorTiming {
 }
 
 impl SuccessorTiming {
-    /// Apply the shared minimum after selection, anchored on execution rather than wall-clock start.
+    /// Apply the shared minimum between runs after selection, with the closing
+    /// run's lifetime measured as the kernel's `continue_as_new_lifetime` defines it.
     pub(crate) fn minimum_backoff(self, state: &WorkflowState) -> Option<Duration> {
-        let execution_time = deadline_after(
-            state.started_at,
-            state.workflow_start_delay.unwrap_or(Duration::ZERO),
-        );
-        continue_as_new_min_backoff(Some(self.backoff), self.now - execution_time)
+        continue_as_new_successor_backoff(state, self.now, Some(self.backoff))
     }
 }
 
@@ -116,8 +185,13 @@ pub(crate) enum SuccessorCause {
 /// Prepared reads and decisions; boxing keeps payload metadata out of every lane future's stack.
 #[derive(Clone, Debug)]
 pub(crate) enum SuccessorPlan {
+    RefusedContinueAsNew(crate::ContinueAsNewError),
     ContinueAsNew {
         links: Vec<Link>,
+        recorded_expiration: Option<OffsetDateTime>,
+        // The close carries the chain duration. Only the start distinguishes
+        // the two unlimited forms (service/history/workflow/mutable_state_impl.go:2744-2746 @ v1.32.0).
+        zero_execution_timeout: bool,
     },
     Retry {
         started: Box<SuccessorStartedEvent>,
@@ -131,6 +205,22 @@ pub(crate) enum SuccessorPlan {
     },
 }
 
+impl SuccessorPlan {
+    /// The lane combines this immutable input with its own fenced state.
+    /// A reset must use the refreshed clock even if its copied event has
+    /// an earlier expiration (service/history/workflow/mutable_state_impl.go:9081-9097 @ v1.32.0).
+    pub(crate) fn recorded_expiration(&self) -> Option<OffsetDateTime> {
+        match self {
+            Self::ContinueAsNew {
+                recorded_expiration,
+                ..
+            } => *recorded_expiration,
+            Self::Retry { started, .. } | Self::Cron { started, .. } => started.recorded_expiration,
+            Self::RefusedContinueAsNew(_) => None,
+        }
+    }
+}
+
 /// Build from authoritative close history and immutable prepared inputs.
 /// The caller reuses this start for the fenced pair and explicit size fallback.
 pub(crate) fn build_successor_start(
@@ -139,13 +229,66 @@ pub(crate) fn build_successor_start(
     successor_now: OffsetDateTime,
 ) -> Result<Option<StartRequest>> {
     let state = &transition.next_state;
-    if transition.history_events.iter().any(|e| {
-        matches!(
-            e.kind,
-            HistoryEventKind::WorkflowExecutionContinuedAsNew { .. }
-        )
-    }) {
-        let Some(SuccessorPlan::ContinueAsNew { links }) = plan else {
+    if let Some((workflow_type, task_queue)) =
+        transition
+            .history_events
+            .iter()
+            .find_map(|e| match &e.kind {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    workflow_type,
+                    task_queue,
+                    ..
+                } => Some((workflow_type, task_queue)),
+                _ => None,
+            })
+    {
+        // The event is still tentative. Its inherited defaults and the
+        // buffered-event check came from the same lane attempt. Rejecting
+        // here discards the entire transition before either run is written
+        // (service/history/api/command_attr_validator.go:402-421,451-453 @ v1.32.0).
+        if let Some(SuccessorPlan::RefusedContinueAsNew(error)) = plan {
+            // Only errors after queue normalization include the queue in
+            // their context (service/history/api/command_attr_validator.go:402-453 @ v1.32.0).
+            let contextual = |message: &str| {
+                format!(
+                    "{message}. WorkflowType={} TaskQueue=name:\"{}\" kind:TASK_QUEUE_KIND_NORMAL",
+                    workflow_type.0, task_queue.0
+                )
+            };
+            let (cause, message) = match error {
+                crate::ContinueAsNewError::Mapping(message) => (
+                    WorkflowTaskFailedCause::BadSearchAttributes,
+                    message.clone(),
+                ),
+                crate::ContinueAsNewError::WorkflowType(message) => (
+                    WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                    message.clone(),
+                ),
+                crate::ContinueAsNewError::Timing(message) => (
+                    WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                    contextual(message),
+                ),
+                crate::ContinueAsNewError::Validation(message) => (
+                    WorkflowTaskFailedCause::BadSearchAttributes,
+                    contextual(&format!(
+                        "invalid SearchAttributes on ContinueAsNewWorkflowExecutionCommand: {message}"
+                    )),
+                ),
+            };
+            return Err(
+                crate::KernelRejected(tokeira_kernel::Reject::InvalidCommandAttributes {
+                    cause,
+                    message: Some(message),
+                })
+                .into(),
+            );
+        }
+        let Some(SuccessorPlan::ContinueAsNew {
+            links,
+            zero_execution_timeout,
+            ..
+        }) = plan
+        else {
             return Err(anyhow!(
                 "continue-as-new close is missing its matching runtime plan"
             ));
@@ -155,6 +298,7 @@ pub(crate) fn build_successor_start(
             &transition.history_events,
             successor_now,
             links.clone(),
+            *zero_execution_timeout,
         ));
     }
     let close = transition
@@ -213,8 +357,8 @@ pub(crate) fn build_successor_start(
                 .ok_or_else(|| anyhow!("retry successor has no retry policy"))?;
             // handleRetry supplies no result, while run-timeout retry carries the
             // started result (service/history/api/respondworkflowtaskcompleted/
-            // workflow_task_completed_handler.go:1354-1364 and
-            // service/history/timer_queue_active_task_executor.go:743-754 @ v1.31.0).
+            // workflow_task_completed_handler.go:1466-1476 and
+            // service/history/timer_queue_active_task_executor.go:750-761 @ v1.32.0).
             let last_result = (*cause == SuccessorCause::RunTimeout)
                 .then(|| started.last_completion_result.clone())
                 .flatten();
@@ -235,7 +379,7 @@ pub(crate) fn build_successor_start(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("cron successor has no original schedule"))?;
             // A successful empty result is still this run's result. Only failure/
-            // timeout inherits the started result (handleCron @ v1.31.0).
+            // timeout inherits the started result (handleCron @ v1.32.0).
             let last_result = if failure.is_some() {
                 started.last_completion_result.clone()
             } else {
@@ -243,7 +387,7 @@ pub(crate) fn build_successor_start(
             };
             build_cron_successor_start(state, schedule, started, id, *timing, failure, last_result)
         }
-        SuccessorPlan::ContinueAsNew { .. } => {
+        SuccessorPlan::ContinueAsNew { .. } | SuccessorPlan::RefusedContinueAsNew(_) => {
             return Err(anyhow!(
                 "successor close has a mismatched continue-as-new plan"
             ));
@@ -251,7 +395,7 @@ pub(crate) fn build_successor_start(
     };
     // Delay evaluation and successor creation have separate clocks in
     // handleRetry/handleCron (service/history/api/respondworkflowtaskcompleted/
-    // workflow_task_completed_handler.go @ v1.31.0). Preserve that separation:
+    // workflow_task_completed_handler.go @ v1.32.0). Preserve that separation:
     // reusing the close timestamp would regress our timestamp-derived TaskIds
     // when the new run's event ids restart at one. The lane freezes this clock
     // before its OCC loop, so retries and size fallback retain the same start.
@@ -265,6 +409,7 @@ fn build_continue_as_new_start(
     history_events: &[HistoryEvent],
     now: OffsetDateTime,
     links: Vec<Link>,
+    zero_execution_timeout: bool,
 ) -> Option<StartRequest> {
     let successor_event = history_events.iter().find_map(|event| match &event.kind {
         HistoryEventKind::WorkflowExecutionContinuedAsNew {
@@ -284,6 +429,7 @@ fn build_continue_as_new_start(
             initiator,
             last_completion_result,
             successor_versioning_info,
+            inherit_build_id,
             ..
         } => Some((
             *new_run_id,
@@ -302,6 +448,7 @@ fn build_continue_as_new_start(
             *initiator,
             last_completion_result.clone(),
             successor_versioning_info.clone(),
+            *inherit_build_id,
         )),
         _ => None,
     });
@@ -321,7 +468,8 @@ fn build_continue_as_new_start(
         header,
         initiator,
         successor_last_completion_result,
-        successor_versioning_info,
+        mut successor_versioning_info,
+        inherit_build_id,
     )) = successor_event
     {
         // Carry the chain's origin forward: the
@@ -329,11 +477,10 @@ fn build_continue_as_new_start(
         // start time so execution-level timeouts and
         // lineage queries span the whole
         // continue-as-new chain, not just this hop.
-        // `unwrap_or(self)` seeds these on the first
+        // `unwrap_or(self)` seeds the time on the first
         // run, which has no predecessor to inherit
         // from.
-        let first_execution_run_id =
-            Some(new_state.first_execution_run_id.unwrap_or(new_state.run_id));
+        let first_execution_run_id = Some(new_state.first_run());
         let first_run_started_at = Some(
             new_state
                 .first_run_started_at
@@ -352,6 +499,14 @@ fn build_continue_as_new_start(
         } else {
             (None, None)
         };
+        // Read the committed completion, including its new worker stamp.
+        // Preparing this from the pre-completion image loses the first opt-in.
+        let legacy = LegacyInheritance::command(new_state, inherit_build_id);
+        if legacy.stamp.is_some() {
+            successor_versioning_info
+                .get_or_insert_default()
+                .most_recent_worker_version_stamp = legacy.stamp;
+        }
         let start_request = StartRequest {
             run_key: successor_run_key,
             advice_policy: crate::runtime::continue_as_new_advice_policy(),
@@ -366,20 +521,43 @@ fn build_continue_as_new_start(
                 task_queue
             },
             deployment: new_state.deployment.clone(),
-            build_id: new_state.build_id.clone(),
+            build_id: legacy.build.or_else(|| {
+                new_state
+                    .build_id
+                    .clone()
+                    .filter(|_| new_state.deployment.is_some())
+            }),
             // Runtime already resolved whether an
             // override is compatible with the
             // successor queue and committed it in
             // `successor_versioning_info`.
             versioning_override: None,
-            workflow_start_delay: backoff_start_interval,
+            // The close event keeps the requested delay; only the successor's
+            // first workflow task is held to the minimum interval between runs,
+            // measured from the closing run's execution time, or from its start
+            // while that is still ahead
+            // (service/history/workflow/mutable_state_impl.go:2786,2868-2894 @ v1.32.0).
+            // Cron and retry successors carry a delay already selected for them.
+            workflow_start_delay: if initiator == tokeira_kernel::ContinueAsNewInitiator::Workflow {
+                continue_as_new_successor_backoff(
+                    new_state,
+                    new_state.closed_at.unwrap_or(new_state.started_at),
+                    backoff_start_interval,
+                )
+            } else {
+                backoff_start_interval
+            },
             // Temporal carries completion callbacks
             // and priority into continue-as-new start
             // requests so run-chain completion and
             // scheduling intent survive the hop
-            // (`service/history/workflow/mutable_state_impl.go:2480,2573 @ v1.31.0`).
+            // (`service/history/workflow/mutable_state_impl.go:2655,2757 @ v1.32.0`).
             completion_callbacks: new_state.completion_callbacks.clone(),
-            user_metadata: new_state.user_metadata.clone(),
+            // The summary and details describe the start that set them, so no
+            // later run gets them
+            // (addWorkflowExecutionStartedEventForContinueAsNew in
+            // service/history/workflow/mutable_state_impl.go @ v1.32.0).
+            user_metadata: None,
             links,
             on_conflict_options: None,
             priority: new_state.priority.clone(),
@@ -387,7 +565,8 @@ fn build_continue_as_new_start(
             header,
             memo,
             search_attributes,
-            workflow_execution_timeout,
+            workflow_execution_timeout: workflow_execution_timeout
+                .or(zero_execution_timeout.then_some(Duration::ZERO)),
             workflow_run_timeout,
             workflow_task_timeout,
             retry_policy,
@@ -417,11 +596,10 @@ fn build_continue_as_new_start(
             parent_initiated_event_id: new_state.parent_initiated_event_id,
             root_workflow_id,
             root_run_id,
-            original_execution_run_id: Some(
-                new_state
-                    .original_execution_run_id
-                    .unwrap_or(new_state.run_id),
-            ),
+            // The new run is its own original run: the kernel gives a start
+            // without one the run's own ID. Only a reset keeps another's
+            // (service/history/workflow/mutable_state_impl.go:2929-2936 @ v1.32.0).
+            original_execution_run_id: None,
             continued_failure: new_state.close_failure.clone(),
             // Cron carries the last SUCCESSFUL result
             // forward even across a failed run; the

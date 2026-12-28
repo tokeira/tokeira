@@ -1,0 +1,5 @@
+kind: fixed
+body: After a restart, a refused reply to a speculative workflow task from before it answers NOT_FOUND and records nothing, instead of failing the task in history.
+time: 2026-12-24T11:46:00+00:00
+custom:
+    Slice: e11ba5da-16fb-404a-9fd6-2aebff3e806c

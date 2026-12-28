@@ -152,12 +152,25 @@ where
         reference: &ComponentRef,
         mut f: impl FnMut(&mut C, &mut dyn MutableContext) -> Result<R, ChasmError>,
     ) -> Result<(R, UpdateOutcome), ChasmError> {
+        self.update_if(reference, |component, ctx| f(component, ctx).map(Some))
+            .await
+            .map(|result| result.expect("unconditional update always proposes a commit"))
+    }
+
+    /// As [`Self::update`], but a closure returning None discards all staged
+    /// changes. An idempotent replay can then succeed on a closed snapshot
+    /// without advancing its transition clock or attempting a forbidden write.
+    pub async fn update_if<R>(
+        &self,
+        reference: &ComponentRef,
+        mut f: impl FnMut(&mut C, &mut dyn MutableContext) -> Result<Option<R>, ChasmError>,
+    ) -> Result<Option<(R, UpdateOutcome)>, ChasmError> {
         let attempts = self.engine.config().max_commit_retries.max(1);
         for _ in 0..attempts {
             let snapshot = self.engine.read_component(&reference.execution_key).await?;
             let data_bytes = snapshot.data.ok_or(ChasmError::ExecutionNotFound)?;
             let data = C::Data::decode(data_bytes.as_slice())
-                .map_err(|e| ChasmError::Validation(format!("decode component data: {e}")))?;
+                .map_err(|e| super::engine::damaged_component(&e))?;
             let mut component = C::from_data(data);
 
             let mut ctx = TransitionContext::new(
@@ -165,7 +178,9 @@ where
                 snapshot.execution_vt,
                 self.engine.now(),
             );
-            let returned = f(&mut component, &mut ctx)?;
+            let Some(returned) = f(&mut component, &mut ctx)? else {
+                return Ok(None);
+            };
 
             // Compute derived outputs before consuming the component for its data.
             let lifecycle = component.lifecycle_state(&ctx);
@@ -185,7 +200,7 @@ where
                 visibility,
             };
             match self.engine.update_component(request).await? {
-                CommitOutcome::Applied(outcome) => return Ok((returned, outcome)),
+                CommitOutcome::Applied(outcome) => return Ok(Some((returned, outcome))),
                 CommitOutcome::Conflict => continue,
             }
         }
@@ -245,7 +260,7 @@ where
         let snapshot = self.engine.read_component(&reference.execution_key).await?;
         let data_bytes = snapshot.data.ok_or(ChasmError::ExecutionNotFound)?;
         let data = C::Data::decode(data_bytes.as_slice())
-            .map_err(|e| ChasmError::Validation(format!("decode component data: {e}")))?;
+            .map_err(|e| super::engine::damaged_component(&e))?;
         let component = C::from_data(data);
         let ctx = TransitionContext::new(
             reference.execution_key.clone(),
@@ -263,14 +278,14 @@ mod tests {
     use tokeira_chasm::{
         BusinessIdPolicy, ChasmError, Component, Context, ContextMetadata, ExecutionKey,
         FieldRegistry, Lifecycle, LifecycleState, MutableContext, Registry, RootComponent,
-        SearchAttributeProvider, SearchAttributes, TaskKind, TerminateReason,
+        SearchAttributeProvider, SearchAttributes, Staleness, TaskKind, TerminateReason,
         VisibilityContributor, VisibilitySnapshot,
     };
     use tokeira_storage::InMemoryChasmNodeStore;
 
     use super::TypedEngine;
     use crate::chasm::{
-        Engine, PollOutcome, PollRequest,
+        Engine, PollRequest,
         engine::{
             ChasmEngine, ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink,
         },
@@ -364,6 +379,7 @@ mod tests {
                 execution_type: Some(Counter::FQN.to_owned()),
                 task_queue: None,
                 start_time_unix_nanos: None,
+                execution_time_unix_nanos: None,
                 close_time_unix_nanos: None,
                 search_attributes: Default::default(),
                 memo: Default::default(),
@@ -440,8 +456,6 @@ mod tests {
             visibility.clone(),
         )
         .with_config(ChasmEngineConfig {
-            long_poll_timeout: std::time::Duration::from_millis(40),
-            long_poll_buffer: std::time::Duration::from_millis(0),
             max_commit_retries: 8,
         });
         Fixture {
@@ -810,8 +824,8 @@ mod tests {
         assert!(matches!(err, ChasmError::ExecutionClosed));
     }
 
-    #[tokio::test]
-    async fn poll_advances_then_empties() {
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_waits_until_the_execution_advances() {
         let fx = fixture();
         let typed = TypedEngine::<Counter>::new(fx.engine.clone());
         let reference = typed
@@ -842,22 +856,18 @@ mod tests {
             })
             .await
             .unwrap();
-        let current_vt = match outcome {
-            PollOutcome::Advanced(read) => read.execution_vt,
-            PollOutcome::Empty => panic!("expected advance"),
-        };
+        assert_eq!(
+            outcome.execution_vt.staleness_check(&start_vt),
+            Staleness::Advanced
+        );
 
-        // Polling since the *current* VT with no further commits returns empty on
-        // the (short, test-configured) deadline.
-        let outcome = fx
-            .engine
-            .poll_component(PollRequest {
-                key: key(),
-                since: current_vt,
-            })
-            .await
-            .unwrap();
-        assert_eq!(outcome, PollOutcome::Empty);
+        // Without a further commit only the caller ends the wait.
+        let waiting = fx.engine.poll_component(PollRequest {
+            key: key(),
+            since: outcome.execution_vt,
+        });
+        let an_hour = std::time::Duration::from_secs(3600);
+        assert!(tokio::time::timeout(an_hour, waiting).await.is_err());
     }
 
     #[tokio::test]
@@ -893,6 +903,31 @@ mod tests {
         fx.engine.delete_execution(&key()).await.unwrap();
         let err = fx.engine.read_component(&key()).await.unwrap_err();
         assert!(matches!(err, ChasmError::ExecutionNotFound));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_poll_learns_at_once_that_its_execution_was_deleted() {
+        let fx = fixture();
+        let since = TypedEngine::<Counter>::new(fx.engine.clone())
+            .start(
+                key(),
+                CounterData::default(),
+                None,
+                BusinessIdPolicy::default(),
+            )
+            .await
+            .unwrap()
+            .reference
+            .execution_versioned_transition;
+        let poll = || fx.engine.poll_component(PollRequest { key: key(), since });
+        // The poll waits before the delete begins.
+        let target = key();
+        let began = tokio::time::Instant::now();
+        let (waiting, deleted) = tokio::join!(poll(), fx.engine.delete_execution(&target));
+        deleted.unwrap();
+        assert!(matches!(waiting, Err(ChasmError::ExecutionNotFound)));
+        assert!(matches!(poll().await, Err(ChasmError::ExecutionNotFound)));
+        assert_eq!(began.elapsed(), std::time::Duration::ZERO);
     }
 
     #[tokio::test]

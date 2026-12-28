@@ -25,8 +25,8 @@ pub(crate) fn matching_pause_rule<'a>(
             Ok(matches) => matches,
             Err(error) => {
                 // Temporal treats one malformed rule as a non-match and continues evaluating the
-                // namespace set (`ActivityMatchWorkflowRules`, mutable_state_impl.go:9232-9277
-                // @ v1.31.0). A bad operator policy must not fail an activity transition.
+                // namespace set (`ActivityMatchWorkflowRules`, mutable_state_impl.go:9913-9958
+                // @ v1.32.0). A bad operator policy must not fail an activity transition.
                 tracing::warn!(
                     rule_id = rule.id,
                     ?error,
@@ -419,17 +419,20 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
             last_failure: None,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             heartbeat_details: None,
             cancel_requested: false,
             pause_info: None,
             stamp: 0,
             priority: None,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             last_heartbeat_at: None,

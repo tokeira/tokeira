@@ -4,6 +4,329 @@
 #[allow(non_camel_case_types)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 #[repr(i32)]
+pub enum TakeResult {
+    TAKE_RESULT_UNSPECIFIED = 0i32,
+    /// The shard is recovered and active on the node.
+    TAKE_RESULT_SERVES = 1i32,
+    /// The node tried and couldn't. It holds the shard no longer.
+    TAKE_RESULT_FAILED = 2i32,
+    /// The node didn't try, or was told to stop trying: another node holds the
+    /// lease, the node is draining, or the controller took the shard back. The
+    /// node did nothing wrong, and it holds the shard no longer.
+    TAKE_RESULT_REFUSED = 3i32,
+}
+impl TakeResult {
+    ///Idiomatic alias for [`Self::TAKE_RESULT_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::TAKE_RESULT_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::TAKE_RESULT_SERVES`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Serves: Self = Self::TAKE_RESULT_SERVES;
+    ///Idiomatic alias for [`Self::TAKE_RESULT_FAILED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Failed: Self = Self::TAKE_RESULT_FAILED;
+    ///Idiomatic alias for [`Self::TAKE_RESULT_REFUSED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Refused: Self = Self::TAKE_RESULT_REFUSED;
+}
+impl ::core::default::Default for TakeResult {
+    fn default() -> Self {
+        Self::TAKE_RESULT_UNSPECIFIED
+    }
+}
+impl ::serde::Serialize for TakeResult {
+    fn serialize<S: ::serde::Serializer>(
+        &self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        s.serialize_str(::buffa::Enumeration::proto_name(self))
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for TakeResult {
+    fn deserialize<D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        struct _V;
+        impl ::serde::de::Visitor<'_> for _V {
+            type Value = TakeResult;
+            fn expecting(
+                &self,
+                f: &mut ::core::fmt::Formatter<'_>,
+            ) -> ::core::fmt::Result {
+                f.write_str(
+                    concat!("a string, integer, or null for ", stringify!(TakeResult)),
+                )
+            }
+            fn visit_str<E: ::serde::de::Error>(
+                self,
+                v: &str,
+            ) -> ::core::result::Result<TakeResult, E> {
+                <TakeResult as ::buffa::Enumeration>::from_proto_name(v)
+                    .ok_or_else(|| { ::serde::de::Error::unknown_variant(v, &[]) })
+            }
+            fn visit_i64<E: ::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> ::core::result::Result<TakeResult, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <TakeResult as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_u64<E: ::serde::de::Error>(
+                self,
+                v: u64,
+            ) -> ::core::result::Result<TakeResult, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <TakeResult as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_unit<E: ::serde::de::Error>(
+                self,
+            ) -> ::core::result::Result<TakeResult, E> {
+                ::core::result::Result::Ok(::core::default::Default::default())
+            }
+        }
+        d.deserialize_any(_V)
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for TakeResult {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+impl ::buffa::Enumeration for TakeResult {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::TAKE_RESULT_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::TAKE_RESULT_SERVES),
+            2i32 => ::core::option::Option::Some(Self::TAKE_RESULT_FAILED),
+            3i32 => ::core::option::Option::Some(Self::TAKE_RESULT_REFUSED),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::TAKE_RESULT_UNSPECIFIED => "TAKE_RESULT_UNSPECIFIED",
+            Self::TAKE_RESULT_SERVES => "TAKE_RESULT_SERVES",
+            Self::TAKE_RESULT_FAILED => "TAKE_RESULT_FAILED",
+            Self::TAKE_RESULT_REFUSED => "TAKE_RESULT_REFUSED",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "TAKE_RESULT_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::TAKE_RESULT_UNSPECIFIED)
+            }
+            "TAKE_RESULT_SERVES" => {
+                ::core::option::Option::Some(Self::TAKE_RESULT_SERVES)
+            }
+            "TAKE_RESULT_FAILED" => {
+                ::core::option::Option::Some(Self::TAKE_RESULT_FAILED)
+            }
+            "TAKE_RESULT_REFUSED" => {
+                ::core::option::Option::Some(Self::TAKE_RESULT_REFUSED)
+            }
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::TAKE_RESULT_UNSPECIFIED,
+            Self::TAKE_RESULT_SERVES,
+            Self::TAKE_RESULT_FAILED,
+            Self::TAKE_RESULT_REFUSED,
+        ]
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
+pub enum LastTake {
+    /// The node doesn't report its takes, as nodes before these fields don't.
+    LAST_TAKE_UNSPECIFIED = 0i32,
+    /// No take has ended on this node yet, apart from refused ones.
+    LAST_TAKE_NONE = 1i32,
+    LAST_TAKE_SERVED = 2i32,
+    LAST_TAKE_FAILED = 3i32,
+}
+impl LastTake {
+    ///Idiomatic alias for [`Self::LAST_TAKE_UNSPECIFIED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Unspecified: Self = Self::LAST_TAKE_UNSPECIFIED;
+    ///Idiomatic alias for [`Self::LAST_TAKE_NONE`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const None: Self = Self::LAST_TAKE_NONE;
+    ///Idiomatic alias for [`Self::LAST_TAKE_SERVED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Served: Self = Self::LAST_TAKE_SERVED;
+    ///Idiomatic alias for [`Self::LAST_TAKE_FAILED`]; `Debug` prints the variant name.
+    #[allow(non_upper_case_globals)]
+    pub const Failed: Self = Self::LAST_TAKE_FAILED;
+}
+impl ::core::default::Default for LastTake {
+    fn default() -> Self {
+        Self::LAST_TAKE_UNSPECIFIED
+    }
+}
+impl ::serde::Serialize for LastTake {
+    fn serialize<S: ::serde::Serializer>(
+        &self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        s.serialize_str(::buffa::Enumeration::proto_name(self))
+    }
+}
+impl<'de> ::serde::Deserialize<'de> for LastTake {
+    fn deserialize<D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        struct _V;
+        impl ::serde::de::Visitor<'_> for _V {
+            type Value = LastTake;
+            fn expecting(
+                &self,
+                f: &mut ::core::fmt::Formatter<'_>,
+            ) -> ::core::fmt::Result {
+                f.write_str(
+                    concat!("a string, integer, or null for ", stringify!(LastTake)),
+                )
+            }
+            fn visit_str<E: ::serde::de::Error>(
+                self,
+                v: &str,
+            ) -> ::core::result::Result<LastTake, E> {
+                <LastTake as ::buffa::Enumeration>::from_proto_name(v)
+                    .ok_or_else(|| { ::serde::de::Error::unknown_variant(v, &[]) })
+            }
+            fn visit_i64<E: ::serde::de::Error>(
+                self,
+                v: i64,
+            ) -> ::core::result::Result<LastTake, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <LastTake as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_u64<E: ::serde::de::Error>(
+                self,
+                v: u64,
+            ) -> ::core::result::Result<LastTake, E> {
+                let v32 = i32::try_from(v)
+                    .map_err(|_| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("enum value {v} out of i32 range"),
+                        )
+                    })?;
+                <LastTake as ::buffa::Enumeration>::from_i32(v32)
+                    .ok_or_else(|| {
+                        ::serde::de::Error::custom(
+                            ::buffa::alloc::format!("unknown enum value {v32}"),
+                        )
+                    })
+            }
+            fn visit_unit<E: ::serde::de::Error>(
+                self,
+            ) -> ::core::result::Result<LastTake, E> {
+                ::core::result::Result::Ok(::core::default::Default::default())
+            }
+        }
+        d.deserialize_any(_V)
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for LastTake {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+impl ::buffa::Enumeration for LastTake {
+    fn from_i32(value: i32) -> ::core::option::Option<Self> {
+        match value {
+            0i32 => ::core::option::Option::Some(Self::LAST_TAKE_UNSPECIFIED),
+            1i32 => ::core::option::Option::Some(Self::LAST_TAKE_NONE),
+            2i32 => ::core::option::Option::Some(Self::LAST_TAKE_SERVED),
+            3i32 => ::core::option::Option::Some(Self::LAST_TAKE_FAILED),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn to_i32(&self) -> i32 {
+        *self as i32
+    }
+    fn proto_name(&self) -> &'static str {
+        match self {
+            Self::LAST_TAKE_UNSPECIFIED => "LAST_TAKE_UNSPECIFIED",
+            Self::LAST_TAKE_NONE => "LAST_TAKE_NONE",
+            Self::LAST_TAKE_SERVED => "LAST_TAKE_SERVED",
+            Self::LAST_TAKE_FAILED => "LAST_TAKE_FAILED",
+        }
+    }
+    fn from_proto_name(name: &str) -> ::core::option::Option<Self> {
+        match name {
+            "LAST_TAKE_UNSPECIFIED" => {
+                ::core::option::Option::Some(Self::LAST_TAKE_UNSPECIFIED)
+            }
+            "LAST_TAKE_NONE" => ::core::option::Option::Some(Self::LAST_TAKE_NONE),
+            "LAST_TAKE_SERVED" => ::core::option::Option::Some(Self::LAST_TAKE_SERVED),
+            "LAST_TAKE_FAILED" => ::core::option::Option::Some(Self::LAST_TAKE_FAILED),
+            _ => ::core::option::Option::None,
+        }
+    }
+    fn values() -> &'static [Self] {
+        &[
+            Self::LAST_TAKE_UNSPECIFIED,
+            Self::LAST_TAKE_NONE,
+            Self::LAST_TAKE_SERVED,
+            Self::LAST_TAKE_FAILED,
+        ]
+    }
+}
+#[allow(non_camel_case_types)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[repr(i32)]
 pub enum NodeDrainState {
     NODE_DRAIN_STATE_UNSPECIFIED = 0i32,
     NODE_DRAIN_STATE_ACTIVE = 1i32,
@@ -502,6 +825,30 @@ pub struct RuntimeRegistration {
         skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
     )]
     pub build_id: ::buffa::alloc::string::String,
+    /// The generation of stored data that this node reads and writes. For the
+    /// controller, which must tell the nodes of a new release from those of the
+    /// one before. A node of 0.9.x sends none, which reads as 0.
+    ///
+    /// Field 7: `data_version`
+    #[serde(
+        rename = "dataVersion",
+        alias = "data_version",
+        with = "::buffa::json_helpers::uint32",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
+    )]
+    pub data_version: u32,
+    /// The number of this stream since the node started, from 1. A node opens a
+    /// new stream whenever it loses one, perhaps to another controller. For the
+    /// controllers, which must tell what a node said on an earlier stream from
+    /// what it says now. 0 when the node sends none.
+    ///
+    /// Field 8: `stream`
+    #[serde(
+        rename = "stream",
+        with = "::buffa::json_helpers::uint64",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u64"
+    )]
+    pub stream: u64,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -515,6 +862,8 @@ impl ::core::fmt::Debug for RuntimeRegistration {
             .field("zone", &self.zone)
             .field("version", &self.version)
             .field("build_id", &self.build_id)
+            .field("data_version", &self.data_version)
+            .field("stream", &self.stream)
             .finish()
     }
 }
@@ -563,6 +912,12 @@ impl ::buffa::Message for RuntimeRegistration {
         if !self.build_id.is_empty() {
             size += 1u64 + ::buffa::types::string_encoded_len(&self.build_id) as u64;
         }
+        if self.data_version != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.data_version) as u64;
+        }
+        if self.stream != 0u64 {
+            size += 1u64 + ::buffa::types::uint64_encoded_len(self.stream) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -590,6 +945,12 @@ impl ::buffa::Message for RuntimeRegistration {
         }
         if !self.build_id.is_empty() {
             ::buffa::types::put_string_field(6u32, &self.build_id, buf);
+        }
+        if self.data_version != 0u32 {
+            ::buffa::types::put_uint32_field(7u32, self.data_version, buf);
+        }
+        if self.stream != 0u64 {
+            ::buffa::types::put_uint64_field(8u32, self.stream, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -646,6 +1007,20 @@ impl ::buffa::Message for RuntimeRegistration {
                 )?;
                 ::buffa::types::merge_string(&mut self.build_id, buf)?;
             }
+            7u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.data_version = ::buffa::types::decode_uint32(buf)?;
+            }
+            8u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.stream = ::buffa::types::decode_uint64(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -660,6 +1035,8 @@ impl ::buffa::Message for RuntimeRegistration {
         self.zone.clear();
         self.version.clear();
         self.build_id.clear();
+        self.data_version = 0u32;
+        self.stream = 0u64;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -768,6 +1145,56 @@ pub struct RuntimeHeartbeat {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub lane_pressures: ::buffa::alloc::vec::Vec<LanePressure>,
+    /// The shards this node answers for: recovered and active. `owned_bundles`
+    /// also lists a shard from the moment its lease is taken, before its recovery
+    /// has finished. For the controller, which must tell a shard that serves from
+    /// one that is still silent.
+    ///
+    /// Field 10: `serving_bundles`
+    #[serde(
+        rename = "servingBundles",
+        alias = "serving_bundles",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub serving_bundles: ::buffa::alloc::vec::Vec<u32>,
+    /// The shards whose take on this node hasn't ended, those still waiting to
+    /// begin included. Each of them still owes an outcome. For the controller,
+    /// which must not offer such a shard elsewhere.
+    ///
+    /// Field 11: `taking_bundles`
+    #[serde(
+        rename = "takingBundles",
+        alias = "taking_bundles",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub taking_bundles: ::buffa::alloc::vec::Vec<u32>,
+    /// How each take ended that has ended since the last heartbeat. For the
+    /// controller, as the answer to its offers. A heartbeat can be lost with its
+    /// connection, so a controller that needs the state rather than the event
+    /// reads `serving_bundles` and `last_take`, which every heartbeat repeats.
+    ///
+    /// Field 12: `take_outcomes`
+    #[serde(
+        rename = "takeOutcomes",
+        alias = "take_outcomes",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_vec",
+        deserialize_with = "::buffa::json_helpers::null_as_default"
+    )]
+    pub take_outcomes: ::buffa::alloc::vec::Vec<TakeOutcome>,
+    /// How this node's latest take ended, repeated in every heartbeat. A refused
+    /// take doesn't change it. For the controller, which must tell a node that
+    /// can take shards from one whose takes fail.
+    ///
+    /// Field 13: `last_take`
+    #[serde(
+        rename = "lastTake",
+        alias = "last_take",
+        with = "::buffa::json_helpers::proto_enum",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_default_enum_value"
+    )]
+    pub last_take: ::buffa::EnumValue<LastTake>,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -784,6 +1211,10 @@ impl ::core::fmt::Debug for RuntimeHeartbeat {
             .field("connection_rate_headroom", &self.connection_rate_headroom)
             .field("drain_state", &self.drain_state)
             .field("lane_pressures", &self.lane_pressures)
+            .field("serving_bundles", &self.serving_bundles)
+            .field("taking_bundles", &self.taking_bundles)
+            .field("take_outcomes", &self.take_outcomes)
+            .field("last_take", &self.last_take)
             .finish()
     }
 }
@@ -864,6 +1295,36 @@ impl ::buffa::Message for RuntimeHeartbeat {
                 += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
                     + inner_size as u64;
         }
+        if !self.serving_bundles.is_empty() {
+            let payload: u64 = self
+                .serving_bundles
+                .iter()
+                .map(|&v| ::buffa::types::uint32_encoded_len(v) as u64)
+                .sum::<u64>();
+            size += 1u64 + ::buffa::encoding::varint_len(payload) as u64 + payload;
+        }
+        if !self.taking_bundles.is_empty() {
+            let payload: u64 = self
+                .taking_bundles
+                .iter()
+                .map(|&v| ::buffa::types::uint32_encoded_len(v) as u64)
+                .sum::<u64>();
+            size += 1u64 + ::buffa::encoding::varint_len(payload) as u64 + payload;
+        }
+        for v in &self.take_outcomes {
+            let __slot = __cache.reserve();
+            let inner_size = v.compute_size(__cache);
+            __cache.set(__slot, inner_size);
+            size
+                += 1u64 + ::buffa::encoding::varint_len(inner_size as u64) as u64
+                    + inner_size as u64;
+        }
+        {
+            let val = self.last_take.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -916,6 +1377,42 @@ impl ::buffa::Message for RuntimeHeartbeat {
                 buf,
             );
             v.write_to(__cache, buf);
+        }
+        if !self.serving_bundles.is_empty() {
+            let payload: u64 = self
+                .serving_bundles
+                .iter()
+                .map(|&v| ::buffa::types::uint32_encoded_len(v) as u64)
+                .sum::<u64>();
+            ::buffa::types::put_len_delimited_header(10u32, payload, buf);
+            for &v in &self.serving_bundles {
+                ::buffa::types::encode_uint32(v, buf);
+            }
+        }
+        if !self.taking_bundles.is_empty() {
+            let payload: u64 = self
+                .taking_bundles
+                .iter()
+                .map(|&v| ::buffa::types::uint32_encoded_len(v) as u64)
+                .sum::<u64>();
+            ::buffa::types::put_len_delimited_header(11u32, payload, buf);
+            for &v in &self.taking_bundles {
+                ::buffa::types::encode_uint32(v, buf);
+            }
+        }
+        for v in &self.take_outcomes {
+            ::buffa::types::put_len_delimited_header(
+                12u32,
+                u64::from(__cache.consume_next()),
+                buf,
+            );
+            v.write_to(__cache, buf);
+        }
+        {
+            let val = self.last_take.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(13u32, val, buf);
+            }
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -1033,6 +1530,107 @@ impl ::buffa::Message for RuntimeHeartbeat {
                 ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
                 self.lane_pressures.push(elem);
             }
+            10u32 => {
+                if tag.wire_type() == ::buffa::encoding::WireType::LengthDelimited {
+                    let len = ::buffa::encoding::decode_varint(buf)?;
+                    let len = usize::try_from(len)
+                        .map_err(|_| ::buffa::DecodeError::MessageTooLarge)?;
+                    if buf.remaining() < len {
+                        return ::core::result::Result::Err(
+                            ::buffa::DecodeError::UnexpectedEof,
+                        );
+                    }
+                    if buf.chunk().len() >= len {
+                        ::buffa::types::extend_packed_uint32(
+                            &buf.chunk()[..len],
+                            &mut self.serving_bundles,
+                            len,
+                        )?;
+                        buf.advance(len);
+                    } else {
+                        self.serving_bundles.reserve(len);
+                        let mut limited = buf.take(len);
+                        while limited.has_remaining() {
+                            self.serving_bundles
+                                .push(::buffa::types::decode_uint32_packed(&mut limited)?);
+                        }
+                        let leftover = limited.remaining();
+                        if leftover > 0 {
+                            limited.advance(leftover);
+                        }
+                    }
+                } else if tag.wire_type() == ::buffa::encoding::WireType::Varint {
+                    self.serving_bundles.push(::buffa::types::decode_uint32(buf)?);
+                } else {
+                    return ::core::result::Result::Err(
+                        ::buffa::encoding::wire_type_mismatch(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        ),
+                    );
+                }
+            }
+            11u32 => {
+                if tag.wire_type() == ::buffa::encoding::WireType::LengthDelimited {
+                    let len = ::buffa::encoding::decode_varint(buf)?;
+                    let len = usize::try_from(len)
+                        .map_err(|_| ::buffa::DecodeError::MessageTooLarge)?;
+                    if buf.remaining() < len {
+                        return ::core::result::Result::Err(
+                            ::buffa::DecodeError::UnexpectedEof,
+                        );
+                    }
+                    if buf.chunk().len() >= len {
+                        ::buffa::types::extend_packed_uint32(
+                            &buf.chunk()[..len],
+                            &mut self.taking_bundles,
+                            len,
+                        )?;
+                        buf.advance(len);
+                    } else {
+                        self.taking_bundles.reserve(len);
+                        let mut limited = buf.take(len);
+                        while limited.has_remaining() {
+                            self.taking_bundles
+                                .push(::buffa::types::decode_uint32_packed(&mut limited)?);
+                        }
+                        let leftover = limited.remaining();
+                        if leftover > 0 {
+                            limited.advance(leftover);
+                        }
+                    }
+                } else if tag.wire_type() == ::buffa::encoding::WireType::Varint {
+                    self.taking_bundles.push(::buffa::types::decode_uint32(buf)?);
+                } else {
+                    return ::core::result::Result::Err(
+                        ::buffa::encoding::wire_type_mismatch(
+                            tag,
+                            ::buffa::encoding::WireType::LengthDelimited,
+                        ),
+                    );
+                }
+            }
+            12u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                let mut elem = ::core::default::Default::default();
+                ctx.register_element_memory(
+                    ::buffa::__private::element_footprint(&elem),
+                )?;
+                ::buffa::Message::merge_length_delimited(&mut elem, buf, ctx)?;
+                self.take_outcomes.push(elem);
+            }
+            13u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.last_take = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -1050,6 +1648,10 @@ impl ::buffa::Message for RuntimeHeartbeat {
         self.connection_rate_headroom = 0f32;
         self.drain_state = ::buffa::EnumValue::from(0);
         self.lane_pressures.clear();
+        self.serving_bundles.clear();
+        self.taking_bundles.clear();
+        self.take_outcomes.clear();
+        self.last_take = ::buffa::EnumValue::from(0);
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -1080,6 +1682,188 @@ pub const __RUNTIME_HEARTBEAT_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = :
     type_url: "type.googleapis.com/tokeira.internal.controller.v1.RuntimeHeartbeat",
     to_json: ::buffa::type_registry::any_to_json::<RuntimeHeartbeat>,
     from_json: ::buffa::type_registry::any_from_json::<RuntimeHeartbeat>,
+    is_wkt: false,
+};
+/// How a node's take of one shard ended.
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct TakeOutcome {
+    /// Field 1: `bundle_id`
+    #[serde(
+        rename = "bundleId",
+        alias = "bundle_id",
+        with = "::buffa::json_helpers::uint32",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
+    )]
+    pub bundle_id: u32,
+    /// Field 2: `result`
+    #[serde(
+        rename = "result",
+        with = "::buffa::json_helpers::proto_enum",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_default_enum_value"
+    )]
+    pub result: ::buffa::EnumValue<TakeResult>,
+    /// What went wrong, at most 1,024 bytes. Empty unless `result` is FAILED.
+    ///
+    /// Field 3: `error`
+    #[serde(
+        rename = "error",
+        with = "::buffa::json_helpers::proto_string",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_empty_str"
+    )]
+    pub error: ::buffa::alloc::string::String,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for TakeOutcome {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("TakeOutcome")
+            .field("bundle_id", &self.bundle_id)
+            .field("result", &self.result)
+            .field("error", &self.error)
+            .finish()
+    }
+}
+impl TakeOutcome {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/tokeira.internal.controller.v1.TakeOutcome";
+}
+::buffa::impl_default_instance!(TakeOutcome);
+impl ::buffa::MessageName for TakeOutcome {
+    const PACKAGE: &'static str = "tokeira.internal.controller.v1";
+    const NAME: &'static str = "TakeOutcome";
+    const FULL_NAME: &'static str = "tokeira.internal.controller.v1.TakeOutcome";
+    const TYPE_URL: &'static str = "type.googleapis.com/tokeira.internal.controller.v1.TakeOutcome";
+}
+impl ::buffa::Message for TakeOutcome {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.bundle_id != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.bundle_id) as u64;
+        }
+        {
+            let val = self.result.to_i32();
+            if val != 0 {
+                size += 1u64 + ::buffa::types::int32_encoded_len(val) as u64;
+            }
+        }
+        if !self.error.is_empty() {
+            size += 1u64 + ::buffa::types::string_encoded_len(&self.error) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.bundle_id != 0u32 {
+            ::buffa::types::put_uint32_field(1u32, self.bundle_id, buf);
+        }
+        {
+            let val = self.result.to_i32();
+            if val != 0 {
+                ::buffa::types::put_int32_field(2u32, val, buf);
+            }
+        }
+        if !self.error.is_empty() {
+            ::buffa::types::put_string_field(3u32, &self.error, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.bundle_id = ::buffa::types::decode_uint32(buf)?;
+            }
+            2u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.result = ::buffa::EnumValue::from(
+                    ::buffa::types::decode_int32(buf)?,
+                );
+            }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::LengthDelimited,
+                )?;
+                ::buffa::types::merge_string(&mut self.error, buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.bundle_id = 0u32;
+        self.result = ::buffa::EnumValue::from(0);
+        self.error.clear();
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for TakeOutcome {
+    const PROTO_FQN: &'static str = "tokeira.internal.controller.v1.TakeOutcome";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for TakeOutcome {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __TAKE_OUTCOME_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/tokeira.internal.controller.v1.TakeOutcome",
+    to_json: ::buffa::type_registry::any_to_json::<TakeOutcome>,
+    from_json: ::buffa::type_registry::any_from_json::<TakeOutcome>,
     is_wkt: false,
 };
 #[derive(Clone, PartialEq, Default)]
@@ -2030,6 +2814,19 @@ pub struct DesiredPlacementDirective {
         deserialize_with = "::buffa::json_helpers::null_as_default"
     )]
     pub relinquish_bundles: ::buffa::alloc::vec::Vec<u32>,
+    /// The sending controller's data version. For the node, which obeys no
+    /// placement of a controller that is behind its own: the controller it asked
+    /// before it registered can be another one behind the same address. A
+    /// controller of 0.9.x sends none, which reads as 0.
+    ///
+    /// Field 3: `data_version`
+    #[serde(
+        rename = "dataVersion",
+        alias = "data_version",
+        with = "::buffa::json_helpers::uint32",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
+    )]
+    pub data_version: u32,
     #[serde(skip)]
     #[doc(hidden)]
     pub __buffa_unknown_fields: ::buffa::UnknownFields,
@@ -2039,6 +2836,7 @@ impl ::core::fmt::Debug for DesiredPlacementDirective {
         f.debug_struct("DesiredPlacementDirective")
             .field("acquire_bundles", &self.acquire_bundles)
             .field("relinquish_bundles", &self.relinquish_bundles)
+            .field("data_version", &self.data_version)
             .finish()
     }
 }
@@ -2085,6 +2883,9 @@ impl ::buffa::Message for DesiredPlacementDirective {
                 .sum::<u64>();
             size += 1u64 + ::buffa::encoding::varint_len(payload) as u64 + payload;
         }
+        if self.data_version != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.data_version) as u64;
+        }
         size += self.__buffa_unknown_fields.encoded_len() as u64;
         ::buffa::saturate_size(size)
     }
@@ -2116,6 +2917,9 @@ impl ::buffa::Message for DesiredPlacementDirective {
             for &v in &self.relinquish_bundles {
                 ::buffa::types::encode_uint32(v, buf);
             }
+        }
+        if self.data_version != 0u32 {
+            ::buffa::types::put_uint32_field(3u32, self.data_version, buf);
         }
         self.__buffa_unknown_fields.write_to(buf);
     }
@@ -2210,6 +3014,13 @@ impl ::buffa::Message for DesiredPlacementDirective {
                     );
                 }
             }
+            3u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.data_version = ::buffa::types::decode_uint32(buf)?;
+            }
             _ => {
                 self.__buffa_unknown_fields
                     .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
@@ -2220,6 +3031,7 @@ impl ::buffa::Message for DesiredPlacementDirective {
     fn clear(&mut self) {
         self.acquire_bundles.clear();
         self.relinquish_bundles.clear();
+        self.data_version = 0u32;
         self.__buffa_unknown_fields.clear();
     }
 }
@@ -5602,5 +6414,238 @@ pub const __DESCRIBE_NODE_DRAIN_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonA
     type_url: "type.googleapis.com/tokeira.internal.controller.v1.DescribeNodeDrainResponse",
     to_json: ::buffa::type_registry::any_to_json::<DescribeNodeDrainResponse>,
     from_json: ::buffa::type_registry::any_from_json::<DescribeNodeDrainResponse>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct DescribeControllerRequest {
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for DescribeControllerRequest {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("DescribeControllerRequest").finish()
+    }
+}
+impl DescribeControllerRequest {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/tokeira.internal.controller.v1.DescribeControllerRequest";
+}
+::buffa::impl_default_instance!(DescribeControllerRequest);
+impl ::buffa::MessageName for DescribeControllerRequest {
+    const PACKAGE: &'static str = "tokeira.internal.controller.v1";
+    const NAME: &'static str = "DescribeControllerRequest";
+    const FULL_NAME: &'static str = "tokeira.internal.controller.v1.DescribeControllerRequest";
+    const TYPE_URL: &'static str = "type.googleapis.com/tokeira.internal.controller.v1.DescribeControllerRequest";
+}
+impl ::buffa::Message for DescribeControllerRequest {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for DescribeControllerRequest {
+    const PROTO_FQN: &'static str = "tokeira.internal.controller.v1.DescribeControllerRequest";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for DescribeControllerRequest {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __DESCRIBE_CONTROLLER_REQUEST_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/tokeira.internal.controller.v1.DescribeControllerRequest",
+    to_json: ::buffa::type_registry::any_to_json::<DescribeControllerRequest>,
+    from_json: ::buffa::type_registry::any_from_json::<DescribeControllerRequest>,
+    is_wkt: false,
+};
+#[derive(Clone, PartialEq, Default)]
+#[derive(::serde::Serialize, ::serde::Deserialize)]
+#[serde(default)]
+pub struct DescribeControllerResponse {
+    /// The generation of stored data that this controller's release reads and
+    /// writes. For the node, which registers only if it isn't below its own.
+    ///
+    /// Field 1: `data_version`
+    #[serde(
+        rename = "dataVersion",
+        alias = "data_version",
+        with = "::buffa::json_helpers::uint32",
+        skip_serializing_if = "::buffa::json_helpers::skip_if::is_zero_u32"
+    )]
+    pub data_version: u32,
+    #[serde(skip)]
+    #[doc(hidden)]
+    pub __buffa_unknown_fields: ::buffa::UnknownFields,
+}
+impl ::core::fmt::Debug for DescribeControllerResponse {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("DescribeControllerResponse")
+            .field("data_version", &self.data_version)
+            .finish()
+    }
+}
+impl DescribeControllerResponse {
+    /// Protobuf type URL for this message, for use with `Any::pack` and
+    /// `Any::unpack_if`.
+    ///
+    /// Format: `type.googleapis.com/<fully.qualified.TypeName>`
+    pub const TYPE_URL: &'static str = "type.googleapis.com/tokeira.internal.controller.v1.DescribeControllerResponse";
+}
+::buffa::impl_default_instance!(DescribeControllerResponse);
+impl ::buffa::MessageName for DescribeControllerResponse {
+    const PACKAGE: &'static str = "tokeira.internal.controller.v1";
+    const NAME: &'static str = "DescribeControllerResponse";
+    const FULL_NAME: &'static str = "tokeira.internal.controller.v1.DescribeControllerResponse";
+    const TYPE_URL: &'static str = "type.googleapis.com/tokeira.internal.controller.v1.DescribeControllerResponse";
+}
+impl ::buffa::Message for DescribeControllerResponse {
+    /// Returns the total encoded size in bytes.
+    ///
+    /// Accumulates in `u64` (which cannot overflow for in-memory
+    /// data) and saturates to `u32` at return, so a message whose
+    /// encoded size exceeds the 2 GiB protobuf limit yields a value
+    /// above [`::buffa::MAX_MESSAGE_BYTES`] that the encode entry
+    /// points reject, never a silently wrapped size.
+    #[allow(clippy::let_and_return)]
+    fn compute_size(&self, _cache: &mut ::buffa::SizeCache) -> u32 {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        let mut size = 0u64;
+        if self.data_version != 0u32 {
+            size += 1u64 + ::buffa::types::uint32_encoded_len(self.data_version) as u64;
+        }
+        size += self.__buffa_unknown_fields.encoded_len() as u64;
+        ::buffa::saturate_size(size)
+    }
+    fn write_to(
+        &self,
+        _cache: &mut ::buffa::SizeCache,
+        buf: &mut impl ::buffa::EncodeSink,
+    ) {
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        if self.data_version != 0u32 {
+            ::buffa::types::put_uint32_field(1u32, self.data_version, buf);
+        }
+        self.__buffa_unknown_fields.write_to(buf);
+    }
+    fn merge_field(
+        &mut self,
+        tag: ::buffa::encoding::Tag,
+        buf: &mut impl ::buffa::bytes::Buf,
+        ctx: ::buffa::DecodeContext<'_>,
+    ) -> ::core::result::Result<(), ::buffa::DecodeError> {
+        #[allow(unused_imports)]
+        use ::buffa::bytes::Buf as _;
+        #[allow(unused_imports)]
+        use ::buffa::Enumeration as _;
+        match tag.field_number() {
+            1u32 => {
+                ::buffa::encoding::check_wire_type(
+                    tag,
+                    ::buffa::encoding::WireType::Varint,
+                )?;
+                self.data_version = ::buffa::types::decode_uint32(buf)?;
+            }
+            _ => {
+                self.__buffa_unknown_fields
+                    .push(::buffa::encoding::decode_unknown_field(tag, buf, ctx)?);
+            }
+        }
+        ::core::result::Result::Ok(())
+    }
+    fn clear(&mut self) {
+        self.data_version = 0u32;
+        self.__buffa_unknown_fields.clear();
+    }
+}
+impl ::buffa::ExtensionSet for DescribeControllerResponse {
+    const PROTO_FQN: &'static str = "tokeira.internal.controller.v1.DescribeControllerResponse";
+    fn unknown_fields(&self) -> &::buffa::UnknownFields {
+        &self.__buffa_unknown_fields
+    }
+    fn unknown_fields_mut(&mut self) -> &mut ::buffa::UnknownFields {
+        &mut self.__buffa_unknown_fields
+    }
+}
+impl ::buffa::json_helpers::ProtoElemJson for DescribeControllerResponse {
+    fn serialize_proto_json<S: ::serde::Serializer>(
+        v: &Self,
+        s: S,
+    ) -> ::core::result::Result<S::Ok, S::Error> {
+        ::serde::Serialize::serialize(v, s)
+    }
+    fn deserialize_proto_json<'de, D: ::serde::Deserializer<'de>>(
+        d: D,
+    ) -> ::core::result::Result<Self, D::Error> {
+        <Self as ::serde::Deserialize>::deserialize(d)
+    }
+}
+#[doc(hidden)]
+pub const __DESCRIBE_CONTROLLER_RESPONSE_JSON_ANY: ::buffa::type_registry::JsonAnyEntry = ::buffa::type_registry::JsonAnyEntry {
+    type_url: "type.googleapis.com/tokeira.internal.controller.v1.DescribeControllerResponse",
+    to_json: ::buffa::type_registry::any_to_json::<DescribeControllerResponse>,
+    from_json: ::buffa::type_registry::any_from_json::<DescribeControllerResponse>,
     is_wkt: false,
 };

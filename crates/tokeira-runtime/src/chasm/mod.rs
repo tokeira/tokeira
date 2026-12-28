@@ -29,6 +29,7 @@
 //! operates on the root component's data. The [`EngineComponent`] bridge makes that
 //! seam explicit. This is a deliberate, documented MVP boundary (`AGENTS §9`).
 
+mod callback_sender;
 mod engine;
 mod executor;
 mod rebuild;
@@ -39,6 +40,7 @@ mod test_support;
 mod typed;
 mod visibility_adapter;
 
+pub use callback_sender::{CallbackAttempt, CallbackSender};
 pub use engine::{
     ChasmEngine, ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink, DispatchSink,
     NoopVisibilitySink, OutcomeApplied, ROOT_PATH, VisibilitySink,
@@ -93,7 +95,7 @@ pub struct StartRequest {
     /// The business-id reuse/conflict policy governing whether this Start may
     /// supersede an existing current run for `key`'s business id. Enforced by the
     /// engine against the current-run pointer (`WithBusinessIDPolicy` analog,
-    /// `chasm_engine.go @ v1.31.0`); defaults to `AllowDuplicate`/`Fail`.
+    /// `chasm_engine.go @ v1.32.0`); defaults to `AllowDuplicate`/`Fail`.
     pub policy: BusinessIdPolicy,
     /// The component's typed visibility contribution for the creating transition,
     /// or `None` if it contributes nothing. Forwarded to the visibility sink
@@ -106,8 +108,8 @@ pub struct StartRequest {
 /// `created` distinguishes a freshly-created run from an existing run returned by
 /// the business-id policy (`UseExisting`, or same-`request_id` idempotent retry).
 /// It maps directly to the `started` field of the targeted release's
-/// `StartActivityExecutionResponse` (`chasm/lib/activity/handler.go:101` →
-/// `result.Created @ v1.31.0`): callers (e.g. the activity bridge) must NOT run the
+/// `StartActivityExecutionResponse` (`chasm/lib/activity/handler.go:179` →
+/// `result.Created @ v1.32.0`): callers (e.g. the activity bridge) must NOT run the
 /// post-create `Scheduled` transition when `created` is `false`, since the returned
 /// run is already live.
 #[derive(Debug, Clone)]
@@ -177,6 +179,8 @@ pub enum CommitOutcome {
 /// Read-only snapshot of a component (Requirement 6.1, `ReadComponent`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReadOutcome {
+    /// Encoded node paths, metadata and data at this transition, including outboxes.
+    pub state_size_bytes: i64,
     /// The serialized root-component data, if the execution exists.
     pub data: Option<Vec<u8>>,
     /// The root component's lifecycle, if known.
@@ -193,16 +197,6 @@ pub struct PollRequest {
     /// The caller's last-seen execution VT; the poll resolves only once the live
     /// clock advances past it.
     pub since: VersionedTransition,
-}
-
-/// The result of a long-poll (Requirement 6.6).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PollOutcome {
-    /// The component advanced past `since`; carries the fresh snapshot.
-    Advanced(ReadOutcome),
-    /// The deadline (minus the long-poll buffer) elapsed without advancing; the
-    /// caller should resubmit.
-    Empty,
 }
 
 /// An external wake signal for an execution (Requirement 6.1, `NotifyExecution`).
@@ -236,12 +230,18 @@ pub trait Engine: Send + Sync {
     /// (Requirement 6.1, 5.3).
     async fn read_component(&self, key: &ExecutionKey) -> Result<ReadOutcome, ChasmError>;
 
-    /// Monotonic long-poll: resolve when the component VT advances past
-    /// `req.since`, or return [`PollOutcome::Empty`] on deadline (Requirement 6.5,
-    /// 6.6).
-    async fn poll_component(&self, req: PollRequest) -> Result<PollOutcome, ChasmError>;
+    /// Monotonic long-poll: resolve with the fresh snapshot when the component VT
+    /// advances past `req.since` (Requirement 6.5, 6.6). A missing execution, and one
+    /// deleted during the wait, is [`ChasmError::ExecutionNotFound`] at once.
+    ///
+    /// The wait has no end of its own. The caller knows how long it may take, and drops
+    /// the future to end it. v1.32.0's engine leaves that to its caller's context in the
+    /// same way (`service/history/chasm_engine.go:736-746 @ v1.32.0`).
+    async fn poll_component(&self, req: PollRequest) -> Result<ReadOutcome, ChasmError>;
 
-    /// Range-delete the execution's node subtree (Requirement 6.1).
+    /// Remove the execution from visibility, then range-delete its node subtree.
+    /// After an error the nodes may still be there while lists no longer show
+    /// the execution. Repeating the call completes the deletion.
     async fn delete_execution(&self, key: &ExecutionKey) -> Result<(), ChasmError>;
 
     /// Wake pollers / re-evaluate tasks after an external event (Requirement 6.1).

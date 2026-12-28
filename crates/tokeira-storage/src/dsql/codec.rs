@@ -7,7 +7,7 @@
 //! used here because these blobs are internal to Tokeira storage, not part of
 //! the public Temporal wire contract.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Mutex};
 
 use anyhow::{Result, bail, ensure};
 use serde::{Serialize, de::DeserializeOwned};
@@ -20,12 +20,12 @@ use tokeira_types::{Payloads, WorkflowRuleRecord};
 // the same bytes. They are re-exported here so DSQL call sites keep one codec
 // path.
 pub use crate::codec::{
-    BlobFormatError, StateExtensionError, decode_backlog_payload, decode_history_events,
-    decode_history_principals, decode_projection_context, decode_timer_state,
-    decode_workflow_state, encode_backlog_payload, encode_history_events,
-    encode_history_principals, encode_projection_context, encode_timer_state,
-    encode_workflow_state, ensure_contiguous_prefix, history_batch_encoded_len, measured_state_len,
-    reset_history_batches,
+    BlobFormatError, StateExtensionError, UnknownStoredForm, decode_backlog_payload,
+    decode_history_events, decode_history_principals, decode_memo, decode_projection_context,
+    decode_timer_state, decode_workflow_state, encode_backlog_payload, encode_history_events,
+    encode_history_principals, encode_memo, encode_projection_context, encode_timer_state,
+    encode_workflow_state, ensure_contiguous_prefix, history_batch_encoded_len, is_undecodable,
+    measured_state_len, reset_history_batches,
 };
 use crate::{
     StoredNamespace, StoredTaskQueueConfig, StoredTaskQueueConfigKind,
@@ -72,14 +72,41 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     postcard::from_bytes(bytes).map_err(Into::into)
 }
 
-/// Serialize one versioned Worker Compute Controller record.
+/// Keep the original positional prefix intact for readers that ignore trailing bytes.
 pub fn encode_worker_compute_controller(record: &WorkerComputeControllerRecord) -> Result<Vec<u8>> {
-    encode(record)
+    let mut bytes = encode(record)?;
+    match record.format_version {
+        1 => ensure!(
+            record.provider_check.is_none(),
+            "controller format version 1 cannot store a provider check"
+        ),
+        2 => bytes.extend(encode(&record.provider_check)?),
+        version => bail!("unsupported worker compute controller format version {version}"),
+    }
+    Ok(bytes)
 }
 
-/// Deserialize one versioned Worker Compute Controller record.
+/// A missing suffix is valid after an older binary rewrites a version 2 record.
+/// A partial or extended suffix cannot safely be interpreted as an absent check.
 pub fn decode_worker_compute_controller(bytes: &[u8]) -> Result<WorkerComputeControllerRecord> {
-    decode(bytes)
+    let (version, _) = postcard::take_from_bytes::<u16>(bytes)?;
+    if !matches!(version, 1 | 2) {
+        return Err(crate::codec::unsupported_version(
+            "worker compute controller format",
+            u32::from(version),
+            2,
+        ));
+    }
+    let (mut record, suffix) = postcard::take_from_bytes::<WorkerComputeControllerRecord>(bytes)?;
+    if version == 2 && !suffix.is_empty() {
+        let (check, rest) = postcard::take_from_bytes(suffix)?;
+        ensure!(
+            rest.is_empty(),
+            "trailing data after worker compute provider check"
+        );
+        record.provider_check = check;
+    }
+    Ok(record)
 }
 
 /// The `activity_dispatch.input_data` every row is written with: an empty payload
@@ -103,14 +130,107 @@ pub fn decode_priority(bytes: &[u8]) -> Result<Priority> {
     decode(bytes)
 }
 
-/// Serialize one Worker Deployment registry document.
+// Only an unreleased intermediate build requires an exact version 1
+// payload. A separate version lets it skip the suffix and keep listing
+// the namespace when a public token is present.
+const DEPLOYMENT_TOKEN_VERSION: u8 = 2;
+
+/// A separate public token always selects version 2. Without one, routes
+/// use version 1 and a record without routes keeps just the frozen prefix.
+/// Earlier readers reconstruct routing from the prefix for unknown versions.
 pub fn encode_worker_deployment(record: &StoredWorkerDeployment) -> Result<Vec<u8>> {
-    encode(record)
+    let routes = (!record.queue_routing.is_empty())
+        .then(|| crate::api::QueueRoutingTable::pack(record))
+        .transpose()?;
+    let bytes = match (record.public_conflict_token, routes) {
+        (Some(token), routes) => encode(&(record, DEPLOYMENT_TOKEN_VERSION, token, routes))?,
+        (None, Some(routes)) => encode(&(record, crate::api::QUEUE_ROUTING_VERSION, routes))?,
+        (None, None) => encode(record)?,
+    };
+    // Count the whole value, including the frozen prefix. Membership limits
+    // bound counts, but names and user metadata also consume this column.
+    ensure!(
+        bytes.len() <= crate::write_budget::DSQL_MAX_VALUE_BYTES,
+        crate::DeploymentTooLarge(format!(
+            "worker deployment {} needs {} bytes, exceeding the DSQL value limit of {} bytes. Reduce version metadata or split task queues across deployments.",
+            record.name.0,
+            bytes.len(),
+            crate::write_budget::DSQL_MAX_VALUE_BYTES
+        ))
+    );
+    Ok(bytes)
 }
 
-/// Deserialize one Worker Deployment registry document.
+/// A listing needs the queue memberships even when only the prefix is readable.
+/// Never use this view for a single-record read or a write.
+pub fn decode_listed_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> {
+    read_deployment(bytes, true)
+}
+
+/// The suffix can change both the routes and the token returned to callers.
+/// Treating an unfamiliar layout as absent would also lose it on the next CAS.
 pub fn decode_worker_deployment(bytes: &[u8]) -> Result<StoredWorkerDeployment> {
-    decode(bytes)
+    read_deployment(bytes, false)
+}
+
+fn read_deployment(bytes: &[u8], listing: bool) -> Result<StoredWorkerDeployment> {
+    let (mut record, tail) = postcard::take_from_bytes::<StoredWorkerDeployment>(bytes)?;
+    if let Some((&version, payload)) = tail.split_first() {
+        let invalid = || {
+            anyhow::anyhow!(
+                "invalid queue routing or conflict token for deployment {} in namespace {:?}",
+                record.name.0,
+                record.namespace_id
+            )
+        };
+        let routes = match version {
+            crate::api::QUEUE_ROUTING_VERSION => Some(
+                crate::codec::decode_exact::<crate::api::QueueRoutingTable>(payload)
+                    .ok_or_else(invalid)?,
+            ),
+            DEPLOYMENT_TOKEN_VERSION => {
+                let (token, routes) = crate::codec::decode_exact::<(
+                    crate::ConflictToken,
+                    Option<crate::api::QueueRoutingTable>,
+                )>(payload)
+                .ok_or_else(invalid)?;
+                record.public_conflict_token = Some(token);
+                routes
+            }
+            _ if listing => {
+                // Leaving out the deployment makes its queues look unversioned.
+                // A refresh can run every second, so remember just the last
+                // suffix and write seen for each affected deployment.
+                static WARNED: Mutex<BTreeMap<crate::DeploymentKey, (u8, crate::ConflictToken)>> =
+                    Mutex::new(BTreeMap::new());
+                let key = crate::DeploymentKey {
+                    namespace_id: record.namespace_id,
+                    deployment_name: record.name.clone(),
+                };
+                let state = (version, record.conflict_token);
+                let previous = WARNED
+                    .lock()
+                    .expect("deployment warning lock poisoned")
+                    .insert(key, state);
+                if previous != Some(state) {
+                    tracing::warn!(version, namespace = ?record.namespace_id, deployment = %record.name.0,
+                        "Listing a worker deployment from its readable fields. Use a newer release to read or change its full routing and conflict token.");
+                }
+                None
+            }
+            _ => {
+                return Err(UnknownStoredForm {
+                    kind: "worker deployment suffix",
+                    found: u32::from(version),
+                }
+                .into());
+            }
+        };
+        if let Some(table) = routes {
+            record.queue_routing = table.unpack(&record).ok_or_else(invalid)?;
+        }
+    }
+    Ok(record)
 }
 
 /// Serialize one complete task-queue policy record.
@@ -136,12 +256,16 @@ pub fn encode_task_queue_config(record: &StoredTaskQueueConfig) -> Result<Vec<u8
 
 /// Deserialize and validate one complete task-queue policy record.
 pub fn decode_task_queue_config(bytes: &[u8]) -> Result<StoredTaskQueueConfig> {
+    // The version comes before anything that a later layout could move.
+    let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
+    if version != TASK_QUEUE_CONFIG_DOCUMENT_VERSION {
+        return Err(crate::codec::unsupported_version(
+            "task-queue configuration document",
+            version,
+            TASK_QUEUE_CONFIG_DOCUMENT_VERSION,
+        ));
+    }
     let document: TaskQueueConfigDocument = decode(bytes)?;
-    ensure!(
-        document.version == TASK_QUEUE_CONFIG_DOCUMENT_VERSION,
-        "unsupported task-queue configuration document version {}",
-        document.version
-    );
     let kind = match document.kind {
         1 => StoredTaskQueueConfigKind::Workflow,
         2 => StoredTaskQueueConfigKind::Activity,
@@ -195,9 +319,19 @@ fn validate_task_queue_config(record: &StoredTaskQueueConfig) -> Result<()> {
     Ok(())
 }
 
-/// Serialize one complete namespace record as the current document version.
-pub fn encode_namespace(record: &StoredNamespace) -> Result<Vec<u8>> {
-    crate::namespace::encode_namespace_document(record)
+/// Serialize one complete namespace record in the document version that `forms`
+/// allows. `stored` is the document that a replacement finds.
+///
+/// # Errors
+///
+/// [`crate::UpgradeNotFinished`] when the record has no older document and an
+/// earlier node may be left.
+pub fn encode_namespace(
+    forms: crate::SharedForms,
+    record: &StoredNamespace,
+    stored: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    crate::namespace::encode_namespace_for(forms, record, stored)
 }
 
 /// Deserialize and validate one namespace record of either document version.
@@ -251,6 +385,180 @@ mod tests {
         0, 0, 0, 1, 0, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
 
+    // A TKHB batch of three update events in the forms that hold an update's
+    // id, name and arguments only: admitted at event 5, accepted at 8 and
+    // completed at 9. Literal bytes, for the reason given above.
+    const UPDATE_EVENTS_WITHOUT_THE_REQUEST: &[u8] = &[
+        194, 144, 173, 162, 5, 3, 10, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 56, 16, 102, 105,
+        120, 116, 117, 114, 101, 45, 97, 100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116,
+        117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114,
+        101, 45, 97, 114, 103, 115, 0, 0, 16, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 46, 14, 102,
+        105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117,
+        114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 1, 12, 102, 105, 120, 116, 117, 114, 101,
+        45, 97, 114, 103, 115, 0, 0, 12, 18, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 54, 14, 102,
+        105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116, 117,
+        114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117, 114,
+        101, 45, 97, 114, 103, 115, 0, 0,
+    ];
+
+    // A TKH2 batch, as builds between 0.9.1 and this release wrote it, of five
+    // update events in the forms that hold the admitted
+    // request and the worker's identity: admitted with a whole request at
+    // event 10, accepted with that request at 11, accepted without a request
+    // at 12, completed at 13, and admitted with a request that has neither
+    // header nor arguments at 14. Literal bytes, for the reason given above.
+    const UPDATE_EVENTS_WITH_THE_REQUEST: &[u8] = &[
+        178, 144, 173, 162, 5, 5, 20, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 14, 102, 105,
+        120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114,
+        101, 45, 99, 108, 105, 101, 110, 116, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97,
+        110, 100, 108, 101, 114, 1, 1, 11, 102, 105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5,
+        118, 97, 108, 117, 101, 0, 0, 1, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114,
+        103, 115, 0, 0, 15, 102, 105, 120, 116, 117, 114, 101, 45, 114, 101, 113, 117, 101, 115,
+        116, 1, 3, 1, 2, 3, 2, 2, 4, 5, 0, 1, 22, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 14,
+        102, 105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 15, 102, 105, 120, 116,
+        117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 12, 1, 14, 102, 105, 120, 116, 117,
+        114, 101, 45, 117, 112, 100, 97, 116, 101, 14, 102, 105, 120, 116, 117, 114, 101, 45, 99,
+        108, 105, 101, 110, 116, 15, 102, 105, 120, 116, 117, 114, 101, 45, 104, 97, 110, 100, 108,
+        101, 114, 1, 1, 11, 102, 105, 120, 116, 117, 114, 101, 45, 107, 101, 121, 5, 118, 97, 108,
+        117, 101, 0, 0, 1, 1, 12, 102, 105, 120, 116, 117, 114, 101, 45, 97, 114, 103, 115, 0, 0,
+        15, 102, 105, 120, 116, 117, 114, 101, 45, 114, 101, 113, 117, 101, 115, 116, 1, 3, 1, 2,
+        3, 2, 2, 4, 5, 0, 24, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 65, 16, 102, 105, 120, 116,
+        117, 114, 101, 45, 97, 100, 109, 105, 116, 116, 101, 100, 15, 102, 105, 120, 116, 117, 114,
+        101, 45, 104, 97, 110, 100, 108, 101, 114, 12, 0, 26, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0,
+        0, 67, 14, 102, 105, 120, 116, 117, 114, 101, 45, 117, 112, 100, 97, 116, 101, 14, 102,
+        105, 120, 116, 117, 114, 101, 45, 119, 111, 114, 107, 101, 114, 15, 102, 105, 120, 116,
+        117, 114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 16, 0, 1, 12, 102, 105, 120, 116, 117,
+        114, 101, 45, 97, 114, 103, 115, 0, 0, 28, 206, 31, 190, 2, 22, 13, 20, 0, 0, 0, 0, 66, 12,
+        102, 105, 120, 116, 117, 114, 101, 45, 98, 97, 114, 101, 0, 15, 102, 105, 120, 116, 117,
+        114, 101, 45, 104, 97, 110, 100, 108, 101, 114, 0, 0, 0, 0, 0, 0,
+    ];
+
+    #[test]
+    fn update_events_without_the_request_decode_and_the_current_forms_round_trip() {
+        // Feature: v132-lifecycle-fidelity, Property 25: update event forms
+        // The earlier forms decode to the events they were written as, and the
+        // forms that carry the request and the worker's identity round-trip.
+        let args = Payloads(vec![Payload::new(b"fixture-args".to_vec())]);
+        let fixture_run = RunKey(Uuid::from_u128(1));
+        let decoded =
+            decode_history_events(fixture_run, UPDATE_EVENTS_WITHOUT_THE_REQUEST).unwrap();
+        assert!(
+            decoded
+                .iter()
+                .all(|event| event.event_group_markers.is_empty() && event.user_metadata.is_none())
+        );
+        assert_eq!(
+            decoded
+                .iter()
+                .map(|event| (event.event_id, event.kind.clone()))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    5,
+                    HistoryEventKind::WorkflowExecutionUpdateAdmitted {
+                        update_id: "fixture-admitted".into(),
+                        update_name: "fixture-handler".into(),
+                        input: args.clone(),
+                    }
+                ),
+                (
+                    8,
+                    HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                        update_id: "fixture-update".into(),
+                        update_name: "fixture-handler".into(),
+                        input: args.clone(),
+                        accepted_request_sequencing_event_id: 6,
+                    }
+                ),
+                (
+                    9,
+                    HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                        update_id: "fixture-update".into(),
+                        update_name: "fixture-handler".into(),
+                        accepted_event_id: 8,
+                        outcome: tokeira_kernel::UpdateEventOutcome::Success(args.clone()),
+                    }
+                ),
+            ]
+        );
+        // Rewriting TKHB selects TKH2 with the very same positional payload.
+        assert_eq!(
+            &encode_history_events(&decoded).unwrap()[5..],
+            &UPDATE_EVENTS_WITHOUT_THE_REQUEST[5..]
+        );
+
+        let request = tokeira_kernel::AdmittedUpdateRequest {
+            update_id: "fixture-update".into(),
+            identity: "fixture-client".into(),
+            update_name: "fixture-handler".into(),
+            header: Some(tokeira_types::Headers(
+                [("fixture-key".to_string(), Payload::new(b"value".to_vec()))].into(),
+            )),
+            input: Some(args.clone()),
+            request_id: "fixture-request".into(),
+            completion_callbacks: vec![vec![1, 2, 3]],
+            links: vec![vec![4, 5], Vec::new()],
+        };
+        let happened_at = decoded[0].happened_at;
+        let current: Vec<HistoryEvent> = [
+            HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                request: request.clone(),
+                origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+            },
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "fixture-update".into(),
+                update_name: "fixture-handler".into(),
+                accepted_request_sequencing_event_id: 6,
+                accepted_request: Some(request),
+            },
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "fixture-admitted".into(),
+                update_name: "fixture-handler".into(),
+                accepted_request_sequencing_event_id: 6,
+                accepted_request: None,
+            },
+            HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "fixture-update".into(),
+                identity: "fixture-worker".into(),
+                update_name: "fixture-handler".into(),
+                accepted_event_id: 8,
+                outcome: tokeira_kernel::UpdateEventOutcome::Success(args),
+            },
+            // A request that carries nothing optional: no header and no
+            // arguments field.
+            HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                request: tokeira_kernel::AdmittedUpdateRequest {
+                    update_id: "fixture-bare".into(),
+                    update_name: "fixture-handler".into(),
+                    ..Default::default()
+                },
+                origin: tokeira_kernel::UpdateAdmittedOrigin::Unspecified,
+            },
+        ]
+        .into_iter()
+        .zip(10..)
+        .map(|(kind, event_id)| HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id,
+            happened_at,
+            kind,
+        })
+        .collect();
+        // The bytes pin each form's position in the event enum and the order
+        // of the request's fields, which postcard encodes by position.
+        assert_eq!(
+            decode_history_events(fixture_run, UPDATE_EVENTS_WITH_THE_REQUEST).unwrap(),
+            current
+        );
+        // What is written now has the request behind the events, and its
+        // arguments once.
+        let encoded = crate::codec::tests::encoded(&current);
+        let args = b"fixture-args";
+        let copies = encoded.windows(args.len()).filter(|bytes| bytes == args);
+        assert_eq!(copies.count(), 3);
+    }
+
     #[test]
     fn legacy_empty_projection_ops_data_is_postcard_empty_sequence() {
         let decoded: Vec<()> = decode(LEGACY_EMPTY_PROJECTION_OPS_DATA).unwrap();
@@ -264,7 +572,7 @@ mod tests {
         // The immediate pre-Tier-3.18 bytes remain readable as non-eager V1,
         // while the appended V2 shape durably round-trips an accepted marker.
         // The fixture is a bare pre-envelope batch: the enum variant is decoded
-        // through the raw codec, and the enveloped decoder must refuse the bytes
+        // under a TKHB prefix, and the enveloped decoder must refuse the bare bytes
         // rather than misread them (continue-as-new-advice, Requirement 10.3).
         let fixture_run = RunKey(Uuid::from_u128(1));
         let refused = decode_history_events(fixture_run, LEGACY_WORKFLOW_EXECUTION_STARTED_V1)
@@ -276,7 +584,12 @@ mod tests {
             refused.observed, 1,
             "a bare one-event batch leads with its count"
         );
-        let mut decoded: Vec<HistoryEvent> = decode(LEGACY_WORKFLOW_EXECUTION_STARTED_V1).unwrap();
+        let enveloped = [
+            &[194, 144, 173, 162, 5][..],
+            LEGACY_WORKFLOW_EXECUTION_STARTED_V1,
+        ]
+        .concat();
+        let mut decoded = decode_history_events(fixture_run, &enveloped).unwrap();
         assert_eq!(decoded.len(), 1);
         let legacy = decoded.pop().unwrap();
         assert!(matches!(
@@ -325,14 +638,19 @@ mod tests {
                     versioning_info,
                     worker_deployment_name,
                 },
+            ..
         } = legacy
         else {
             unreachable!("legacy fixture kind was asserted above")
         };
         let current = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at,
             kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+                inherited_build_id: None,
+                source_version_stamp: None,
                 workflow_type,
                 task_queue,
                 input,
@@ -452,6 +770,23 @@ mod tests {
             let encoded = encode_task_queue_config(&record).unwrap();
             let decoded = decode_task_queue_config(&encoded).unwrap();
             prop_assert_eq!(decoded, record);
+        }
+    }
+
+    #[test]
+    fn a_numbered_document_is_unknown_only_above_its_version() {
+        let unknown =
+            |error: anyhow::Error| UnknownStoredForm::in_chain(&error).map(|form| form.found);
+        let compute = |bytes: &[u8]| decode_worker_compute_controller(bytes).unwrap_err();
+        let config = |bytes: &[u8]| decode_task_queue_config(bytes).unwrap_err();
+        assert_eq!(unknown(compute(&[3])), Some(3));
+        assert_eq!(
+            unknown(config(&[TASK_QUEUE_CONFIG_DOCUMENT_VERSION as u8 + 1])),
+            Some(TASK_QUEUE_CONFIG_DOCUMENT_VERSION + 1)
+        );
+        for damaged in [&[][..], &[0], &[1]] {
+            assert_eq!(unknown(compute(damaged)), None);
+            assert_eq!(unknown(config(damaged)), None);
         }
     }
 

@@ -61,7 +61,6 @@ async fn dsql_runtime()
     .await?;
     let (_, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let runtime = TokeiraRuntime::new_with_nexus_and_shards(
         repo.clone(),
         2,
@@ -78,8 +77,7 @@ async fn dsql_runtime()
         false,
     );
     // The fixture is the sole writer while it runs. Complete ordinary recovery
-    // for every home before polls, without leaving durable leases that would
-    // prevent the next preparation-sensitive suite from starting.
+    // for every home before polls without leaving durable leases behind.
     for home in 0..SHARD_COUNT {
         runtime
             .recover_self_assigned_shard(ShardId(home), ShardEpoch::ZERO)
@@ -277,6 +275,7 @@ async fn complete(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -398,7 +397,9 @@ async fn dsql_inputs_from_a_reset_successors_copied_batches() -> Result<()> {
                 new_run_id: successor_run_id,
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
-                post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_nexus: false,
+                reapply_exclude_all: false,
+                post_reset_options: Vec::new(),
                 expected_current_run_key: None,
                 reason: "deliver from the copied history".to_string(),
                 request: context("reset"),

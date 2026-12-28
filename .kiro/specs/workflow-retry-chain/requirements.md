@@ -78,8 +78,7 @@ the owner can accept it explicitly.
   "retry, successor run id R, next backoff B" or "terminal, retry_state S" — mirroring the existing
   `CronContinuation`.
 - **Stop condition**: a `RetryState` other than `InProgress` that ends the chain
-  (`MaximumAttemptsReached`, `NonRetryableFailure`, `RetryPolicyNotSet`, and — for the timeout path,
-  out of scope here — `Timeout`).
+  (`MaximumAttemptsReached`, `NonRetryableFailure`, `RetryPolicyNotSet` or `Timeout`).
 - **Successor run**: the attempt-N+1 run started by the runtime after a Failed-with-retry close commits,
   with a backoff-delayed first workflow task.
 - **CLOSE_EVENT-filtered read**: `GetWorkflowExecutionHistory` with
@@ -161,7 +160,7 @@ and the retry *evaluation* stays out of the pure kernel.
 2. WHEN the `RetryContinuation` is "retry", THE Kernel SHALL emit `WorkflowExecutionFailed` with
    `retry_state = InProgress` and `new_execution_run_id = Some(successor)`.
 3. WHEN the `RetryContinuation` is "terminal" and no cron continuation is selected, THE Kernel SHALL emit `WorkflowExecutionFailed` with the
-   supplied terminal `RetryState` (`MaximumAttemptsReached`, `NonRetryableFailure`, or
+   supplied terminal `RetryState` (`MaximumAttemptsReached`, `NonRetryableFailure`, `Timeout`, or
    `RetryPolicyNotSet`) and `new_execution_run_id = None`.
 4. THE existing behaviour for a run with **no** retry policy and no cron continuation SHALL be preserved exactly: terminal,
    `retry_state = RetryPolicyNotSet`, `new_execution_run_id = None`.
@@ -169,8 +168,8 @@ and the retry *evaluation* stays out of the pure kernel.
    (decided 2026-07-02; design.md §"Command shape" option (a)), parallel to the existing
    `WorkflowTaskCompletedWithCron`; the runtime owns retry-vs-cron precedence. The kernel contract is
    the resulting transition. All `RetryState` variants required already exist in `command.rs`
-   (`InProgress`, `NonRetryableFailure`, `MaximumAttemptsReached`, `RetryPolicyNotSet`); no new enum
-   variant is introduced.
+   (`InProgress`, `NonRetryableFailure`, `MaximumAttemptsReached`, `Timeout`, `RetryPolicyNotSet`);
+   no new enum variant is introduced.
 
 ---
 
@@ -183,14 +182,17 @@ semantics, so the kernel stays pure and the decision is correct.
 
 #### Acceptance Criteria
 
-1. THE runtime SHALL compute the `RetryContinuation` in a `retry_continuation_for_completion` helper
-   mirroring `cron_continuation_for_completion` (`crates/tokeira-runtime/src/runtime/workflow_task.rs`),
-   invoked on a FailWorkflow completion.
-2. THE evaluation SHALL apply, per `retry.go:32-116` and `mutable_state_impl.go:1630-1649 @ v1.31.0`:
+1. THE runtime SHALL take the decision in one helper, `workflow_retry`
+   (`crates/tokeira-runtime/src/runtime/workflow_task.rs`), for a FailWorkflow completion and for a
+   run timeout.
+2. THE evaluation SHALL apply, per `service/history/workflow/retry.go:30-113` and
+   `service/history/workflow/mutable_state_impl.go:1763-1784 @ v1.32.0`:
    non-retryable error-type match → `NonRetryableFailure`; `attempt >= MaximumAttempts` (when
-   `MaximumAttempts > 0`) → `MaximumAttemptsReached`; a next-run start strictly after workflow-execution expiration → `Timeout`, while equality SHALL permit retry (`service/history/workflow/retry.go:109-112 @ v1.31.0`);
-   otherwise retry with `backoff = InitialInterval × BackoffCoefficient^(attempt-1)`, capped by
-   `MaximumInterval`.
+   `MaximumAttempts > 0`) → `MaximumAttemptsReached`; a next-run start strictly after workflow-execution expiration → `Timeout`, while equality SHALL permit retry (`service/history/workflow/retry.go:108-111 @ v1.32.0`);
+   otherwise retry with `backoff = InitialInterval × BackoffCoefficient^(attempt-1)`, or with the
+   application failure's `next_retry_delay` in its place if it has one, capped by `MaximumInterval`.
+   `MaximumInterval` SHALL also replace a backoff that is zero or negative. Without a
+   `MaximumInterval`, such a backoff → `Timeout`.
 3. WHEN retry applies, THE runtime SHALL mint the successor `RunId` and pass it (with the computed
    backoff) into the failure-close command so the kernel records the linkage.
 
@@ -240,7 +242,8 @@ backoff math matches v1.31.0 (the tests assert the 1s `InitialInterval` default)
 4. WHEN a schedule is created or updated, THE system SHALL retain unset retry fields in its action;
    WHEN that action fires, THE system SHALL default the start policy without rewriting the action
    (`service/frontend/workflow_handler.go:3812-3861,4528-4532` and
-   `service/worker/scheduler/activities.go:67-74 @ v1.31.0`).
+   `service/worker/scheduler/activities.go:67-74 @ v1.31.0`), and SHALL then check it as it checks a
+   direct start's (`api-conformance-schedule-fields` Requirement 2.6).
 
 ### Requirement 3.2: CLOSE_EVENT-Filtered Reads Follow the Chain
 
@@ -310,7 +313,7 @@ inspection is conformant.
 1. FOR ALL retry chains, every run except the first SHALL carry
    `continued_execution_run_id = Some(predecessor)` and all runs SHALL share one
    `first_execution_run_id`.
-2. FOR ALL terminal retry decisions (`MaximumAttemptsReached`, `NonRetryableFailure`, `RetryPolicyNotSet`) without a cron continuation,
+2. FOR ALL terminal retry decisions (`MaximumAttemptsReached`, `NonRetryableFailure`, `Timeout`, `RetryPolicyNotSet`) without a cron continuation,
    `WorkflowExecutionFailed.new_execution_run_id` SHALL be `None`.
 3. FOR ALL Failed-with-retry closes, exactly one successor SHALL be written with the close, retaining the same `new_execution_run_id` across conflict retries. Only the explicit size fallback SHALL write it separately, using that same identity.
 
@@ -370,12 +373,9 @@ inspection is conformant.
 
 ## Out of Scope / Dependencies
 
-- **Timeout-retry successor (adjacent, deferred).** `apply_workflow_execution_timed_out`
-  (`kernel.rs:1314`) already emits `WorkflowExecutionTimedOut` with `new_execution_run_id: None`
-  hardcoded and starts no successor — the **same** gap as failure-retry, served by the **same**
-  `RetryContinuation` + successor mechanism. It is **not** exercised by `TestWorkflowRetry` /
-  `TestWorkflowRetryFailures` (both fail via FailWorkflow, not timeout), so it is out of scope here and
-  picked up when a timeout-retry leaf demands it. Called out so it is not mistaken for an oversight.
+- **Timeouts.** [runtime-workflow-timeouts](../runtime-workflow-timeouts/requirements.md) owns when a
+  run times out and what the timed-out event records. A run timeout takes its retry decision from
+  Requirement 2.1 and starts the same successor. An execution timeout is never retried.
 - **Cron/retry precedence (design concern).** A workflow may carry both a cron schedule and a retry
   policy. The runtime owns the precedence decision (retry evaluated before cron) before selecting the
   continuation; see design.md.

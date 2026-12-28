@@ -12,7 +12,7 @@
 
 // History attribute structs carry fields Temporal has deprecated but still ships on
 // the wire (e.g. `*EventAttributes::control`, `ContinuedAsNew::failure`); mirroring
-// them is required for v1.31.0 history compatibility.
+// them is required for v1.32.0 history compatibility.
 #![allow(deprecated)]
 
 use std::collections::BTreeMap;
@@ -20,7 +20,10 @@ use std::collections::BTreeMap;
 use prost::Message;
 use tokeira_kernel::{
     command::{FieldChange, MemoPatch, SearchAttributesPatch},
-    event::{HistoryEvent, HistoryEventKind},
+    event::{
+        AdmittedUpdateRequest, EventGroupMarker, HistoryEvent, HistoryEventKind,
+        UpdateAdmittedOrigin,
+    },
     state::{
         ContinueAsNewVersioningBehavior, VersionTarget, VersioningBehavior, VersioningOverride,
         WorkerDeploymentVersionRef, WorkflowVersioningInfo,
@@ -28,18 +31,114 @@ use tokeira_kernel::{
 };
 use tokeira_proto::{
     conversions::common::{
-        headers_from_domain, memo_from_domain, payload_from_domain, payload_to_failure,
-        payload_to_optional_failure, payloads_from_domain, search_attr_value_to_payload,
-        search_attributes_from_domain, task_queue_from_domain, to_opt_proto_duration,
+        headers_from_domain, headers_to_domain, payload_from_domain, payload_to_failure,
+        payload_to_optional_failure, payloads_from_domain, payloads_to_domain,
+        search_attr_value_for_write, task_queue_from_domain, to_opt_proto_duration,
         to_proto_duration, to_proto_timestamp,
     },
     enums, history,
     public::temporal::api::{
-        deployment::v1 as deployment_proto, update::v1 as proto_update,
-        workflow::v1 as workflow_proto,
+        deployment::v1 as deployment_proto, sdk::v1::event_group_marker as marker,
+        update::v1 as proto_update, workflow::v1 as workflow_proto,
     },
 };
 use tokeira_types::EventPrincipal;
+
+/// The protobuf encoding of each message, in order: how an update's callbacks
+/// and links are kept in an [`AdmittedUpdateRequest`].
+pub(crate) fn encode_each<M: Message>(messages: &[M]) -> Vec<Vec<u8>> {
+    messages.iter().map(Message::encode_to_vec).collect()
+}
+
+/// The messages [`encode_each`] encoded, for the update `update_id`. The edge
+/// writes every stored encoding with `encode_each` from a decoded message, so
+/// each decodes. An embedder can hand the runtime other bytes; an entry that
+/// does not decode is left out of the rendered request, with a warning that
+/// names the update, since the rendering has no error path.
+fn decode_each<M: Message + Default>(update_id: &str, field: &str, encoded: &[Vec<u8>]) -> Vec<M> {
+    encoded
+        .iter()
+        .enumerate()
+        .filter_map(|(index, bytes)| match M::decode(bytes.as_slice()) {
+            Ok(message) => Some(message),
+            Err(error) => {
+                tracing::warn!(
+                    update_id,
+                    field,
+                    index,
+                    %error,
+                    "an update request's stored entry does not decode and is left out of the \
+                     rendered request"
+                );
+                None
+            }
+        })
+        .collect()
+}
+
+/// An admitted update's request as `temporal.api.update.v1.Request`.
+///
+/// The worker's update message, the accepted event's `accepted_request` and
+/// the admitted event's `request` are all this one rendering of the one stored
+/// request, so the request a worker received is the request an SDK rebuilds
+/// from history (`service/history/workflow/update/update.go:563-591, 625-647`;
+/// `service/history/historybuilder/event_factory.go:432-474 @ v1.32.0`).
+pub(crate) fn update_request_to_proto(request: &AdmittedUpdateRequest) -> proto_update::Request {
+    proto_update::Request {
+        request_id: request.request_id.clone(),
+        completion_callbacks: decode_each(
+            &request.update_id,
+            "completion_callbacks",
+            &request.completion_callbacks,
+        ),
+        links: decode_each(&request.update_id, "links", &request.links),
+        meta: Some(proto_update::Meta {
+            update_id: request.update_id.clone(),
+            identity: request.identity.clone(),
+        }),
+        input: Some(proto_update::Input {
+            header: request.header.as_ref().map(headers_from_domain),
+            name: request.update_name.clone(),
+            args: request.input.as_ref().map(payloads_from_domain),
+        }),
+    }
+}
+
+/// The request a worker echoed in an acceptance, as the request to record for
+/// an update the owner no longer holds. `update_id` is the message's protocol
+/// instance id, which v1.32.0 takes as the rebuilt update's id
+/// (`TryResurrect`, `service/history/workflow/update/registry.go:238-281
+/// @ v1.32.0`).
+///
+/// Deviation: v1.32.0 keeps the echoed request untouched, its `meta`
+/// included. Here the stored request's `meta.update_id` is the message's
+/// protocol instance id, and an absent `meta` or `input` is rendered present,
+/// so an echo that names another id or leaves either out is not recorded as
+/// echoed. A reset reapplies the update under the id its events carry.
+pub(crate) fn update_request_from_proto(
+    update_id: &str,
+    request: &proto_update::Request,
+) -> AdmittedUpdateRequest {
+    let input = request.input.as_ref();
+    AdmittedUpdateRequest {
+        update_id: update_id.to_string(),
+        identity: request
+            .meta
+            .as_ref()
+            .map(|meta| meta.identity.clone())
+            .unwrap_or_default(),
+        update_name: input.map(|input| input.name.clone()).unwrap_or_default(),
+        header: input
+            .and_then(|input| input.header.as_ref())
+            .map(headers_to_domain),
+        input: input
+            .and_then(|input| input.args.as_ref())
+            .map(payloads_to_domain),
+        request_id: request.request_id.clone(),
+        completion_callbacks: encode_each(&request.completion_callbacks),
+        links: encode_each(&request.links),
+    }
+}
 
 /// Serialize a slice of kernel history events into
 /// proto-encoded bytes representing a
@@ -71,9 +170,9 @@ pub fn serialize_history_with_principals(
 
 /// Return the public protobuf-encoded size of a complete history.
 ///
-/// Temporal v1.31.0 reads `WorkflowExecutionInfo.history_size_bytes` from a
+/// Temporal v1.32.0 reads `WorkflowExecutionInfo.history_size_bytes` from a
 /// denormalized execution-statistics counter (`service/history/api/
-/// describeworkflow/api.go:126 @ v1.31.0`). Tokeira derives the value from
+/// describeworkflow/api.go:130 @ v1.32.0`). Tokeira derives the value from
 /// authoritative committed history on Describe instead, using the same public
 /// representation returned by `GetWorkflowExecutionHistory` so the count is
 /// meaningful to clients rather than tied to an internal storage codec.
@@ -117,7 +216,10 @@ fn memo_patch_to_proto(patch: &MemoPatch) -> proto_common::Memo {
     }
 }
 
-fn search_attributes_patch_to_proto(
+/// Upsert history carries the command, including explicit clears. A set must
+/// survive replay even when its list has no elements
+/// (service/history/historybuilder/event_factory.go:723-734 @ v1.32.0).
+pub(crate) fn search_attributes_patch_to_proto(
     patch: &SearchAttributesPatch,
 ) -> proto_common::SearchAttributes {
     proto_common::SearchAttributes {
@@ -126,7 +228,7 @@ fn search_attributes_patch_to_proto(
             .iter()
             .filter_map(|(key, change)| match change {
                 FieldChange::Unchanged => None,
-                FieldChange::Set(value) => Some((key.clone(), search_attr_value_to_payload(value))),
+                FieldChange::Set(value) => Some((key.clone(), search_attr_value_for_write(value))),
                 FieldChange::Clear => Some((key.clone(), deletion_payload())),
             })
             .collect(),
@@ -156,6 +258,11 @@ pub fn history_event_to_proto_with_principal(
         event_type: event_type_for_kind(&event.kind),
         attributes: Some(attributes_for_kind(event)),
         user_metadata: event_user_metadata(event),
+        event_group_markers: event
+            .event_group_markers
+            .iter()
+            .map(marker_to_proto)
+            .collect(),
         links: event_links(event),
         worker_may_ignore: event_worker_may_ignore(event),
         task_id: event_task_id(event),
@@ -189,14 +296,15 @@ fn event_task_id(event: &HistoryEvent) -> i64 {
 /// (`internal_event_handlers.go` default arm @ sdk v1.41.1). `WorkflowExecutionOptionsUpdated`
 /// is such an event: the SDK has no handler for it, and it can land in worker-
 /// delivered history (e.g. a UseExisting Nexus-caller attach records an
-/// OPTIONS_UPDATED event against the running handler workflow). v1.31.0 marks the
+/// OPTIONS_UPDATED event against the running handler workflow). v1.32.0 marks the
 /// event ignorable at creation time so replay tolerates it; we mirror that exactly
 /// (`event.WorkerMayIgnore = true` in `CreateWorkflowExecutionOptionsUpdatedEvent`,
-/// service/history/historybuilder/event_factory.go @ v1.31.0).
+/// service/history/historybuilder/event_factory.go @ v1.32.0).
 fn event_worker_may_ignore(event: &HistoryEvent) -> bool {
     matches!(
         event.kind,
         HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+            | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
             | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
             | HistoryEventKind::NexusOperationCancelRequestFailed { .. }
     )
@@ -210,10 +318,35 @@ fn opt_string(s: &Option<String>) -> String {
     s.clone().unwrap_or_default()
 }
 
+fn marker_to_proto(value: &EventGroupMarker) -> proto_sdk::EventGroupMarker {
+    let variant = match value {
+        EventGroupMarker::Unset => None,
+        EventGroupMarker::Label { id, label } => Some(marker::Variant::Label(marker::Label {
+            id: id.clone(),
+            label: label.as_ref().map(payload_from_domain),
+        })),
+        EventGroupMarker::InboundEvent { inbound_event_id } => {
+            Some(marker::Variant::InboundEvent(marker::InboundEvent {
+                inbound_event_id: *inbound_event_id,
+            }))
+        }
+        EventGroupMarker::InboundUpdate { inbound_update_id } => {
+            Some(marker::Variant::InboundUpdate(marker::InboundUpdate {
+                inbound_update_id: inbound_update_id.clone(),
+            }))
+        }
+    };
+    proto_sdk::EventGroupMarker { variant }
+}
+
 fn event_user_metadata(event: &HistoryEvent) -> Option<proto_sdk::UserMetadata> {
+    if let Some(metadata) = &event.user_metadata {
+        return Some(user_metadata_to_proto(metadata));
+    }
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { user_metadata, .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { user_metadata, .. } => {
+        | HistoryEventKind::WorkflowExecutionStartedV2 { user_metadata, .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { user_metadata, .. } => {
             user_metadata.as_ref().map(user_metadata_to_proto)
         }
         _ => None,
@@ -223,35 +356,57 @@ fn event_user_metadata(event: &HistoryEvent) -> Option<proto_sdk::UserMetadata> 
 fn event_links(event: &HistoryEvent) -> Vec<proto_common::Link> {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { links, .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { links, .. } => {
+        | HistoryEventKind::WorkflowExecutionStartedV2 { links, .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { links, .. } => {
             links.iter().map(link_to_proto).collect()
         }
         HistoryEventKind::WorkflowExecutionSignaled { links, .. } => {
             // Signal links are top-level history metadata, not signaled-event
             // attributes. This mirrors Temporal's event factory and the
             // vendored `HistoryEvent.links = 302` field
-            // (`service/history/historybuilder/event_factory.go @ v1.31.0`).
+            // (`service/history/historybuilder/event_factory.go @ v1.32.0`).
             links.iter().map(link_to_proto).collect()
         }
         HistoryEventKind::WorkflowExecutionCancelRequested { links, .. }
         | HistoryEventKind::WorkflowExecutionTerminated { links, .. } => {
-            // Lifecycle-request links are outer-event metadata in v1.31.0
-            // (`service/history/historybuilder/event_factory.go:578-590` and
-            // `service/history/workflow/util.go:105-145 @ v1.31.0`).
+            // Lifecycle-request links are outer-event metadata in v1.32.0
+            // (`service/history/historybuilder/event_factory.go:586-598` and
+            // `service/history/workflow/util.go:98-123 @ v1.32.0`).
             links.iter().map(link_to_proto).collect()
         }
         // Nexus start/completion links are handler-returned and recorded on the
-        // event, not the attributes (`saveResult` sets `e.Links = links` @ v1.31.0).
+        // event, not the attributes (`saveResult` sets `e.Links = links` @ v1.32.0).
         HistoryEventKind::NexusOperationStarted { links, .. }
         | HistoryEventKind::NexusOperationCompleted { links, .. } => {
             links.iter().map(link_to_proto).collect()
         }
         // OnConflictOptions attach records the attached links on the event, not
         // the attributes (`event.Links = links` in
-        // CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go:419 @ v1.31.0).
+        // CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go:427 @ v1.32.0).
         HistoryEventKind::WorkflowExecutionOptionsUpdated { attached_links, .. } => {
             attached_links.iter().map(link_to_proto).collect()
         }
+        // The accepted event carries the links of its request's Nexus
+        // callbacks (`AddWorkflowExecutionUpdateAcceptedEvent`,
+        // `service/history/workflow/mutable_state_impl.go:5652-5673
+        // @ v1.32.0`).
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+            accepted_request: Some(request),
+            ..
+        } => decode_each::<proto_common::Callback>(
+            &request.update_id,
+            "completion_callbacks",
+            &request.completion_callbacks,
+        )
+        .into_iter()
+        .filter(|callback| {
+            matches!(
+                callback.variant,
+                Some(proto_common::callback::Variant::Nexus(_))
+            )
+        })
+        .flat_map(|callback| callback.links)
+        .collect(),
         _ => Vec::new(),
     }
 }
@@ -375,11 +530,62 @@ fn pause_marker(marker_name: &str, identity: &str, reason: &str, request_id: &st
     })
 }
 
+/// The accepted event's attributes. The server's outgoing message id for the
+/// update's request is `"{update_id}/request"` (`outgoingMessageID`,
+/// `service/history/workflow/update/update.go`), which
+/// `CreateWorkflowExecutionUpdateAcceptedEvent` records with the request
+/// (`service/history/historybuilder/event_factory.go:432-448 @ v1.32.0`).
+fn update_accepted_attributes(
+    update_id: &str,
+    accepted_request_sequencing_event_id: i64,
+    accepted_request: Option<proto_update::Request>,
+) -> Attributes {
+    Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
+        history::WorkflowExecutionUpdateAcceptedEventAttributes {
+            protocol_instance_id: update_id.to_string(),
+            accepted_request_message_id: format!("{update_id}/request"),
+            accepted_request_sequencing_event_id,
+            accepted_request,
+        },
+    )
+}
+
+/// The completed event's attributes: `meta`, `outcome` and
+/// `accepted_event_id`
+/// (`service/history/historybuilder/event_factory.go:450-463 @ v1.32.0`).
+fn update_completed_attributes(
+    update_id: &str,
+    identity: &str,
+    accepted_event_id: i64,
+    outcome: &tokeira_kernel::UpdateEventOutcome,
+) -> Attributes {
+    let value = match outcome {
+        tokeira_kernel::UpdateEventOutcome::Success(result) => Some(
+            proto_update::outcome::Value::Success(payloads_from_domain(result)),
+        ),
+        tokeira_kernel::UpdateEventOutcome::Failure(failure) => Some(
+            proto_update::outcome::Value::Failure(payload_to_failure(failure)),
+        ),
+        tokeira_kernel::UpdateEventOutcome::Empty => None,
+    };
+    Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
+        history::WorkflowExecutionUpdateCompletedEventAttributes {
+            meta: Some(proto_update::Meta {
+                update_id: update_id.to_string(),
+                identity: identity.to_string(),
+            }),
+            outcome: Some(proto_update::Outcome { value }),
+            accepted_event_id,
+        },
+    )
+}
+
 fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
     use tokeira_proto::enums::EventType as E;
     let et = match kind {
         HistoryEventKind::WorkflowExecutionStarted { .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => E::WorkflowExecutionStarted,
+        | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => E::WorkflowExecutionStarted,
         HistoryEventKind::WorkflowExecutionCompleted { .. } => E::WorkflowExecutionCompleted,
         HistoryEventKind::WorkflowExecutionFailed { .. } => E::WorkflowExecutionFailed,
         HistoryEventKind::WorkflowExecutionTimedOut { .. } => E::WorkflowExecutionTimedOut,
@@ -400,7 +606,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::WorkflowTaskFailed { .. } => E::WorkflowTaskFailed,
         HistoryEventKind::WorkflowTaskTimedOut { .. } => E::WorkflowTaskTimedOut,
         HistoryEventKind::ActivityTaskScheduled { .. } => E::ActivityTaskScheduled,
-        HistoryEventKind::ActivityTaskStarted { .. } => E::ActivityTaskStarted,
+        HistoryEventKind::ActivityTaskStarted { .. }
+        | HistoryEventKind::ActivityTaskStartedWithVersion { .. } => E::ActivityTaskStarted,
         HistoryEventKind::ActivityTaskCompleted { .. } => E::ActivityTaskCompleted,
         HistoryEventKind::ActivityTaskFailed { .. } => E::ActivityTaskFailed,
         HistoryEventKind::ActivityTaskTimedOut { .. } => E::ActivityTaskTimedOut,
@@ -433,7 +640,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => {
             E::ChildWorkflowExecutionTimedOut
         }
-        HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. } => {
+        HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. } => {
             E::SignalExternalWorkflowExecutionInitiated
         }
         HistoryEventKind::ExternalWorkflowExecutionSignaled { .. }
@@ -444,7 +652,9 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         | HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 { .. } => {
             E::SignalExternalWorkflowExecutionFailed
         }
-        HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. } => {
+        HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. } => {
             E::RequestCancelExternalWorkflowExecutionInitiated
         }
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested { .. } => {
@@ -458,7 +668,8 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::NexusOperationStarted { .. } => E::NexusOperationStarted,
         HistoryEventKind::NexusOperationCompleted { .. } => E::NexusOperationCompleted,
         HistoryEventKind::NexusOperationFailed { .. } => E::NexusOperationFailed,
-        HistoryEventKind::NexusOperationCanceled { .. } => E::NexusOperationCanceled,
+        HistoryEventKind::NexusOperationCanceled { .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { .. } => E::NexusOperationCanceled,
         HistoryEventKind::NexusOperationTimedOut { .. } => E::NexusOperationTimedOut,
         HistoryEventKind::NexusOperationCancelRequested { .. } => E::NexusOperationCancelRequested,
         HistoryEventKind::NexusOperationCancelRequestCompleted { .. } => {
@@ -467,10 +678,12 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
         HistoryEventKind::NexusOperationCancelRequestFailed { .. } => {
             E::NexusOperationCancelRequestFailed
         }
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. } => {
             E::WorkflowExecutionUpdateAccepted
         }
-        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. } => {
             E::WorkflowExecutionUpdateAdmitted
         }
         HistoryEventKind::WorkflowPropertiesModified { .. } => E::WorkflowPropertiesModified,
@@ -478,13 +691,15 @@ fn event_type_for_kind(kind: &HistoryEventKind) -> i32 {
             E::UpsertWorkflowSearchAttributes
         }
         HistoryEventKind::WorkflowExecutionUpdateCompleted { .. }
-        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. } => {
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. } => {
             E::WorkflowExecutionUpdateCompleted
         }
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => {
             E::WorkflowExecutionUpdateRejected
         }
-        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
+        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
+        | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. } => {
             E::WorkflowExecutionOptionsUpdated
         }
     };
@@ -520,6 +735,10 @@ use tokeira_proto::public::temporal::api::{
 // quietly migrated without a replay-compat spec.
 #[allow(deprecated)]
 fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
+    let stamp = |stamp: &tokeira_kernel::WorkerVersionStamp| proto_common::WorkerVersionStamp {
+        build_id: stamp.build_id.clone(),
+        use_versioning: stamp.use_versioning,
+    };
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted {
             workflow_type,
@@ -540,7 +759,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             initiator,
             attempt,
             workflow_execution_timeout,
-            workflow_run_timeout,
             workflow_task_timeout,
             parent_workflow_id,
             parent_run_id,
@@ -577,7 +795,42 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             initiator,
             attempt,
             workflow_execution_timeout,
-            workflow_run_timeout,
+            workflow_task_timeout,
+            parent_workflow_id,
+            parent_run_id,
+            parent_namespace_id,
+            parent_namespace_name,
+            parent_initiated_event_id,
+            root_workflow_id,
+            root_run_id,
+            original_execution_run_id,
+            continued_failure,
+            last_completion_result,
+            cron_schedule,
+            versioning_info,
+            worker_deployment_name: _,
+            priority,
+            ..
+        }
+        | HistoryEventKind::WorkflowExecutionStartedV3 {
+            workflow_type,
+            task_queue,
+            input,
+            header,
+            workflow_start_delay,
+            completion_callbacks,
+            user_metadata: _,
+            links: _,
+            memo,
+            search_attributes,
+            request_id: _,
+            identity,
+            continued_execution_run_id,
+            first_execution_run_id,
+            retry_policy,
+            initiator,
+            attempt,
+            workflow_execution_timeout,
             workflow_task_timeout,
             parent_workflow_id,
             parent_run_id,
@@ -596,6 +849,11 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             ..
         } => Attributes::WorkflowExecutionStartedEventAttributes(
             history::WorkflowExecutionStartedEventAttributes {
+                // Reset refreshes live timeouts without rewriting the start
+                // (service/history/ndc/workflow_resetter.go:316-324,683-695 @ v1.32.0).
+                workflow_execution_expiration_time: event.kind.recorded_execution_expiration().map(to_proto_timestamp),
+                inherited_build_id: event.kind.inherited_build_id().map_or_else(String::new, |id| id.0.clone()),
+                source_version_stamp: event.kind.source_version_stamp().map(stamp),
                 workflow_type: Some(proto_common::WorkflowType {
                     name: workflow_type.0.clone(),
                 }),
@@ -618,8 +876,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 parent_initiated_event_id: *parent_initiated_event_id,
                 task_queue: Some(task_queue_from_domain(task_queue)),
                 input: Some(payloads_from_domain(input)),
-                memo: Some(memo_from_domain(memo)),
-                search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                memo: tokeira_proto::conversions::common::filtered_memo_from_domain(memo),
+                search_attributes: tokeira_proto::conversions::common::filtered_search_attributes_from_domain(search_attributes),
                 continued_execution_run_id: opt_run_id(continued_execution_run_id),
                 continued_failure: continued_failure.as_ref().map(payload_to_failure),
                 last_completion_result: last_completion_result.as_ref().map(payloads_from_domain),
@@ -634,7 +892,11 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     .unwrap_or_default(),
                 attempt: *attempt as i32,
                 workflow_execution_timeout: to_opt_proto_duration(*workflow_execution_timeout),
-                workflow_run_timeout: to_opt_proto_duration(*workflow_run_timeout),
+                // Only a positive execution limit fills an omitted run field
+                // (service/history/api/create_workflow_util.go:333-344,368-373 @ v1.32.0).
+                workflow_run_timeout: to_opt_proto_duration(
+                    event.kind.started_run_timeout().or(workflow_execution_timeout.filter(|d| d.is_positive())),
+                ),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 identity: identity.clone(),
                 header: header.as_ref().map(headers_from_domain),
@@ -655,8 +917,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ),
                 declined_target_version_upgrade: versioning_info
                     .as_ref()
-                    .and_then(|info| info.declined_target_version_upgrade.as_ref())
-                    .map(declined_target_version_to_proto),
+                    .and_then(declined_target_version_to_proto),
                 ..Default::default()
             },
         ),
@@ -751,6 +1012,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             },
         ),
         HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            inherit_build_id,
             new_run_id,
             workflow_type,
             task_queue,
@@ -774,15 +1036,19 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             workflow_task_completed_event_id,
         } => Attributes::WorkflowExecutionContinuedAsNewEventAttributes(
             history::WorkflowExecutionContinuedAsNewEventAttributes {
+                inherit_build_id: *inherit_build_id,
                 new_execution_run_id: new_run_id.0.to_string(),
                 workflow_type: Some(proto_common::WorkflowType {
                     name: workflow_type.0.clone(),
                 }),
                 task_queue: Some(task_queue_from_domain(task_queue)),
                 input: Some(payloads_from_domain(input)),
-                memo: Some(memo_from_domain(memo)),
-                search_attributes: Some(search_attributes_from_domain(search_attributes)),
-                workflow_run_timeout: to_opt_proto_duration(*workflow_run_timeout),
+                memo: tokeira_proto::conversions::common::filtered_memo_from_domain(memo),
+                search_attributes: tokeira_proto::conversions::common::filtered_search_attributes_from_domain(search_attributes),
+                // The validated command always supplies a duration, including zero
+                // (service/history/api/command_attr_validator.go:435-445 and
+                // service/history/historybuilder/event_factory.go:489-490 @ v1.32.0).
+                workflow_run_timeout: Some(to_proto_duration(workflow_run_timeout.unwrap_or_default())),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 initiator: continue_as_new_initiator_i32(initiator),
                 failure: failure.as_ref().map(payload_to_failure),
@@ -829,9 +1095,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         } => Attributes::WorkflowTaskScheduledEventAttributes(
             history::WorkflowTaskScheduledEventAttributes {
                 task_queue: Some({
-                    // v1.31.0's `CurrentTaskQueue()` stamps `Kind: NORMAL` on the
-                    // scheduled event's task queue (mutable_state_impl.go:1314-1327
-                    // @ v1.31.0). The corpus asserts it on the speculative task
+                    // v1.32.0's `CurrentTaskQueue()` stamps `Kind: NORMAL` on the
+                    // scheduled event's task queue (mutable_state_impl.go:1437-1450
+                    // @ v1.32.0). The corpus asserts it on the speculative task
                     // materialized by a normal-queue schedule-to-start timeout
                     // (`ScheduleToStartTimeoutOnNormalTaskQueue`, event 5 Kind=1).
                     let mut tq = task_queue_from_domain(task_queue);
@@ -843,6 +1109,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             },
         ),
         HistoryEventKind::WorkflowTaskStarted {
+            worker_version,
+            build_id_redirect_counter,
             logical_seq: _,
             scheduled_event_id,
             attempt: _,
@@ -853,9 +1121,12 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             suggest_continue_as_new_reasons,
             target_worker_deployment_version_changed,
             target_version_changed_enabled: _,
+            target_revision_number: _,
             target_deployment_version: _,
         } => Attributes::WorkflowTaskStartedEventAttributes(
             history::WorkflowTaskStartedEventAttributes {
+                worker_version: worker_version.as_ref().map(stamp),
+                build_id_redirect_counter: *build_id_redirect_counter,
                 scheduled_event_id: *scheduled_event_id,
                 identity: identity.0.clone(),
                 request_id: request_id.clone(),
@@ -869,7 +1140,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     .collect(),
                 target_worker_deployment_version_changed:
                     *target_worker_deployment_version_changed,
-                ..Default::default()
             },
         ),
         HistoryEventKind::WorkflowTaskCompleted {
@@ -899,13 +1169,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     .map(|version| version.binary_checksum.clone())
                     .unwrap_or_default(),
                 worker_version: worker_version.as_ref().and_then(|version| {
-                    version
-                        .stamp
-                        .as_ref()
-                        .map(|stamp| proto_common::WorkerVersionStamp {
-                            build_id: stamp.build_id.clone(),
-                            use_versioning: stamp.use_versioning,
-                        })
+                    version.stamp.as_ref().map(stamp)
                 }),
                 versioning_behavior: versioning_behavior_to_proto(*versioning_behavior),
                 deployment_version: deployment_version.as_ref().map(deployment_version_to_proto),
@@ -953,6 +1217,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             },
         ),
         HistoryEventKind::ActivityTaskScheduled {
+            use_workflow_build_id,
             workflow_task_completed_event_id,
             activity_id,
             activity_type,
@@ -981,26 +1246,45 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 retry_policy: retry_policy.as_ref().map(retry_policy_to_proto),
                 workflow_task_completed_event_id: *workflow_task_completed_event_id,
                 priority: priority.as_ref().map(priority_to_proto),
-                ..Default::default()
+                use_workflow_build_id: *use_workflow_build_id,
             },
         ),
-        HistoryEventKind::ActivityTaskStarted {
-            activity_id: _,
+        HistoryEventKind::ActivityTaskStartedWithVersion {
             scheduled_event_id,
             attempt,
             identity,
             request_id,
             last_failure,
-        } => Attributes::ActivityTaskStartedEventAttributes(
-            history::ActivityTaskStartedEventAttributes {
-                scheduled_event_id: *scheduled_event_id,
-                identity: identity.0.clone(),
-                attempt: *attempt as i32,
-                request_id: request_id.clone(),
-                last_failure: last_failure.as_ref().map(payload_to_failure),
-                ..Default::default()
-            },
-        ),
+            ..
+        }
+        | HistoryEventKind::ActivityTaskStarted {
+            scheduled_event_id,
+            attempt,
+            identity,
+            request_id,
+            last_failure,
+            ..
+        } => {
+            let (worker_version, build_id_redirect_counter) = match &event.kind {
+                HistoryEventKind::ActivityTaskStartedWithVersion {
+                    worker_version,
+                    build_id_redirect_counter,
+                    ..
+                } => (Some(stamp(worker_version)), *build_id_redirect_counter),
+                _ => (None, 0),
+            };
+            Attributes::ActivityTaskStartedEventAttributes(
+                history::ActivityTaskStartedEventAttributes {
+                    worker_version,
+                    build_id_redirect_counter,
+                    scheduled_event_id: *scheduled_event_id,
+                    identity: identity.0.clone(),
+                    attempt: *attempt as i32,
+                    request_id: request_id.clone(),
+                    last_failure: last_failure.as_ref().map(payload_to_failure),
+                },
+            )
+        }
         HistoryEventKind::ActivityTaskCompleted {
             activity_id: _,
             scheduled_event_id,
@@ -1030,7 +1314,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             // A worker may fail an activity without a failure, and the event
             // then has none
             // (service/history/api/respondactivitytaskfailed/api.go:99-116
-            // @ v1.31.0).
+            // @ v1.32.0).
             let failure = payload_to_optional_failure(failure);
             Attributes::ActivityTaskFailedEventAttributes(
                 history::ActivityTaskFailedEventAttributes {
@@ -1058,7 +1342,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 // K2: the event carries the runtime-built timeout failure
                 // verbatim (message per common/util.go:95, the ScheduleToClose
                 // conversion, last_heartbeat_details —
-                // timer_queue_active_task_executor.go:301-345 @ v1.31.0). The
+                // timer_queue_active_task_executor.go:306-350 @ v1.32.0). The
                 // synthesized placeholder below serves only events written
                 // before the field existed.
                 failure: Some(failure.as_ref().map(payload_to_failure).unwrap_or_else(|| {
@@ -1207,6 +1491,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             ..
         } => Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(
             history::StartChildWorkflowExecutionInitiatedEventAttributes {
+                inherit_build_id: event.kind.inherit_build_id(),
                 namespace: namespace.clone().unwrap_or_default(),
                 workflow_id: child_workflow_id.0.clone(),
                 workflow_type: Some(proto_common::WorkflowType {
@@ -1216,16 +1501,26 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 input: Some(payloads_from_domain(input)),
                 namespace_id: namespace_id.0.to_string(),
                 header: header.as_ref().map(headers_from_domain),
-                memo: Some(memo_from_domain(memo)),
-                search_attributes: Some(search_attributes_from_domain(search_attributes)),
+                memo: tokeira_proto::conversions::common::filtered_memo_from_domain(memo),
+                search_attributes: tokeira_proto::conversions::common::filtered_search_attributes_from_domain(search_attributes),
                 workflow_execution_timeout: to_opt_proto_duration(*workflow_execution_timeout),
-                workflow_run_timeout: to_opt_proto_duration(*workflow_run_timeout),
+                // A child inherits the execution bound when its run limit is omitted.
+                // Validation also materializes zero when both are absent
+                // (service/history/api/command_attr_validator.go:551-553 and
+                // service/history/historybuilder/event_factory.go:862-864 @ v1.32.0).
+                workflow_run_timeout: Some(to_proto_duration(
+                    workflow_run_timeout.or(*workflow_execution_timeout).unwrap_or_default(),
+                )),
                 workflow_task_timeout: Some(to_proto_duration(*workflow_task_timeout)),
                 retry_policy: retry_policy.as_ref().map(retry_policy_to_proto),
                 cron_schedule: cron_schedule.clone().unwrap_or_default(),
                 workflow_task_completed_event_id: *workflow_task_completed_event_id,
                 parent_close_policy: parent_close_policy_i32(parent_close_policy),
                 priority: priority.as_ref().map(priority_to_proto),
+                // Even legacy inputs are recorded as the v0.32 oneof
+                // (service/history/historybuilder/event_factory.go:876 and
+                // common/worker_versioning/worker_versioning.go:1150-1183 @ v1.32.0).
+                versioning_override: event.kind.child_versioning_override().map(versioning_override_from_kernel),
                 workflow_id_reuse_policy: match event.kind.child_reuse_policy() {
                     Some(tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate) => enums::WorkflowIdReusePolicy::AllowDuplicate as i32,
                     Some(tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicateFailedOnly) => enums::WorkflowIdReusePolicy::AllowDuplicateFailedOnly as i32,
@@ -1434,8 +1729,19 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             input,
             header,
             control,
+        } | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
+            workflow_task_completed_event_id,
+            namespace_id,
+            namespace,
+            target_workflow_id,
+            target_run_id,
+            signal_name,
+            input,
+            header,
+            control,
         } => Attributes::SignalExternalWorkflowExecutionInitiatedEventAttributes(
             history::SignalExternalWorkflowExecutionInitiatedEventAttributes {
+                child_workflow_only: event.kind.child_workflow_only(),
                 workflow_task_completed_event_id: *workflow_task_completed_event_id,
                 namespace: namespace.clone().unwrap_or_default(),
                 namespace_id: namespace_id.0.to_string(),
@@ -1447,7 +1753,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 input: Some(payloads_from_domain(input)),
                 header: header.as_ref().map(headers_from_domain),
                 control: control.clone(),
-                ..Default::default()
             },
         ),
         HistoryEventKind::ExternalWorkflowExecutionSignaled {
@@ -1513,8 +1818,26 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             target_workflow_id,
             target_run_id,
             control,
+        } | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+            workflow_task_completed_event_id,
+            namespace_id,
+            namespace,
+            target_workflow_id,
+            target_run_id,
+            control,
+        }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
+            workflow_task_completed_event_id,
+            namespace_id,
+            namespace,
+            target_workflow_id,
+            target_run_id,
+            control,
+            ..
         } => Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
             history::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes {
+                reason: event.kind.external_cancel_reason().to_owned(),
+                child_workflow_only: event.kind.child_workflow_only(),
                 workflow_task_completed_event_id: *workflow_task_completed_event_id,
                 namespace: namespace.clone().unwrap_or_default(),
                 namespace_id: namespace_id.0.to_string(),
@@ -1523,7 +1846,6 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                     run_id: opt_run_id(target_run_id),
                 }),
                 control: control.clone(),
-                ..Default::default()
             },
         ),
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested {
@@ -1576,7 +1898,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         ),
         HistoryEventKind::NexusOperationScheduled {
             workflow_task_completed_event_id,
-            operation_id: _,
+            operation_id,
             endpoint,
             endpoint_id,
             service,
@@ -1588,6 +1910,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             start_to_close_timeout,
         } => Attributes::NexusOperationScheduledEventAttributes(
             history::NexusOperationScheduledEventAttributes {
+                // This same ID must identify every retry and the signal's
+                // request reference (components/nexusoperations/workflow/commands.go:220-234 @ v1.32.0).
+                request_id: operation_id.clone(),
                 endpoint: endpoint.clone(),
                 endpoint_id: endpoint_id.clone(),
                 service: service.clone(),
@@ -1612,7 +1937,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 request_id: operation_id.clone(),
                 // operation_token (field 5) is the handler-issued token the caller
                 // reads; operation_id (field 3, deprecated) carries the same value
-                // for v0.4-era readers (`@ v1.31.0`).
+                // for v0.4-era readers (`@ v1.32.0`).
                 operation_token: operation_token.clone(),
                 operation_id: operation_token.clone(),
                 ..Default::default()
@@ -1643,6 +1968,17 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ..Default::default()
             },
         ),
+        HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id,
+            scheduled_event_id,
+            failure,
+        } => Attributes::NexusOperationCanceledEventAttributes(
+            history::NexusOperationCanceledEventAttributes {
+                request_id: operation_id.clone(),
+                scheduled_event_id: *scheduled_event_id,
+                failure: Some(payload_to_failure(failure)),
+            },
+        ),
         HistoryEventKind::NexusOperationCanceled {
             operation_id,
             scheduled_event_id,
@@ -1654,11 +1990,10 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             history::NexusOperationCanceledEventAttributes {
                 request_id: operation_id.clone(),
                 scheduled_event_id: *scheduled_event_id,
-                // v1.31.0 wraps a CanceledFailureInfo cause inside the outer
-                // NexusOperationExecutionFailureInfo (`createNexusOperationFailure` +
-                // the OperationStateCanceled branch, `completion.go:88-104 @ v1.31.0`);
-                // the caller's `fut.Get` reads it to produce a NexusOperationError
-                // wrapping a CanceledError.
+                // Even without a handler failure the caller needs the operation
+                // wrapper and a canceled cause to recognize Nexus cancellation
+                // (components/nexusoperations/completion.go:90-114 and
+                // components/nexusoperations/executors.go:944-960 @ v1.32.0).
                 failure: Some(proto_failure::Failure {
                     message: "nexus operation completed unsuccessfully".to_string(),
                     failure_info: Some(
@@ -1699,9 +2034,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             history::NexusOperationTimedOutEventAttributes {
                 request_id: operation_id.clone(),
                 scheduled_event_id: *scheduled_event_id,
-                // v1.31.0 wraps a "operation timed out" TimeoutFailureInfo cause
+                // v1.32.0 wraps a "operation timed out" TimeoutFailureInfo cause
                 // inside the outer NexusOperationExecutionFailureInfo
-                // (`createNexusOperationFailure` + `recordOperationTimeout` @ v1.31.0);
+                // (`createNexusOperationFailure` + `recordOperationTimeout` @ v1.32.0);
                 // the conformance suite reads `.GetCause().GetTimeoutFailureInfo()`.
                 failure: Some(proto_failure::Failure {
                     message: "nexus operation completed unsuccessfully".to_string(),
@@ -1767,57 +2102,64 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 ..Default::default()
             },
         ),
+        // The earlier form holds the update's id, name and arguments, which
+        // are all of the request it can render.
         HistoryEventKind::WorkflowExecutionUpdateAccepted {
             update_id,
             update_name,
             input,
             accepted_request_sequencing_event_id,
-        } => Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
-            history::WorkflowExecutionUpdateAcceptedEventAttributes {
-                protocol_instance_id: update_id.clone(),
-                // The server's outgoing message id for the update request is
-                // `"{update_id}/request"` (`outgoingMessageID`,
-                // update/update.go:451-454, recorded on the accepted event by
-                // event_factory.go:424-440 @ v1.31.0; spec speculative-wft
-                // Req 7.1).
-                accepted_request_message_id: format!("{update_id}/request"),
-                accepted_request_sequencing_event_id: *accepted_request_sequencing_event_id,
-                accepted_request: Some(proto_update::Request {
-                    meta: Some(proto_update::Meta {
-                        update_id: update_id.clone(),
-                        identity: String::new(),
-                    }),
-                    input: Some(proto_update::Input {
-                        header: None,
-                        name: update_name.clone(),
-                        args: Some(payloads_from_domain(input)),
-                    }),
-                }),
-                ..Default::default()
-            },
+        } => update_accepted_attributes(
+            update_id,
+            *accepted_request_sequencing_event_id,
+            Some(update_request_to_proto(&AdmittedUpdateRequest::new(
+                update_id.clone(),
+                update_name.clone(),
+                input.clone(),
+            ))),
         ),
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+            update_id,
+            update_name: _,
+            accepted_request_sequencing_event_id,
+            accepted_request,
+        } => update_accepted_attributes(
+            update_id,
+            *accepted_request_sequencing_event_id,
+            accepted_request.as_ref().map(update_request_to_proto),
+        ),
+        // The earlier form was written only by a reset's reapply, so its
+        // origin is REAPPLY.
         HistoryEventKind::WorkflowExecutionUpdateAdmitted {
             update_id,
             update_name,
             input,
         } => Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(
             history::WorkflowExecutionUpdateAdmittedEventAttributes {
-                request: Some(proto_update::Request {
-                    meta: Some(proto_update::Meta {
-                        update_id: update_id.clone(),
-                        identity: String::new(),
-                    }),
-                    input: Some(proto_update::Input {
-                        header: None,
-                        name: update_name.clone(),
-                        args: Some(payloads_from_domain(input)),
-                    }),
-                }),
-                // The only admitted-event author today is the reset reapply
-                // path (UPDATE_ADMITTED_EVENT_ORIGIN_REAPPLY).
-                origin: tokeira_proto::enums::UpdateAdmittedEventOrigin::Reapply as i32,
+                request: Some(update_request_to_proto(&AdmittedUpdateRequest::new(
+                    update_id.clone(),
+                    update_name.clone(),
+                    input.clone(),
+                ))),
+                origin: enums::UpdateAdmittedEventOrigin::Reapply as i32,
             },
         ),
+        // `CreateWorkflowExecutionUpdateAdmittedEvent` writes the request and
+        // the origin (`service/history/historybuilder/event_factory.go:465-474
+        // @ v1.32.0`).
+        HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, origin } => {
+            Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(
+                history::WorkflowExecutionUpdateAdmittedEventAttributes {
+                    request: Some(update_request_to_proto(request)),
+                    origin: match origin {
+                        UpdateAdmittedOrigin::Unspecified => {
+                            enums::UpdateAdmittedEventOrigin::Unspecified
+                        }
+                        UpdateAdmittedOrigin::Reapply => enums::UpdateAdmittedEventOrigin::Reapply,
+                    } as i32,
+                },
+            )
+        }
         HistoryEventKind::WorkflowPropertiesModified {
             workflow_task_completed_event_id,
             patch,
@@ -1861,36 +2203,26 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         // speculative-wft K6, Req 7.2): serializes to the SAME public event
         // attributes, with the outcome's oneof carrying Success or Failure
         // (`CreateWorkflowExecutionUpdateCompletedEvent` writes
-        // `Meta`, `Outcome`, `AcceptedEventId`, event_factory.go:442-456
-        // @ v1.31.0).
+        // `Meta`, `Outcome`, `AcceptedEventId`, event_factory.go:450-464
+        // @ v1.32.0).
         HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
             update_id,
             update_name: _,
             accepted_event_id,
             outcome,
-        } => {
-            let outcome_value = match outcome {
-                tokeira_kernel::UpdateEventOutcome::Success(result) => {
-                    proto_update::outcome::Value::Success(payloads_from_domain(result))
-                }
-                tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
-                    proto_update::outcome::Value::Failure(payload_to_failure(failure))
-                }
-            };
-            Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
-                history::WorkflowExecutionUpdateCompletedEventAttributes {
-                    meta: Some(proto_update::Meta {
-                        update_id: update_id.clone(),
-                        identity: String::new(),
-                    }),
-                    outcome: Some(proto_update::Outcome {
-                        value: Some(outcome_value),
-                    }),
-                    accepted_event_id: *accepted_event_id,
-                    ..Default::default()
-                },
-            )
-        }
+        } => update_completed_attributes(update_id, "", *accepted_event_id, outcome),
+        // The event's meta is the worker's response meta: the update's id and
+        // the identity the worker sent
+        // (`service/history/workflow/update/update.go:775-785`;
+        // `service/history/historybuilder/event_factory.go:450-463
+        // @ v1.32.0`).
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+            update_id,
+            identity,
+            update_name: _,
+            accepted_event_id,
+            outcome,
+        } => update_completed_attributes(update_id, identity, *accepted_event_id, outcome),
         HistoryEventKind::WorkflowExecutionUpdateRejected {
             update_id,
             failure,
@@ -1907,6 +2239,23 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 },
             )
         }
+        // Only field 8 carries these callbacks. Setting the outer fields
+        // would attach them to the workflow itself (service/history/workflow/update/update.go:487-494
+        // and service/history/historybuilder/event_factory.go:413-429 @ v1.32.0).
+        HistoryEventKind::WorkflowUpdateCallbacksAttached { workflow_update_options } => {
+            Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
+                history::WorkflowExecutionOptionsUpdatedEventAttributes {
+                    workflow_update_options: workflow_update_options.iter().map(|entry|
+                        history::workflow_execution_options_updated_event_attributes::WorkflowUpdateOptionsUpdate {
+                            update_id: entry.update_id.clone(),
+                            attached_request_id: entry.attached_request_id.clone(),
+                            attached_completion_callbacks: decode_each(&entry.update_id, "attached_completion_callbacks", &entry.attached_completion_callbacks),
+                        }
+                    ).collect(),
+                    ..Default::default()
+                }
+            )
+        }
         HistoryEventKind::WorkflowExecutionOptionsUpdated {
             identity,
             versioning_override,
@@ -1918,16 +2267,16 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         } => {
             // Serialize the versioning override — the option `UpdateWorkflowExecutionOptions`
             // mutates. `Set` carries the value; `Clear` records `unset_versioning_override`
-            // (matching v1.31.0's `AddWorkflowExecutionOptionsUpdatedEvent(override, unset…)`).
+            // (matching v1.32.0's `AddWorkflowExecutionOptionsUpdatedEvent(override, unset…)`).
             let (versioning_override, unset_versioning_override) = match versioning_override {
                 FieldChange::Set(value) => (Some(versioning_override_from_kernel(value)), false),
                 FieldChange::Clear => (None, true),
                 FieldChange::Unchanged => (None, false),
             };
-            // v1.31.0 records the fully merged Priority value on every priority
+            // v1.32.0 records the fully merged Priority value on every priority
             // mutation. A whole-field clear is represented by an absent value,
             // while nested clears remain an explicit zero/empty field in the
-            // merged Priority (`updateworkflowoptions.MergeAndApply @ v1.31.0`).
+            // merged Priority (`updateworkflowoptions.MergeAndApply @ v1.32.0`).
             let priority = match priority {
                 FieldChange::Set(value) => Some(priority_to_proto(value)),
                 FieldChange::Clear | FieldChange::Unchanged => None,
@@ -1935,9 +2284,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             // The on-conflict attachment fields land IN the attributes:
             // `CreateWorkflowExecutionOptionsUpdatedEvent` puts AttachedRequestId
             // and AttachedCompletionCallbacks into the event attributes
-            // (`historybuilder/event_factory.go:413-414 @ v1.31.0`); an empty
+            // (`historybuilder/event_factory.go:418-419 @ v1.32.0`); an empty
             // string means the update attached no request id. Attached links are
-            // event-level (`event.Links = links`, event_factory.go:419) and are
+            // event-level (`event.Links = links`, event_factory.go:427) and are
             // projected by `event_links`, not here. The `completion_callbacks`
             // FieldChange (a full replacement, distinct from attach) has no wire
             // field on these attributes.
@@ -1961,23 +2310,38 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
     }
 }
 
-/// Project a kernel `VersioningOverride` onto the proto `VersioningOverride`, mirroring the
-/// gRPC start/describe projection but using this module's deployment-version helper to keep
-/// the serializer self-contained.
-fn versioning_override_from_kernel(
+/// History and options responses carry only the stored oneof. Describe
+/// backfills legacy fields separately (common/worker_versioning/worker_versioning.go:1131-1156 @ v1.32.0).
+pub(crate) fn versioning_override_from_kernel(
     value: &VersioningOverride,
 ) -> workflow_proto::VersioningOverride {
     match value {
-        VersioningOverride::Pinned { version } => workflow_proto::VersioningOverride {
-            r#override: Some(workflow_proto::versioning_override::Override::Pinned(
-                workflow_proto::versioning_override::PinnedOverride {
-                    behavior: workflow_proto::versioning_override::PinnedOverrideBehavior::Pinned
-                        as i32,
-                    version: Some(deployment_version_to_proto(version)),
+        VersioningOverride::OneTime { target } => workflow_proto::VersioningOverride {
+            r#override: Some(workflow_proto::versioning_override::Override::OneTime(
+                workflow_proto::versioning_override::OneTimeOverride {
+                    target_deployment_version: Some(deployment_version_to_proto(target)),
                 },
             )),
             ..Default::default()
         },
+        VersioningOverride::Pinned { version }
+        | VersioningOverride::PinnedUnrecognised { version, .. } => {
+            workflow_proto::VersioningOverride {
+                r#override: Some(workflow_proto::versioning_override::Override::Pinned(
+                    workflow_proto::versioning_override::PinnedOverride {
+                        behavior: match value {
+                            VersioningOverride::PinnedUnrecognised { behavior, .. } => *behavior,
+                            _ => {
+                                workflow_proto::versioning_override::PinnedOverrideBehavior::Pinned
+                                    as i32
+                            }
+                        },
+                        version: Some(deployment_version_to_proto(version)),
+                    },
+                )),
+                ..Default::default()
+            }
+        }
         VersioningOverride::AutoUpgrade => workflow_proto::VersioningOverride {
             r#override: Some(workflow_proto::versioning_override::Override::AutoUpgrade(
                 true,
@@ -2023,16 +2387,18 @@ fn inherited_auto_upgrade_info(
 }
 
 fn declined_target_version_to_proto(
-    target: &VersionTarget,
-) -> history::DeclinedTargetVersionUpgrade {
-    let deployment_version = match target {
+    info: &WorkflowVersioningInfo,
+) -> Option<history::DeclinedTargetVersionUpgrade> {
+    // A present wrapper can decline unversioned routing. It still carries
+    // the revision (service/history/workflow/mutable_state_impl.go:2859-2865 @ v1.32.0).
+    let deployment_version = match info.declined_target_version_upgrade.as_ref()? {
         VersionTarget::Unversioned => None,
         VersionTarget::Deployment(version) => Some(deployment_version_to_proto(version)),
     };
-    history::DeclinedTargetVersionUpgrade {
+    Some(history::DeclinedTargetVersionUpgrade {
         deployment_version,
-        revision_number: 0,
-    }
+        revision_number: info.declined_revision,
+    })
 }
 
 fn continue_as_new_versioning_behavior_i32(value: ContinueAsNewVersioningBehavior) -> i32 {
@@ -2102,6 +2468,7 @@ fn retry_state_i32(s: &RetryState) -> i32 {
 fn wft_failed_cause_i32(c: &WorkflowTaskFailedCause) -> i32 {
     use tokeira_proto::enums::WorkflowTaskFailedCause as C;
     (match c {
+        WorkflowTaskFailedCause::Reported(value) => return *value,
         WorkflowTaskFailedCause::NonDeterminismError => C::NonDeterministicError,
         WorkflowTaskFailedCause::BadScheduleActivityAttributes => C::BadScheduleActivityAttributes,
         WorkflowTaskFailedCause::BadStartTimerAttributes => C::BadStartTimerAttributes,
@@ -2189,7 +2556,7 @@ fn activity_timeout_type_i32(timeout_type: &str) -> i32 {
 }
 
 /// Map the kernel's typed Nexus timeout to the proto `enums.TimeoutType` carried
-/// in the timeout failure's `TimeoutFailureInfo` (`executors.go:583-608 @ v1.31.0`).
+/// in the timeout failure's `TimeoutFailureInfo` (`executors.go:646-671 @ v1.32.0`).
 fn nexus_timeout_type_i32(timeout_type: &tokeira_kernel::NexusTimeoutType) -> i32 {
     use tokeira_kernel::NexusTimeoutType as N;
     use tokeira_proto::enums::TimeoutType as T;
@@ -2203,6 +2570,7 @@ fn nexus_timeout_type_i32(timeout_type: &tokeira_kernel::NexusTimeoutType) -> i3
 fn start_child_workflow_failed_cause_i32(cause: &str) -> i32 {
     use tokeira_proto::enums::StartChildWorkflowExecutionFailedCause as C;
     match cause {
+        "INVALID_VERSIONING_OVERRIDE" => C::InvalidVersioningOverride as i32,
         "WORKFLOW_ALREADY_EXISTS" | "WorkflowAlreadyExists" => C::WorkflowAlreadyExists as i32,
         "NAMESPACE_NOT_FOUND" | "NamespaceNotFound" => C::NamespaceNotFound as i32,
         _ => C::Unspecified as i32,
@@ -2248,12 +2616,48 @@ mod tests {
         event::{HistoryEvent, HistoryEventKind},
         state::{CallbackState, CallbackTrigger, ParentClosePolicy},
     };
-    use tokeira_proto::conversions::common::failure_to_payload;
+    use tokeira_proto::{
+        conversions::common::failure_to_payload,
+        workflowservice::{PollWorkflowTaskQueueResponse, RespondWorkflowTaskCompletedResponse},
+    };
     use tokeira_types::{
         Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads, RetryPolicy, RunId, RunKey,
         SearchAttributes, TaskQueueName, WorkerIdentity, WorkflowId, WorkflowType,
     };
     use uuid::Uuid;
+
+    #[test]
+    fn reported_causes_keep_the_wire_number_and_named_routes() {
+        for value in (0..=41).chain([i32::MIN, -1, i32::MAX]) {
+            let cause = crate::grpc::translate::wft_failed_cause_from_proto(value);
+            assert_eq!(wft_failed_cause_i32(&cause), value);
+            match value {
+                36 => assert_eq!(cause, WorkflowTaskFailedCause::GrpcMessageTooLarge),
+                0
+                | 7
+                | 9
+                | 12
+                | 13
+                | 18
+                | 19
+                | 21
+                | 22
+                | 31
+                | 34
+                | 35
+                | 37..=41
+                | i32::MIN
+                | -1
+                | i32::MAX => assert_eq!(cause, WorkflowTaskFailedCause::Reported(value)),
+                _ => assert!(!matches!(cause, WorkflowTaskFailedCause::Reported(_))),
+            }
+        }
+        assert_eq!(
+            WorkflowTaskFailedCause::Reported(38).as_str(),
+            "ExternalStorageFailure"
+        );
+        assert_eq!(WorkflowTaskFailedCause::Reported(-42).as_str(), "-42");
+    }
 
     fn arb_payloads() -> impl Strategy<Value = Payloads> {
         Just(Payloads::default())
@@ -2452,6 +2856,8 @@ mod tests {
             }),
             (1u64..100, 1i64..100, 1u32..5).prop_map(|(seq, sched, att)| {
                 HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None,
+                    build_id_redirect_counter: 0,
                     suggest_continue_as_new_reasons: Vec::new(),
                     logical_seq: LogicalTaskSeq(seq),
                     scheduled_event_id: sched,
@@ -2462,6 +2868,7 @@ mod tests {
                     suggest_continue_as_new: false,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 }
             }),
@@ -2493,6 +2900,7 @@ mod tests {
             )
                 .prop_map(|(aid, at, tq, input, hdr, rp, s2c, s2s, stc, hb)| {
                     HistoryEventKind::ActivityTaskScheduled {
+                        use_workflow_build_id: false,
                         workflow_task_completed_event_id: 4,
                         activity_id: aid,
                         activity_type: at,
@@ -2683,9 +3091,160 @@ mod tests {
         ]
     }
 
+    // Feature: v132-lifecycle-fidelity, Property 25: update event forms
+    // The earlier forms render what they hold, an update's id, name and
+    // arguments, and the current forms render the request and the worker's
+    // identity (event_factory.go:432-474 @ v1.32.0).
+    #[test]
+    fn update_event_forms_render_what_they_hold() {
+        let args = Payloads(vec![Payload::new(b"args".to_vec())]);
+        let bare = proto_update::Request {
+            meta: Some(proto_update::Meta {
+                update_id: "update".into(),
+                identity: String::new(),
+            }),
+            input: Some(proto_update::Input {
+                header: None,
+                name: "handler".into(),
+                args: Some(payloads_from_domain(&args)),
+            }),
+            ..Default::default()
+        };
+        let render = |kind| {
+            let mut history = history_to_proto(&[HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
+                event_id: 9,
+                happened_at: OffsetDateTime::UNIX_EPOCH,
+                kind,
+            }]);
+            let event = history.events.remove(0);
+            (event.event_type, event.attributes.expect("attributes"))
+        };
+        let accepted = |accepted_request| {
+            (
+                enums::EventType::WorkflowExecutionUpdateAccepted as i32,
+                Attributes::WorkflowExecutionUpdateAcceptedEventAttributes(
+                    history::WorkflowExecutionUpdateAcceptedEventAttributes {
+                        protocol_instance_id: "update".into(),
+                        accepted_request_message_id: "update/request".into(),
+                        accepted_request_sequencing_event_id: 4,
+                        accepted_request,
+                    },
+                ),
+            )
+        };
+        let admitted = |origin| {
+            (
+                enums::EventType::WorkflowExecutionUpdateAdmitted as i32,
+                Attributes::WorkflowExecutionUpdateAdmittedEventAttributes(
+                    history::WorkflowExecutionUpdateAdmittedEventAttributes {
+                        request: Some(bare.clone()),
+                        origin: origin as i32,
+                    },
+                ),
+            )
+        };
+        let success = proto_update::outcome::Value::Success(payloads_from_domain(&args));
+        let completed = |identity: &str, value: Option<proto_update::outcome::Value>| {
+            (
+                enums::EventType::WorkflowExecutionUpdateCompleted as i32,
+                Attributes::WorkflowExecutionUpdateCompletedEventAttributes(
+                    history::WorkflowExecutionUpdateCompletedEventAttributes {
+                        meta: Some(proto_update::Meta {
+                            update_id: "update".into(),
+                            identity: identity.into(),
+                        }),
+                        outcome: Some(proto_update::Outcome { value }),
+                        accepted_event_id: 8,
+                    },
+                ),
+            )
+        };
+        let request = AdmittedUpdateRequest::new("update", "handler", args.clone());
+        let outcome = tokeira_kernel::UpdateEventOutcome::Success(args.clone());
+
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateAccepted {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                input: args.clone(),
+                accepted_request_sequencing_event_id: 4,
+            }),
+            accepted(Some(bare.clone()))
+        );
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                accepted_request_sequencing_event_id: 4,
+                accepted_request: None,
+            }),
+            accepted(None)
+        );
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateAdmitted {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                input: args.clone(),
+            }),
+            admitted(enums::UpdateAdmittedEventOrigin::Reapply)
+        );
+        for (origin, rendered) in [
+            (
+                UpdateAdmittedOrigin::Unspecified,
+                enums::UpdateAdmittedEventOrigin::Unspecified,
+            ),
+            (
+                UpdateAdmittedOrigin::Reapply,
+                enums::UpdateAdmittedEventOrigin::Reapply,
+            ),
+        ] {
+            assert_eq!(
+                render(HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                    request: request.clone(),
+                    origin,
+                }),
+                admitted(rendered)
+            );
+        }
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+                update_id: "update".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 8,
+                outcome: outcome.clone(),
+            }),
+            completed("", Some(success.clone()))
+        );
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "update".into(),
+                identity: "worker".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 8,
+                outcome,
+            }),
+            completed("worker", Some(success))
+        );
+        // The outcome is set, and holds nothing.
+        assert_eq!(
+            render(HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "update".into(),
+                identity: "worker".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 8,
+                outcome: tokeira_kernel::UpdateEventOutcome::Empty,
+            }),
+            completed("worker", None)
+        );
+    }
+
     fn arb_history_event() -> impl Strategy<Value = HistoryEvent> {
         (1i64..10000, arb_timestamp(), arb_history_event_kind()).prop_map(|(eid, ts, kind)| {
             HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: eid,
                 happened_at: ts,
                 kind,
@@ -2748,9 +3307,13 @@ mod tests {
             reasons in arb_recorded_reasons(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 3,
                 happened_at: OffsetDateTime::from_unix_timestamp(1_000).unwrap(),
                 kind: HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None,
+                    build_id_redirect_counter: 0,
                     logical_seq: LogicalTaskSeq(1),
                     scheduled_event_id: 2,
                     attempt: 1,
@@ -2761,6 +3324,7 @@ mod tests {
                     suggest_continue_as_new_reasons: reasons.clone(),
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 },
             };
@@ -2803,6 +3367,8 @@ mod tests {
         fn lifecycle_links_project_on_outer_events(links in arb_lifecycle_links()) {
             let timestamp = OffsetDateTime::from_unix_timestamp(1_000).unwrap();
             let cancel = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 2,
                 happened_at: timestamp,
                 kind: HistoryEventKind::WorkflowExecutionCancelRequested {
@@ -2815,6 +3381,8 @@ mod tests {
                 },
             };
             let terminate = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 3,
                 happened_at: timestamp,
                 kind: HistoryEventKind::WorkflowExecutionTerminated {
@@ -2844,6 +3412,8 @@ mod tests {
             nonfirst_local_activity_execution_attempts: 4,
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowTaskCompleted {
@@ -2868,16 +3438,49 @@ mod tests {
         }
     }
 
-    // Conformance guard: `WorkflowExecutionOptionsUpdated` has no SDK `ProcessEvent`
-    // handler, so the worker fails replay with `ErrUnknownHistoryEvent` unless the
-    // event is flagged ignorable. A UseExisting Nexus-caller attach records this
-    // event against the running handler workflow, where it lands in worker-delivered
-    // history. v1.31.0 sets `WorkerMayIgnore = true` on it
-    // (CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go @ v1.31.0); we
-    // must too, or the handler workflow never completes.
     #[test]
-    fn options_updated_event_is_worker_ignorable() {
-        let event = HistoryEvent {
+    fn update_attachment_sets_only_nested_options_and_is_ignorable() {
+        let callback = proto_common::Callback {
+            variant: Some(proto_common::callback::Variant::Nexus(
+                proto_common::callback::Nexus {
+                    url: "https://callback.test".into(),
+                    header: Default::default(),
+                },
+            )),
+            links: vec![proto_common::Link::default()],
+        };
+        let event = history_event_to_proto(&HistoryEvent {
+            kind: HistoryEventKind::WorkflowUpdateCallbacksAttached {
+                workflow_update_options: vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                    update_id: "update".into(),
+                    attached_request_id: "second".into(),
+                    attached_completion_callbacks: vec![callback.encode_to_vec(), Vec::new()],
+                }],
+            },
+            ..options_updated_event()
+        });
+        assert!(event.worker_may_ignore);
+        assert!(event.links.is_empty());
+        assert_eq!(
+            event.event_type,
+            enums::EventType::WorkflowExecutionOptionsUpdated as i32
+        );
+        assert_eq!(event.attributes, Some(Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(
+            history::WorkflowExecutionOptionsUpdatedEventAttributes {
+                workflow_update_options: vec![history::workflow_execution_options_updated_event_attributes::WorkflowUpdateOptionsUpdate {
+                    update_id: "update".into(),
+                    attached_request_id: "second".into(),
+                    attached_completion_callbacks: vec![callback, proto_common::Callback::default()],
+                }],
+                ..Default::default()
+            }
+        )));
+    }
+
+    fn options_updated_event() -> HistoryEvent {
+        HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 4,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -2889,7 +3492,19 @@ mod tests {
                 attached_request_id: Some("req-attach".to_string()),
                 priority: tokeira_kernel::command::FieldChange::Unchanged,
             },
-        };
+        }
+    }
+
+    // Conformance guard: `WorkflowExecutionOptionsUpdated` has no SDK `ProcessEvent`
+    // handler, so the worker fails replay with `ErrUnknownHistoryEvent` unless the
+    // event is flagged ignorable. A UseExisting Nexus-caller attach records this
+    // event against the running handler workflow, where it lands in worker-delivered
+    // history. v1.32.0 sets `WorkerMayIgnore = true` on it
+    // (CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go @ v1.32.0); we
+    // must too, or the handler workflow never completes.
+    #[test]
+    fn options_updated_event_is_worker_ignorable() {
+        let event = options_updated_event();
 
         assert!(
             history_event_to_proto(&event).worker_may_ignore,
@@ -2900,7 +3515,7 @@ mod tests {
     // Feature: on-conflict attach history fidelity — the attach fields land in
     // the event attributes and the attached links on event-level links,
     // mirroring CreateWorkflowExecutionOptionsUpdatedEvent
-    // (event_factory.go:413-419 @ v1.31.0).
+    // (event_factory.go:418-427 @ v1.32.0).
     #[test]
     fn options_updated_event_projects_attach_fields() {
         let callback = tokeira_kernel::CompletionCallback {
@@ -2924,6 +3539,8 @@ mod tests {
             reference: None,
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -2955,6 +3572,8 @@ mod tests {
 
         // No attach → empty attribute string (workflow_test.go:403 asserts Empty).
         let bare = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -2985,9 +3604,13 @@ mod tests {
     #[test]
     fn ordinary_event_is_not_worker_ignorable() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 suggest_continue_as_new_reasons: Vec::new(),
                 logical_seq: LogicalTaskSeq(1),
                 scheduled_event_id: 2,
@@ -2998,6 +3621,7 @@ mod tests {
                 suggest_continue_as_new: false,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         };
@@ -3008,6 +3632,8 @@ mod tests {
     #[test]
     fn workflow_started_golden_example() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3064,9 +3690,13 @@ mod tests {
         }
 
         let eager = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+                inherited_build_id: None,
+                source_version_stamp: None,
                 initiator: None,
                 workflow_type: WorkflowType("MyWorkflow".to_string()),
                 task_queue: TaskQueueName("default".to_string()),
@@ -3118,6 +3748,8 @@ mod tests {
         let mut header = BTreeMap::new();
         header.insert("x-signal".to_string(), Payload::new(b"metadata".to_vec()));
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionSignaled {
@@ -3148,6 +3780,8 @@ mod tests {
         let mut callback_header = BTreeMap::new();
         callback_header.insert("x-callback".to_string(), "value".to_string());
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3247,6 +3881,8 @@ mod tests {
     #[test]
     fn cron_schedule_field_set() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3298,6 +3934,8 @@ mod tests {
     #[test]
     fn non_schedule_start_empty_cron() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3349,9 +3987,12 @@ mod tests {
     #[test]
     fn activity_scheduled_golden_example() {
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 5,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: 4,
                 activity_id: "act-1".to_string(),
                 activity_type: "activity-type".to_string(),
@@ -3385,6 +4026,8 @@ mod tests {
     fn timer_started_golden_example() {
         let fire_at = OffsetDateTime::from_unix_timestamp(5000).unwrap();
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 10,
             happened_at: OffsetDateTime::from_unix_timestamp(4000).unwrap(),
             kind: HistoryEventKind::TimerStarted {
@@ -3406,9 +4049,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn child_workflow_golden_example() {
-        let event = HistoryEvent {
+    fn child_initiated_event() -> HistoryEvent {
+        HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 20,
             happened_at: OffsetDateTime::from_unix_timestamp(3000).unwrap(),
             kind: HistoryEventKind::StartChildWorkflowExecutionInitiated {
@@ -3430,7 +4074,12 @@ mod tests {
                 parent_close_policy: ParentClosePolicy::Terminate,
                 priority: None,
             },
-        };
+        }
+    }
+
+    #[test]
+    fn child_workflow_golden_example() {
+        let event = child_initiated_event();
         let proto = history_event_to_proto(&event);
         assert_eq!(
             proto.event_type,
@@ -3490,6 +4139,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind: HistoryEventKind::WorkflowExecutionFailed {
@@ -3521,6 +4172,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 7,
                 happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
                 kind: HistoryEventKind::ActivityTaskFailed {
@@ -3553,6 +4206,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 15,
                 happened_at: OffsetDateTime::from_unix_timestamp(3000).unwrap(),
                 kind: HistoryEventKind::ChildWorkflowExecutionFailed {
@@ -3588,6 +4243,8 @@ mod tests {
         ) {
             let payload = make_failure_payload(&failure);
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 8,
                 happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
                 kind: HistoryEventKind::WorkflowTaskFailed {
@@ -3664,6 +4321,8 @@ mod tests {
                 },
             };
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
                 kind,
@@ -3709,6 +4368,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 5,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionFailed {
@@ -3761,6 +4422,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 7,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::ActivityTaskFailed {
@@ -3799,6 +4462,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 8,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::WorkflowTaskFailed {
@@ -3839,6 +4504,8 @@ mod tests {
             ..Default::default()
         };
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 9,
             happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
             kind: HistoryEventKind::MarkerRecorded {
@@ -3861,6 +4528,65 @@ mod tests {
     }
 
     #[test]
+    fn nexus_failure_depth_fits_a_workflow_task_returned_with_history() {
+        let mut failure = proto_failure::Failure {
+            message: "leaf".into(),
+            failure_info: Some(proto_failure::failure::FailureInfo::ApplicationFailureInfo(
+                proto_failure::ApplicationFailureInfo {
+                    details: Some(proto_common::Payloads {
+                        payloads: vec![proto_common::Payload {
+                            external_payloads: vec![
+                                proto_common::payload::ExternalPayloadDetails { size_bytes: 3 },
+                            ],
+                            ..Default::default()
+                        }],
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        };
+        // The deepest reply contains both generated wrappers and the
+        // handler's chain (temporal/api/workflowservice/v1/request_response.proto:343,470).
+        for _ in 1..(90 + 2) {
+            failure = proto_failure::Failure {
+                cause: Some(Box::new(failure)),
+                ..Default::default()
+            };
+        }
+        let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 5,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind: HistoryEventKind::NexusOperationFailed {
+                operation_id: "op".into(),
+                scheduled_event_id: 4,
+                failure: make_failure_payload(&failure),
+            },
+        };
+        let response = RespondWorkflowTaskCompletedResponse {
+            workflow_task: Some(PollWorkflowTaskQueueResponse {
+                history: Some(history::History {
+                    events: vec![history_event_to_proto(&event)],
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let decoded =
+            RespondWorkflowTaskCompletedResponse::decode(response.encode_to_vec().as_slice())
+                .unwrap();
+        let history = decoded.workflow_task.unwrap().history.unwrap();
+        let Some(Attributes::NexusOperationFailedEventAttributes(attrs)) =
+            &history.events[0].attributes
+        else {
+            panic!()
+        };
+        assert_eq!(attrs.failure.as_ref(), Some(&failure));
+    }
+
+    #[test]
     fn golden_corrupted_payload_produces_fallback_failure() {
         let corrupted = Payload {
             data: b"not valid proto bytes".to_vec(),
@@ -3870,6 +4596,66 @@ mod tests {
         let decoded = payload_to_failure(&corrupted);
         assert_eq!(decoded.message, "not valid proto bytes");
         assert!(decoded.failure_info.is_none());
+    }
+
+    fn arb_wire_payload() -> impl Strategy<Value = proto_common::Payload> {
+        (
+            proptest::collection::vec(any::<u8>(), 0..8),
+            proptest::collection::btree_map(
+                "[a-zA-Z]{1,8}",
+                proptest::collection::vec(any::<u8>(), 0..8),
+                0..4,
+            ),
+            proptest::collection::vec(0i64..1_000, 0..2),
+        )
+            .prop_map(|(data, metadata, sizes)| proto_common::Payload {
+                data,
+                metadata,
+                external_payloads: sizes
+                    .into_iter()
+                    .map(|size_bytes| proto_common::payload::ExternalPayloadDetails { size_bytes })
+                    .collect(),
+            })
+    }
+
+    proptest! {
+        // A payload comes back from recorded history as it was sent, with
+        // every metadata value byte for byte, UTF-8 or not.
+        #[test]
+        fn payload_metadata_round_trips_through_recorded_history(
+            input in proptest::collection::vec(arb_wire_payload(), 0..3),
+            header in proptest::collection::btree_map("[a-z]{1,6}", arb_wire_payload(), 0..3),
+        ) {
+            let input = proto_common::Payloads { payloads: input };
+            let header = proto_common::Header { fields: header };
+            let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
+                event_id: 5,
+                happened_at: OffsetDateTime::UNIX_EPOCH,
+                kind: HistoryEventKind::WorkflowExecutionSignaled {
+                    signal_name: "signal".into(),
+                    input: payloads_to_domain(&input),
+                    header: Some(headers_to_domain(&header)),
+                    links: Vec::new(),
+                    request_id: "request".into(),
+                    identity: None,
+                },
+            };
+            let run_key = RunKey(Uuid::from_u128(1));
+            let stored = tokeira_storage::codec::encode_history_events(&[event]).unwrap();
+            let recorded = tokeira_storage::codec::decode_history_events(run_key, &stored).unwrap();
+            let mut history =
+                tokeira_proto::history::History::decode(serialize_history(&recorded).as_slice())
+                    .unwrap();
+            let Some(Attributes::WorkflowExecutionSignaledEventAttributes(attributes)) =
+                history.events.remove(0).attributes
+            else {
+                panic!("expected WorkflowExecutionSignaled attributes");
+            };
+            prop_assert_eq!(attributes.input, Some(input));
+            prop_assert_eq!(attributes.header, Some(header));
+        }
     }
 
     fn arb_namespace_id() -> impl Strategy<Value = NamespaceId> {
@@ -3888,6 +4674,72 @@ mod tests {
         proptest::option::of(arb_payloads())
     }
 
+    // With no time-skipping state there is nothing to propagate to
+    // successors or children (service/history/workflow/timeskipping.go:132-200 @ v1.32.0).
+    #[test]
+    fn history_omits_time_skipping_state() {
+        let started = make_started_event(None, None, None, 0, None, None, None);
+        for event in [started, child_initiated_event(), options_updated_event()] {
+            let proto = history_event_to_proto(&event);
+            assert_ne!(
+                proto.event_type,
+                tokeira_proto::enums::EventType::WorkflowExecutionTimeSkippingTransitioned as i32
+            );
+            match proto.attributes.unwrap() {
+                Attributes::WorkflowExecutionStartedEventAttributes(attrs) => {
+                    assert!(attrs.time_skipping_config.is_none());
+                    assert!(attrs.time_skipping_state_propagation.is_none());
+                }
+                Attributes::StartChildWorkflowExecutionInitiatedEventAttributes(attrs) => {
+                    assert!(attrs.time_skipping_config.is_none());
+                    assert!(attrs.time_skipping_state_propagation.is_none());
+                }
+                Attributes::WorkflowExecutionOptionsUpdatedEventAttributes(attrs) => {
+                    assert!(attrs.time_skipping_config.is_none());
+                    assert!(!attrs.time_skipping_config_updated);
+                }
+                other => panic!("unexpected attributes: {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn replay_preserves_nul_in_previously_accepted_history() {
+        let mut event = make_started_event(None, None, None, 0, None, None, None);
+        let HistoryEventKind::WorkflowExecutionStarted {
+            search_attributes,
+            workflow_type,
+            ..
+        } = &mut event.kind
+        else {
+            unreachable!()
+        };
+        workflow_type.0 = "old\0type".into();
+        let value = tokeira_types::SearchAttrValue::KeywordList(vec!["a\0b".into()]);
+        search_attributes.0.insert("Tags".into(), value.clone());
+        let run_key = RunKey::new();
+        let stored = tokeira_storage::codec::encode_history_events(&[event]).unwrap();
+        let recorded = tokeira_storage::codec::decode_history_events(run_key, &stored).unwrap();
+        let state = BasicKernel
+            .replay_history_prefix(
+                ReplayContext {
+                    run_key,
+                    namespace_id: NamespaceId::new(),
+                    workflow_id: WorkflowId("workflow".into()),
+                    run_id: RunId::new(),
+                    deployment: None,
+                    build_id: None,
+                    parent_run_key: None,
+                    parent_workflow_id: None,
+                    first_run_started_at: None,
+                },
+                &recorded,
+            )
+            .unwrap();
+        assert_eq!(state.workflow_type.0, "old\0type");
+        assert_eq!(state.search_attributes.0["Tags"], value);
+    }
+
     fn make_started_event(
         parent_workflow_id: Option<WorkflowId>,
         parent_run_id: Option<RunId>,
@@ -3898,6 +4750,8 @@ mod tests {
         last_completion_result: Option<Payloads>,
     ) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -4031,6 +4885,39 @@ mod tests {
         }
     }
 
+    fn continued_event(failure: Option<Payload>, last_result: Option<Payloads>) -> HistoryEvent {
+        HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 1,
+            happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
+            kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                inherit_build_id: false,
+                workflow_task_completed_event_id: 4,
+                new_run_id: RunId(Uuid::from_u128(42)),
+                workflow_type: WorkflowType("W".to_string()),
+                task_queue: TaskQueueName("q".to_string()),
+                input: Payloads::default(),
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                workflow_execution_timeout: None,
+                workflow_run_timeout: None,
+                workflow_task_timeout: time::Duration::seconds(10),
+                retry_policy: None,
+                initiator: ContinueAsNewInitiator::Workflow,
+                failure,
+                last_completion_result: last_result,
+                backoff_start_interval: None,
+                cron_schedule: None,
+                header: None,
+                initial_versioning_behavior: ContinueAsNewVersioningBehavior::Unspecified,
+                successor_versioning_info: None,
+            },
+        }
+    }
+
+    mod workflow_timeouts;
+
     // ── 7.3: WorkflowExecutionContinuedAsNew enriched fields serialization (Property 6) ──
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
@@ -4040,32 +4927,7 @@ mod tests {
             failure in arb_opt_failure_payload(),
             last_result in arb_opt_payloads(),
         ) {
-            let event = HistoryEvent {
-                event_id: 1,
-                happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
-                kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
-                    workflow_task_completed_event_id: 4,
-                    new_run_id: RunId(Uuid::from_u128(42)),
-                    workflow_type: WorkflowType("W".to_string()),
-                    task_queue: TaskQueueName("q".to_string()),
-                    input: Payloads::default(),
-                    memo: Memo::default(),
-                    search_attributes: SearchAttributes::default(),
-                    workflow_execution_timeout: None,
-                    workflow_run_timeout: None,
-                    workflow_task_timeout: time::Duration::seconds(10),
-                    retry_policy: None,
-                    initiator: ContinueAsNewInitiator::Workflow,
-                    failure: failure.clone(),
-                    last_completion_result: last_result.clone(),
-                    backoff_start_interval: None,
-                    cron_schedule: None,
-                    header: None,
-                    initial_versioning_behavior:
-                        ContinueAsNewVersioningBehavior::Unspecified,
-                    successor_versioning_info: None,
-                },
-            };
+            let event = continued_event(failure.clone(), last_result.clone());
             let proto = history_event_to_proto(&event);
             match proto.attributes.unwrap() {
                 Attributes::WorkflowExecutionContinuedAsNewEventAttributes(attrs) => {
@@ -4090,16 +4952,21 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
+        // Feature: v132-child-workflow-ids, Property 5
+        // Each external initiation carries its own restriction and control on the wire.
         #[test]
         fn prop_signal_external_control_field(
+            child_only in any::<bool>(),
             control in "[a-z0-9]{0,20}",
             wid in arb_workflow_id(),
             rid in arb_opt_run_id(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
-                kind: HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
+                kind: if child_only { HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly {
                     workflow_task_completed_event_id: 4,
                     namespace_id: NamespaceId(uuid::Uuid::nil()),
                     namespace: None,
@@ -4109,7 +4976,17 @@ mod tests {
                     input: Payloads::default(),
                     header: None,
                     control: control.clone(),
-                },
+                } } else { HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
+                    workflow_task_completed_event_id: 4,
+                    namespace_id: NamespaceId(uuid::Uuid::nil()),
+                    namespace: None,
+                    target_workflow_id: wid,
+                    target_run_id: rid,
+                    signal_name: "sig".to_string(),
+                    input: Payloads::default(),
+                    header: None,
+                    control: control.clone(),
+                } },
             };
             let proto = history_event_to_proto(&event);
             match proto.attributes.unwrap() {
@@ -4117,6 +4994,7 @@ mod tests {
                     attrs,
                 ) => {
                     prop_assert_eq!(&attrs.control, &control);
+                    prop_assert_eq!(attrs.child_workflow_only, child_only);
                 }
                 other => panic!("unexpected attributes: {other:?}"),
             }
@@ -4140,7 +5018,7 @@ mod tests {
                     initiated_event_id: 4, started_event_id: 6,
                 }
             };
-            let wire = history_event_to_proto(&HistoryEvent { event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind });
+            let wire = history_event_to_proto(&HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind });
             let execution = match wire.attributes.unwrap() {
                 Attributes::ChildWorkflowExecutionTerminatedEventAttributes(attributes) => attributes.workflow_execution.unwrap(),
                 Attributes::ChildWorkflowExecutionTimedOutEventAttributes(attributes) => {
@@ -4173,7 +5051,7 @@ mod tests {
                     namespace_id, namespace: Some("destination".into()), target_workflow_id, target_run_id, metadata,
                     cause: "NAMESPACE_NOT_FOUND".into() },
             };
-            let event = HistoryEvent { event_id: 8, happened_at: OffsetDateTime::UNIX_EPOCH, kind };
+            let event = HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 8, happened_at: OffsetDateTime::UNIX_EPOCH, kind };
             let wire = history_event_to_proto(&event);
             match wire.attributes.unwrap() {
                 Attributes::ExternalWorkflowExecutionSignaledEventAttributes(attributes) => {
@@ -4196,30 +5074,54 @@ mod tests {
             }
         }
 
+        // Feature: v132-child-workflow-ids, Property 5
+        // Each external initiation carries its own restriction and control on the wire.
         #[test]
         fn prop_cancel_external_control_field(
+            child_only in any::<bool>(),
+            reason in prop_oneof![Just(String::new()), "cancel [a-z]{0,20} ✓"],
             control in "[a-z0-9]{0,20}",
             wid in arb_workflow_id(),
             rid in arb_opt_run_id(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: OffsetDateTime::from_unix_timestamp(1000).unwrap(),
-                kind: HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+                kind: if !reason.is_empty() { HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason {
                     workflow_task_completed_event_id: 4,
                     namespace_id: NamespaceId(uuid::Uuid::nil()),
                     namespace: None,
                     target_workflow_id: wid,
                     target_run_id: rid,
                     control: control.clone(),
-                },
+                    child_workflow_only: child_only,
+                    reason: reason.clone(),
+                } } else if child_only { HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly {
+                    workflow_task_completed_event_id: 4,
+                    namespace_id: NamespaceId(uuid::Uuid::nil()),
+                    namespace: None,
+                    target_workflow_id: wid,
+                    target_run_id: rid,
+                    control: control.clone(),
+                } } else { HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+                    workflow_task_completed_event_id: 4,
+                    namespace_id: NamespaceId(uuid::Uuid::nil()),
+                    namespace: None,
+                    target_workflow_id: wid,
+                    target_run_id: rid,
+                    control: control.clone(),
+                } },
             };
             let proto = history_event_to_proto(&event);
             match proto.attributes.unwrap() {
                 Attributes::RequestCancelExternalWorkflowExecutionInitiatedEventAttributes(
                     attrs,
                 ) => {
+                    prop_assert_eq!(&attrs.reason, &reason);
                     prop_assert_eq!(&attrs.control, &control);
+                    prop_assert_eq!(attrs.child_workflow_only, child_only);
                 }
                 other => panic!("unexpected attributes: {other:?}"),
             }
@@ -4242,6 +5144,8 @@ mod tests {
         // projection reproduces the stored principal exactly, including a
         // half-empty authenticated identity (Requirements 7.3, 7.5).
         let event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: OffsetDateTime::UNIX_EPOCH,
             kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -4279,9 +5183,12 @@ mod tests {
             hb in arb_opt_duration(),
         ) {
             let event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 5,
                 happened_at: OffsetDateTime::from_unix_timestamp(2000).unwrap(),
                 kind: HistoryEventKind::ActivityTaskScheduled {
+                    use_workflow_build_id: false,
                     workflow_task_completed_event_id: 4,
                     activity_id: "act-1".to_string(),
                     activity_type: "at".to_string(),
@@ -4368,10 +5275,13 @@ mod tests {
                 revision_number,
                 continue_as_new_initial_versioning_behavior: initial_behavior,
                 last_notified_target_version: last_notified,
-                declined_target_version_upgrade: declined,
+                declined_revision: if declined.is_some() { 12 } else { 0 },
+                declined_target_version_upgrade: declined.clone(),
                 ..WorkflowVersioningInfo::default()
             };
             let start_event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at,
                 kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -4383,7 +5293,7 @@ mod tests {
                     search_attributes: SearchAttributes::default(),
                     request_id: "start".into(),
                     identity: "client".into(),
-                    continued_execution_run_id: None,
+                    continued_execution_run_id: Some(RunId::new()),
                     first_execution_run_id: None,
                     retry_policy: None,
                     initiator: None,
@@ -4412,6 +5322,8 @@ mod tests {
                 },
             };
             let scheduled_event = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 2,
                 happened_at,
                 kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -4437,10 +5349,15 @@ mod tests {
             let before_start = kernel
                 .replay_history_prefix(replay_context.clone(), &prefix)
                 .unwrap();
+            prop_assert_eq!(
+                before_start.versioning_info.as_ref().and_then(|info| info.declined_target_version_upgrade.as_ref()),
+                declined.as_ref().filter(|_| inheritance_case == 1)
+            );
             let started = kernel
                 .apply(
                     tokeira_kernel::LoadedRun::Existing(before_start),
                     Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                        worker_version: None,
                         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                         logical_seq: LogicalTaskSeq(1),
                         worker_identity: WorkerIdentity("worker".into()),
@@ -4449,6 +5366,7 @@ mod tests {
                         deployment_transition: None,
                         deployment_transition_revision_number: None,
                         target_version_changed_enabled: notification_enabled,
+                        target_revision_number: 13,
                         target_deployment_version: routing_target,
                         polled_task_queue: TaskQueueName("queue".into()),
                         now: happened_at,
@@ -4490,6 +5408,12 @@ mod tests {
                 inheritance_case == 2
             );
             prop_assert_eq!(start_attrs.versioning_override.is_some(), override_case != 0);
+            prop_assert_eq!(start_attrs.declined_target_version_upgrade.as_ref().map(|d| d.revision_number), declined.as_ref().map(|_| 12));
+            prop_assert_eq!(start_attrs.declined_target_version_upgrade.and_then(|d| d.deployment_version),
+                match declined {
+                    Some(VersionTarget::Deployment(version)) => Some(deployment_version_to_proto(&version)),
+                    _ => None,
+                });
 
             let wft_proto = history_event_to_proto(&started.history_events[0]);
             let Attributes::WorkflowTaskStartedEventAttributes(wft_attrs) =
@@ -4511,9 +5435,12 @@ mod tests {
             );
 
             let continued = HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 4,
                 happened_at,
                 kind: HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                    inherit_build_id: false,
                     workflow_task_completed_event_id: 3,
                     new_run_id: RunId::new(),
                     workflow_type: WorkflowType("workflow".into()),
@@ -4553,3 +5480,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "nil_map_properties.rs"]
+mod nil_map_properties;

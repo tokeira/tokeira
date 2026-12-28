@@ -30,12 +30,19 @@ use tokeira_projection::{
     InMemoryVisibilityStore, PAGE_SIZE, Projector, VisibilityQueryService, VisibilitySink,
 };
 use tokeira_proto::{
-    common::{Memo, Payloads, SearchAttributes},
+    common::{Memo, Payload, Payloads, SearchAttributes, WorkflowExecution, WorkflowType},
+    enums::CommandType,
+    history::history_event::Attributes as HistoryAttributes,
+    public::temporal::api::{
+        command::v1::{self as proto_command, StartTimerCommandAttributes, command},
+        sdk::v1::{EventGroupMarker, UserMetadata, event_group_marker},
+    },
     taskqueue::TaskQueue,
     workflowservice::{
-        DescribeWorkflowExecutionRequest, ListWorkflowExecutionsRequest,
-        PollWorkflowTaskQueueRequest, QueryWorkflowRequest, ResetWorkflowExecutionRequest,
-        RespondWorkflowTaskCompletedRequest, SignalWithStartWorkflowExecutionRequest,
+        DescribeWorkflowExecutionRequest, GetWorkflowExecutionHistoryRequest,
+        ListWorkflowExecutionsRequest, PollWorkflowTaskQueueRequest, QueryWorkflowRequest,
+        ResetWorkflowExecutionRequest, RespondWorkflowTaskCompletedRequest,
+        RespondWorkflowTaskFailedRequest, SignalWithStartWorkflowExecutionRequest,
         SignalWorkflowExecutionRequest, StartWorkflowExecutionRequest,
         TerminateWorkflowExecutionRequest, UpdateWorkflowExecutionRequest,
         workflow_service_client::WorkflowServiceClient,
@@ -112,8 +119,13 @@ async fn grpc_roundtrip_start_describe_and_reflection() -> Result<()> {
     assert!(info.history_length > 0);
     assert!(info.history_size_bytes > 0);
     assert!(info.state_transition_count > 0);
-    assert!(info.memo.is_some());
-    assert!(info.search_attributes.is_some());
+    // Describe carries both messages even when the run has none
+    // (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0).
+    assert!(info.memo.is_some_and(|memo| memo.fields.is_empty()));
+    assert!(
+        info.search_attributes
+            .is_some_and(|attributes| attributes.indexed_fields.is_empty())
+    );
 
     let list = loop {
         let response = workflow
@@ -215,6 +227,129 @@ async fn grpc_roundtrip_gzip_compressed_request_is_accepted() -> Result<()> {
     );
 
     shutdown_tx.send(()).ok();
+    server.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn grpc_roundtrip_command_annotations_and_failure_causes() -> Result<()> {
+    let (addr, shutdown_tx, server) = spawn_test_server().await?;
+    let mut client = WorkflowServiceClient::connect(format!("http://{addr}")).await?;
+    let label = Payload {
+        data: b"payment".to_vec(),
+        metadata: [("custom".into(), vec![0xff, 0])].into(),
+        ..Default::default()
+    };
+    let marker = EventGroupMarker {
+        variant: Some(event_group_marker::Variant::Label(
+            event_group_marker::Label {
+                id: "g1".into(),
+                label: Some(label.clone()),
+            },
+        )),
+    };
+    let metadata = UserMetadata {
+        summary: Some(label),
+        details: Some(Payload::default()),
+    };
+
+    for cause in [None, Some(38), Some(7)] {
+        let id = format!("command-history-{}", cause.unwrap_or_default());
+        let queue = TaskQueue {
+            name: id.clone(),
+            ..Default::default()
+        };
+        let run = client
+            .start_workflow_execution(StartWorkflowExecutionRequest {
+                namespace: "default".into(),
+                workflow_id: id.clone(),
+                request_id: id.clone(),
+                workflow_type: Some(WorkflowType {
+                    name: "history".into(),
+                }),
+                task_queue: Some(queue.clone()),
+                ..Default::default()
+            })
+            .await?
+            .into_inner();
+        let task = client
+            .poll_workflow_task_queue(worker_poll(PollWorkflowTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: Some(queue),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
+            .await?
+            .into_inner();
+        assert!(!task.task_token.is_empty());
+        if let Some(cause) = cause {
+            client
+                .respond_workflow_task_failed(RespondWorkflowTaskFailedRequest {
+                    namespace: "default".into(),
+                    identity: "worker".into(),
+                    task_token: task.task_token,
+                    cause,
+                    ..Default::default()
+                })
+                .await?;
+        } else {
+            client
+                .respond_workflow_task_completed(RespondWorkflowTaskCompletedRequest {
+                    namespace: "default".into(),
+                    identity: "worker".into(),
+                    task_token: task.task_token,
+                    commands: vec![proto_command::Command {
+                        command_type: CommandType::StartTimer as i32,
+                        attributes: Some(command::Attributes::StartTimerCommandAttributes(
+                            StartTimerCommandAttributes {
+                                timer_id: "wait".into(),
+                                start_to_fire_timeout: Some(prost_types::Duration {
+                                    seconds: 60,
+                                    nanos: 0,
+                                }),
+                            },
+                        )),
+                        user_metadata: Some(metadata.clone()),
+                        event_group_markers: vec![marker.clone()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+                .await?;
+        }
+        let events = client
+            .get_workflow_execution_history(GetWorkflowExecutionHistoryRequest {
+                namespace: "default".into(),
+                execution: Some(WorkflowExecution {
+                    workflow_id: id,
+                    run_id: run.run_id,
+                }),
+                ..Default::default()
+            })
+            .await?
+            .into_inner()
+            .history
+            .expect("committed history")
+            .events;
+        if let Some(cause) = cause {
+            assert!(events.iter().any(|event| matches!(&event.attributes,
+                Some(HistoryAttributes::WorkflowTaskFailedEventAttributes(failed)) if failed.cause == cause
+            )));
+        } else {
+            let timer = events
+                .iter()
+                .find(|event| {
+                    matches!(
+                        &event.attributes,
+                        Some(HistoryAttributes::TimerStartedEventAttributes(_))
+                    )
+                })
+                .expect("timer event");
+            assert_eq!(timer.event_group_markers, std::slice::from_ref(&marker));
+            assert_eq!(timer.user_metadata.as_ref(), Some(&metadata));
+        }
+    }
+    let _ = shutdown_tx.send(());
     server.await??;
     Ok(())
 }
@@ -625,6 +760,9 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
                     run_id: run_id_for_update,
                 }),
                 request: Some(tokeira_proto::public::temporal::api::update::v1::Request {
+                    request_id: String::new(),
+                    completion_callbacks: Vec::new(),
+                    links: Vec::new(),
                     meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
                         update_id: "update-1".to_string(),
                         identity: "starter".to_string(),
@@ -703,7 +841,10 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
         value: acceptance.encode_to_vec(),
     };
     let response = UpdateResponse {
-        meta: None,
+        meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
+            update_id: update_id.clone(),
+            identity: String::new(),
+        }),
         outcome: Some(UpdateOutcome {
             value: Some(outcome::Value::Success(payloads("5"))),
         }),
@@ -719,6 +860,7 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
             identity: "worker-1".to_string(),
             commands: vec![
                 Command {
+                    event_group_markers: Vec::new(),
                     command_type: tokeira_proto::enums::CommandType::ProtocolMessage as i32,
                     user_metadata: None,
                     attributes: Some(CommandAttributes::ProtocolMessageCommandAttributes(
@@ -728,6 +870,7 @@ async fn grpc_roundtrip_update_completed_through_protocol_messages() -> Result<(
                     )),
                 },
                 Command {
+                    event_group_markers: Vec::new(),
                     command_type: tokeira_proto::enums::CommandType::ProtocolMessage as i32,
                     user_metadata: None,
                     attributes: Some(CommandAttributes::ProtocolMessageCommandAttributes(
@@ -969,9 +1112,12 @@ where
             tokeira_edge::translate::history_serializer::serialized_history_size_bytes(&history);
         match self.repo.load_run(run_key).await? {
             LoadedRun::Existing(state) => {
+                let assigned_build_id = state.assigned_build_id().cloned();
                 let pending_nexus_operations =
                     tokeira_edge::translate::describe_pending_nexus_operations(&state);
                 Ok(Some(WorkflowExecutionDescription {
+                    assigned_build_id,
+                    inherited_build_id: state.inherited_build_id,
                     namespace: namespace.to_string(),
                     workflow_id: state.workflow_id.0.clone(),
                     run_key: state.run_key,
@@ -1007,6 +1153,9 @@ where
                         .values()
                         .map(
                             |activity| tokeira_edge::translate::PendingActivityDescription {
+                                worker_versioning: activity.worker_versioning.clone(),
+                                current_attempt_scheduled_at: activity.current_attempt_scheduled_at,
+                                last_attempt_complete_time: activity.last_attempt_complete_time,
                                 activity_id: activity.activity_id.clone(),
                                 activity_type: activity.activity_type.clone(),
                                 is_started: activity.started_at.is_some(),
@@ -1106,6 +1255,7 @@ where
                         .as_ref()
                         .and_then(|info| info.most_recent_worker_version_stamp.clone()),
                     request_id_infos: state.request_id_infos.clone(),
+                    reset_run_id: None,
                     external_payload_count: 0,
                     external_payload_size_bytes: 0,
                 }))

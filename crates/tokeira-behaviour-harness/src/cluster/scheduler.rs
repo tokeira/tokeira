@@ -571,6 +571,7 @@ pub(super) async fn invoke(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::tests::run_paused;
     use std::future::pending;
     use tokeira_runtime::test_hooks::StoreAccess;
 
@@ -592,66 +593,70 @@ mod tests {
             .await;
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn deferred_wakes_cannot_hide_runnable_work_at_a_decision() {
-        let scheduler = Arc::new(Scheduler::default());
-        let first = scheduler.clone();
-        let first = tokio::spawn(
+    #[test]
+    fn deferred_wakes_cannot_hide_runnable_work_at_a_decision() {
+        run_paused(async || {
+            let scheduler = Arc::new(Scheduler::default());
+            let first = scheduler.clone();
+            let first = tokio::spawn(
+                scheduler
+                    .activity
+                    .track(async move { enter(&first, "first").await }),
+            );
+            let second = scheduler.clone();
+            let second = tokio::spawn(scheduler.activity.track(async move {
+                // This is runnable fixture work whose wake Tokio defers, rather
+                // than a heuristic the controller may use to declare quiescence.
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                enter(&second, "second").await;
+            }));
             scheduler
-                .activity
-                .track(async move { enter(&first, "first").await }),
-        );
-        let second = scheduler.clone();
-        let second = tokio::spawn(scheduler.activity.track(async move {
-            // This is runnable fixture work whose wake Tokio defers, rather
-            // than a heuristic the controller may use to declare quiescence.
-            for _ in 0..20 {
-                tokio::task::yield_now().await;
-            }
-            enter(&second, "second").await;
-        }));
-        scheduler
-            .drive(async {
-                first.await.unwrap();
-                second.await.unwrap();
-            })
-            .await
-            .unwrap();
-        let trace = scheduler.trace();
-        let runnable = trace
-            .iter()
-            .find_map(|event| match event {
-                Event::Decision { runnable, .. } => Some(runnable),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(runnable.len(), 2);
-        assert_eq!(scheduler.choices(), [0]);
+                .drive(async {
+                    first.await.unwrap();
+                    second.await.unwrap();
+                })
+                .await
+                .unwrap();
+            let trace = scheduler.trace();
+            let runnable = trace
+                .iter()
+                .find_map(|event| match event {
+                    Event::Decision { runnable, .. } => Some(runnable),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(runnable.len(), 2);
+            assert_eq!(scheduler.choices(), [0]);
+        });
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn explicit_advance_drains_due_timer_wakes_before_settling() {
-        let scheduler = Arc::new(Scheduler::default());
-        let timer_scheduler = scheduler.clone();
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let timed = tokio::spawn(scheduler.activity.track(async move {
-            let _ = tokio::time::timeout_at(deadline, pending::<()>()).await;
-            enter(&timer_scheduler, "timer").await;
-        }));
-        scheduler.drive(async {}).await.unwrap();
-        assert!(scheduler.trace().is_empty());
-        scheduler
-            .drive(tokio::time::advance(Duration::from_secs(1)))
-            .await
-            .unwrap();
-        assert!(timed.is_finished());
-        timed.await.unwrap();
-        assert!(
+    #[test]
+    fn explicit_advance_drains_due_timer_wakes_before_settling() {
+        run_paused(async || {
+            let scheduler = Arc::new(Scheduler::default());
+            let timer_scheduler = scheduler.clone();
+            let deadline = Instant::now() + Duration::from_secs(1);
+            let timed = tokio::spawn(scheduler.activity.track(async move {
+                let _ = tokio::time::timeout_at(deadline, pending::<()>()).await;
+                enter(&timer_scheduler, "timer").await;
+            }));
+            scheduler.drive(async {}).await.unwrap();
+            assert!(scheduler.trace().is_empty());
             scheduler
-                .trace()
-                .iter()
-                .any(|event| matches!(event, Event::Decision { .. }))
-        );
-        assert_eq!(Instant::now(), deadline);
+                .drive(tokio::time::advance(Duration::from_secs(1)))
+                .await
+                .unwrap();
+            assert!(timed.is_finished());
+            timed.await.unwrap();
+            assert!(
+                scheduler
+                    .trace()
+                    .iter()
+                    .any(|event| matches!(event, Event::Decision { .. }))
+            );
+            assert_eq!(Instant::now(), deadline);
+        });
     }
 }

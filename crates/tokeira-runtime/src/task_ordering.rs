@@ -2,7 +2,7 @@
 //!
 //! The kernel records raw/effective Temporal Priority metadata on declarative
 //! dispatch effects. This module is the first delivery-policy boundary: it
-//! resolves stock defaults, clips public values to the configured v1.31.0
+//! resolves stock defaults, clips public values to the configured v1.32.0
 //! bands, assigns queue-local fair passes, and allocates deterministic
 //! insertion tie-breakers. The resulting [`DeliveryOrder`] is disposable
 //! policy metadata; workflow state and history remain authoritative.
@@ -15,13 +15,14 @@
 use std::collections::{HashMap, HashSet};
 
 use thiserror::Error;
+use time::OffsetDateTime;
 use tokeira_kernel::Priority;
 use tokeira_storage::DeliveryOrder;
 use tokeira_types::QueueKey;
 
 use crate::task_queue_config::TaskQueueConfigEntry;
 
-/// Number of priority bands enabled by v1.31.0's stock configuration.
+/// Number of priority bands enabled by v1.32.0's stock configuration.
 pub const PRIORITY_LEVELS: i32 = 5;
 /// Priority band used when a task supplies zero or no priority key.
 pub const DEFAULT_PRIORITY_KEY: i32 = 3;
@@ -58,7 +59,7 @@ pub enum PriorityValidationError {
 /// Validate raw public Priority without resolving its zero/empty markers.
 ///
 /// Error text and the 64-byte boundary follow
-/// `common/priorities/priority_util.go @ v1.31.0`.
+/// `common/priorities/priority_util.go @ v1.32.0`.
 pub fn validate_priority(priority: Option<&Priority>) -> Result<(), PriorityValidationError> {
     let Some(priority) = priority else {
         return Ok(());
@@ -78,10 +79,16 @@ pub fn validate_priority(priority: Option<&Priority>) -> Result<(), PriorityVali
 /// Resolve delivery defaults, clipping, and task-queue weight precedence.
 ///
 /// The queue override wins over a positive task weight, then weight defaults to
-/// one. The effective range follows the public proto contract; v1.31.0's stride
+/// one. The effective range follows the public proto contract; v1.32.0's stride
 /// calculation independently floors stride at one, producing the same upper
 /// scheduling bound (`service/matching/fairness_util.go` and
-/// `fair_task_writer.go @ v1.31.0`).
+/// `fair_task_writer.go @ v1.32.0`).
+///
+/// A weight that is not a number counts as one, like zero and a negative weight. This
+/// differs from v1.32.0 on purpose. There it ends at the smallest stride, so its tasks
+/// rank as if they had the greatest weight (`pickPasses`,
+/// service/matching/fair_task_writer.go:117-128 @ v1.32.0). That comes from how Go turns
+/// the quotient into an integer, and a value without a meaning should put no task first.
 #[must_use]
 pub fn effective_priority(
     raw: Option<&Priority>,
@@ -143,6 +150,16 @@ impl DeliveryMode {
             ..self
         }
     }
+
+    /// The band that a task of this priority is delivered in. Without priorities all
+    /// tasks share one.
+    pub(crate) fn band(self, effective: &EffectivePriority) -> i16 {
+        if self.coherent().priority_enabled {
+            effective.priority_key
+        } else {
+            DEFAULT_PRIORITY_KEY as i16
+        }
+    }
 }
 
 /// Runtime seam that supplies release-pinned delivery modes.
@@ -163,7 +180,7 @@ pub trait DeliveryModeProvider: Send + Sync + 'static {
 
 /// Typed startup policy for queue-local delivery.
 ///
-/// Priority remains part of the pinned v1.31.0 baseline, so production
+/// Priority remains part of the pinned v1.32.0 baseline, so production
 /// construction supplies only the separately gated User Fairness choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StaticDeliveryPolicy {
@@ -273,6 +290,26 @@ impl DeliveryOrdering {
         config: Option<&TaskQueueConfigEntry>,
         mode: DeliveryMode,
     ) -> DeliveryOrder {
+        self.assign_by_age(queue, raw_priority, is_sticky, config, mode, None)
+    }
+
+    /// Like [`Self::assign`], for a task that was scheduled at a known time.
+    ///
+    /// Without fairness the older of two tasks in a band goes first, and not the one
+    /// that was offered first. A new task is offered as it is committed, while the
+    /// older ones that wait in storage are offered page by page, so the new ones would
+    /// go first for as long as they keep all workers busy. The matcher sorts a band by
+    /// task id, which grows with time
+    /// (`taskBTreeLess`, service/matching/matcher_data.go:137-153 @ v1.32.0).
+    pub(crate) fn assign_by_age(
+        &mut self,
+        queue: &QueueKey,
+        raw_priority: Option<&Priority>,
+        is_sticky: bool,
+        config: Option<&TaskQueueConfigEntry>,
+        mode: DeliveryMode,
+        scheduled_at: Option<OffsetDateTime>,
+    ) -> DeliveryOrder {
         let mut mode = mode.coherent();
         if mode.auto_enable && !is_sticky {
             let qualifies_for_v2 = raw_priority.is_some_and(|priority| {
@@ -292,11 +329,7 @@ impl DeliveryOrdering {
         }
 
         let effective = effective_priority(raw_priority, config);
-        let priority_key = if mode.priority_enabled {
-            effective.priority_key
-        } else {
-            DEFAULT_PRIORITY_KEY as i16
-        };
+        let priority_key = mode.band(&effective);
         let insertion_tie = self.next_insertion_tie;
         self.next_insertion_tie = self.next_insertion_tie.saturating_add(1);
 
@@ -314,6 +347,8 @@ impl DeliveryOrdering {
                 });
             self.key_passes.insert(pass_key, next);
             next
+        } else if let Some(at) = scheduled_at {
+            i64::try_from(at.unix_timestamp_nanos() / 1_000).unwrap_or(i64::MAX)
         } else {
             i64::try_from(insertion_tie).unwrap_or(i64::MAX)
         };
@@ -338,9 +373,9 @@ impl DeliveryOrdering {
 
     /// Advance the service frontier after a task is actually handed out.
     ///
-    /// v1.31.0 bases a newly observed fairness key on the backlog reader's
+    /// v1.32.0 bases a newly observed fairness key on the backlog reader's
     /// acknowledged fair level, not the largest pass merely assigned to queued
-    /// work (`fairTaskWriter.pickPasses @ v1.31.0`). Keeping assignment and
+    /// work (`fairTaskWriter.pickPasses @ v1.32.0`). Keeping assignment and
     /// service separate prevents a late key from being placed behind all
     /// unserved work of an established key.
     pub fn served(&mut self, queue: &QueueKey, order: DeliveryOrder) {
@@ -362,7 +397,6 @@ mod tests {
     use std::collections::{BTreeMap, HashMap};
 
     use proptest::prelude::*;
-    use time::OffsetDateTime;
     use tokeira_types::{NamespaceId, TaskKind, TaskQueueName};
 
     use super::*;
@@ -743,6 +777,27 @@ mod tests {
             update_time: OffsetDateTime::UNIX_EPOCH,
         };
         assert_eq!(metadata.update_time, OffsetDateTime::UNIX_EPOCH);
+    }
+
+    #[test]
+    fn the_older_task_of_a_band_goes_first_whenever_it_is_offered() {
+        let queue = queue("ages");
+        let mut ordering = DeliveryOrdering::default();
+        let mut order = |priority_key, second| {
+            let raw = Priority {
+                priority_key,
+                fairness_key: String::new(),
+                fairness_weight: 1.0,
+            };
+            let at = OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(second);
+            let mode = DeliveryMode::default();
+            ordering.assign_by_age(&queue, Some(&raw), false, None, mode, Some(at))
+        };
+        let new = order(3, 9);
+        let older = order(3, 5);
+        let as_old = order(3, 5);
+        let urgent = order(1, 10);
+        assert!(urgent < older && older < as_old && as_old < new);
     }
 
     #[test]

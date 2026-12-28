@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule calendar whose second, minute or hour is `*` or a stepped range now spans the whole field, as in v1.32.0, instead of matching only 0.
+time: 2026-12-12T15:00:14+00:00
+custom:
+    Slice: 967e87b5-89a9-4b95-8ffc-a09a8ddaf07e

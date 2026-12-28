@@ -20,7 +20,8 @@ The fix gives update requests and update messages v1.31.0's answers:
   task completes.
 - **Closing**: the runtime has recorded that a close command of the run failed its workflow task with cause
   `UnhandledCommand`, and the run has a workflow task started. The record is the runtime's `close_attempt_tracking`,
-  which the signal refusal reads today (`crates/tokeira-runtime/src/runtime/lifecycle.rs`).
+  which the signal refusal reads too (`crates/tokeira-runtime/src/runtime/lifecycle.rs`). It goes with the run's shard
+  (`runtime-sweeper-recovery` Requirement 15).
 - **Lookup**: `look_up_update` in `crates/tokeira-runtime/src/runtime/query.rs`. It finds an update the run holds, in
   flight or completed, so that the request can attach to it.
 - **Completed update**: an update whose `WorkflowExecutionUpdateCompleted` event, in either form, is in the run's
@@ -188,11 +189,13 @@ records are. A continue-as-new run starts with an empty set.
   order. The layout is frozen.
 - It is written only when the set isn't empty, so a run that has completed no update encodes as it does today.
 - A decoder that meets the section checks the ids are strictly ascending, as the admitted-updates section's does.
-- A release before this one drops the section as a later release's, by the codec's rule.
+- No release without the section can rewrite the run: the section came with 0.7.0, together with a new envelope version
+  that the releases before it refuse.
 
 **Recovery at load.** A state decoded without the section, from an open run whose `completed_update_count` is above
-zero, was written before this change, or rewritten by a release before it. It is the only state with an empty set and a
-count above zero, since each completion adds an id. The stores recover its ids when they load it:
+zero, was last written by a release before 0.7.0, or by the conversion that 0.7.0 to 0.9.1 make of such a run. It is the
+only state with an empty set and a count above zero, since each completion adds an id. The stores recover its ids when
+they load it:
 - **DSQL** (`load_run`, `crates/tokeira-storage/src/dsql/run_repository/load.rs`): such a state takes the load's
   `REPEATABLE READ READ ONLY` path, which the accumulator seed already uses. That path reads the run's history batches
   in the same snapshot as the state, with their parts, and applies `completed_update_ids`.

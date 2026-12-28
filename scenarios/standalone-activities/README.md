@@ -23,7 +23,7 @@ exist in any published SDK yet — even the SDK's raw gRPC `WorkflowService` tra
 predates the surface. So there is nothing to build against downstream today.
 
 Instead the driver depends on Tokeira's own `tokeira-proto` (vendored Temporal API
-`v1.62.11`), whose generated tonic `WorkflowServiceClient` carries the SA RPCs. It is
+`v1.63.5`), whose generated tonic `WorkflowServiceClient` carries the SA RPCs. It is
 still a genuine over-the-wire gRPC consumer — it connects to a `tokeirad` endpoint
 and makes real calls; it is simply sourced from the proto crate rather than a
 published SDK that has not caught up. Shipping first-class SA *ergonomics* in the
@@ -31,12 +31,11 @@ Rust SDK is a separate, larger effort and is not required to demonstrate the ser
 
 ## Server prerequisite
 
-Standalone activities are **off by default** (they are ahead of the `v1.31.0`
-baseline behavioural claim, so an unconfigured server answers `UNIMPLEMENTED`, which
-matches the conformance matrix). Enable them with a config file passed on the
-command line — `tokeirad` resolves config from `--config <path>`, then the
-`TOKEIRA_CONFIG` env var, then built-in defaults; it does **not** auto-discover a
-bare `tokeirad.toml`. A minimal enabling file:
+Standalone activities are **on by default**
+(`policy.compatibility.enable_standalone_activities = true`). The scenario sets the
+option all the same, with a config file passed on the command line. `tokeirad`
+resolves config from `--config <path>`, then the `TOKEIRA_CONFIG` env var, then
+built-in defaults; it does **not** auto-discover a bare `tokeirad.toml`. The file:
 
 ```toml
 # standalone-activities.toml
@@ -77,7 +76,7 @@ Environment overrides: `TEMPORAL_ADDRESS` (default `http://127.0.0.1:7233`),
 
 ## Ground truth
 
-Activity lifecycle and status semantics match Temporal server v1.31.0 (the
+Activity lifecycle and status semantics match Temporal server v1.32.0 (the
 `TEMPORAL_SERVER_COMPAT` target), as captured in the `chasm-foundation` spec and the
 `chasm/lib/activity` source at that tag. The status projection (`COMPLETED` /
 `FAILED` / `TERMINATED`) is the public `ActivityExecutionStatus`

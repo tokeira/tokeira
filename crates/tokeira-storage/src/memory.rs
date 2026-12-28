@@ -11,27 +11,39 @@
 //! consistent, version-stamped cut of the durable-equivalent state
 //! ([`InMemoryStore::snapshot`]) and a boot-only constructor that loads it
 //! ([`InMemoryStore::from_snapshot`]). The format is deliberately unstable
-//! across Tokeira versions — mismatched snapshots are refused, never migrated.
+//! across Tokeira versions. Restore selects an explicit positional layout
+//! before decoding history, audit records or successor recipes.
 
+mod batch_operation;
+mod lease_faults;
 mod namespace;
+mod nexus_endpoint;
+mod schedule;
+mod upgrade;
+pub use lease_faults::{CallFault, LeaseCall, LeaseFaultNews, PlannedFault};
+#[cfg(any(test, feature = "test-support"))]
+pub use upgrade::tokio_store_clock;
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     ops::Bound,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering as AtomicOrdering},
-    },
+    sync::Arc,
     time::Instant,
 };
 
+use lease_faults::faulty;
+
+use crate::lease::{
+    AUTOSCALER_LEASE_BUNDLE, FREE_SINCE, LeaseWarnings, RELEASED_OWNER, renewal_answer,
+};
 use anyhow::Result;
 use async_trait::async_trait;
 use time::{OffsetDateTime, PrimitiveDateTime};
 use tokeira_kernel::{BasicKernel, LoadedRun, ReplayContext, TimerOp, Transition, WorkflowState};
 use tokeira_types::{
-    ExecutionRef, GenerationCounter, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardEpoch,
-    ShardId, TaskKind, TransitionSeq, WorkflowId, WorkflowRuleRecord,
+    ExecutionRef, GenerationCounter, IncarnationId, NamespaceId, QueueKey, RequestId, RunId,
+    RunKey, ShardEpoch, ShardId, TaskKind, TransitionSeq, WorkflowId, WorkflowRuleRecord,
+    data_version::{DataVersion, own_data_version},
 };
 use tokio::sync::{Mutex, watch};
 
@@ -45,6 +57,8 @@ use tokeira_types::ExecutionStatus;
 
 mod activity_repair;
 #[cfg(test)]
+mod child_snapshot_tests;
+#[cfg(test)]
 mod close_batch_tests;
 mod dispatch_rows;
 #[cfg(test)]
@@ -52,15 +66,13 @@ mod growth_tests;
 mod outbound;
 #[cfg(test)]
 mod outbound_tests;
-mod outbound_upgrade;
-#[cfg(test)]
-mod outbound_upgrade_tests;
-mod placement;
-#[cfg(test)]
-mod placement_tests;
 mod preparation;
 #[cfg(test)]
 mod preparation_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod previous_release_rows_tests;
+#[cfg(test)]
+mod snapshot_placement_tests;
 mod successor;
 #[cfg(test)]
 pub(crate) mod successor_tests;
@@ -74,7 +86,8 @@ mod activity_dispatch_tests;
 #[cfg(test)]
 mod atomic_successors_tests;
 use crate::{
-    PlacementPage, PlacementProgress, TimerPosition,
+    FailedTake, FinishWrite, NodeSighting, PlacementProgress, SharedForms, SharedFormsHandle,
+    SightingWrite, TimerPosition, UpgradeRows,
     api::{
         ActivityDispatchIdentity, AttributedHistoryEvent, BacklogEntry, BacklogPersistError,
         BulkWritePhase, BundleLease, CommitResult, ConflictToken, ConnectionDirector,
@@ -83,7 +96,7 @@ use crate::{
         DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch, DueTimer,
         GenerationAdvanceResult, LeaseFenceLost, LeaseOutcome, LeaseRepository, ProjectionImageKey,
         ProjectionLog, ProjectionPage, ProjectionRecord, ProvenancePut, RequestRecord,
-        RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, StoredTaskQueueConfig,
+        RunBulkWrite, RunHistoryStats, RunLookup, RunRepository, StaleTimer, StoredTaskQueueConfig,
         StoredTaskQueueConfigKey, StoredWorkerDeployment, TaskQueueConfigCasResult,
         TaskQueueConfigRepository, TransitionAuditRecord, WorkerDeploymentRepository,
         WorkerDeploymentVersionKey, WorkerTaskProvenance, WorkerTaskProvenanceError,
@@ -107,6 +120,8 @@ use crate::{
     },
     write_budget::{MAX_RESET_BATCH_BYTES, TransactionModel, WriteBudget, WriteCost, pages},
 };
+#[cfg(feature = "test-support")]
+use crate::{api::may_be_open_and_pinned_to_version, recovery_index::recovery_state};
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -124,25 +139,20 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 pub struct InMemoryStore {
     identities: Arc<dyn tokeira_types::IdentitySource>,
     inner: Arc<Mutex<StoreState>>,
-    placement_ready: Arc<AtomicBool>,
-    /// Outbound readiness as last computed under `inner`'s lock. Runtime
-    /// construction checks readiness without waiting for that lock, so it reads
-    /// this while another task, such as a second runtime on the same store,
-    /// holds the lock. Construction seeds it, and each recovery page records it.
-    outbound_ready: Arc<AtomicBool>,
     /// How long a lease lasts, when the store grants leases for a duration as
     /// DSQL does (`bundle-lease-fence`). Without one a lease lasts until it is
     /// released.
     lease_duration: Option<time::Duration>,
+    lease_warnings: Arc<LeaseWarnings>,
     /// What expiries are judged against and what a reset successor's start is
     /// stamped with. It must be the clock the runtime and the edge stamp
     /// deadlines with; see [`tokeira_clock`].
     clock: Arc<dyn Clock>,
-    /// Whether this handle's lease renewals wait, as if its owner couldn't
-    /// reach storage. Clones share it, so one runtime and the test driving it
-    /// see one switch; [`InMemoryStore::with_own_renewal_stall`] gives a handle
-    /// its own, so a harness can cut one node of several off.
-    renewal_stall: Arc<watch::Sender<bool>>,
+    /// What goes wrong with this handle's lease and control calls. Clones share
+    /// it, so one runtime and the test driving it see one table;
+    /// [`InMemoryStore::with_own_lease_faults`] gives a handle its own, so a
+    /// harness can fail the calls of one node of several.
+    lease_faults: Arc<lease_faults::LeaseFaults>,
     /// Whether a commit of one run waits, as if the database didn't answer.
     /// Clones share it; see [`InMemoryStore::stall_commits`].
     commit_stall: Arc<watch::Sender<bool>>,
@@ -150,6 +160,9 @@ pub struct InMemoryStore {
     /// a test asks for one with
     /// [`InMemoryStore::with_commit_concurrency_ceiling`].
     commit_concurrency_ceiling: Option<usize>,
+    /// No earlier release shares a process's memory, so every form is allowed
+    /// unless a test asks otherwise with [`InMemoryStore::with_shared_forms`].
+    shared_forms: SharedFormsHandle,
 }
 
 impl Default for InMemoryStore {
@@ -227,7 +240,14 @@ struct StoreState {
     /// Durable namespace Workflow Rules in deterministic id order.
     workflow_rules: HashMap<NamespaceId, BTreeMap<String, WorkflowRuleRecord>>,
     /// Durable namespace records by immutable ID, tombstones included.
-    namespaces: HashMap<NamespaceId, crate::StoredNamespace>,
+    namespaces: HashMap<NamespaceId, namespace::NamespaceRow>,
+    /// The cluster's Nexus endpoints in the order that a listing gives them.
+    nexus_endpoints: BTreeMap<uuid::Uuid, crate::NexusEndpointRecord>,
+    /// Batch operations and the parts of their large values, encoded as rows.
+    batch_operations: BTreeMap<batch_operation::BatchRowKey, batch_operation::BatchRow>,
+    batch_operation_parts: BTreeMap<batch_operation::BatchPartKey, Vec<u8>>,
+    schedules: BTreeMap<crate::schedule::ScheduleName, schedule::StoredRow>,
+    schedule_values: BTreeMap<schedule::SchedulePartKey, Vec<u8>>,
     /// Public task-queue delivery policy, independent from workflow history.
     task_queue_configs: HashMap<StoredTaskQueueConfigKey, StoredTaskQueueConfig>,
     /// Scoped Worker token evidence, independent of authoritative run state.
@@ -236,9 +256,9 @@ struct StoreState {
     ///
     /// The conflict token must increase monotonically across the entire
     /// lifetime of a deployment *name*, including delete-then-recreate. In
-    /// v1.31.0 the token is `workflow.Now(ctx).MarshalBinary()` of the
-    /// deployment entity workflow (`service/worker/workerdeployment/workflow.go:248,502
-    /// @ v1.31.0`); a recreated deployment runs a fresh entity workflow and so
+    /// v1.32.0 the token is `workflow.Now(ctx).MarshalBinary()` of the
+    /// deployment entity workflow (`service/worker/workerdeployment/workflow.go:294,548
+    /// @ v1.32.0`); a recreated deployment runs a fresh entity workflow and so
     /// observes a strictly later time. We model that with a monotonic
     /// generation that survives record deletion — keyed by `DeploymentKey` and
     /// never reset — so a recreated deployment never reuses a prior token.
@@ -251,6 +271,10 @@ struct StoreState {
     request_dedupe: HashMap<(NamespaceId, String, String), RequestRecord>,
     /// Test/admin transition audit records.
     transition_audit: BTreeMap<RunKey, Vec<TransitionAuditRecord>>,
+    /// First event to (last event, sequence), derived from the audit. Empty
+    /// metadata transitions can occur between any two event batches, so the
+    /// complete audit cannot be binary searched directly by event number.
+    history_sequences: BTreeMap<RunKey, BTreeMap<i64, (i64, TransitionSeq)>>,
     /// Projection images awaiting projectors, in the DSQL log's key order.
     projection_log: BTreeMap<ProjectionLogKey, ProjectionRecord>,
     /// Disposable pointer to the latest projection image of each run.
@@ -272,6 +296,10 @@ struct StoreState {
     /// tokio `Instant` counts from its own runtime's start, so an expiry one
     /// node writes and another judges need not line up.
     bundle_lease_expiries: HashMap<ShardId, OffsetDateTime>,
+    // Like the expiries, versions belong to the running store. Adding either
+    // to BundleLeaseRow would change the positional snapshot format.
+    bundle_lease_versions: HashMap<ShardId, DataVersion>,
+    upgrade: upgrade::UpgradeState,
     /// Controller routing generation singleton.
     routing_generation: GenerationCounter,
     /// The version of the controller's connection-budget allocation, which
@@ -288,6 +316,17 @@ struct StoreState {
     activity_dispatch: HashMap<(RunKey, String), ActivityDispatchEntry>,
     /// Ordered backlog for tasks that could not be immediately handed to a worker.
     dispatch_backlog: VecDeque<BacklogEntry>,
+    #[cfg(feature = "test-support")]
+    refuse_next_pair: bool,
+    /// Test hook: a run's state as a row would hold it. Loads and recovery pages
+    /// decode these bytes in place of the run's entry in `runs`.
+    #[cfg(feature = "test-support")]
+    state_blobs: HashMap<RunKey, Vec<u8>>,
+    /// The runs of those bytes that recovery pages have logged, as on DSQL.
+    #[cfg(feature = "test-support")]
+    reported: crate::codec::ReportedRuns,
+    #[cfg(feature = "test-support")]
+    history_blobs: HashMap<RunKey, Vec<u8>>,
     /// Test hook for injecting OCC conflicts.
     conflict_injections: HashMap<RunKey, usize>,
     /// Current workflow-id conflict behavior for start transitions.
@@ -295,10 +334,6 @@ struct StoreState {
     /// Timer sweep materialization. Activities have no counterpart: they live
     /// only in run state, as on DSQL (`activity-state-writes`).
     timer_bucket: BTreeMap<TimerPosition, tokeira_kernel::TimerState>,
-    /// Persisted separately from semantic state so restore cannot repair a fixture.
-    placement_progress: Option<PlacementProgress>,
-    /// Independent hot columns, present only when a fixture differs from state.
-    placement_columns: BTreeMap<RunKey, (NamespaceId, WorkflowId)>,
     /// Deterministic run-to-shard mapping.
     run_shard_map: BTreeMap<RunKey, ShardId>,
     /// Total shard count for deterministic assignment.
@@ -337,6 +372,17 @@ fn timer_position(
 }
 
 impl StoreState {
+    #[cfg(test)]
+    fn seed_snapshot_run(&mut self, run: WorkflowState) {
+        let home = tokeira_types::execution_home_bundle(
+            run.namespace_id.0.as_bytes(),
+            run.workflow_id.0.as_bytes(),
+            InMemoryStore::effective_shard_count(self),
+        );
+        self.run_shard_map.insert(run.run_key, home);
+        self.runs.insert(run.run_key, Box::new(run));
+    }
+
     fn outbound_budget(&self) -> WriteBudget {
         self.outbound_budget.unwrap_or(WriteBudget::TRANSACTION)
     }
@@ -387,6 +433,53 @@ impl StoreState {
         }
     }
 
+    // A snapshot represents release with a null owner. Only the autoscaler
+    // and an unmarked test row with its old expiry retain that form on read.
+    fn lease_owner<'a>(&self, bundle: ShardId, owner: Option<&'a str>) -> Option<&'a str> {
+        owner.or_else(|| {
+            (bundle != AUTOSCALER_LEASE_BUNDLE && !self.bundle_lease_expiries.contains_key(&bundle))
+                .then_some(RELEASED_OWNER)
+        })
+    }
+
+    fn rejected_lease(&self, bundle: ShardId) -> LeaseOutcome {
+        let row = self.bundle_leases.get(&bundle);
+        LeaseOutcome::Rejected {
+            current_owner: row
+                .and_then(|(owner, _, _)| self.lease_owner(bundle, owner.as_deref()))
+                .unwrap_or_default()
+                .to_owned(),
+            current_epoch: row.map_or(ShardEpoch::ZERO, |(_, epoch, _)| *epoch),
+        }
+    }
+
+    fn bundle_lease(
+        &self,
+        bundle: ShardId,
+        row: &BundleLeaseRow,
+        now: OffsetDateTime,
+    ) -> BundleLease {
+        let (owner, epoch, endpoint) = row;
+        BundleLease {
+            bundle_id: bundle,
+            owner_node_id: self
+                .lease_owner(bundle, owner.as_deref())
+                .map(str::to_owned),
+            epoch: *epoch,
+            lease_until: self
+                .bundle_lease_expiries
+                .get(&bundle)
+                .copied()
+                .unwrap_or(if owner.is_none() { FREE_SINCE } else { now }),
+            data_version: self
+                .bundle_lease_versions
+                .get(&bundle)
+                .copied()
+                .unwrap_or_default(),
+            node_endpoint: endpoint.clone(),
+        }
+    }
+
     /// The fence check of a write of a run's authoritative state
     /// (`bundle-lease-fence`): the lease must still name the fence's owner at
     /// its epoch. It runs under the store's lock, which orders it with every
@@ -404,8 +497,14 @@ impl StoreState {
             found => Err(LeaseFenceLost {
                 home: fence.home,
                 epoch: fence.epoch,
-                found: found
-                    .map(|(owner, epoch, _endpoint)| (owner.clone().unwrap_or_default(), *epoch)),
+                found: found.map(|(owner, epoch, _endpoint)| {
+                    (
+                        self.lease_owner(fence.home, owner.as_deref())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        *epoch,
+                    )
+                }),
             }),
         }
     }
@@ -430,6 +529,13 @@ impl StoreState {
                     false
                 })
                 .unwrap_or(records.len());
+            if let Some(index) = self.history_sequences.get_mut(&run_key) {
+                for record in &records[..cut] {
+                    if let Some(first) = record.history_events.first() {
+                        index.remove(&first.event_id);
+                    }
+                }
+            }
             records.drain(..cut);
         }
         if let Some(history) = self.history.get_mut(&run_key) {
@@ -610,7 +716,7 @@ struct ActivityDispatchEntry {
     task: DispatchableActivityTask,
     /// Durable eligibility time: the row exists from commit, but delivery
     /// queries surface it only once `dispatch_at <= now` — the persisted
-    /// analog of v1.31.0's activity retry timer firing time.
+    /// analog of v1.32.0's activity retry timer firing time.
     dispatch_at: OffsetDateTime,
     schedule_to_close_timeout: Option<time::Duration>,
     schedule_to_start_timeout: Option<time::Duration>,
@@ -669,8 +775,8 @@ impl StoreState {
     /// Allocate the next conflict token for `key`, advancing the per-key
     /// high-water-mark. The generation is monotonic for the lifetime of the
     /// deployment name and never resets on delete-then-recreate, mirroring the
-    /// strictly-increasing timestamp token of v1.31.0's deployment entity
-    /// workflow (`service/worker/workerdeployment/workflow.go:248,502 @ v1.31.0`).
+    /// strictly-increasing timestamp token of v1.32.0's deployment entity
+    /// workflow (`service/worker/workerdeployment/workflow.go:294,548 @ v1.32.0`).
     fn allocate_deployment_token(&mut self, key: &DeploymentKey) -> ConflictToken {
         let generation = self.deployment_token_hwm.entry(key.clone()).or_insert(0);
         *generation += 1;
@@ -698,6 +804,47 @@ impl InMemoryStore {
         permute_map(&mut state.activity_dispatch, reverse);
     }
 
+    /// Exercise the recovery path without constructing a transaction large
+    /// enough to exceed DSQL's limit. The next pair writes neither participant.
+    #[cfg(feature = "test-support")]
+    pub async fn refuse_next_pair_for_size(&self) {
+        self.inner.lock().await.refuse_next_pair = true;
+    }
+
+    /// Give the run's stored state these bytes, as another release or a damaged
+    /// row would. Whatever reads the state then gets the codec's own answer for
+    /// them. Commits still work on the state the store holds, so a test can see
+    /// that a refused read led to none.
+    #[cfg(feature = "test-support")]
+    pub async fn replace_state_blob(&self, run_key: RunKey, bytes: Vec<u8>) {
+        self.inner.lock().await.state_blobs.insert(run_key, bytes);
+    }
+
+    /// Supply a single stored batch for attributed history reads. Both history
+    /// directions can encounter an unknown batch even with readable hot state.
+    #[cfg(feature = "test-support")]
+    pub async fn replace_history_blob(&self, run_key: RunKey, bytes: Vec<u8>) {
+        self.inner.lock().await.history_blobs.insert(run_key, bytes);
+    }
+
+    /// Write the run's state as `bytes` hold it, as another release would have.
+    /// Every later read and commit goes on from there, whereas
+    /// [`Self::replace_state_blob`] hides from readers what is committed after it.
+    ///
+    /// # Errors
+    ///
+    /// When the codec can't read `bytes`.
+    #[cfg(feature = "test-support")]
+    pub async fn rewrite_state(&self, run_key: RunKey, bytes: &[u8]) -> Result<()> {
+        let state = crate::codec::decode_workflow_state(run_key, bytes)?;
+        self.inner
+            .lock()
+            .await
+            .runs
+            .insert(run_key, Box::new(state));
+        Ok(())
+    }
+
     /// Lower the outbound budget for generated crash tests without changing production limits.
     pub async fn set_outbound_write_budget(&self, budget: WriteBudget) {
         assert!(budget.rows <= WriteBudget::TRANSACTION.rows);
@@ -712,18 +859,30 @@ impl InMemoryStore {
             shard_count,
             ..StoreState::default()
         };
-        let outbound_ready = outbound_upgrade::ready(&state);
         Self {
             inner: Arc::new(Mutex::new(state)),
-            placement_ready: Arc::new(AtomicBool::new(true)),
-            outbound_ready: Arc::new(AtomicBool::new(outbound_ready)),
             lease_duration: None,
+            lease_warnings: Arc::default(),
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
-            renewal_stall: Arc::new(watch::Sender::new(false)),
+            lease_faults: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
+            shared_forms: SharedFormsHandle::new(SharedForms::Current),
         }
+    }
+
+    /// Write shared data in the forms that `shared_forms` allows, as a DSQL
+    /// store does while an upgrade runs.
+    pub fn with_shared_forms(mut self, shared_forms: SharedFormsHandle) -> Self {
+        self.shared_forms = shared_forms;
+        self
+    }
+
+    /// The handle that this store's writers read. A node that serves the store
+    /// gives it to its other writers too, so that all of them change together.
+    pub fn shared_forms(&self) -> &SharedFormsHandle {
+        &self.shared_forms
     }
 
     /// Grant leases for `duration`, as DSQL does: a lease its owner hasn't
@@ -769,18 +928,21 @@ impl InMemoryStore {
     /// `run_key`. Each subsequent `commit_transition`
     /// call for that key will return
     /// [`CommitResult::Conflict`] until the counter
-    /// reaches zero. Useful for testing retry logic.
+    /// reaches zero, and a deletion of the run
+    /// [`DeleteRunResult::Conflict`]. Useful for
+    /// testing retry logic.
     pub async fn inject_conflict(&self, run_key: RunKey, count: usize) {
         let mut store = self.inner.lock().await;
         store.conflict_injections.insert(run_key, count);
     }
 
-    /// This handle on the same store, with a renewal stall of its own:
-    /// [`InMemoryStore::stall_lease_renewals`] on it stalls only the renewals
-    /// made through it. A harness gives one node such a handle to cut that
-    /// node, and no other, off from renewing.
-    pub fn with_own_renewal_stall(mut self) -> Self {
-        self.renewal_stall = Arc::new(watch::Sender::new(false));
+    /// This handle on the same store, with planned faults and a renewal stall
+    /// of its own: [`InMemoryStore::plan_lease_fault`] and
+    /// [`InMemoryStore::stall_lease_renewals`] on it touch only the calls made
+    /// through it. A harness gives each node such a handle, and the controller,
+    /// to fail the calls of one of them and of nobody else.
+    pub fn with_own_lease_faults(mut self) -> Self {
+        self.lease_faults = Arc::default();
         self
     }
 
@@ -789,14 +951,14 @@ impl InMemoryStore {
     /// reach storage, so its lease lapses while it keeps working. Tests use it
     /// for the owner's local deadline and for a takeover (`bundle-lease-fence`).
     pub fn stall_lease_renewals(&self) {
-        self.renewal_stall.send_replace(true);
+        self.lease_faults.renewals_stalled.send_replace(true);
     }
 
     /// Let the renewals [`InMemoryStore::stall_lease_renewals`] holds go on.
     /// Each then runs as it would have arriving now, so it is refused if
     /// another owner took the lease over meanwhile.
     pub fn resume_lease_renewals(&self) {
-        self.renewal_stall.send_replace(false);
+        self.lease_faults.renewals_stalled.send_replace(false);
     }
 
     /// Make every commit of one run wait until
@@ -848,35 +1010,47 @@ impl InMemoryStore {
     /// in sorted-key order, so the bytes are independent of `HashMap`
     /// iteration order (the crate's standing determinism hazard).
     ///
-    /// The format is version-stamped but **unstable**: this is the
-    /// dev/embedded tier, and a snapshot written by one Tokeira version is
-    /// refused — never migrated — by any other (see
-    /// [`InMemoryStore::from_snapshot`]). Test-only hooks (injected OCC
-    /// conflicts, injected conflict policy) are not part of the snapshot.
-    ///
-    /// Data that runs carry outside `WorkflowState`'s positional layout (each
-    /// activity's last heartbeat time) follows the document as a snapshot
-    /// extension: [`SNAPSHOT_EXTENSION_MAGIC`], then a section listing each
-    /// such run's state extension in run-key order. A store with no such data
-    /// writes no extension, so its snapshot is byte-identical to one written by
-    /// Tokeira 0.2.0–0.5.1 (activity-heartbeat-time, Requirement 7).
+    /// Version 8 embeds three-field events in history and the transition
+    /// audit. Version 9 is required for an event in either copy with a part
+    /// that those have no place for, a buffered stamped activity start,
+    /// inherited or activity builds, a successor recipe, a routing revision or
+    /// Nexus attempt data. Its
+    /// extension frame is mandatory so losing the entire trailer cannot
+    /// make a stopped Nexus delivery eligible for dispatch.
+    /// Version 10 includes the close projection slot for each run and
+    /// protects repeated child IDs. Every new close keeps the Describe
+    /// fields, even for an empty list. A retained source counts like a live
+    /// run for both versions.
+    /// Test-only conflict injection and policy are omitted.
     pub async fn snapshot(&self) -> Result<Vec<u8>, SnapshotError> {
-        let (doc, extension) = {
-            let store = self.inner.lock().await;
-            if store.runs.values().any(|run| {
-                run.outbound.as_ref().is_some_and(|outbound| {
-                    outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION
-                })
-            }) {
-                return Err(SnapshotError::Extension(
-                    "unsupported outbound state version",
-                ));
-            }
-            (SnapshotDoc::capture(&store), snapshot_extension(&store)?)
-        };
-        let mut bytes =
-            postcard::to_allocvec(&SNAPSHOT_FORMAT_VERSION).map_err(SnapshotError::Encode)?;
-        bytes.extend_from_slice(&postcard::to_allocvec(&doc).map_err(SnapshotError::Encode)?);
+        let store = self.inner.lock().await;
+        if store.runs.values().any(|run| {
+            run.outbound
+                .as_ref()
+                .is_some_and(|outbound| outbound.version != tokeira_kernel::OUTBOUND_STATE_VERSION)
+        }) {
+            return Err(SnapshotError::Extension(
+                "unsupported outbound state version".into(),
+            ));
+        }
+        let version = snapshot_version(&store, &retained_states(&store)?);
+        let extension = snapshot_extension(&store, version)?;
+        // Capture both copies with the same layout while the lock is held.
+        // Encoding the owned document need not block the next commit.
+        let mut bytes = if version == SNAPSHOT_V8 {
+            let doc = SnapshotDocV8Write::capture(&store);
+            drop(store);
+            postcard::to_allocvec(&(version, doc))
+        } else if version == SNAPSHOT_V9 {
+            let doc = SnapshotDocV9::capture(&store);
+            drop(store);
+            postcard::to_allocvec(&(version, doc))
+        } else {
+            let doc = SnapshotDocV10::capture(&store);
+            drop(store);
+            postcard::to_allocvec(&(version, doc))
+        }
+        .map_err(SnapshotError::Encode)?;
         bytes.extend_from_slice(&extension);
         Ok(bytes)
     }
@@ -887,8 +1061,7 @@ impl InMemoryStore {
     /// Restore is boot-only by design: there is deliberately no way to load a
     /// snapshot into a live store, because swapping state under a running
     /// runtime would violate every lease and fencing assumption built on top
-    /// of the repository. Call [`crate::prepare_execution_placement`] before
-    /// handing the restored store to a fresh runtime. The normal recovery sweep
+    /// of the repository. The normal recovery sweep
     /// then rebuilds derived dispatch state — the result
     /// is indistinguishable from a process restart against durable storage.
     ///
@@ -902,8 +1075,11 @@ impl InMemoryStore {
     ///
     /// # Errors
     ///
-    /// [`SnapshotError::VersionMismatch`] when the version stamp differs from
-    /// [`SNAPSHOT_FORMAT_VERSION`] (checked before any payload decoding);
+    /// [`SnapshotError::VersionMismatch`] for stamps other than 8, 9 and 10
+    /// (checked before any payload decoding). Version 8 supplies zero
+    /// revisions and the default notification policy for successors.
+    /// [`SnapshotError::UnfinishedConversion`] if the snapshot still needs
+    /// placement or outbound recovery by Tokeira 0.9.1.
     /// [`SnapshotError::Decode`] for truncated or corrupt input;
     /// [`SnapshotError::TrailingBytes`] when decodable payload is followed by
     /// bytes that do not open a snapshot extension;
@@ -912,20 +1088,41 @@ impl InMemoryStore {
     pub fn from_snapshot(bytes: &[u8]) -> Result<Self, SnapshotError> {
         let (found, rest) =
             postcard::take_from_bytes::<u32>(bytes).map_err(SnapshotError::Decode)?;
-        if found != SNAPSHOT_FORMAT_VERSION {
-            return Err(SnapshotError::VersionMismatch {
-                found,
-                supported: SNAPSHOT_FORMAT_VERSION,
-            });
-        }
-        let (doc, trailing) =
-            postcard::take_from_bytes::<SnapshotDoc>(rest).map_err(SnapshotError::Decode)?;
-        let legacy_runs = doc.legacy_runs.clone();
-        let mut state = doc.into_state();
-        if legacy_runs.windows(2).any(|keys| keys[0] >= keys[1])
-            || legacy_runs.iter().any(|key| !state.runs.contains_key(key))
+        // Postcard gives the nested events and intents no boundaries. A
+        // default on a new field could consume the following record instead.
+        let (mut state, legacy_runs, trailing) = match found {
+            SNAPSHOT_V8 => {
+                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDocV8>(rest)
+                    .map_err(SnapshotError::Decode)?;
+                let legacy_runs = doc.legacy_runs.clone();
+                (doc.into_state(), legacy_runs, trailing)
+            }
+            SNAPSHOT_V9 => {
+                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDocV9>(rest)
+                    .map_err(SnapshotError::Decode)?;
+                let legacy_runs = doc.legacy_runs.clone();
+                (doc.into_state(), legacy_runs, trailing)
+            }
+            SNAPSHOT_FORMAT_VERSION => {
+                let (doc, trailing) = postcard::take_from_bytes::<SnapshotDocV10>(rest)
+                    .map_err(SnapshotError::Decode)?;
+                let legacy_runs = doc.legacy_runs.clone();
+                (doc.into_state(), legacy_runs, trailing)
+            }
+            _ => {
+                return Err(SnapshotError::VersionMismatch {
+                    found,
+                    supported: SNAPSHOT_FORMAT_VERSION,
+                });
+            }
+        };
+        if !legacy_runs.is_empty()
+            || state
+                .outbound_upgrade
+                .as_ref()
+                .is_some_and(|progress| !progress.complete)
         {
-            return Err(SnapshotError::Extension("invalid legacy source inventory"));
+            return Err(SnapshotError::UnfinishedConversion);
         }
         if !trailing.is_empty() {
             let opens_extension = matches!(
@@ -935,11 +1132,42 @@ impl InMemoryStore {
             if !opens_extension {
                 return Err(SnapshotError::TrailingBytes(trailing.len()));
             }
-            apply_snapshot_extension(&mut state, trailing).map_err(SnapshotError::Extension)?;
+            if let Some(placement) =
+                apply_snapshot_extension(&mut state, trailing).map_err(SnapshotError::Extension)?
+            {
+                placement.restore(&mut state)?;
+            }
         }
-        for (key, bytes) in &state.retained_runs {
-            let retained = crate::codec::decode_workflow_state(*key, bytes)
-                .map_err(|_| SnapshotError::Extension("invalid retained outbound source"))?;
+        // A missing section is normal. Check every run even then, since a
+        // misplaced hot row is invisible to the owner's recovery scan.
+        for (key, run) in &state.runs {
+            let home = tokeira_types::execution_home_bundle(
+                run.namespace_id.0.as_bytes(),
+                run.workflow_id.0.as_bytes(),
+                Self::effective_shard_count(&state),
+            );
+            if state.run_shard_map.get(key) != Some(&home) {
+                return Err(SnapshotError::UnfinishedConversion);
+            }
+        }
+        let retained = retained_states(&state)?;
+        // A released version 8 successor upgrades in memory, so comparing
+        // its re-encoded version with the input stamp would reject valid
+        // snapshots. Check only run data a version 8 writer cannot emit.
+        if (found == SNAPSHOT_V8
+            && (requires_v9_runs(&state, &retained) || requires_v10_runs(&state, &retained)))
+            || (found != SNAPSHOT_V8
+                && (trailing.is_empty() || snapshot_version(&state, &retained) != found))
+        {
+            return Err(SnapshotError::Extension(
+                "snapshot contents and version disagree".into(),
+            ));
+        }
+        for run in state.runs.values() {
+            crate::codec::validate_children(run)
+                .map_err(|err| SnapshotError::Extension(err.into()))?;
+        }
+        for (key, retained) in &retained {
             if retained.is_open()
                 || state.runs.contains_key(key)
                 || !state
@@ -948,23 +1176,25 @@ impl InMemoryStore {
                     .is_some_and(|record| record.phase == BulkWritePhase::Purging)
             {
                 return Err(SnapshotError::Extension(
-                    "retained source is not logically deleted",
+                    "retained source is not logically deleted".into(),
                 ));
             }
         }
-        // This snapshot version establishes the compatible-writer boundary. Empty
-        // outbound metadata needs no extension; an older snapshot is rejected above.
+        // Every supported writer records legacy runs explicitly. An omitted
+        // outbound extension on any other run means empty prepared metadata.
         for run in state.runs.values_mut() {
-            if legacy_runs.contains(&run.run_key) && run.outbound.is_some() {
+            if run
+                .inherited_build_id
+                .as_ref()
+                .is_some_and(|id| id.0.is_empty())
+            {
                 return Err(SnapshotError::Extension(
-                    "legacy run has current outbound metadata",
+                    "empty inherited build in run state".into(),
                 ));
             }
-            if !legacy_runs.contains(&run.run_key) {
-                run.outbound.get_or_insert_with(Default::default);
-            }
+            run.outbound.get_or_insert_with(Default::default);
         }
-        for run in state.runs.values().filter(|run| run.outbound.is_some()) {
+        for run in state.runs.values() {
             let home = tokeira_types::execution_home_bundle(
                 run.namespace_id.0.as_bytes(),
                 run.workflow_id.0.as_bytes(),
@@ -972,9 +1202,9 @@ impl InMemoryStore {
             );
             // Restore completes deferred deletions by rebuilding only current causes;
             // obsolete index rows carry no authoritative state.
-            for row in crate::derive_operations(run, home)
-                .map_err(|_| SnapshotError::Extension("invalid outbound operation metadata"))?
-            {
+            for row in crate::derive_operations(run, home).map_err(|_| {
+                SnapshotError::Extension("invalid outbound operation metadata".into())
+            })? {
                 state.outbound_operations.insert(row.incarnation.key, row);
             }
         }
@@ -992,27 +1222,102 @@ impl InMemoryStore {
                 derive_workflow_dispatch(run, home)
             })
             .collect();
-        let outbound_ready = outbound_upgrade::ready(&state);
         Ok(Self {
             inner: Arc::new(Mutex::new(state)),
-            placement_ready: Arc::new(AtomicBool::new(false)),
-            outbound_ready: Arc::new(AtomicBool::new(outbound_ready)),
             lease_duration: None,
+            lease_warnings: Arc::default(),
             clock: system_clock(),
             identities: Arc::new(tokeira_types::RandomIdentities),
-            renewal_stall: Arc::new(watch::Sender::new(false)),
+            lease_faults: Arc::default(),
             commit_stall: Arc::new(watch::Sender::new(false)),
             commit_concurrency_ceiling: None,
+            shared_forms: SharedFormsHandle::new(SharedForms::Current),
         })
     }
 }
 
-/// Current snapshot format version.
-///
-/// Bump on ANY change to the snapshot document or a type reachable from it. Old
-/// snapshots are refused with [`SnapshotError::VersionMismatch`], never
-/// migrated — the format is a dev/embedded-tier convenience, not a
-/// compatibility surface.
+const SNAPSHOT_V8: u32 = 8;
+const SNAPSHOT_V9: u32 = 9;
+
+/// The runs whose logical deletion moved their encoded source out of `runs`
+/// until purge finishes. An older reader must refuse their snapshot for what
+/// they hold. Their bytes don't say it without being decoded.
+fn retained_states(store: &StoreState) -> Result<HashMap<RunKey, WorkflowState>, SnapshotError> {
+    store
+        .retained_runs
+        .iter()
+        .map(|(key, bytes)| {
+            crate::codec::decode_workflow_state(*key, bytes)
+                .map(|state| (*key, state))
+                .map_err(|_| SnapshotError::Extension("invalid retained outbound source".into()))
+        })
+        .collect()
+}
+
+fn requires_v10_runs(store: &StoreState, retained: &HashMap<RunKey, WorkflowState>) -> bool {
+    store
+        .runs
+        .values()
+        .map(Box::as_ref)
+        .chain(retained.values())
+        .any(crate::codec::has_newer_child_data)
+}
+
+fn requires_v9_state(run: &WorkflowState) -> bool {
+    run.inherited_build_id.is_some()
+        || crate::codec::has_activity_builds(run)
+        || crate::codec::has_nexus_attempt_extension(run)
+        || crate::codec::target_revisions(run).is_some()
+        // Before flush neither history nor the audit contains this start.
+        // Refuse the snapshot by version before an older reader sees the tag.
+        || run.buffered_events.iter().any(|event| {
+            matches!(event.kind, tokeira_kernel::HistoryEventKind::ActivityTaskStartedWithVersion { .. })
+        })
+}
+
+fn requires_v9_runs(store: &StoreState, retained: &HashMap<RunKey, WorkflowState>) -> bool {
+    store
+        .runs
+        .values()
+        .map(Box::as_ref)
+        .chain(retained.values())
+        .any(requires_v9_state)
+}
+
+// History and audit can be retained independently. Version 8 has the events of
+// 0.9.1 without the sections that a stored batch puts behind them, so one event
+// with a part outside that layout moves both collections to the live one. The
+// same applies to an embedded successor, whose recipe has no independent version
+// tag.
+fn snapshot_version(store: &StoreState, retained: &HashMap<RunKey, WorkflowState>) -> u32 {
+    if requires_v10_runs(store, retained) {
+        return SNAPSHOT_FORMAT_VERSION;
+    }
+    if requires_v9_runs(store, retained)
+        || store
+            .history
+            .values()
+            .flatten()
+            .any(crate::codec::exceeds_snapshot_v8)
+        || store
+            .transition_audit
+            .values()
+            .flatten()
+            .flat_map(|record| &record.history_events)
+            .any(crate::codec::exceeds_snapshot_v8)
+        || store
+            .outbound_intents
+            .values()
+            .any(|row| crate::outbound::intent_codec::payload_version(&row.payload) != 1)
+    {
+        SNAPSHOT_V9
+    } else {
+        SNAPSHOT_V8
+    }
+}
+
+/// Newest supported snapshot. A positional change to any nested
+/// record needs a new version and an explicit reader for each retained layout.
 // v2: `ActivityDispatchEntry.dispatch_at` and
 // `ActivityState.last_attempt_complete_time` (durable activity dispatch).
 // v3: retired the `TransitionAuditRecord.projection_ops` delta field. Version
@@ -1035,7 +1340,11 @@ impl InMemoryStore {
 // v7: retained deleted sources and intent target lineage pins.
 // v8: complete activity row coordinates and required start-request receipts.
 // Old readers must not discard the receipt extension and start a request twice.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+// v9: inherited and activity builds, events with all their fields, buffered stamped
+// starts, successor recipes, routing revisions and Nexus attempt times or stops
+// share one layout with a required trailer.
+// v10: repeated child IDs and a mandatory option for pending children at close.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
 
 /// Magic that opens the snapshot extension after a snapshot's document (`"TKSX"`).
 pub const SNAPSHOT_EXTENSION_MAGIC: u32 = 0x544B_5358;
@@ -1054,7 +1363,7 @@ pub const RUN_STATE_EXTENSION_SECTION: u32 = 1;
 /// stay unreachable, since a recorded run has no mutable state.
 pub const BULK_WRITE_SECTION: u32 = 2;
 
-/// Physical placement and startup progress, outside the frozen run-state layout.
+/// Physical placement recorded by earlier releases. Only read on restore.
 pub const PLACEMENT_SECTION: u32 = 3;
 
 /// Namespace records as an earlier release wrote them: a postcard
@@ -1067,20 +1376,45 @@ pub const NAMESPACE_SECTION: u32 = 4;
 /// restores none, and startup seeds the default namespace.
 pub const NAMESPACE_DOCUMENT_SECTION: u32 = 5;
 
+/// A version byte then a postcard map from deployment keys to routing
+/// tables. The version 1 layout is frozen. Earlier readers skip the section,
+/// so no positional field moves in the embedded deployment records.
+const QUEUE_ROUTING_SECTION: u32 = 6;
+
+// Keep the token separate so a reader that knows only the routing section
+// can still restore all deliveries when it skips this section.
+const DEPLOYMENT_TOKEN_SECTION: u32 = 7;
+
+/// Nexus endpoints in ID order: [`NEXUS_ENDPOINT_VERSION`], then a `Vec` of
+/// [`crate::NexusEndpointRecord`]s. An earlier release skips the section and
+/// starts without endpoints, as it always did.
+const NEXUS_ENDPOINT_SECTION: u32 = 8;
+
+/// The layout of [`crate::NexusEndpointRecord`] in a snapshot. A change of its
+/// fields needs the next number, and the present layout stays readable.
+///
+/// A snapshot with another number is refused. The endpoints are nowhere else, so
+/// a store that went on without them would lose them with its next snapshot.
+const NEXUS_ENDPOINT_VERSION: u8 = 1;
+
 /// Errors from the [`InMemoryStore`] snapshot persist/restore surface.
 #[derive(Debug, thiserror::Error)]
 pub enum SnapshotError {
+    /// Only an earlier release can complete these conversions safely.
+    #[error(
+        "the snapshot has an unfinished conversion from before 0.7.0; start Tokeira 0.9.1 on the snapshot first, then start this release"
+    )]
+    UnfinishedConversion,
     /// The snapshot was written under a different format version. The format
     /// is unstable across Tokeira versions; re-snapshot from a live store.
     #[error(
-        "snapshot format version {found} is not supported (supported: {supported}); \
-         the in-memory snapshot format is unstable across Tokeira versions and old \
-         snapshots cannot be loaded"
+        "snapshot format version {found} is not supported (supported: 8 through {supported}); \
+         load the snapshot with a compatible Tokeira release"
     )]
     VersionMismatch {
         /// Version stamped in the provided bytes.
         found: u32,
-        /// The only version this build can load.
+        /// The latest version this build can load.
         supported: u32,
     },
     /// The payload failed to decode (truncated or corrupt input).
@@ -1093,10 +1427,164 @@ pub enum SnapshotError {
     /// The snapshot extension after the payload is malformed, or names a run
     /// the snapshot does not hold or names one twice.
     #[error("snapshot extension is malformed: {0}")]
-    Extension(&'static str),
+    Extension(String),
     /// The state failed to encode.
     #[error("failed to encode snapshot: {0}")]
     Encode(postcard::Error),
+}
+
+// The shared WorkflowState layout is frozen at version 8. The inherited
+// build and the activity builds follow each run, so restoring
+// history stamps and offered builds needs neither the event log nor the
+// discardable Describe observations.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "SnapshotRunFields")]
+struct SnapshotRunV9(WorkflowState);
+
+type SnapshotRunFields = (
+    WorkflowState,
+    Option<tokeira_types::BuildId>,
+    crate::codec::ActivityBuilds,
+);
+
+impl serde::Serialize for SnapshotRunV9 {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let run = &self.0;
+        serde::Serialize::serialize(
+            &(
+                run,
+                &run.inherited_build_id,
+                crate::codec::ActivityBuilds::capture(run),
+            ),
+            serializer,
+        )
+    }
+}
+
+impl TryFrom<SnapshotRunFields> for SnapshotRunV9 {
+    type Error = &'static str;
+
+    fn try_from((mut run, inherited, builds): SnapshotRunFields) -> Result<Self, Self::Error> {
+        builds.apply(&mut run)?;
+        run.inherited_build_id = inherited;
+        Ok(Self(run))
+    }
+}
+
+impl From<WorkflowState> for SnapshotRunV9 {
+    fn from(run: WorkflowState) -> Self {
+        Self(run)
+    }
+}
+
+impl From<SnapshotRunV9> for WorkflowState {
+    fn from(run: SnapshotRunV9) -> Self {
+        run.0
+    }
+}
+
+// Nesting the frozen v9 tuple adds no framing in postcard. All runs
+// have the option slot even if only a retained source selected v10.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SnapshotRunV10(SnapshotRunV9, Option<Vec<tokeira_kernel::ChildAtClose>>);
+
+impl From<WorkflowState> for SnapshotRunV10 {
+    fn from(mut run: WorkflowState) -> Self {
+        let rows = run.closed_children_for_describe.take();
+        Self(SnapshotRunV9(run), rows)
+    }
+}
+
+impl From<SnapshotRunV10> for WorkflowState {
+    fn from(SnapshotRunV10(SnapshotRunV9(mut run), rows): SnapshotRunV10) -> Self {
+        run.closed_children_for_describe = rows;
+        run
+    }
+}
+
+/// The bytes after a well-formed snapshot's versioned document.
+///
+/// Decoding the document finds the trailer structurally, because the
+/// extension magic can also occur inside run or history payloads.
+///
+/// # Panics
+///
+/// Panics if `snapshot` is not a version 8, 9 or 10 snapshot this release wrote.
+#[cfg(any(test, feature = "test-support"))]
+pub fn snapshot_trailer(snapshot: &[u8]) -> &[u8] {
+    let (version, rest) = postcard::take_from_bytes::<u32>(snapshot).expect("snapshot version");
+    match version {
+        SNAPSHOT_V8 => {
+            postcard::take_from_bytes::<SnapshotDocV8>(rest)
+                .expect("version 8 document")
+                .1
+        }
+        SNAPSHOT_FORMAT_VERSION => {
+            postcard::take_from_bytes::<SnapshotDocV10>(rest)
+                .expect("version 10 document")
+                .1
+        }
+        SNAPSHOT_V9 => {
+            postcard::take_from_bytes::<SnapshotDocV9>(rest)
+                .expect("version 9 document")
+                .1
+        }
+        _ => panic!("unexpected snapshot version"),
+    }
+}
+
+type SnapshotDocV10 =
+    SnapshotLayout<tokeira_kernel::HistoryEvent, TransitionAuditRecord, SnapshotRunV10>;
+type SnapshotDocV9 =
+    SnapshotLayout<tokeira_kernel::HistoryEvent, TransitionAuditRecord, SnapshotRunV9>;
+
+// History appears twice in a snapshot. Both copies must consume the same
+// legacy event layout or an audit entry can shift the whole document.
+type SnapshotDocV8 = SnapshotLayout<
+    crate::codec::SnapshotEventV8,
+    LegacyAuditRecord,
+    WorkflowState,
+    crate::outbound::intent_codec::SnapshotIntent,
+>;
+// The writer can use live intents because snapshot_version excludes every
+// recipe whose layout differs from version 1. The reader also needs to
+// handle version 1 successors present in snapshots from earlier releases.
+type SnapshotDocV8Write = SnapshotLayout<crate::codec::SnapshotEventV8, LegacyAuditRecord>;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LegacyAuditRecord {
+    run_key: RunKey,
+    transition_seq: tokeira_types::TransitionSeq,
+    history_events: Vec<crate::codec::SnapshotEventV8>,
+    activity_ops: Vec<tokeira_kernel::ActivityOp>,
+    timer_ops: Vec<TimerOp>,
+    dispatch_ops: Vec<tokeira_kernel::DispatchOp>,
+}
+
+impl From<TransitionAuditRecord> for LegacyAuditRecord {
+    fn from(record: TransitionAuditRecord) -> Self {
+        Self {
+            run_key: record.run_key,
+            transition_seq: record.transition_seq,
+            history_events: record.history_events.into_iter().map(Into::into).collect(),
+            activity_ops: record.activity_ops,
+            timer_ops: record.timer_ops,
+            dispatch_ops: record.dispatch_ops,
+        }
+    }
+}
+
+impl From<LegacyAuditRecord> for TransitionAuditRecord {
+    fn from(old: LegacyAuditRecord) -> Self {
+        Self {
+            run_key: old.run_key,
+            transition_seq: old.transition_seq,
+            history_events: old.history_events.into_iter().map(Into::into).collect(),
+            activity_ops: old.activity_ops,
+            timer_ops: old.timer_ops,
+            dispatch_ops: old.dispatch_ops,
+        }
+    }
 }
 
 /// Canonical serialization mirror of [`StoreState`].
@@ -1108,7 +1596,7 @@ pub enum SnapshotError {
 /// `StoreState` fields (`conflict_injections`, `conflict_policy`) have no
 /// counterpart here and are reset to defaults on restore.
 #[derive(serde::Serialize, serde::Deserialize)]
-struct SnapshotDoc {
+struct SnapshotLayout<Event, Audit, Run = WorkflowState, Intent = crate::IntentRow> {
     legacy_runs: Vec<RunKey>,
     outbound_upgrade: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
     successor_reservations: Vec<(
@@ -1116,11 +1604,11 @@ struct SnapshotDoc {
         crate::outbound::successor::SuccessorReservation,
     )>,
     preparations: Vec<(uuid::Uuid, crate::outbound::preparation::PreparationRecord)>,
-    outbound_intents: Vec<(crate::IntentKey, crate::IntentRow)>,
+    outbound_intents: Vec<(crate::IntentKey, Intent)>,
     current_open: Vec<((NamespaceId, String), RunKey)>,
     current_execution: Vec<((NamespaceId, String), RunKey)>,
     execution_index: Vec<((NamespaceId, String, RunId), RunKey)>,
-    runs: Vec<(RunKey, WorkflowState)>,
+    runs: Vec<(RunKey, Run)>,
     retained_runs: Vec<(RunKey, Vec<u8>)>,
     history_size: Vec<(RunKey, i64)>,
     worker_deployments: Vec<(DeploymentKey, StoredWorkerDeployment)>,
@@ -1128,10 +1616,10 @@ struct SnapshotDoc {
     task_queue_configs: Vec<(StoredTaskQueueConfigKey, StoredTaskQueueConfig)>,
     worker_task_provenance: Vec<([u8; 32], WorkerTaskProvenance)>,
     deployment_token_hwm: Vec<(DeploymentKey, u64)>,
-    history: Vec<(RunKey, Vec<tokeira_kernel::HistoryEvent>)>,
+    history: Vec<(RunKey, Vec<Event>)>,
     history_principals: Vec<(RunKey, Vec<Option<tokeira_types::EventPrincipal>>)>,
     request_dedupe: Vec<((NamespaceId, String, String), RequestRecord)>,
-    transition_audit: Vec<(RunKey, Vec<TransitionAuditRecord>)>,
+    transition_audit: Vec<(RunKey, Vec<Audit>)>,
     projection_log: Vec<ProjectionRecord>,
     bundle_leases: Vec<(ShardId, BundleLeaseRow)>,
     routing_generation: GenerationCounter,
@@ -1147,15 +1635,15 @@ struct SnapshotDoc {
     shard_count: u32,
 }
 
-/// The snapshot extension for `state`, or no bytes when no run has a state
-/// extension.
-fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
+/// Version 8 omits an empty extension. Version 9 always frames it because
+/// the stamp alone cannot distinguish a revision from a Nexus delivery stop.
+fn snapshot_extension(state: &StoreState, version: u32) -> Result<Vec<u8>, SnapshotError> {
     let mut run_keys = state.runs.keys().collect::<Vec<_>>();
     run_keys.sort_unstable();
     let mut runs = Vec::new();
     for run_key in run_keys {
-        crate::codec::validate_activity_receipts(&state.runs[run_key])
-            .map_err(SnapshotError::Extension)?;
+        crate::codec::validate_state_extension(&state.runs[run_key])
+            .map_err(|message| SnapshotError::Extension(message.into()))?;
         let extension =
             encode_state_extension(&state.runs[run_key]).map_err(SnapshotError::Encode)?;
         if !extension.is_empty() {
@@ -1176,23 +1664,65 @@ fn snapshot_extension(state: &StoreState) -> Result<Vec<u8>, SnapshotError> {
             payload: postcard::to_allocvec(&records).map_err(SnapshotError::Encode)?,
         });
     }
-    placement::capture_extension(state, &mut sections)?;
     if !state.namespaces.is_empty() {
         let documents = sorted_pairs(&state.namespaces)
             .iter()
-            .map(|(_, record)| crate::namespace::encode_namespace_document(record))
+            // Only this release restores a snapshot, so it never needs the
+            // older document that the row itself may hold.
+            .map(|(_, row)| crate::namespace::encode_namespace_document(&row.record))
             .collect::<anyhow::Result<Vec<_>>>()
-            .map_err(|_| SnapshotError::Extension("unencodable namespace record"))?;
+            .map_err(|_| SnapshotError::Extension("unencodable namespace record".into()))?;
         sections.push(ExtensionSection {
             tag: NAMESPACE_DOCUMENT_SECTION,
             payload: postcard::to_allocvec(&documents).map_err(SnapshotError::Encode)?,
         });
     }
-    encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
+    let routes = state
+        .worker_deployments
+        .iter()
+        .filter(|(_, record)| !record.queue_routing.is_empty())
+        .map(|(key, record)| crate::api::QueueRoutingTable::pack(record).map(|table| (key, table)))
+        .collect::<anyhow::Result<BTreeMap<_, _>>>()
+        .map_err(|error| SnapshotError::Extension(error.to_string()))?;
+    if !routes.is_empty() {
+        sections.push(ExtensionSection {
+            tag: QUEUE_ROUTING_SECTION,
+            payload: postcard::to_allocvec(&(crate::api::QUEUE_ROUTING_VERSION, &routes))
+                .map_err(SnapshotError::Encode)?,
+        });
+    }
+    let tokens = state
+        .worker_deployments
+        .iter()
+        .filter_map(|(key, record)| record.public_conflict_token.map(|token| (key, token)))
+        .collect::<BTreeMap<_, _>>();
+    if !tokens.is_empty() {
+        sections.push(ExtensionSection {
+            tag: DEPLOYMENT_TOKEN_SECTION,
+            payload: postcard::to_allocvec(&tokens).map_err(SnapshotError::Encode)?,
+        });
+    }
+    if !state.nexus_endpoints.is_empty() {
+        let endpoints = state.nexus_endpoints.values().collect::<Vec<_>>();
+        sections.push(ExtensionSection {
+            tag: NEXUS_ENDPOINT_SECTION,
+            payload: postcard::to_allocvec(&(NEXUS_ENDPOINT_VERSION, endpoints))
+                .map_err(SnapshotError::Encode)?,
+        });
+    }
+    if matches!(version, SNAPSHOT_V9 | SNAPSHOT_FORMAT_VERSION) {
+        postcard::to_allocvec(&(SNAPSHOT_EXTENSION_MAGIC, sections)).map_err(SnapshotError::Encode)
+    } else {
+        encode_extension(SNAPSHOT_EXTENSION_MAGIC, &sections).map_err(SnapshotError::Encode)
+    }
 }
 
 /// Apply a snapshot extension to the store restored from the same snapshot.
-fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), &'static str> {
+fn apply_snapshot_extension(
+    state: &mut StoreState,
+    bytes: &[u8],
+) -> Result<Option<PlacementSnapshot>, String> {
+    let mut placement = None;
     for section in decode_extension(SNAPSHOT_EXTENSION_MAGIC, bytes)? {
         if section.tag == NAMESPACE_SECTION || section.tag == NAMESPACE_DOCUMENT_SECTION {
             let records: Vec<crate::StoredNamespace> = if section.tag == NAMESPACE_SECTION {
@@ -1215,23 +1745,98 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
             // One snapshot holds one of the two sections, so names and IDs are
             // checked across both.
             for record in records {
-                if record.revision == 0
+                let row = namespace::NamespaceRow::current(record)
+                    .map_err(|_| "invalid or duplicate namespace in snapshot extension")?;
+                if state
+                    .namespaces
+                    .values()
+                    .any(|stored| stored.record.name == row.record.name)
                     || state
                         .namespaces
-                        .values()
-                        .any(|stored| stored.name == record.name)
-                    || state
-                        .namespaces
-                        .insert(record.namespace_id, record)
+                        .insert(row.record.namespace_id, row)
                         .is_some()
                 {
-                    return Err("invalid or duplicate namespace in snapshot extension");
+                    return Err("invalid or duplicate namespace in snapshot extension".into());
                 }
             }
             continue;
         }
+        if section.tag == DEPLOYMENT_TOKEN_SECTION {
+            let tokens = decode_exact::<Vec<(DeploymentKey, ConflictToken)>>(&section.payload)
+                .ok_or("undecodable deployment token section")?;
+            for (key, token) in tokens {
+                let name = &key.deployment_name.0;
+                let deployment = state
+                    .worker_deployments
+                    .get_mut(&key)
+                    .ok_or_else(|| format!("conflict token names missing deployment {name}"))?;
+                if deployment.public_conflict_token.replace(token).is_some() {
+                    return Err(format!("duplicate conflict token for deployment {name}"));
+                }
+            }
+            continue;
+        }
+        if section.tag == NEXUS_ENDPOINT_SECTION {
+            let Some((&version, payload)) = section.payload.split_first() else {
+                return Err("missing version of the Nexus endpoints".into());
+            };
+            if version != NEXUS_ENDPOINT_VERSION {
+                return Err(format!(
+                    "Nexus endpoints have version {version}, and this release reads version \
+                     {NEXUS_ENDPOINT_VERSION}; start the release that wrote the snapshot"
+                ));
+            }
+            let endpoints = decode_exact::<Vec<crate::NexusEndpointRecord>>(payload)
+                .ok_or("undecodable Nexus endpoint section")?;
+            for endpoint in endpoints {
+                if !state.restore_nexus_endpoint(endpoint) {
+                    return Err("invalid or duplicate Nexus endpoint in the snapshot".into());
+                }
+            }
+            continue;
+        }
+        if section.tag == QUEUE_ROUTING_SECTION {
+            let Some((&version, payload)) = section.payload.split_first() else {
+                return Err("missing queue routing version".into());
+            };
+            if version != crate::api::QUEUE_ROUTING_VERSION {
+                tracing::warn!(
+                    version,
+                    "Ignoring unknown snapshot queue routing version. Upgrade before changing routing."
+                );
+                continue;
+            }
+            // Decode each map after its key so a corrupt value identifies the
+            // affected deployment even when it ends halfway through a field.
+            let malformed = "undecodable queue routing section";
+            let (count, mut rest) =
+                postcard::take_from_bytes::<usize>(payload).map_err(|_| malformed)?;
+            let mut listed = BTreeSet::new();
+            for _ in 0..count {
+                let (key, tail) =
+                    postcard::take_from_bytes::<DeploymentKey>(rest).map_err(|_| malformed)?;
+                let name = &key.deployment_name.0;
+                let deployment = state
+                    .worker_deployments
+                    .get_mut(&key)
+                    .ok_or_else(|| format!("queue routing names missing deployment {name}"))?;
+                if !listed.insert(key.clone()) {
+                    return Err(format!("duplicate queue routing for deployment {name}"));
+                }
+                let invalid = || format!("undecodable queue routing for deployment {name}");
+                let (table, remaining) =
+                    postcard::take_from_bytes::<crate::api::QueueRoutingTable>(tail)
+                        .map_err(|_| invalid())?;
+                deployment.queue_routing = table.unpack(deployment).ok_or_else(invalid)?;
+                rest = remaining;
+            }
+            if !rest.is_empty() {
+                return Err("trailing bytes in queue routing section".into());
+            }
+            continue;
+        }
         if section.tag == PLACEMENT_SECTION {
-            placement::apply_extension(state, &section.payload)?;
+            placement = Some(decode_exact(&section.payload).ok_or("invalid placement section")?);
             continue;
         }
         if section.tag == BULK_WRITE_SECTION {
@@ -1239,10 +1844,12 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
                 .ok_or("undecodable bulk-write section")?;
             for record in records {
                 if state.runs.contains_key(&record.run_key) {
-                    return Err("snapshot extension records a bulk write for a run with state");
+                    return Err(
+                        "snapshot extension records a bulk write for a run with state".into(),
+                    );
                 }
                 if state.bulk_writes.insert(record.run_key, record).is_some() {
-                    return Err("bulk write recorded twice in the snapshot extension");
+                    return Err("bulk write recorded twice in the snapshot extension".into());
                 }
             }
             continue;
@@ -1256,7 +1863,7 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
         let mut listed = BTreeSet::new();
         for (run_key, extension) in runs {
             if !listed.insert(run_key) {
-                return Err("run listed twice in the snapshot extension");
+                return Err("run listed twice in the snapshot extension".into());
             }
             let run = state
                 .runs
@@ -1265,7 +1872,57 @@ fn apply_snapshot_extension(state: &mut StoreState, bytes: &[u8]) -> Result<(), 
             apply_state_extension(run, &extension)?;
         }
     }
-    Ok(())
+    Ok(placement)
+}
+
+// The former physical section overrides the logical timer keys. Check it
+// before discarding its progress, since the logical copy alone can make a
+// timer on the wrong shard look correctly placed.
+#[derive(serde::Deserialize)]
+#[cfg_attr(test, derive(serde::Serialize))]
+struct PlacementSnapshot {
+    progress: Option<PlacementProgress>,
+    columns: BTreeMap<RunKey, (NamespaceId, WorkflowId)>,
+    timers: Vec<(TimerPosition, tokeira_kernel::TimerState)>,
+}
+
+impl PlacementSnapshot {
+    fn restore(self, state: &mut StoreState) -> Result<(), SnapshotError> {
+        // A reset can stage timers before its successor exists. That alone
+        // produces a physical section without a conversion in progress
+        // (crates/tokeira-storage/src/memory/placement.rs:30-60 @ v0.9.1).
+        if self.progress.is_some_and(|progress| !progress.complete()) {
+            return Err(SnapshotError::UnfinishedConversion);
+        }
+        for (key, (namespace, workflow)) in self.columns {
+            if !state
+                .runs
+                .get(&key)
+                .is_some_and(|run| run.namespace_id == namespace && run.workflow_id == workflow)
+            {
+                return Err(SnapshotError::UnfinishedConversion);
+            }
+        }
+        state.timer_bucket.clear();
+        for (key, timer) in self.timers {
+            // A deleted run can leave an orphan for the timer sweep. Only
+            // timers with a live run have an execution home to compare.
+            if state.runs.contains_key(&key.run_key)
+                && !state
+                    .run_shard_map
+                    .get(&key.run_key)
+                    .is_some_and(|home| key.shard == shard_uuid(*home))
+            {
+                return Err(SnapshotError::UnfinishedConversion);
+            }
+            if state.timer_bucket.insert(key, timer).is_some() {
+                return Err(SnapshotError::Extension(
+                    "physical timer key repeated in placement section".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Clone a map into sorted-key pair order for canonical encoding.
@@ -1281,7 +1938,12 @@ fn sorted_pairs<'a, K: Ord + Clone + 'a, V: Clone + 'a>(
     pairs
 }
 
-impl SnapshotDoc {
+impl<Event, Audit, Run> SnapshotLayout<Event, Audit, Run>
+where
+    Run: From<WorkflowState>,
+    Event: From<tokeira_kernel::HistoryEvent>,
+    Audit: From<TransitionAuditRecord>,
+{
     fn capture(state: &StoreState) -> Self {
         // Exhaustive destructuring, deliberately without a `..` rest pattern:
         // adding a field to `StoreState` must fail to compile here until the
@@ -1298,6 +1960,14 @@ impl SnapshotDoc {
             workflow_dispatch: _,
             outbound_operations: _,
             outbound_budget: _,
+            #[cfg(feature = "test-support")]
+                refuse_next_pair: _,
+            #[cfg(feature = "test-support")]
+                state_blobs: _,
+            #[cfg(feature = "test-support")]
+                reported: _,
+            #[cfg(feature = "test-support")]
+                history_blobs: _,
             outbound_intents,
             preparations,
             successor_reservations,
@@ -1305,6 +1975,14 @@ impl SnapshotDoc {
             worker_deployments,
             workflow_rules,
             namespaces: _,
+            nexus_endpoints: _,
+            // A restored development store has no batches
+            // (`crate::batch_operation`).
+            batch_operations: _,
+            batch_operation_parts: _,
+            // Nor schedules (`crate::schedule`).
+            schedules: _,
+            schedule_values: _,
             task_queue_configs,
             worker_task_provenance,
             deployment_token_hwm,
@@ -1312,12 +1990,15 @@ impl SnapshotDoc {
             history_principals,
             request_dedupe,
             transition_audit,
+            history_sequences: _,
             projection_log,
             latest_projection_keys: _,
             #[cfg(test)]
                 projection_image_lookups: _,
             bundle_leases,
             bundle_lease_expiries: _,
+            bundle_lease_versions: _,
+            upgrade: _,
             routing_generation,
             budget_version,
             activity_dispatch,
@@ -1325,8 +2006,6 @@ impl SnapshotDoc {
             conflict_injections: _,
             conflict_policy: _,
             timer_bucket,
-            placement_progress: _,
-            placement_columns: _,
             run_shard_map,
             shard_count,
             // Carried by the snapshot extension, after the document.
@@ -1365,7 +2044,7 @@ impl SnapshotDoc {
             execution_index: sorted_pairs(execution_index),
             runs: sorted_pairs(runs)
                 .into_iter()
-                .map(|(run_key, state)| (run_key, *state))
+                .map(|(key, run)| (key, (*run).into()))
                 .collect(),
             retained_runs: sorted_pairs(retained_runs),
             history_size: sorted_pairs(history_size),
@@ -1388,10 +2067,16 @@ impl SnapshotDoc {
             task_queue_configs: sorted_pairs(task_queue_configs),
             worker_task_provenance: sorted_pairs(worker_task_provenance),
             deployment_token_hwm: sorted_pairs(deployment_token_hwm),
-            history: sorted_pairs(history),
+            history: sorted_pairs(history)
+                .into_iter()
+                .map(|(key, rows)| (key, rows.into_iter().map(Into::into).collect()))
+                .collect(),
             history_principals: sorted_pairs(history_principals),
             request_dedupe: sorted_pairs(request_dedupe),
-            transition_audit: sorted_pairs(transition_audit),
+            transition_audit: sorted_pairs(transition_audit)
+                .into_iter()
+                .map(|(key, rows)| (key, rows.into_iter().map(Into::into).collect()))
+                .collect(),
             projection_log: projection_log.values().cloned().collect(),
             bundle_leases: sorted_pairs(bundle_leases),
             routing_generation: *routing_generation,
@@ -1412,7 +2097,15 @@ impl SnapshotDoc {
             shard_count: *shard_count,
         }
     }
+}
 
+impl<Event, Audit, Run, Intent> SnapshotLayout<Event, Audit, Run, Intent>
+where
+    Run: Into<WorkflowState>,
+    Event: Into<tokeira_kernel::HistoryEvent>,
+    Audit: Into<TransitionAuditRecord>,
+    Intent: Into<crate::IntentRow>,
+{
     fn into_state(self) -> StoreState {
         let run_shard_map: BTreeMap<_, _> = self.run_shard_map.into_iter().collect();
         let timer_bucket = self
@@ -1430,12 +2123,16 @@ impl SnapshotDoc {
             runs: self
                 .runs
                 .into_iter()
-                .map(|(run_key, state)| (run_key, Box::new(state)))
+                .map(|(key, run)| (key, Box::new(run.into())))
                 .collect(),
             retained_runs: self.retained_runs.into_iter().collect(),
             workflow_dispatch: Default::default(),
             outbound_operations: BTreeMap::new(),
-            outbound_intents: self.outbound_intents.into_iter().collect(),
+            outbound_intents: self
+                .outbound_intents
+                .into_iter()
+                .map(|(key, row)| (key, row.into()))
+                .collect(),
             preparations: self.preparations.into_iter().collect(),
             successor_reservations: self.successor_reservations.into_iter().collect(),
             history_size: self.history_size.into_iter().collect(),
@@ -1446,13 +2143,27 @@ impl SnapshotDoc {
                 .map(|(namespace_id, rules)| (namespace_id, rules.into_iter().collect()))
                 .collect(),
             namespaces: HashMap::new(),
+            nexus_endpoints: BTreeMap::new(),
+            batch_operations: BTreeMap::new(),
+            batch_operation_parts: BTreeMap::new(),
+            schedules: BTreeMap::new(),
+            schedule_values: BTreeMap::new(),
             task_queue_configs: self.task_queue_configs.into_iter().collect(),
             worker_task_provenance: self.worker_task_provenance.into_iter().collect(),
             deployment_token_hwm: self.deployment_token_hwm.into_iter().collect(),
-            history: self.history.into_iter().collect(),
+            history: self
+                .history
+                .into_iter()
+                .map(|(key, entries)| (key, entries.into_iter().map(Into::into).collect()))
+                .collect(),
             history_principals: self.history_principals.into_iter().collect(),
             request_dedupe: self.request_dedupe.into_iter().collect(),
-            transition_audit: self.transition_audit.into_iter().collect(),
+            history_sequences: BTreeMap::new(),
+            transition_audit: self
+                .transition_audit
+                .into_iter()
+                .map(|(key, entries)| (key, entries.into_iter().map(Into::into).collect()))
+                .collect(),
             // Any order restores: the log's key order is the map's.
             projection_log: self
                 .projection_log
@@ -1464,6 +2175,8 @@ impl SnapshotDoc {
             projection_image_lookups: AtomicUsize::new(0),
             bundle_leases: self.bundle_leases.into_iter().collect(),
             bundle_lease_expiries: HashMap::new(),
+            bundle_lease_versions: HashMap::new(),
+            upgrade: upgrade::UpgradeState::default(),
             routing_generation: self.routing_generation,
             budget_version: self.budget_version,
             activity_dispatch: self.activity_dispatch.into_iter().collect(),
@@ -1476,8 +2189,6 @@ impl SnapshotDoc {
             // earlier releases, and nothing reads them.
             timer_bucket,
             outbound_upgrade: self.outbound_upgrade,
-            placement_progress: None,
-            placement_columns: BTreeMap::new(),
             run_shard_map,
             shard_count: self.shard_count,
             // Restored from the snapshot extension when the snapshot has one.
@@ -1491,11 +2202,32 @@ impl SnapshotDoc {
             #[cfg(test)]
             modeled_outbound_transactions: Vec::new(),
             outbound_budget: None,
+            #[cfg(feature = "test-support")]
+            refuse_next_pair: false,
+            #[cfg(feature = "test-support")]
+            state_blobs: HashMap::new(),
+            #[cfg(feature = "test-support")]
+            reported: Default::default(),
+            #[cfg(feature = "test-support")]
+            history_blobs: HashMap::new(),
         };
         // These maps only accelerate reads over the durable-equivalent log;
         // rebuilding them at boot preserves snapshot bytes and makes them
         // impossible to become a second source of truth.
         state.rebuild_projection_indexes();
+        for (&key, records) in &state.transition_audit {
+            for record in records {
+                if let (Some(first), Some(last)) =
+                    (record.history_events.first(), record.history_events.last())
+                {
+                    state
+                        .history_sequences
+                        .entry(key)
+                        .or_default()
+                        .insert(first.event_id, (last.event_id, record.transition_seq));
+                }
+            }
+        }
         state
     }
 }
@@ -1700,61 +2432,6 @@ impl RunRepository for InMemoryStore {
         })
     }
 
-    fn outbound_ready(&self) -> bool {
-        // Never wait: while another task holds the lock, the readiness last
-        // recorded under it answers.
-        match self.inner.try_lock() {
-            Ok(store) => self.record_outbound_ready(&store),
-            Err(_) => self.outbound_ready.load(AtomicOrdering::Acquire),
-        }
-    }
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        anyhow::ensure!(
-            self.record_outbound_ready(&*self.inner.lock().await),
-            "outbound recovery is unprepared; run tokeirad storage outbound-recovery plan/apply with every writer stopped"
-        );
-        Ok(())
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
-        self.memory_outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        let store = self.inner.lock().await;
-        let state = store
-            .runs
-            .iter()
-            .filter(|(key, _)| after.is_none_or(|after| **key > after))
-            .min_by_key(|(key, _)| **key)
-            .map(|(_, state)| WorkflowState::clone(state));
-        #[cfg(feature = "test-support")]
-        if let Some(state) = &state {
-            store.observe_run(state.run_key);
-        }
-        Ok(state)
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
-        next: crate::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        self.memory_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    fn placement_ready(&self) -> bool {
-        self.placement_ready.load(AtomicOrdering::Acquire)
-    }
-
-    async fn prepare_placement_page(&self) -> Result<PlacementPage> {
-        self.prepare_memory_placement_page().await
-    }
-
     #[tracing::instrument(name = "storage.resolve_execution", skip(self), fields(namespace_id = %execution.namespace_id.0, workflow_id = %execution.workflow_id.0))]
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
         let _started = Instant::now();
@@ -1799,6 +2476,52 @@ impl RunRepository for InMemoryStore {
         Ok(run)
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        let store = self.inner.lock().await;
+        let workflow = || (namespace_id, workflow_id.0.clone());
+        let lookup = if let Some(id) = run_id {
+            // A named predecessor stays readable through its successor's publication.
+            store
+                .execution_index
+                .get(&(namespace_id, workflow_id.0.clone(), id))
+                .map(|&published| RunLookup {
+                    published,
+                    reserved: None,
+                })
+                .or_else(|| {
+                    let reservation = store.successor_reservations.get(&workflow())?;
+                    let requested = RunKey::derive(namespace_id, workflow_id, id);
+                    (reservation.successor == requested).then_some(RunLookup {
+                        published: reservation.intent.source_run,
+                        reserved: Some(requested),
+                    })
+                })
+        } else {
+            let workflow = workflow();
+            store.current_execution.get(&workflow).map(|&published| {
+                let reserved = store
+                    .successor_reservations
+                    .get(&workflow)
+                    .filter(|reservation| reservation.intent.source_run == published)
+                    .map(|reservation| reservation.successor);
+                RunLookup {
+                    published,
+                    reserved,
+                }
+            })
+        };
+        #[cfg(feature = "test-support")]
+        if let Some(run) = lookup {
+            store.observe_run(run.published);
+        }
+        Ok(lookup)
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         let store = self.inner.lock().await;
         let mut run_keys = store
@@ -1817,6 +2540,20 @@ impl RunRepository for InMemoryStore {
         self.load_run_with_stats(run_key)
             .await
             .map(|(loaded, _)| loaded)
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        crate::read_probe::identity(run_key);
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
+        Ok(store
+            .runs
+            .get(&run_key)
+            .map(|state| (state.namespace_id, state.workflow_id.clone())))
     }
 
     async fn validate_activity_start_observation(
@@ -1858,9 +2595,17 @@ impl RunRepository for InMemoryStore {
         let store = self.inner.lock().await;
         #[cfg(feature = "test-support")]
         store.observe_run(run_key);
-        let loaded = match store.runs.get(&run_key) {
-            Some(state) => {
-                let mut state = WorkflowState::clone(state);
+        let stored = store
+            .runs
+            .get(&run_key)
+            .map(|state| WorkflowState::clone(state));
+        #[cfg(feature = "test-support")]
+        let stored = match store.state_blobs.get(&run_key) {
+            Some(bytes) => Some(crate::codec::decode_workflow_state(run_key, bytes)?),
+            None => stored,
+        };
+        let loaded = match stored {
+            Some(mut state) => {
                 if state.used_worker_deployment_versions.is_none() {
                     // State, statistics and seed share this lock. Only the returned
                     // copy is ready: a load alone must not make pruning safe.
@@ -1914,6 +2659,21 @@ impl RunRepository for InMemoryStore {
         result
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
+        Ok(store
+            .history_sequences
+            .get(&run_key)
+            .and_then(|index| index.range(..=event_id).next_back())
+            .and_then(|(_, &(last, seq))| (event_id <= last).then_some(seq)))
+    }
+
     #[tracing::instrument(name = "storage.read_history_event", skip(self), fields(run_key = %run_key.0, event_id))]
     async fn read_history_event(
         &self,
@@ -1941,6 +2701,33 @@ impl RunRepository for InMemoryStore {
         Ok(event)
     }
 
+    #[tracing::instrument(name = "storage.read_history_batch", skip(self), fields(run_key = %run_key.0, event_id))]
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<tokeira_kernel::HistoryEvent>> {
+        let store = self.inner.lock().await;
+        #[cfg(feature = "test-support")]
+        store.observe_run(run_key);
+        let batch = store
+            .history_sequences
+            .get(&run_key)
+            .and_then(|index| index.range(..=event_id).next_back())
+            .filter(|(_, (last, _))| event_id <= *last);
+        let events = match (batch, store.history.get(&run_key)) {
+            (Some((first, (last, _))), Some(history)) => {
+                // A run's history is held in event-id order.
+                let from = history.partition_point(|event| event.event_id < *first);
+                let to = history.partition_point(|event| event.event_id <= *last);
+                history[from..to].to_vec()
+            }
+            _ => Vec::new(),
+        };
+        storage_metrics::record_storage_operation("read_history_batch", "success");
+        Ok(events)
+    }
+
     #[tracing::instrument(name = "storage.read_attributed_history", skip(self), fields(run_key = %run_key.0, after_event_id, limit))]
     async fn read_attributed_history(
         &self,
@@ -1951,7 +2738,16 @@ impl RunRepository for InMemoryStore {
         let store = self.inner.lock().await;
         #[cfg(feature = "test-support")]
         store.observe_run(run_key);
-        let Some(history) = store.history.get(&run_key) else {
+        let history = store.history.get(&run_key);
+        #[cfg(feature = "test-support")]
+        let decoded = store
+            .history_blobs
+            .get(&run_key)
+            .map(|bytes| crate::codec::decode_history_events(run_key, bytes))
+            .transpose()?;
+        #[cfg(feature = "test-support")]
+        let history = decoded.as_ref().or(history);
+        let Some(history) = history else {
             return Ok(Vec::new());
         };
         let principals = store.history_principals.get(&run_key);
@@ -2029,10 +2825,22 @@ impl RunRepository for InMemoryStore {
                 .values()
                 .filter_map(|state| (state.namespace_id == namespace_id).then_some(state.run_key)),
         );
-        Ok(store
-            .runs
-            .values()
-            .any(|state| workflow_is_open_and_pinned_to_version(state, namespace_id, version)))
+        for state in store.runs.values() {
+            #[cfg(feature = "test-support")]
+            if let Some(bytes) = store.state_blobs.get(&state.run_key)
+                && state.namespace_id == namespace_id
+            {
+                let bytes = Ok(Some(bytes.clone()));
+                if may_be_open_and_pinned_to_version(state.run_key, bytes, namespace_id, version)? {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if workflow_is_open_and_pinned_to_version(state, namespace_id, version) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn create_workflow_rule(
@@ -2059,7 +2867,7 @@ impl RunRepository for InMemoryStore {
         {
             // Temporal evicts the earliest expiring entry only when Create needs capacity; an
             // expired entry otherwise remains visible to Describe/List
-            // (`service/frontend/namespace_handler.go @ v1.31.0`).
+            // (`service/frontend/namespace_handler.go @ v1.32.0`).
             rules.remove(&eviction_id);
         }
         if rules.len() >= max_rules {
@@ -2177,6 +2985,15 @@ impl RunRepository for InMemoryStore {
             });
         }
 
+        if let Some(remaining) = store.conflict_injections.get_mut(&run_key)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            return Ok(DeleteRunResult::Conflict {
+                reason: "injected deletion conflict".to_owned(),
+            });
+        }
+
         if state.transition_seq != request.expected_seq {
             return Ok(DeleteRunResult::Conflict {
                 reason: format!(
@@ -2285,9 +3102,9 @@ impl RunRepository for InMemoryStore {
                 .get(&base_run_key)
                 .ok_or_else(|| anyhow::anyhow!("base history not found: {:?}", base_run_key))?;
             // The fork event is the WFT-FINISH event being reset; the successor
-            // branch keeps only the events BEFORE it — v1.31.0 rebuilds mutable
+            // branch keeps only the events BEFORE it — v1.32.0 rebuilds mutable
             // state to `WorkflowTaskFinishEventId - 1`
-            // (`baseRebuildLastEventID`, resetworkflow/api.go:119 @ v1.31.0). The
+            // (`baseRebuildLastEventID`, resetworkflow/api.go:137 @ v1.32.0). The
             // replayed successor thus ends with that WFT still started; the reset
             // flow then fails it with cause ResetWorkflow and re-dispatches.
             let prefix_len = base_history
@@ -2340,9 +3157,9 @@ impl RunRepository for InMemoryStore {
             .original_execution_run_id
             .or(Some(base_state.run_id));
         // The successor's run/execution-timeout windows restart at reset time:
-        // v1.31.0's resetter calls `RefreshExpirationTimeoutTask`, which
+        // v1.32.0's resetter calls `RefreshExpirationTimeoutTask`, which
         // re-anchors BOTH expirations at now + timeout
-        // (mutable_state_impl.go:8417 @ v1.31.0) — the replayed prefix's
+        // (mutable_state_impl.go:9081 @ v1.32.0) — the replayed prefix's
         // original timestamps must not leave the successor born expired
         // (TestResetWorkflowAfterTimeout resets well past the base's 1s
         // window and still expects a usable successor). Tokeira's sweep
@@ -2496,6 +3313,17 @@ impl RunRepository for InMemoryStore {
                         .entry(successor_run_key)
                         .or_default()
                         .extend(copied_principals[batch.clone()].iter().cloned());
+                    let events = &copied_history[batch.clone()];
+                    if let (Some(first), Some(last)) = (events.first(), events.last()) {
+                        store
+                            .history_sequences
+                            .entry(successor_run_key)
+                            .or_default()
+                            .insert(
+                                first.event_id,
+                                (last.event_id, successor_state.transition_seq),
+                            );
+                    }
                     store
                         .transition_audit
                         .entry(successor_run_key)
@@ -2526,8 +3354,8 @@ impl RunRepository for InMemoryStore {
 
         // The final transaction makes the successor visible and current, only
         // while the pointer names the run it named when the reset was admitted
-        // (v1.31.0 asserts the same, `assertRunIDAndUpdateCurrentExecution`,
-        // common/persistence/sql/execution_util.go:966-1009 @ v1.31.0).
+        // (v1.32.0 asserts the same, `assertRunIDAndUpdateCurrentExecution`,
+        // common/persistence/sql/execution_util.go:966-1010 @ v1.32.0).
         tokio::task::yield_now().await;
         let mut store = self.inner.lock().await;
         store.check_fence(&fence)?;
@@ -2794,6 +3622,7 @@ impl RunRepository for InMemoryStore {
             store.purge_history_batches(run_key, page);
             if last {
                 store.transition_audit.remove(&run_key);
+                store.history_sequences.remove(&run_key);
                 store.history.remove(&run_key);
                 store.history_principals.remove(&run_key);
                 store.bulk_writes.remove(&run_key);
@@ -3279,6 +4108,12 @@ impl RunRepository for InMemoryStore {
         cursor: Option<&RecoveryCursor>,
         limit: usize,
     ) -> Result<RecoveryPage> {
+        faulty!(
+            self,
+            ReadRecovery,
+            Some(shard_id),
+            self.list_recovery_candidates_for_shard(shard_id, cursor, limit)
+        );
         let store = self.inner.lock().await;
         // Every state here is written with the current predicate, so there
         // are no legacy rows: the legacy phase is always empty and candidates
@@ -3310,6 +4145,16 @@ impl RunRepository for InMemoryStore {
         .await?;
         #[cfg(feature = "test-support")]
         store.observe_runs(rows.iter().map(|(run, _)| *run));
+        #[cfg(feature = "test-support")]
+        let rows = rows
+            .into_iter()
+            .filter_map(|(run_key, state)| match store.state_blobs.get(&run_key) {
+                Some(bytes) => recovery_state(&store.reported, run_key, Ok(Some(bytes.clone())))
+                    .map(|(run_key, state)| state.map(|state| (run_key, state)))
+                    .transpose(),
+                None => Some(Ok((run_key, state))),
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(RecoveryPage {
             states: rows.into_iter().map(|(_, state)| state).collect(),
             next,
@@ -3492,6 +4337,16 @@ impl WorkerDeploymentRepository for InMemoryStore {
         Ok(DeploymentCasResult::Applied { token })
     }
 
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        let store = self.inner.lock().await;
+        Ok(store
+            .worker_deployments
+            .keys()
+            .filter(|key| key.namespace_id == namespace_id)
+            .take(limit)
+            .count())
+    }
+
     async fn list_deployments(
         &self,
         namespace_id: NamespaceId,
@@ -3607,8 +4462,38 @@ impl ProjectionLog for InMemoryStore {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
+impl InMemoryStore {
+    /// Seed a previous or future writer's row without acquiring at this binary's version.
+    pub async fn seed_lease(&self, lease: BundleLease) {
+        let mut store = self.inner.lock().await;
+        let id = lease.bundle_id;
+        if id != AUTOSCALER_LEASE_BUNDLE {
+            store.upgrade.record_migrations(lease.data_version);
+        }
+        let released = lease.is_marked() && lease.is_free();
+        let owner = if released { None } else { lease.owner_node_id };
+        store
+            .bundle_leases
+            .insert(id, (owner, lease.epoch, lease.node_endpoint));
+        store.bundle_lease_versions.insert(id, lease.data_version);
+        if released {
+            store.bundle_lease_expiries.remove(&id);
+        } else {
+            store.bundle_lease_expiries.insert(id, lease.lease_until);
+        }
+    }
+}
+
 #[async_trait]
 impl LeaseRepository for InMemoryStore {
+    async fn prepare_to_take(&self) -> Result<()> {
+        faulty!(self, PrepareToTake, None, self.prepare_to_take());
+        let mut store = self.inner.lock().await;
+        store.upgrade.record_migrations(own_data_version());
+        Ok(())
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         self.lease_duration
     }
@@ -3619,9 +4504,125 @@ impl LeaseRepository for InMemoryStore {
         owner: String,
         node_endpoint: String,
     ) -> Result<LeaseOutcome> {
+        faulty!(
+            self,
+            Take,
+            Some(bundle),
+            self.try_acquire_bundle(bundle, owner, node_endpoint)
+        );
+        self.try_acquire_lease(bundle, owner, node_endpoint, false)
+            .await
+    }
+
+    async fn renew_bundle(
+        &self,
+        bundle: ShardId,
+        owner: String,
+        epoch: ShardEpoch,
+        node_endpoint: String,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<LeaseOutcome> {
+        // No pool to wait for, so the whole renewal is the store's answer.
+        renewal_answer(deadline, async {
+            faulty!(
+                self,
+                Renew,
+                Some(bundle),
+                self.renew_bundle(bundle, owner, epoch, node_endpoint, deadline)
+            );
+            // A stalled renewal waits before it reaches the store, as a
+            // statement that can't reach DSQL does, and runs as if it arrived
+            // when it goes on: its expiry is stamped then, and its owner and
+            // epoch are checked against the lease as it is then.
+            self.lease_faults
+                .renewals_stalled
+                .subscribe()
+                .wait_for(|stalled| !*stalled)
+                .await
+                .expect("the handle keeps its renewal stall's sender");
+            let expiry = self.lease_expiry(self.clock.now());
+            let mut guard = self.inner.lock().await;
+            let StoreState {
+                bundle_leases,
+                bundle_lease_expiries,
+                ..
+            } = &mut *guard;
+            // One conditional update, as DSQL's renewal: the owner at its epoch
+            // extends its lease, and nothing else changes (`bundle-lease-fence`).
+            match bundle_leases.get_mut(&bundle) {
+                Some((current_owner, current_epoch, current_endpoint))
+                    if current_owner.as_deref() == Some(owner.as_str())
+                        && *current_epoch == epoch =>
+                {
+                    *current_endpoint = Some(node_endpoint);
+                    if let Some(expiry) = expiry {
+                        bundle_lease_expiries.insert(bundle, expiry);
+                    }
+                    Ok(LeaseOutcome::Renewed { epoch })
+                }
+                _ => Ok(guard.rejected_lease(bundle)),
+            }
+        })
+        .await
+    }
+
+    async fn list_bundle_leases(&self) -> Result<Vec<BundleLease>> {
+        faulty!(self, ListLeases, None, self.list_bundle_leases());
+        let store = self.inner.lock().await;
+        let now = self.clock.now();
+        Ok(store
+            .bundle_leases
+            .iter()
+            .map(|(id, row)| store.bundle_lease(*id, row, now))
+            .collect())
+    }
+
+    async fn relinquish_bundle(
+        &self,
+        bundle: ShardId,
+        owner: String,
+        epoch: ShardEpoch,
+    ) -> Result<LeaseOutcome> {
+        faulty!(
+            self,
+            Release,
+            Some(bundle),
+            self.relinquish_bundle(bundle, owner, epoch)
+        );
+        self.relinquish_lease(bundle, owner, epoch, false).await
+    }
+}
+
+impl InMemoryStore {
+    async fn try_acquire_lease(
+        &self,
+        bundle: ShardId,
+        owner: String,
+        node_endpoint: String,
+        previous: bool,
+    ) -> Result<LeaseOutcome> {
+        let mut guard = self.inner.lock().await;
         let now = self.clock.now();
         let expiry = self.lease_expiry(now);
-        let mut guard = self.inner.lock().await;
+        let marked = !previous && bundle != AUTOSCALER_LEASE_BUNDLE;
+        if marked && !guard.upgrade.is_recorded() {
+            anyhow::bail!("call prepare_to_take before taking a marked lease");
+        }
+        let version = guard
+            .bundle_lease_versions
+            .get(&bundle)
+            .copied()
+            .unwrap_or_default();
+        // Earlier nodes see a far expiry and a non-null owner even on
+        // release. Their distinct incarnations can never refresh a mark.
+        if previous && version != DataVersion::default() {
+            return Ok(guard.rejected_lease(bundle));
+        }
+        if marked && version > own_data_version() {
+            self.lease_warnings
+                .newer_version(bundle, i64::from(version.0));
+            return Ok(guard.rejected_lease(bundle));
+        }
         let StoreState {
             bundle_leases,
             bundle_lease_expiries,
@@ -3662,88 +4663,38 @@ impl LeaseRepository for InMemoryStore {
         };
         if let Some(expiry) = expiry {
             bundle_lease_expiries.insert(bundle, expiry);
+        } else {
+            // A durationless takeover must not inherit the expired deadline
+            // of a seeded lease or a handle with a different lease duration.
+            bundle_lease_expiries.remove(&bundle);
+        }
+        if marked {
+            guard
+                .bundle_lease_versions
+                .insert(bundle, own_data_version());
         }
         Ok(outcome)
     }
 
-    async fn renew_bundle(
+    async fn relinquish_lease(
         &self,
         bundle: ShardId,
         owner: String,
         epoch: ShardEpoch,
-        node_endpoint: String,
-        _deadline: Option<tokio::time::Instant>,
-    ) -> Result<LeaseOutcome> {
-        // A stalled renewal waits before it reaches the store, as a statement
-        // that can't reach DSQL does, and runs as if it arrived when it goes
-        // on: its expiry is stamped then, and its owner and epoch are checked
-        // against the lease as it is then.
-        self.renewal_stall
-            .subscribe()
-            .wait_for(|stalled| !*stalled)
-            .await
-            .expect("the handle keeps its renewal stall's sender");
-        let expiry = self.lease_expiry(self.clock.now());
-        let mut guard = self.inner.lock().await;
-        let StoreState {
-            bundle_leases,
-            bundle_lease_expiries,
-            ..
-        } = &mut *guard;
-        // One conditional update, as DSQL's renewal: the owner at its epoch
-        // extends its lease, and nothing else changes (`bundle-lease-fence`).
-        match bundle_leases.get_mut(&bundle) {
-            Some((current_owner, current_epoch, current_endpoint))
-                if current_owner.as_deref() == Some(owner.as_str()) && *current_epoch == epoch =>
-            {
-                *current_endpoint = Some(node_endpoint);
-                if let Some(expiry) = expiry {
-                    bundle_lease_expiries.insert(bundle, expiry);
-                }
-                Ok(LeaseOutcome::Renewed { epoch })
-            }
-            Some((current_owner, current_epoch, _endpoint)) => Ok(LeaseOutcome::Rejected {
-                current_owner: current_owner.clone().unwrap_or_default(),
-                current_epoch: *current_epoch,
-            }),
-            None => Ok(LeaseOutcome::Rejected {
-                current_owner: String::new(),
-                current_epoch: ShardEpoch::ZERO,
-            }),
-        }
-    }
-
-    async fn list_bundle_leases(&self) -> Result<Vec<BundleLease>> {
-        let store = self.inner.lock().await;
-        let now = self.clock.now();
-        Ok(store
-            .bundle_leases
-            .iter()
-            .map(|(bundle_id, (owner, epoch, endpoint))| BundleLease {
-                bundle_id: *bundle_id,
-                owner_node_id: owner.clone(),
-                epoch: *epoch,
-                lease_until: store
-                    .bundle_lease_expiries
-                    .get(bundle_id)
-                    .copied()
-                    .unwrap_or(now),
-                node_endpoint: endpoint.clone(),
-            })
-            .collect())
-    }
-
-    async fn relinquish_bundle(
-        &self,
-        bundle: ShardId,
-        owner: String,
-        epoch: ShardEpoch,
+        previous: bool,
     ) -> Result<LeaseOutcome> {
         let mut store = self.inner.lock().await;
+        // A current release can also put the first mark on a legacy
+        // lease by releasing it. Check only after the owner fence matches.
+        let needs_recording =
+            !previous && bundle != AUTOSCALER_LEASE_BUNDLE && !store.upgrade.is_recorded();
         let outcome = match store.bundle_leases.get_mut(&bundle) {
             Some((current_owner, current_epoch, current_endpoint))
                 if current_owner.as_deref() == Some(owner.as_str()) && *current_epoch == epoch =>
             {
+                if needs_recording {
+                    anyhow::bail!("call prepare_to_take before marking a lease on release");
+                }
                 *current_owner = None;
                 *current_epoch = current_epoch.next();
                 *current_endpoint = None;
@@ -3751,30 +4702,102 @@ impl LeaseRepository for InMemoryStore {
                     epoch: *current_epoch,
                 }
             }
-            Some((current_owner, current_epoch, _endpoint)) => {
-                return Ok(LeaseOutcome::Rejected {
-                    current_owner: current_owner.clone().unwrap_or_default(),
-                    current_epoch: *current_epoch,
-                });
-            }
-            None => {
-                return Ok(LeaseOutcome::Rejected {
-                    current_owner: String::new(),
-                    current_epoch: ShardEpoch::ZERO,
-                });
-            }
+            _ => return Ok(store.rejected_lease(bundle)),
         };
-        store.bundle_lease_expiries.remove(&bundle);
+        if previous {
+            // The old release clears owner but leaves the expiry column
+            // intact. A durationless lease has no entry until this point.
+            store
+                .bundle_lease_expiries
+                .entry(bundle)
+                .or_insert(crate::lease::FAR_EXPIRY);
+        } else if bundle != AUTOSCALER_LEASE_BUNDLE {
+            let version = store.bundle_lease_versions.entry(bundle).or_default();
+            *version = (*version).max(own_data_version());
+            store.bundle_lease_expiries.remove(&bundle);
+        }
         Ok(outcome)
     }
 }
 
 #[async_trait]
 impl ControlRepository for InMemoryStore {
+    async fn upgrade_rows(&self) -> Result<UpgradeRows> {
+        faulty!(self, ReadUpgrade, None, self.upgrade_rows());
+        let store = self.inner.lock().await;
+        Ok(store.upgrade_rows(self.clock.now()))
+    }
+
+    async fn placement_claim(&self) -> Result<Option<crate::ClaimHolder>> {
+        // A private in-memory store has no ownership rows. Polling for
+        // them must not enumerate the leases after the upgrade finishes.
+        Ok(None)
+    }
+
+    async fn record_upgrade_finished(&self) -> Result<FinishWrite> {
+        faulty!(self, FinishUpgrade, None, self.record_upgrade_finished());
+        let mut store = self.inner.lock().await;
+        Ok(store.upgrade.finish(self.clock.now()))
+    }
+
+    async fn record_sighting(
+        &self,
+        sighting: &NodeSighting,
+        failures: &[FailedTake],
+    ) -> Result<SightingWrite> {
+        faulty!(
+            self,
+            RecordSighting,
+            None,
+            self.record_sighting(sighting, failures)
+        );
+        let entered = tokio::time::Instant::now();
+        let mut store = self.inner.lock().await;
+        store
+            .upgrade
+            .record(self.clock.now(), sighting, failures, entered)
+    }
+
+    async fn clear_take_failures(&self, shard: ShardId, owner: IncarnationId) -> Result<()> {
+        faulty!(
+            self,
+            ClearFailures,
+            Some(shard),
+            self.clear_take_failures(shard, owner)
+        );
+        let mut store = self.inner.lock().await;
+        if store
+            .bundle_leases
+            .get(&shard)
+            .and_then(|row| row.0.as_deref())
+            == Some(owner.to_string().as_str())
+        {
+            store.upgrade.failures.retain(|(id, _), _| *id != shard);
+        }
+        Ok(())
+    }
+
+    async fn forget_old_sightings(&self) -> Result<()> {
+        faulty!(self, ForgetSightings, None, self.forget_old_sightings());
+        let mut store = self.inner.lock().await;
+        let cutoff = self.clock.now() - time::Duration::DAY;
+        store
+            .upgrade
+            .sightings
+            .retain(|_, row| row.heard_at >= cutoff);
+        Ok(())
+    }
+
     async fn advance_generation(
         &self,
         expected: GenerationCounter,
     ) -> Result<GenerationAdvanceResult> {
+        faulty!(
+            self,
+            AdvanceGeneration,
+            None,
+            self.advance_generation(expected)
+        );
         let mut store = self.inner.lock().await;
         if store.routing_generation == expected {
             store.routing_generation = store.routing_generation.next();
@@ -3785,6 +4808,7 @@ impl ControlRepository for InMemoryStore {
     }
 
     async fn current_generation(&self) -> Result<GenerationCounter> {
+        faulty!(self, ReadGeneration, None, self.current_generation());
         Ok(self.inner.lock().await.routing_generation)
     }
 }
@@ -3864,7 +4888,7 @@ mod bulk_write_properties;
 
 #[cfg(test)]
 #[path = "lease_fence_memory_tests.rs"]
-mod lease_fence_tests;
+pub(crate) mod lease_fence_tests;
 
 #[cfg(feature = "test-support")]
 fn permute_map<K: Ord + std::hash::Hash, V>(map: &mut HashMap<K, V>, reverse: bool) {
@@ -3952,12 +4976,14 @@ mod tests {
             namespace_id,
             name: DeploymentName(name.to_owned()),
             create_time: fixed_now(),
+            queue_routing: Default::default(),
             routing_config: StoredRoutingConfig::default(),
             last_modifier_identity: "tester".to_owned(),
             manager_identity: None,
             routing_config_update_state: RoutingConfigUpdateState::default(),
             versions: BTreeMap::new(),
             conflict_token: ConflictToken::default(),
+            public_conflict_token: None,
             create_request_ids: BTreeSet::from([format!("create-{name}")]),
         }
     }
@@ -3967,6 +4993,160 @@ mod tests {
             namespace_id,
             deployment_name: DeploymentName(name.to_owned()),
         }
+    }
+
+    #[tokio::test]
+    async fn snapshot_preserves_the_public_deployment_token_and_the_write_generation() {
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "orders");
+        let store = InMemoryStore::default();
+        store
+            .put_deployment(sample_deployment(ns, "orders"), None)
+            .await
+            .unwrap();
+        let legacy = InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap();
+        let mut record = legacy.load_deployment(&key).await.unwrap().unwrap();
+        let token = record.conflict_token;
+        assert_eq!(record.public_conflict_token(), token);
+        record.public_conflict_token = Some(token);
+        legacy.put_deployment(record, Some(token)).await.unwrap();
+        let restored = InMemoryStore::from_snapshot(&legacy.snapshot().await.unwrap()).unwrap();
+        let loaded = restored.load_deployment(&key).await.unwrap().unwrap();
+        assert_eq!(loaded.public_conflict_token(), token);
+        assert_ne!(loaded.conflict_token, token);
+        assert_eq!(loaded, legacy.load_deployment(&key).await.unwrap().unwrap());
+    }
+
+    #[tokio::test]
+    async fn the_layout_of_the_nexus_endpoints_in_a_snapshot_is_fixed() {
+        let empty = InMemoryStore::default().snapshot().await.unwrap();
+        let with = |payload: Vec<u8>| {
+            let section = ExtensionSection {
+                tag: NEXUS_ENDPOINT_SECTION,
+                payload,
+            };
+            let trailer = framed_snapshot_extension(SNAPSHOT_EXTENSION_MAGIC, &[section]);
+            [empty.clone(), trailer].concat()
+        };
+        let ids = [
+            "10000000-0000-4000-8000-000000000001",
+            "10000000-0000-4000-8000-000000000002",
+        ];
+        let namespace = "20000000-0000-4000-8000-000000000000";
+        // A length stands before each text, and a number is doubled.
+        let fixed = [
+            b"\x01\x02",
+            // The first endpoint, with a URL.
+            b"\x24".as_slice(),
+            ids[0].as_bytes(),
+            b"\x02\x05first\x02hi\x00\x0chttp://first\x02\x00",
+            // The second one, with workers, after an update.
+            b"\x24",
+            ids[1].as_bytes(),
+            b"\x04\x06second\x00\x01\x04shop\x24",
+            namespace.as_bytes(),
+            b"\x07charges\x04\x06",
+        ]
+        .concat();
+        let expected = [
+            crate::NexusEndpointRecord {
+                id: ids[0].into(),
+                version: 1,
+                spec: crate::NexusEndpointSpec {
+                    name: "first".into(),
+                    description: b"hi".to_vec(),
+                    target: crate::NexusEndpointSpecTarget::External {
+                        url: "http://first".into(),
+                    },
+                },
+                created_time_unix_nanos: 1,
+                last_modified_time_unix_nanos: 0,
+            },
+            crate::NexusEndpointRecord {
+                id: ids[1].into(),
+                version: 2,
+                spec: crate::NexusEndpointSpec {
+                    name: "second".into(),
+                    description: Vec::new(),
+                    target: crate::NexusEndpointSpecTarget::Worker {
+                        namespace_name: "shop".into(),
+                        namespace_id: namespace.into(),
+                        task_queue: "charges".into(),
+                    },
+                },
+                created_time_unix_nanos: 2,
+                last_modified_time_unix_nanos: 3,
+            },
+        ];
+        let snapshot = with(fixed.clone());
+        let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
+        let page = crate::NexusEndpointStore::list(&restored, None, 10)
+            .await
+            .unwrap();
+        assert_eq!(page.entries, expected);
+        assert_eq!(restored.snapshot().await.unwrap(), snapshot);
+
+        let refusal = |payload| match InMemoryStore::from_snapshot(&with(payload)) {
+            Err(error) => error.to_string(),
+            Ok(_) => panic!("the snapshot was accepted"),
+        };
+        let mut later = fixed.clone();
+        later[0] = 2;
+        assert!(refusal(later).contains("Nexus endpoints have version 2"));
+        assert!(refusal(Vec::new()).contains("missing version of the Nexus endpoints"));
+        let torn = fixed[..fixed.len() - 1].to_vec();
+        assert!(refusal(torn).contains("undecodable Nexus endpoint section"));
+    }
+
+    #[tokio::test]
+    async fn snapshot_queue_routing_rejects_corruption_and_missing_deployments_but_skips_future_versions()
+     {
+        let ns = NamespaceId::new();
+        let key = deployment_key(ns, "orders");
+        let store = InMemoryStore::default();
+        let empty = store.snapshot().await.unwrap();
+        store
+            .put_deployment(sample_deployment(ns, "orders"), None)
+            .await
+            .unwrap();
+        let snapshot = store.snapshot().await.unwrap();
+        let restore = |base: &[u8], payload| {
+            let mut bytes = base.to_vec();
+            bytes.extend(framed_snapshot_extension(
+                SNAPSHOT_EXTENSION_MAGIC,
+                &[ExtensionSection {
+                    tag: QUEUE_ROUTING_SECTION,
+                    payload,
+                }],
+            ));
+            InMemoryStore::from_snapshot(&bytes)
+        };
+        let version = crate::api::QUEUE_ROUTING_VERSION;
+        let payload = postcard::to_allocvec(&(
+            version,
+            BTreeMap::from([(
+                key.clone(),
+                (Vec::<crate::StoredQueueRouting>::new(), Vec::<u32>::new()),
+            )]),
+        ))
+        .unwrap();
+        let missing = restore(&empty, payload.clone()).unwrap_err().to_string();
+        assert!(missing.contains("missing deployment orders"));
+        let corrupt = restore(&snapshot, payload[..payload.len() - 1].to_vec())
+            .unwrap_err()
+            .to_string();
+        assert!(corrupt.contains("undecodable queue routing for deployment orders"));
+        assert!(restore(&snapshot, vec![version, 0xff]).is_err());
+        let restored = restore(&snapshot, vec![version + 1, 0xff]).unwrap();
+        assert!(
+            restored
+                .load_deployment(&key)
+                .await
+                .unwrap()
+                .unwrap()
+                .queue_routing
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -4091,6 +5271,10 @@ mod tests {
             .unwrap();
         assert!(matches!(other_result, DeploymentCasResult::Applied { .. }));
 
+        assert_eq!(store.count_deployments(namespace_id, 0).await.unwrap(), 0);
+        assert_eq!(store.count_deployments(namespace_id, 3).await.unwrap(), 3);
+        assert_eq!(store.count_deployments(namespace_id, 6).await.unwrap(), 5);
+
         let mut after = None;
         let mut seen = Vec::new();
         loop {
@@ -4161,12 +5345,12 @@ mod tests {
 
     #[tokio::test]
     async fn worker_deployment_recreate_after_delete_issues_distinct_token() {
-        // v1.31.0 derives the conflict token from the deployment entity
-        // workflow's clock (`service/worker/workerdeployment/workflow.go:248,502
-        // @ v1.31.0`), so a recreated deployment never reuses a prior token. The
+        // v1.32.0 derives the conflict token from the deployment entity
+        // workflow's clock (`service/worker/workerdeployment/workflow.go:294,548
+        // @ v1.32.0`), so a recreated deployment never reuses a prior token. The
         // per-name high-water-mark must not reset to 1 on delete-then-recreate.
         // Conformance: tests/worker_deployment_test.go
-        // TestCreateWorkerDeployment_AfterDelete_CanRecreate @ v1.31.0.
+        // TestCreateWorkerDeployment_AfterDelete_CanRecreate @ v1.32.0.
         let store = InMemoryStore::default();
         let namespace_id = NamespaceId::new();
         let key = deployment_key(namespace_id, "alpha");
@@ -4199,6 +5383,35 @@ mod tests {
             second_token.generation() > first_token.generation(),
             "recreated token generation must advance monotonically"
         );
+    }
+
+    #[tokio::test]
+    async fn released_lease_keeps_snapshot_bytes() {
+        let store = InMemoryStore::default();
+        store
+            .try_acquire_bundle(ShardId(1), "owner".into(), "endpoint".into())
+            .await
+            .unwrap();
+        store
+            .relinquish_bundle(ShardId(1), "owner".into(), ShardEpoch(1))
+            .await
+            .unwrap();
+        let bytes = store.snapshot().await.unwrap();
+        // Captured from a release with the original snapshot layout.
+        assert_eq!(
+            bytes,
+            [
+                8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 2, 0, 0,
+                0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        let lease = restored.list_bundle_leases().await.unwrap().pop().unwrap();
+        assert!(lease.is_free());
+        assert_eq!(lease.owner_node_id.as_deref(), Some(RELEASED_OWNER));
+        assert_eq!(lease.epoch, ShardEpoch(2));
+        assert_eq!(lease.lease_until, FREE_SINCE);
+        assert!(!lease.is_marked());
     }
 
     #[tokio::test]
@@ -4249,7 +5462,9 @@ mod tests {
             .iter()
             .find(|lease| lease.bundle_id == ShardId(1))
             .unwrap();
-        assert_eq!(unowned.owner_node_id, None);
+        assert_eq!(unowned.owner_node_id.as_deref(), Some(RELEASED_OWNER));
+        assert!(unowned.is_free() && unowned.is_marked());
+        assert_eq!(unowned.lease_until, FREE_SINCE);
         assert_eq!(unowned.node_endpoint, None);
 
         let reacquired = store
@@ -4327,6 +5542,7 @@ mod tests {
     pub(super) fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -4358,11 +5574,14 @@ mod tests {
                 attempt: 1,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             }),
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -4390,11 +5609,13 @@ mod tests {
             activities: Default::default(),
             timers: Default::default(),
             children: Default::default(),
+            closed_children_for_describe: None,
             pending_external_signals: Default::default(),
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
@@ -4428,6 +5649,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 
@@ -4486,18 +5708,13 @@ mod tests {
                 let run_key = RunKey::new();
                 let mut state = sample_state(run_key);
                 state.used_worker_deployment_versions = versions.clone();
-                store
-                    .inner
-                    .lock()
-                    .await
-                    .runs
-                    .insert(run_key, Box::new(state.clone()));
+                store.inner.lock().await.seed_snapshot_run(state.clone());
                 let snapshot = store.snapshot().await.unwrap();
                 let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
                 assert_eq!(*restored.inner.lock().await.runs[&run_key], state);
 
-                let doc = SnapshotDoc::capture(&*store.inner.lock().await);
-                let positional = postcard::to_allocvec(&(SNAPSHOT_FORMAT_VERSION, &doc)).unwrap();
+                let doc = SnapshotDocV8Write::capture(&*store.inner.lock().await);
+                let positional = postcard::to_allocvec(&(SNAPSHOT_V8, &doc)).unwrap();
                 assert!(snapshot.starts_with(&positional));
                 let mut broken_payload = postcard::to_allocvec(&versions.unwrap_or_default()).unwrap();
                 broken_payload.push(0);
@@ -4583,7 +5800,7 @@ mod tests {
                                 dispatch_ops: Default::default(),
                                 events_numbered_at_close: 0,
                                 workflow_task_heartbeat_timed_out: false,
-                                growth_limits: None,
+                                growth_limits: None, current_run_seen: None,
                             },
                             WriteFence::Unfenced,
                         )
@@ -4669,6 +5886,7 @@ mod tests {
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
                     growth_limits: None,
+                    current_run_seen: None,
                 },
                 WriteFence::Unfenced,
             )
@@ -4745,7 +5963,7 @@ mod tests {
             commit_second_transition(&store, run_key).await;
         }
         let state = store.inner.lock().await;
-        let mut doc = SnapshotDoc::capture(&state);
+        let mut doc = SnapshotDocV9::capture(&state);
         doc.projection_log.reverse();
         let restored = doc.into_state();
 
@@ -4959,6 +6177,8 @@ mod tests {
         };
         let mut transition = start_transition(run_key);
         transition.history_events.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: fixed_now(),
             kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -4982,6 +6202,102 @@ mod tests {
         assert_eq!(attributed.len(), 1);
         assert_eq!(attributed[0].principal, Some(principal));
         assert_eq!(attributed[0].event.event_id, 1);
+    }
+
+    #[test]
+    fn pending_move_projects_like_a_pin_until_consumed() {
+        let mut state = sample_state(RunKey::new());
+        let target = WorkerDeploymentVersionRef {
+            deployment_name: "next".into(),
+            build_id: "v2".into(),
+        };
+        state.set_versioning_override(Some(VersioningOverride::Pinned {
+            version: target.clone(),
+        }));
+        let pinned = prepare_workflow_projection(&state, 0).unwrap();
+        state.set_versioning_override(Some(VersioningOverride::OneTime {
+            target: target.clone(),
+        }));
+        let pending = prepare_workflow_projection(&state, 0).unwrap();
+        assert_eq!(pending.search_attributes, pinned.search_attributes);
+        state.apply_wft_versioning(
+            tokeira_kernel::VersioningBehavior::AutoUpgrade,
+            Some(target),
+            Some("next".into()),
+        );
+        let consumed = prepare_workflow_projection(&state, 0).unwrap();
+        assert_eq!(
+            consumed
+                .search_attributes
+                .0
+                .get("TemporalWorkflowVersioningBehavior"),
+            Some(&SearchAttrValue::Keyword("AutoUpgrade".into()))
+        );
+        assert!(!consumed.search_attributes.0.contains_key("BuildIds"));
+    }
+
+    #[test]
+    fn unversioned_options_name_is_visible_with_or_without_an_inherited_build() {
+        // Pin the projection rule directly on state, without the completion's unversioned marker.
+        let mut state = sample_state(RunKey::new());
+        state.apply_wft_versioning(
+            tokeira_kernel::VersioningBehavior::Unspecified,
+            None,
+            Some("orders".into()),
+        );
+        assert!(state.versioning_info.is_none());
+        let attributes = prepare_workflow_projection(&state, 0)
+            .unwrap()
+            .search_attributes;
+        assert_eq!(
+            attributes.0.get("TemporalWorkerDeployment"),
+            Some(&SearchAttrValue::Keyword("orders".into()))
+        );
+        assert!(!attributes.0.contains_key("TemporalWorkerDeploymentVersion"));
+        assert!(
+            !attributes
+                .0
+                .contains_key("TemporalWorkflowVersioningBehavior")
+        );
+
+        state.inherited_build_id = Some(tokeira_types::BuildId("parent".into()));
+        assert_eq!(
+            prepare_workflow_projection(&state, 0)
+                .unwrap()
+                .search_attributes,
+            attributes
+        );
+    }
+
+    proptest! {
+        // Feature: temporal-v1.32-compatibility, Property 18
+        // A close without task success preserves the last problem, while a fresh run starts clear.
+        #[test]
+        fn reported_problems_follow_the_run_through_close(attempts in 5u32..=u32::MAX, timeout in any::<bool>()) {
+            let mut state = sample_state(RunKey::new());
+            let (problem, category, cause) = if timeout {
+                (tokeira_kernel::WorkflowTaskProblem::TimedOutStartToClose,
+                 "category=WorkflowTaskTimedOut", "cause=WorkflowTaskTimedOutCauseStartToClose")
+            } else {
+                (tokeira_kernel::WorkflowTaskProblem::Failed(tokeira_kernel::WorkflowTaskFailedCause::ResetWorkflow),
+                 "category=WorkflowTaskFailed", "cause=WorkflowTaskFailedCauseResetWorkflow")
+            };
+            let listed = |state: &WorkflowState| prepare_workflow_projection(state, 0)
+                .unwrap().search_attributes.0.remove("TemporalReportedProblems");
+            state.last_workflow_task_problem = Some(problem);
+            state.workflow_task_attempts_since_last_success = 4;
+            prop_assert_eq!(listed(&state), None);
+            state.workflow_task_attempts_since_last_success = attempts;
+            let pair = Some(SearchAttrValue::KeywordList(vec![category.into(), cause.into()]));
+            prop_assert_eq!(listed(&state), pair.clone());
+            state.status = ExecutionStatus::Terminated;
+            state.closed_at = Some(state.started_at);
+            prop_assert_eq!(listed(&state), pair);
+            prop_assert!(!state.search_attributes.0.contains_key("TemporalReportedProblems"));
+            let deleted = crate::deleted_workflow_projection_context(&state, state.started_at, 0).unwrap();
+            prop_assert!(!deleted.search_attributes.0.contains_key("TemporalReportedProblems"));
+            prop_assert_eq!(listed(&sample_state(RunKey::new())), None);
+        }
     }
 
     #[test]
@@ -5238,9 +6554,11 @@ mod tests {
         tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: activity_id.into(),
             activity_type: "activity-type".into(),
@@ -5259,6 +6577,7 @@ mod tests {
             start_to_close_timeout: Some(Duration::seconds(20)),
             heartbeat_timeout: Some(Duration::seconds(5)),
             scheduled_at: fixed_now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(fixed_now()),
             started_at: None,
             started_event_id: None,
@@ -5852,6 +7171,8 @@ mod tests {
         kind: HistoryEventKind,
     ) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at,
             kind,
@@ -5978,7 +7299,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 delete_transition.next_state.transition_seq = TransitionSeq(2);
                 delete_transition
@@ -6037,7 +7358,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 conflict.next_state.namespace_id = queue.namespace_id;
                 conflict.next_state.transition_seq = TransitionSeq(2);
@@ -6309,7 +7630,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 delete.next_state.transition_seq = TransitionSeq(2);
                 delete.activity_ops.push(ActivityOp::Delete { activity_id });
@@ -6347,7 +7668,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
                 close.next_state.namespace_id = namespace_id;
                 close.next_state.workflow_id = workflow_id.clone();
@@ -6628,6 +7949,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         close.next_state.namespace_id = namespace_id;
         close.next_state.workflow_id = workflow_id.clone();
@@ -6914,11 +8236,12 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         duplicate.next_state.namespace_id = namespace_id;
         duplicate.next_state.workflow_id = workflow_id;
         // Same RUN retrying the same request id — dedupe is run-scoped
-        // (a different run reusing the id is fresh, per v1.31.0's per-run
+        // (a different run reusing the id is fresh, per v1.32.0's per-run
         // request-id space).
         duplicate.next_state.run_id = run_id;
         duplicate.next_state.transition_seq = TransitionSeq(2);
@@ -7009,6 +8332,8 @@ mod tests {
                 3,
                 fixed_now(),
                 HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None,
+                    build_id_redirect_counter: 0,
                     suggest_continue_as_new_reasons: Vec::new(),
                     logical_seq: LogicalTaskSeq::ONE,
                     scheduled_event_id: 2,
@@ -7019,6 +8344,7 @@ mod tests {
                     suggest_continue_as_new: false,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 },
             ),
@@ -7042,6 +8368,7 @@ mod tests {
                 5,
                 fixed_now(),
                 HistoryEventKind::ActivityTaskScheduled {
+                    use_workflow_build_id: false,
                     activity_id: "a1".into(),
                     activity_type: "activity".into(),
                     task_queue: TaskQueueName("activity-q".into()),
@@ -7069,8 +8396,8 @@ mod tests {
         seed_base_run(&store, base_run_key, base_state.clone(), history).await;
 
         // Fork at the WFT-finish event 4: the successor keeps only events
-        // 1..3 (v1.31.0 rebuilds to `WorkflowTaskFinishEventId - 1`,
-        // resetworkflow/api.go:119) — the reset WFT is still STARTED and the
+        // 1..3 (v1.32.0 rebuilds to `WorkflowTaskFinishEventId - 1`,
+        // resetworkflow/api.go:137) — the reset WFT is still STARTED and the
         // activity/timer it commanded (events 5/6) never happened on this
         // branch.
         let expected = RunRepository::find_latest_run(
@@ -7297,7 +8624,7 @@ mod tests {
         .unwrap();
         assert_eq!(resolved, Some(successor_run_key));
 
-        // The cut is EXCLUSIVE of the fork event (v1.31.0 rebuilds to
+        // The cut is EXCLUSIVE of the fork event (v1.32.0 rebuilds to
         // `WorkflowTaskFinishEventId - 1`): only event 1 survives.
         let history = RunRepository::read_history(&store, successor_run_key, 0, 10)
             .await
@@ -7517,7 +8844,7 @@ mod tests {
                         dispatch_ops: Default::default(),
                         events_numbered_at_close: 0,
                         workflow_task_heartbeat_timed_out: false,
-                        growth_limits: None,
+                        growth_limits: None, current_run_seen: None,
                     };
                     t2.next_state.transition_seq =
                         TransitionSeq(2);
@@ -7572,9 +8899,11 @@ mod tests {
                     let act = tokeira_kernel::ActivityState {
                         last_attempt_complete_time: None,
                         cancel_requested: false,
+                        pause_request_id: String::new(),
                         activity_reset: false,
                         reset_heartbeats: false,
                         started_identity: None,
+                        worker_versioning: Default::default(),
                         retry_last_worker_identity: None,
                         activity_id: act_id.clone(),
                         activity_type: "activity-type".into(),
@@ -7597,6 +8926,7 @@ mod tests {
                         start_to_close_timeout: None,
                         heartbeat_timeout: None,
                         scheduled_at: fixed_now(),
+                        kept_retry_expiration: None,
                         current_attempt_scheduled_at: Some(fixed_now()),
                         started_at: None,
                         started_event_id: None,
@@ -7817,6 +9147,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         store
             .commit_transition(run_key, close, WriteFence::Unfenced)
@@ -7950,7 +9281,8 @@ mod tests {
                         });
                     }
                 }
-                store.inject_conflict(run_key, 1).await;
+                // An entry without a conflict left, which the deletion must remove too.
+                store.inject_conflict(run_key, 0).await;
 
                 {
                     let inner = store.inner.lock().await;
@@ -8494,6 +9826,8 @@ mod tests {
         transition.next_state.workflow_id = WorkflowId(workflow_id.clone());
         if *with_history {
             transition.history_events.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: 1,
                 happened_at: fixed_now(),
                 kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -8657,13 +9991,6 @@ mod tests {
         (store, expected)
     }
 
-    /// The bytes after a snapshot's document.
-    fn snapshot_trailer(snapshot: &[u8]) -> &[u8] {
-        let (_, rest) = postcard::take_from_bytes::<u32>(snapshot).unwrap();
-        let (_, trailer) = postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap();
-        trailer
-    }
-
     fn framed_snapshot_extension(magic: u32, sections: &[ExtensionSection]) -> Vec<u8> {
         postcard::to_allocvec(&(magic, sections)).unwrap()
     }
@@ -8756,9 +10083,7 @@ mod tests {
         #[test]
         fn property_malformed_snapshot_extensions_are_rejected(
             malformed in arb_malformed_snapshot_extension(),
-            // Tags 1–5 hold run state, bulk writes, physical placement, the earlier
-            // namespace records and the namespace documents.
-            unknown_tag in (NAMESPACE_DOCUMENT_SECTION + 1)..64,
+            unknown_tag in (NEXUS_ENDPOINT_SECTION + 1)..64,
         ) {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -8883,7 +10208,7 @@ mod tests {
             trailing in prop::collection::vec(any::<u8>(), 1..16),
             cut in any::<prop::sample::Index>(),
         ) {
-            prop_assume!(other_version != SNAPSHOT_FORMAT_VERSION);
+            prop_assume!(!matches!(other_version, SNAPSHOT_FORMAT_VERSION | SNAPSHOT_V9 | SNAPSHOT_V8));
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
@@ -8984,11 +10309,600 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn memory_activity_retry_expirations_survive_snapshot() {
+        let store = InMemoryStore::default();
+        let mut state = crate::activity_dispatch_tests::retry_expiration_round_trip(&store).await;
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(u32::from(bytes[0]), SNAPSHOT_V8);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(
+            restored.load_run(state.run_key).await.unwrap(),
+            LoadedRun::Existing(state.clone())
+        );
+
+        // Relabel only the nested run tag to exercise an older snapshot
+        // reader's unknown-section path while retaining its other run data.
+        let magic = crate::codec::WORKFLOW_STATE_EXTENSION_MAGIC;
+        let mut sections =
+            decode_extension(magic, &encode_state_extension(&state).unwrap()).unwrap();
+        sections
+            .iter_mut()
+            .find(|s| s.tag == crate::codec::ACTIVITY_RETRY_EXPIRATIONS_SECTION)
+            .unwrap()
+            .tag = u32::MAX;
+        let run =
+            run_state_section(&[(state.run_key, encode_extension(magic, &sections).unwrap())]);
+        let mut old = bytes[..bytes.len() - snapshot_trailer(&bytes).len()].to_vec();
+        old.extend(framed_snapshot_extension(SNAPSHOT_EXTENSION_MAGIC, &[run]));
+        for activity in state.activities.values_mut() {
+            activity.kept_retry_expiration = None;
+        }
+        let previous = InMemoryStore::from_snapshot(&old).unwrap();
+        assert_eq!(
+            previous.load_run(state.run_key).await.unwrap(),
+            LoadedRun::Existing(state)
+        );
+    }
+
+    #[tokio::test]
     async fn empty_store_snapshot_round_trips() {
         let store = InMemoryStore::default();
         let snapshot = store.snapshot().await.unwrap();
         let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
         assert_eq!(restored.snapshot().await.unwrap(), snapshot);
+    }
+
+    // Changing the stamp alone can fail in the positional decoder because
+    // each version 9 run has an inherited build slot. Use the target layout
+    // too, so the extension check itself must reject the mismatched data.
+    async fn assert_snapshot_version_disagreement(store: &InMemoryStore, mut bytes: Vec<u8>) {
+        let state = store.inner.lock().await;
+        let mut mismatch = if u32::from(bytes[0]) == SNAPSHOT_V8 {
+            postcard::to_allocvec(&(SNAPSHOT_V9, SnapshotDocV9::capture(&state))).unwrap()
+        } else {
+            postcard::to_allocvec(&(SNAPSHOT_V8, SnapshotDocV8Write::capture(&state))).unwrap()
+        };
+        mismatch.extend_from_slice(snapshot_trailer(&bytes));
+        assert!(matches!(
+            InMemoryStore::from_snapshot(&mismatch),
+            Err(SnapshotError::Extension(_))
+        ));
+        bytes[0] = mismatch[0];
+        assert!(InMemoryStore::from_snapshot(&bytes).is_err());
+    }
+
+    #[tokio::test]
+    async fn nexus_attempt_snapshot_protects_the_required_extension() {
+        let store = InMemoryStore::default();
+        let key = RunKey::new();
+        let mut run = sample_state(key);
+        let now = run.started_at;
+        run.admitted_updates.insert("u".into());
+        run.held_update_callbacks.insert(
+            "u".into(),
+            vec![tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: "r".into(),
+                attached_completion_callbacks: vec![vec![0, 255]],
+            }],
+        );
+        run.pending_nexus_operations.insert(
+            "op".into(),
+            tokeira_kernel::PendingNexusOperation {
+                delivery_stopped: false,
+                operation_id: "op".into(),
+                scheduled_event_id: 7,
+                endpoint: "e".into(),
+                service: "s".into(),
+                operation: "n".into(),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: None,
+                start_to_close_timeout: None,
+                scheduled_at: now,
+                started: true,
+                started_at: Some(now),
+                attempt: 1,
+                last_attempt_complete_time: None,
+                last_attempt_failure: None,
+                next_attempt_at: None,
+                operation_token: "token".into(),
+                input: Default::default(),
+                cancellation: None,
+            },
+        );
+        store.inner.lock().await.seed_snapshot_run(run);
+        let old = store.snapshot().await.unwrap();
+        assert_eq!(old[0], 8);
+        assert_snapshot_version_disagreement(&store, old.clone()).await;
+        assert!(
+            InMemoryStore::from_snapshot(&old)
+                .unwrap()
+                .inner
+                .lock()
+                .await
+                .runs[&key]
+                .pending_nexus_operations["op"]
+                .last_attempt_complete_time
+                .is_none()
+        );
+        for (time, stopped) in [(Some(now), false), (None, true), (Some(now), true)] {
+            {
+                let mut inner = store.inner.lock().await;
+                let op = inner
+                    .runs
+                    .get_mut(&key)
+                    .unwrap()
+                    .pending_nexus_operations
+                    .get_mut("op")
+                    .unwrap();
+                op.last_attempt_complete_time = time;
+                op.started = !stopped;
+                op.started_at = (!stopped).then_some(now);
+                op.delivery_stopped = stopped;
+            }
+            let snapshot = store.snapshot().await.unwrap();
+            assert_eq!(snapshot[0], 9);
+            let restored = InMemoryStore::from_snapshot(&snapshot).unwrap();
+            {
+                let inner = restored.inner.lock().await;
+                let run = &inner.runs[&key];
+                assert_eq!(run.held_update_callbacks["u"][0].attached_request_id, "r");
+                let op = &run.pending_nexus_operations["op"];
+                assert_eq!(op.last_attempt_complete_time, time);
+                assert_eq!(op.delivery_stopped, stopped);
+            }
+            assert_eq!(restored.snapshot().await.unwrap(), snapshot);
+            let positional = &snapshot[..snapshot.len() - snapshot_trailer(&snapshot).len()];
+            assert!(matches!(
+                InMemoryStore::from_snapshot(positional),
+                Err(SnapshotError::Extension(_))
+            ));
+            assert_snapshot_version_disagreement(&store, snapshot).await;
+        }
+
+        // A second reason to choose 9 must not mask a lost delivery stop.
+        {
+            let mut inner = store.inner.lock().await;
+            inner.runs.get_mut(&key).unwrap().versioning_info = Some(WorkflowVersioningInfo {
+                declined_target_version_upgrade: Some(tokeira_kernel::VersionTarget::Unversioned),
+                declined_revision: 7,
+                ..Default::default()
+            });
+            let mut events = scheduled_events(1, 1);
+            events[0].kind = HistoryEventKind::NexusOperationCanceledWithFailure {
+                operation_id: "other".into(),
+                scheduled_event_id: 2,
+                failure: tokeira_types::Payload::new(vec![1, 2, 3]),
+            };
+            inner.history.insert(key, events);
+        }
+        let mixed = store.snapshot().await.unwrap();
+        assert_eq!(mixed[0], 9);
+        let restored = InMemoryStore::from_snapshot(&mixed).unwrap();
+        let inner = restored.inner.lock().await;
+        let run = &inner.runs[&key];
+        assert_eq!(run.versioning_info.as_ref().unwrap().declined_revision, 7);
+        assert!(run.pending_nexus_operations["op"].delivery_stopped);
+        assert!(matches!(
+            inner.history[&key][0].kind,
+            HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+        ));
+        assert!(matches!(
+            InMemoryStore::from_snapshot(&mixed[..mixed.len() - snapshot_trailer(&mixed).len()]),
+            Err(SnapshotError::Extension(_))
+        ));
+    }
+
+    // Version 8 on the release branch embeds the three-field TKH2 event
+    // twice. The second event starts immediately after the first one's
+    // target option. No annotation bytes or revision precede its ID.
+    pub(super) fn released_snapshot_8(key: RunKey, successor: bool) -> Vec<u8> {
+        let mut bytes = vec![8, 0, 0, 0, 0, u8::from(successor)];
+        if successor {
+            let intent = crate::IntentKey {
+                source_run: key,
+                close_seq: TransitionSeq(2),
+                kind: crate::IntentKind::Successor,
+                ordinal: 0,
+            };
+            bytes.extend(
+                postcard::to_allocvec(&(intent, intent, ShardId(0), fixed_now(), false)).unwrap(),
+            );
+            bytes.extend_from_slice(
+                &crate::outbound::intent_codec::tests::released_successor()[1..],
+            );
+        }
+        bytes.extend([0; 11]);
+        let events: &[u8] = &[
+            2, 2, 228, 30, 1, 0, 0, 0, 0, 0, 0, 0, 8, 1, 2, 1, 0, 0, 0, 0, 0, 1, 1, 0, 4, 228, 30,
+            1, 0, 0, 0, 0, 0, 0, 0, 41, 2, 111, 112, 14, 1, 101, 1, 115, 1, 110, 0,
+        ];
+        bytes.extend(postcard::to_allocvec(&(1u32, key)).unwrap());
+        bytes.extend_from_slice(events);
+        bytes.extend([0; 2]);
+        bytes.extend(postcard::to_allocvec(&(1u32, key, 1u32, key, TransitionSeq(1))).unwrap());
+        bytes.extend_from_slice(events);
+        bytes.extend([0; 12]);
+        bytes.push(1);
+        bytes
+    }
+
+    #[tokio::test]
+    async fn released_snapshot_8_restores_history_audit_and_successor() {
+        let key = RunKey(uuid::Uuid::nil());
+        for successor in [false, true] {
+            let bytes = released_snapshot_8(key, successor);
+            let store = InMemoryStore::from_snapshot(&bytes).unwrap();
+            {
+                let mut inner = store.inner.lock().await;
+                let events = &inner.history[&key];
+                assert_eq!(events, &inner.transition_audit[&key][0].history_events);
+                assert!(matches!(
+                    events[0].kind,
+                    HistoryEventKind::WorkflowTaskStarted {
+                        target_revision_number: 0,
+                        ..
+                    }
+                ));
+                assert!(events[0].event_group_markers.is_empty());
+                assert!(events[0].user_metadata.is_none());
+                assert!(matches!(
+                    events[1].kind,
+                    HistoryEventKind::NexusOperationCanceled { .. }
+                ));
+                if successor {
+                    let crate::IntentPayload::Successor { start } =
+                        &mut inner.outbound_intents.values_mut().next().unwrap().payload
+                    else {
+                        panic!("expected successor")
+                    };
+                    assert!(start.advice_policy.target_version_changed_enabled);
+                    assert_eq!(
+                        start
+                            .inherited_versioning_info
+                            .as_ref()
+                            .unwrap()
+                            .declined_revision,
+                        0
+                    );
+                    assert_eq!(start.input.0[0].metadata["encoding"], b"raw");
+                    start.input.0[0].metadata.get_mut("encoding").unwrap()[0] = 255;
+                }
+            }
+            let rewritten = store.snapshot().await.unwrap();
+            if successor {
+                // The version is followed directly by the four empty fields
+                // and intent count. The required TKSX frame has no sections.
+                assert_eq!(&rewritten[..6], &[9, 0, 0, 0, 0, 1]);
+                assert_eq!(
+                    snapshot_trailer(&rewritten),
+                    &[0xd8, 0xa6, 0xad, 0xa2, 0x05, 0]
+                );
+                let restored = InMemoryStore::from_snapshot(&rewritten).unwrap();
+                assert_eq!(restored.snapshot().await.unwrap(), rewritten);
+            } else {
+                assert_eq!(rewritten, bytes);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_assignment_alone_selects_snapshot_9() {
+        let store = InMemoryStore::default();
+        let key = RunKey(uuid::Uuid::nil());
+        let mut run = sample_state(key);
+        let mut activity = activity_state("worker");
+        activity.worker_versioning.assignment =
+            Some(tokeira_kernel::state::ActivityBuildAssignment::Workflow);
+        run.activities
+            .insert(activity.activity_id.clone(), activity);
+        store.inner.lock().await.seed_snapshot_run(run.clone());
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(u32::from(bytes[0]), SNAPSHOT_V9);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(*restored.inner.lock().await.runs[&key], run);
+    }
+
+    // The reader refuses an offer on a started attempt, so the commit must
+    // refuse it first rather than store a run nobody can load.
+    #[tokio::test]
+    async fn commit_refuses_an_offer_the_reader_would_refuse() {
+        let store = InMemoryStore::default();
+        let key = RunKey::new();
+        let mut transition = start_transition(key);
+        let mut activity = activity_state("worker");
+        activity.build_id = Some(BuildId(String::new()));
+        activity.started_at = Some(transition.next_state.started_at);
+        activity.worker_versioning.offered_build = Some(tokeira_kernel::OfferedBuild::Unversioned);
+        transition
+            .next_state
+            .activities
+            .insert(activity.activity_id.clone(), activity);
+        let error = store
+            .commit_transition(key, transition, WriteFence::Unfenced)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<crate::codec::StateExtensionError>()
+                .unwrap()
+                .defect,
+            "offered build without a pending compatible attempt"
+        );
+        assert!(!store.inner.lock().await.runs.contains_key(&key));
+    }
+
+    // A version 9 run is the frozen version 8 state, then the inherited
+    // build and the activity builds as in section 17 of a stored run.
+    #[test]
+    fn snapshot_9_run_layout_has_stable_bytes() {
+        let key = RunKey(uuid::Uuid::nil());
+        let mut run = sample_state(key);
+        run.inherited_build_id = Some(BuildId("parent".into()));
+        let mut activity = activity_state("worker");
+        activity.build_id = Some(BuildId(String::new()));
+        activity.worker_versioning.offered_build = Some(tokeira_kernel::OfferedBuild::Unversioned);
+        run.activities
+            .insert(activity.activity_id.clone(), activity);
+        let mut frozen = postcard::to_allocvec(&run).unwrap();
+        frozen.extend_from_slice(&[
+            0x01, 0x06, b'p', b'a', b'r', b'e', b'n', b't', // inherited build
+            0x01, 0x06, b'w', b'o', b'r', b'k', b'e', b'r', // one activity build
+            0x0e, 0x00, 0x00, 0x01, 0x00, // schedule 7, no assignment, unseen, unversioned
+        ]);
+        assert_eq!(
+            postcard::to_allocvec(&SnapshotRunV9(run.clone())).unwrap(),
+            frozen
+        );
+        // Extension fields travel in the snapshot's run-state section.
+        let (restored, rest) = postcard::take_from_bytes::<SnapshotRunV9>(&frozen).unwrap();
+        assert!(rest.is_empty());
+        let restored = WorkflowState::from(restored);
+        assert_eq!(restored.inherited_build_id, run.inherited_build_id);
+        assert_eq!(restored.activities, run.activities);
+    }
+
+    // A due retry of an unversioned run's compatible activity needs nothing
+    // beyond version 8 for its run. A whole store with that run's history
+    // still writes version 9, because the scheduled event's compatible flag
+    // has no place in version 8, so only the run's own requirement is observable
+    // here.
+    #[tokio::test]
+    async fn unversioned_compatible_activity_keeps_snapshot_8() {
+        let store = InMemoryStore::default();
+        let key = RunKey(uuid::Uuid::nil());
+        let mut run = sample_state(key);
+        let mut activity = activity_state("worker");
+        activity.build_id = Some(BuildId(String::new()));
+        run.activities
+            .insert(activity.activity_id.clone(), activity);
+        store.inner.lock().await.seed_snapshot_run(run.clone());
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(u32::from(bytes[0]), SNAPSHOT_V8);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(*restored.inner.lock().await.runs[&key], run);
+    }
+
+    #[tokio::test]
+    async fn inherited_build_alone_selects_snapshot_9_and_survives_observation_loss() {
+        let store = InMemoryStore::default();
+        let key = RunKey(uuid::Uuid::nil());
+        let mut run = sample_state(key);
+        run.build_id = Some(BuildId("current".into()));
+        run.inherited_build_id = Some(BuildId("original".into()));
+        store.inner.lock().await.seed_snapshot_run(run.clone());
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(bytes[0], 9);
+        let (doc, _) = postcard::take_from_bytes::<SnapshotDocV9>(&bytes[1..]).unwrap();
+        let mut broken = postcard::to_allocvec(&(SNAPSHOT_V9, doc)).unwrap();
+        let bad = encode_extension(
+            crate::codec::WORKFLOW_STATE_EXTENSION_MAGIC,
+            &[ExtensionSection {
+                tag: crate::codec::WORKER_OBSERVATIONS_SECTION,
+                payload: vec![0xff],
+            }],
+        )
+        .unwrap();
+        broken.extend(framed_snapshot_extension(
+            SNAPSHOT_EXTENSION_MAGIC,
+            &[run_state_section(&[(key, bad)])],
+        ));
+        let restored = InMemoryStore::from_snapshot(&broken).unwrap();
+        assert_eq!(
+            restored.inner.lock().await.runs[&key].inherited_build_id,
+            run.inherited_build_id
+        );
+        assert_eq!(
+            restored.inner.lock().await.runs[&key].build_id,
+            run.build_id
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_empty_inherited_build() {
+        let store = InMemoryStore::default();
+        let key = RunKey::new();
+        let mut run = sample_state(key);
+        run.inherited_build_id = Some(BuildId("b".into()));
+        store.inner.lock().await.seed_snapshot_run(run);
+        let original = store.snapshot().await.unwrap();
+        let (mut doc, trailer) =
+            postcard::take_from_bytes::<SnapshotDocV9>(&original[1..]).unwrap();
+        doc.runs[0].1.0.inherited_build_id = Some(BuildId(String::new()));
+        let mut bytes = postcard::to_allocvec(&(SNAPSHOT_V9, doc)).unwrap();
+        bytes.extend_from_slice(trailer);
+        assert!(matches!(InMemoryStore::from_snapshot(&bytes),
+            Err(SnapshotError::Extension(reason)) if reason == "empty inherited build in run state"));
+    }
+
+    // The bytes of a retained run don't say in their first word what the run
+    // holds, and an older reader must still refuse the snapshot around them.
+    #[tokio::test]
+    async fn retained_runs_choose_the_snapshot_version() {
+        let key = RunKey::new();
+        let mut plain = sample_state(key);
+        plain.status = ExecutionStatus::Completed;
+        let mut inherited = plain.clone();
+        inherited.inherited_build_id = Some(BuildId("b".into()));
+        let mut with_children = plain.clone();
+        with_children.pending_workflow_task = None;
+        with_children.closed_children_for_describe = Some(Vec::new());
+        for (run, expected) in [
+            (plain, SNAPSHOT_V8),
+            (inherited, SNAPSHOT_V9),
+            (with_children, SNAPSHOT_FORMAT_VERSION),
+        ] {
+            let store = InMemoryStore::default();
+            {
+                let mut state = store.inner.lock().await;
+                state
+                    .retained_runs
+                    .insert(key, crate::codec::encode_workflow_state(&run).unwrap());
+                state.bulk_writes.insert(
+                    key,
+                    RunBulkWrite {
+                        run_key: key,
+                        shard_id: ShardId(0),
+                        phase: BulkWritePhase::Purging,
+                    },
+                );
+            }
+            let bytes = store.snapshot().await.unwrap();
+            assert_eq!(u32::from(bytes[0]), expected);
+            let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+            assert_eq!(restored.snapshot().await.unwrap(), bytes);
+            assert_snapshot_version_disagreement(&store, bytes).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_worker_stamp_alone_selects_snapshot_9() {
+        let key = RunKey(uuid::Uuid::nil());
+        let store = InMemoryStore::default();
+        let mut run = sample_state(key);
+        run.buffered_events.push(tokeira_kernel::BufferedEvent {
+            admitted_at: run.started_at,
+            kind: HistoryEventKind::ActivityTaskStartedWithVersion {
+                activity_id: "a".into(),
+                scheduled_event_id: 5,
+                attempt: 1,
+                identity: tokeira_types::WorkerIdentity("worker".into()),
+                request_id: "start".into(),
+                last_failure: None,
+                worker_version: tokeira_kernel::WorkerVersionStamp {
+                    build_id: "b".into(),
+                    use_versioning: false,
+                },
+                build_id_redirect_counter: 0,
+            },
+            principal: None,
+        });
+        store.inner.lock().await.seed_snapshot_run(run.clone());
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(bytes[0], 9);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(*restored.inner.lock().await.runs[&key], run);
+    }
+
+    #[tokio::test]
+    async fn either_history_copy_and_run_revisions_independently_select_snapshot_9() {
+        let key = RunKey(uuid::Uuid::nil());
+        for audit in [false, true] {
+            let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+            {
+                let mut inner = store.inner.lock().await;
+                let events = if audit {
+                    &mut inner.transition_audit.get_mut(&key).unwrap()[0].history_events
+                } else {
+                    inner.history.get_mut(&key).unwrap()
+                };
+                let HistoryEventKind::WorkflowTaskStarted {
+                    target_revision_number,
+                    ..
+                } = &mut events[0].kind
+                else {
+                    panic!("expected task start")
+                };
+                *target_revision_number = 9;
+            }
+            let bytes = store.snapshot().await.unwrap();
+            assert_eq!(bytes[0], 9);
+            let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+            assert_eq!(restored.snapshot().await.unwrap(), bytes);
+        }
+
+        let store = InMemoryStore::default();
+        let mut run = sample_state(key);
+        run.versioning_info = Some(WorkflowVersioningInfo {
+            declined_target_version_upgrade: Some(tokeira_kernel::VersionTarget::Unversioned),
+            declined_revision: 7,
+            ..Default::default()
+        });
+        store.inner.lock().await.seed_snapshot_run(run);
+        let bytes = store.snapshot().await.unwrap();
+        assert_eq!(bytes[0], 9);
+        let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+        assert_eq!(restored.snapshot().await.unwrap(), bytes);
+        assert_snapshot_version_disagreement(&store, bytes).await;
+    }
+
+    /// A store with one event of this kind, in its history or in its audit alone,
+    /// has a snapshot of this version, which keeps the event as it is.
+    async fn assert_event_selects_snapshot(kind: HistoryEventKind, version: u32) {
+        let key = RunKey(uuid::Uuid::nil());
+        for audit in [false, true] {
+            let store = InMemoryStore::from_snapshot(&released_snapshot_8(key, false)).unwrap();
+            {
+                let mut inner = store.inner.lock().await;
+                let events = if audit {
+                    &mut inner.transition_audit.get_mut(&key).unwrap()[0].history_events
+                } else {
+                    inner.history.get_mut(&key).unwrap()
+                };
+                events[0].kind = kind.clone();
+            }
+            let bytes = store.snapshot().await.unwrap();
+            assert_eq!(u32::from(bytes[0]), version);
+            let restored = InMemoryStore::from_snapshot(&bytes).unwrap();
+            assert_eq!(restored.snapshot().await.unwrap(), bytes);
+            let (inner, restored) = (store.inner.lock().await, restored.inner.lock().await);
+            assert_eq!(restored.history[&key], inner.history[&key]);
+            assert_eq!(
+                restored.transition_audit[&key][0].history_events,
+                inner.transition_audit[&key][0].history_events
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn only_an_empty_update_outcome_selects_snapshot_9() {
+        for (outcome, version) in [
+            (
+                tokeira_kernel::UpdateEventOutcome::Success(Default::default()),
+                SNAPSHOT_V8,
+            ),
+            (tokeira_kernel::UpdateEventOutcome::Empty, SNAPSHOT_V9),
+        ] {
+            let kind = HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "u".into(),
+                identity: "worker".into(),
+                update_name: "set".into(),
+                accepted_event_id: 7,
+                outcome,
+            };
+            assert_event_selects_snapshot(kind, version).await;
+        }
+    }
+
+    // Version 8 embeds the frozen events, which have no limit in the place of a
+    // zero, and nothing after them that says so.
+    #[tokio::test]
+    async fn only_a_zero_workflow_limit_selects_snapshot_9() {
+        let child = crate::codec::zero_limits_tests::child;
+        let (zero, limited) = (Some(Duration::ZERO), Some(Duration::HOUR));
+        assert_event_selects_snapshot(child(None, limited), SNAPSHOT_V8).await;
+        assert_event_selects_snapshot(child(zero, limited), SNAPSHOT_V9).await;
+        assert_event_selects_snapshot(child(None, zero), SNAPSHOT_V9).await;
     }
 
     #[test]
@@ -9020,7 +10934,6 @@ mod tests {
     /// (`activity-inputs-from-history`).
     #[test]
     fn from_snapshot_refuses_v4_whose_entries_carry_inputs() {
-        assert_eq!(SNAPSHOT_FORMAT_VERSION, 8);
         let bytes = postcard::to_allocvec(&4_u32).unwrap();
         match InMemoryStore::from_snapshot(&bytes) {
             Err(SnapshotError::VersionMismatch { found, supported }) => {
@@ -9056,6 +10969,8 @@ mod tests {
                 let run_key = RunKey::new();
                 let mut transition = start_transition(run_key);
                 transition.history_events.push(HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: 1,
                     happened_at: fixed_now(),
                     kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -9210,10 +11125,12 @@ mod tests {
     }
 
     /// The snapshot document a store writes, decoded.
-    async fn snapshot_doc(store: &InMemoryStore) -> SnapshotDoc {
+    async fn snapshot_doc(store: &InMemoryStore) -> SnapshotDocV8Write {
         let bytes = store.snapshot().await.unwrap();
         let (_, rest) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
-        postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap().0
+        postcard::take_from_bytes::<SnapshotDocV8Write>(rest)
+            .unwrap()
+            .0
     }
 
     proptest! {
@@ -9265,7 +11182,7 @@ mod tests {
                 // The same snapshot, with the activity state table an earlier
                 // release would have written.
                 let (version, rest) = postcard::take_from_bytes::<u32>(&bytes).unwrap();
-                let (mut doc, extension) = postcard::take_from_bytes::<SnapshotDoc>(rest).unwrap();
+                let (mut doc, extension) = postcard::take_from_bytes::<SnapshotDocV8Write>(rest).unwrap();
                 prop_assert!(doc.activity_state_table.is_empty());
                 doc.activity_state_table = earlier
                     .iter()
@@ -9285,7 +11202,7 @@ mod tests {
     }
 
     /// `run-growth-limits`: both stores check each commit against the limits
-    /// the transition carries, in v1.31.0's order, and write nothing of a
+    /// the transition carries, in v1.32.0's order, and write nothing of a
     /// commit they refuse.
     mod run_growth {
         use tokeira_kernel::limits::{RunGrowthLimits, RunLimit, RunLimitExceeded};
@@ -9344,8 +11261,8 @@ mod tests {
             transition
         }
 
-        /// v1.31.0's outcome for one commit under [`LIMITS`]
-        /// (`context.go:406-463`; `history_manager.go:362-373 @ v1.31.0`).
+        /// v1.32.0's outcome for one commit under [`LIMITS`]
+        /// (`context.go:666-723`; `history_manager.go:362-373 @ v1.32.0`).
         fn v1_31_0_outcome(
             existing: bool,
             open: bool,
@@ -9390,6 +11307,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: Some(growth_limits),
+                current_run_seen: None,
             }
         }
 
@@ -9415,7 +11333,7 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(256))]
 
-            // Feature: run-growth-limits, Property 1: Growth checks match v1.31.0's
+            // Feature: run-growth-limits, Property 1: Growth checks match v1.32.0's
             #[test]
             fn property_1_growth_checks_match_v1_31_0(
                 existing in any::<bool>(),
@@ -9445,7 +11363,7 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]
 
-            // Feature: run-growth-limits, Property 1: Growth checks match v1.31.0's
+            // Feature: run-growth-limits, Property 1: Growth checks match v1.32.0's
             #[test]
             fn property_1_a_refused_commit_writes_nothing(
                 batches in prop::collection::vec(0usize..5, 1..10),
@@ -9637,7 +11555,7 @@ mod tests {
             .expect("refused");
             assert_eq!(breach.limit, RunLimit::HistoryCount);
 
-            // The same event, numbered when v1.31.0 finishes the write, isn't
+            // The same event, numbered when v1.32.0 finishes the write, isn't
             // counted until the next one.
             let mut finishing = next_commit(&state, 1, limits);
             finishing.events_numbered_at_close = 1;

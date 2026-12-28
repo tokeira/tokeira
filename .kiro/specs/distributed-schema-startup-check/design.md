@@ -3,9 +3,10 @@
 ## Overview
 
 A listener-backed distributed node checks the DSQL schema before it builds anything:
-- **The check.** After the node connects to DSQL, and before it builds the runtime or binds a listener, it assesses the schema against its release's schema contract under the validate-only policy. This is the assessment the embedded engine runs. The node starts only when the assessment finds the schema compatible, and it applies no migration.
+- **The check.** After the node connects to DSQL, and before it builds the runtime or binds a listener, it assesses the schema against its release's schema contract. This is the assessment the embedded engine runs, and it writes nothing. The node starts when the assessment finds the schema compatible, or finds every missing migration prepared.
+- **The preparation.** A served store that lacks migrations of the release is prepared by the node itself: it adds the tables and columns and leaves the ledger as it is, so that the older release goes on serving ([online-upgrades](../online-upgrades/design.md), component 3). Then it checks again.
 - **A refusal.** Otherwise the node shuts its DSQL store down, which closes its connections and releases its DynamoDB connection-slot blocks. It then exits with an error that says what it found and what to do.
-- **The setting.** An absent or `validate_only` `infrastructure.dsql.migration_policy` selects the check; `automatic` is refused before the node connects.
+- **The setting.** With `infrastructure.dsql.migration_policy` absent or `automatic`, the node prepares a served store. With `validate_only` it only looks, and refuses if a migration is missing. No value lets it create a store.
 - **The remedy works.** `tkr schema setup`, which the refusal names, now runs for every deployment whose `tokeirad.toml` selects DSQL storage. Compose and ECS deployments were refused before.
 
 ## Glossary
@@ -20,15 +21,16 @@ A listener-backed distributed node checks the DSQL schema before it builds anyth
 ### Bug Condition
 
 The bug condition holds when a listener-backed distributed node starts and either of these is true:
-- a validate-only assessment of the schema would not find it compatible: the schema is missing, below the target version, below the minimum supported version or past the maximum readable version, or its ledger doesn't match the release's migrations;
-- `infrastructure.dsql.migration_policy` is `automatic`.
+- a validate-only assessment of the schema would find it neither compatible nor prepared: the schema is missing, lacks migrations of the release, is below the minimum supported version or past the maximum readable version, or its ledger doesn't match the release's migrations;
+- `infrastructure.dsql.migration_policy` is `automatic`, which the node ignored.
 
 ### Examples
 
 - **Before setup.** A new cluster on which `tkr schema setup` hasn't run. Today the node connects, takes connection-slot blocks, and fails while it prepares execution placement, with a missing-table error. After the fix, it refuses to start: the database has no Tokeira schema, and `tkr schema setup` applies it.
 - **One migration behind.** A schema at V081 under a release whose target is V082. Today the node serves without the unique index on `shard_lease (shard_id, epoch)` that V082 adds and the bundle lease fence needs. After the fix, it refuses, naming V081 and V082.
 - **A later release's schema.** A schema at V083 under a release that reads up to V082. Today the node serves, and fails when it uses what V083 changed. After the fix, it refuses with the assessment's report of a future schema.
-- **`automatic`.** Today the node ignores it. After the fix, it refuses before it connects.
+- **A served store of the release before.** A schema at V136, the target of 0.9.1, under a release whose target is higher. The node prepares what is missing while 0.9.1 serves, and starts. With `validate_only` it refuses, naming both versions.
+- **`automatic`.** Today the node ignores it. After the fix, it means the same as no setting: the node prepares a served store.
 - **Compose or ECS.** Today `tkr schema setup` refuses these deployments with "schema commands require dsql storage", even though their `tokeirad.toml` selects DSQL. After the fix, it migrates them.
 
 ## Expected Behavior
@@ -51,21 +53,21 @@ The bug condition holds when a listener-backed distributed node starts and eithe
 
 Property 1: A node starts only on a schema its release can run on
 
-_For any_ validate-only assessment of a schema, the distributed startup SHALL go on to build the stack exactly when the assessment finds the schema compatible. Otherwise it SHALL refuse:
-- a schema behind the target, or no schema, with an error that names the schema's version, the target version and `tkr schema setup`;
+_For any_ assessment of a schema, the distributed startup SHALL go on to build the stack exactly when the assessment finds the schema compatible, or finds every missing migration prepared. A served store that lacks migrations SHALL be prepared first, unless the policy is `validate_only`. Otherwise it SHALL refuse:
+- no schema, one whose creation isn't finished, or under `validate_only` a served store that lacks migrations, with an error that names the target version, the schema's version if there is one, and `tkr schema setup`;
 - a rejected schema, with an error that carries the assessment's incompatibility report.
 
 **Validates: Requirements 2.1, 2.2, 2.3, 2.4**
 
 Property 2: A refused start leaves nothing started
 
-_For any_ refused start, the node SHALL have bound no listener, taken no shard lease and changed no row of the schema's ledger or any other table, and SHALL have released its DynamoDB connection-slot blocks.
+_For any_ refused start, the node SHALL have bound no listener, taken no shard lease and changed no row of the schema's ledger or of any table of an older release, and SHALL have released its DynamoDB connection-slot blocks. Only a preparation that didn't get to its end leaves something: the tables and columns that it has added, and its record of them.
 
 **Validates: Requirements 2.5**
 
 Property 3: The policy setting selects the check
 
-_For any_ distributed configuration, an absent or `validate_only` migration policy SHALL lead to the check, and `automatic` SHALL refuse the start before any connection is made.
+_For any_ distributed configuration, every migration policy SHALL lead to the check. An absent or `automatic` one SHALL have the node prepare a served store, and `validate_only` SHALL have it refuse a store that lacks a migration, without a write.
 
 **Validates: Requirements 2.6**
 
@@ -79,15 +81,16 @@ _For any_ deployment, `tkr schema` SHALL treat the deployment as using DSQL exac
 
 ### Engine
 
-- **The policy.** `build_and_serve`'s DSQL branch refuses `automatic` next to its refusal of a snapshot policy, before any I/O.
-- **The check.** A new `check_distributed_schema` takes the connected `DsqlStore`. It acquires one control-class connection from the store's director and assesses the schema against `MigrationRunner::compatibility_contract()` under the validate-only policy, then releases the connection.
+- **The check.** `prepare_listener_schema` takes the connected `DsqlStore`. For each look it acquires one control-class connection from the store's director and assesses the schema against `MigrationRunner::compatibility_contract()`, then releases the connection. It waits up to 80 seconds for that connection.
   - It assesses with `MigrationRunner::embedded()`, because the release's contract is computed from the compiled-in migrations. The store's own runner reads a migrations directory.
+  - It assesses under the automatic policy, whatever the setting says, because only that tells a served store from one whose creation isn't finished. The setting is applied to the result, before any write.
   - It runs after `DsqlStore::connect`, so its connection goes through the coordinated reservoir and its rate limits, and before `build_dsql_stack`.
-- **The outcome.** A pure function maps the assessment's decision:
-  - **compatible:** start, logging the schema's version and the contract's versions;
-  - **migration required:** refuse, naming the schema's version (or no schema), the target version and `tkr schema setup`;
-  - **rejected:** refuse with the incompatibility report. A one-line hint by category says what to do: a future schema needs the release that migrated it or a later one; a schema below the minimum needs an intermediate release first; a ledger that doesn't match this release's migrations needs investigating before any node runs on it.
-  - **initialize or migrate:** a validate-only assessment never returns these, so the node refuses as on an internal error.
+- **The outcome.** A pure function, `listener_schema_action`, maps the assessment's decision and the policy:
+  - **compatible or prepared:** start, logging the schema's version and the contract's versions;
+  - **prepare:** a served store lacks migrations. Under `validate_only` refuse, naming both versions and both ways on: to remove the setting, or `tkr schema setup`. Otherwise prepare them and look again;
+  - **initialize or migrate:** the store has no schema, or its creation isn't finished. Refuse, naming the schema's version (or no schema), the target version and `tkr schema setup`;
+  - **rejected:** refuse with the incompatibility report. A one-line hint by category says what to do: a future schema needs the release that migrated it or a later one; a schema below the minimum has to be served once with 0.9.1 first; a ledger that doesn't match this release's migrations needs investigating before any node runs on it.
+- **While another process prepares,** the node waits and looks every 2 seconds, without a limit, because the older nodes go on serving. The hold of a process that has died expires after six minutes. Ten looks in a row that end in a conflict of the schema or a lost connection end the start.
 - **A refusal.** The node calls `DsqlStore::shutdown`. Shutdown aborts the reservoir's background tasks and releases its connection-slot blocks. If shutdown fails, the node logs that and still returns the refusal.
 
 ### Configuration
@@ -100,7 +103,7 @@ _For any_ deployment, `tkr schema` SHALL treat the deployment as using DSQL exac
 
 ### Platform paths
 
-No path applies migrations before it starts `tokeirad`. Only an operator running `tkr schema setup` does, and after this change a node started first refuses, saying so.
+No path applies migrations before it starts `tokeirad`. A new store is created only by an operator running `tkr schema setup`, and after this change a node started first refuses, saying so. The table is about such a store. A served store is prepared by the node on every path.
 
 | Path | How the schema is migrated | This change |
 |---|---|---|
@@ -121,9 +124,9 @@ These gaps stay, recorded here rather than fixed:
 ### Specs this changes
 
 - [managed-embedded-dsql](../managed-embedded-dsql/requirements.md):
-  - Criterion 5.3 gives an absent distributed policy the validate-only policy.
+  - Criterion 5.3 says what an absent distributed policy means: the node prepares a served store.
   - Criterion 5.12 keeps automatic migration for existing clusters only.
-  - A new criterion 5.14 refuses `automatic` in distributed mode.
+  - A new criterion 5.14 says what each value does in distributed mode.
   - The design's paragraph on `DsqlInfraConfig.migration_policy` and its Property 1 follow.
   - Evidence item 9 says `tkr schema setup` is how distributed DSQL is migrated.
 - [tkr-cli](../tkr-cli/requirements.md): Requirement 7.1 decides DSQL storage from the deployment's `tokeirad.toml`.
@@ -134,12 +137,12 @@ These gaps stay, recorded here rather than fixed:
 
 Written and run on the code before the fix, each failing there:
 - **live:** a distributed node started against a schema one migration behind its target, and one started against a schema past its maximum readable version, each refused;
-- **offline:** a distributed configuration with `automatic` refused before any I/O;
+- **offline:** a distributed configuration with each value of the policy, which has to be read;
 - **offline:** `tkr schema setup` for a deployment whose metadata records in-memory storage and whose `tokeirad.toml` selects DSQL reaches the endpoint lookup.
 
 ### Property-Based Tests
 
-- Property 1 runs offline over generated migration sets and ledgers: each is assessed by `assess_schema_compatibility` under the validate-only policy, and the outcome is mapped as the node maps it.
+- Property 1 runs offline over generated migration sets and ledgers: each is assessed by `assess_schema_compatibility`, and the outcome is mapped as the node maps it.
 - Property 3 runs offline over the three policy values.
 - Property 4 runs offline over every pairing of metadata storage and `tokeirad.toml` storage.
 - Property 2 is checked live, after each refusal.
@@ -147,13 +150,14 @@ Written and run on the code before the fix, each failing there:
 ### Unit Tests
 
 - Each refusal's error names what Property 1 says it names.
-- The decisions a validate-only assessment can't return refuse.
+- A store without a schema, and one whose creation isn't finished, are refused under every policy.
+- A served store that lacks migrations is prepared without a policy and under `automatic`, and refused under `validate_only`.
 
 ### Live Test
 
 One test, on an ephemeral cluster with two ephemeral DynamoDB tables for the coordination. It can run again on the same cluster:
 1. **Set up.** Delete ledger rows above the target, then apply the migrations, so the schema is at the target whatever an earlier run left.
-2. **Below the target.** Delete the target's ledger row. A start is refused, naming both versions. Nothing is started (Property 2). The migrations are applied again.
+2. **Below the target.** Delete the target's ledger row on a store from which no node has served. A start is refused, naming both versions. Nothing is started (Property 2). The migrations are applied again.
 3. **At the target.** A start succeeds and answers `GetSystemInfo` on its listener, then shuts down.
 4. **Past the maximum.** Record a ledger row one above the maximum readable version. A start is refused with a future-schema report. Nothing is started. The row is deleted.
 
@@ -167,7 +171,7 @@ After each refusal, the test checks that nothing was started:
 Each control is patched in alone, then run, then reversed so that the tree is byte-identical. Each must fail the test that covers it:
 - **offline:** a schema behind its target admitted;
 - **offline:** a rejected schema admitted;
-- **offline:** `automatic` accepted;
+- **offline:** a served store that lacks migrations admitted under `validate_only`;
 - **offline:** `tkr schema` gated on the deployment's metadata again;
 - **live:** the check skipped;
 - **live:** a refusal that leaves the store running;

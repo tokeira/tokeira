@@ -1,0 +1,5 @@
+kind: fixed
+body: Update-with-start returns an update from a closed run only if that run completed it; otherwise the call goes to the start and the ID policies decide, as in v1.32.0.
+time: 2026-12-09T20:56:26+00:00
+custom:
+    Slice: 85841f93-f4f1-494d-8f72-1a4f77ce8e4a

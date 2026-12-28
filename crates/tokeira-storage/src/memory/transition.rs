@@ -87,7 +87,7 @@ pub(super) fn prepare_with_intents(
         anyhow::bail!("history/principal sidecar length mismatch");
     }
     let state = transition.next_state.clone();
-    crate::codec::validate_activity_receipts(&state).map_err(|defect| {
+    crate::codec::validate_state_extension(&state).map_err(|defect| {
         crate::codec::StateExtensionError {
             kind: "workflow_hot.state_data",
             run_key,
@@ -215,6 +215,16 @@ pub(super) fn write(
         .or_default()
         .extend(transition.event_principals.iter().cloned());
 
+    if let (Some(first), Some(last)) = (
+        transition.history_events.first(),
+        transition.history_events.last(),
+    ) {
+        store
+            .history_sequences
+            .entry(run_key)
+            .or_default()
+            .insert(first.event_id, (last.event_id, state.transition_seq));
+    }
     store
         .transition_audit
         .entry(run_key)
@@ -351,6 +361,10 @@ impl InMemoryStore {
         fence.ensure_home(home)?;
         store.check_fence(&fence)?;
         pair_checkpoint(&mut store, 1)?;
+        #[cfg(feature = "test-support")]
+        if std::mem::take(&mut store.refuse_next_pair) {
+            return Ok(PairCommitResult::SizeRefused);
+        }
         if let Some((authority, source_fence)) = &guard {
             store.check_fence(source_fence)?;
             // Provenance proves this exact pair already published. Confirmation
@@ -414,7 +428,7 @@ impl InMemoryStore {
         );
         // Even a closed or absent pointer is not permission to replace another
         // lineage. Temporal compares the exact predecessor id in the same
-        // transaction (common/persistence/sql/execution_util.go:966-1009 @ v1.31.0).
+        // transaction (common/persistence/sql/execution_util.go:966-1010 @ v1.32.0).
         if store.current_execution.get(&workflow_key) != Some(&run_key) {
             return Ok(PairCommitResult::Conflict {
                 reason: "current execution no longer names closing run".into(),

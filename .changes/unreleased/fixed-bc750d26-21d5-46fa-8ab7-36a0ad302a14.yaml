@@ -1,0 +1,5 @@
+kind: fixed
+body: Reusing a pending child's workflow ID no longer stalls the workflow task, and each start applies its own reuse policy at the target.
+time: 2026-12-21T00:50:30+00:00
+custom:
+    Slice: bc750d26-21d5-46fa-8ab7-36a0ad302a14

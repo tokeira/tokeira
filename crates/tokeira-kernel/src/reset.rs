@@ -1,8 +1,21 @@
 //! Pure construction of the complete reset branch. The runtime supplies the
-//! replayed prefix, attributed reapply events, clocks, identities and failures;
+//! replayed prefix, reapply events with their original times, clocks, identities
+//! and failures;
 //! this module orders the new events before storage publishes any participant.
 
 use super::*;
+
+/// One event the reset writes again on the new run.
+#[derive(Clone, Debug)]
+pub struct ReappliedEvent {
+    /// What the new run records.
+    pub kind: HistoryEventKind,
+    /// When the original event happened. The new event takes the reset's time,
+    /// but a Nexus operation that it starts keeps this one, so start-to-close
+    /// counts from the real start
+    /// (components/nexusoperations/statemachine.go:364-402 @ v1.32.0).
+    pub happened_at: OffsetDateTime,
+}
 
 /// Frozen inputs for a reset fork, verified against the captured base history.
 /// No field is recomputed during storage retries. Failure payloads are built by
@@ -13,8 +26,12 @@ pub struct ResetFork {
     pub base_run_id: RunId,
     /// Accepted reset identity, options and clock.
     pub request: ResetRequest,
-    /// Eligible events in lineage order, retaining original attribution.
-    pub reapply: Vec<(HistoryEventKind, Option<EventPrincipal>)>,
+    /// Eligible events in lineage order. They carry no principal: a reapplied
+    /// event is a new event of the reset, so it gets the resetter's, like every
+    /// other event the reset writes
+    /// (service/history/ndc/workflow_resetter.go:363-374,928-1140 and
+    /// service/history/workflow/mutable_state_impl.go:7694-7713 @ v1.32.0).
+    pub reapply: Vec<ReappliedEvent>,
     /// ResetWorkflow failure used for the fork task.
     pub workflow_task_failure: tokeira_types::Payload,
     /// ResetWorkflow failures with the corresponding last heartbeat details.
@@ -32,7 +49,7 @@ impl ResetFork {
         builder: &mut TransitionBuilder,
     ) -> Result<(), Reject> {
         // Temporal fails started activities and refreshes both schedule anchors
-        // for unstarted ones (ndc/workflow_resetter.go @ v1.31.0). Iterating the
+        // for unstarted ones (ndc/workflow_resetter.go @ v1.32.0). Iterating the
         // ordered state map makes construction deterministic across retries.
         let activities = builder
             .state
@@ -64,6 +81,9 @@ impl ResetFork {
                     activity_id: activity.activity_id,
                 });
             } else {
+                // The fork moves both timer anchors but retains the retry limit
+                // from the replayed schedule (service/history/ndc/workflow_resetter.go:639-647 @ v1.32.0).
+                activity.keep_retry_expiration();
                 activity.scheduled_at = self.request.now;
                 activity.current_attempt_scheduled_at = Some(self.request.now);
                 builder
@@ -104,6 +124,7 @@ impl BasicKernel {
         state.activity_start_receipts.clear();
         state.sticky = None;
         let request = WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: pending.logical_seq,
             started_event_id: pending.started_event_id.unwrap_or(0),
             failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
@@ -111,27 +132,19 @@ impl BasicKernel {
             worker_identity: WorkerIdentity("history-service".into()),
             request: fork.request.request.clone(),
             now: fork.request.now,
-            reset_reapply: fork
-                .reapply
-                .iter()
-                .map(|(event, _)| event.clone())
-                .collect(),
+            // The fork carries them, with their times.
+            reset_reapply: Vec::new(),
             history_size_bytes: fork.history_size_bytes,
             advice_policy: fork.advice_policy,
             terminate_reason: None,
         };
-        let mut transition = self.apply_workflow_task_failed_for_reset(
+        let mut transition = self.apply_workflow_task_failure(
             LoadedRun::Existing(state),
             request,
             Some(&fork),
+            false,
         )?;
-        for (index, versioning_override) in fork
-            .request
-            .post_reset_versioning_overrides
-            .iter()
-            .cloned()
-            .enumerate()
-        {
+        for (index, options) in fork.request.post_reset_options.iter().enumerate() {
             let mut request = fork.request.request.clone();
             request.request_id = tokeira_types::RequestId(format!(
                 "post-reset-options:{}:{index}",
@@ -141,9 +154,9 @@ impl BasicKernel {
             let options = self.apply_update_execution_options(
                 LoadedRun::Existing(transition.next_state.clone()),
                 UpdateExecutionOptionsRequest {
-                    versioning_override,
+                    versioning_override: options.versioning_override.clone(),
                     completion_callbacks: FieldChange::Unchanged,
-                    priority: FieldChange::Unchanged,
+                    priority: options.priority.clone(),
                     attached_completion_callbacks: Vec::new(),
                     attached_links: Vec::new(),
                     attached_request_id: None,

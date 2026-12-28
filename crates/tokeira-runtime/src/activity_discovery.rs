@@ -8,7 +8,7 @@
 use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     num::NonZeroU32,
     sync::{Arc, Mutex, RwLock},
 };
@@ -22,7 +22,9 @@ use tokeira_storage::{
     ActivityDiscoveryRange, ActivityDispatchPage, ActivityDispatchPosition, ActivityDispatchRow,
     DispatchableActivityTask, RunRepository, derive_activity_dispatch,
 };
-use tokeira_types::{QueueKey, ShardId, execution_home_bundle};
+use tokeira_types::{
+    NamespaceId, QueueKey, ShardEpoch, ShardId, TaskQueueName, execution_home_bundle,
+};
 use tokio::{sync::Notify, time::Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -33,6 +35,7 @@ use crate::{
         DISCOVERY_PERIOD, IDLE_CAPACITY, IDLE_GRACE, PAGE_SIZE, PASS_ADMISSIONS, QueueHome,
         SliceOutcome,
     },
+    errors::NotShardOwner,
     runtime::workflow_task::route_activity_task_queue,
     shard::ShardOwner,
 };
@@ -404,6 +407,19 @@ impl ActivityDiscoveryRegistry {
         );
     }
 
+    /// The namespace's activity queues with a poll here, whatever its version.
+    pub(crate) fn polled_task_queues(&self, namespace_id: NamespaceId) -> BTreeSet<TaskQueueName> {
+        let state = self.state.lock().expect("activity discovery lock poisoned");
+        state
+            .ranges
+            .iter()
+            .filter(|(key, entry)| {
+                key.family.namespace_id == namespace_id && !entry.demands.is_empty()
+            })
+            .map(|(key, _)| key.family.task_queue.clone())
+            .collect()
+    }
+
     pub(crate) fn register_poll(
         &self,
         queue: QueueKey,
@@ -423,7 +439,10 @@ impl ActivityDiscoveryRegistry {
         let mut state = self.state.lock().expect("activity discovery lock poisoned");
         // Retirement removes registrations under this mutex. Checking here keeps
         // a poll that waited through cleanup from reinstalling the ended scope.
-        anyhow::ensure!(home.valid(), "activity queue-home acquisition ended");
+        // The poll is refused as if it had found no home. The epoch isn't known here.
+        if !home.valid() {
+            return Err(NotShardOwner::local(home.id, ShardEpoch::ZERO).into());
+        }
         let already_active = state
             .ranges
             .get(&key)
@@ -475,9 +494,11 @@ impl ActivityDiscoveryRegistry {
                 running: false,
                 capacity_blocked: false,
             });
-        if entry.demands.is_empty() && !entry.running {
-            // Renewal preserves a partial pass, but a new poll need not wait
-            // out the idle period of an exhausted pass before rediscovery.
+        if !entry.demands.contains_key(&queue) && !entry.running {
+            // Renewal preserves a partial pass, but the first poll for a version
+            // need not wait out the idle period of an exhausted pass: that pass
+            // left this version's activities alone. A poll beside another for
+            // the same version changes nothing that discovery would find.
             entry.next_slice = now;
         }
         *entry.demands.entry(queue.clone()).or_default() += 1;
@@ -633,17 +654,24 @@ impl ActivityDiscoveryRegistry {
                 evict.insert(key.clone());
             }
         }
-        let mut retired = Vec::new();
-        state.ranges.retain(|key, entry| {
-            let remove = !entry.home.valid()
-                || (entry.demands.is_empty()
-                    && (now.duration_since(entry.last_used) >= IDLE_GRACE || evict.contains(key)));
-            if remove {
-                entry.cancel.cancel();
-                retired.push((entry.home.clone(), key.family.clone()));
-            }
-            !remove
-        });
+        let mut gone: Vec<_> = state
+            .ranges
+            .extract_if(|key, entry| {
+                !entry.home.valid()
+                    || (entry.demands.is_empty()
+                        && (now.duration_since(entry.last_used) >= IDLE_GRACE
+                            || evict.contains(key)))
+            })
+            .collect();
+        // In one order, as the workflow registry does it.
+        gone.sort_by_key(|(_, entry)| entry.id);
+        for (_, entry) in &gone {
+            entry.cancel.cancel();
+        }
+        let mut retired: Vec<_> = gone
+            .into_iter()
+            .map(|(key, entry)| (entry.home, key.family))
+            .collect();
         retired.sort_by(|(a, qa), (b, qb)| {
             (a.id, a.generation, qa.namespace_id, &qa.task_queue.0).cmp(&(
                 b.id,

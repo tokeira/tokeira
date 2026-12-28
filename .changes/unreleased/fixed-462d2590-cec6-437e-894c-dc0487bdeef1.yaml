@@ -1,0 +1,5 @@
+kind: fixed
+body: A call whose time ends just before the worker rejects its update answers with the stage ADMITTED, as in Temporal v1.32.0. It used to answer NOT_FOUND.
+time: 2026-12-25T13:41:00+00:00
+custom:
+    Slice: 462d2590-cec6-437e-894c-dc0487bdeef1

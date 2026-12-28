@@ -11,8 +11,8 @@
 //!
 //! The node's [`VersionedTransition`] stamps and `archetype_id` are denormalized
 //! into typed columns so the CAS fence is a cheap column comparison and future
-//! secondary indexes are possible; the full [`NodeMetadata`](tokeira_chasm::NodeMetadata)
-//! — including the task outboxes — is also stored as a postcard blob in `metadata`,
+//! secondary indexes are possible; the full [`NodeMetadata`] — including the task
+//! outboxes — is also stored as a postcard blob in `metadata`,
 //! which is authoritative on load. Persist writes both from the same node, so the
 //! columns and the blob never diverge. The node `data` payload is the nullable
 //! `data` column.
@@ -39,24 +39,24 @@
 //! (SQLSTATE 40001) covers a concurrent writer that slips between the check and the
 //! commit — normalized to the same `Conflict` so the runtime reloads and re-runs.
 
-use crate::dsql::in_operation;
+use crate::dsql::{in_operation, run_repository::repeat_read};
 use std::{collections::BTreeMap, sync::Arc};
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use async_trait::async_trait;
 use sqlx::{PgConnection, Row, postgres::PgRow};
-use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState, VersionedTransition};
+use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState, NodeMetadata, VersionedTransition};
 use uuid::Uuid;
 
 use crate::{
-    CHASM_CURRENT_EXECUTION_BACKFILL_MARKER, ChasmNodeRepository, CurrentExecution,
-    CurrentExecutionCursor, CurrentRun, DbClass, ExpectedVersion, NodePersistOutcome, NodeWrite,
-    StorageSignals,
+    ChasmNodeRepository, CurrentExecution, CurrentExecutionCursor, CurrentRun, DbClass,
+    ExpectedVersion, NodePersistOutcome, NodeWrite, StorageSignals,
+    chasm::{REPLACED_RUNS_NAMESPACE, has_work, replaced_place, replaced_row},
 };
 
 use super::{
-    DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, codec,
-    run_repository::measure_commit,
+    DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, codec,
+    run_repository::{conflict_of, measure_commit, retry_on_conflict},
     value_parts::{self, Split},
 };
 
@@ -153,8 +153,8 @@ impl DsqlChasmNodeRepository {
 
     /// Borrow the canonical path bytes as the DSQL `TEXT` key.
     ///
-    /// Temporal's v1.31.0 path encoder emits a string
-    /// (`chasm/path_encoder.go:25-75 @ v1.31.0`), and Tokeira's equivalent
+    /// Temporal's v1.32.0 path encoder emits a string
+    /// (`chasm/path_encoder.go:25-75 @ v1.32.0`), and Tokeira's equivalent
     /// encoder appends only UTF-8 segment text plus ASCII separators and
     /// escapes. Keeping that representation one-for-one avoids the key-size
     /// expansion of a binary-to-text wrapper under DSQL's 1 KiB combined-key
@@ -269,17 +269,17 @@ impl DsqlChasmNodeRepository {
                 let first: Option<Vec<u8>> = row.try_get("data")?;
                 let count: Option<i32> = row.try_get("data_parts")?;
                 let rest = parts.remove(&encoded_path).unwrap_or_default();
-                let value = || {
-                    format!(
-                        "chasm_node.data of run {run_id} in namespace {namespace_id} \
-                         at path {encoded_path:?}"
-                    )
-                };
-                let data = match (first, count) {
-                    (Some(first), count) => Some(value_parts::join(value, first, count, rest)?),
-                    (None, None) => None,
-                    (None, Some(count)) => bail!("{} has {count} parts but no first part", value()),
-                };
+                let data = value_parts::join_optional(
+                    || {
+                        format!(
+                            "chasm_node.data of run {run_id} in namespace {namespace_id} \
+                             at path {encoded_path:?}"
+                        )
+                    },
+                    first,
+                    count,
+                    rest,
+                )?;
                 let metadata = codec::decode(&metadata_blob)?;
                 Ok((encoded_path.into_bytes(), ChasmNode { metadata, data }))
             })
@@ -325,15 +325,31 @@ impl DsqlChasmNodeRepository {
         Ok(nodes)
     }
 
-    /// Load the nodes `nodes` selects in `key`'s execution.
+    /// Load the nodes `nodes` selects in `key`'s execution, reading in `class`.
     async fn load_nodes(
         &self,
         key: &ExecutionKey,
         nodes: Nodes<'_>,
+        class: DbClass,
     ) -> Result<Vec<(Vec<u8>, ChasmNode)>> {
         let ids = Self::key_parts(key)?;
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        Self::read_nodes(&mut permit, ids, nodes).await
+        repeat_read!(self.director, class, |permit| {
+            Self::read_nodes(&mut permit, ids, nodes).await
+        })
+    }
+
+    /// Load the root node of `key`'s execution, reading in `class`: a background reader
+    /// must not take the connections of client reads.
+    pub async fn load_root(&self, key: &ExecutionKey, class: DbClass) -> Result<Option<ChasmNode>> {
+        in_operation(
+            tracing::debug_span!("dsql.chasm_node.load_root"),
+            async move {
+                // The root's path is the empty key.
+                let root = self.load_nodes(key, Nodes::At(""), class).await?;
+                Ok(root.into_iter().next().map(|(_, node)| node))
+            },
+        )
+        .await
     }
 
     fn current_from_row(row: &sqlx::postgres::PgRow) -> Result<CurrentRun> {
@@ -355,32 +371,65 @@ impl DsqlChasmNodeRepository {
         archetype_id: u32,
         business_id: &str,
     ) -> Result<Option<CurrentRun>> {
-        // One statement gives the new pointer, marker and legacy fallback the same
-        // snapshot: a concurrent backfill cannot hide a row between those reads.
-        // The legacy key lacks an archetype; its root prevents cross-archetype
-        // aliasing and resurrection of deleted runs without writing the old table.
         let row = sqlx::query(
             "SELECT run_id, request_id, status, failover_version, transition_count
              FROM chasm_current_execution
              WHERE namespace_id = $1 AND archetype_id = $2 AND business_id = $3
-             UNION ALL
-             SELECT old.run_id, old.request_id, old.status, old.failover_version, old.transition_count
-             FROM chasm_current_run AS old
-             JOIN chasm_node AS root ON root.namespace_id = old.namespace_id
-               AND root.business_id = old.business_id AND root.run_id = old.run_id
-               AND root.encoded_path = '' AND root.archetype_id = $2
-             WHERE old.namespace_id = $1 AND old.business_id = $3
-               AND NOT EXISTS (SELECT 1 FROM chasm_backfill_marker WHERE marker_name = $4)
-               AND NOT EXISTS (SELECT 1 FROM chasm_current_execution
-                 WHERE namespace_id = $1 AND archetype_id = $2 AND business_id = $3)",
+",
         )
         .bind(namespace_id)
         .bind(i64::from(archetype_id))
         .bind(business_id)
-        .bind(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
         .fetch_optional(connection)
         .await?;
         row.as_ref().map(Self::current_from_row).transpose()
+    }
+
+    /// Write the row of the run that `pointer` names, which a newer run with the same
+    /// business id replaces in `tx`, if that run still has work.
+    async fn keep_replaced(
+        tx: &mut PgConnection,
+        (namespace_id, business_id, _): ExecutionIds<'_>,
+        archetype_id: u32,
+        pointer: &CurrentRun,
+    ) -> Result<()> {
+        let run_id = Self::parse_uuid("replaced run_id", &pointer.run_id)?;
+        let root: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT metadata FROM chasm_node
+             WHERE namespace_id = $1 AND business_id = $2 AND run_id = $3
+               AND encoded_path = ''",
+        )
+        .bind(namespace_id)
+        .bind(business_id)
+        .bind(run_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let root: Option<NodeMetadata> = root.as_deref().map(codec::decode).transpose()?;
+        if !root.as_ref().is_some_and(has_work) {
+            return Ok(());
+        }
+        let row = replaced_row(pointer, business_id);
+        // A run has the pointer once in its life, so no row of it can be there yet.
+        sqlx::query(
+            "INSERT INTO chasm_current_execution
+                (namespace_id, archetype_id, business_id, run_id, request_id, status,
+                 failover_version, transition_count, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())",
+        )
+        .bind(REPLACED_RUNS_NAMESPACE)
+        .bind(i64::from(archetype_id))
+        .bind(replaced_place(
+            &namespace_id.to_string(),
+            &run_id.to_string(),
+        ))
+        .bind(run_id)
+        .bind(row.request_id)
+        .bind(Self::encode_status(row.status))
+        .bind(row.vt_epoch.namespace_failover_version)
+        .bind(row.vt_epoch.transition_count)
+        .execute(tx)
+        .await?;
+        Ok(())
     }
 
     /// Encode a [`LifecycleState`] as the `CHASM pointer status` SMALLINT
@@ -469,18 +518,17 @@ impl DsqlChasmNodeRepository {
     /// Upsert every node of the batch in `tx`, each fence having held, with its
     /// data's parts, and delete the parts a node's new data no longer uses.
     /// `stored_parts` holds each node's part count before the write, as
-    /// [`check_fences`](Self::check_fences) read it. Returns a conflict when DSQL
-    /// refuses a statement as a serialization failure: another writer won.
+    /// [`check_fences`](Self::check_fences) read it.
     async fn write_nodes(
         tx: &mut PgConnection,
         ids: ExecutionIds<'_>,
         batch: &[NodeWrite],
         stored_parts: &[i32],
-    ) -> Result<Option<NodePersistOutcome>> {
+    ) -> Result<()> {
         for (write, &stored_parts) in batch.iter().zip(stored_parts) {
             let encoded_path = Self::path_key(&write.encoded_path)?;
             let metadata_blob = codec::encode(&write.node.metadata)?;
-            let result = Self::write_node(
+            Self::write_node(
                 tx,
                 ids,
                 encoded_path,
@@ -488,17 +536,9 @@ impl DsqlChasmNodeRepository {
                 &write.node,
                 stored_parts,
             )
-            .await;
-            if let Err(err) = result {
-                if DsqlRunRepository::is_serialization_failure(&err) {
-                    return Ok(Some(NodePersistOutcome::Conflict {
-                        reason: "dsql serialization failure during node write".to_owned(),
-                    }));
-                }
-                return Err(err.into());
-            }
+            .await?;
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Write one node: its row, with its data whole or its first part and its
@@ -570,38 +610,29 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
     ) -> Result<NodePersistOutcome> {
         in_operation(
             tracing::debug_span!("dsql.chasm_node.persist_dirty"),
-            measure_commit(&self.signals, async move {
-                let ids = Self::key_parts(key)?;
-                let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.begin().await?;
+            async move {
+                let result = measure_commit(&self.signals, async {
+                    let ids = Self::key_parts(key)?;
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    let mut tx = permit.begin().await?;
 
-                // Phase 1 — check every fence before mutating anything (all-or-nothing).
-                let stored_parts = match Self::check_fences(&mut tx, ids, &batch).await? {
-                    Ok(stored_parts) => stored_parts,
-                    Err(reason) => {
-                        tx.rollback().await?;
-                        return Ok(NodePersistOutcome::Conflict { reason });
-                    }
-                };
+                    // Phase 1 — check every fence before mutating anything (all-or-nothing).
+                    let stored_parts = match Self::check_fences(&mut tx, ids, &batch).await? {
+                        Ok(stored_parts) => stored_parts,
+                        Err(reason) => {
+                            tx.rollback().await?;
+                            return Ok(NodePersistOutcome::Conflict { reason });
+                        }
+                    };
 
-                // Phase 2 — every fence held; upsert the whole batch.
-                if let Some(conflict) =
-                    Self::write_nodes(&mut tx, ids, &batch, &stored_parts).await?
-                {
-                    tx.rollback().await?;
-                    return Ok(conflict);
-                }
-
-                match tx.commit().await {
-                    Ok(()) => Ok(NodePersistOutcome::Applied),
-                    Err(err) if DsqlRunRepository::is_serialization_failure(&err) => {
-                        Ok(NodePersistOutcome::Conflict {
-                            reason: "dsql serialization failure at commit".to_owned(),
-                        })
-                    }
-                    Err(err) => Err(err.into()),
-                }
-            }),
+                    // Phase 2 — every fence held; upsert the whole batch.
+                    Self::write_nodes(&mut tx, ids, &batch, &stored_parts).await?;
+                    tx.commit().await?;
+                    Ok(NodePersistOutcome::Applied)
+                })
+                .await;
+                conflict_of(result, |reason| NodePersistOutcome::Conflict { reason })
+            },
         )
         .await
     }
@@ -616,57 +647,58 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
     ) -> Result<NodePersistOutcome> {
         in_operation(
             tracing::debug_span!("dsql.chasm_node.persist_new_execution"),
-            measure_commit(&self.signals, async move {
-                let ids = Self::key_parts(key)?;
-                let (namespace_id, business_id, _) = ids;
-                let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.begin().await?;
+            async move {
+                let result = measure_commit(&self.signals, async {
+                    let ids = Self::key_parts(key)?;
+                    let (namespace_id, business_id, _) = ids;
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    let mut tx = permit.begin().await?;
 
-                // Admission may have observed a legacy pointer before backfill. Use the
-                // same effective lookup here; a new scoped pointer must not erase it just
-                // because the scoped table is still empty. The conditional write below
-                // also fences writers racing after this snapshot was read.
-                if Self::read_current(&mut tx, namespace_id, archetype_id, business_id).await?
-                    != expected_current
-                {
-                    tx.rollback().await?;
-                    return Ok(NodePersistOutcome::Conflict {
-                        reason: "current-run pointer changed during start admission".into(),
-                    });
-                }
-                let expected_run_id = expected_current
-                    .as_ref()
-                    .map(|current| Self::parse_uuid("expected current run_id", &current.run_id))
-                    .transpose()?;
-
-                // Phase 1 — node fences (all-or-nothing), identical to `persist_dirty`.
-                let stored_parts = match Self::check_fences(&mut tx, ids, &batch).await? {
-                    Ok(stored_parts) => stored_parts,
-                    Err(reason) => {
+                    // Recheck the entire admitted pointer. The conditional write
+                    // below fences races after this transaction's snapshot.
+                    if Self::read_current(&mut tx, namespace_id, archetype_id, business_id).await?
+                        != expected_current
+                    {
                         tx.rollback().await?;
-                        return Ok(NodePersistOutcome::Conflict { reason });
+                        return Ok(NodePersistOutcome::Conflict {
+                            reason: "current-run pointer changed during start admission".into(),
+                        });
                     }
-                };
+                    let expected_run_id = expected_current
+                        .as_ref()
+                        .map(|current| Self::parse_uuid("expected current run_id", &current.run_id))
+                        .transpose()?;
 
-                // Phase 2 — upsert the node batch.
-                if let Some(conflict) =
-                    Self::write_nodes(&mut tx, ids, &batch, &stored_parts).await?
-                {
-                    tx.rollback().await?;
-                    return Ok(conflict);
-                }
+                    // Phase 1 — node fences (all-or-nothing), identical to `persist_dirty`.
+                    let stored_parts = match Self::check_fences(&mut tx, ids, &batch).await? {
+                        Ok(stored_parts) => stored_parts,
+                        Err(reason) => {
+                            tx.rollback().await?;
+                            return Ok(NodePersistOutcome::Conflict { reason });
+                        }
+                    };
 
-                // Phase 3 — conditionally advance the pointer in the SAME transaction (the
-                // analog of v1.31.0's current_executions write inside the entity-create tx),
-                // so the run's root node and its current-run pointer never tear. Archetype
-                // is part of the key upstream too (schema/postgresql/v12/temporal/versioned/
-                // v1.19/current_chasm_executions.sql @ v1.31.0). A NULL expected run permits
-                // insertion only; a superseding start must replace the exact observed run
-                // and epoch. A miss rolls back node writes, while DSQL OCC rejects a pair
-                // of concurrent writes even if both transactions saw the expected value.
-                let current_run_id = Self::parse_uuid("current run_id", &current.run_id)?;
-                let pointer = sqlx::query(
-                    "INSERT INTO chasm_current_execution
+                    // Phase 2 — upsert the node batch.
+                    Self::write_nodes(&mut tx, ids, &batch, &stored_parts).await?;
+
+                    // The run that loses the pointer keeps a row of its own while it has
+                    // work. If it closes at the same time, the row is one too many, which
+                    // the next scan removes.
+                    if let Some(pointer) = &expected_current {
+                        Self::keep_replaced(&mut tx, ids, archetype_id, pointer).await?;
+                    }
+
+                    // Phase 3 — conditionally advance the pointer in the SAME transaction (the
+                    // analog of v1.32.0's current_executions write inside the entity-create tx),
+                    // so the run's root node and its current-run pointer never tear. Archetype
+                    // is part of the key upstream too (schema/postgresql/v12/temporal/versioned/
+                    // v1.19/current_chasm_executions.sql @ v1.32.0). A NULL expected run permits
+                    // insertion only; a superseding start must replace the exact observed run
+                    // and epoch. A miss rolls back node writes, while DSQL OCC rejects a pair
+                    // of concurrent writes even if both transactions saw the expected value.
+                    let current_run_id = Self::parse_uuid("current run_id", &current.run_id)?;
+                    let pointer = sqlx::query(
+                        "INSERT INTO chasm_current_execution
                    (namespace_id, business_id, run_id, request_id, status,
                     failover_version, transition_count, archetype_id, updated_at)
                  VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())
@@ -680,56 +712,40 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
                  WHERE chasm_current_execution.run_id = $9
                    AND chasm_current_execution.failover_version = $10
                    AND chasm_current_execution.transition_count = $11",
-                )
-                .bind(namespace_id)
-                .bind(business_id)
-                .bind(current_run_id)
-                .bind(current.request_id.as_str())
-                .bind(Self::encode_status(current.status))
-                .bind(current.vt_epoch.namespace_failover_version)
-                .bind(current.vt_epoch.transition_count)
-                .bind(i64::from(archetype_id))
-                .bind(expected_run_id)
-                .bind(
-                    expected_current
-                        .as_ref()
-                        .map(|current| current.vt_epoch.namespace_failover_version),
-                )
-                .bind(
-                    expected_current
-                        .as_ref()
-                        .map(|current| current.vt_epoch.transition_count),
-                )
-                .execute(&mut *tx)
-                .await;
-                match pointer {
-                    Ok(result) if result.rows_affected() == 0 => {
+                    )
+                    .bind(namespace_id)
+                    .bind(business_id)
+                    .bind(current_run_id)
+                    .bind(current.request_id.as_str())
+                    .bind(Self::encode_status(current.status))
+                    .bind(current.vt_epoch.namespace_failover_version)
+                    .bind(current.vt_epoch.transition_count)
+                    .bind(i64::from(archetype_id))
+                    .bind(expected_run_id)
+                    .bind(
+                        expected_current
+                            .as_ref()
+                            .map(|current| current.vt_epoch.namespace_failover_version),
+                    )
+                    .bind(
+                        expected_current
+                            .as_ref()
+                            .map(|current| current.vt_epoch.transition_count),
+                    )
+                    .execute(&mut *tx)
+                    .await?;
+                    if pointer.rows_affected() == 0 {
                         tx.rollback().await?;
                         return Ok(NodePersistOutcome::Conflict {
                             reason: "current-run pointer changed during start admission".into(),
                         });
                     }
-                    Ok(_) => {}
-                    Err(err) if DsqlRunRepository::is_serialization_failure(&err) => {
-                        tx.rollback().await?;
-                        return Ok(NodePersistOutcome::Conflict {
-                            reason: "dsql serialization failure during current-run write"
-                                .to_owned(),
-                        });
-                    }
-                    Err(err) => return Err(err.into()),
-                }
-
-                match tx.commit().await {
-                    Ok(()) => Ok(NodePersistOutcome::Applied),
-                    Err(err) if DsqlRunRepository::is_serialization_failure(&err) => {
-                        Ok(NodePersistOutcome::Conflict {
-                            reason: "dsql serialization failure at commit".to_owned(),
-                        })
-                    }
-                    Err(err) => Err(err.into()),
-                }
-            }),
+                    tx.commit().await?;
+                    Ok(NodePersistOutcome::Applied)
+                })
+                .await;
+                conflict_of(result, |reason| NodePersistOutcome::Conflict { reason })
+            },
         )
         .await
     }
@@ -744,14 +760,15 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
             tracing::debug_span!("dsql.chasm_node.current_run"),
             async move {
                 let namespace_uuid = Self::parse_uuid("namespace_id", namespace_id)?;
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                Self::read_current(
-                    permit.connection()?,
-                    namespace_uuid,
-                    archetype_id,
-                    business_id,
-                )
-                .await
+                repeat_read!(self.director, |permit| {
+                    Self::read_current(
+                        permit.connection()?,
+                        namespace_uuid,
+                        archetype_id,
+                        business_id,
+                    )
+                    .await
+                })
             },
         )
         .await
@@ -795,15 +812,12 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
                         let namespace: Uuid = row.try_get("namespace_id")?;
                         let business_id: String = row.try_get("business_id")?;
                         let archetype: i64 = row.try_get("archetype_id")?;
-                        Ok(CurrentExecution {
-                            key: ExecutionKey::new(
-                                namespace.to_string(),
-                                business_id,
-                                &current.run_id,
-                            ),
+                        let place = CurrentExecutionCursor {
+                            namespace_id: namespace.to_string(),
                             archetype_id: u32::try_from(archetype)?,
-                            current,
-                        })
+                            business_id,
+                        };
+                        Ok(CurrentExecution::from_row(place, current))
                     })
                     .collect()
             },
@@ -811,42 +825,28 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
         .await
     }
 
-    async fn backfill_current_executions(&self, archetype_id: u32, batch: usize) -> Result<usize> {
+    async fn forget_replaced_execution(&self, key: &ExecutionKey, archetype_id: u32) -> Result<()> {
         in_operation(
-            tracing::debug_span!("dsql.chasm_node.backfill_current_executions"),
+            tracing::debug_span!("dsql.chasm_node.forget_replaced_execution"),
             async move {
-                anyhow::ensure!(batch > 0, "CHASM backfill batch must be nonzero");
-                let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.begin().await?;
-                // Copied keys are durable progress: exclude them before LIMIT, otherwise a
-                // full first page would make the next call return zero prematurely. This
-                // ordered remaining-key scan resumes after crashes without an in-memory
-                // cursor, and never overwrites a newer pointer. Bootstrap runs before
-                // request admission; errors (including OCC) leave the marker unset.
-                let inserted = sqlx::query(
-                    "INSERT INTO chasm_current_execution
-                   (namespace_id, archetype_id, business_id, run_id, request_id, status,
-                    failover_version, transition_count, updated_at)
-                 SELECT old.namespace_id, $1, old.business_id, old.run_id, old.request_id,
-                        old.status, old.failover_version, old.transition_count, old.updated_at
-                 FROM chasm_current_run AS old
-                 JOIN chasm_node AS root ON root.namespace_id = old.namespace_id
-                   AND root.business_id = old.business_id AND root.run_id = old.run_id
-                   AND root.encoded_path = '' AND root.archetype_id = $1
-                 WHERE NOT EXISTS (SELECT 1 FROM chasm_current_execution AS current
-                   WHERE current.namespace_id = old.namespace_id AND current.archetype_id = $1
-                     AND current.business_id = old.business_id)
-                 ORDER BY old.namespace_id, old.business_id
-                 LIMIT $2
-                 ON CONFLICT (namespace_id, archetype_id, business_id) DO NOTHING",
-                )
-                .bind(i64::from(archetype_id))
-                .bind(i64::try_from(batch.min(500))?)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
-                tx.commit().await?;
-                Ok(usize::try_from(inserted)?)
+                let (namespace_id, _, run_id) = Self::key_parts(key)?;
+                retry_on_conflict(|| async {
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    sqlx::query(
+                        "DELETE FROM chasm_current_execution
+                 WHERE namespace_id = $1 AND archetype_id = $2 AND business_id = $3",
+                    )
+                    .bind(REPLACED_RUNS_NAMESPACE)
+                    .bind(i64::from(archetype_id))
+                    .bind(replaced_place(
+                        &namespace_id.to_string(),
+                        &run_id.to_string(),
+                    ))
+                    .execute(permit.connection()?)
+                    .await?;
+                    Ok(())
+                })
+                .await
             },
         )
         .await
@@ -875,41 +875,10 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
         .await
     }
 
-    async fn backfill_marker_set(&self, name: &str) -> Result<bool> {
-        in_operation(
-            tracing::debug_span!("dsql.chasm_node.backfill_marker_set"),
-            async move {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                Ok(
-                    sqlx::query("SELECT 1 FROM chasm_backfill_marker WHERE marker_name = $1")
-                        .bind(name)
-                        .fetch_optional(permit.connection()?)
-                        .await?
-                        .is_some(),
-                )
-            },
-        )
-        .await
-    }
-
-    async fn set_backfill_marker(&self, name: &str) -> Result<()> {
-        in_operation(tracing::debug_span!("dsql.chasm_node.set_backfill_marker"), async move {
-            let mut permit = self.director.acquire(DbClass::Commit).await?;
-            sqlx::query(
-                "INSERT INTO chasm_backfill_marker (marker_name) VALUES ($1) ON CONFLICT DO NOTHING",
-            )
-            .bind(name)
-            .execute(permit.connection()?)
-            .await?;
-            Ok(())
-        })
-        .await
-    }
-
     async fn load_execution(&self, key: &ExecutionKey) -> Result<Vec<(Vec<u8>, ChasmNode)>> {
         in_operation(
             tracing::debug_span!("dsql.chasm_node.load_execution"),
-            async move { self.load_nodes(key, Nodes::All).await },
+            async move { self.load_nodes(key, Nodes::All, DbClass::Read).await },
         )
         .await
     }
@@ -925,53 +894,106 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
                 let end = tokeira_chasm::path::subtree_range_end(encoded_prefix);
                 let encoded_prefix = Self::path_key(encoded_prefix)?;
                 let encoded_end = Self::path_key(&end)?;
-                self.load_nodes(key, Nodes::Range(encoded_prefix, encoded_end))
-                    .await
+                self.load_nodes(
+                    key,
+                    Nodes::Range(encoded_prefix, encoded_end),
+                    DbClass::Read,
+                )
+                .await
             },
         )
         .await
     }
 
-    async fn delete_execution(&self, key: &ExecutionKey) -> Result<()> {
+    async fn delete_execution(
+        &self,
+        key: &ExecutionKey,
+        root: Option<VersionedTransition>,
+    ) -> Result<NodePersistOutcome> {
         in_operation(
             tracing::debug_span!("dsql.chasm_node.delete_execution"),
             async move {
                 let (namespace_id, business_id, run_id) = Self::key_parts(key)?;
-                let mut permit = self.director.acquire(DbClass::Commit).await?;
-                let mut tx = permit.begin().await?;
-                sqlx::query(
-                    "DELETE FROM chasm_node
+                // Each try reads the root again. A transition that commits after a try's
+                // snapshot rewrites the root, which the deletion removes, so the later of
+                // the two commits fails, and the next try sees that the root has moved.
+                retry_on_conflict(|| async {
+                    let mut permit = self.director.acquire(DbClass::Commit).await?;
+                    let mut tx = permit.begin().await?;
+                    if root.is_some() {
+                        let stored: Option<(i64, i64)> = sqlx::query_as(
+                            "SELECT failover_version, transition_count
+                     FROM chasm_node
+                     WHERE namespace_id = $1 AND business_id = $2 AND run_id = $3
+                       AND encoded_path = ''",
+                        )
+                        .bind(namespace_id)
+                        .bind(business_id)
+                        .bind(run_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                        let stored = stored
+                            .map(|(failover, count)| VersionedTransition::new(failover, count));
+                        if stored != root {
+                            tx.rollback().await?;
+                            return Ok(crate::chasm::root_moved(root, stored));
+                        }
+                    }
+                    // The row that a replaced run has instead of the pointer. The root names
+                    // its archetype, so this comes before the nodes.
+                    sqlx::query(
+                        "DELETE FROM chasm_current_execution
+                 WHERE namespace_id = $4 AND business_id = $5
+                   AND archetype_id = (
+                       SELECT archetype_id FROM chasm_node
+                       WHERE namespace_id = $1 AND business_id = $2 AND run_id = $3
+                         AND encoded_path = '')",
+                    )
+                    .bind(namespace_id)
+                    .bind(business_id)
+                    .bind(run_id)
+                    .bind(REPLACED_RUNS_NAMESPACE)
+                    .bind(replaced_place(
+                        &namespace_id.to_string(),
+                        &run_id.to_string(),
+                    ))
+                    .execute(&mut *tx)
+                    .await?;
+                    sqlx::query(
+                        "DELETE FROM chasm_node
                  WHERE namespace_id = $1 AND business_id = $2 AND run_id = $3",
-                )
-                .bind(namespace_id)
-                .bind(business_id)
-                .bind(run_id)
-                .execute(&mut *tx)
-                .await?;
-                // The nodes' parts go in the same transaction, so no reader sees a node
-                // without its parts, and none outlives its node.
-                sqlx::query(
-                    "DELETE FROM chasm_node_part
+                    )
+                    .bind(namespace_id)
+                    .bind(business_id)
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    // The nodes' parts go in the same transaction, so no reader sees a node
+                    // without its parts, and none outlives its node.
+                    sqlx::query(
+                        "DELETE FROM chasm_node_part
                  WHERE namespace_id = $1 AND business_id = $2 AND run_id = $3",
-                )
-                .bind(namespace_id)
-                .bind(business_id)
-                .bind(run_id)
-                .execute(&mut *tx)
-                .await?;
-                // Clear the current-run pointer iff it still points at the deleted run
-                // (read-your-write; a superseded run leaves a newer pointer intact).
-                sqlx::query(
-                    "DELETE FROM chasm_current_execution
+                    )
+                    .bind(namespace_id)
+                    .bind(business_id)
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    // Clear the current-run pointer iff it still points at the deleted run
+                    // (read-your-write; a superseded run leaves a newer pointer intact).
+                    sqlx::query(
+                        "DELETE FROM chasm_current_execution
                  WHERE namespace_id = $1 AND business_id = $2 AND run_id = $3",
-                )
-                .bind(namespace_id)
-                .bind(business_id)
-                .bind(run_id)
-                .execute(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                Ok(())
+                    )
+                    .bind(namespace_id)
+                    .bind(business_id)
+                    .bind(run_id)
+                    .execute(&mut *tx)
+                    .await?;
+                    tx.commit().await?;
+                    Ok(NodePersistOutcome::Applied)
+                })
+                .await
             },
         )
         .await
@@ -1034,11 +1056,67 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
         )
         .await
     }
+
+    async fn namespace_executions(
+        &self,
+        namespace_id: &str,
+        after: Option<&ExecutionKey>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionKey>> {
+        in_operation(
+            tracing::debug_span!("dsql.chasm_node.namespace_executions"),
+            async move {
+                let namespace = Self::parse_uuid("namespace_id", namespace_id)?;
+                let after = after
+                    .map(|key| {
+                        let run_id = Self::parse_uuid("cursor run_id", &key.run_id)?;
+                        anyhow::Ok((key.business_id.as_str(), run_id))
+                    })
+                    .transpose()?;
+                let limit = i64::try_from(limit)?;
+                // The primary key's order, so a page begins where the one before ended,
+                // and none reads another namespace. The root is the empty path. Two
+                // texts, because one plan for both could only filter by the cursor, and
+                // each page would then read from the start of the namespace.
+                let page = match after {
+                    None => sqlx::query_as(
+                        "SELECT business_id, run_id FROM chasm_node
+                 WHERE namespace_id = $1 AND encoded_path = ''
+                 ORDER BY business_id, run_id LIMIT $2",
+                    )
+                    .bind(namespace)
+                    .bind(limit),
+                    Some((business_id, run_id)) => sqlx::query_as(
+                        "SELECT business_id, run_id FROM chasm_node
+                 WHERE namespace_id = $1 AND encoded_path = ''
+                   AND (business_id, run_id) > ($2, $3)
+                 ORDER BY business_id, run_id LIMIT $4",
+                    )
+                    .bind(namespace)
+                    .bind(business_id)
+                    .bind(run_id)
+                    .bind(limit),
+                };
+                let mut permit = self.director.acquire(DbClass::Read).await?;
+                let rows: Vec<(String, Uuid)> = page.fetch_all(permit.connection()?).await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|(business_id, run_id)| {
+                        ExecutionKey::new(namespace_id, business_id, run_id.to_string())
+                    })
+                    .collect())
+            },
+        )
+        .await
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use crate::chasm::pointer_tests;
+    use async_trait::async_trait;
     use proptest::{prelude::*, test_runner::TestRunner};
     use sqlx::{ConnectOptions, Postgres, QueryBuilder};
     use time::Duration;
@@ -1048,8 +1126,8 @@ mod tests {
     };
 
     use crate::{
-        ChasmNodeRepository, ExpectedVersion, NodePersistOutcome, NodeWrite,
-        dsql::{DsqlPoolConfig, DsqlStore, ReservoirConfig},
+        ChasmNodeRepository, DbClass, ExpectedVersion, NodePersistOutcome, NodeWrite,
+        dsql::{DsqlConnectionAcquirer, DsqlPermit, DsqlPoolConfig, DsqlStore, ReservoirConfig},
     };
     use tokeira_chasm::{ChasmNode, ExecutionKey, VersionedTransition};
 
@@ -1131,6 +1209,30 @@ mod tests {
             &uuid::Uuid::new_v4().to_string(),
         )
         .await
+    }
+
+    /// Has no connection to give, and keeps the classes it was asked for.
+    #[derive(Debug, Default)]
+    struct Asked(std::sync::Mutex<Vec<DbClass>>);
+
+    #[async_trait]
+    impl DsqlConnectionAcquirer for Asked {
+        async fn acquire(&self, class: DbClass) -> anyhow::Result<DsqlPermit> {
+            self.0.lock().unwrap().push(class);
+            anyhow::bail!("no database")
+        }
+    }
+
+    #[tokio::test]
+    async fn a_root_is_read_in_the_callers_class() {
+        let asked = Arc::new(Asked::default());
+        let repo = super::DsqlChasmNodeRepository::new_with_acquirer(asked.clone(), Arc::default());
+        assert!(repo.load_root(&key(), DbClass::Projection).await.is_err());
+        assert!(repo.load_execution(&key()).await.is_err());
+        assert_eq!(
+            *asked.0.lock().unwrap(),
+            [DbClass::Projection, DbClass::Read]
+        );
     }
 
     #[tokio::test]
@@ -1224,13 +1326,17 @@ mod tests {
                 .request_id,
             "create"
         );
-        repo.delete_execution(&key).await?;
+        repo.delete_execution(&key, None).await?;
         assert!(repo.load_execution(&key).await?.is_empty());
         assert!(
             repo.current_run(&key.namespace_id, 7, &key.business_id)
                 .await?
                 .is_none()
         );
+        pointer_tests::a_deletion_is_fenced_on_the_root(&repo, &key.namespace_id).await?;
+        pointer_tests::a_replaced_run_stays_in_the_scan(&repo, &key.namespace_id).await?;
+        pointer_tests::a_namespace_lists_its_executions_page_by_page(&repo, &key.namespace_id)
+            .await?;
 
         store.shutdown().await?;
         Ok(())
@@ -1261,7 +1367,7 @@ mod tests {
     }
 
     // Feature: chasm-extension-archetypes, Property 8: archetype-scoped business ids
-    // The same independent-pointer model must hold through real SQL and backfill.
+    // The same independent-pointer model must hold even when the old table has pointers.
     #[test]
     fn dsql_archetype_scoped_business_ids() -> anyhow::Result<()> {
         let Ok(database_url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {
@@ -1337,6 +1443,7 @@ mod tests {
                             .bind(pointer.vt_epoch.namespace_failover_version)
                             .bind(pointer.vt_epoch.transition_count)
                             .execute(&pool).await?;
+                        assert_eq!(repo.current_run(&namespace, scenario.archetypes[0], &key.business_id).await?, None);
                     }
                     pointer_tests::exercise(&repo, &scenario, &namespace).await
                 }).map_err(|error| TestCaseError::fail(error.to_string()))
@@ -1372,25 +1479,6 @@ mod tests {
             Ok::<_, anyhow::Error>(())
         })?;
         result.map_err(|error| anyhow::anyhow!("{error}"))
-    }
-
-    /// `cases` values of `strategy`, unshrunk: each case costs DSQL round trips,
-    /// and a failure names its case.
-    fn live_cases<S: Strategy>(strategy: S, cases: usize) -> anyhow::Result<Vec<S::Value>> {
-        use proptest::strategy::ValueTree;
-
-        let mut runner = TestRunner::new(ProptestConfig {
-            failure_persistence: None,
-            ..ProptestConfig::default()
-        });
-        (0..cases)
-            .map(|_| {
-                strategy
-                    .new_tree(&mut runner)
-                    .map(|tree| tree.current())
-                    .map_err(|reason| anyhow::anyhow!("{reason}"))
-            })
-            .collect()
     }
 
     // Feature: on-conflict-row-counts, Property 7: A CHASM execution commits only with its pointer
@@ -1462,7 +1550,7 @@ mod tests {
         let current = repo.current_run(&namespace, 7, "pointer").await?;
         let nodes = repo.load_execution(&second).await?.len();
         for key in [&second, &first] {
-            repo.delete_execution(key).await?;
+            repo.delete_execution(key, None).await?;
         }
         if matches!(case, 0 | 2) {
             anyhow::ensure!(
@@ -1479,145 +1567,6 @@ mod tests {
                 "answered {outcome:?}, pointer {current:?}, {nodes} nodes; expected a conflict"
             );
         }
-        Ok(())
-    }
-
-    // Feature: on-conflict-row-counts, Property 6: A backfill returns what it copied
-    #[test]
-    fn dsql_a_backfill_returns_what_it_copied() -> anyhow::Result<()> {
-        let Ok(database_url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {
-            return Ok(());
-        };
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let Some(store) = runtime.block_on(dsql_store_from_env())? else {
-            return Ok(());
-        };
-        let pool = runtime.block_on(sqlx::PgPool::connect(&database_url))?;
-        let repo = store.chasm_node_repository();
-        // The legacy pointers and the batch size are generated. In turn, none,
-        // one or two of the pointers are already scoped, so every run has the
-        // backfill meet pointers it must leave as they are.
-        let sizes = live_cases((1usize..6, 1usize..4), 6)?;
-        for (index, (legacy, batch)) in sizes.into_iter().enumerate() {
-            let scoped = (index % 3).min(legacy);
-            runtime
-                .block_on(backfill_case(&repo, &pool, legacy, scoped, batch))
-                .map_err(|error| {
-                    anyhow::anyhow!("{legacy} legacy, {scoped} scoped, batch {batch}: {error:#}")
-                })?;
-        }
-        runtime.block_on(async {
-            pool.close().await;
-            store.shutdown().await
-        })
-    }
-
-    async fn backfill_case(
-        repo: &super::DsqlChasmNodeRepository,
-        pool: &sqlx::PgPool,
-        legacy: usize,
-        scoped: usize,
-        batch: usize,
-    ) -> anyhow::Result<()> {
-        // An archetype and namespace no other case or test uses, so the backfill,
-        // which scans every legacy pointer of its archetype, sees only these.
-        let archetype = u32::try_from(uuid::Uuid::new_v4().as_u128() % u128::from(u32::MAX))?;
-        let namespace = uuid::Uuid::new_v4();
-        let mut keys = Vec::new();
-        for index in 0..legacy {
-            let key = ExecutionKey::new(
-                namespace.to_string(),
-                format!("legacy-{index}"),
-                uuid::Uuid::new_v4().to_string(),
-            );
-            repo.persist_dirty(
-                &key,
-                vec![pointer_tests::root(archetype, LifecycleState::Running, 1)],
-            )
-            .await?;
-            let pointer =
-                pointer_tests::current(key.run_id.clone(), "request", LifecycleState::Running);
-            sqlx::query(
-                "INSERT INTO chasm_current_run
-                 (namespace_id, business_id, run_id, request_id, status, failover_version, transition_count)
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)",
-            )
-            .bind(namespace)
-            .bind(&key.business_id)
-            .bind(uuid::Uuid::parse_str(&key.run_id)?)
-            .bind(&pointer.request_id)
-            .bind(super::DsqlChasmNodeRepository::encode_status(pointer.status))
-            .bind(pointer.vt_epoch.namespace_failover_version)
-            .bind(pointer.vt_epoch.transition_count)
-            .execute(pool)
-            .await?;
-            if index < scoped {
-                sqlx::query(
-                    "INSERT INTO chasm_current_execution
-                     (namespace_id, archetype_id, business_id, run_id, request_id, status,
-                      failover_version, transition_count, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, now())",
-                )
-                .bind(namespace)
-                .bind(i64::from(archetype))
-                .bind(&key.business_id)
-                .bind(uuid::Uuid::parse_str(&key.run_id)?)
-                .bind(&pointer.request_id)
-                .bind(super::DsqlChasmNodeRepository::encode_status(
-                    pointer.status,
-                ))
-                .bind(pointer.vt_epoch.namespace_failover_version)
-                .bind(pointer.vt_epoch.transition_count)
-                .execute(pool)
-                .await?;
-            }
-            keys.push(key);
-        }
-        let mut copied = 0;
-        let mut calls = 0;
-        loop {
-            let before: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM chasm_current_execution WHERE namespace_id = $1",
-            )
-            .bind(namespace)
-            .fetch_one(pool)
-            .await?;
-            let count = repo.backfill_current_executions(archetype, batch).await?;
-            let after: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM chasm_current_execution WHERE namespace_id = $1",
-            )
-            .bind(namespace)
-            .fetch_one(pool)
-            .await?;
-            anyhow::ensure!(
-                i64::try_from(count)? == after - before,
-                "a call returned {count} but wrote {}",
-                after - before
-            );
-            if count == 0 {
-                break;
-            }
-            copied += count;
-            calls += 1;
-            anyhow::ensure!(calls <= legacy, "the backfill never ran out");
-        }
-        for table in ["chasm_current_execution", "chasm_current_run", "chasm_node"] {
-            // SQL safety: allowlisted table literal.
-            QueryBuilder::<Postgres>::new("DELETE FROM ")
-                .push(table)
-                .push(" WHERE namespace_id = ")
-                .push_bind(namespace)
-                .build()
-                .execute(pool)
-                .await?;
-        }
-        anyhow::ensure!(
-            copied == legacy - scoped,
-            "copied {copied} of {} unscoped pointers",
-            legacy - scoped
-        );
         Ok(())
     }
 }

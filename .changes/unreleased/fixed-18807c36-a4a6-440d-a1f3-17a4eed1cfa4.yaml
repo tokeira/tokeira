@@ -1,0 +1,5 @@
+kind: fixed
+body: External signals and cancellations report a missing workflow ID and excessive namespace or workflow ID lengths before an invalid run ID.
+time: 2026-12-19T14:37:43+00:00
+custom:
+    Slice: 18807c36-a4a6-440d-a1f3-17a4eed1cfa4

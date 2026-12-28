@@ -1,17 +1,23 @@
-//! The edge's authentication / authorization / observability seam.
+//! The single admission point for every public RPC.
 //!
-//! Every public RPC begins here: a domain-service method calls
-//! [`EdgeInterceptors::begin`] with the request headers, the target namespace (or
-//! `None` for cluster-global resources), the [`Action`] it intends, and whether it
-//! is a long poll. `begin` runs the configured interceptor chain (authn → authz),
-//! resolves the namespace, threads a request id, and returns an [`EdgeContext`] the
-//! handler holds for the duration of the call. A handler that does not call `begin`
-//! is unauthorized by construction — this is the single chokepoint, so the
-//! authorization decision is made once, consistently, for the *kind* of user intent
-//! rather than per low-level code path.
+//! [`EdgeInterceptors::begin`] and its variants check the namespace name's byte
+//! length, authenticate the caller, then authorize the requested [`Action`].
+//! A named worker reply resolves that name before checking its token and
+//! namespace state (common/rpc/interceptor/redirection.go:259-275 and
+//! common/rpc/interceptor/namespace.go:44-50 @ v1.32.0).
+//! A worker reply that omits the name needs its token first to
+//! identify the authorization target. Last, admission checks the version of the
+//! client and the server versions that it works with
+//! (`common/rpc/interceptor/namespace_validator.go:111-155,202-217,233-257`,
+//! `service/frontend/fx.go:285-314` and
+//! `common/authorization/interceptor.go:135-184 @ v1.32.0`).
 //!
-//! [`Action`] names that intent at the API level (e.g. `StartWorkflowExecution`,
-//! `OperatorWrite`), deliberately decoupled from internal implementation detail so
+//! The handler keeps the returned [`EdgeContext`] and its request ID throughout
+//! the call. Reusing that context binds translation and dispatch to the same
+//! caller and namespace.
+//!
+//! [`Action`] names the caller's intent at the API level (e.g. `StartWorkflowExecution`,
+//! `AddSearchAttributes`), deliberately decoupled from internal implementation detail so
 //! an authorizer reasons about what the caller is trying to do. The default
 //! interceptor is permissive (a deployment supplies a real authorizer); the
 //! load-bearing property is that the chain is *invoked*, so wiring a real policy
@@ -27,9 +33,12 @@ use tokeira_auth::{
     Claims, Scope, WorkerCallTarget, WorkerOperation, WorkerScopeDenyReason, WorkerTarget,
 };
 use tokeira_clock::{Clock, system_clock};
+use tokeira_runtime::RuntimeShutdownHandle;
 use tokeira_types::{EventPrincipal, NamespaceId, WorkerTaskClass};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
+    client_version,
     errors::{EdgeError, EdgeResult, NAMESPACE_STATES_DEFAULT, NAMESPACE_STATES_REGISTERED},
     metrics::{
         record_authorization_denied, record_authorization_duration, record_authorization_error,
@@ -47,6 +56,10 @@ use crate::{
 pub enum Action {
     GetWorkflowExecutionHistory,
     StartWorkflowExecution,
+    /// Update-with-Start has its own write permission even though its first
+    /// operation supplies the routing key (`common/api/metadata.go:126` and
+    /// `common/rpc/interceptor/routing_key_extractor.go:122-149 @ v1.32.0`).
+    ExecuteMultiOperation,
     SignalWorkflowExecution,
     PollWorkflowTaskQueue,
     RespondWorkflowTaskCompleted,
@@ -65,15 +78,111 @@ pub enum Action {
     RespondActivityTaskFailedById,
     RespondActivityTaskCanceledById,
     UpdateActivityOptions,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    UpdateActivityExecutionOptions,
     PauseActivity,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    PauseActivityExecution,
     UnpauseActivity,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    UnpauseActivityExecution,
     ResetActivity,
-    WorkflowRulesRead,
-    WorkflowRulesWrite,
+    /// Both targets require namespace write access (common/api/metadata.go:157-160 @ v1.32.0).
+    ResetActivityExecution,
+    /// The legacy open query keeps its own read permission.
+    /// (common/api/metadata.go:116-120 @ v1.32.0).
+    ListOpenWorkflowExecutions,
+    /// The legacy closed query keeps its own read permission.
+    /// (common/api/metadata.go:116-120 @ v1.32.0).
+    ListClosedWorkflowExecutions,
+    /// Archived reads are distinguishable from ordinary visibility reads.
+    /// (common/api/metadata.go:116-120 @ v1.32.0).
+    ListArchivedWorkflowExecutions,
+    /// A scan authorizes its own method even when it shares the list query.
+    /// (common/api/metadata.go:116-120 @ v1.32.0).
+    ScanWorkflowExecutions,
+    /// Reading a single rule requires namespace read access.
+    /// (common/api/metadata.go:180-184 @ v1.32.0).
+    DescribeWorkflowRule,
+    /// Listing rules is a distinct read from describing one rule.
+    /// (common/api/metadata.go:180-184 @ v1.32.0).
+    ListWorkflowRules,
+    /// Reading version sets requires namespace read access.
+    /// (common/api/metadata.go:141-145 @ v1.32.0).
+    GetWorkerBuildIdCompatibility,
+    /// Reading versioning rules grants no Worker task access.
+    /// (common/api/metadata.go:141-145 @ v1.32.0).
+    GetWorkerVersioningRules,
+    /// Reachability is a namespace read, independent of the versioning gate.
+    /// (common/api/metadata.go:141-145 @ v1.32.0).
+    GetWorkerTaskReachability,
+    /// Describing a deprecated deployment is still a namespace read.
+    /// (common/api/metadata.go:162-166 @ v1.32.0).
+    DescribeDeployment,
+    /// Listing deprecated deployments requires namespace read access.
+    /// (common/api/metadata.go:162-166 @ v1.32.0).
+    ListDeployments,
+    /// Deployment reachability is distinct from Worker task reachability.
+    /// (common/api/metadata.go:162-166 @ v1.32.0).
+    GetDeploymentReachability,
+    /// Reading the current deployment grants no permission to change it.
+    /// (common/api/metadata.go:162-166 @ v1.32.0).
+    GetCurrentDeployment,
+    /// Creating a rule requires namespace write access.
+    /// (common/api/metadata.go:180-184 @ v1.32.0).
+    CreateWorkflowRule,
+    /// Deleting a rule is authorized separately from creating one.
+    /// (common/api/metadata.go:180-184 @ v1.32.0).
+    DeleteWorkflowRule,
+    /// A trigger requires write access even when the handler refuses it.
+    /// (common/api/metadata.go:180-184 @ v1.32.0).
+    TriggerWorkflowRule,
+    /// Changing version sets requires namespace write access.
+    /// (common/api/metadata.go:141-145 @ v1.32.0).
+    UpdateWorkerBuildIdCompatibility,
+    /// Changing versioning rules requires namespace write access.
+    /// (common/api/metadata.go:141-145 @ v1.32.0).
+    UpdateWorkerVersioningRules,
+    /// Selecting the current deployment requires namespace write access.
+    /// (common/api/metadata.go:162-166 @ v1.32.0).
+    SetCurrentDeployment,
     RecordWorkerHeartbeat,
     ShutdownWorker,
     DescribeWorker,
     ListWorkers,
+    /// Count live workers with the same namespace read access as listing
+    /// (common/api/metadata.go:186-187 @ v1.32.0).
+    CountWorkers,
+    /// Fetch requires namespace read access even with worker commands disabled
+    /// (common/api/metadata.go:190 @ v1.32.0).
+    FetchWorkerConfig,
+    /// Update requires namespace write access even with worker commands disabled
+    /// (common/api/metadata.go:191 @ v1.32.0).
+    UpdateWorkerConfig,
+    /// Starting an operation requires namespace write access
+    /// (common/api/metadata.go:104 @ v1.32.0).
+    StartNexusOperationExecution,
+    /// Describing an operation requires namespace read access
+    /// (common/api/metadata.go:96 @ v1.32.0).
+    DescribeNexusOperationExecution,
+    /// Polling for a result requires namespace read access, unlike polling a task queue
+    /// (common/api/metadata.go:98 @ v1.32.0).
+    PollNexusOperationExecution,
+    /// Listing operations requires namespace read access
+    /// (common/api/metadata.go:100 @ v1.32.0).
+    ListNexusOperationExecutions,
+    /// Counting operations requires namespace read access
+    /// (common/api/metadata.go:92 @ v1.32.0).
+    CountNexusOperationExecutions,
+    /// Requesting cancellation requires namespace write access
+    /// (common/api/metadata.go:102 @ v1.32.0).
+    RequestCancelNexusOperationExecution,
+    /// Terminating an operation requires namespace write access
+    /// (common/api/metadata.go:106 @ v1.32.0).
+    TerminateNexusOperationExecution,
+    /// Deleting an operation requires namespace write access
+    /// (common/api/metadata.go:94 @ v1.32.0).
+    DeleteNexusOperationExecution,
     PollNexusTaskQueue,
     RespondNexusTaskCompleted,
     RespondNexusTaskFailed,
@@ -86,6 +195,9 @@ pub enum Action {
     QueryWorkflow,
     UpdateWorkflowExecution,
     PollWorkflowExecutionUpdate,
+    /// A client read, including when time skipping is disabled
+    /// (common/api/metadata.go:148 @ v1.32.0).
+    PollWorkflowExecutionTimeSkipping,
     UpdateWorkflowExecutionOptions,
     DescribeNamespace,
     ListNamespaces,
@@ -125,10 +237,9 @@ pub enum Action {
     TerminateActivityExecution,
     DeleteActivityExecution,
     // Schedules, Worker Deployments and task-queue configuration act on the
-    // namespace store directly from the gRPC adapter, so each carries its own
-    // upstream method name: a custom authorizer and the authorization metrics
-    // see exactly the API v1.31.0 would name (`common/api/metadata.go:125-175
-    // @ v1.31.0`).
+    // namespace store directly from the gRPC adapter. Custom authorizers and
+    // metrics need the original method even when handlers share a store
+    // (`common/authorization/interceptor.go:160-171 @ v1.32.0`).
     CreateSchedule,
     DescribeSchedule,
     UpdateSchedule,
@@ -160,6 +271,7 @@ impl Action {
     pub const ALL: &'static [Self] = &[
         Self::GetWorkflowExecutionHistory,
         Self::StartWorkflowExecution,
+        Self::ExecuteMultiOperation,
         Self::SignalWorkflowExecution,
         Self::PollWorkflowTaskQueue,
         Self::RespondWorkflowTaskCompleted,
@@ -181,12 +293,44 @@ impl Action {
         Self::PauseActivity,
         Self::UnpauseActivity,
         Self::ResetActivity,
-        Self::WorkflowRulesRead,
-        Self::WorkflowRulesWrite,
+        Self::UpdateActivityExecutionOptions,
+        Self::ResetActivityExecution,
+        Self::UnpauseActivityExecution,
+        Self::PauseActivityExecution,
+        Self::ListOpenWorkflowExecutions,
+        Self::ListClosedWorkflowExecutions,
+        Self::ListArchivedWorkflowExecutions,
+        Self::ScanWorkflowExecutions,
+        Self::DescribeWorkflowRule,
+        Self::ListWorkflowRules,
+        Self::GetWorkerBuildIdCompatibility,
+        Self::GetWorkerVersioningRules,
+        Self::GetWorkerTaskReachability,
+        Self::DescribeDeployment,
+        Self::ListDeployments,
+        Self::GetDeploymentReachability,
+        Self::GetCurrentDeployment,
+        Self::CreateWorkflowRule,
+        Self::DeleteWorkflowRule,
+        Self::TriggerWorkflowRule,
+        Self::UpdateWorkerBuildIdCompatibility,
+        Self::UpdateWorkerVersioningRules,
+        Self::SetCurrentDeployment,
         Self::RecordWorkerHeartbeat,
         Self::ShutdownWorker,
         Self::DescribeWorker,
         Self::ListWorkers,
+        Self::CountWorkers,
+        Self::FetchWorkerConfig,
+        Self::UpdateWorkerConfig,
+        Self::StartNexusOperationExecution,
+        Self::DescribeNexusOperationExecution,
+        Self::PollNexusOperationExecution,
+        Self::ListNexusOperationExecutions,
+        Self::CountNexusOperationExecutions,
+        Self::RequestCancelNexusOperationExecution,
+        Self::TerminateNexusOperationExecution,
+        Self::DeleteNexusOperationExecution,
         Self::PollNexusTaskQueue,
         Self::RespondNexusTaskCompleted,
         Self::RespondNexusTaskFailed,
@@ -199,6 +343,7 @@ impl Action {
         Self::QueryWorkflow,
         Self::UpdateWorkflowExecution,
         Self::PollWorkflowExecutionUpdate,
+        Self::PollWorkflowExecutionTimeSkipping,
         Self::UpdateWorkflowExecutionOptions,
         Self::DescribeNamespace,
         Self::ListNamespaces,
@@ -268,6 +413,7 @@ impl Action {
         match self {
             Action::GetWorkflowExecutionHistory => "get_workflow_execution_history",
             Action::StartWorkflowExecution => "start_workflow_execution",
+            Action::ExecuteMultiOperation => "execute_multi_operation",
             Action::SignalWorkflowExecution => "signal_workflow_execution",
             Action::PollWorkflowTaskQueue => "poll_workflow_task_queue",
             Action::RespondWorkflowTaskCompleted => "respond_workflow_task_completed",
@@ -286,15 +432,49 @@ impl Action {
             Action::RespondActivityTaskFailedById => "respond_activity_task_failed_by_id",
             Action::RespondActivityTaskCanceledById => "respond_activity_task_canceled_by_id",
             Action::UpdateActivityOptions => "update_activity_options",
+            Action::UpdateActivityExecutionOptions => "update_activity_execution_options",
             Action::PauseActivity => "pause_activity",
+            Action::PauseActivityExecution => "pause_activity_execution",
             Action::UnpauseActivity => "unpause_activity",
+            Action::UnpauseActivityExecution => "unpause_activity_execution",
             Action::ResetActivity => "reset_activity",
-            Action::WorkflowRulesRead => "workflow_rules_read",
-            Action::WorkflowRulesWrite => "workflow_rules_write",
+            Action::ResetActivityExecution => "reset_activity_execution",
+            Action::ListOpenWorkflowExecutions => "list_open_workflow_executions",
+            Action::ListClosedWorkflowExecutions => "list_closed_workflow_executions",
+            Action::ListArchivedWorkflowExecutions => "list_archived_workflow_executions",
+            Action::ScanWorkflowExecutions => "scan_workflow_executions",
+            Action::DescribeWorkflowRule => "describe_workflow_rule",
+            Action::ListWorkflowRules => "list_workflow_rules",
+            Action::GetWorkerBuildIdCompatibility => "get_worker_build_id_compatibility",
+            Action::GetWorkerVersioningRules => "get_worker_versioning_rules",
+            Action::GetWorkerTaskReachability => "get_worker_task_reachability",
+            Action::DescribeDeployment => "describe_deployment",
+            Action::ListDeployments => "list_deployments",
+            Action::GetDeploymentReachability => "get_deployment_reachability",
+            Action::GetCurrentDeployment => "get_current_deployment",
+            Action::CreateWorkflowRule => "create_workflow_rule",
+            Action::DeleteWorkflowRule => "delete_workflow_rule",
+            Action::TriggerWorkflowRule => "trigger_workflow_rule",
+            Action::UpdateWorkerBuildIdCompatibility => "update_worker_build_id_compatibility",
+            Action::UpdateWorkerVersioningRules => "update_worker_versioning_rules",
+            Action::SetCurrentDeployment => "set_current_deployment",
             Action::RecordWorkerHeartbeat => "record_worker_heartbeat",
             Action::ShutdownWorker => "shutdown_worker",
             Action::DescribeWorker => "describe_worker",
             Action::ListWorkers => "list_workers",
+            Action::CountWorkers => "count_workers",
+            Action::FetchWorkerConfig => "fetch_worker_config",
+            Action::UpdateWorkerConfig => "update_worker_config",
+            Action::StartNexusOperationExecution => "start_nexus_operation_execution",
+            Action::DescribeNexusOperationExecution => "describe_nexus_operation_execution",
+            Action::PollNexusOperationExecution => "poll_nexus_operation_execution",
+            Action::ListNexusOperationExecutions => "list_nexus_operation_executions",
+            Action::CountNexusOperationExecutions => "count_nexus_operation_executions",
+            Action::RequestCancelNexusOperationExecution => {
+                "request_cancel_nexus_operation_execution"
+            }
+            Action::TerminateNexusOperationExecution => "terminate_nexus_operation_execution",
+            Action::DeleteNexusOperationExecution => "delete_nexus_operation_execution",
             Action::PollNexusTaskQueue => "poll_nexus_task_queue",
             Action::RespondNexusTaskCompleted => "respond_nexus_task_completed",
             Action::RespondNexusTaskFailed => "respond_nexus_task_failed",
@@ -307,6 +487,7 @@ impl Action {
             Action::QueryWorkflow => "query_workflow",
             Action::UpdateWorkflowExecution => "update_workflow_execution",
             Action::PollWorkflowExecutionUpdate => "poll_workflow_execution_update",
+            Action::PollWorkflowExecutionTimeSkipping => "poll_workflow_execution_time_skipping",
             Action::UpdateWorkflowExecutionOptions => "update_workflow_execution_options",
             Action::DescribeNamespace => "describe_namespace",
             Action::ListNamespaces => "list_namespaces",
@@ -399,6 +580,7 @@ impl Action {
             }
             Action::GetWorkflowExecutionHistory => "GetWorkflowExecutionHistory",
             Action::StartWorkflowExecution => "StartWorkflowExecution",
+            Action::ExecuteMultiOperation => "ExecuteMultiOperation",
             Action::SignalWorkflowExecution => "SignalWorkflowExecution",
             Action::PollWorkflowTaskQueue => "PollWorkflowTaskQueue",
             Action::RespondWorkflowTaskCompleted => "RespondWorkflowTaskCompleted",
@@ -417,15 +599,47 @@ impl Action {
             Action::RespondActivityTaskFailedById => "RespondActivityTaskFailedById",
             Action::RespondActivityTaskCanceledById => "RespondActivityTaskCanceledById",
             Action::UpdateActivityOptions => "UpdateActivityOptions",
+            Action::UpdateActivityExecutionOptions => "UpdateActivityExecutionOptions",
             Action::PauseActivity => "PauseActivity",
+            Action::PauseActivityExecution => "PauseActivityExecution",
             Action::UnpauseActivity => "UnpauseActivity",
+            Action::UnpauseActivityExecution => "UnpauseActivityExecution",
             Action::ResetActivity => "ResetActivity",
-            Action::WorkflowRulesRead => "DescribeWorkflowRule",
-            Action::WorkflowRulesWrite => "CreateWorkflowRule",
+            Action::ResetActivityExecution => "ResetActivityExecution",
+            Action::ListOpenWorkflowExecutions => "ListOpenWorkflowExecutions",
+            Action::ListClosedWorkflowExecutions => "ListClosedWorkflowExecutions",
+            Action::ListArchivedWorkflowExecutions => "ListArchivedWorkflowExecutions",
+            Action::ScanWorkflowExecutions => "ScanWorkflowExecutions",
+            Action::DescribeWorkflowRule => "DescribeWorkflowRule",
+            Action::ListWorkflowRules => "ListWorkflowRules",
+            Action::GetWorkerBuildIdCompatibility => "GetWorkerBuildIdCompatibility",
+            Action::GetWorkerVersioningRules => "GetWorkerVersioningRules",
+            Action::GetWorkerTaskReachability => "GetWorkerTaskReachability",
+            Action::DescribeDeployment => "DescribeDeployment",
+            Action::ListDeployments => "ListDeployments",
+            Action::GetDeploymentReachability => "GetDeploymentReachability",
+            Action::GetCurrentDeployment => "GetCurrentDeployment",
+            Action::CreateWorkflowRule => "CreateWorkflowRule",
+            Action::DeleteWorkflowRule => "DeleteWorkflowRule",
+            Action::TriggerWorkflowRule => "TriggerWorkflowRule",
+            Action::UpdateWorkerBuildIdCompatibility => "UpdateWorkerBuildIdCompatibility",
+            Action::UpdateWorkerVersioningRules => "UpdateWorkerVersioningRules",
+            Action::SetCurrentDeployment => "SetCurrentDeployment",
             Action::RecordWorkerHeartbeat => "RecordWorkerHeartbeat",
             Action::ShutdownWorker => "ShutdownWorker",
             Action::DescribeWorker => "DescribeWorker",
             Action::ListWorkers => "ListWorkers",
+            Action::CountWorkers => "CountWorkers",
+            Action::FetchWorkerConfig => "FetchWorkerConfig",
+            Action::UpdateWorkerConfig => "UpdateWorkerConfig",
+            Action::StartNexusOperationExecution => "StartNexusOperationExecution",
+            Action::DescribeNexusOperationExecution => "DescribeNexusOperationExecution",
+            Action::PollNexusOperationExecution => "PollNexusOperationExecution",
+            Action::ListNexusOperationExecutions => "ListNexusOperationExecutions",
+            Action::CountNexusOperationExecutions => "CountNexusOperationExecutions",
+            Action::RequestCancelNexusOperationExecution => "RequestCancelNexusOperationExecution",
+            Action::TerminateNexusOperationExecution => "TerminateNexusOperationExecution",
+            Action::DeleteNexusOperationExecution => "DeleteNexusOperationExecution",
             Action::PollNexusTaskQueue => "PollNexusTaskQueue",
             Action::RespondNexusTaskCompleted => "RespondNexusTaskCompleted",
             Action::RespondNexusTaskFailed => "RespondNexusTaskFailed",
@@ -438,6 +652,7 @@ impl Action {
             Action::QueryWorkflow => "QueryWorkflow",
             Action::UpdateWorkflowExecution => "UpdateWorkflowExecution",
             Action::PollWorkflowExecutionUpdate => "PollWorkflowExecutionUpdate",
+            Action::PollWorkflowExecutionTimeSkipping => "PollWorkflowExecutionTimeSkipping",
             Action::UpdateWorkflowExecutionOptions => "UpdateWorkflowExecutionOptions",
             Action::DescribeNamespace => "DescribeNamespace",
             Action::ListNamespaces => "ListNamespaces",
@@ -557,6 +772,9 @@ impl Action {
                 "StartWorkflowExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/StartWorkflowExecution"
                 }
+                "ExecuteMultiOperation" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ExecuteMultiOperation"
+                }
                 "SignalWorkflowExecution" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/SignalWorkflowExecution"
                 }
@@ -616,6 +834,69 @@ impl Action {
                     "/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivity"
                 }
                 "ResetActivity" => "/temporal.api.workflowservice.v1.WorkflowService/ResetActivity",
+                "PauseActivityExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/PauseActivityExecution"
+                }
+                "UnpauseActivityExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UnpauseActivityExecution"
+                }
+                "ResetActivityExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ResetActivityExecution"
+                }
+                "UpdateActivityExecutionOptions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateActivityExecutionOptions"
+                }
+                "ListOpenWorkflowExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListOpenWorkflowExecutions"
+                }
+                "ListClosedWorkflowExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListClosedWorkflowExecutions"
+                }
+                "ListArchivedWorkflowExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListArchivedWorkflowExecutions"
+                }
+                "ScanWorkflowExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ScanWorkflowExecutions"
+                }
+                "ListWorkflowRules" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListWorkflowRules"
+                }
+                "GetWorkerBuildIdCompatibility" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/GetWorkerBuildIdCompatibility"
+                }
+                "GetWorkerVersioningRules" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/GetWorkerVersioningRules"
+                }
+                "GetWorkerTaskReachability" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/GetWorkerTaskReachability"
+                }
+                "DescribeDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeDeployment"
+                }
+                "ListDeployments" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListDeployments"
+                }
+                "GetDeploymentReachability" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/GetDeploymentReachability"
+                }
+                "GetCurrentDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/GetCurrentDeployment"
+                }
+                "DeleteWorkflowRule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteWorkflowRule"
+                }
+                "TriggerWorkflowRule" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/TriggerWorkflowRule"
+                }
+                "UpdateWorkerBuildIdCompatibility" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerBuildIdCompatibility"
+                }
+                "UpdateWorkerVersioningRules" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerVersioningRules"
+                }
+                "SetCurrentDeployment" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/SetCurrentDeployment"
+                }
                 "DescribeWorkflowRule" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorkflowRule"
                 }
@@ -632,6 +913,37 @@ impl Action {
                     "/temporal.api.workflowservice.v1.WorkflowService/DescribeWorker"
                 }
                 "ListWorkers" => "/temporal.api.workflowservice.v1.WorkflowService/ListWorkers",
+                "CountWorkers" => "/temporal.api.workflowservice.v1.WorkflowService/CountWorkers",
+                "FetchWorkerConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/FetchWorkerConfig"
+                }
+                "UpdateWorkerConfig" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkerConfig"
+                }
+                "StartNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/StartNexusOperationExecution"
+                }
+                "DescribeNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DescribeNexusOperationExecution"
+                }
+                "PollNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/PollNexusOperationExecution"
+                }
+                "ListNexusOperationExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/ListNexusOperationExecutions"
+                }
+                "CountNexusOperationExecutions" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/CountNexusOperationExecutions"
+                }
+                "RequestCancelNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/RequestCancelNexusOperationExecution"
+                }
+                "TerminateNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/TerminateNexusOperationExecution"
+                }
+                "DeleteNexusOperationExecution" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/DeleteNexusOperationExecution"
+                }
                 "PollNexusTaskQueue" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/PollNexusTaskQueue"
                 }
@@ -665,6 +977,9 @@ impl Action {
                 }
                 "PollWorkflowExecutionUpdate" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionUpdate"
+                }
+                "PollWorkflowExecutionTimeSkipping" => {
+                    "/temporal.api.workflowservice.v1.WorkflowService/PollWorkflowExecutionTimeSkipping"
                 }
                 "UpdateWorkflowExecutionOptions" => {
                     "/temporal.api.workflowservice.v1.WorkflowService/UpdateWorkflowExecutionOptions"
@@ -809,10 +1124,9 @@ impl Action {
         }
     }
 
-    /// The namespace states that accept this call. A call that starts new work
-    /// needs a registered namespace; every other call that reaches the state
-    /// check also accepts a deprecated one, `UpdateNamespace` included
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
+    /// Only the two explicit start methods require a registered namespace.
+    /// `ExecuteMultiOperation` accepts a deprecated one even when it starts a run
+    /// (`common/rpc/interceptor/namespace_validator.go:42-55,366-385 @ v1.32.0`).
     /// The Nexus HTTP dispatch checks the state itself, after it authorizes.
     #[must_use]
     pub const fn allowed_namespace_states(self) -> &'static [NamespaceState] {
@@ -824,7 +1138,8 @@ impl Action {
         }
     }
 
-    /// Authorization metadata verified against `common/api/metadata.go @ v1.31.0`.
+    /// Permission follows the public method even when it delegates to a
+    /// shared handler or a disabled feature (common/api/metadata.go:92-206 @ v1.32.0).
     pub const fn classification(self) -> CallClassification {
         let (scope, access) = match self {
             Action::HealthRead
@@ -850,15 +1165,34 @@ impl Action {
             | Action::CountActivityExecutions
             | Action::QueryWorkflow
             | Action::PollWorkflowExecutionUpdate
+            | Action::PollWorkflowExecutionTimeSkipping
             | Action::DescribeNamespace
             | Action::DescribeTaskQueue
             | Action::ListTaskQueuePartitions
             | Action::DescribeBatchOperation
             | Action::ListBatchOperations
-            | Action::WorkflowRulesRead
+            | Action::ListOpenWorkflowExecutions
+            | Action::ListClosedWorkflowExecutions
+            | Action::ListArchivedWorkflowExecutions
+            | Action::ScanWorkflowExecutions
+            | Action::DescribeWorkflowRule
+            | Action::ListWorkflowRules
+            | Action::GetWorkerBuildIdCompatibility
+            | Action::GetWorkerVersioningRules
+            | Action::GetWorkerTaskReachability
+            | Action::DescribeDeployment
+            | Action::ListDeployments
+            | Action::GetDeploymentReachability
+            | Action::GetCurrentDeployment
             | Action::ListSearchAttributes
             | Action::DescribeWorker
             | Action::ListWorkers
+            | Action::CountWorkers
+            | Action::FetchWorkerConfig
+            | Action::DescribeNexusOperationExecution
+            | Action::PollNexusOperationExecution
+            | Action::ListNexusOperationExecutions
+            | Action::CountNexusOperationExecutions
             | Action::DescribeActivityExecution
             | Action::PollActivityExecution
             | Action::DescribeSchedule
@@ -876,6 +1210,7 @@ impl Action {
             | Action::RemoveSearchAttributes
             | Action::DeleteNamespace => (Scope::Namespace, Access::Admin),
             Action::StartWorkflowExecution
+            | Action::ExecuteMultiOperation
             | Action::SignalWorkflowExecution
             | Action::PollWorkflowTaskQueue
             | Action::RespondWorkflowTaskCompleted
@@ -889,12 +1224,26 @@ impl Action {
             | Action::RespondActivityTaskFailedById
             | Action::RespondActivityTaskCanceledById
             | Action::UpdateActivityOptions
+            | Action::UpdateActivityExecutionOptions
             | Action::PauseActivity
+            | Action::PauseActivityExecution
             | Action::UnpauseActivity
+            | Action::UnpauseActivityExecution
             | Action::ResetActivity
-            | Action::WorkflowRulesWrite
+            | Action::ResetActivityExecution
+            | Action::CreateWorkflowRule
+            | Action::DeleteWorkflowRule
+            | Action::TriggerWorkflowRule
+            | Action::UpdateWorkerBuildIdCompatibility
+            | Action::UpdateWorkerVersioningRules
+            | Action::SetCurrentDeployment
             | Action::RecordWorkerHeartbeat
             | Action::ShutdownWorker
+            | Action::UpdateWorkerConfig
+            | Action::StartNexusOperationExecution
+            | Action::RequestCancelNexusOperationExecution
+            | Action::TerminateNexusOperationExecution
+            | Action::DeleteNexusOperationExecution
             | Action::PollNexusTaskQueue
             | Action::RespondNexusTaskCompleted
             | Action::RespondNexusTaskFailed
@@ -936,7 +1285,7 @@ impl Action {
 
     /// Fixed scoped-Worker operation for this API, when one exists.
     ///
-    /// Activity By-ID aliases are deliberately absent: v1.31.0 exposes them
+    /// Activity By-ID aliases are deliberately absent: v1.32.0 exposes them
     /// as separate public methods, but they carry no server-authored task
     /// token and therefore cannot satisfy exact task-origin authorization.
     pub const fn worker_operation(self) -> Option<WorkerOperation> {
@@ -966,6 +1315,7 @@ impl Action {
             Self::DescribeNamespace => Some(WorkerOperation::DescribeNamespace),
             Self::GetWorkflowExecutionHistory
             | Self::StartWorkflowExecution
+            | Self::ExecuteMultiOperation
             | Self::SignalWorkflowExecution
             | Self::DescribeWorkflowExecution
             | Self::ListWorkflowExecutions
@@ -979,10 +1329,42 @@ impl Action {
             | Self::PauseActivity
             | Self::UnpauseActivity
             | Self::ResetActivity
-            | Self::WorkflowRulesRead
-            | Self::WorkflowRulesWrite
+            | Self::UpdateActivityExecutionOptions
+            | Self::ResetActivityExecution
+            | Self::UnpauseActivityExecution
+            | Self::PauseActivityExecution
+            | Self::ListOpenWorkflowExecutions
+            | Self::ListClosedWorkflowExecutions
+            | Self::ListArchivedWorkflowExecutions
+            | Self::ScanWorkflowExecutions
+            | Self::DescribeWorkflowRule
+            | Self::ListWorkflowRules
+            | Self::GetWorkerBuildIdCompatibility
+            | Self::GetWorkerVersioningRules
+            | Self::GetWorkerTaskReachability
+            | Self::DescribeDeployment
+            | Self::ListDeployments
+            | Self::GetDeploymentReachability
+            | Self::GetCurrentDeployment
+            | Self::CreateWorkflowRule
+            | Self::DeleteWorkflowRule
+            | Self::TriggerWorkflowRule
+            | Self::UpdateWorkerBuildIdCompatibility
+            | Self::UpdateWorkerVersioningRules
+            | Self::SetCurrentDeployment
             | Self::DescribeWorker
             | Self::ListWorkers
+            | Self::CountWorkers
+            | Self::FetchWorkerConfig
+            | Self::UpdateWorkerConfig
+            | Self::StartNexusOperationExecution
+            | Self::DescribeNexusOperationExecution
+            | Self::PollNexusOperationExecution
+            | Self::ListNexusOperationExecutions
+            | Self::CountNexusOperationExecutions
+            | Self::RequestCancelNexusOperationExecution
+            | Self::TerminateNexusOperationExecution
+            | Self::DeleteNexusOperationExecution
             | Self::RecordActivityTaskHeartbeatById
             | Self::TerminateWorkflowExecution
             | Self::RequestCancelWorkflowExecution
@@ -991,6 +1373,7 @@ impl Action {
             | Self::QueryWorkflow
             | Self::UpdateWorkflowExecution
             | Self::PollWorkflowExecutionUpdate
+            | Self::PollWorkflowExecutionTimeSkipping
             | Self::UpdateWorkflowExecutionOptions
             | Self::ListNamespaces
             | Self::RegisterNamespace
@@ -1055,9 +1438,30 @@ impl Action {
     }
 }
 
+/// The limit applies to the request field even when the caller needs a
+/// cluster role and the authorization target has no namespace
+/// (common/rpc/interceptor/namespace_validator.go:37,111-137 @ v1.32.0).
+pub(crate) fn check_namespace_name_length(name: &str) -> EdgeResult<()> {
+    if name.len() > crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH {
+        return Err(EdgeError::BadRequest(
+            "Namespace length exceeds limit.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// No registered name can contain NUL. Keep such lookups out of DSQL
+/// even for requests that bypass the namespace state check.
+pub(crate) fn check_namespace_lookup(name: &str) -> EdgeResult<()> {
+    if name.contains('\0') {
+        return Err(EdgeError::NamespaceNotFound(name.to_owned()));
+    }
+    Ok(())
+}
+
 /// Refuse a namespace whose state is not one of `allowed`, with the state and
-/// the allowed states (`common/rpc/interceptor/namespace_validator.go:359-379
-/// @ v1.31.0`).
+/// the allowed states (`common/rpc/interceptor/namespace_validator.go:366-386
+/// @ v1.32.0`).
 pub(crate) fn check_namespace_state(
     namespace: &ResolvedNamespace,
     allowed: &'static [NamespaceState],
@@ -1099,6 +1503,13 @@ pub trait Authenticator: Send + Sync + 'static {
         namespace_name: Option<&str>,
     ) -> EdgeResult<Option<AuthPrincipal>>;
 
+    /// Whether the method and namespace decision covers all Worker resources.
+    /// Custom authenticators may enforce a queue policy even with no claims,
+    /// so they keep the resource check unless they explicitly opt out.
+    fn worker_preflight_is_final(&self, _claims: Option<&Claims>) -> bool {
+        false
+    }
+
     /// Decide a fully classified scoped-Worker intent without re-authenticating.
     ///
     /// Custom authenticators that predate scoped Workers retain their ordinary
@@ -1124,6 +1535,10 @@ pub struct AllowAllAuthenticator;
 
 #[async_trait]
 impl Authenticator for AllowAllAuthenticator {
+    fn worker_preflight_is_final(&self, _claims: Option<&Claims>) -> bool {
+        true
+    }
+
     async fn authenticate(&self, _headers: &HeaderMap) -> EdgeResult<Option<Claims>> {
         Ok(None)
     }
@@ -1230,6 +1645,11 @@ fn token_namespace_enforcement_enabled() -> bool {
 
 #[async_trait]
 impl Authenticator for PolicyAuthenticator {
+    fn worker_preflight_is_final(&self, claims: Option<&Claims>) -> bool {
+        claims.is_none_or(|claims| claims.worker_scope.is_none())
+            && self.authorizer.worker_preflight_is_final()
+    }
+
     async fn authenticate(&self, headers: &HeaderMap) -> EdgeResult<Option<Claims>> {
         let token = headers
             .get("authorization")
@@ -1249,8 +1669,8 @@ impl Authenticator for PolicyAuthenticator {
             .await
             .map(Some)
             .map_err(|error| {
-                // v1.31.0 never exposes claim-mapper diagnostics to callers;
-                // they are retained only in server logs (`interceptor.go @ v1.31.0`).
+                // v1.32.0 never exposes claim-mapper diagnostics to callers;
+                // they are retained only in server logs (`interceptor.go @ v1.32.0`).
                 tracing::warn!(%error, "request authentication failed");
                 Self::denied(None)
             })
@@ -1312,8 +1732,8 @@ pub struct EdgeContext {
 
 impl EdgeContext {
     /// Immutable identity from namespace-scoped admission; translation must not
-    /// derive identity from a name (`service/frontend/workflow_handler.go:546,
-    /// 715,915 @ v1.31.0`). Missing admission returns an internal error so that a
+    /// derive identity from a name (`service/frontend/workflow_handler.go:556,
+    /// 765,969 @ v1.32.0`). Missing admission returns an internal error so that a
     /// handler wiring defect fails only this request, even with abort-on-panic.
     pub fn namespace_id(&self) -> EdgeResult<NamespaceId> {
         self.namespace
@@ -1328,7 +1748,7 @@ impl EdgeContext {
     /// This conversion is the sole attribution source. Request metadata and
     /// client-authored identity fields are intentionally ignored, preserving
     /// Temporal's strip-then-propagate spoofing invariant without introducing
-    /// an internode metadata hop (`interceptor.go:153-155 @ v1.31.0`).
+    /// an internode metadata hop (`interceptor.go:156-158 @ v1.32.0`).
     pub fn event_principal(&self) -> Option<EventPrincipal> {
         self.auth_principal
             .as_ref()
@@ -1349,7 +1769,7 @@ fn principal_propagation_enabled(configured: bool) -> bool {
 #[inline]
 fn principal_propagation_enabled(configured: bool) -> bool {
     // The harness registry is process-global, so Tokeira deliberately
-    // collapses v1.31.0's namespace-scoped gate to one live value.
+    // collapses v1.32.0's namespace-scoped gate to one live value.
     crate::conformance::overrides::reads()
         .get_bool("frontend.enablePrincipalPropagation")
         .unwrap_or(configured)
@@ -1371,8 +1791,8 @@ pub(crate) fn cross_namespace_commands_enabled() -> bool {
 
 #[derive(Clone)]
 pub struct EdgeInterceptors {
-    #[cfg(feature = "test-support")]
-    task_owner: Option<tokeira_runtime::RuntimeShutdownHandle>,
+    /// Owns the work that goes on after its call was answered.
+    task_owner: RuntimeShutdownHandle,
     identities: Arc<dyn tokeira_types::IdentitySource>,
     request_ids: Arc<dyn RequestIdGenerator>,
     authenticator: Arc<dyn Authenticator>,
@@ -1391,25 +1811,34 @@ impl std::fmt::Debug for EdgeInterceptors {
 }
 
 impl EdgeInterceptors {
-    /// Keep deferred request work inside the fixture's cancellation/join boundary.
-    /// Production construction leaves its existing detached lifetime unchanged.
-    #[cfg(feature = "test-support")]
-    pub fn with_task_owner(mut self, owner: tokeira_runtime::RuntimeShutdownHandle) -> Self {
-        self.task_owner = Some(owner);
+    /// Let the work that calls leave behind end with the stack that `owner`
+    /// ends, and be joined with its other tasks. Without this, it runs for as
+    /// long as it likes.
+    pub fn with_task_owner(mut self, owner: RuntimeShutdownHandle) -> Self {
+        self.task_owner = owner;
         self
     }
 
-    /// Keep deferred handler work in the fixture boundary, when one is installed.
+    /// Run work that goes on after its call was answered.
+    ///
+    /// The end of the stack waits for it, so it has to end by itself once
+    /// [`Self::stopping`] says so. It isn't cut off, since it may have a write
+    /// under way: an engine inside another program ends its tasks before it
+    /// gives its claim up, and a write that nobody waits for could then commit
+    /// under the next owner.
     pub(crate) fn spawn_request<F>(&self, future: F) -> tokio::task::JoinHandle<F::Output>
     where
         F: std::future::Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        #[cfg(feature = "test-support")]
-        if let Some(owner) = &self.task_owner {
-            return owner.spawn(future);
-        }
-        tokio::spawn(future)
+        self.task_owner.spawn(future)
+    }
+
+    /// Cancelled when the stack ends. Work of [`Self::spawn_request`] then
+    /// drops its waits and reads, and begins nothing more. The process can stay
+    /// alive without the store, or serve it with another stack.
+    pub(crate) fn stopping(&self) -> CancellationToken {
+        self.task_owner.cancellation_token()
     }
 
     /// Select only metadata required by the configured authenticator.
@@ -1424,8 +1853,7 @@ impl EdgeInterceptors {
     ) -> Self {
         Self {
             identities: Arc::new(tokeira_types::RandomIdentities),
-            #[cfg(feature = "test-support")]
-            task_owner: None,
+            task_owner: RuntimeShutdownHandle::new(),
             request_ids,
             authenticator,
             namespaces,
@@ -1437,8 +1865,7 @@ impl EdgeInterceptors {
     pub fn permissive(namespaces: Arc<dyn NamespaceCache>) -> Self {
         Self {
             identities: Arc::new(tokeira_types::RandomIdentities),
-            #[cfg(feature = "test-support")]
-            task_owner: None,
+            task_owner: RuntimeShutdownHandle::new(),
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator: Arc::new(AllowAllAuthenticator),
             namespaces,
@@ -1455,8 +1882,7 @@ impl EdgeInterceptors {
     ) -> Self {
         Self {
             identities: Arc::new(tokeira_types::RandomIdentities),
-            #[cfg(feature = "test-support")]
-            task_owner: None,
+            task_owner: RuntimeShutdownHandle::new(),
             request_ids: Arc::new(UuidRequestIdGenerator),
             authenticator,
             namespaces,
@@ -1494,14 +1920,8 @@ impl EdgeInterceptors {
         &self.clock
     }
 
-    /// Perform the standard edge pipeline:
-    ///
-    /// 1. assign or recover request id,
-    /// 2. authenticate the caller,
-    /// 3. authorize against the request's namespace name,
-    /// 4. resolve existing namespace metadata when applicable.
-    ///
-    /// Doing this consistently up front keeps individual service handlers small.
+    /// Reject overlong namespace names before authenticating the caller.
+    /// Only an authorized caller can observe namespace lookup or state errors.
     pub async fn begin(
         &self,
         headers: &HeaderMap,
@@ -1516,15 +1936,14 @@ impl EdgeInterceptors {
             is_long_poll,
             None,
             action.allowed_namespace_states(),
+            || Ok(((), None)),
         )
         .await
+        .map(|(context, ())| context)
     }
 
-    /// [`Self::begin`] for a call that is authorized as `action` but whose own
-    /// API accepts `allowed` namespace states. `ExecuteMultiOperation` is
-    /// authorized as its start leg, yet v1.31.0 names only the two start calls
-    /// as registered-only, so the composition accepts a deprecated namespace
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+    /// Like [`Self::begin`] with an explicit set of allowed namespace states.
+    /// Prefer the method's own states when admitting a public RPC.
     pub async fn begin_accepting_states(
         &self,
         headers: &HeaderMap,
@@ -1532,8 +1951,17 @@ impl EdgeInterceptors {
         action: Action,
         allowed: &'static [NamespaceState],
     ) -> EdgeResult<EdgeContext> {
-        self.begin_with_worker_target(headers, namespace_name, action, false, None, allowed)
-            .await
+        self.begin_with_worker_target(
+            headers,
+            namespace_name,
+            action,
+            false,
+            None,
+            allowed,
+            || Ok(((), None)),
+        )
+        .await
+        .map(|(context, ())| context)
     }
 
     /// Authenticate and perform the namespace/API preflight for a Worker RPC.
@@ -1549,6 +1977,54 @@ impl EdgeInterceptors {
         action: Action,
         is_long_poll: bool,
     ) -> EdgeResult<EdgeContext> {
+        self.worker_preflight(headers, namespace_name, action, is_long_poll, || {
+            Ok(((), None))
+        })
+        .await
+        .map(|(context, ())| context)
+    }
+
+    /// A supplied name is the authorization target even when its token is
+    /// unreadable. Only an omitted name needs the token to find that target
+    /// (service/frontend/fx.go:294-305 and
+    /// common/rpc/interceptor/namespace_validator.go:111-155,233-257 @ v1.32.0).
+    pub(crate) async fn begin_worker_reply<T>(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        action: Action,
+        decode: impl FnOnce() -> EdgeResult<T>,
+        token_namespace_id: impl FnOnce(&T) -> EdgeResult<Option<NamespaceId>>,
+    ) -> EdgeResult<(EdgeContext, String, T)> {
+        if namespace.is_empty() {
+            let token = decode()?;
+            let id = token_namespace_id(&token)?;
+            let (context, name) = self
+                .begin_worker_with_task_token_backfill(headers, id, action)
+                .await?;
+            // Resolution by name must still identify the record used for backfill.
+            validate_task_token_namespace(&context, id)?;
+            Ok((context, name, token))
+        } else {
+            let (context, token) = self
+                .worker_preflight(headers, Some(namespace), action, false, || {
+                    let token = decode()?;
+                    let id = token_namespace_id(&token)?;
+                    Ok((token, id))
+                })
+                .await?;
+            Ok((context, namespace.to_owned(), token))
+        }
+    }
+
+    async fn worker_preflight<T>(
+        &self,
+        headers: &HeaderMap,
+        namespace_name: Option<&str>,
+        action: Action,
+        is_long_poll: bool,
+        decode: impl FnOnce() -> EdgeResult<(T, Option<NamespaceId>)>,
+    ) -> EdgeResult<(EdgeContext, T)> {
         let operation = action.worker_operation().ok_or_else(|| {
             EdgeError::Internal("non-Worker API requested Worker preflight".to_owned())
         })?;
@@ -1562,11 +2038,12 @@ impl EdgeInterceptors {
                 target: WorkerTarget::Preflight,
             }),
             action.allowed_namespace_states(),
+            decode,
         )
         .await
     }
 
-    async fn begin_with_worker_target(
+    async fn begin_with_worker_target<T>(
         &self,
         headers: &HeaderMap,
         namespace_name: Option<&str>,
@@ -1574,8 +2051,16 @@ impl EdgeInterceptors {
         is_long_poll: bool,
         worker: Option<WorkerCallTarget<'_>>,
         allowed_states: &'static [NamespaceState],
-    ) -> EdgeResult<EdgeContext> {
+        decode: impl FnOnce() -> EdgeResult<(T, Option<NamespaceId>)>,
+    ) -> EdgeResult<(EdgeContext, T)> {
         let request_id = extract_or_generate(headers, self.request_ids.as_ref());
+        // Even a caller with invalid credentials gets the length error.
+        // Keep it out of authorization latency as well
+        // (service/frontend/fx.go:294-297 @ v1.32.0).
+        if let Some(name) = namespace_name {
+            check_namespace_name_length(name)?;
+        }
+
         let started = Instant::now();
         let claims = match self.authenticator.authenticate(headers).await {
             Ok(claims) => claims,
@@ -1586,8 +2071,9 @@ impl EdgeInterceptors {
             }
         };
 
-        // Authorization deliberately precedes existence resolution so an
-        // unprivileged caller cannot probe namespace names (`interceptor.go @ v1.31.0`).
+        // Keep lookup behind authorization so denied callers cannot probe
+        // namespace existence (`service/frontend/fx.go:297-305` and
+        // `common/authorization/interceptor.go:160-184,322-329 @ v1.32.0`).
         let authorization = match worker {
             Some(worker) => {
                 self.authenticator
@@ -1619,56 +2105,74 @@ impl EdgeInterceptors {
         .filter(|_| principal_propagation_enabled(self.principal_attribution));
         record_authorization_duration(action.api_name(), "allowed", started.elapsed());
 
-        // Every call that names a namespace refuses a name over the ID length
-        // limit before the name is looked up
-        // (`common/rpc/interceptor/namespace_validator.go:110-129`;
-        // `service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0`).
-        // Tokeira authorizes first, so a denied caller learns nothing here.
-        if namespace_name
-            .is_some_and(|name| name.len() > crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH)
+        // Redirection resolves the name before state validation. Only local
+        // namespace management calls reach the validator with an empty name
+        // (common/rpc/interceptor/redirection.go:34-46,259-275,
+        // common/namespace/nsregistry/registry.go:327-330 and
+        // common/rpc/interceptor/namespace_validator.go:266-299,315-320 @ v1.32.0).
+        if namespace_name == Some("")
+            || (action == Action::RegisterNamespace && namespace_name.is_none())
         {
-            return Err(EdgeError::BadRequest(
-                "Namespace length exceeds limit.".to_owned(),
-            ));
-        }
-        // A registration must name the namespace it creates; there is no
-        // record to look up, so this stands where the state check would
-        // (`common/rpc/interceptor/namespace_validator.go:34, 273-279 @ v1.31.0`).
-        if action == Action::RegisterNamespace && namespace_name.is_none_or(str::is_empty) {
-            return Err(EdgeError::BadRequest(
-                "Namespace not set on request.".to_owned(),
-            ));
+            let message = match action {
+                Action::DescribeNamespace
+                | Action::RegisterNamespace
+                | Action::UpdateNamespace
+                | Action::DeprecateNamespace
+                | Action::DeleteNamespace => "Namespace not set on request.",
+                _ => "Namespace is empty.",
+            };
+            return Err(EdgeError::BadRequest(message.into()));
         }
 
-        // Register and Describe authorize the requested name but stay outside
-        // the state check: creation has no record yet, and Describe reads
-        // persistence itself so that it can observe a deleted namespace.
-        // DeleteNamespace accepts every state and resolves by name or ID itself
-        // (`common/rpc/interceptor/namespace_validator.go:41-46, 252-283 @ v1.31.0`).
-        let namespace = match namespace_name.filter(|_| {
-            !matches!(
-                action,
-                Action::RegisterNamespace | Action::DescribeNamespace | Action::DeleteNamespace
-            )
-        }) {
-            Some(name) => {
-                let Some(ns) = self.namespaces.get(name).await.map_err(EdgeError::from)? else {
-                    return Err(EdgeError::NamespaceNotFound(name.to_string()));
-                };
-                check_namespace_state(&ns, allowed_states)?;
-                Some(ns)
+        // Registration creates the name. Describe and Delete load persistence
+        // directly to include tombstones and to handle ID selectors.
+        let namespace = match namespace_name {
+            Some(name) if action != Action::RegisterNamespace => {
+                check_namespace_lookup(name)?;
+                if matches!(action, Action::DescribeNamespace | Action::DeleteNamespace) {
+                    None
+                } else {
+                    Some(
+                        self.namespaces
+                            .get(name)
+                            .await
+                            .map_err(EdgeError::from)?
+                            .ok_or_else(|| EdgeError::NamespaceNotFound(name.to_string()))?,
+                    )
+                }
             }
-            None => None,
+            _ => None,
         };
-
-        Ok(EdgeContext {
+        // A missing name wins over unreadable bytes, but a token error
+        // wins over an invalid state (service/frontend/fx.go:297-305 and
+        // common/rpc/interceptor/namespace_validator.go:208-217,233-257 @ v1.32.0).
+        let context = EdgeContext {
             request_id,
             claims,
             auth_principal,
             namespace,
             received_at: self.clock.now(),
             is_long_poll,
-        })
+        };
+        let (token, token_id) = decode()?;
+        if let Some(ns) = &context.namespace {
+            // A matching ID is already resolved. A different ID must
+            // exist before it can be a mismatch, even when enforcement
+            // is disabled (common/rpc/interceptor/namespace_validator.go:233-249,349-364 @ v1.32.0).
+            if let Some(id) = token_id
+                && id != ns.namespace_id
+            {
+                let id = id.0.to_string();
+                self.namespaces
+                    .get_by_id(&id)
+                    .await?
+                    .ok_or(EdgeError::NamespaceNotFound(id))?;
+                validate_task_token_namespace(&context, token_id)?;
+            }
+            check_namespace_state(ns, allowed_states)?;
+        }
+        client_version::check_headers(headers, action)?;
+        Ok((context, token))
     }
 
     /// Complete authorization against a normalized Worker resource.
@@ -1748,6 +2252,12 @@ impl EdgeInterceptors {
         namespace_name: Option<&str>,
         target: WorkerTarget<'_>,
     ) -> EdgeResult<()> {
+        if self
+            .authenticator
+            .worker_preflight_is_final(context.claims.as_ref())
+        {
+            return Ok(());
+        }
         let worker = WorkerCallTarget { operation, target };
         let started = Instant::now();
         match self
@@ -1774,102 +2284,53 @@ impl EdgeInterceptors {
         }
     }
 
-    /// Admit a `DescribeNamespace` request addressed by stable ID.
-    ///
-    /// A by-ID request names no namespace. v1.31.0 takes the authorization
-    /// target namespace from the request's `namespace` field alone and its
-    /// namespace validator deliberately leaves `DescribeNamespace` unresolved
-    /// (`common/authorization/interceptor.go:161`,
-    /// `common/rpc/interceptor/namespace_validator.go:260-266 @ v1.31.0`), so
-    /// a scoped credential has nothing to match. It is therefore decided here,
-    /// before the ID is resolved, and its denial cannot disclose whether the ID
-    /// exists. Ordinary identities keep the resolve-then-authorize ordering
-    /// shared with task-token back-fill, because their role decision is
-    /// name-scoped. Credentials are verified exactly once on either path.
+    /// Authorize the empty request name before loading even a tombstone.
+    /// A role for one namespace cannot grant access by ID, and a denial
+    /// must reveal nothing about the ID (common/authorization/interceptor.go:160-171
+    /// and common/authorization/default_authorizer.go:45-64 @ v1.32.0).
     pub async fn begin_describe_namespace_by_id(
         &self,
         headers: &HeaderMap,
         namespace_id: &str,
     ) -> EdgeResult<(EdgeContext, ResolvedNamespace)> {
-        let action = Action::DescribeNamespace;
-        let request_id = extract_or_generate(headers, self.request_ids.as_ref());
-        let started = Instant::now();
-        let claims = match self.authenticator.authenticate(headers).await {
-            Ok(claims) => claims,
-            Err(error) => {
-                record_authorization_error(action.api_name(), "authenticate");
-                record_authorization_duration(action.api_name(), "error", started.elapsed());
-                return Err(error);
-            }
-        };
-        if claims
-            .as_ref()
-            .is_some_and(|claims| claims.worker_scope.is_some())
-        {
-            let worker = WorkerCallTarget {
-                operation: WorkerOperation::DescribeNamespace,
-                target: WorkerTarget::Preflight,
-            };
-            // With no request namespace the scope engine denies by
-            // construction. Routing that through the authorizer keeps the
-            // public denial, metrics, and log event identical to every other
-            // scoped rejection instead of hand-building a second denial path.
-            if let Err(error) = self
-                .authenticator
-                .authorize_worker(claims.as_ref(), action, None, worker)
+        self.describe_namespace_by_id_in_view(headers, namespace_id, false)
+            .await
+    }
+
+    /// The same admission for either store: a denied caller learns nothing
+    /// from the choice, because neither store is read before the decision.
+    pub(crate) async fn describe_namespace_by_id_in_view(
+        &self,
+        headers: &HeaderMap,
+        namespace_id: &str,
+        weak: bool,
+    ) -> EdgeResult<(EdgeContext, ResolvedNamespace)> {
+        let context = self
+            .begin_worker_preflight(headers, None, Action::DescribeNamespace, false)
+            .await?;
+        let namespace = if weak {
+            self.namespaces
+                .cached_by_id(namespace_id)
                 .await
-            {
-                let reason = scoped_worker_deny_reason(claims.as_ref(), None, Some(worker))
-                    .unwrap_or(WorkerScopeDenyReason::Namespace);
-                record_scoped_worker_authorization_denied(action.api_name(), reason.metric_label());
-                log_scoped_worker_authorization_denied(claims.as_ref(), action, reason);
-                record_authorization_duration(action.api_name(), "denied", started.elapsed());
-                return Err(error);
-            }
+                .map_err(EdgeError::from)?
+        } else {
+            self.namespaces
+                .load_by_id(namespace_id)
+                .await
+                .map_err(EdgeError::from)?
         }
-        let namespace = self
-            .namespaces
-            .load_by_id(namespace_id)
-            .await
-            .map_err(EdgeError::from)?
-            .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?;
-        let auth_principal = match self
-            .authenticator
-            .authorize(claims.as_ref(), action, Some(&namespace.name))
-            .await
-        {
-            Ok(principal) => principal,
-            Err(error) => {
-                record_authorization_duration(action.api_name(), "denied", started.elapsed());
-                return Err(error);
-            }
-        }
-        .filter(|_| principal_propagation_enabled(self.principal_attribution));
-        record_authorization_duration(action.api_name(), "allowed", started.elapsed());
-        Ok((
-            EdgeContext {
-                request_id,
-                claims,
-                auth_principal,
-                // Describe observes tombstones through its own lookup, so the
-                // context carries no active-namespace resolution, exactly as
-                // on the by-name path.
-                namespace: None,
-                received_at: self.clock.now(),
-                is_long_poll: false,
-            },
-            namespace,
-        ))
+        .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?;
+        Ok((context, namespace))
     }
 
     /// Back-fill an omitted request namespace from a decoded task token, then
     /// run normal authentication and authorization against the current name.
     ///
     /// Callers must decode the token before invoking this method. That preserves
-    /// v1.31.0's empty-namespace precedence: malformed tokens fail before auth,
+    /// v1.32.0's empty-namespace precedence: malformed tokens fail before auth,
     /// while a stable ID resolves ahead of the authorization interceptor
-    /// (`namespace_validator.go:104-148`, `service/frontend/fx.go:256-290 @
-    /// v1.31.0`).
+    /// (`namespace_validator.go:111-155`, `service/frontend/fx.go:285-320 @
+    /// v1.32.0`).
     pub async fn begin_with_task_token_backfill(
         &self,
         headers: &HeaderMap,
@@ -1932,7 +2393,7 @@ impl EdgeInterceptors {
     ///
     /// Cross-namespace workflow commands do not re-run authentication: the
     /// workflow-task completion has one caller, but each distinct target/API
-    /// pair needs its own role decision (`interceptor.go:287-353 @ v1.31.0`).
+    /// pair needs its own role decision (`interceptor.go:351-417 @ v1.32.0`).
     pub(crate) async fn authorize_existing_context(
         &self,
         context: &EdgeContext,
@@ -2184,8 +2645,164 @@ mod tests {
         );
     }
 
-    /// `common/api/metadata.go:125-175 @ v1.31.0`.
-    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 22] = [
+    /// `common/api/metadata.go:92-106,116-120,126,133-145,148-149,162-184,189-191 @ v1.32.0`.
+    const NAMESPACE_STORE_ACTIONS: [(Action, &str, Access); 54] = [
+        (
+            Action::ListOpenWorkflowExecutions,
+            "ListOpenWorkflowExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::ListClosedWorkflowExecutions,
+            "ListClosedWorkflowExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::ListArchivedWorkflowExecutions,
+            "ListArchivedWorkflowExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::ScanWorkflowExecutions,
+            "ScanWorkflowExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::DescribeWorkflowRule,
+            "DescribeWorkflowRule",
+            Access::ReadOnly,
+        ),
+        (
+            Action::ListWorkflowRules,
+            "ListWorkflowRules",
+            Access::ReadOnly,
+        ),
+        (
+            Action::GetWorkerBuildIdCompatibility,
+            "GetWorkerBuildIdCompatibility",
+            Access::ReadOnly,
+        ),
+        (
+            Action::GetWorkerVersioningRules,
+            "GetWorkerVersioningRules",
+            Access::ReadOnly,
+        ),
+        (
+            Action::GetWorkerTaskReachability,
+            "GetWorkerTaskReachability",
+            Access::ReadOnly,
+        ),
+        (
+            Action::DescribeDeployment,
+            "DescribeDeployment",
+            Access::ReadOnly,
+        ),
+        (Action::ListDeployments, "ListDeployments", Access::ReadOnly),
+        (
+            Action::GetDeploymentReachability,
+            "GetDeploymentReachability",
+            Access::ReadOnly,
+        ),
+        (
+            Action::GetCurrentDeployment,
+            "GetCurrentDeployment",
+            Access::ReadOnly,
+        ),
+        (
+            Action::CreateWorkflowRule,
+            "CreateWorkflowRule",
+            Access::Write,
+        ),
+        (
+            Action::DeleteWorkflowRule,
+            "DeleteWorkflowRule",
+            Access::Write,
+        ),
+        (
+            Action::TriggerWorkflowRule,
+            "TriggerWorkflowRule",
+            Access::Write,
+        ),
+        (
+            Action::UpdateWorkerBuildIdCompatibility,
+            "UpdateWorkerBuildIdCompatibility",
+            Access::Write,
+        ),
+        (
+            Action::UpdateWorkerVersioningRules,
+            "UpdateWorkerVersioningRules",
+            Access::Write,
+        ),
+        (
+            Action::SetCurrentDeployment,
+            "SetCurrentDeployment",
+            Access::Write,
+        ),
+        (
+            Action::StartNexusOperationExecution,
+            "StartNexusOperationExecution",
+            Access::Write,
+        ),
+        (
+            Action::DescribeNexusOperationExecution,
+            "DescribeNexusOperationExecution",
+            Access::ReadOnly,
+        ),
+        (
+            Action::PollNexusOperationExecution,
+            "PollNexusOperationExecution",
+            Access::ReadOnly,
+        ),
+        (
+            Action::ListNexusOperationExecutions,
+            "ListNexusOperationExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::CountNexusOperationExecutions,
+            "CountNexusOperationExecutions",
+            Access::ReadOnly,
+        ),
+        (
+            Action::RequestCancelNexusOperationExecution,
+            "RequestCancelNexusOperationExecution",
+            Access::Write,
+        ),
+        (
+            Action::TerminateNexusOperationExecution,
+            "TerminateNexusOperationExecution",
+            Access::Write,
+        ),
+        (
+            Action::DeleteNexusOperationExecution,
+            "DeleteNexusOperationExecution",
+            Access::Write,
+        ),
+        (
+            Action::FetchWorkerConfig,
+            "FetchWorkerConfig",
+            Access::ReadOnly,
+        ),
+        (
+            Action::UpdateWorkerConfig,
+            "UpdateWorkerConfig",
+            Access::Write,
+        ),
+        (
+            Action::ExecuteMultiOperation,
+            "ExecuteMultiOperation",
+            Access::Write,
+        ),
+        (
+            Action::StartBatchOperation,
+            "StartBatchOperation",
+            Access::Write,
+        ),
+        (
+            Action::PollWorkflowExecutionTimeSkipping,
+            "PollWorkflowExecutionTimeSkipping",
+            Access::ReadOnly,
+        ),
         (Action::CreateSchedule, "CreateSchedule", Access::Write),
         (
             Action::DescribeSchedule,
@@ -2366,8 +2983,12 @@ mod tests {
             );
         }
         for denied in [
+            Action::TriggerWorkflowRule,
+            Action::GetWorkerTaskReachability,
+            Action::SetCurrentDeployment,
             Action::ResetStickyTaskQueue,
             Action::ListWorkers,
+            Action::CountWorkers,
             Action::DescribeWorker,
             Action::RespondActivityTaskCompletedById,
             Action::StartActivityExecution,
@@ -2497,7 +3118,7 @@ mod tests {
     fn production_auth_gates_equal_their_static_defaults() {
         // Feature: authorization-foundation, Property 7: a production build
         // has no mutable override surface and evaluates only the configured or
-        // v1.31.0-pinned fallback (Requirement 9.2-9.3).
+        // v1.32.0-pinned fallback (Requirement 9.2-9.3).
         assert!(principal_propagation_enabled(true));
         assert!(!principal_propagation_enabled(false));
         assert!(authorizer_errors_exposed(true));
@@ -2530,6 +3151,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn worker_reply_skips_decoder_on_denial_or_excessive_name_length() {
+        let long = "x".repeat(crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH + 1);
+        for (namespace, allowed) in [
+            ("private", false),
+            ("private\0", false),
+            (long.as_str(), true),
+        ] {
+            let edge = EdgeInterceptors::configured(
+                Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new()),
+                Arc::new(PolicyAuthenticator::new(
+                    Arc::new(StaticMapper {
+                        claims: Claims {
+                            system: if allowed {
+                                Role::ADMIN
+                            } else {
+                                Role::default()
+                            },
+                            ..Default::default()
+                        },
+                    }),
+                    Arc::new(DefaultAuthorizer),
+                    false,
+                )),
+                false,
+            );
+            let error = edge
+                .begin_worker_reply::<()>(
+                    &HeaderMap::new(),
+                    namespace,
+                    Action::RespondActivityTaskCompleted,
+                    || panic!("the decoder must not see these bytes"),
+                    |_| unreachable!(),
+                )
+                .await
+                .unwrap_err();
+            if allowed {
+                assert!(
+                    matches!(error, EdgeError::BadRequest(message) if message == "Namespace length exceeds limit.")
+                );
+            } else {
+                assert!(matches!(error, EdgeError::PermissionDenied { .. }));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn namespace_lookup_runs_after_an_allow_decision() {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
         let authenticator = Arc::new(PolicyAuthenticator::new(
@@ -2553,6 +3220,19 @@ mod tests {
             .await
             .expect_err("allowed caller reaches lookup");
         assert!(matches!(error, EdgeError::NamespaceNotFound(namespace) if namespace == "missing"));
+        for action in [
+            Action::DescribeWorkflowExecution,
+            Action::DescribeNamespace,
+            Action::DeleteNamespace,
+        ] {
+            let error = edge
+                .begin(&HeaderMap::new(), Some("ns\0"), action, false)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, EdgeError::NamespaceNotFound(namespace) if namespace == "ns\0")
+            );
+        }
     }
 
     #[tokio::test]
@@ -2780,10 +3460,10 @@ mod tests {
         }
     }
 
-    /// The namespace state check follows v1.31.0's per-call table for every call
+    /// The namespace state check follows v1.32.0's per-call table for every call
     /// admitted with a namespace name
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 252-283, 359-379
-    /// @ v1.31.0`).
+    /// (`common/rpc/interceptor/namespace_validator.go:42-57, 259-290, 366-386
+    /// @ v1.32.0`).
     #[tokio::test]
     async fn begin_checks_the_namespace_state_each_call_accepts() {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
@@ -2868,19 +3548,18 @@ mod tests {
             "Namespace has invalid state: Deleted. Must be Registered or Deprecated."
         );
 
-        // A call authorized as a start may carry its own API's states.
-        edge.begin_accepting_states(
+        edge.begin(
             &HeaderMap::new(),
             Some("deprecated"),
-            Action::StartWorkflowExecution,
-            NAMESPACE_STATES_DEFAULT,
+            Action::ExecuteMultiOperation,
+            false,
         )
         .await
         .expect("the composition accepts a deprecated namespace");
     }
 
     /// A task token's namespace is resolved by ID and then checked like the
-    /// request's (`common/rpc/interceptor/namespace_validator.go:226-250 @ v1.31.0`).
+    /// request's (`common/rpc/interceptor/namespace_validator.go:233-257 @ v1.32.0`).
     #[tokio::test]
     async fn task_token_backfill_checks_the_namespace_state() {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());

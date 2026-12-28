@@ -9,6 +9,8 @@
 //! later stack must reproduce them byte for byte. Running with
 //! `WIRE_PARITY_CAPTURE=1` rewrites the fixtures instead of comparing, which is
 //! only correct on the stack whose answers are the reference.
+//! When a request check changes to match the targeted release, update its
+//! case by hand and cite the source beside the case here.
 //!
 //! Three surfaces answer: the in-process endpoint and a host-attached listener
 //! of one embedded engine, and the public listener of an in-memory `tokeirad`,
@@ -339,6 +341,9 @@ fn catalogue_calls(
             }
             .encode_to_vec()),
         ),
+        // After authorization, redirection looks up the empty name and
+        // returns InvalidArgument (service/frontend/fx.go:294-305 and
+        // common/namespace/nsregistry/registry.go:327-338 @ v1.32.0).
         (
             "poll_empty_namespace",
             "PollWorkflowTaskQueue",
@@ -452,6 +457,8 @@ fn decision(entry: &Value) -> Value {
 }
 
 // Feature: tonic-0-14-grpc-stack, Property 2: status parity across transports
+// Already-started details include the original start request and chain head
+// (service/history/api/workflow_id_dedup.go:238-256 @ v1.32.0).
 #[tokio::test]
 async fn status_catalogue_matches_the_golden_on_every_surface() -> Result<()> {
     let surfaces = Surfaces::start().await?;

@@ -100,9 +100,12 @@ The fenced writes SHALL be:
 - a takeover's switch of a materialization record to purging.
 
 2.3 Only an acquisition that changes owner, a takeover of an expired lease, and a release SHALL write `epoch`.
-- A renewal SHALL update only the expiry and the endpoint, in a conditional update on the shard, the owner and the
-  epoch, without reading the row `FOR UPDATE`.
-- An acquisition by the owner of an unexpired lease SHALL refresh the expiry and the endpoint without writing `epoch`.
+- A renewal SHALL update only the real expiry (`held_until`) and the endpoint, in a conditional update on the shard, the
+  owner and the epoch, without reading the row `FOR UPDATE`.
+- An acquisition by the owner of an unexpired lease SHALL refresh the expiry and the endpoint, and SHALL write the whole
+  mark of [online-upgrades](../online-upgrades/requirements.md) Requirement 2, without writing `epoch`.
+- "Expired" SHALL refer to `held_until` on a marked lease, and to `lease_expiry` on one that a 0.9.x node wrote. A
+  release SHALL count as an expired lease: it writes a fixed past date and the all-zero UUID as the owner.
 - The outcomes of acquisition, renewal and release SHALL stay as [dsql-shard-leasing](../dsql-shard-leasing/requirements.md)
   specifies them.
 
@@ -135,8 +138,13 @@ them, and to pass no epoch and write unfenced.
 other writes SHALL never abort them.
 
 3.3 Acquisition, renewal and release SHALL CONTINUE TO answer as [dsql-shard-leasing](../dsql-shard-leasing/requirements.md)
-specifies: a takeover only of an expired lease, a takeover by the same owner after expiry advancing the epoch, and an
-optimistic-concurrency conflict surfaced without a silent retry.
+specifies: a takeover only of an expired or released lease, by a node of a fleet only while no ownership claim holds it
+back, and a takeover by the same owner after expiry advancing the epoch. A renewal's optimistic-concurrency conflict
+SHALL be surfaced without a silent retry. An acquisition that meets one SHALL be repeated up to three times, each time
+in a new transaction that reads the row again and judges its expiry by a new current time. So a takeover that a fenced
+write has aborted SHALL still take the lease, at the next epoch, if the lease has expired and no claim holds the
+takeover back, and SHALL be refused if its owner has renewed it meanwhile. A release that fails SHALL be tried up to
+three times in all.
 
 3.4 A purge SHALL CONTINUE TO run from any node without a fence ([bounded-bulk-writes](../bounded-bulk-writes/design.md)).
 

@@ -1,0 +1,5 @@
+kind: changed
+body: CountWorkers counts live workers matching a query. Both CountWorkers and ListWorkers exclude system workers unless include_system_workers is set.
+time: 2026-12-12T18:16:42+00:00
+custom:
+    Slice: 7681627d-d537-4c95-8276-e98cfb0c78ef

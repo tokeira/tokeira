@@ -167,6 +167,12 @@ fn repository_adapters_forward_every_declared_method() {
         "../../tokeira-storage/src/worker_compute.rs"
     )));
     declarations.extend(traits(include_str!(
+        "../../tokeira-storage/src/batch_operation.rs"
+    )));
+    declarations.extend(traits(include_str!(
+        "../../tokeira-storage/src/schedule.rs"
+    )));
+    declarations.extend(traits(include_str!(
         "../../tokeira-projection/src/store.rs"
     )));
     declarations.extend(traits(include_str!("../../tokeira-projection/src/sink.rs")));
@@ -179,7 +185,9 @@ fn repository_adapters_forward_every_declared_method() {
     declarations.extend(traits(include_str!(
         "../../tokeira-edge/src/operator_service.rs"
     )));
-    declarations.extend(traits(include_str!("../../tokeira-runtime/src/nexus.rs")));
+    declarations.extend(traits(include_str!(
+        "../../tokeira-storage/src/nexus_endpoint.rs"
+    )));
     assert_forwarding(api, "Arc", &declarations);
     assert_forwarding(
         include_str!("../../tokeira-edge/src/history_wait.rs"),
@@ -193,6 +201,8 @@ fn repository_adapters_forward_every_declared_method() {
         include_str!("../../tokeira-storage/src/test_hooks/repository/control_plane.rs"),
         include_str!("../../tokeira-storage/src/test_hooks/repository/chasm.rs"),
         include_str!("../../tokeira-storage/src/test_hooks/repository/worker_compute.rs"),
+        include_str!("../../tokeira-storage/src/test_hooks/repository/batch_operation.rs"),
+        include_str!("../../tokeira-storage/src/test_hooks/repository/schedule.rs"),
     ] {
         hooked.extend(assert_forwarding(source, "HookedRepository", &declarations));
     }
@@ -222,6 +232,8 @@ fn repository_adapters_forward_every_declared_method() {
             "WorkerTaskProvenanceStore",
             "ChasmNodeRepository",
             "WorkerComputeRepository",
+            "BatchOperationRepository",
+            "ScheduleRepository",
             "VisibilityStore",
             "ProjectionSink",
             "NamespaceCache",

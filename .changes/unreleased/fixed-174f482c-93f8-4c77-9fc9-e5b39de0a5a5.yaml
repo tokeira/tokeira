@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker polls and version updates preserve a deployment's conflict token. Until an upgrade from 0.9.x is finished, each write of the deployment changes it, as in 0.9.1.
+time: 2026-12-15T20:10:08+00:00
+custom:
+    Slice: 174f482c-93f8-4c77-9fc9-e5b39de0a5a5

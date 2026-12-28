@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus retries keep the last failure visible in Describe. Worker replies, callbacks and HTTP responses preserve opaque details and reject overly deep or large failures.
+time: 2026-12-15T15:08:06+00:00
+custom:
+    Slice: 61a685ee-a80c-4eeb-8ac1-75b593511791

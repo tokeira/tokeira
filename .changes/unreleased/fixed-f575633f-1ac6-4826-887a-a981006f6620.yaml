@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus keeps conversion retries and worker replies under load, accepts start responses to cancel tasks and reports the first mistyped handler field.
+time: 2026-12-15T17:03:54+00:00
+custom:
+    Slice: f575633f-1ac6-4826-887a-a981006f6620

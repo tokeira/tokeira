@@ -1,5 +1,9 @@
 //! Executor integration tests with durable in-memory roots and a recording client.
 
+mod namespace;
+mod reuse;
+mod sending;
+
 use super::*;
 use crate::{chasm_activity::ActivityBridge, namespace_cache::ResolvedNamespace};
 use std::{
@@ -27,8 +31,14 @@ use tokeira_projection::{
         ListWorkflowExecutionsRequest, ListWorkflowExecutionsResponse,
     },
 };
-use tokeira_runtime::chasm::{CollectingVisibilitySink, DispatchMultiplexer, TypedEngine};
-use tokeira_storage::InMemoryChasmNodeStore;
+use tokeira_runtime::{
+    RuntimeShutdownHandle,
+    chasm::{
+        CollectingVisibilitySink, DispatchMultiplexer, OutboxRebuildScanner, RebuildStats,
+        TypedEngine,
+    },
+};
+use tokeira_storage::{ChasmNodeRepository, InMemoryChasmNodeStore};
 
 const SEC: i64 = 1_000_000_000;
 const NAMESPACE: &str = "00000000-0000-0000-0000-000000000001";
@@ -140,31 +150,76 @@ struct Call {
     url: String,
     token: String,
     completion: NexusCompletion,
+    header: BTreeMap<String, String>,
     links: Vec<tokeira_kernel::Link>,
+    start_time: Option<time::OffsetDateTime>,
+    close_time: Option<time::OffsetDateTime>,
+}
+
+/// The failure that a caller reads in `body`.
+fn cause(body: &[u8]) -> Failure {
+    let admitted = tokeira_runtime::admit_nexus_completion_failure(body).unwrap();
+    tokeira_runtime::nexus_completion_cause(&admitted, false).unwrap()
 }
 #[derive(Default)]
 struct Client {
     calls: Mutex<Vec<Call>>,
     outcome: Mutex<Option<CompletionDeliveryOutcome>>,
     preflight_error: bool,
+    /// Whether [`SILENT`] takes every call and never answers.
+    silent: AtomicBool,
+    spoke: Notify,
 }
+impl Client {
+    /// Let [`SILENT`] answer every call, those it has already taken included.
+    fn speak(&self) {
+        self.silent.store(false, Ordering::SeqCst);
+        self.spoke.notify_waiters();
+    }
+}
+const SILENT: &str = "http://silent.example/callback";
 #[async_trait]
 impl NexusCompletionClient for Client {
     async fn complete_operation(
         &self,
         url: &str,
         token: &str,
-        _: &str,
+        operation_token: &str,
         completion: NexusCompletion,
         links: &[tokeira_kernel::Link],
+    ) -> anyhow::Result<CompletionDeliveryOutcome> {
+        let context = CompletionContext {
+            header: &BTreeMap::new(),
+            links,
+            start_time: None,
+            close_time: None,
+        };
+        self.complete_with_context(url, token, operation_token, completion, &context)
+            .await
+    }
+
+    async fn complete_with_context(
+        &self,
+        url: &str,
+        token: &str,
+        _: &str,
+        completion: NexusCompletion,
+        context: &CompletionContext<'_>,
     ) -> anyhow::Result<CompletionDeliveryOutcome> {
         self.calls.lock().unwrap().push(Call {
             url: url.into(),
             token: token.into(),
             completion,
-            links: links.into(),
+            header: context.header.clone(),
+            links: context.links.into(),
+            start_time: context.start_time,
+            close_time: context.close_time,
         });
         anyhow::ensure!(!self.preflight_error, "preflight failure");
+        let spoke = self.spoke.notified();
+        if url == SILENT && self.silent.load(Ordering::SeqCst) {
+            spoke.await;
+        }
         Ok(self
             .outcome
             .lock()
@@ -175,15 +230,45 @@ impl NexusCompletionClient for Client {
 }
 
 struct Fixture {
+    store: Arc<dyn ChasmNodeRepository>,
     engine: Arc<ChasmEngine>,
     mux: Arc<DispatchMultiplexer>,
-    bridge: ActivityBridge,
+    bridge: Arc<ActivityBridge>,
     clock: Arc<AtomicI64>,
     client: Arc<Client>,
+    tasks: RuntimeShutdownHandle,
+    scan: Arc<Notify>,
     deliver: DeliverCallbackExecutor,
 }
 impl Fixture {
     fn new(
+        namespace: Option<ResolvedNamespace>,
+        cache_error: bool,
+        config: NexusCompletionRuntimeConfig,
+    ) -> Self {
+        let clock = Arc::new(AtomicI64::new(100 * SEC));
+        let store = Arc::new(InMemoryChasmNodeStore::new());
+        Self::on(store, clock, namespace, cache_error, config)
+    }
+
+    /// The node that comes after this one, on the same store.
+    fn successor(&self) -> Self {
+        let (store, clock) = (self.store.clone(), self.clock.clone());
+        let next = Self::on(store, clock, None, false, Default::default());
+        next.delivers();
+        next
+    }
+
+    /// A node that delivers what its commits stage.
+    fn delivering() -> Self {
+        let fixture = Self::new(None, false, Default::default());
+        fixture.delivers();
+        fixture
+    }
+
+    fn on(
+        store: Arc<dyn ChasmNodeRepository>,
+        clock: Arc<AtomicI64>,
         namespace: Option<ResolvedNamespace>,
         cache_error: bool,
         config: NexusCompletionRuntimeConfig,
@@ -196,17 +281,19 @@ impl Fixture {
             .register_side_effect_task("executor_test", ParentHandler)
             .unwrap();
         let mux = Arc::new(DispatchMultiplexer::default());
-        let clock = Arc::new(AtomicI64::new(100 * SEC));
         let now = clock.clone();
+        let now: Arc<dyn Fn() -> i64 + Send + Sync> = Arc::new(move || now.load(Ordering::SeqCst));
         let engine = Arc::new(
             ChasmEngine::new(
-                Arc::new(InMemoryChasmNodeStore::new()),
+                store.clone(),
                 Arc::new(registry.build()),
                 mux.clone(),
                 Arc::new(CollectingVisibilitySink::default()),
             )
-            .with_clock(Arc::new(move || now.load(Ordering::SeqCst))),
+            .with_clock(now.clone()),
         );
+        let (tasks, scan) = (RuntimeShutdownHandle::new(), Arc::<Notify>::default());
+        let sender = CallbackSender::new(tasks.clone(), scan.clone(), now);
         let dispatch = Arc::new(ActivityDispatchExecutor::new(
             Arc::downgrade(&engine),
             Arc::new(ActivityDispatchQueue::new()),
@@ -221,8 +308,12 @@ impl Fixture {
             },
             1000,
         )
-        .with_dispatch_executor(dispatch);
-        let client = Arc::new(Client::default());
+        .with_dispatch_executor(dispatch)
+        .with_callback_sender(sender.clone());
+        let client = Arc::new(Client {
+            silent: AtomicBool::new(true),
+            ..Default::default()
+        });
         let deliver = DeliverCallbackExecutor::new(
             Arc::downgrade(&engine),
             client.clone(),
@@ -231,15 +322,56 @@ impl Fixture {
                 result: namespace,
                 error: cache_error,
             }),
+            sender,
         );
         Self {
+            store,
             engine,
             mux,
-            bridge,
+            bridge: Arc::new(bridge),
             clock,
             client,
+            tasks,
+            scan,
             deliver,
         }
+    }
+
+    /// Deliver what the commits from now on stage.
+    fn delivers(&self) {
+        self.mux.register(Arc::new(self.deliver.clone())).unwrap();
+    }
+
+    /// Execute a callback's task and wait for the end of its attempt.
+    async fn deliver(&self, key: &ExecutionKey, task: &ScheduledTask) {
+        self.deliver.execute(key, task).await.unwrap();
+        self.sent().await;
+    }
+
+    /// Wait until the sender has nothing left. Its receivers have to answer.
+    async fn sent(&self) {
+        while self.tasks.remaining_tasks() > 0 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Let the sender go as far as it gets without time passing.
+    async fn let_it_send(&self) {
+        for _ in 0..10_000 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// Scan the outboxes, as a start and every thirty seconds.
+    async fn rebuild(&self) -> RebuildStats {
+        OutboxRebuildScanner::new(self.store.clone(), self.engine.clone(), self.mux.clone())
+            .rebuild_once()
+            .await
+            .unwrap()
+    }
+
+    fn calls(&self) -> usize {
+        self.client.calls.lock().unwrap().len()
     }
     async fn parent(
         &self,
@@ -287,6 +419,27 @@ impl Fixture {
             .clone();
         (key, task)
     }
+    async fn schedule_attempt(&self, start_delay_nanos: Option<i64>) -> ExecutionKey {
+        let key = ExecutionKey::new(NAMESPACE, "activity", "run");
+        TypedEngine::<ActivityExecution>::new(self.engine.clone())
+            .start_with(
+                key.clone(),
+                ActivityState {
+                    activity_id: "activity".into(),
+                    task_queue: "queue".into(),
+                    start_delay_nanos,
+                    maximum_attempts: 1,
+                    ..Default::default()
+                },
+                None,
+                BusinessIdPolicy::default(),
+                |component, ctx| component.apply(ActivityEvent::Scheduled, ctx),
+            )
+            .await
+            .unwrap();
+        key
+    }
+
     async fn state(&self, key: &ExecutionKey) -> ActivityState {
         ActivityState::decode(
             self.engine
@@ -299,15 +452,32 @@ impl Fixture {
         )
         .unwrap()
     }
-    async fn ready_callback(&self) -> (ExecutionKey, ScheduledTask) {
-        let key = ExecutionKey::new(NAMESPACE, "activity", "run");
+    /// A started activity that a Nexus caller waits for.
+    async fn awaited_activity(&self) -> ExecutionKey {
+        self.awaited_activity_at("activity", "temporal://system")
+            .await
+    }
+
+    async fn awaited_activity_at(&self, id: &str, url: &str) -> ExecutionKey {
+        let key = self.awaited_run(id, "run", url).await;
+        self.bridge
+            .record_started(key.clone(), self.engine.now(), "worker".into())
+            .await
+            .unwrap();
+        key
+    }
+
+    /// A run that no worker has yet and that a Nexus caller at `url` waits for.
+    async fn awaited_run(&self, id: &str, run: &str, url: &str) -> ExecutionKey {
+        let key = ExecutionKey::new(NAMESPACE, id, run);
         let data = ActivityState {
-            activity_id: "activity".into(),
+            activity_id: id.into(),
             task_queue: "queue".into(),
             start_to_close_nanos: SEC,
+            maximum_attempts: 1,
             ..Default::default()
         };
-        let reference = TypedEngine::<ActivityExecution>::new(self.engine.clone())
+        TypedEngine::<ActivityExecution>::new(self.engine.clone())
             .start_with(
                 key.clone(),
                 data,
@@ -319,7 +489,7 @@ impl Fixture {
                             request_id: "attach".into(),
                             callbacks: vec![CallbackSpec {
                                 target: CallbackTarget::Nexus {
-                                    url: "temporal://system".into(),
+                                    url: url.into(),
                                     header: BTreeMap::from([(
                                         "TeMpOrAl-CaLlBaCk-ToKeN".into(),
                                         "TOKEN".into(),
@@ -346,12 +516,11 @@ impl Fixture {
                 },
             )
             .await
-            .unwrap()
-            .reference;
-        self.bridge
-            .record_started(key.clone(), 100 * SEC, "worker".into())
-            .await
             .unwrap();
+        key
+    }
+    async fn ready_callback(&self) -> (ExecutionKey, ScheduledTask) {
+        let key = self.awaited_activity().await;
         let results = tokeira_proto::common::Payloads {
             payloads: vec![
                 tokeira_proto::common::Payload {
@@ -366,7 +535,7 @@ impl Fixture {
         }
         .encode_to_vec();
         self.bridge
-            .record_completed(reference.execution_key, results, "worker".into())
+            .record_completed(key.clone(), results, "worker".into())
             .await
             .unwrap();
         let task = self
@@ -386,28 +555,107 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn repeated_dispatch_skips_component_read_until_forgotten() {
+    let fixture = Fixture::new(None, false, Default::default());
+    let key = fixture.schedule_attempt(Some(60 * SEC)).await;
+    let executor = ActivityDispatchExecutor::new(
+        Arc::downgrade(&fixture.engine),
+        Arc::new(ActivityDispatchQueue::new()),
+    );
+    let root = fixture.engine.root_node(&key).await.unwrap().unwrap();
+    let mut task = root.metadata.outbox.side_effect_tasks[0].clone();
+    executor.execute(&key, &task).await.unwrap();
+    executor.execute(&key, &task).await.unwrap();
+    assert_eq!(executor.component_reads.load(Ordering::Relaxed), 1);
+    assert_eq!(executor.queue().snapshot().len(), 1);
+
+    let mut next = DispatchTask::decode(&task.payload).unwrap();
+    next.stamp += 1;
+    task.payload = next.encode().unwrap();
+    executor.execute(&key, &task).await.unwrap();
+    assert_eq!(executor.component_reads.load(Ordering::Relaxed), 2);
+    executor.queue().forget(&key);
+    executor.execute(&key, &task).await.unwrap();
+    assert_eq!(executor.component_reads.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn missing_worker_failure_reaches_nexus_completion() {
+    let fixture = Fixture::new(None, false, Default::default());
+    let key = fixture.schedule_attempt(None).await;
+    fixture
+        .bridge
+        .record_started(key.clone(), 100 * SEC, "worker".into())
+        .await
+        .unwrap();
+    fixture
+        .bridge
+        .record_failed(
+            key.clone(),
+            String::new(),
+            Vec::new(),
+            Vec::new(),
+            "worker".into(),
+        )
+        .await
+        .unwrap();
+    let state = fixture.state(&key).await;
+    let NexusCompletion::Failed(body) = activity_completion(&state, "", false).unwrap() else {
+        panic!("expected failed Nexus completion");
+    };
+    assert_eq!(
+        String::from_utf8(body).unwrap(),
+        r#"{"message":"activity task failed without failure details","metadata":{"type":"temporal.api.failure.v1.Failure"},"details":{}}"#
+    );
+}
+
+/// An activity's callback can reach a node of 0.9.1 for as long as a workflow's can.
+#[tokio::test]
+async fn an_activitys_failure_goes_out_for_0_9_1_too_until_the_upgrade_is_over() {
+    let runtime = tokeira_runtime::TokeiraRuntime::new_with_config(
+        Arc::new(tokeira_storage::InMemoryStore::default()),
+        tokeira_runtime::RuntimeConfig::default(),
+    );
+    for unfinished in [true, false] {
+        for url in ["temporal://system", "https://callbacks.example/callback"] {
+            runtime
+                .unmoved_shards()
+                .set(unfinished.then(Default::default));
+            let mut fixture = Fixture::new(None, false, Default::default());
+            fixture.deliver = fixture
+                .deliver
+                .hold_own_like(runtime.completion_callback_tracking(), Default::default());
+            fixture.delivers();
+            let key = fixture.awaited_activity_at("activity", url).await;
+            let (reason, id, who) = ("stop".into(), "first".into(), "operator".into());
+            fixture
+                .bridge
+                .terminate(key.clone(), reason, id, who)
+                .await
+                .unwrap();
+            fixture.sent().await;
+            let state = fixture.state(&key).await;
+            let sent = fixture.client.calls.lock().unwrap()[0].completion.clone();
+            let completion = |unfinished| activity_completion(&state, url, unfinished).unwrap();
+            assert_eq!(sent, completion(unfinished), "{url}");
+            assert_ne!(sent, completion(!unfinished), "{url}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn nested_callback_delivery_keeps_the_committed_retry_timer() {
     let fixture = Fixture::new(None, false, Default::default());
     let (key, task) = fixture.ready_callback().await;
     *fixture.client.outcome.lock().unwrap() = Some(CompletionDeliveryOutcome::RetryableError {
         detail: "later".into(),
     });
-    fixture.deliver.execute(&key, &task).await.unwrap();
+    fixture.deliver(&key, &task).await;
     let due = fixture.state(&key).await.callbacks[0].next_attempt_time_nanos;
     fixture.clock.store(due, Ordering::SeqCst);
-    fixture
-        .mux
-        .register(Arc::new(DeliverCallbackExecutor::new(
-            Arc::downgrade(&fixture.engine),
-            fixture.client.clone(),
-            Default::default(),
-            Arc::new(NamespaceFixture {
-                result: None,
-                error: false,
-            }),
-        )))
-        .unwrap();
+    fixture.delivers();
     fixture.bridge.evaluate_timeouts(&key, due).await.unwrap();
+    fixture.sent().await;
     let state = fixture.state(&key).await;
     assert_eq!(state.callbacks[0].state(), CallbackState::BackingOff);
     assert_eq!(
@@ -425,8 +673,10 @@ async fn nexus_resolved_namespace_preserves_backlink_headers_and_first_payload()
         Default::default(),
     );
     let (key, task) = fixture.ready_callback().await;
-    fixture.deliver.execute(&key, &task).await.unwrap();
-    fixture.deliver.execute(&key, &task).await.unwrap();
+    fixture.deliver(&key, &task).await;
+    fixture.deliver(&key, &task).await;
+    let state = fixture.state(&key).await;
+    assert_eq!(state.callbacks[0].links.len(), 1);
     {
         let calls = fixture.client.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
@@ -440,12 +690,19 @@ async fn nexus_resolved_namespace_preserves_backlink_headers_and_first_payload()
                 run_id: "run".into()
             }
         );
+        assert_eq!(calls[0].links.len(), 1);
         assert_eq!(
-            calls[0].links[1],
-            tokeira_kernel::Link::BatchJob {
-                job_id: "job".into()
-            }
+            calls[0].start_time.unwrap().unix_timestamp_nanos(),
+            i128::from(state.scheduled_time_nanos)
         );
+        assert_eq!(
+            calls[0].close_time.unwrap().unix_timestamp_nanos(),
+            i128::from(state.close_time_nanos)
+        );
+        let Some(activity_callback::Target::Nexus(target)) = &state.callbacks[0].target else {
+            panic!("a Nexus callback")
+        };
+        assert_eq!(calls[0].header, target.header);
         assert_eq!(
             calls[0].completion,
             NexusCompletion::Succeeded(tokeira_types::Payloads(vec![payload_to_domain(
@@ -469,13 +726,9 @@ async fn nexus_missing_or_tombstoned_namespace_delivers_without_backlink() {
     for namespace in [None, Some(deleted)] {
         let fixture = Fixture::new(namespace, false, Default::default());
         let (key, task) = fixture.ready_callback().await;
-        fixture.deliver.execute(&key, &task).await.unwrap();
-        assert_eq!(
-            fixture.client.calls.lock().unwrap()[0].links,
-            vec![tokeira_kernel::Link::BatchJob {
-                job_id: "job".into()
-            }]
-        );
+        fixture.deliver(&key, &task).await;
+        assert!(fixture.client.calls.lock().unwrap()[0].links.is_empty());
+        assert_eq!(fixture.state(&key).await.callbacks[0].links.len(), 1);
         assert_eq!(
             fixture.state(&key).await.callbacks[0].state(),
             CallbackState::Succeeded
@@ -487,7 +740,7 @@ async fn nexus_missing_or_tombstoned_namespace_delivers_without_backlink() {
 async fn namespace_cache_error_retries_at_shared_backoff_and_evaluator_rearms() {
     let fixture = Fixture::new(None, true, Default::default());
     let (key, task) = fixture.ready_callback().await;
-    fixture.deliver.execute(&key, &task).await.unwrap();
+    fixture.deliver(&key, &task).await;
     assert!(fixture.client.calls.lock().unwrap().is_empty());
     let state = fixture.state(&key).await;
     let callback = &state.callbacks[0];
@@ -525,17 +778,24 @@ async fn namespace_cache_error_retries_at_shared_backoff_and_evaluator_rearms() 
 }
 
 #[tokio::test]
-async fn client_preflight_error_and_internal_conflict_use_shared_backoff() {
-    for internal in [false, true] {
+async fn client_preflight_error_and_internal_delivery_errors_use_shared_backoff() {
+    for internal in [
+        None,
+        Some(ChasmError::RetriesExhausted { attempts: 8 }),
+        Some(ChasmError::StoreConflict("load execution".into())),
+        Some(ChasmError::StoreUnavailable("load execution: gone".into())),
+        Some(ChasmError::StoreAtCapacity),
+        Some(ChasmError::Unavailable("closed store".into())),
+    ] {
         let mut fixture = Fixture::new(None, false, Default::default());
         let (key, task) = fixture.ready_callback().await;
         let before = fixture.state(&key).await;
-        if internal {
+        if let Some(error) = internal {
             let outcome = fixture.deliver.internal_outcome(
                 &fixture.engine,
                 &key,
                 &before.callbacks[0],
-                Err(ChasmError::RetriesExhausted { attempts: 8 }),
+                Err(error),
             );
             fixture
                 .engine
@@ -547,7 +807,7 @@ async fn client_preflight_error_and_internal_conflict_use_shared_backoff() {
                 preflight_error: true,
                 ..Default::default()
             });
-            fixture.deliver.execute(&key, &task).await.unwrap();
+            fixture.deliver(&key, &task).await;
         }
         let state = fixture.state(&key).await;
         let callback = &state.callbacks[0];
@@ -604,7 +864,7 @@ async fn nexus_retry_cap_and_nonretryable_responses_set_failure_flags() {
         );
         *fixture.client.outcome.lock().unwrap() = Some(outcome);
         let (key, task) = fixture.ready_callback().await;
-        fixture.deliver.execute(&key, &task).await.unwrap();
+        fixture.deliver(&key, &task).await;
         let state = fixture.state(&key).await;
         assert_eq!(state.callbacks[0].state(), expected);
         let failure = Failure::decode(state.callbacks[0].last_attempt_failure.as_slice()).unwrap();
@@ -723,8 +983,8 @@ async fn staged_start_is_idempotent_and_internal_delivery_resolves_parent_once()
         .outbox
         .side_effect_tasks[0]
         .clone();
-    fixture.deliver.execute(&key, &delivery).await.unwrap();
-    fixture.deliver.execute(&key, &delivery).await.unwrap();
+    fixture.deliver(&key, &delivery).await;
+    fixture.deliver(&key, &delivery).await;
     let data = ParentData::decode(
         fixture
             .engine
@@ -758,6 +1018,134 @@ async fn staged_start_is_idempotent_and_internal_delivery_resolves_parent_once()
         CallbackState::Succeeded
     );
     assert!(fixture.client.calls.lock().unwrap().is_empty());
+}
+
+/// The callbacks give the outcome that Describe reports: the request's reason,
+/// where no worker held the activity
+/// (`chasm/lib/activity/activity.go:527-590,979-997 @ v1.32.0`).
+#[tokio::test]
+async fn a_cancel_without_a_worker_gives_waiting_callers_its_reason() {
+    let details = tokeira_proto::common::Payloads {
+        payloads: vec![tokeira_proto::common::Payload {
+            metadata: BTreeMap::from([("encoding".into(), b"json/plain".to_vec())]),
+            data: br#""stop""#.to_vec(),
+            ..Default::default()
+        }],
+    };
+
+    let fixture = Fixture::new(None, false, Default::default());
+    let key = fixture.schedule_attempt(None).await;
+    fixture
+        .bridge
+        .request_cancel(key.clone(), "client".into(), "first".into(), "stop".into())
+        .await
+        .unwrap();
+    let completion = activity_completion(&fixture.state(&key).await, "", false).unwrap();
+    let NexusCompletion::Canceled(body) = completion else {
+        panic!("expected canceled Nexus completion");
+    };
+    assert_eq!(
+        cause(&body),
+        Failure {
+            message: "Activity canceled".into(),
+            failure_info: Some(FailureInfo::CanceledFailureInfo(
+                tokeira_proto::failure::CanceledFailureInfo {
+                    details: Some(details.clone()),
+                    identity: "client".into(),
+                },
+            )),
+            ..Default::default()
+        }
+    );
+
+    let fixture = Fixture::new(None, false, Default::default());
+    let (parent, task) = fixture.parent(staged_request(), false).await;
+    StartActivityExecutor::new(
+        Arc::downgrade(&fixture.engine),
+        ActivityConfig::default(),
+        1000,
+    )
+    .execute(&parent, &task)
+    .await
+    .unwrap();
+    let run = fixture.bridge.current_run(NAMESPACE, "child").await;
+    let key = ExecutionKey::new(NAMESPACE, "child", run.unwrap().unwrap());
+    fixture
+        .bridge
+        .request_cancel(key.clone(), "client".into(), "first".into(), "stop".into())
+        .await
+        .unwrap();
+    let root = fixture.engine.root_node(&key).await.unwrap().unwrap();
+    let delivery = root
+        .metadata
+        .outbox
+        .side_effect_tasks
+        .iter()
+        .find(|task| task.task_type_id == DELIVER_CALLBACK_TASK_ID)
+        .unwrap();
+    fixture.deliver(&key, delivery).await;
+    let root = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+    let data = ParentData::decode(root.data.unwrap().as_slice()).unwrap();
+    assert_eq!(data.outcomes.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<TaskOutcome>(&data.outcomes[0]).unwrap(),
+        TaskOutcome::Canceled {
+            details: details.encode_to_vec()
+        }
+    );
+}
+
+/// Deleting a running activity terminates it first, so a caller that waits for it
+/// gets an outcome (`chasm/lib/activity/handler.go:296-317`,
+/// `service/history/chasm_engine.go:583-611`,
+/// `chasm/lib/activity/statemachine.go:301-308 @ v1.32.0`).
+#[tokio::test]
+async fn deleting_a_running_activity_answers_the_callers_that_wait_for_it() {
+    let fixture = Fixture::delivering();
+    let awaited = fixture.awaited_activity().await;
+    fixture.bridge.delete(awaited.clone()).await.unwrap();
+    assert!(fixture.engine.root_node(&awaited).await.unwrap().is_none());
+    fixture.sent().await;
+    let calls = std::mem::take(&mut *fixture.client.calls.lock().unwrap());
+    let [
+        Call {
+            completion: NexusCompletion::Failed(body),
+            ..
+        },
+    ] = calls.as_slice()
+    else {
+        panic!("expected one failed completion, got {calls:?}");
+    };
+    assert_eq!(
+        cause(body),
+        Failure {
+            message: "Delete activity execution".into(),
+            failure_info: Some(FailureInfo::TerminatedFailureInfo(Default::default())),
+            ..Default::default()
+        }
+    );
+
+    let (parent, task) = fixture.parent(staged_request(), false).await;
+    StartActivityExecutor::new(
+        Arc::downgrade(&fixture.engine),
+        ActivityConfig::default(),
+        1000,
+    )
+    .execute(&parent, &task)
+    .await
+    .unwrap();
+    let run = fixture.bridge.current_run(NAMESPACE, "child").await;
+    let child = ExecutionKey::new(NAMESPACE, "child", run.unwrap().unwrap());
+    fixture.bridge.delete(child.clone()).await.unwrap();
+    assert!(fixture.engine.root_node(&child).await.unwrap().is_none());
+    fixture.sent().await;
+    let root = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+    let data = ParentData::decode(root.data.unwrap().as_slice()).unwrap();
+    assert_eq!(data.outcomes.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<TaskOutcome>(&data.outcomes[0]).unwrap(),
+        TaskOutcome::Terminated
+    );
 }
 
 #[tokio::test]
@@ -818,7 +1206,7 @@ async fn internal_delivery_handles_already_applied_missing_and_rejected_targets(
         if mode == 1 {
             fixture.engine.delete_execution(&parent).await.unwrap();
         }
-        fixture.deliver.execute(&key, &delivery).await.unwrap();
+        fixture.deliver(&key, &delivery).await;
         let state = fixture.state(&key).await;
         assert_eq!(
             state.callbacks[0].state(),
@@ -978,8 +1366,10 @@ async fn assert_metadata_rejection_with(
     let fixture = Fixture::new(None, false, Default::default());
     let (parent, task) = fixture.parent_in(namespace, request, false).await;
     let registry = RegistryFixture::new().await;
-    let config = ActivityConfig::default();
-    assert!(!config.enable_standalone);
+    let config = ActivityConfig {
+        enable_standalone: false,
+        ..Default::default()
+    };
     let mut executor = StartActivityExecutor::new(Arc::downgrade(&fixture.engine), config, 1000)
         .with_visibility(registry);
     if let Some(namespaces) = namespaces {
@@ -1039,7 +1429,7 @@ async fn staged_start_rejects_unregistered_key_before_sizes() {
 }
 
 /// With a namespace handle the refusal names the namespace, as the public
-/// start's does (`common/searchattribute/mapper.go:173-207 @ v1.31.0`).
+/// start's does (`common/searchattribute/mapper.go:185-219 @ v1.32.0`).
 #[tokio::test]
 async fn staged_start_names_the_namespace_in_the_unregistered_key_refusal() {
     use crate::namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace};
@@ -1064,8 +1454,8 @@ async fn staged_start_names_the_namespace_in_the_unregistered_key_refusal() {
 }
 
 /// An unregistered key outranks the key count
-/// (`chasm/lib/activity/validator.go:248-271`;
-/// `common/searchattribute/mapper.go:173-207 @ v1.31.0`).
+/// (`chasm/lib/activity/validator.go:296-319`;
+/// `common/searchattribute/mapper.go:185-219 @ v1.32.0`).
 #[tokio::test]
 async fn staged_start_rejects_unregistered_key_before_key_count() {
     let mut request = staged_request();
@@ -1145,6 +1535,108 @@ async fn staged_start_rejects_undecodable_user_metadata() {
     let mut request = staged_request();
     request.user_metadata = vec![0xff];
     assert_metadata_rejection(request, "invalid user metadata:").await;
+}
+
+/// User metadata whose summary and details encode to the given sizes.
+fn user_metadata(summary: usize, details: usize) -> Vec<u8> {
+    let payload = |size: usize| {
+        let mut value = tokeira_proto::common::Payload {
+            data: vec![b'x'; size],
+            ..Default::default()
+        };
+        value.data.truncate(2 * size - value.encoded_len());
+        assert_eq!(value.encoded_len(), size);
+        Some(value)
+    };
+    UserMetadata {
+        summary: payload(summary),
+        details: payload(details),
+    }
+    .encode_to_vec()
+}
+
+/// A component's start has a client's limits, checked before the search attributes
+/// (`chasm/lib/activity/validator.go:398-412,416-432 @ v1.32.0`).
+#[tokio::test]
+async fn staged_start_rejects_oversized_user_metadata() {
+    for (summary, details, cause) in [
+        (
+            401,
+            20_001,
+            "user_metadata.summary exceeds size limit. Length=401 Limit=400",
+        ),
+        (
+            400,
+            20_001,
+            "user_metadata.details exceeds size limit. Length=20001 Limit=20000",
+        ),
+    ] {
+        let mut request = staged_request();
+        request.user_metadata = user_metadata(summary, details);
+        request.search_attributes = attributes(&[("Unknown", vec![b'x'])]).encode_to_vec();
+        assert_metadata_rejection(request, cause).await;
+    }
+}
+
+/// Release 0.9.1 started children without these limits, and the parent's start runs
+/// again on every rebuild while its child runs. Only that child is exempt, and
+/// not another run that happens to have its activity ID.
+#[tokio::test]
+async fn repeated_staged_start_keeps_the_child_that_a_release_without_limits_started() {
+    for own_child in [true, false] {
+        let fixture = Fixture::new(None, false, Default::default());
+        let mut request = staged_request();
+        request.user_metadata = user_metadata(401, 20_001);
+        let (parent, task) = fixture.parent(request.clone(), false).await;
+        let request_id = if own_child {
+            start_request_id(&parent, task.id)
+        } else {
+            "another start".into()
+        };
+        let child = ExecutionKey::new(NAMESPACE, "child", "run");
+        TypedEngine::<ActivityExecution>::new(fixture.engine.clone())
+            .start_with(
+                child.clone(),
+                ActivityState {
+                    activity_id: "child".into(),
+                    task_queue: "queue".into(),
+                    user_metadata: request.user_metadata,
+                    ..Default::default()
+                },
+                Some(request_id),
+                BusinessIdPolicy::default(),
+                |component, ctx| component.apply(ActivityEvent::Scheduled, ctx),
+            )
+            .await
+            .unwrap();
+        let running = fixture.state(&child).await;
+        let held = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+
+        StartActivityExecutor::new(
+            Arc::downgrade(&fixture.engine),
+            ActivityConfig::default(),
+            1000,
+        )
+        .execute(&parent, &task)
+        .await
+        .unwrap();
+
+        assert_eq!(fixture.state(&child).await, running);
+        let root = fixture.engine.root_node(&parent).await.unwrap().unwrap();
+        if own_child {
+            assert_eq!(root, held, "the parent still waits for its child");
+            continue;
+        }
+        assert!(root.metadata.outbox.side_effect_tasks.is_empty());
+        let data = ParentData::decode(root.data.unwrap().as_slice()).unwrap();
+        assert!(matches!(
+            serde_json::from_slice(&data.outcomes[0]).unwrap(),
+            TaskOutcome::Failed {
+                retryable: false,
+                ..
+            }
+        ));
+    }
 }
 
 #[tokio::test]

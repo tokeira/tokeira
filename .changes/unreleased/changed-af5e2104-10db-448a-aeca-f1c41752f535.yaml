@@ -1,0 +1,5 @@
+kind: changed
+body: During an upgrade, a 0.9.1 node shows callbacks that were attached to an update as a change of the workflow's options that changes nothing.
+time: 2026-12-14T13:22:45+00:00
+custom:
+    Slice: af5e2104-10db-448a-aeca-f1c41752f535

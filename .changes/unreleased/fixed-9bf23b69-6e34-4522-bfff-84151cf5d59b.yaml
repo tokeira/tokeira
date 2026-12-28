@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow tasks fail by default when a child start, external signal or cancellation targets another namespace.
+time: 2026-12-18T22:52:44+00:00
+custom:
+    Slice: 9bf23b69-6e34-4522-bfff-84151cf5d59b

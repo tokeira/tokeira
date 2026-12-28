@@ -15,13 +15,12 @@ use tokeira_types::{
     SearchAttributes as DomainSearchAttributes, TaskQueueName, TaskToken, WorkflowId,
 };
 
+/// The wire form of a stored payload. Metadata values are copied byte for
+/// byte into the wire's `map<string,bytes>`
+/// (`proto/upstream/temporal/api/common/v1/message.proto:34`).
 pub fn payload_from_domain(value: &DomainPayload) -> common::Payload {
     common::Payload {
-        metadata: value
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone(), v.as_bytes().to_vec()))
-            .collect(),
+        metadata: value.metadata.clone(),
         data: value.data.clone(),
         external_payloads: value
             .external_payloads
@@ -33,13 +32,14 @@ pub fn payload_from_domain(value: &DomainPayload) -> common::Payload {
     }
 }
 
+/// The stored form of a wire payload, with every metadata value kept byte for
+/// byte, including values that are not UTF-8. v1.32.0 stores a payload as part
+/// of its proto message (`SerializeEvents`,
+/// `common/persistence/serialization/serializer.go:193 @ v1.32.0`), so the
+/// metadata an SDK codec writes reaches every reader exactly as it was sent.
 pub fn payload_to_domain(value: &common::Payload) -> DomainPayload {
     DomainPayload {
-        metadata: value
-            .metadata
-            .iter()
-            .map(|(k, v)| (k.clone(), String::from_utf8_lossy(v).into_owned()))
-            .collect(),
+        metadata: value.metadata.clone(),
         data: value.data.clone(),
         external_payloads: value
             .external_payloads
@@ -53,7 +53,7 @@ pub fn payload_to_domain(value: &common::Payload) -> DomainPayload {
 
 pub fn failure_to_payload(value: &failure_proto::Failure) -> DomainPayload {
     let mut metadata = std::collections::BTreeMap::new();
-    metadata.insert("encoding".to_string(), "temporal/failure+proto".to_string());
+    metadata.insert("encoding".to_string(), b"temporal/failure+proto".to_vec());
     DomainPayload {
         data: value.encode_to_vec(),
         metadata,
@@ -63,9 +63,9 @@ pub fn failure_to_payload(value: &failure_proto::Failure) -> DomainPayload {
 
 /// The stored form of a failure the worker did not send.
 ///
-/// RespondActivityTaskFailed may carry no failure, and v1.31.0 then records an
+/// RespondActivityTaskFailed may carry no failure, and v1.32.0 then records an
 /// ActivityTaskFailed event whose failure is nil
-/// (`service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.31.0`).
+/// (`service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.32.0`).
 /// A recorded failure always names its encoding, even when the failure itself
 /// is empty and encodes to no bytes, so a payload with neither bytes nor
 /// metadata is free to mean "none" without a new stored shape.
@@ -142,6 +142,10 @@ pub fn memo_to_domain(value: &common::Memo) -> Memo {
     )
 }
 
+/// Visibility returns the decoded list, including a compact `[]` for a present
+/// empty list (common/persistence/visibility/store/sql/visibility_store.go:895-924
+/// @ v1.32.0). Use [`search_attributes_without_nil_from_domain`] for maps
+/// a worker can send back as workflow input.
 pub fn search_attributes_from_domain(value: &DomainSearchAttributes) -> common::SearchAttributes {
     common::SearchAttributes {
         indexed_fields: value
@@ -161,8 +165,8 @@ pub fn search_attributes_to_domain(
             .iter()
             .map(|(name, val)| {
                 // Internal-only predefined attributes are rejected before any
-                // payload handling, with the verbatim v1.31.0 admission text
-                // (`searchattribute/validator.go:118-120 @ v1.31.0`); the
+                // payload handling, with the verbatim v1.32.0 admission text
+                // (`searchattribute/validator.go:135-137 @ v1.32.0`); the
                 // whitelisted predefined set (BatcherUser etc.) stays settable.
                 if tokeira_types::is_banned_predefined_search_attribute(name) {
                     return Err(ProtoConversionError::InvalidArgument(format!(
@@ -183,26 +187,88 @@ pub fn search_attributes_to_domain(
 }
 
 /// Return whether a payload is a nil memo or search attribute value, which a
-/// start leaves out: `binary/null`, or `json/plain` holding `null` or `[]`.
+/// start leaves out: one whose data is empty, `null` or `[]`, whatever its
+/// encoding.
 ///
 /// Workflow-task upserts retain the distinction as a per-key clear operation.
-/// v1.31.0 leaves fewer values out of a start: only a payload whose data is
-/// empty, as `binary/null`'s is, or is exactly `[]`; a `json/plain` `null` is
-/// kept on the started event (`FilterNilSearchAttributes`, `MergeMapOfPayload`
-/// and `isEqual`, which compares the data alone,
-/// `common/payload/payload.go:65-80, 86-108 @ v1.31.0`). Tokeira leaves the
-/// `null` out as well.
+/// This is v1.32.0's `isNilPayload`, which compares the data alone, as its
+/// `FilterNilSearchAttributes` applies it to a start
+/// (`common/payload/payload.go:84-95, 101-111 @ v1.32.0`). v1.31.0 left fewer
+/// values out of a start: only a payload whose data is empty, as
+/// `binary/null`'s is, or is exactly `[]`; a `json/plain` `null` was kept on
+/// the started event (`FilterNilSearchAttributes`, `MergeMapOfPayload` and
+/// `isEqual`, which compares the data alone, `common/payload/payload.go:65-92,
+/// 98-108 @ v1.31.0`).
 pub fn is_temporal_nil_payload(value: &common::Payload) -> bool {
-    let encoding = value.metadata.get("encoding").map(Vec::as_slice);
-    matches!(encoding, Some(b"binary/null"))
-        || (matches!(encoding, Some(b"json/plain"))
-            && matches!(value.data.as_slice(), b"null" | b"[]"))
+    matches!(value.data.as_slice(), b"" | b"null" | b"[]")
+}
+
+/// Serialize a memo snapshot with nil fields dropped. The message itself is
+/// always present, possibly with no fields: `DescribeWorkflowExecution` sets
+/// it unconditionally (`service/history/api/describeworkflow/api.go:254-256
+/// @ v1.32.0`), and SDKs read it without a presence check. Patch serialization
+/// must not use this: there a nil value expresses deletion.
+pub fn memo_without_nil_from_domain(value: &Memo) -> common::Memo {
+    let mut memo = memo_from_domain(value);
+    memo.fields
+        .retain(|_, payload| !is_temporal_nil_payload(payload));
+    memo
+}
+
+/// Describe always carries the map, even if admission removed every key
+/// (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0). A typed
+/// empty list is a present value, including in runs loaded from history.
+pub fn search_attributes_without_nil_from_domain(
+    value: &DomainSearchAttributes,
+) -> common::SearchAttributes {
+    common::SearchAttributes {
+        indexed_fields: value
+            .0
+            .iter()
+            .map(|(name, value)| (name.clone(), search_attr_value_for_write(value)))
+            .filter(|(_, payload)| !is_temporal_nil_payload(payload))
+            .collect(),
+    }
+}
+
+/// Encode a set operation so it survives another write. Temporal compares
+/// original bytes and keeps both `[ ]` and `[[]]` but clears exactly `[]`
+/// (common/payload/payload.go:66-95 @ v1.32.0). The typed map retains
+/// presence but loses the spelling, so use the shortest non-clearing JSON
+/// for a present empty list. Clears are separate patch operations.
+pub fn search_attr_value_for_write(value: &SearchAttrValue) -> common::Payload {
+    let mut payload = search_attr_value_to_payload(value);
+    if matches!(value, SearchAttrValue::KeywordList(items) if items.is_empty()) {
+        payload.data = b"[ ]".to_vec();
+    }
+    payload
+}
+
+/// Serialize a memo snapshot for a history event, omitting the message when
+/// it has no non-nil field. Only the start, continue-as-new and child-start
+/// events take this shape (`FilterNilMemo`, `common/payload/payload.go:117-126`,
+/// called from `service/history/historybuilder/event_factory.go:73, 498, 872
+/// @ v1.32.0`); describe keeps the message ([`memo_without_nil_from_domain`]).
+pub fn filtered_memo_from_domain(value: &Memo) -> Option<common::Memo> {
+    let memo = memo_without_nil_from_domain(value);
+    (!memo.fields.is_empty()).then_some(memo)
+}
+
+/// Serialize search attributes for a history event, omitting the message when
+/// it has no non-nil entry: `FilterNilSearchAttributes`
+/// (`common/payload/payload.go:101-111`, called from the same three
+/// `event_factory.go` sites as [`filtered_memo_from_domain`] @ v1.32.0).
+pub fn filtered_search_attributes_from_domain(
+    value: &DomainSearchAttributes,
+) -> Option<common::SearchAttributes> {
+    let attributes = search_attributes_without_nil_from_domain(value);
+    (!attributes.indexed_fields.is_empty()).then_some(attributes)
 }
 
 /// Encode a search-attribute value in the standard Temporal wire format: the
 /// bare JSON value with `encoding=json/plain` plus a `type` metadata key naming
-/// the `IndexedValueType` (`searchattribute/encode_value.go:14-22` +
-/// `sadefs/util.go:22-33 @ v1.31.0`). Datetimes are RFC 3339 strings.
+/// the `IndexedValueType` (`common/searchattribute/sadefs/encode_value.go:15-23` +
+/// `sadefs/util.go:22-33 @ v1.32.0`). Datetimes are RFC 3339 strings.
 pub fn search_attr_value_to_payload(value: &SearchAttrValue) -> common::Payload {
     let (type_name, json) = match value {
         SearchAttrValue::Keyword(v) => ("Keyword", serde_json::json!(v)),
@@ -226,9 +292,31 @@ pub fn search_attr_value_to_payload(value: &SearchAttrValue) -> common::Payload 
     }
 }
 
+/// The search attribute type a payload's `type` metadata names, by its short
+/// name, such as `Keyword`. The value is read as v1.32.0 reads it: the short
+/// name or the enum name, such as `INDEXED_VALUE_TYPE_KEYWORD`, compared byte
+/// for byte (`GetMetadataType`, `common/searchattribute/sadefs/util.go:14-20
+/// @ v1.32.0`; `IndexedValueTypeFromString`,
+/// `enums/v1/common.go-helpers.pb.go:42-49` in `go.temporal.io/api` v1.63.5).
+/// `None` for no metadata, `Unspecified`, or any other value, a value that isn't
+/// UTF-8 included, all of which v1.32.0 reads as unspecified.
+#[must_use]
+pub fn search_attr_payload_type(value: &common::Payload) -> Option<&'static str> {
+    match value.metadata.get("type").map(Vec::as_slice)? {
+        b"Text" | b"INDEXED_VALUE_TYPE_TEXT" => Some("Text"),
+        b"Keyword" | b"INDEXED_VALUE_TYPE_KEYWORD" => Some("Keyword"),
+        b"Int" | b"INDEXED_VALUE_TYPE_INT" => Some("Int"),
+        b"Double" | b"INDEXED_VALUE_TYPE_DOUBLE" => Some("Double"),
+        b"Bool" | b"INDEXED_VALUE_TYPE_BOOL" => Some("Bool"),
+        b"Datetime" | b"INDEXED_VALUE_TYPE_DATETIME" => Some("Datetime"),
+        b"KeywordList" | b"INDEXED_VALUE_TYPE_KEYWORD_LIST" => Some("KeywordList"),
+        _ => None,
+    }
+}
+
 /// Decode the standard Temporal search-attribute wire payload: bare JSON data
 /// (`payload.EncodeString` writes `encoding=json/plain` + the JSON value with
-/// NO type metadata, `common/payload/payload.go:19-23 @ v1.31.0`), with the
+/// NO type metadata, `common/payload/payload.go:20-24 @ v1.32.0`), with the
 /// optional `type` metadata key naming the `IndexedValueType` when the writer
 /// knew it (`searchattribute/decode_value.go` reads it). Without a `type`
 /// key the variant is inferred from the JSON shape — strings map to `Keyword`
@@ -239,14 +327,9 @@ pub fn search_attr_payload_to_domain(
 ) -> Result<SearchAttrValue, ProtoConversionError> {
     let invalid = |_| ProtoConversionError::MissingField("SearchAttributes: invalid payload data");
     let json: serde_json::Value = serde_json::from_slice(&value.data).map_err(invalid)?;
-    let type_name = value
-        .metadata
-        .get("type")
-        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
-
     let type_mismatch =
         || ProtoConversionError::MissingField("SearchAttributes: invalid payload data");
-    match type_name.as_deref() {
+    match search_attr_payload_type(value) {
         Some("Keyword") => Ok(SearchAttrValue::Keyword(
             json.as_str().ok_or_else(type_mismatch)?.to_string(),
         )),
@@ -286,7 +369,13 @@ pub fn search_attr_payload_to_domain(
 }
 
 fn keyword_list_from_json(json: &serde_json::Value) -> Option<SearchAttrValue> {
-    let items = json.as_array()?;
+    // Without a namespace registry the payload can still name KeywordList.
+    // Decode a single wrapped list just as the registered path does
+    // (common/searchattribute/sadefs/encode_value.go:65-66,110-129 @ v1.32.0).
+    let items = match json.as_array()?.as_slice() {
+        [serde_json::Value::Array(inner)] => inner.as_slice(),
+        items => items,
+    };
     let values = items
         .iter()
         .map(|item| item.as_str().map(str::to_string))
@@ -349,6 +438,26 @@ pub fn to_opt_proto_duration(value: Option<time::Duration>) -> Option<ProtoDurat
     value.map(to_proto_duration)
 }
 
+/// The length of a wire duration that Temporal takes as it is sent, without a check: a
+/// failure's requested retry delay, for example.
+///
+/// Every value has one, as Go's `AsDuration` gives it: what doesn't fit in 64 bits of
+/// nanoseconds becomes the longest or the shortest that does. The seconds are looked at
+/// first, so nanoseconds with the other sign don't bring an overflow back into range
+/// (types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.11).
+pub fn duration_value(value: &ProtoDuration) -> time::Duration {
+    let nanos = value
+        .seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|seconds| seconds.checked_add(i64::from(value.nanos)))
+        .unwrap_or(if value.seconds < 0 {
+            i64::MIN
+        } else {
+            i64::MAX
+        });
+    time::Duration::nanoseconds(nanos)
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -384,7 +493,7 @@ mod tests {
 
     // Feature: search-attribute wire codec — the BatcherUser corpus case:
     // payload.EncodeString("1.0.0") = {encoding=json/plain, data=b"\"1.0.0\"",
-    // NO type metadata} must decode as Keyword (payload.go:19-23 @ v1.31.0).
+    // NO type metadata} must decode as Keyword (payload.go:20-24 @ v1.32.0).
     #[test]
     fn search_attribute_decodes_standard_wire_string() {
         let decoded = search_attr_payload_to_domain(&json_payload(br#""1.0.0""#))
@@ -412,6 +521,79 @@ mod tests {
             assert!(payload.metadata.contains_key("type"));
             let decoded = search_attr_payload_to_domain(&payload).expect("round trip");
             assert_eq!(decoded, value);
+        }
+    }
+
+    #[test]
+    fn payload_metadata_values_round_trip_byte_for_byte() {
+        let wire = common::Payload {
+            metadata: BTreeMap::from([
+                ("encoding".to_string(), b"binary/encrypted".to_vec()),
+                ("key-id".to_string(), vec![0xff, 0x00, 0xc3, 0x28, 0x80]),
+                ("empty".to_string(), Vec::new()),
+            ]),
+            data: vec![1, 2, 3],
+            external_payloads: vec![common::payload::ExternalPayloadDetails { size_bytes: 9 }],
+        };
+        let stored = payload_to_domain(&wire);
+        assert_eq!(stored.metadata, wire.metadata);
+        assert_eq!(payload_from_domain(&stored), wire);
+    }
+
+    #[test]
+    fn search_attribute_type_is_compared_byte_for_byte() {
+        let mut text = json_payload(br#""words""#);
+        text.metadata.insert("type".to_string(), b"Text".to_vec());
+        assert_eq!(
+            search_attr_payload_to_domain(&text).expect("typed"),
+            SearchAttrValue::Text("words".to_string())
+        );
+        // A type name with a byte that isn't UTF-8 names no type, so the value
+        // is read from its JSON shape.
+        text.metadata
+            .insert("type".to_string(), b"Text\xff".to_vec());
+        assert_eq!(
+            search_attr_payload_to_domain(&text).expect("untyped"),
+            SearchAttrValue::Keyword("words".to_string())
+        );
+    }
+
+    // A type is named by its short name or its enum name, as v1.32.0's
+    // `IndexedValueTypeFromString` reads it; any other name is unspecified.
+    #[test]
+    fn search_attribute_type_is_read_by_either_name() {
+        for (name, data, expected) in [
+            (
+                &b"INDEXED_VALUE_TYPE_TEXT"[..],
+                &br#""words""#[..],
+                SearchAttrValue::Text("words".to_string()),
+            ),
+            (
+                b"INDEXED_VALUE_TYPE_DOUBLE",
+                b"3",
+                SearchAttrValue::Double(3.0),
+            ),
+            (
+                b"INDEXED_VALUE_TYPE_KEYWORD_LIST",
+                br#"["a"]"#,
+                SearchAttrValue::KeywordList(vec!["a".to_string()]),
+            ),
+            (b"Double", b"3", SearchAttrValue::Double(3.0)),
+            (
+                b"INDEXED_VALUE_TYPE_UNSPECIFIED",
+                b"3",
+                SearchAttrValue::Int(3),
+            ),
+            (b"indexed_value_type_double", b"3", SearchAttrValue::Int(3)),
+        ] {
+            let mut payload = json_payload(data);
+            payload.metadata.insert("type".to_string(), name.to_vec());
+            assert_eq!(
+                search_attr_payload_to_domain(&payload).expect("decodes"),
+                expected,
+                "{}",
+                String::from_utf8_lossy(name)
+            );
         }
     }
 
@@ -463,5 +645,68 @@ mod tests {
         assert!(!converted.0.contains_key("nil"));
         assert!(!converted.0.contains_key("empty"));
         assert!(converted.0.contains_key("kept"));
+    }
+
+    #[test]
+    fn present_empty_list_round_trips_through_describe_and_history() {
+        let values = search_attributes_to_domain(&common::SearchAttributes {
+            indexed_fields: BTreeMap::from([
+                ("Tags".into(), json_payload(b"[[]]")),
+                ("Spaced".into(), json_payload(b"[ ]")),
+                ("Cleared".into(), json_payload(b"[]")),
+            ]),
+        })
+        .unwrap();
+        assert_eq!(values.0.len(), 2);
+        for key in ["Tags", "Spaced"] {
+            assert_eq!(values.0[key], SearchAttrValue::KeywordList(Vec::new()));
+        }
+        let describe = search_attributes_without_nil_from_domain(&values);
+        assert_eq!(search_attributes_to_domain(&describe).unwrap(), values);
+        assert_eq!(
+            filtered_search_attributes_from_domain(&values),
+            Some(describe)
+        );
+        assert_eq!(
+            search_attributes_from_domain(&values).indexed_fields["Tags"].data,
+            b"[]"
+        );
+    }
+
+    #[test]
+    fn describe_shape_keeps_empty_messages_and_event_shape_omits_them() {
+        let all_nil_memo = Memo(BTreeMap::from([(
+            "nil".to_string(),
+            tokeira_types::Payload::new(b"null".to_vec()),
+        )]));
+        let all_nil_search = search_attributes_to_domain(&common::SearchAttributes {
+            indexed_fields: BTreeMap::from([("empty".to_string(), json_payload(b"[]"))]),
+        })
+        .unwrap();
+
+        assert!(
+            memo_without_nil_from_domain(&all_nil_memo)
+                .fields
+                .is_empty()
+        );
+        assert!(
+            search_attributes_without_nil_from_domain(&all_nil_search)
+                .indexed_fields
+                .is_empty()
+        );
+        assert_eq!(filtered_memo_from_domain(&all_nil_memo), None);
+        assert_eq!(
+            filtered_search_attributes_from_domain(&all_nil_search),
+            None
+        );
+
+        let mut mixed_memo = all_nil_memo.clone();
+        mixed_memo.0.insert(
+            "kept".to_string(),
+            tokeira_types::Payload::new(br#""value""#.to_vec()),
+        );
+        let kept = memo_without_nil_from_domain(&mixed_memo);
+        assert_eq!(kept.fields.keys().collect::<Vec<_>>(), vec!["kept"]);
+        assert_eq!(filtered_memo_from_domain(&mixed_memo), Some(kept));
     }
 }

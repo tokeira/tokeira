@@ -1,0 +1,5 @@
+kind: fixed
+body: A child workflow starts immediately when its admitted cron schedule has no next occurrence at delivery.
+time: 2026-12-18T02:28:39+00:00
+custom:
+    Slice: 709034f9-b06d-4d09-aa87-fe5333ca926b

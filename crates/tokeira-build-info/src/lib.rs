@@ -22,6 +22,15 @@ pub const SERVER_VERSION: &str = env!("TOKEIRA_BUILD_INFO_SERVER_VERSION");
 pub const TEMPORAL_PROTO_VERSION: &str = env!("TOKEIRA_BUILD_INFO_PROTO_VERSION");
 /// Temporal server version whose SDK-visible behavior Tokeira claims to match.
 pub const TEMPORAL_SERVER_COMPAT: &str = env!("TOKEIRA_BUILD_INFO_SERVER_COMPAT");
+/// Temporal server release under compatibility campaign, used by the conformance gate.
+/// Equals [`TEMPORAL_SERVER_COMPAT`] when no campaign is running; never advertised
+/// as the SDK-visible compatibility claim.
+///
+/// ```
+/// use tokeira_build_info::{TEMPORAL_SERVER_TARGET, pinned};
+/// assert_eq!(TEMPORAL_SERVER_TARGET, pinned::TEMPORAL_SERVER_TARGET);
+/// ```
+pub const TEMPORAL_SERVER_TARGET: &str = env!("TOKEIRA_BUILD_INFO_SERVER_TARGET");
 /// Rust toolchain channel pinned by `rust-toolchain.toml`.
 pub const RUST_TOOLCHAIN: &str = env!("TOKEIRA_BUILD_INFO_RUST_TOOLCHAIN");
 /// Deterministic source-tree digest produced by the versioned Dagger build.
@@ -118,15 +127,46 @@ mod tests {
 
     use super::*;
 
+    // Feature: temporal-v1.32-compatibility, Property 2: target pin never trails the claim
+    #[test]
+    fn server_target_is_not_behind_claim() {
+        // Pins name stable three-component releases, just like the compatibility
+        // bump protocol; numeric component ordering is their SemVer ordering.
+        let release = |value: &str| -> [u64; 3] {
+            value
+                .split('.')
+                .map(|component| {
+                    assert!(
+                        !component.is_empty()
+                            && component.bytes().all(|byte| byte.is_ascii_digit())
+                            && (component == "0" || !component.starts_with('0')),
+                        "pin must name a stable SemVer release: {value}"
+                    );
+                    component.parse().expect("SemVer component fits u64")
+                })
+                .collect::<Vec<_>>()
+                .try_into()
+                .expect("pin has exactly three SemVer components")
+        };
+        assert_eq!(TEMPORAL_SERVER_TARGET, pinned::TEMPORAL_SERVER_TARGET);
+        let target = release(TEMPORAL_SERVER_TARGET);
+        for claim in [pinned::TEMPORAL_SERVER_COMPAT, TEMPORAL_SERVER_COMPAT] {
+            assert!(
+                target >= release(claim),
+                "TEMPORAL_SERVER_TARGET must never trail TEMPORAL_SERVER_COMPAT"
+            );
+        }
+    }
+
     #[test]
     fn build_info_exposes_the_storage_owned_schema_contract() {
         let info = summary();
         assert_eq!(info.schema_min_supported_version, 1);
-        assert_eq!(info.schema_target_version, 136);
-        assert_eq!(info.schema_max_readable_version, 136);
+        assert_eq!(info.schema_target_version, 155);
+        assert_eq!(info.schema_max_readable_version, 155);
         assert_eq!(
             info.schema_migration_set_digest,
-            "sha256:d5fa66846856307eea974e78e28100d5b4e5b038a59923a69bfd85a227bc5a18"
+            "sha256:05f21cfbf63a3d7eb062e23ae6be808e43ec5e34494d173d7fef5a2779f54cf2"
         );
     }
 
@@ -171,6 +211,20 @@ mod tests {
     // carries no workspace, so `build.rs` reads a pinned toolchain constant and
     // an in-crate copy of the storage crate's schema contract. In the
     // workspace, the authoritative files exist and must match exactly.
+
+    // Feature: temporal-v1.32-compatibility, Property 1: proto pin parity
+    #[test]
+    fn proto_pin_matches_upstream_version_file() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../proto/UPSTREAM_VERSION");
+        let version = match fs::read_to_string(path) {
+            Ok(version) => version,
+            // Published crates carry no workspace proto tree; only that absence
+            // skips parity. Permissions and other read failures must still fail.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => panic!("read {path}: {error}"),
+        };
+        assert_eq!(TEMPORAL_PROTO_VERSION, version);
+    }
 
     #[test]
     fn pinned_toolchain_matches_the_workspace_toolchain_file() {

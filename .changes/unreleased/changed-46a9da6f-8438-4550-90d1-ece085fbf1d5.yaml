@@ -1,0 +1,5 @@
+kind: changed
+body: During a standalone or embedded upgrade, service pauses until the first shard recovers. Allow 1 to 3 minutes from a clean stop of 0.9.x, or 6 to 8 after a kill.
+time: 2026-12-25T21:35:15+00:00
+custom:
+    Slice: 46a9da6f-8438-4550-90d1-ece085fbf1d5

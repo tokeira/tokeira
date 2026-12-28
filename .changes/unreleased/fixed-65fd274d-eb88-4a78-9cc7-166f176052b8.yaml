@@ -1,0 +1,5 @@
+kind: fixed
+body: A node on DSQL that runs short of open files or memory goes on serving with 50 connections, or as many as still fit, but at least five. A warning names the limit to raise.
+time: 2026-12-26T19:50:42+00:00
+custom:
+    Slice: 65fd274d-eb88-4a78-9cc7-166f176052b8

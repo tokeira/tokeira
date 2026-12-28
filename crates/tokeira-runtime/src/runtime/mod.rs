@@ -9,7 +9,10 @@
 //! is to route work, retry OCC conflicts, and keep the in-memory delivery and
 //! timeout machinery aligned with authoritative history.
 
-use std::sync::{Arc, Mutex, RwLock};
+use std::{
+    collections::BTreeSet,
+    sync::{Arc, Mutex, RwLock},
+};
 
 use anyhow::{Result, anyhow};
 use smallvec::{SmallVec, smallvec};
@@ -17,17 +20,17 @@ use time::{Duration, OffsetDateTime};
 use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
     ActivityControlTarget, ActivityOp, ActivityResolution, ActivityResolvedRequest,
-    ActivityRetryPolicyPatch, BasicKernel, Command, CronContinuation, DispatchOp, FieldChange,
-    HistoryEventKind, LoadedRun, PauseActivityRequest, PauseWorkflowRequest, RetryState,
-    SignalRequest, SignalWithStartRequest, StartRequest, StartWorkflowTaskRequest,
+    ActivityRetryPolicyPatch, BasicKernel, Command, CronContinuation, CurrentRunSeen, DispatchOp,
+    FieldChange, HistoryEventKind, LoadedRun, PauseActivityRequest, PauseWorkflowRequest,
+    RetryState, SignalRequest, SignalWithStartRequest, StartRequest, StartWorkflowTaskRequest,
     TerminateRequest, Transition, UnpauseWorkflowRequest, UpdateExecutionOptionsRequest,
     UpdateRequest, VersioningOverrideChange, WorkflowCommand, WorkflowIdConflictPolicy,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest, merge_priority,
 };
 use tokeira_storage::{
-    CommitResult, DeleteRunRequest, DeleteRunResult, DispatchableActivityTask,
+    CommitResult, DeleteRunRequest, DeleteRunResult, DeploymentName, DispatchableActivityTask,
     DispatchableWorkflowTask, LeaseOutcome, LeaseRepository, ProjectionRecord, RunRepository,
-    WorkerDeploymentRepository,
+    SharedForms, SharedFormsHandle, VersionTaskQueue, WorkerDeploymentRepository,
 };
 use tokeira_types::{
     ActivityTaskToken, BuildId, DeploymentId, ExecutionRef, ExecutionStatus, Headers,
@@ -36,17 +39,19 @@ use tokeira_types::{
     TransitionSeq, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin, WorkflowTaskToken,
     execution_home_bundle,
 };
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[cfg(test)]
+use crate::activity_discovery::ActivityDiscoverySource as _;
 use crate::{
-    activity_discovery::ActivityDiscoverySource as _,
     activity_timeout::{
         ActivityTimeoutScannerConfig, ActivityTrackingState, run_activity_timeout_scanner,
     },
     broker::{InMemoryActivityBroker, InMemoryBroker, WorkflowPollResult},
     buffered_queries::{BufferedQuery, BufferedQueryRegistry},
+    close_attempts::CloseAttempts,
     deployment_registry::DeploymentRegistry,
     drain::RuntimeDrain,
     errors::{
@@ -57,8 +62,8 @@ use crate::{
     heartbeat::{InMemoryHeartbeatStore, spawn_heartbeat_maintenance},
     lane::{LaneConfig, LaneHandle, SubmitReservation},
     membership::{
-        ConnectionHeadroom, HeartbeatInputs, MembershipClient, MembershipConfig,
-        MembershipShardLifecycle,
+        ConnectionHeadroom, ControllerRelease, HeartbeatInputs, MembershipClient, MembershipConfig,
+        MembershipEnd, MembershipShardLifecycle, TakeEnd,
     },
     metrics as runtime_metrics,
     nexus::{
@@ -80,11 +85,11 @@ use crate::{
         WorkflowTimeoutScannerConfig, WorkflowTimeoutTrackingState, run_workflow_timeout_scanner,
     },
     update::{
-        PendingUpdateTransport, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
-        UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWaitPolicy,
+        AdmittedUpdateRequest, UpdateLifecycleSnapshot, UpdateLifecycleStage, UpdateOutcome,
+        UpdateRegistry, UpdateResolution, UpdateTransportResolution, UpdateWait, UpdateWaitPolicy,
     },
     wft_timeout::{WftTimeoutScannerConfig, WftTimeoutTrackingState, run_wft_timeout_scanner},
-    worker_registry::{WorkerRegistrationKey, WorkerRegistry, WorkerVersionMetadata},
+    worker_registry::WorkerRegistry,
     workflow_rules::{matching_pause_rule, pause_info_for_rule},
 };
 
@@ -102,6 +107,8 @@ mod activity_deadline_tests;
 #[cfg(test)]
 mod activity_queue_home_delivery_exploration_tests;
 #[cfg(test)]
+mod activity_redirect_tests;
+#[cfg(test)]
 mod activity_retirement_tests;
 #[cfg(test)]
 mod activity_start_preservation_tests;
@@ -112,7 +119,11 @@ mod activity_timeout_read_tests;
 #[cfg(test)]
 mod activity_tracking_order_tests;
 #[cfg(test)]
+mod backlog_drain_tests;
+#[cfg(test)]
 mod buffered_force_close_tests;
+#[cfg(test)]
+mod callback_upgrade_tests;
 mod commit;
 #[cfg(test)]
 mod completion_eager_tests;
@@ -121,16 +132,24 @@ mod completion_heartbeat_tests;
 #[cfg(test)]
 mod completion_inline_tests;
 #[cfg(test)]
+mod departed_poll_tests;
+#[cfg(test)]
 mod discovery_tests;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod dsql_tests;
 #[cfg(test)]
+mod lane_end_tests;
+#[cfg(test)]
 mod lease_fence_tests;
 mod lifecycle;
-pub(crate) use lifecycle::replacement_termination;
+pub(crate) use lifecycle::{
+    DeletionProgress, replacement_termination, run_records_request, signaled,
+};
 #[cfg(test)]
 mod lost_publication_tests;
 mod membership;
+#[cfg(test)]
+mod moving_shard_tests;
 mod outbound_delivery;
 #[cfg(test)]
 mod outbound_tests;
@@ -138,65 +157,86 @@ mod outbound_tests;
 mod paused_workflow_task_tests;
 #[cfg(test)]
 mod poll_start_budget_tests;
+#[cfg(test)]
+mod previous_release_routing_tests;
 mod query;
 #[cfg(test)]
 mod queue_home_delivery_exploration_tests;
 #[cfg(test)]
 mod queue_home_preservation_tests;
+pub(crate) mod queue_stats;
 mod ramp;
 #[cfg(test)]
 mod ramp_tests;
 #[cfg(test)]
+mod recovery_wait_tests;
+#[cfg(test)]
+mod released_query_tests;
+#[cfg(test)]
 pub(crate) mod repair_tests;
+#[cfg(test)]
+mod reply_after_move_tests;
 mod reset;
+mod routing_change;
+#[cfg(test)]
+mod run_home_tests;
 #[cfg(test)]
 mod signal_admission_tests;
 #[cfg(test)]
+mod speculative_move_tests;
+#[cfg(test)]
 mod start_admission_tests;
+#[cfg(test)]
+mod start_routing_tests;
 #[cfg(test)]
 mod successor_semantics_tests;
 #[cfg(test)]
 mod timer_deadline_tests;
+#[cfg(test)]
+mod version_stats_tests;
+#[cfg(test)]
+mod waiting_query_tests;
 pub(crate) mod workflow_task;
 
+pub use query::resolve_published_run;
+pub use queue_stats::{TaskQueueVersionStats, unversioned_share};
 pub use ramp::fingerprint32;
 pub use workflow_task::{PreparedWorkflowStart, continue_as_new_advice_policy};
 
 pub(crate) use activity::{
     ActivityRetryDecision, ActivityRetryDeps, ActivityRetryOutcome, ActivityRetryTarget,
-    activity_dispatch_task, activity_retry_decision, commit_activity_retry,
+    activity_dispatch_task, activity_retry_decision,
+    activity_start_rejected_by_in_flight_transition, commit_activity_retry,
     evaluate_activity_eligibility,
 };
+pub(crate) use query::DirectQueries;
 
-/// v1.31.0 default number of consecutive workflow-task problems required
-/// before `TemporalReportedProblems` is surfaced.
-///
-/// This remains a release-pinned constant rather than a deployment knob
-/// (`common/dynamicconfig/constants.go:307-312 @ v1.31.0`).
-pub const REPORTED_PROBLEMS_THRESHOLD: u32 = 5;
+pub use tokeira_storage::reported_problems::{
+    REPORTED_PROBLEMS_THRESHOLD, WorkflowTaskReportedProblem, reported_problem_from_state,
+};
 
-/// v1.31.0 defaults worker-shutdown poll cancellation off
-/// (`common/dynamicconfig/constants.go:3207-3212 @ v1.31.0`).
+/// v1.32.0 defaults worker-shutdown poll cancellation off
+/// (`common/dynamicconfig/constants.go:3597-3602 @ v1.32.0`).
 const CANCEL_WORKER_POLLS_ON_SHUTDOWN: bool = false;
 
 /// Time a polled task's start may take once matching has handed it to the poll,
-/// independent of what remains of the poll's wait. v1.31.0 gives a matched task's
+/// independent of what remains of the poll's wait. v1.32.0 gives a matched task's
 /// `Record*TaskStarted` call a fresh context of this length under the caller's context,
 /// because the long poll's own budget is unsuitable for the start
 /// (`recordTaskStartedDefaultTimeout`, `newRecordTaskStartedContext` in
-/// `service/matching/matching_engine.go @ v1.31.0`). Without it a task matched in the
+/// `service/matching/matching_engine.go @ v1.32.0`). Without it a task matched in the
 /// poll's last moments fails to start.
 ///
-/// v1.31.0 shortens this to one second for a sync-matched task, whose producer blocks
+/// v1.32.0 shortens this to one second for a sync-matched task, whose producer blocks
 /// on the poll's reply (`recordTaskStartedSyncMatchTimeout`, `isSyncMatchTask` in
-/// `service/matching/task.go @ v1.31.0`). Tokeira has no such producer: publication to
+/// `service/matching/task.go @ v1.32.0`). Tokeira has no such producer: publication to
 /// the broker never waits for a poll to start the task, and the reserved-poll hand-off
 /// delivers a task its producer already started. Every start a poll makes is therefore
 /// the backlog case, and takes this budget.
 const POLLED_TASK_START_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The instant a polled task's start must finish by: [`POLLED_TASK_START_BUDGET`] from
-/// `now`, but never past the caller's deadline, since v1.31.0 derives the start's context
+/// `now`, but never past the caller's deadline, since v1.32.0 derives the start's context
 /// from the caller's.
 fn polled_task_start_deadline(
     now: tokio::time::Instant,
@@ -204,6 +244,16 @@ fn polled_task_start_deadline(
 ) -> tokio::time::Instant {
     let budget = now + POLLED_TASK_START_BUDGET;
     caller_deadline.map_or(budget, |caller| caller.min(budget))
+}
+
+/// A poll's wait after a discarded task for a caller with no wait of its own to
+/// compute: whatever remains of `timeout_after` from now, so every iteration ends
+/// together.
+fn fixed_poll_wait(
+    timeout_after: std::time::Duration,
+) -> impl Fn() -> std::time::Duration + Send + Sync {
+    let deadline = tokio::time::Instant::now() + timeout_after;
+    move || deadline.saturating_duration_since(tokio::time::Instant::now())
 }
 
 #[cfg(not(feature = "conformance"))]
@@ -218,71 +268,6 @@ fn cancel_worker_polls_on_shutdown() -> bool {
     crate::conformance::reads()
         .get_bool("frontend.enableCancelWorkerPollsOnShutdown")
         .unwrap_or(CANCEL_WORKER_POLLS_ON_SHUTDOWN)
-}
-
-/// The live reported-problems threshold consulted when deriving
-/// `TemporalReportedProblems`. In a production build this is exactly the pinned
-/// [`REPORTED_PROBLEMS_THRESHOLD`].
-#[cfg(not(feature = "conformance"))]
-#[inline]
-fn reported_problems_threshold() -> u32 {
-    REPORTED_PROBLEMS_THRESHOLD
-}
-
-/// Conformance builds read the threshold *live* from the override registry at
-/// the consult site — never cached on any state — so a mid-run change (Tier
-/// 3.22 `DynamicConfigChanges` sets it 0 then 2) takes effect on the next
-/// Describe. The key is honoured only when the control service set an override;
-/// otherwise the pinned default stands
-/// (spec `.kiro/specs/conformance-config-override/`).
-#[cfg(feature = "conformance")]
-#[inline]
-fn reported_problems_threshold() -> u32 {
-    let raw = crate::conformance::reads()
-        .get_i64("system.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute");
-    raw.and_then(|value| u32::try_from(value).ok())
-        .unwrap_or(REPORTED_PROBLEMS_THRESHOLD)
-}
-
-/// Reported-problem observation used to derive `TemporalReportedProblems` on
-/// Describe, materialized from committed kernel state.
-#[derive(Clone, Debug, PartialEq)]
-pub struct WorkflowTaskReportedProblem {
-    /// Consecutive problems observed since the last successful WFT completion.
-    pub attempts_since_last_success: u32,
-    /// Identity of the last non-transient WFT problem (v1.31.0's
-    /// `LastWorkflowTaskFailure` oneof).
-    pub problem: tokeira_kernel::WorkflowTaskProblem,
-}
-
-/// Derive the reported problem for a run from its committed state.
-///
-/// The kernel advances `workflow_task_attempts_since_last_success` and
-/// `last_workflow_task_problem` under exactly v1.31.0's `failWorkflowTask`
-/// rules (non-sticky failures and non-sticky start-to-close timeouts count;
-/// success clears), so this is a pure read: publish once the count meets the
-/// threshold and a non-transient problem identity exists
-/// (`workflow_task_state_machine.go:1050-1054`,
-/// `mutable_state_impl.go:6478-6491 @ v1.31.0`).
-///
-/// The threshold is read *live* via `reported_problems_threshold`, so a
-/// mid-run override takes effect on the next call (Tier 3.22
-/// `DynamicConfigChanges`). A zero threshold disables publication, matching
-/// v1.31.0's dynamic-config semantics.
-pub fn reported_problem_from_state(
-    state: &tokeira_kernel::WorkflowState,
-) -> Option<WorkflowTaskReportedProblem> {
-    let threshold = reported_problems_threshold();
-    if threshold == 0 || state.workflow_task_attempts_since_last_success < threshold {
-        return None;
-    }
-    state
-        .last_workflow_task_problem
-        .clone()
-        .map(|problem| WorkflowTaskReportedProblem {
-            attempts_since_last_success: state.workflow_task_attempts_since_last_success,
-            problem,
-        })
 }
 
 /// A node's active acquisition of a partition's home bundle.
@@ -370,23 +355,24 @@ pub struct TokeiraRuntime<R> {
     /// Runtime-local Nexus timeout tracking.
     nexus_timeout_tracking: NexusTimeoutTrackingState,
     /// Runs whose worker attempted to close past buffered events (an
-    /// `UnhandledCommand`-rejected close). While set AND a started WFT is in
-    /// flight, new signals are rejected with `WorkflowClosing` — the
-    /// in-memory mirror of v1.31.0's volatile
-    /// `MutableStateImpl.workflowCloseAttempted` (mutable_state_impl.go:191,
-    /// set at workflow_task_state_machine.go:924-928; checked by
-    /// signal_workflow_util.go:63-70). The lane clears it whenever a started
-    /// task closes and sets it again only for an UnhandledCommand failure
-    /// (workflow_task_state_machine.go:1094-1108 @ v1.31.0).
-    close_attempt_tracking: Arc<std::sync::Mutex<std::collections::HashSet<RunKey>>>,
+    /// `UnhandledCommand`-rejected close). The lane clears a run's mark
+    /// whenever a started task closes and sets it again only for an
+    /// UnhandledCommand failure
+    /// (service/history/workflow/workflow_task_state_machine.go:963, 1146
+    /// @ v1.32.0).
+    close_attempt_tracking: CloseAttempts,
     /// Runtime-local index of `BackingOff` completion callbacks to re-fire.
     completion_callback_tracking: CompletionCallbackTrackingState,
     /// In-memory Nexus worker-task broker.
     nexus_task_broker: NexusTaskBroker,
     /// Current endpoint routing table used by Nexus delivery and backlog recovery.
     nexus_registry: NexusEndpointRegistry,
+    pub(crate) schedule_watchers: crate::schedule::ScheduleWatchers,
     /// In-memory update caller registry.
     update_registry: UpdateRegistry,
+    /// Cancelled by [`Self::stop_polls`]: a caller that waits for an update's
+    /// stage gets the answer of its own timeout.
+    update_waits_stopped: CancellationToken,
     /// Run-local buffered consistent queries.
     buffered_queries: BufferedQueryRegistry,
     /// Observational registry of worker version metadata.
@@ -399,15 +385,8 @@ pub struct TokeiraRuntime<R> {
     worker_compute_queue_metrics: crate::WorkerComputeQueueMetrics,
     /// Runtime-local backlog fairness state.
     fairness_state: FairnessState,
-    /// Optional durable Worker Deployment registry used for v2 routing decisions.
-    worker_deployment_repository: Option<Arc<dyn WorkerDeploymentRepository>>,
-    /// Runtime-scoped Worker Deployment registry, including its membership and
-    /// reactivation caches.
-    ///
-    /// This must be constructed once rather than per adapter call: both caches
-    /// deliberately retain positive and negative observations across public RPCs
-    /// (`version_membership_cache.go` and `version_reactivation_signal_cache.go @
-    /// v1.31.0`).
+    /// Share positive and negative membership observations across RPCs
+    /// (common/worker_versioning/worker_versioning.go:711-743 @ v1.32.0).
     worker_deployment_registry: Arc<RwLock<Option<DeploymentRegistry>>>,
     /// Background Nexus-timeout scanner task.
     nexus_timeout_scanner_handle: Option<tokio::task::JoinHandle<()>>,
@@ -430,9 +409,17 @@ pub struct TokeiraRuntime<R> {
     /// Cancellation token for worker-heartbeat maintenance.
     heartbeat_maintenance_cancel: CancellationToken,
     /// Runtime-local shard ownership view.
+    ///
+    /// No guard may live across a call on the runtime, because many of its methods take
+    /// this lock themselves. `std::sync::RwLock` lets a waiting writer go before new
+    /// readers, so a thread that reads twice waits for a writer that waits for its first
+    /// guard, and every later reader waits with them. Code that also needs a tracker's
+    /// lock takes this one first.
     shard_owner: Arc<RwLock<ShardOwner>>,
     /// Shared runtime drain state used by membership and admission.
     runtime_drain: Arc<RuntimeDrain>,
+    /// What the membership client learns of its controllers' release.
+    controller_release: watch::Sender<ControllerRelease>,
     /// Stable owner identity for lease operations.
     owner_identity: String,
     /// Endpoint persisted with lease rows for controller-sourced routing.
@@ -502,6 +489,8 @@ pub enum StartWorkflowResult {
     Started {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
         mutation_metadata: MutationMetadata,
         /// First WFT committed as started for inline eager delivery.
         eager_workflow_task: Option<StartedWorkflowTask>,
@@ -509,28 +498,42 @@ pub enum StartWorkflowResult {
     UsedExisting {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
     },
-    /// A retried start whose RequestId already authored the open incumbent's
-    /// `WorkflowExecutionStarted` is deduped to that run. v1.31.0 returns this as
-    /// `Started: true` with the incumbent's status (startworkflow/api.go:332-336,
-    /// respondToRetriedRequest). No new run is created.
+    /// A start whose request ID the workflow's current run already records,
+    /// open or closed, is answered from that run and starts nothing
+    /// (`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`).
     Deduped {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
         execution_status: ExecutionStatus,
+        /// Whether the request ID authored the run's
+        /// `WorkflowExecutionStarted` event. Such a call is a retry of the
+        /// start and is answered as started. An ID the run records against
+        /// another event, one that an earlier start attached to it or an
+        /// update's, is answered as not started, with a link to the request
+        /// ID in place of the start event's.
+        started_by_request: bool,
         /// Still-live first WFT reconstructed for an eager request-id retry.
         eager_workflow_task: Option<StartedWorkflowTask>,
     },
     Rejected {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
+        /// Request that authored the resolved run's start event.
+        start_request_id: String,
         reason: StartRejectReason,
     },
 }
 
 /// Why a start (or signal-with-start) was rejected against the incumbent run.
-/// The edge renders each as v1.31.0's exact `WorkflowExecutionAlreadyStarted`
-/// message (`workflow_id_dedup.go:95-129 @ v1.31.0`) — the corpus asserts the
+/// The edge renders each as v1.32.0's exact `WorkflowExecutionAlreadyStarted`
+/// message (`workflow_id_dedup.go:99-134 @ v1.32.0`) — the corpus asserts the
 /// policy-specific suffixes verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartRejectReason {
@@ -545,13 +548,20 @@ pub enum StartRejectReason {
 
 /// Result of the composed Update-with-Start (`ExecuteMultiOperation`,
 /// exactly `[Start, Update]`): both legs' outcomes plus whether the start
-/// created a new run (`multioperation/api.go @ v1.31.0`).
+/// created a new run (`multioperation/api.go @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiOperationResult {
     pub run_key: RunKey,
     pub run_id: RunId,
+    /// Chain head of the run resolved by the start leg.
+    pub first_execution_run_id: RunId,
     /// Whether the start leg created a new run (false on attach/dedup/replay).
     pub started: bool,
+    /// The update had already completed on the run when the request arrived:
+    /// neither leg changed anything, and `update` is the stored outcome. The
+    /// edge answers this case without links
+    /// (`service/history/api/multioperation/api.go:193-205 @ v1.32.0`).
+    pub update_already_completed: bool,
     /// Execution status reported on the start response.
     pub execution_status: ExecutionStatus,
     /// The update leg's lifecycle snapshot (stage + outcome).
@@ -560,22 +570,21 @@ pub struct MultiOperationResult {
 
 /// Refusals of an Update-with-Start's start that apply only on some of the
 /// call's paths. None applies where the call uses a workflow that exists and
-/// starts no run: a completed update's replay; on a running workflow, a known
-/// update or USE_EXISTING; and a start whose request ID the latest run,
-/// running or closed, records as its start.
+/// starts no run: the return of an update the run has completed, and, on a
+/// running workflow, a known update, a start whose request ID the run records
+/// as its start, or USE_EXISTING.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewRunRefusals {
-    /// A fault among the checks v1.31.0's history service makes of a start
-    /// (its input, memo and versioning override). It is answered on every
-    /// path that would start a run or apply the ID policies, before those
-    /// policies.
+    /// A fault among the checks the history service makes of a start (its
+    /// input, memo and versioning override). It is answered on every other
+    /// path, a closed run's included, before the ID policies.
     pub history: Option<String>,
     /// Whether to check, after `history` and on the same paths, that the
     /// start's pinned version is present in its task queue: the last of
     /// history's checks of a start
-    /// (`common/worker_versioning/worker_versioning.go:685-706 @ v1.31.0`).
+    /// (`common/worker_versioning/worker_versioning.go:762-787 @ v1.32.0`).
     pub pinned_version_membership: bool,
-    /// A refusal of Tokeira's own, of a field v1.31.0 does not check. It is
+    /// A refusal of Tokeira's own, of a field v1.32.0 does not check. It is
     /// answered only where a run is about to be started, after the ID
     /// policies and before any write.
     pub own: Option<String>,
@@ -595,7 +604,7 @@ pub struct NewRunRefused {
 /// own error, the sibling carries Aborted + `MultiOperationExecutionAborted`,
 /// the top-level code is the first failing op's, and the message is
 /// "Update-with-Start could not be executed."
-/// (`serviceerror.MultiOperationExecution.Status()` @ v1.31.0).
+/// (`serviceerror.MultiOperationExecution.Status()` @ v1.32.0).
 #[derive(Debug, thiserror::Error)]
 pub enum MultiOperationError {
     /// The START leg was rejected by conflict/reuse policy; the update leg
@@ -604,6 +613,10 @@ pub enum MultiOperationError {
     StartRejected {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the rejected incumbent.
+        first_execution_run_id: RunId,
+        /// Request that originally started the rejected incumbent.
+        start_request_id: String,
         reason: StartRejectReason,
     },
     /// The START leg is refused by a check that applies only when the call
@@ -616,6 +629,23 @@ pub enum MultiOperationError {
     /// as the sibling.
     #[error("update-with-start start leg refused: {0}")]
     StartVersionRefused(#[source] crate::deployment_registry::RegistryError),
+    /// The workflow's latest run is closed and records the start's request
+    /// ID as its start, so the start is deduplicated against that run and
+    /// starts nothing, leaving no run for the update. The text is v1.32.0's
+    /// error for the START leg, an Unavailable; the update leg aborts as the
+    /// sibling (`service/history/api/multioperation/api.go:354-367`;
+    /// `service/history/api/startworkflow/api.go:338-359, 887-900 @ v1.32.0`).
+    #[error("Workflow was not started: StartDeduped")]
+    StartDeduped,
+    /// The START leg lost the workflow's current run to another call in every
+    /// round it may take, and started nothing; the update leg aborts as the
+    /// sibling. The caller gets Unavailable, as for a lost start, because a later
+    /// try can succeed. That is a deliberate difference: when the store refuses the
+    /// create, v1.32.0 answers Unknown and doesn't try again
+    /// (`service/history/api/multioperation/api.go:344-353, 399-418`;
+    /// `common/util.go:356-374 @ v1.32.0`).
+    #[error("{}", crate::errors::START_LOST)]
+    StartLost,
     /// The START leg would have created a run while the engine is
     /// overloaded; the update leg aborts as the sibling. Nothing was written.
     #[error("update-with-start start leg refused: {0}")]
@@ -635,14 +665,22 @@ pub enum SignalWithStartResult {
     Started {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
     },
     Signaled {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
     },
     Rejected {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
+        /// Request that authored the resolved run's start event.
+        start_request_id: String,
         reason: StartRejectReason,
     },
 }
@@ -677,28 +715,44 @@ impl Default for RuntimeConfig {
 
 #[derive(Clone, Debug, PartialEq)]
 enum ConflictResolution {
-    Absent,
+    /// The call may start a run: the workflow has none, or a closed one that
+    /// the reuse policy lets another follow.
+    StartNew {
+        /// What the decision was made on. The start's commit compares it.
+        seen: CurrentRunSeen,
+    },
     UseExisting {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
     },
     TerminateAndStart {
         run_key: RunKey,
     },
-    ClosedAllowReuse,
     Rejected {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
+        /// Request that authored the resolved run's start event.
+        start_request_id: String,
         reason: StartRejectReason,
     },
-    /// The incoming RequestId already authored the open incumbent's
-    /// `WorkflowExecutionStarted`: this is a retry of the original start and is
-    /// deduped to the incumbent before any conflict policy applies (v1.31.0
-    /// handleConflict, startworkflow/api.go:329-338).
+    /// The current run, open or closed, records the incoming request ID: the
+    /// start is deduplicated against that run before any conflict or reuse
+    /// policy applies (`handleConflict`,
+    /// `service/history/api/startworkflow/api.go:338-359 @ v1.32.0`).
     DedupRetried {
         run_key: RunKey,
         run_id: RunId,
+        /// Chain head of the resolved run, retained across every successor.
+        first_execution_run_id: RunId,
         execution_status: ExecutionStatus,
+        /// Whether the ID authored the run's start event, which makes the call
+        /// a retry of that start; otherwise the run records it against
+        /// another event.
+        started_by_request: bool,
     },
 }
 
@@ -735,11 +789,6 @@ where
     /// ownership, node endpoint) and delegates inward, so all paths
     /// converge on `new_with_nexus_and_shards_and_endpoint`, the single place
     /// that actually wires brokers, lanes, and scanners.
-    /// # Panics
-    ///
-    /// The repository must report completed execution-placement preparation.
-    /// Fresh memory stores are ready immediately; restored memory and DSQL
-    /// repositories require [`tokeira_storage::prepare_execution_placement`].
     pub fn new(
         repo: Arc<R>,
         lane_count: usize,
@@ -762,10 +811,6 @@ where
     }
 
     /// Construct using runtime configuration and the defaults of [`Self::new`].
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_config(repo: Arc<R>, runtime_config: RuntimeConfig) -> Self {
         Self::new(
             repo,
@@ -777,10 +822,6 @@ where
     }
 
     /// Construct with explicit Nexus dependencies and a single seeded shard.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus(
         repo: Arc<R>,
         lane_count: usize,
@@ -811,10 +852,6 @@ where
     }
 
     /// Construct from runtime configuration and explicit Nexus dependencies.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus_config(
         repo: Arc<R>,
         runtime_config: RuntimeConfig,
@@ -837,10 +874,6 @@ where
     }
 
     /// Construct with explicit shard ownership configuration.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus_and_shards(
         repo: Arc<R>,
         lane_count: usize,
@@ -877,10 +910,6 @@ where
     }
 
     /// Construct with explicit ownership, endpoint and namespace resolution.
-    ///
-    /// # Panics
-    ///
-    /// As with [`Self::new`], placement preparation must complete first.
     pub fn new_with_nexus_and_shards_and_endpoint(
         repo: Arc<R>,
         lane_count: usize,
@@ -925,7 +954,6 @@ where
     }
 
     /// Construct the same serving graph with an explicit startup policy.
-    /// Placement preparation must complete before this call, as with [`Self::new`].
     pub fn new_with_construction(
         repo: Arc<R>,
         lane_count: usize,
@@ -949,10 +977,6 @@ where
         clock: Arc<dyn Clock>,
         construction: crate::construction::RuntimeConstruction,
     ) -> Self {
-        assert!(
-            repo.placement_ready() && repo.outbound_ready(),
-            "prepare_execution_placement and outbound-recovery preparation must complete before runtime construction"
-        );
         #[cfg(feature = "test-support")]
         let hint_gate = construction.hint_gate().cloned();
         let identities = construction.identities;
@@ -984,11 +1008,12 @@ where
         let wft_timeout_tracking = WftTimeoutTrackingState::default();
         #[cfg(feature = "test-support")]
         let wft_timeout_tracking = wft_timeout_tracking.with_hint_gate(hint_gate.clone());
-        let close_attempt_tracking =
-            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
-        let activity_tracking = ActivityTrackingState::default();
+        let close_attempt_tracking = CloseAttempts::default();
+        let activity_tracking =
+            ActivityTrackingState::default().with_metric_namespaces(namespace_resolver.clone());
         let nexus_timeout_tracking = NexusTimeoutTrackingState::default();
-        let completion_callback_tracking = CompletionCallbackTrackingState::default();
+        let completion_callback_tracking =
+            CompletionCallbackTrackingState::with_run_capacity(config.cache_max_entries);
         #[cfg(feature = "test-support")]
         {
             shard_owner
@@ -1023,15 +1048,23 @@ where
             scanner: completion_callback_scanner_config,
         } = nexus_completion;
         let update_registry = UpdateRegistry::new();
-        let buffered_queries = BufferedQueryRegistry::default();
+        let schedule_watchers = crate::schedule::ScheduleWatchers::default();
+        let buffered_queries = BufferedQueryRegistry::new(clock.clone());
         let worker_registry = WorkerRegistry::default();
         let worker_deployment_registry = Arc::new(RwLock::new(None));
         let runtime_shutdown = construction.tasks;
         let background = !runtime_shutdown.is_manual();
-        let nexus_task_broker =
-            NexusTaskBroker::default().with_stack(identities.clone(), runtime_shutdown.clone());
+        let nexus_task_broker = NexusTaskBroker::default().with_stack(
+            identities.clone(),
+            runtime_shutdown.clone(),
+            worker_deployment_registry.clone(),
+        );
         #[cfg(feature = "test-support")]
         let nexus_task_broker = nexus_task_broker.with_hint_gate(hint_gate.clone());
+        let nexus_timeout_tracking = NexusTimeoutTrackingState {
+            broker: Some(nexus_task_broker.clone()),
+            ..nexus_timeout_tracking
+        };
         #[cfg(feature = "test-support")]
         let pass_configs = (
             timer_config.clone(),
@@ -1075,7 +1108,9 @@ where
         // The publisher needs lane handles to route follow-up work (child
         // resolutions, continue-as-new starts), but the lanes don't exist yet.
         // Share a slot the publisher captures now and we backfill once the
-        // lanes are spawned, breaking the construction-order cycle.
+        // lanes are spawned, breaking the construction-order cycle. Whatever a
+        // lane owns holds the slot weakly: the handles in it keep every lane
+        // alive. The outbound publisher below keeps it for the runtime.
         let shared_lanes = Arc::new(Mutex::new(Vec::with_capacity(lane_count)));
         // Precise in-memory timers for speculative workflow tasks share the
         // `shared_lanes` slot (backfilled below) to submit timeouts, and are
@@ -1084,7 +1119,7 @@ where
         // speculative-wft R.2).
         wft_timeout_tracking.set_speculative(
             crate::speculative_timer::SpeculativeTimerSet::new(
-                shared_lanes.clone(),
+                Arc::downgrade(&shared_lanes),
                 lane_count,
                 clock.clone(),
             )
@@ -1093,6 +1128,7 @@ where
         #[cfg(test)]
         let publication_failure = Arc::new(Mutex::new(None));
         let outbound_wake = Arc::new(tokio::sync::Notify::new());
+        let announced = Arc::<crate::outbound::announced::Announced>::default();
         // One set of activation slots for every lane on the node, so a busy
         // lane can use slots idle lanes leave free; see
         // `node_activation_bound` for why `N` is what it is.
@@ -1118,12 +1154,15 @@ where
                     activity_tracking.clone(),
                     delivery_metrics.clone(),
                 )
+                .owned_by_lane()
                 .with_workflow_delivery(workflow_delivery.clone())
                 .with_activity_delivery(activity_delivery.clone())
                 .with_identity_source(identities.clone())
                 .with_outbound_wake(outbound_wake.clone())
+                .with_announced(announced.clone())
                 .with_namespace_resolver(namespace_resolver.clone())
                 .with_worker_deployment_registry(worker_deployment_registry.clone())
+                .with_waiting_queries(buffered_queries.clone(), runtime_shutdown.clone())
                 .with_clock(clock.clone());
                 #[cfg(feature = "test-support")]
                 let publisher = publisher.with_hint_gate(hint_gate.clone());
@@ -1144,6 +1183,7 @@ where
                     wft_timeout_tracking.clone(),
                     nexus_timeout_tracking.clone(),
                     update_registry.clone(),
+                    schedule_watchers.clone(),
                     close_attempt_tracking.clone(),
                     config.clone(),
                     clock.clone(),
@@ -1302,8 +1342,10 @@ where
         .with_activity_delivery(activity_delivery.clone())
         .with_identity_source(identities.clone())
         .with_outbound_wake(outbound_wake.clone())
+        .with_announced(announced)
         .with_namespace_resolver(namespace_resolver.clone())
         .with_worker_deployment_registry(worker_deployment_registry.clone())
+        .with_waiting_queries(buffered_queries.clone(), runtime_shutdown.clone())
         .with_clock(clock.clone());
         #[cfg(feature = "test-support")]
         let completion_scanner_publisher =
@@ -1417,6 +1459,8 @@ where
             nexus_task_broker,
             nexus_registry,
             update_registry,
+            update_waits_stopped: CancellationToken::new(),
+            schedule_watchers,
             buffered_queries,
             worker_registry,
             heartbeat_store,
@@ -1435,10 +1479,10 @@ where
             heartbeat_maintenance_cancel,
             shard_owner,
             runtime_drain,
+            controller_release: watch::Sender::default(),
             owner_identity,
             node_endpoint,
             runtime_shutdown,
-            worker_deployment_repository: None,
             worker_deployment_registry,
             workflow_delivery,
             activity_delivery,
@@ -1482,6 +1526,11 @@ where
 
     /// Select startup-static eager activity policy for every namespace.
     /// The conformance-only read seam may override this per completion.
+    ///
+    /// A runtime built without this call starts no activity eagerly. The
+    /// engine always makes the call with
+    /// `policy.compatibility.enable_activity_eager_execution`, which is on by
+    /// default.
     pub fn with_activity_eager_execution(mut self, enabled: bool) -> Self {
         self.enable_activity_eager_execution = enabled;
         self
@@ -1522,6 +1571,22 @@ where
         self
     }
 
+    /// Whether this node holds the execution home, in any state from acquisition
+    /// until it lets go.
+    ///
+    /// The edge asks this before it reads a run (`online-upgrades` criterion
+    /// 11.1). It is this node's own record, so it answers during a handover, when
+    /// a published route can already name the next owner. It admits no write: a
+    /// home that is still sweeping, or whose lease has run out, is held here and
+    /// the runtime refuses the command.
+    pub fn holds_execution_home(&self, home: ShardId) -> bool {
+        self.shard_owner
+            .read()
+            .expect("shard_owner lock poisoned")
+            .epoch_of(home)
+            .is_some()
+    }
+
     /// This node's acquisition of the home bundle of projection partition
     /// `partition`, `bundle_for_partition(partition, bundle_count)`, while the
     /// acquisition is active. It is the home that serves the partition's task queues,
@@ -1536,6 +1601,57 @@ where
                 generation: home.generation,
                 cancel: home.cancel,
             })
+    }
+
+    /// Which of `builds` had a worker poll one of `queues` recently, as recorded
+    /// here. `None` unless this node is the active home of every queue, because
+    /// only a queue's home records its polls.
+    pub fn builds_polled_here(
+        &self,
+        namespace_id: NamespaceId,
+        deployment: &DeploymentName,
+        builds: &BTreeSet<tokeira_storage::BuildId>,
+        queues: &BTreeSet<VersionTaskQueue>,
+    ) -> Option<BTreeSet<tokeira_storage::BuildId>> {
+        let registry = self.deployment_registry()?;
+        queues
+            .iter()
+            .all(|queue| self.is_queue_home(namespace_id, &queue.name))
+            .then(|| {
+                let now = self.clock.now();
+                registry.builds_polled_here(namespace_id, deployment, builds, queues, now)
+            })
+    }
+
+    /// Whether this node is the active home of a task queue, which is the same for
+    /// every type of task.
+    fn is_queue_home(&self, namespace_id: NamespaceId, task_queue: &str) -> bool {
+        let queue = QueueKey {
+            namespace_id,
+            task_queue: TaskQueueName(task_queue.to_owned()),
+            task_kind: TaskKind::Workflow,
+            deployment: None,
+            build_id: None,
+        };
+        crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), &queue).is_some()
+    }
+
+    /// Let Nexus tasks reach workers that poll at other nodes. Call it once, before this
+    /// node serves. A node that belongs to no fleet leaves it out.
+    pub fn join_nexus_fleet(&self, peers: Arc<dyn crate::nexus::NexusTaskPeers>) {
+        self.nexus_task_broker.join_fleet(crate::nexus::Fleet {
+            homes: self.discovery.1.clone(),
+            peers,
+        });
+    }
+
+    /// This node's hold on the bundle of a Nexus task queue, if it has one.
+    pub fn nexus_queue_hold(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: &TaskQueueName,
+    ) -> Option<crate::nexus::NexusQueueHold> {
+        self.discovery.1.nexus_home(namespace_id, task_queue).1
     }
 
     /// Wait for seeded startup reconstruction. A failure leaves the home
@@ -1561,23 +1677,37 @@ where
     /// Attach a durable Worker Deployment registry, enabling version-aware
     /// (v2) task routing. Without it traffic is dispatched unversioned;
     /// routing must not depend on this being present.
+    ///
+    /// The registry writes every form of this release. A process on a store that
+    /// nodes of the release before may share uses [`Self::with_worker_deployments`].
     pub fn with_worker_deployment_repository(
-        mut self,
+        self,
         repository: Arc<dyn WorkerDeploymentRepository>,
+    ) -> Self {
+        self.with_worker_deployments(repository, SharedFormsHandle::new(SharedForms::Current))
+    }
+
+    /// Attach a durable Worker Deployment registry that writes only the forms
+    /// that `shared_forms` allows, the handle that the process read at its start.
+    pub fn with_worker_deployments(
+        self,
+        repository: Arc<dyn WorkerDeploymentRepository>,
+        shared_forms: SharedFormsHandle,
     ) -> Self {
         *self
             .worker_deployment_registry
             .write()
             .expect("worker deployment registry lock poisoned") = Some(
             DeploymentRegistry::with_clock_and_repositories(
-                repository.clone(),
+                repository,
                 self.repo.clone(),
                 self.worker_registry.clone(),
                 self.clock.clone(),
             )
+            .with_shared_forms(shared_forms)
+            .with_shutdown(self.runtime_shutdown.clone())
             .with_identity_source(self.identities.clone()),
         );
-        self.worker_deployment_repository = Some(repository);
         self
     }
 
@@ -1597,7 +1727,7 @@ where
 
     /// Share one typed startup delivery policy with workflow and activity brokers.
     ///
-    /// Nexus task transport has no public `Priority` metadata in the v1.31.0
+    /// Nexus task transport has no public `Priority` metadata in the v1.32.0
     /// surface, so it continues to consume only its live task-queue rate policy.
     pub fn with_delivery_mode_provider(
         self,
@@ -1659,28 +1789,6 @@ where
             .collect()
     }
 
-    /// Snapshot live and durable backlog once, grouped by effective priority.
-    pub async fn task_queue_backlog_stats_by_priority(
-        &self,
-        queue: &QueueKey,
-    ) -> crate::PriorityBacklogStats {
-        let mut stats = match queue.task_kind {
-            TaskKind::Workflow => self.broker.backlog_stats_by_priority(queue).await,
-            TaskKind::Activity => {
-                self.activity_broker
-                    .volatile_backlog_stats_by_priority(queue)
-                    .await
-            }
-        };
-        if queue.task_kind == TaskKind::Workflow {
-            self.merge_workflow_dispatch_stats(queue, false, &mut stats)
-                .await;
-        } else {
-            self.merge_activity_dispatch_stats(queue, &mut stats).await;
-        }
-        stats
-    }
-
     /// Snapshot a directly addressed sticky workflow queue by priority band.
     ///
     /// This is a read-only matching observation. It does not make sticky work part
@@ -1690,17 +1798,6 @@ where
         queue: &QueueKey,
     ) -> crate::PriorityBacklogStats {
         let mut stats = self.broker.sticky_backlog_stats_by_priority(queue).await;
-        self.merge_workflow_dispatch_stats(queue, true, &mut stats)
-            .await;
-        stats
-    }
-
-    async fn merge_workflow_dispatch_stats(
-        &self,
-        queue: &QueueKey,
-        sticky: bool,
-        stats: &mut crate::PriorityBacklogStats,
-    ) {
         let source = crate::discovery::WorkflowSource {
             repo: self.repo.clone(),
             registry: self.worker_deployment_registry.clone(),
@@ -1712,84 +1809,44 @@ where
             let mut pages_left = 4usize;
             let limit =
                 std::num::NonZeroU32::new(crate::discovery::PAGE_SIZE).expect("nonzero page");
-            if sticky {
-                // Sticky intent is deliberately absent from the normal queue
-                // index. This rarely used diagnostic walks bounded home pages;
-                // it never widens the normal discovery query to include sticky work.
-                let count = self
-                    .shard_owner
-                    .read()
-                    .expect("shard owner lock poisoned")
-                    .shard_count();
-                for id in 0..count {
-                    let mut after = None;
-                    loop {
-                        if pages_left == 0 {
-                            return Ok(());
-                        }
-                        pages_left -= 1;
-                        let keys = self
-                            .repo
-                            .list_workflow_dispatch_for_home(ShardId(id), after, limit)
-                            .await?;
-                        for key in &keys {
-                            let LoadedRun::Existing(state) = self.repo.load_run(*key).await? else {
-                                continue;
-                            };
-                            if let Some(row) =
-                                tokeira_storage::derive_workflow_dispatch(&state, ShardId(id))
-                                && row.sticky
-                                && row.namespace_id == queue.namespace_id
-                                && row.queue_name == queue.task_queue
-                                && let Some(task) = source.resolve(&row).await?
-                                && task.queue == *queue
-                            {
-                                add_dispatch_stat(stats, &row, self.clock.now());
-                            }
-                        }
-                        if keys.len() < limit.get() as usize {
-                            break;
-                        }
-                        after = keys.last().copied();
+            // Sticky intent is deliberately absent from the normal queue
+            // index. This rarely used diagnostic walks bounded home pages;
+            // it never widens the normal discovery query to include sticky work.
+            let count = self
+                .shard_owner
+                .read()
+                .expect("shard owner lock poisoned")
+                .shard_count();
+            for id in 0..count {
+                let mut after = None;
+                loop {
+                    if pages_left == 0 {
+                        return Ok(());
                     }
-                }
-            } else {
-                let mut routes = vec![tokeira_storage::WorkflowDispatchRouting::Live];
-                if let Some(deployment) = &queue.deployment {
-                    routes.push(tokeira_storage::WorkflowDispatchRouting::Exact {
-                        deployment: deployment.clone(),
-                        build_id: queue.build_id.clone(),
-                    });
-                }
-                for routing in routes {
-                    let range = tokeira_storage::WorkflowDiscoveryRange {
-                        namespace_id: queue.namespace_id,
-                        queue_name: queue.task_queue.clone(),
-                        routing,
-                    };
-                    let mut after = None;
-                    loop {
-                        if pages_left == 0 {
-                            return Ok(());
+                    pages_left -= 1;
+                    let keys = self
+                        .repo
+                        .list_workflow_dispatch_for_home(ShardId(id), after, limit)
+                        .await?;
+                    for key in &keys {
+                        let Some(state) = self.load_counted(*key).await? else {
+                            continue;
+                        };
+                        if let Some(row) =
+                            tokeira_storage::derive_workflow_dispatch(&state, ShardId(id))
+                            && row.sticky
+                            && row.namespace_id == queue.namespace_id
+                            && row.queue_name == queue.task_queue
+                            && let Ok((task, _)) = source.resolve(&row).await?
+                            && task.queue == *queue
+                        {
+                            add_dispatch_stat(&mut stats, &row, self.clock.now());
                         }
-                        pages_left -= 1;
-                        let page = self
-                            .repo
-                            .list_workflow_dispatch_page(&range, after, limit)
-                            .await?;
-                        for row in &page.candidates {
-                            if range.matches(row)
-                                && let Some(task) = source.resolve(row).await?
-                                && task.queue == *queue
-                            {
-                                add_dispatch_stat(stats, row, self.clock.now());
-                            }
-                        }
-                        if page.exhausted {
-                            break;
-                        }
-                        after = page.last_examined;
                     }
+                    if keys.len() < limit.get() as usize {
+                        break;
+                    }
+                    after = keys.last().copied();
                 }
             }
             Ok(())
@@ -1798,83 +1855,15 @@ where
         if let Err(error) = result {
             tracing::warn!(?error, "failed to read workflow dispatch statistics");
         }
+        stats
     }
 
-    async fn merge_activity_dispatch_stats(
-        &self,
-        queue: &QueueKey,
-        stats: &mut crate::PriorityBacklogStats,
-    ) {
-        let source = crate::activity_discovery::ActivitySource {
-            repo: self.repo.clone(),
-            registry: self.worker_deployment_registry.clone(),
-            owner: self.shard_owner.clone(),
-        };
-        let range = tokeira_storage::ActivityDiscoveryRange {
-            namespace_id: queue.namespace_id,
-            queue_name: queue.task_queue.clone(),
-        };
-        let now = self.clock.now();
-        // Matching counts persisted work, including offers handed out but not
-        // started (service/matching/backlog_manager.go:200-207 @ v1.31.0). Future rows
-        // still represent history timers there. Keep this observation bounded
-        // to the same four physical pages as workflow statistics.
-        let mut durable = crate::PriorityBacklogStats::new();
-        let result: Result<()> = async {
-            let mut after = None;
-            let limit =
-                std::num::NonZeroU32::new(crate::discovery::PAGE_SIZE).expect("nonzero page");
-            for _ in 0..4 {
-                let page = self
-                    .repo
-                    .list_activity_dispatch_page(&range, now, after, limit)
-                    .await?;
-                for candidate in page.candidates {
-                    let row = match candidate.row {
-                        Ok(row) => row,
-                        Err(error) => {
-                            tracing::warn!(?error, "activity statistics row decode failed");
-                            continue;
-                        }
-                    };
-                    if range.matches(&row)
-                        && let Some(task) = source.resolve(&row).await?
-                        && task.queue == *queue
-                    {
-                        let priority =
-                            crate::task_ordering::effective_priority(row.priority.as_ref(), None);
-                        let band = durable.entry(i32::from(priority.priority_key)).or_default();
-                        band.count += 1;
-                        let age = (now - row.dispatch_at).try_into().unwrap_or_default();
-                        band.oldest_age = band.oldest_age.max(age);
-                    }
-                }
-                if page.exhausted {
-                    break;
-                }
-                after = page.last_examined;
-            }
-            Ok(())
-        }
-        .await;
-        match result {
-            Ok(()) => crate::broker::merge_priority_stats(stats, durable),
-            Err(error) => {
-                tracing::warn!(
-                    ?error,
-                    ?queue,
-                    "failed to read activity dispatch statistics"
-                );
-            }
-        }
-    }
-
-    /// Cancel outstanding workflow polls and reject subsequent polls for a
-    /// shutting-down worker when the v1.31.0 feature flag is enabled.
+    /// Cancel outstanding polls and refuse new ones for thirty seconds, for a
+    /// shutting-down worker, when the v1.32.0 feature flag is enabled.
     ///
     /// The broker wake makes parked long polls return normally with an empty
     /// response; correctness state is untouched because polls are disposable
-    /// matching state (`workflow_handler.go:3050-3118 @ v1.31.0`).
+    /// matching state (`workflow_handler.go:3072-3129 @ v1.32.0`).
     pub async fn cancel_outstanding_worker_polls(
         &self,
         namespace_id: NamespaceId,
@@ -1901,6 +1890,34 @@ where
                 .await;
         }
         true
+    }
+
+    /// End every wait of a caller that this node can end for it: the open
+    /// workflow, activity and Nexus polls answer empty, a poll that waits to
+    /// register its queue gives up, and a caller that waits for an update's
+    /// stage gets the stage reached so far. Each is the answer that the call
+    /// gives at the end of its own time.
+    ///
+    /// For a node that stops, so there is no way back: a later poll gets no task
+    /// either. It answers empty at once, so whoever still lets polls in has to
+    /// refuse them first, or their workers ask again without a pause.
+    ///
+    /// No call is dropped. One that has taken a task goes on to start it and
+    /// deliver it. A query isn't ended: it has no empty answer, and its worker
+    /// may be about to answer.
+    pub async fn stop_polls(&self) {
+        let deployments = self
+            .worker_deployment_registry
+            .read()
+            .expect("worker deployment registry lock poisoned")
+            .clone();
+        if let Some(deployments) = deployments {
+            deployments.stop_polls();
+        }
+        self.broker.stop_polls().await;
+        self.activity_broker.stop_polls().await;
+        self.nexus_task_broker.stop_polls().await;
+        self.update_waits_stopped.cancel();
     }
 
     pub fn buffered_queries(&self) -> BufferedQueryRegistry {
@@ -1944,30 +1961,6 @@ where
         self.nexus_task_broker.clone()
     }
 
-    pub fn register_worker(
-        &self,
-        worker_identity: WorkerIdentity,
-        namespace_id: NamespaceId,
-        task_queue: TaskQueueName,
-        task_kind: TaskKind,
-        deployment: Option<DeploymentId>,
-        build_id: Option<BuildId>,
-    ) {
-        self.worker_registry.register(
-            WorkerRegistrationKey {
-                worker_identity,
-                namespace_id,
-                task_queue,
-                task_kind,
-            },
-            WorkerVersionMetadata {
-                deployment,
-                build_id,
-                last_seen_at: Some(self.clock.now()),
-            },
-        );
-    }
-
     pub fn worker_registry(&self) -> WorkerRegistry {
         self.worker_registry.clone()
     }
@@ -1994,23 +1987,14 @@ where
         self.update_registry.clone()
     }
 
+    /// Take the committed start's update payloads once. The lane decides
+    /// redelivery from the start kind, independent of the caller's retry hint.
     pub fn pending_update_transports(
         &self,
         run_key: RunKey,
-        include_sent: bool,
-    ) -> Vec<PendingUpdateTransport> {
-        self.update_registry
-            .drain_pending_updates(run_key, include_sent)
-            .into_iter()
-            .map(
-                |(update_id, update_name, input, identity)| PendingUpdateTransport {
-                    update_id,
-                    update_name,
-                    input,
-                    identity,
-                },
-            )
-            .collect()
+        _include_sent: bool,
+    ) -> Vec<AdmittedUpdateRequest> {
+        self.update_registry.drain_pending_updates(run_key, None)
     }
 
     pub fn resolve_update_transport(
@@ -2046,6 +2030,13 @@ where
         self.runtime_drain.clone()
     }
 
+    /// What this node knows of its placement controllers' release, now and as it
+    /// changes. A node that takes no shard because its controllers are older says
+    /// so here. It stays `Unknown` on a node without a controller.
+    pub fn controller_release(&self) -> watch::Receiver<ControllerRelease> {
+        self.controller_release.subscribe()
+    }
+
     /// Snapshot this node's load for a membership heartbeat: owned shards,
     /// per-lane queue pressure, outstanding workflow-task replies, and the
     /// caller-supplied connection headroom.
@@ -2064,25 +2055,26 @@ where
         )
     }
 
-    /// Reject a workflow-task completion whose token was minted under a
-    /// superseded shard epoch.
+    /// Refuse a worker's workflow-task reply as [`NotShardOwner`] while this
+    /// node doesn't hold the run's home, so the worker sends it again.
     ///
-    /// A worker may have polled a task while this node owned the shard, then
-    /// completed it after ownership moved (or this node's lease was fenced).
-    /// Comparing the token's epoch against the current local epoch ensures a
-    /// stale worker's completion can't be admitted on a shard we no longer own;
-    /// the authoritative fence is still the storage commit, this is the cheap
-    /// front-line check.
-    pub(super) async fn validate_workflow_task_token(
-        &self,
-        token: &WorkflowTaskToken,
-    ) -> Result<()> {
+    /// This is only an early check. The epoch in a token never decides a reply:
+    /// a home moves while workers hold tasks, and v1.32.0 accepts the reply from
+    /// whichever node owns the shard then. The run's stored task decides whether
+    /// the token still names it (service/history/api/respondworkflowtaskcompleted/api.go:202-212,
+    /// service/history/api/respondworkflowtaskfailed/api.go:61-69 @ v1.32.0),
+    /// and the commit is fenced by the home's lease at the epoch this node
+    /// holds now, never by the token's. A newer epoch in the token shows only
+    /// that this node isn't the owner ([`Self::ensure_home_answers`]).
+    ///
+    /// It comes before the task is judged, because only the owner answers for
+    /// a task. A node whose lease was taken without its knowing can pass it.
+    /// The lane then refuses only on the stored state, read after the reply
+    /// arrived, where a workflow task that has ended never runs again: each
+    /// retry has its own sequence.
+    pub(super) async fn ensure_reply_home_held(&self, token: &WorkflowTaskToken) -> Result<()> {
         let shard_id = self.shard_id_for(token.run_key).await?;
-        let current_epoch = self.epoch_for_completion_home(shard_id)?;
-        if token.shard_epoch != current_epoch {
-            return Err(NotShardOwner::local(shard_id, current_epoch).into());
-        }
-        Ok(())
+        self.ensure_home_answers(shard_id, token.shard_epoch)
     }
 
     /// Route `run_key` to its owning lane.
@@ -2097,6 +2089,24 @@ where
     #[cfg(test)]
     pub(super) fn lane_index(&self, run_key: RunKey) -> usize {
         crate::scanner::lane_index_for_run_key(run_key, self.lanes.len())
+    }
+
+    /// Leave all new work between workflows to the outbound driver's round.
+    #[cfg(test)]
+    pub(crate) fn lose_announced_work(&self) {
+        self.outbound_publisher.announced.lose();
+    }
+
+    /// The new work that the outbound driver hasn't heard of since the last call.
+    #[cfg(test)]
+    pub(crate) fn take_lost_work(&self) -> Vec<crate::outbound::driver::Work> {
+        self.outbound_publisher.announced.take_lost()
+    }
+
+    /// The other hint of a commit: it brings the outbound driver's next pass forward.
+    #[cfg(test)]
+    pub(crate) fn outbound_wake(&self) -> Arc<tokio::sync::Notify> {
+        self.outbound_publisher.outbound_wake.clone()
     }
 
     /// Cancel the background timer scanner and wait for
@@ -2210,13 +2220,14 @@ where
             // The legacy envelope has no task-type bit. Recheck the incarnation
             // before choosing a publisher; treating speculative work as retained
             // durable intent would omit it from both accounting sources.
+            let source = crate::workflow_delivery::workflow_task_source(&state);
             if pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative {
                 self.broker
-                    .publish_speculative_workflow_task(task, Some(&self.delivery_metrics))
+                    .publish_speculative_workflow_task(task, source, Some(&self.delivery_metrics))
                     .await;
             } else {
                 self.broker
-                    .publish_workflow_task(task, Some(&self.delivery_metrics))
+                    .publish_workflow_task_at_home(task, source, Some(&self.delivery_metrics), None)
                     .await;
             }
             published += 1;
@@ -2261,6 +2272,7 @@ fn is_externally_routed_command(command: &Command) -> bool {
         Command::Start(_)
             | Command::SignalWithStart(_)
             | Command::Update(_)
+            | Command::AttachUpdateCallbacks { .. }
             | Command::Signal(_)
             | Command::Cancel(_)
             | Command::Terminate(_)
@@ -2281,6 +2293,56 @@ fn mutation_metadata(state: &WorkflowState) -> MutationMetadata {
         last_event_id: state.last_event_id,
         execution_status: state.status,
     }
+}
+
+/// A pin whose version must be filled for each options update attempt,
+/// including when the mask selects only priority. The change itself
+/// determines whether to install the resolved override.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImpliedPin {
+    /// Wire behavior, including numeric values unknown to this release.
+    pub behavior: i32,
+    /// A merge error can be raised only after checking the filled version.
+    pub merge_fault: Option<String>,
+}
+
+/// The two versioning checks before completion pagination distinguish the
+/// deprecated deployment's presence from versioned options even if both
+/// resolve to the same version (service/history/api/respondworkflowtaskcompleted/api.go:221-229,261-272 @ v1.32.0).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CompletionDeployment {
+    /// No deployment and no versioned options.
+    #[default]
+    None,
+    /// A nonzero behavior outside the kernel enum with no deployment.
+    /// Refuse after matching the task, just like a recognised behavior.
+    UnknownBehaviorWithoutDeployment,
+    /// A deprecated deployment allows an explicit behavior only.
+    Legacy,
+    /// Versioned options also let a worker retire its legacy version stamp.
+    VersionedOptions,
+}
+
+/// The same byte limit applies to names supplied by a client and workflow
+/// types inherited from a previous run (common/dynamicconfig/constants.go:494-498
+/// and service/history/api/command_attr_validator.go:402-410 @ v1.32.0).
+/// This is part of the API contract, so it stays constant across deployments.
+pub const MAX_ID_LENGTH_LIMIT: usize = 1000;
+
+/// A namespace lookup or validation fault on a continue-as-new command.
+/// The lane must still check the close against the buffered events left
+/// by earlier commands before it can refuse the workflow task.
+#[derive(Clone, Debug)]
+pub enum ContinueAsNewError {
+    /// Unaliasing failed before task queue or other attribute validation.
+    Mapping(String),
+    /// An oversized effective workflow type takes precedence over the queue.
+    WorkflowType(String),
+    /// Timeout or retry policy validation follows queue normalization and
+    /// precedes search attribute values (service/history/api/command_attr_validator.go:418-453 @ v1.32.0).
+    Timing(String),
+    /// A search attribute value needs the effective workflow type and queue.
+    Validation(String),
 }
 
 /// A completion's durable result and its optional completion-owned successor.
@@ -2317,9 +2379,9 @@ pub struct StartedWorkflowTask {
     pub previous_started_event_id: i64,
     /// The run's last persisted event id when this task started. The poll
     /// response reads history only up to here, so an event committed after the
-    /// start cannot reach it; v1.31.0 reads `[firstEventID, nextEventID)` with
+    /// start cannot reach it; v1.32.0 reads `[firstEventID, nextEventID)` with
     /// `nextEventID` fixed when the task starts
-    /// (recordworkflowtaskstarted/api.go:272-276, 419 @ v1.31.0).
+    /// (recordworkflowtaskstarted/api.go:273-277, 420 @ v1.32.0).
     pub last_event_id_at_start: i64,
     /// Whether this task was delivered to the worker that owns sticky cache.
     pub is_sticky_match: bool,
@@ -2347,9 +2409,9 @@ pub struct StartedWorkflowTask {
 
 /// Work returned from the Temporal-compatible workflow poll path.
 ///
-/// Temporal v1.31.0 matches direct legacy queries through the same worker poll
-/// RPC as workflow tasks (`service/matching/matching_engine.go:1084 @
-/// v1.31.0`). Keeping this as an explicit enum prevents query-only activations
+/// Temporal v1.32.0 matches direct legacy queries through the same worker poll
+/// RPC as workflow tasks (`service/matching/matching_engine.go:1116 @
+/// v1.32.0`). Keeping this as an explicit enum prevents query-only activations
 /// from being mistaken for started workflow tasks that advanced history.
 #[derive(Debug)]
 pub enum WorkflowActivation {
@@ -2395,7 +2457,7 @@ pub struct ActivityTaskOffer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartedActivityTask {
     /// Same-request recovery has the narrower public response of Temporal's
-    /// duplicate-start branch (`recordactivitytaskstarted/api.go @ v1.31.0`).
+    /// duplicate-start branch (`recordactivitytaskstarted/api.go @ v1.32.0`).
     pub replayed: bool,
     /// Workflow/activity priority merged at the authoritative start observation.
     pub priority: Option<tokeira_kernel::Priority>,
@@ -2482,7 +2544,7 @@ pub struct UpdateActivitiesOptionsRequest {
     pub priority: tokeira_kernel::ActivityPriorityPatch,
     /// Whether every selected activity restores its first-schedule options.
     pub restore_original_options: bool,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,
@@ -2499,7 +2561,7 @@ pub struct UnpauseActivitiesRequest {
     pub reset_heartbeat: bool,
     /// Maximum random delay before a scheduled activity becomes eligible.
     pub jitter: Option<Duration>,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,
@@ -2518,7 +2580,7 @@ pub struct ResetActivitiesRequest {
     pub jitter: Option<Duration>,
     /// Whether options are restored from the first schedule event.
     pub restore_original_options: bool,
-    /// Caller context used for request dedupe.
+    /// Caller context. Its request id is not recorded, so every call is carried out.
     pub request: RequestContext,
     /// Admission time supplied to the deterministic transition.
     pub now: OffsetDateTime,
@@ -2543,19 +2605,26 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         self.activity_delivery.install_sender(sink);
     }
 
-    /// Admit an authenticated hint without reading a run or acquiring an execution lane.
+    /// Admit an authenticated hint without acquiring an execution lane. The run is
+    /// read, afterwards, only if the queue's routing has just changed.
     pub async fn receive_activity_offer(
         &self,
         offer: crate::ActivityQueueOffer,
         destination: ShardId,
     ) -> crate::ActivityOfferOutcome {
-        self.activity_delivery
+        let task = offer.task.clone();
+        let outcome = self
+            .activity_delivery
             .receive(
                 offer,
                 destination,
                 crate::workflow_offers::OfferSource::Pushed,
             )
-            .await
+            .await;
+        if outcome == crate::ActivityOfferOutcome::Admitted {
+            self.settle_late_activity(&task).await;
+        }
+        outcome
     }
 
     /// Current configured home count, used to validate internal coordinates.
@@ -2587,6 +2656,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             )
             .await;
         crate::workflow_delivery::record_received(&result);
+        if result == Ok(crate::WorkflowOfferOutcome::Admitted) {
+            self.settle_late_workflow_task(&offer.hint.task).await;
+        }
         result
     }
 }
@@ -2597,7 +2669,7 @@ pub(crate) mod tests {
         collections::VecDeque,
         sync::{Arc, Mutex},
     };
-    use tokeira_storage::WriteFence;
+    use tokeira_storage::{WriteFence, reported_problems::reported_problems_threshold};
 
     use proptest::prelude::*;
     use tokio::runtime::Runtime;
@@ -2622,13 +2694,12 @@ pub(crate) mod tests {
         timeout::{
             WorkflowTimeoutEntry, WorkflowTimeoutScannerConfig, WorkflowTimeoutTrackingState,
             WorkflowTimeoutViolation, evaluate_workflow_timeout, scan_workflow_timeouts_once,
-            workflow_timeout_retry_state,
         },
     };
     use tokeira_kernel::{
         CallbackSpec, CallbackState, CallbackTrigger, CompletionCallback, Link, OnConflictOptions,
-        Reject, RetryState, VersioningBehavior, WorkerDeploymentVersionRef,
-        WorkflowTaskFailedCause, WorkflowVersioningInfo,
+        Reject, VersioningBehavior, WorkerDeploymentVersionRef, WorkflowTaskFailedCause,
+        WorkflowVersioningInfo,
     };
     use tokeira_storage::{
         BacklogEntry, BuildId as StoredBuildId, CommitResult, DeploymentName,
@@ -2688,9 +2759,9 @@ pub(crate) mod tests {
         // The kernel carries the accumulator across task rescheduling and
         // zeroes it (plus the problem identity) on completion; the derive
         // publishes only while BOTH survive. A count with no recorded
-        // non-transient problem publishes nothing — v1.31.0's SA composer
+        // non-transient problem publishes nothing — v1.32.0's SA composer
         // renders nothing when `LastWorkflowTaskFailure` is nil
-        // (`mutable_state_impl.go:6478-6491 @ v1.31.0`).
+        // (`mutable_state_impl.go:7002-7015 @ v1.32.0`).
         let above_threshold = REPORTED_PROBLEMS_THRESHOLD + 2;
         let state = reported_problem_state(
             above_threshold,
@@ -2991,7 +3062,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn eager_start_retry_reconstructs_live_task_and_omits_expired() {
         // Feature: edge-eager-dispatch, Property 6: Request-ID retry reconstruction.
-        // v1.31.0 returns the first eager WFT only while attempt 1 remains live;
+        // v1.32.0 returns the first eager WFT only while attempt 1 remains live;
         // reconstructing an elapsed task before its timeout commits would hand
         // the SDK an already-invalid token.
         let repo = Arc::new(InMemoryStore::default());
@@ -3126,7 +3197,8 @@ pub(crate) mod tests {
             reused,
             StartWorkflowResult::UsedExisting {
                 run_key: first.run_key,
-                run_id: first.run_id
+                run_id: first.run_id,
+                first_execution_run_id: first.first_execution_run_id.unwrap_or(first.run_id),
             }
         );
 
@@ -3278,6 +3350,8 @@ pub(crate) mod tests {
             StartWorkflowResult::Rejected {
                 run_key: first.run_key,
                 run_id: first.run_id,
+                first_execution_run_id: first.first_execution_run_id.unwrap_or(first.run_id),
+                start_request_id: first.request.request_id.0.clone(),
                 reason: StartRejectReason::ConflictPolicyFail,
             }
         );
@@ -3423,6 +3497,7 @@ pub(crate) mod tests {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         });
 
@@ -3516,8 +3591,8 @@ pub(crate) mod tests {
             }
         );
         // A worker-flagged non-retryable failure stops retries even when its
-        // type is not in the policy's list (`isRetryable` checks the flag
-        // before the list, retry.go:139-147 @ v1.31.0).
+        // type is not in the policy's list (`IsRetryableFailure` checks the flag
+        // before the list, common/retrypolicy/retry_policy.go:53-62 @ v1.32.0).
         assert_eq!(
             evaluate_activity_retry(
                 &policy,
@@ -3533,7 +3608,7 @@ pub(crate) mod tests {
             }
         );
         // Next attempt would begin past the schedule-to-close expiration →
-        // terminal Timeout (retry.go:108-110 @ v1.31.0).
+        // terminal Timeout (retry.go:108-110 @ v1.32.0).
         assert_eq!(
             evaluate_activity_retry(
                 &policy,
@@ -3689,6 +3764,7 @@ pub(crate) mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -3858,6 +3934,7 @@ pub(crate) mod tests {
         let started_at = OffsetDateTime::now_utc() - Duration::seconds(10);
 
         let both = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -3873,6 +3950,7 @@ pub(crate) mod tests {
         );
 
         let zero = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::ZERO),
@@ -3882,12 +3960,10 @@ pub(crate) mod tests {
             first_run_started_at: None,
             has_retry_policy: false,
         };
-        assert_eq!(
-            evaluate_workflow_timeout(&zero, zero.started_at),
-            Some(WorkflowTimeoutViolation::ExecutionTimeout)
-        );
+        assert_eq!(evaluate_workflow_timeout(&zero, zero.started_at), None);
 
         let none = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: None,
@@ -3903,6 +3979,7 @@ pub(crate) mod tests {
         );
 
         let run_only = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: None,
@@ -3918,6 +3995,7 @@ pub(crate) mod tests {
         );
 
         let exec_only = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -3933,6 +4011,7 @@ pub(crate) mod tests {
         );
 
         let not_elapsed = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(30)),
@@ -3962,16 +4041,11 @@ pub(crate) mod tests {
         assert_eq!(config.max_timeouts_per_scan, 100);
     }
 
-    #[test]
-    fn endpoint_registry_lookup_returns_registered_address() {
-        use crate::nexus::{
-            InMemoryNexusEndpointStore, NexusEndpointSpec, NexusEndpointSpecTarget,
-            NexusEndpointStore,
-        };
-        // The registry now resolves against the live store; seed an endpoint through
-        // the store's create path (server-authored id/version) and resolve by name.
-        let store = std::sync::Arc::new(InMemoryNexusEndpointStore::new());
-        store
+    #[tokio::test]
+    async fn endpoint_registry_lookup_returns_registered_address() {
+        use crate::nexus::{NexusEndpointSpec, NexusEndpointSpecTarget};
+        let registry = NexusEndpointRegistry::default();
+        registry
             .create(
                 NexusEndpointSpec {
                     name: "payments".to_string(),
@@ -3982,11 +4056,13 @@ pub(crate) mod tests {
                 },
                 0,
             )
+            .await
             .expect("create endpoint");
-        let registry = NexusEndpointRegistry::new(store);
         assert_eq!(
             registry
                 .resolve("payments")
+                .await
+                .expect("lookup")
                 .and_then(|config| match &config.target {
                     EndpointTarget::External { address } => Some(address.clone()),
                     EndpointTarget::Worker { .. } => None,
@@ -3994,7 +4070,7 @@ pub(crate) mod tests {
                 .as_deref(),
             Some("http://payments")
         );
-        assert!(registry.resolve("missing").is_none());
+        assert!(registry.resolve("missing").await.expect("lookup").is_none());
     }
 
     #[test]
@@ -4003,6 +4079,7 @@ pub(crate) mod tests {
 
         let scheduled_at = OffsetDateTime::now_utc() - Duration::seconds(10);
         let base = PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: "op".to_string(),
             scheduled_event_id: 11,
             endpoint: "ep".to_string(),
@@ -4015,6 +4092,7 @@ pub(crate) mod tests {
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),
@@ -4039,7 +4117,7 @@ pub(crate) mod tests {
             None
         );
 
-        // A zero timeout means "no deadline" for Nexus (v1.31.0 only emits the
+        // A zero timeout means "no deadline" for Nexus (v1.32.0 only emits the
         // task when the duration is non-zero), so it must not fire.
         let zero = PendingNexusOperation {
             schedule_to_close_timeout: Some(Duration::ZERO),
@@ -4097,6 +4175,7 @@ pub(crate) mod tests {
     fn workflow_timeout_tracking_state_crud() {
         let tracking = WorkflowTimeoutTrackingState::default();
         let entry = WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -4121,12 +4200,13 @@ pub(crate) mod tests {
             chain_extra_secs in 0i64..40,
             use_chain_origin in any::<bool>(),
         ) {
-            let now = OffsetDateTime::now_utc();
+            let now = OffsetDateTime::UNIX_EPOCH;
             let started_at = now - Duration::seconds(elapsed_secs);
             let first_run_started_at = use_chain_origin.then(|| {
                 started_at - Duration::seconds(chain_extra_secs)
             });
             let entry = WorkflowTimeoutEntry {
+                recorded_execution_expiration: None,
                 run_key: RunKey::new(),
             shard_id: ShardId(0),
                 workflow_execution_timeout: exec_secs.map(Duration::seconds),
@@ -4141,40 +4221,17 @@ pub(crate) mod tests {
             let execution_origin =
                 entry.first_run_started_at.unwrap_or(entry.started_at);
             if let Some(exec) = entry.workflow_execution_timeout
-                && (now - execution_origin > exec
-                    || (exec.is_zero() && now >= execution_origin))
+                && exec.is_positive() && now - execution_origin > exec
                 {
                     prop_assert_eq!(result, Some(WorkflowTimeoutViolation::ExecutionTimeout));
                     return Ok(());
                 }
             if let Some(run) = entry.workflow_run_timeout
-                && (now - started_at > run || (run.is_zero() && now >= started_at)) {
+                && run.is_positive() && now - started_at > run {
                     prop_assert_eq!(result, Some(WorkflowTimeoutViolation::RunTimeout));
                     return Ok(());
                 }
             prop_assert_eq!(result, None);
-        }
-    }
-
-    proptest! {
-        #[test]
-        fn property_workflow_timeout_retry_state_derivation(has_retry_policy in any::<bool>()) {
-            let entry = WorkflowTimeoutEntry {
-                run_key: RunKey::new(),
-            shard_id: ShardId(0),
-                workflow_execution_timeout: Some(Duration::seconds(1)),
-                workflow_run_timeout: None,
-                workflow_start_delay: None,
-                started_at: OffsetDateTime::now_utc() - Duration::seconds(10),
-                first_run_started_at: None,
-                has_retry_policy,
-            };
-            let expected = if has_retry_policy {
-                RetryState::Timeout
-            } else {
-                RetryState::RetryPolicyNotSet
-            };
-            prop_assert_eq!(workflow_timeout_retry_state(&entry), expected);
         }
     }
 
@@ -4595,6 +4652,7 @@ pub(crate) mod tests {
                 let tracking = WorkflowTimeoutTrackingState::default();
                 for index in 0..count {
                     tracking.insert(WorkflowTimeoutEntry {
+                        recorded_execution_expiration: None,
                         run_key: RunKey::new(),
             shard_id: ShardId(0),
                         workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -4647,6 +4705,7 @@ pub(crate) mod tests {
                 let mut entries = Vec::new();
                 for _ in 0..count {
                     let entry = WorkflowTimeoutEntry {
+                        recorded_execution_expiration: None,
                         run_key: RunKey::new(),
             shard_id: ShardId(0),
                         workflow_execution_timeout: Some(Duration::seconds(1)),
@@ -4824,6 +4883,15 @@ pub(crate) mod tests {
             panic!("unused in timer scanner tests")
         }
 
+        async fn lookup_run(
+            &self,
+            _namespace_id: tokeira_types::NamespaceId,
+            _workflow_id: &tokeira_types::WorkflowId,
+            _run_id: Option<tokeira_types::RunId>,
+        ) -> Result<Option<tokeira_storage::RunLookup>> {
+            panic!("unused in timer scanner tests")
+        }
+
         async fn list_runs_for_namespace(
             &self,
             _namespace_id: tokeira_types::NamespaceId,
@@ -4832,6 +4900,13 @@ pub(crate) mod tests {
         }
 
         async fn load_run(&self, _run_key: RunKey) -> Result<LoadedRun> {
+            panic!("unused in timer scanner tests")
+        }
+
+        async fn load_run_identity(
+            &self,
+            _run_key: RunKey,
+        ) -> Result<Option<(tokeira_types::NamespaceId, tokeira_types::WorkflowId)>> {
             panic!("unused in timer scanner tests")
         }
 

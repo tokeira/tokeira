@@ -18,8 +18,8 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    ActivityOp, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, RetiredField, TimerOp,
-    Transition, WorkflowState,
+    ActivityOp, CurrentRunSeen, DispatchOp, HistoryEvent, LoadedRun, RequestIdInfo, RetiredField,
+    TimerOp, Transition, WorkflowState,
     state::{
         NexusOperationCancellationState, Priority, VersioningBehavior, VersioningOverride,
         WorkerDeploymentVersionRef,
@@ -27,16 +27,22 @@ use tokeira_kernel::{
 };
 use tokeira_types::{
     ArchetypeId, BuildId as RuntimeBuildId, DeploymentId, EventPrincipal, ExecutionRef,
-    ExecutionStatus, GenerationCounter, Memo, NamespaceId, Payload, Payloads, QueueKey, RequestId,
-    RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch, ShardId, TaskKind, TaskQueueName,
-    TransitionSeq, VisibilityLifecycleState, WorkerIdentity, WorkerTaskOrigin, WorkflowId,
-    WorkflowRuleRecord, WorkflowType,
+    ExecutionStatus, GenerationCounter, IncarnationId, Memo, NamespaceId, Payload, Payloads,
+    QueueKey, RequestId, RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch, ShardId,
+    TaskKind, TaskQueueName, TransitionSeq, VisibilityLifecycleState, WorkerIdentity,
+    WorkerTaskOrigin, WorkflowId, WorkflowRuleRecord, WorkflowType, data_version::DataVersion,
 };
 use uuid::Uuid;
 
 use crate::{
+    ClaimHolder, FailedTake, NodeSighting, SightingWrite, UpgradeRows,
     recovery_index::{RecoveryCursor, RecoveryPage},
     workflow_dispatch::{WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition},
+};
+#[cfg(any(feature = "dsql", feature = "test-support"))]
+use crate::{
+    codec::{RunDecodeError, skip_unreadable_run},
+    recovery_index::row_state,
 };
 
 const WORKER_TASK_PROVENANCE_DIGEST_DOMAIN: &[u8] = b"tokeira-worker-task-provenance-v1\0";
@@ -139,27 +145,26 @@ pub enum CommitResult {
     /// `transition_seq` has moved past the expected
     /// value. The runtime should reload and retry.
     Conflict { reason: String },
-    /// A start collided with an existing OPEN current execution for the same
-    /// `(namespace, workflow_id)`. Unlike [`Conflict`](Self::Conflict) — a
-    /// transient OCC/CAS collision the runtime retries — this is a
-    /// **non-retryable** current-execution conflict: the runtime resolves it by
-    /// the request's `WorkflowIdConflictPolicy` (Fail → already-started;
-    /// UseExisting → attach; TerminateExisting → terminate+start). It carries the
-    /// incumbent's identity and its request-id map so the runtime/edge can build
-    /// the already-started error (and its request-id detail) without a second
-    /// load. This is an internal commit outcome; it MUST NOT reach a client.
+    /// A start was refused for the workflow's current run: one that is open, or
+    /// a closed one that the start's caller didn't see
+    /// ([`tokeira_kernel::CurrentRunSeen`]). Unlike
+    /// [`Conflict`](Self::Conflict) — a transient OCC/CAS collision the runtime
+    /// retries — the same start would be refused again: the runtime applies the
+    /// request's ID and its conflict or reuse policy to that run. This is an
+    /// internal commit outcome; it MUST NOT reach a client.
     CurrentExecutionConflict {
         /// Run that currently owns the `(namespace, workflow_id)` pointer.
         existing_run_key: RunKey,
-        /// Lifecycle status of the incumbent (always open here).
-        existing_status: ExecutionStatus,
+        /// Whether that run was open in the refusing transaction.
+        existing_open: bool,
         /// The incumbent's request-id → authoring-event map, for the
         /// already-started error detail (`WorkflowExecutionInfo.request_ids @
-        /// v1.31.0`).
+        /// v1.32.0`). The DSQL store leaves it empty; read the run instead.
         request_ids: Vec<(String, RequestIdInfo)>,
     },
-    /// A request with the same dedupe key was already
-    /// committed. The caller can short-circuit.
+    /// The run already holds a record of one of the commit's request IDs, and
+    /// nothing was written. The record doesn't say which kind of request used
+    /// the ID.
     Duplicate,
 }
 
@@ -296,8 +301,8 @@ pub struct LeaseFenceLost {
     pub home: ShardId,
     /// The epoch the write was admitted under.
     pub epoch: ShardEpoch,
-    /// The lease's owner (empty once released) and epoch, or `None` when the
-    /// home has no lease.
+    /// The stored owner and epoch, or `None` for a missing row. A marked
+    /// release names [`crate::lease::RELEASED_OWNER`].
     pub found: Option<(String, ShardEpoch)>,
 }
 
@@ -305,14 +310,67 @@ pub struct LeaseFenceLost {
 /// asked for one, so the operation did not run and changed nothing. The caller
 /// may retry after a backoff.
 ///
-/// Temporal v1.31.0 answers spent persistence capacity with RESOURCE_EXHAUSTED,
+/// Temporal v1.32.0 answers spent persistence capacity with RESOURCE_EXHAUSTED,
 /// cause PERSISTENCE_LIMIT, scope SYSTEM
-/// (`common/persistence/persistence_rate_limited_clients.go @ v1.31.0`), and its
+/// (`common/persistence/persistence_rate_limited_clients.go @ v1.32.0`), and its
 /// frontend passes that status through to the client; the edge maps this error
 /// to the same status.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("no database connection is free for this operation; retry after a backoff")]
 pub struct PersistenceCapacityExhausted;
+
+/// A write gave up because the store refused each of its tries. Another write to
+/// the same data came first, or the schema changed under it, as while a new
+/// release adds a table. It changed nothing, so its caller may send it again.
+///
+/// Temporal answers a write whose condition fails with UNAVAILABLE, which an SDK
+/// sends again (`service/history/handler.go:2291-2294` and
+/// `service/history/chasm_engine.go:1314-1325 @ v1.32.0`). The edge maps this
+/// error to the same status.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("{write} OCC retry exhausted")]
+pub struct ConflictsExhausted {
+    /// The write that gave up, as the log names it.
+    pub write: &'static str,
+}
+
+impl ConflictsExhausted {
+    /// Whether `error` says that a write lost every try, also below the context
+    /// that outer layers add.
+    ///
+    /// DSQL's own refusal counts too (SQLSTATE 40001). A write that the store
+    /// repeats passes it on after the last try, and so does a single statement
+    /// that nobody repeats. In both cases the transaction was aborted.
+    #[must_use]
+    pub fn in_chain(error: &anyhow::Error) -> bool {
+        error
+            .chain()
+            .any(|cause| cause.is::<Self>() || is_dsql_conflict(cause))
+    }
+}
+
+#[cfg(feature = "dsql")]
+fn is_dsql_conflict(cause: &(dyn std::error::Error + 'static)) -> bool {
+    cause
+        .downcast_ref()
+        .is_some_and(crate::dsql::DsqlRunRepository::is_serialization_failure)
+}
+
+#[cfg(not(feature = "dsql"))]
+fn is_dsql_conflict(_cause: &(dyn std::error::Error + 'static)) -> bool {
+    false
+}
+
+/// This node lets nothing more reach its store: it is stopping, or it no longer
+/// holds the claim to the store. The operation did not run and changed nothing,
+/// and another node, or the next process, can serve it.
+///
+/// The edge answers it with UNAVAILABLE, on which a client tries again. An
+/// untyped error would end as INTERNAL, which tells the caller of a call that
+/// arrived during a stop that something is broken.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("this node has closed its connection to the store; try again")]
+pub struct StorageClosed;
 
 /// What a run's bulk-write record says is happening to the run's rows.
 ///
@@ -565,7 +623,7 @@ pub enum WorkflowRuleCreateResult {
     Created,
     /// The namespace already contains the requested rule id.
     AlreadyExists,
-    /// No capacity was available after applying v1.31.0's eviction rule.
+    /// No capacity was available after applying v1.32.0's eviction rule.
     LimitExceeded,
 }
 
@@ -622,7 +680,7 @@ pub enum VersionDrainageStatus {
     Drained,
 }
 
-/// Stored form of `TaskQueueType`.
+/// Stored form of `TaskQueueType`. The variant order is frozen in queue routing keys.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum DeploymentTaskQueueType {
     /// No task queue type has been assigned yet.
@@ -636,7 +694,8 @@ pub enum DeploymentTaskQueueType {
     Nexus,
 }
 
-/// Task queue ever polled by a Worker Deployment Version.
+/// Task queue ever polled by a Worker Deployment Version. Its positional
+/// layout and ordering are frozen because routing indexes the sorted membership.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct VersionTaskQueue {
     /// Task queue name.
@@ -701,7 +760,7 @@ pub struct StoredRoutingConfig {
     pub ramping_version_percentage: f32,
     /// Whether the ramp targets unversioned workers (nil ramping version) at a
     /// non-zero percentage. Distinguishes "ramping to unversioned" from "no ramp":
-    /// both leave `ramping_version` nil, but v1.31.0 renders the deprecated
+    /// both leave `ramping_version` nil, but v1.32.0 renders the deprecated
     /// `ramping_version` string as `__unversioned__` only for the former
     /// (`ExternalWorkerDeploymentVersionToStringV31` of nil, gated on a real ramp).
     #[serde(default)]
@@ -719,7 +778,7 @@ pub struct StoredRoutingConfig {
     /// Dispatch compares this target-specific revision with inherited
     /// AutoUpgrade source state so a later ramp update cannot make an older
     /// Current target appear newer (`chooseTargetQueueByFlag`,
-    /// `task_queue_partition_manager.go:2061-2078 @ v1.31.0`).
+    /// `task_queue_partition_manager.go:2355-2372 @ v1.32.0`).
     #[serde(default)]
     pub current_version_revision_number: i64,
     /// Revision at which the ramping Version or percentage last changed.
@@ -798,7 +857,122 @@ pub struct StoredVersion {
     pub compute_config_request_ids: BTreeSet<String>,
 }
 
-/// Stored Worker Deployment registry record.
+/// The suffix and snapshot section use a single byte before the payload so
+/// an older reader can skip an unknown layout without decoding its fields.
+pub(crate) const QUEUE_ROUTING_VERSION: u8 = 1;
+
+/// The parts of a delivered routing configuration used by matching. Build IDs
+/// are relative to the enclosing deployment. A named build may not serve this
+/// queue, which is distinct from an explicit unversioned target.
+/// The version 1 postcard layout is frozen. Changes require a new version.
+/// common/worker_versioning/worker_versioning.go:1013-1048 @ v1.32.0
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoredQueueRouting {
+    /// One revision covers both targets, including a percentage-only update.
+    pub revision_number: i64,
+    /// Absent for an unversioned current or a deployment with no current yet.
+    pub current: Option<BuildId>,
+    /// Distinguishes an explicit move to unversioned from no current answer.
+    pub current_changed_time: Option<OffsetDateTime>,
+    /// A named ramp at zero still participates in explicit ramp selection.
+    pub ramping: Option<BuildId>,
+    /// A nonzero share with no ramping build routes to unversioned workers.
+    pub ramp_percentage: f32,
+    /// Matching compares the last percentage change even on a ramp move.
+    pub ramp_percentage_changed_time: Option<OffsetDateTime>,
+}
+
+/// Frozen version 1 payload shared by DSQL and the snapshot extension.
+/// Each slot corresponds to a key in the sorted union of the prefix's
+/// memberships. Zero means no delivery. Postcard encodes small indices in
+/// one byte even when the deployment contains thousands of memberships.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct QueueRoutingTable {
+    values: Vec<StoredQueueRouting>,
+    indices: Vec<u32>,
+}
+
+impl QueueRoutingTable {
+    fn members(record: &StoredWorkerDeployment) -> BTreeSet<&VersionTaskQueue> {
+        record
+            .versions
+            .values()
+            .flat_map(|v| &v.polled_task_queues)
+            .collect()
+    }
+
+    /// Refuse orphaned deliveries instead of silently losing them on rewrite.
+    pub(crate) fn pack(record: &StoredWorkerDeployment) -> Result<Self> {
+        let mut values = Vec::new();
+        let mut by_revision = BTreeMap::<i64, Vec<usize>>::new();
+        let mut indices = Vec::new();
+        let mut found = 0;
+        for queue in Self::members(record) {
+            let Some(route) = record.queue_routing.get(queue) else {
+                indices.push(0);
+                continue;
+            };
+            found += 1;
+            // The two senders of a revision agree. Legacy recovery can
+            // infer different answers at the same revision, so compare
+            // the complete value before sharing its slot.
+            let candidates = by_revision.entry(route.revision_number).or_default();
+            let index = candidates
+                .iter()
+                .copied()
+                .find(|&i| values[i] == *route)
+                .unwrap_or_else(|| {
+                    let i = values.len();
+                    candidates.push(i);
+                    values.push(route.clone());
+                    i
+                });
+            indices.push(u32::try_from(index + 1)?);
+        }
+        if found != record.queue_routing.len() {
+            return Err(anyhow!(
+                "queue routing without membership in deployment {}",
+                record.name.0
+            ));
+        }
+        Ok(Self { values, indices })
+    }
+
+    /// Require exactly one slot per member and first-use order. A truncated
+    /// table must never turn a named target into an unversioned answer.
+    pub(crate) fn unpack(
+        self,
+        record: &StoredWorkerDeployment,
+    ) -> Option<BTreeMap<VersionTaskQueue, StoredQueueRouting>> {
+        let members = Self::members(record);
+        if self.indices.len() != members.len() {
+            return None;
+        }
+        let mut routes = BTreeMap::new();
+        let mut used = 0;
+        for (queue, index) in members.into_iter().zip(self.indices) {
+            if index == 0 {
+                continue;
+            }
+            let i = index as usize - 1;
+            if i > used {
+                return None;
+            }
+            used = used.max(i + 1);
+            routes.insert(queue.clone(), self.values.get(i)?.clone());
+        }
+        (used == self.values.len() && used > 0).then_some(routes)
+    }
+}
+
+/// A deployment that has outgrown one stored value. The caller can change that, for
+/// example with less metadata, whereas a record that can't be read is the server's fault.
+#[derive(Debug, Error)]
+#[error("{0}")]
+pub struct DeploymentTooLarge(pub(crate) String);
+
+/// Stored Worker Deployment registry record. Its positional layout is frozen
+/// because earlier readers also decode it inside a sequence in snapshots.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StoredWorkerDeployment {
     /// Namespace that owns this deployment.
@@ -809,6 +983,12 @@ pub struct StoredWorkerDeployment {
     pub create_time: OffsetDateTime,
     /// Routing configuration and revision.
     pub routing_config: StoredRoutingConfig,
+    /// Last delivery by queue family and type. Postcard is positional and this
+    /// record is nested in snapshots. The registry codec and the snapshot
+    /// extension each carry the map outside the original positional fields.
+    /// An empty map on a deployment with queues denotes legacy data.
+    #[serde(skip)]
+    pub queue_routing: BTreeMap<VersionTaskQueue, StoredQueueRouting>,
     /// Identity of the last caller that modified deployment-level configuration.
     pub last_modifier_identity: String,
     /// Manager identity, absent when unset.
@@ -817,10 +997,23 @@ pub struct StoredWorkerDeployment {
     pub routing_config_update_state: RoutingConfigUpdateState,
     /// Versions keyed by build id so one CAS write covers routing and version state.
     pub versions: BTreeMap<BuildId, StoredVersion>,
-    /// Current optimistic-concurrency token.
+    /// Repository generation for CAS and version reactivation. Every write advances it.
     pub conflict_token: ConflictToken,
+    /// Generation of the last deployment configuration change, when distinct
+    /// from the repository generation. The codec and snapshot extension keep
+    /// this outside the positional record so earlier records use their own token.
+    #[serde(skip)]
+    pub public_conflict_token: Option<ConflictToken>,
     /// Create-deployment request ids accepted for this deployment.
     pub create_request_ids: BTreeSet<String>,
+}
+
+impl StoredWorkerDeployment {
+    /// Token for deployment clients. Creation and configuration changes use
+    /// the generation assigned at commit, as do records without an extension.
+    pub fn public_conflict_token(&self) -> ConflictToken {
+        self.public_conflict_token.unwrap_or(self.conflict_token)
+    }
 }
 
 #[async_trait]
@@ -844,6 +1037,11 @@ pub trait WorkerDeploymentRepository: Send + Sync {
         key: &DeploymentKey,
         expected: ConflictToken,
     ) -> Result<DeploymentCasResult>;
+
+    /// Return the number of deployments in the namespace, capped at `limit`.
+    /// Admission needs only the keys, even when version metadata is large.
+    /// The count reserves no name or slot for a later conditional write.
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize>;
 
     /// List deployment records in deterministic name order after an optional cursor.
     async fn list_deployments(
@@ -927,7 +1125,7 @@ pub struct AttributedHistoryEvent {
 /// committed for the run, maintained in the commit that writes each batch. It
 /// is the single number the continue-as-new advice, `DescribeWorkflowExecution`,
 /// and the visibility `HistorySizeBytes` attribute all read
-/// (`ExecutionStats.HistorySize` in `mutable_state_impl.go:6610-6616 @ v1.31.0`).
+/// (`ExecutionStats.HistorySize` in `mutable_state_impl.go:7134-7140 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunHistoryStats {
     /// Encoded bytes of committed history, `0` for a run with no batch yet.
@@ -937,6 +1135,23 @@ pub struct RunHistoryStats {
 /// Events per page when [`RunRepository::read_history_to_end`] or
 /// [`RunRepository::read_attributed_history_to_end`] reads a run's history.
 pub const HISTORY_READ_PAGE: usize = 1024;
+
+/// A published run and any successor promised by its committed close.
+/// Both keys come from one snapshot so publication cannot fall between them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RunLookup {
+    /// The readable run. For a named reservation this is its predecessor.
+    pub published: RunKey,
+    /// An unpublished successor, present only if the lookup targets it.
+    pub reserved: Option<RunKey>,
+}
+
+impl RunLookup {
+    /// Compare a lease against this identity. A reserved key cannot be loaded yet.
+    pub fn current(self) -> RunKey {
+        self.reserved.unwrap_or(self.published)
+    }
+}
 
 /// Query surface the runtime needs from storage.
 ///
@@ -971,6 +1186,8 @@ pub trait RunRepository: Send + Sync {
 
     /// Discover published generations still owed local timeout reconstruction.
     /// This durable handoff covers a lost publication reply after intent retirement.
+    /// Rows that can't be decoded are left out as in
+    /// [`read_operation_page`](Self::read_operation_page).
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,
@@ -1056,6 +1273,10 @@ pub trait RunRepository: Send + Sync {
     /// Bounded source-operation discovery within one home and kind. `Capture`
     /// fixes a finite upper key; subsequent pages retain it despite new inserts.
     /// An absent implementation is an error, never an empty successful sweep.
+    ///
+    /// A page with fewer rows than `limit` is the scan's last. A row that can't be
+    /// decoded is logged and left out, and the page is filled from the rows behind
+    /// it, so that it stops no other run's work.
     async fn read_operation_page(
         &self,
         home: ShardId,
@@ -1069,6 +1290,8 @@ pub trait RunRepository: Send + Sync {
     }
 
     /// Bounded immutable-intent discovery. Retired intents are never recreated.
+    /// Rows that can't be decoded are left out as in
+    /// [`read_operation_page`](Self::read_operation_page).
     async fn read_intent_page(
         &self,
         home: ShardId,
@@ -1186,68 +1409,12 @@ pub trait RunRepository: Send + Sync {
             "guarded atomic successor commits are not implemented by this repository"
         ))
     }
-    /// Required outbound-format gate, checked before runtime construction.
-    fn outbound_ready(&self) -> bool {
-        true
-    }
-
-    /// Accept a completed preparation, or initialize an empty database only.
-    /// Existing unprepared data requires explicit maintenance plan/apply.
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        Ok(())
-    }
-
-    /// Read the exclusive maintenance revision and live-lease count.
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
-        Err(anyhow!("outbound upgrade status is not implemented"))
-    }
-
-    /// Read the next hot source in UUID order, including closed and legacy rows.
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        let _ = after;
-        Err(anyhow!("outbound upgrade scan is not implemented"))
-    }
-
-    /// Commit one stopped-cluster metadata page and its exclusive continuation.
-    /// Validate marker, source fingerprint, live leases and sequential cursor in
-    /// the same transaction; never reconstruct old close intents here.
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
-        next: crate::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        let _ = (expected, next, write);
-        Err(anyhow!("outbound upgrade apply is not implemented"))
-    }
-
-    /// Whether startup preparation has completed for this repository handle.
-    /// Runtime construction must check this before spawning any tasks. Defaults
-    /// serve test doubles; authoritative stores and wrappers implement it.
-    fn placement_ready(&self) -> bool {
-        true
-    }
 
     /// Whether an empty repository can activate a seeded home without any
     /// reconstruction. False is the conservative answer for persistent stores
     /// and wrappers; true requires checking all recovery and dispatch state.
     fn recovery_is_empty(&self) -> bool {
         false
-    }
-
-    /// Commit one bounded placement-upgrade page before runtime construction.
-    /// Wrappers must forward this method. The default represents an already
-    /// prepared test double and performs no persistence.
-    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
-        Ok(crate::PlacementPage::Committed(crate::PlacementProgress {
-            phase: crate::PlacementPhase::Complete,
-            ..Default::default()
-        }))
     }
 
     /// Resolve an execution reference to a concrete durable run key.
@@ -1268,6 +1435,17 @@ pub trait RunRepository: Send + Sync {
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>>;
+
+    /// Resolve the latest run (open or closed) or a specific run in one snapshot.
+    /// An explicit ID matches only that published run or its own reservation.
+    /// Checking the reservation separately could miss a successor that publishes
+    /// and closes again between reads, falsely reporting an unknown ID.
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>>;
 
     /// List every authoritative run owned by `namespace_id`.
     ///
@@ -1290,6 +1468,20 @@ pub trait RunRepository: Send + Sync {
     /// require reading its whole history in the same snapshot to recover those
     /// ids. Recovery changes only the returned state until its next commit.
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun>;
+
+    /// The namespace and workflow id a stored run belongs to, or `None` for an
+    /// unknown key.
+    ///
+    /// A task token carries only its run's key, but the run's shard follows from
+    /// these two values. This read is how a node learns whether a run is its own
+    /// before it reads the run: it neither fetches nor decodes state or history,
+    /// so it works for a stored form this build doesn't know, and a run's
+    /// identity never changes, so its answer can't be out of date.
+    ///
+    /// Every implementation provides it. A default built on
+    /// [`load_run`](Self::load_run) would let a wrapper load the run unnoticed.
+    async fn load_run_identity(&self, run_key: RunKey)
+    -> Result<Option<(NamespaceId, WorkflowId)>>;
 
     /// Validate a same-request activity start replay without another transition.
     ///
@@ -1379,6 +1571,32 @@ pub trait RunRepository: Send + Sync {
             .filter(|event| event.event_id == event_id))
     }
 
+    /// Find the committed transition containing an event in one batch lookup.
+    /// A reset copies its entire prefix in its creation transition. A store
+    /// without this lookup must fail closed instead of guessing the fork.
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        anyhow::bail!("history sequence unavailable for event {event_id} of {run_key:?}")
+    }
+
+    /// Read the one batch that holds an event: every event that its transition
+    /// wrote. Empty when the run's history doesn't hold the event.
+    ///
+    /// Only a reset's transition has more than one batch, those of the prefix it
+    /// copies. The read costs one batch wherever it lies, unlike
+    /// [`Self::read_history`], which can walk the batches before it. A store
+    /// without this lookup must fail closed, so wrappers forward it.
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        anyhow::bail!("history batch unavailable for event {event_id} of {run_key:?}")
+    }
+
     /// Read authoritative history with durable event attribution.
     ///
     /// Implementations predating attribution may rely on this default, which
@@ -1442,7 +1660,8 @@ pub trait RunRepository: Send + Sync {
     async fn read_transition_audit(&self, run_key: RunKey) -> Result<Vec<TransitionAuditRecord>>;
 
     /// Return whether any open execution is pinned to the given Worker
-    /// Deployment Version.
+    /// Deployment Version, or may be, because a run of the namespace can't be read.
+    /// One damaged run then keeps the version from being drained, and fails no call.
     async fn has_open_pinned_workflows(
         &self,
         _namespace_id: NamespaceId,
@@ -1454,12 +1673,16 @@ pub trait RunRepository: Send + Sync {
     /// Return whether an exact Deployment-Version task queue has authoritative task
     /// pressure since `rate_window_start`.
     ///
-    /// v1.31.0 protects a current/ramping change only when a target-missing queue has
+    /// v1.32.0 protects a current/ramping change only when a target-missing queue has
     /// backlog or non-zero recent add-rate (`isTaskQueueExpectedInNewVersion`,
-    /// `service/worker/workerdeployment/client.go:1859-1926 @ v1.31.0`). Tokeira
+    /// `service/worker/workerdeployment/client.go:1926-1993 @ v1.32.0`). Tokeira
     /// derives both signals from durable dispatch state rather than its disposable
     /// brokers: currently dispatchable tasks are backlog, while recently committed
     /// enqueue effects are the add-rate window.
+    ///
+    /// The workflow scan skips runs this node cannot read. A task in a later
+    /// form can therefore hide a backlog from the current or ramping version
+    /// check once its enqueue has fallen outside the rate window.
     async fn has_deployment_task_queue_pressure(
         &self,
         namespace_id: NamespaceId,
@@ -1533,7 +1756,7 @@ pub trait RunRepository: Send + Sync {
     ///
     /// When the namespace is at `max_rules`, the implementation first evicts the stored rule with
     /// the earliest non-null expiration time, matching namespace configuration behavior in
-    /// `service/frontend/namespace_handler.go @ v1.31.0`.
+    /// `service/frontend/namespace_handler.go @ v1.32.0`.
     async fn create_workflow_rule(
         &self,
         _namespace_id: NamespaceId,
@@ -1714,7 +1937,8 @@ pub trait RunRepository: Send + Sync {
     /// Read a bounded normal-queue range across every execution home.
     ///
     /// This never claims or deletes rows. The continuation is the last examined
-    /// position, including rows later rejected by raw-coordinate matching.
+    /// position, including rows later rejected by raw-coordinate matching and rows
+    /// that can't be decoded, which the page leaves out.
     async fn list_workflow_dispatch_page(
         &self,
         range: &WorkflowDiscoveryRange,
@@ -1727,7 +1951,8 @@ pub trait RunRepository: Send + Sync {
     /// At most 64 keys and their payloads are read from one snapshot. This
     /// neither claims rows nor changes ordinary non-sticky discovery. Advance
     /// from `last_examined` even when all candidates are refused; restart from
-    /// the head after exhaustion to revisit inserts behind the cursor.
+    /// the head after exhaustion to revisit inserts behind the cursor. A row that
+    /// can't be decoded is left out.
     async fn list_sticky_workflow_dispatch(
         &self,
         _home: ShardId,
@@ -1792,10 +2017,10 @@ pub trait RunRepository: Send + Sync {
     /// `(dispatch_at, insertion)` order.
     ///
     /// This is the DELIVERY query: a retry attempt inside its backoff window
-    /// is durably present but deliberately not returned, mirroring v1.31.0
+    /// is durably present but deliberately not returned, mirroring v1.32.0
     /// where the retry reaches matching only when its durable retry timer
     /// fires (`GenerateActivityRetryTasks` → `executeActivityRetryTimerTask`,
-    /// timer_queue_active_task_executor.go:522-620 @ v1.31.0).
+    /// timer_queue_active_task_executor.go:527-625 @ v1.32.0).
     async fn list_due_dispatchable_activity_tasks(
         &self,
         queue: &QueueKey,
@@ -2305,6 +2530,24 @@ pub enum CurrentExecutionConflictPolicy {
     AllowAfterClose,
 }
 
+/// Whether the start of `proposed` is refused for `current`, the workflow's
+/// current run in the committing transaction. Both stores ask this.
+///
+/// v1.32.0 refuses a new run while the workflow has any current run, open or
+/// closed, except the closed run that the new one names as its predecessor
+/// (`common/persistence/sql/execution.go:108-165 @ v1.32.0`). A start whose
+/// caller looked at no run (`seen` is `None`) is refused only for an open one.
+/// When no current run is recorded there is nothing to refuse for: the run that
+/// the caller saw has been deleted, and a second look would find none.
+pub(crate) fn current_run_refuses(
+    seen: Option<CurrentRunSeen>,
+    proposed: RunKey,
+    current: RunKey,
+    open: bool,
+) -> bool {
+    current != proposed && (open || seen.is_some_and(|seen| seen != CurrentRunSeen::Run(current)))
+}
+
 /// A timer whose `fire_at` deadline has been reached.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DueTimer {
@@ -2373,7 +2616,7 @@ pub struct ActivitySweepEntry {
     /// The schedule-to-start anchor for retries: attempt N's
     /// schedule-to-start clock runs from its own dispatch time, not from the
     /// original schedule (`original_scheduled_at` stays the schedule-to-close
-    /// anchor spanning the whole retry chain, retry.go:108-110 @ v1.31.0).
+    /// anchor spanning the whole retry chain, retry.go:108-110 @ v1.32.0).
     pub current_attempt_scheduled_at: Option<OffsetDateTime>,
     /// When the activity was started (None if not yet
     /// started).
@@ -2433,6 +2676,8 @@ pub struct ReconstructibleNexusDelivery {
 /// Scheduled work is included even when it may already be in flight: the sampler
 /// deliberately prefers a conservative capacity hint after disposable broker loss.
 /// Backing-off work appears only once its durable retry deadline is due.
+/// A stopped delivery needs no worker capacity even though Describe still
+/// shows the operation as pending.
 #[must_use]
 pub fn reconstructible_nexus_deliveries(
     state: &WorkflowState,
@@ -2448,6 +2693,7 @@ pub fn reconstructible_nexus_deliveries(
     state
         .pending_nexus_operations
         .values()
+        .filter(|operation| !operation.delivery_stopped)
         .filter(|operation| {
             if !operation.started {
                 return operation.next_attempt_at.is_none_or(|due| due <= now);
@@ -2481,9 +2727,9 @@ pub fn reconstructible_nexus_deliveries(
 /// remains the authority for the callback's current state and `next_attempt_at`, re-read
 /// at scan time. Both non-terminal states are included so a callback whose first attempt
 /// was lost mid-flight (process crash after `Scheduled` committed but before the attempt
-/// was recorded) is re-driven on recovery — mirroring v1.31.0's `RegenerateTasks`, which
+/// was recorded) is re-driven on recovery — mirroring v1.32.0's `RegenerateTasks`, which
 /// re-issues an invocation task for `CALLBACK_STATE_SCHEDULED` and a backoff task for
-/// `CALLBACK_STATE_BACKING_OFF` (`components/callbacks/statemachine.go:76-96 @ v1.31.0`).
+/// `CALLBACK_STATE_BACKING_OFF` (`components/callbacks/statemachine.go:76-96 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompletionCallbackSweepEntry {
     /// Durable storage key for the owning run.
@@ -2505,6 +2751,46 @@ pub fn workflow_is_open_and_pinned_to_version(
             effective.deployment_name == version.deployment_name.0
                 && effective.build_id == version.build_id.0
         })
+}
+
+/// Whether a drainage check must take the run in a row for one that is open and pinned
+/// to `version`. `state_data` is what the row holds, or `None` if the run was deleted
+/// since the check read the row.
+///
+/// A run that can't be read may be such a run, and a version is never called drained in
+/// doubt. So the version stays DRAINING, and the log names the run that keeps it there.
+/// The same holds for a state of another namespace than its row's, `namespace_id`: a run
+/// never changes its namespace, so the state isn't the one that this run had.
+/// v1.32.0 also logs a failed check and leaves the version as it is
+/// (`refreshDrainageInfo` in
+/// `service/worker/workerdeployment/version_workflow.go @ v1.32.0`).
+#[cfg(any(feature = "dsql", feature = "test-support"))]
+pub(crate) fn may_be_open_and_pinned_to_version(
+    run_key: RunKey,
+    state_data: Result<Option<Vec<u8>>>,
+    namespace_id: NamespaceId,
+    version: &WorkerDeploymentVersionKey,
+) -> Result<bool> {
+    let pinned = row_state(run_key, state_data).and_then(|state| {
+        let Some(state) = state else {
+            return Ok(false);
+        };
+        RunDecodeError::unless(
+            state.namespace_id == namespace_id,
+            run_key,
+            "its state belongs to another namespace",
+        )?;
+        Ok(workflow_is_open_and_pinned_to_version(
+            &state,
+            namespace_id,
+            version,
+        ))
+    });
+    match pinned {
+        Ok(pinned) => Ok(pinned),
+        Err(error) if skip_unreadable_run(run_key, "drainage check", &error) => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
 /// The projection log as projectors see it (`projection-passes`).
@@ -2852,6 +3138,10 @@ fn projection_context(
         SearchAttributes::default()
     } else {
         let mut search_attributes = state.search_attributes.clone();
+        crate::reported_problems::apply_reported_problem_search_attribute(
+            &mut search_attributes,
+            crate::reported_problems::reported_problem_from_state(state),
+        );
         if let Some(info) = state.versioning_info.as_ref() {
             let mut build_ids = info.build_id_search_attributes.clone();
             build_ids.retain(|value| !value.starts_with("pinned:"));
@@ -2860,10 +3150,10 @@ fn projection_context(
                 && !version.deployment_name.is_empty()
                 && !version.build_id.is_empty()
             {
-                // v1.31.0 replaces any prior pinned reachability tag with the
+                // v1.32.0 replaces any prior pinned reachability tag with the
                 // effective pinned version and puts it first
                 // (`addBuildIdToLoadedSearchAttribute`,
-                // mutable_state_impl.go @ v1.31.0). This is visibility state,
+                // mutable_state_impl.go @ v1.32.0). This is visibility state,
                 // so deriving it here avoids mutating authoritative history.
                 build_ids.insert(
                     0,
@@ -2874,69 +3164,60 @@ fn projection_context(
                 // BuildIds is server-managed visibility state, not a user SA and
                 // not part of continue-as-new inheritance. Project it from the
                 // history-derived per-run summary (`updateBuildIdsAndDeploymentSearchAttributes`,
-                // mutable_state_impl.go @ v1.31.0).
+                // mutable_state_impl.go @ v1.32.0).
                 search_attributes.0.insert(
                     "BuildIds".to_owned(),
                     SearchAttrValue::KeywordList(build_ids),
                 );
             }
         }
-        if let Some(info) = state.versioning_info.as_ref() {
-            // These are mutable-state-derived visibility attributes, not client-authored
-            // WorkflowExecutionStarted attributes. Deriving them in the complete projection
-            // image mirrors `addBuildIDAndDeploymentInfoToSearchAttributesWithNoVisibilityTask`
-            // without leaking server-managed values into history
-            // (`service/history/workflow/mutable_state_impl.go:2870-2990,3767-3835 @ v1.31.0`).
-            let (deployment, version, behavior) = match info.versioning_override.as_ref() {
-                Some(VersioningOverride::Pinned { version }) => (
-                    Some(version.deployment_name.as_str()),
-                    Some(version),
-                    Some("Pinned"),
-                ),
-                Some(VersioningOverride::AutoUpgrade) => (
-                    info.deployment_version
-                        .as_ref()
-                        .map(|version| version.deployment_name.as_str())
-                        .or(state.worker_deployment_name.as_deref()),
-                    info.deployment_version.as_ref(),
-                    Some("AutoUpgrade"),
-                ),
-                None => (
-                    info.deployment_version
-                        .as_ref()
-                        .map(|version| version.deployment_name.as_str())
-                        .or(state.worker_deployment_name.as_deref()),
-                    info.deployment_version.as_ref(),
-                    match info.behavior {
-                        VersioningBehavior::Pinned => Some("Pinned"),
-                        VersioningBehavior::AutoUpgrade => Some("AutoUpgrade"),
-                        VersioningBehavior::Unspecified => None,
-                    },
-                ),
-            };
-            if let Some(deployment) = deployment.filter(|value| !value.is_empty()) {
-                search_attributes.0.insert(
-                    "TemporalWorkerDeployment".to_owned(),
-                    SearchAttrValue::Keyword(deployment.to_owned()),
-                );
+        // Visibility uses the override target or the reported version, never
+        // a pending transition. An unversioned worker can still report a name
+        // when there is no versioning record to project.
+        // service/history/workflow/mutable_state_impl.go:4061-4066,9665-9702 @ v1.32.0
+        let info = state.versioning_info.as_ref();
+        let version = state
+            .versioning_override()
+            .and_then(VersioningOverride::target)
+            .or_else(|| info.and_then(|info| info.deployment_version.as_ref()));
+        let deployment = version
+            .map(|version| version.deployment_name.as_str())
+            .or(state.worker_deployment_name.as_deref());
+        if let Some(deployment) = deployment.filter(|value| !value.is_empty()) {
+            search_attributes.0.insert(
+                "TemporalWorkerDeployment".to_owned(),
+                SearchAttrValue::Keyword(deployment.to_owned()),
+            );
+        }
+        if let Some(version) = version
+            .filter(|version| !version.deployment_name.is_empty() && !version.build_id.is_empty())
+        {
+            search_attributes.0.insert(
+                "TemporalWorkerDeploymentVersion".to_owned(),
+                SearchAttrValue::Keyword(format!(
+                    "{}:{}",
+                    version.deployment_name, version.build_id
+                )),
+            );
+        }
+        let behavior = info.and_then(|info| match info.versioning_override.as_ref() {
+            Some(VersioningOverride::Pinned { .. } | VersioningOverride::OneTime { .. }) => {
+                Some("Pinned")
             }
-            if let Some(version) = version.filter(|version| {
-                !version.deployment_name.is_empty() && !version.build_id.is_empty()
-            }) {
-                search_attributes.0.insert(
-                    "TemporalWorkerDeploymentVersion".to_owned(),
-                    SearchAttrValue::Keyword(format!(
-                        "{}:{}",
-                        version.deployment_name, version.build_id
-                    )),
-                );
-            }
-            if let Some(behavior) = behavior {
-                search_attributes.0.insert(
-                    "TemporalWorkflowVersioningBehavior".to_owned(),
-                    SearchAttrValue::Keyword(behavior.to_owned()),
-                );
-            }
+            // An unknown pin has no target or deprecated behavior to index.
+            Some(VersioningOverride::PinnedUnrecognised { .. }) => None,
+            Some(VersioningOverride::AutoUpgrade) => Some("AutoUpgrade"),
+            None => match info.behavior {
+                VersioningBehavior::Pinned => Some("Pinned"),
+                VersioningBehavior::AutoUpgrade => Some("AutoUpgrade"),
+                VersioningBehavior::Unspecified => None,
+            },
+        });
+        if let Some(behavior) = behavior {
+            search_attributes.0.insert(
+                "TemporalWorkflowVersioningBehavior".to_owned(),
+                SearchAttrValue::Keyword(behavior.to_owned()),
+            );
         }
         let mut pause_entries = Vec::new();
         if let Some(pause) = state.pause_info.as_ref() {
@@ -2961,7 +3242,7 @@ fn projection_context(
             // current workflow/activity pause state on every mutation; batch
             // activity operations discover targets through the same visibility
             // attribute (`buildTemporalPauseInfoEntries`,
-            // mutable_state_impl.go:6431-6475 @ v1.31.0).
+            // mutable_state_impl.go:6955-6999 @ v1.32.0).
             search_attributes.0.insert(
                 "TemporalPauseInfo".to_owned(),
                 SearchAttrValue::KeywordList(pause_entries),
@@ -2998,8 +3279,8 @@ fn projection_context(
         execution_status: state.status,
         start_time: state.started_at,
         update_time,
-        // v1.31.0 derives ExecutionTime from start plus first-WFT backoff
-        // (`mutable_state_impl.go:2859 @ v1.31.0`).
+        // v1.32.0 derives ExecutionTime from start plus first-WFT backoff
+        // (`mutable_state_impl.go:3061 @ v1.32.0`).
         execution_time: Some(state.started_at + state.workflow_start_delay.unwrap_or_default()),
         close_time: state.closed_at,
         history_length: state.last_event_id,
@@ -3085,6 +3366,10 @@ pub struct ProjectionPage {
 /// the fenced-lease model.
 #[async_trait]
 pub trait LeaseRepository: Send + Sync {
+    /// Publish prepared migrations before the first shard moves. A wrapper
+    /// must forward this step so a backend can fence previous writers.
+    async fn prepare_to_take(&self) -> Result<()>;
+
     /// Duration granted by a successful acquire or renewal. `None` denotes a
     /// non-expiring local lease, as in the memory backend. Runtime admission may
     /// use the request start plus this duration as a conservative local deadline.
@@ -3115,9 +3400,15 @@ pub trait LeaseRepository: Send + Sync {
     /// `deadline` is when the lease the caller holds ends. A backend that
     /// shares a pool of connections waits for one until then, because giving
     /// up earlier would lose the shard while there was still time to keep it.
+    /// Once the store has been asked, it has
+    /// [`RENEWAL_ANSWER`](crate::lease::RENEWAL_ANSWER) to answer, and a
+    /// renewal without an answer fails with
+    /// [`RenewalUnanswered`](crate::lease::RenewalUnanswered), so that the
+    /// caller can ask again while the lease lasts.
+    ///
     /// `None` states no deadline, and the renewal then gives up as soon as the
     /// backend's other operations would. A backend without connections has
-    /// nothing to wait for and ignores it.
+    /// none to wait for.
     async fn renew_bundle(
         &self,
         bundle: ShardId,
@@ -3142,16 +3433,85 @@ pub trait LeaseRepository: Send + Sync {
 /// Current persisted bundle lease row.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleLease {
+    /// The shard whose writes this lease fences.
     pub bundle_id: ShardId,
+    /// Even a free lease can name an owner. Use [`Self::is_free`] for placement.
     pub owner_node_id: Option<String>,
+    /// Changes of ownership invalidate writes under earlier epochs.
     pub epoch: ShardEpoch,
+    /// Real expiry, from `held_until` when present and `lease_expiry` otherwise.
     pub lease_until: OffsetDateTime,
+    /// Minimum data version for a take. Unversioned rows read as zero.
+    pub data_version: DataVersion,
+    /// A missing endpoint never supplies a route.
     pub node_endpoint: Option<String>,
 }
 
+impl BundleLease {
+    /// Whether the lease records a version that excludes unversioned nodes.
+    pub fn is_marked(&self) -> bool {
+        self.data_version != DataVersion::default()
+    }
+
+    /// A release is explicit. A lapsed holder can still renew until a take
+    /// changes its epoch, so placement must not infer release from its clock.
+    pub fn is_free(&self) -> bool {
+        self.owner_node_id.is_none() || self.lease_until == crate::lease::FREE_SINCE
+    }
+}
+
+/// What an attempt to record the finished upgrade found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishWrite {
+    /// This caller's write set the time.
+    Recorded,
+    /// It was set before, and stays as it was.
+    AlreadyFinished,
+}
+
 /// Repository for controller coordination state.
+///
+/// Check [`UpgradeRows::prepared`] with [`Self::upgrade_rows`] before
+/// calling [`Self::record_sighting`], [`Self::clear_take_failures`] or
+/// [`Self::forget_old_sightings`]. All three need the prepared tables.
 #[async_trait]
 pub trait ControlRepository: Send + Sync {
+    /// Read leases and upgrade progress at one store time, including before preparation.
+    async fn upgrade_rows(&self) -> Result<UpgradeRows>;
+
+    /// The same exclusion as the placement snapshot, including the wait
+    /// after expiry. A node needs only these two rows after an upgrade.
+    async fn placement_claim(&self) -> Result<Option<ClaimHolder>> {
+        Ok(self.upgrade_rows().await?.claim)
+    }
+
+    /// Record the end of the upgrade to this release's data version once.
+    /// A controller must first satisfy [`crate::finish_wait`], its startup
+    /// delay, a minute of uninterrupted shard service and its local contact check. A process running alone must hold
+    /// its claim and have every shard marked and serving. Retrying after
+    /// a lost reply preserves the first time, whoever recorded it.
+    async fn record_upgrade_finished(&self) -> Result<FinishWrite>;
+
+    /// Replace absolute capacity and commit failures even when a newer stream won.
+    /// Serialize each stream's reports in order, including retries. Within a
+    /// stream the latest heartbeat time survives, but the last write replaces
+    /// the offers and free places even when it carries an older heartbeat.
+    /// An older node has no stream number. Allow 500 ms of variation when
+    /// dating one heartbeat. Further behind the latest contact, a close
+    /// is refused and a refresh preserves the stored stream flag.
+    async fn record_sighting(
+        &self,
+        sighting: &NodeSighting,
+        failures: &[FailedTake],
+    ) -> Result<SightingWrite>;
+
+    /// A report of service clears failures only while the reporting node owns the lease.
+    /// Repeat if a concurrent failure still appears in the next snapshot.
+    async fn clear_take_failures(&self, shard: ShardId, owner: IncarnationId) -> Result<()>;
+
+    /// Retire silent nodes separately so competing cleanups cannot abort an offer.
+    async fn forget_old_sightings(&self) -> Result<()>;
+
     /// Advance the singleton routing generation row with CAS protection.
     async fn advance_generation(
         &self,
@@ -3471,42 +3831,8 @@ where
             fence,
         )
     }
-    fn placement_ready(&self) -> bool {
-        (**self).placement_ready()
-    }
     fn recovery_is_empty(&self) -> bool {
         (**self).recovery_is_empty()
-    }
-    fn outbound_ready(&self) -> bool {
-        (**self).outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        (**self).ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
-        (**self).outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        (**self).read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
-        next: crate::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        (**self)
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
-        (**self).prepare_placement_page().await
     }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
@@ -3521,12 +3847,28 @@ where
         (**self).find_latest_run(namespace_id, workflow_id).await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        (**self).lookup_run(namespace_id, workflow_id, run_id).await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         (**self).list_runs_for_namespace(namespace_id).await
     }
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
         (**self).load_run(run_key).await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        (**self).load_run_identity(run_key).await
     }
 
     async fn validate_activity_start_observation(
@@ -3554,12 +3896,28 @@ where
         (**self).read_history(run_key, after_event_id, limit).await
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        (**self).history_event_sequence(run_key, event_id).await
+    }
+
     async fn read_history_event(
         &self,
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
         (**self).read_history_event(run_key, event_id).await
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        (**self).read_history_batch(run_key, event_id).await
     }
 
     async fn read_attributed_history(
@@ -3933,6 +4291,10 @@ where
         (**self).list_deployments(namespace_id, after, limit).await
     }
 
+    async fn count_deployments(&self, namespace_id: NamespaceId, limit: usize) -> Result<usize> {
+        (**self).count_deployments(namespace_id, limit).await
+    }
+
     async fn list_all_for_namespace(
         &self,
         namespace_id: NamespaceId,
@@ -3971,6 +4333,10 @@ impl<T> LeaseRepository for std::sync::Arc<T>
 where
     T: LeaseRepository + ?Sized,
 {
+    async fn prepare_to_take(&self) -> Result<()> {
+        self.as_ref().prepare_to_take().await
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         self.as_ref().bundle_lease_duration()
     }
@@ -4018,6 +4384,34 @@ impl<T> ControlRepository for std::sync::Arc<T>
 where
     T: ControlRepository + ?Sized,
 {
+    async fn upgrade_rows(&self) -> Result<UpgradeRows> {
+        (**self).upgrade_rows().await
+    }
+
+    async fn placement_claim(&self) -> Result<Option<ClaimHolder>> {
+        (**self).placement_claim().await
+    }
+
+    async fn record_upgrade_finished(&self) -> Result<FinishWrite> {
+        (**self).record_upgrade_finished().await
+    }
+
+    async fn record_sighting(
+        &self,
+        sighting: &NodeSighting,
+        failures: &[FailedTake],
+    ) -> Result<SightingWrite> {
+        (**self).record_sighting(sighting, failures).await
+    }
+
+    async fn clear_take_failures(&self, shard: ShardId, owner: IncarnationId) -> Result<()> {
+        (**self).clear_take_failures(shard, owner).await
+    }
+
+    async fn forget_old_sightings(&self) -> Result<()> {
+        (**self).forget_old_sightings().await
+    }
+
     async fn advance_generation(
         &self,
         expected: GenerationCounter,

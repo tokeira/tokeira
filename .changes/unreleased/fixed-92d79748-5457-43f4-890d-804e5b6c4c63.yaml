@@ -1,0 +1,5 @@
+kind: fixed
+body: An update message of a type that no worker sends fails the workflow task with v1.32.0's message.
+time: 2026-12-22T02:22:06+00:00
+custom:
+    Slice: 92d79748-5457-43f4-890d-804e5b6c4c63

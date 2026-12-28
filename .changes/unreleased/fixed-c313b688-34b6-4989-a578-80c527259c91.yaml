@@ -1,0 +1,5 @@
+kind: fixed
+body: A failed workflow is now retried after the `next_retry_delay` that its failure asks for, up to the policy's maximum interval. It was ignored before.
+time: 2026-12-26T18:01:00+00:00
+custom:
+    Slice: c313b688-34b6-4989-a578-80c527259c91

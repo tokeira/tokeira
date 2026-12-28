@@ -1,0 +1,5 @@
+kind: fixed
+body: Visibility queries compare lists as Temporal’s PostgreSQL store does and report scalar comparison errors after validating the query and page token.
+time: 2026-12-16T12:44:03+00:00
+custom:
+    Slice: def572a7-abc1-4624-9818-727593d5b446

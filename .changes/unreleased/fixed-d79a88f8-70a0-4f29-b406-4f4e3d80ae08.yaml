@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker polls refused at a deployment's version or task queue limit now report WorkerDeploymentLimits and Namespace in the gRPC error detail and response headers.
+time: 2026-12-15T18:04:37+00:00
+custom:
+    Slice: d79a88f8-70a0-4f29-b406-4f4e3d80ae08

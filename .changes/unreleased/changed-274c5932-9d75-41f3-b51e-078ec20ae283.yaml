@@ -1,0 +1,5 @@
+kind: changed
+body: Every later DescribeSchedule and ListSchedules shows an accepted pause or update at once, on every node, even while the schedule is starting a workflow.
+time: 2026-12-22T15:02:00+00:00
+custom:
+    Slice: 274c5932-9d75-41f3-b51e-078ec20ae283

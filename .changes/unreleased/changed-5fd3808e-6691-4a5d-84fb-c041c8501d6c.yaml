@@ -1,0 +1,5 @@
+kind: changed
+body: Eager activity execution is on by default, as in v1.32.0. Set policy.compatibility.enable_activity_eager_execution to false to turn it off.
+time: 2026-12-08T00:00:00+00:00
+custom:
+    Slice: 5fd3808e-6691-4a5d-84fb-c041c8501d6c

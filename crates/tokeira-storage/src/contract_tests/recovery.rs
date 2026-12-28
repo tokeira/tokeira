@@ -62,7 +62,7 @@ pub(crate) async fn case(backend: &impl ContractBackend, case: RecoveryCase) -> 
             expected.push(state.clone());
         }
     }
-    scoped(backend, &scope, async {
+    let action = Box::pin(async {
         for state in &scope.states {
             apply(backend, start(state)).await?;
         }
@@ -83,6 +83,6 @@ pub(crate) async fn case(backend: &impl ContractBackend, case: RecoveryCase) -> 
             &expected[1..].to_vec(),
             "continuation after cursor deletion",
         )
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
 }

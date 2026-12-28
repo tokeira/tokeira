@@ -33,6 +33,8 @@ use uuid::Uuid;
 /// A column of a row a prepared statement returns.
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Column {
+    Bool(bool),
+    Int4(i32),
     Int8(i64),
     Uuid(Uuid),
     Null,
@@ -42,6 +44,8 @@ impl Column {
     /// PostgreSQL's type id. A null is read without looking at its type.
     fn type_id(self) -> i32 {
         match self {
+            Self::Bool(_) => 16,
+            Self::Int4(_) => 23,
             Self::Int8(_) | Self::Null => 20,
             Self::Uuid(_) => 2950,
         }
@@ -49,6 +53,8 @@ impl Column {
 
     fn data(self) -> Option<Vec<u8>> {
         match self {
+            Self::Bool(value) => Some(vec![u8::from(value)]),
+            Self::Int4(value) => Some(value.to_be_bytes().to_vec()),
             Self::Int8(value) => Some(value.to_be_bytes().to_vec()),
             Self::Uuid(value) => Some(value.as_bytes().to_vec()),
             Self::Null => None,

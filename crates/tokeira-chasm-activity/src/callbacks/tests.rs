@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     ActivityEvent, ActivityExecution, ActivityStatus, TimeoutType, due_callback_retries,
-    lifecycle_for, lifecycle_of, next_callback_retry_deadline,
+    lifecycle_for, lifecycle_for_start, lifecycle_of, next_callback_retry_deadline,
     tasks::{
         CallbackRetryHandler, CallbackRetryValidator, DeliverCallbackHandler,
         DeliverCallbackValidator,
@@ -112,6 +112,8 @@ fn complete(activity: &mut ActivityExecution, terminal: u8, ctx: &mut TestContex
     activity
         .apply(
             ActivityEvent::Started {
+                sdk_name: None,
+                sdk_version: None,
                 started_time_nanos: ctx.now,
                 identity: "worker".into(),
             },
@@ -137,10 +139,11 @@ fn complete(activity: &mut ActivityExecution, terminal: u8, ctx: &mut TestContex
             identity: "worker".into(),
         },
         1 => ActivityEvent::Failed {
+            retry_state: tokeira_proto::enums::RetryState::NonRetryableFailure,
             failure: "failed".into(),
             failure_payload: vec![10],
             identity: "worker".into(),
-            last_heartbeat_details: vec![],
+            last_heartbeat_details: None,
         },
         2 => ActivityEvent::Canceled { details: vec![11] },
         3 => ActivityEvent::Terminated {
@@ -149,6 +152,7 @@ fn complete(activity: &mut ActivityExecution, terminal: u8, ctx: &mut TestContex
             request_id: "terminate".into(),
         },
         _ => ActivityEvent::TimedOut {
+            retry_state: tokeira_proto::enums::RetryState::Timeout,
             stamp: state(activity).stamp,
             timeout_type: TimeoutType::StartToClose,
             failure_payload: vec![12],
@@ -307,6 +311,16 @@ fn lifecycle_waits_for_every_callback_for_every_activity_status() {
                 },
             ];
             assert_eq!(lifecycle_of(&state), LifecycleState::Running);
+            // A start waits for none of them, unless a component of this server does.
+            assert_eq!(lifecycle_for_start(&state), lifecycle_for(status));
+            let nexus = activity_callback::Target::Nexus(Default::default());
+            state.callbacks[0].target = Some(nexus);
+            assert_eq!(lifecycle_for_start(&state), lifecycle_for(status));
+            let internal = activity_callback::Target::Internal(Default::default());
+            state.callbacks[0].target = Some(internal);
+            assert_eq!(lifecycle_for_start(&state), LifecycleState::Running);
+            state.callbacks[0].state = CallbackState::Succeeded as i32;
+            assert_eq!(lifecycle_for_start(&state), lifecycle_for(status));
         }
         state.callbacks = [CallbackState::Succeeded, CallbackState::Failed]
             .into_iter()

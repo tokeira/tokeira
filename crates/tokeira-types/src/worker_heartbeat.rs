@@ -28,6 +28,9 @@ pub struct WorkerHeartbeat {
     pub worker_instance_key: WorkerInstanceKey,
     /// Task queue reported by the worker.
     pub task_queue: TaskQueueName,
+    /// Whether inventory reads exclude this observation by default. The edge
+    /// recomputes it on every heartbeat, while the admitting principal is known.
+    pub system_worker: bool,
     /// SDK-supplied worker identity, which need not be unique.
     pub worker_identity: WorkerIdentity,
     /// Server receipt time used only for retention and liveness metrics.

@@ -5,24 +5,93 @@
 //! `QueryWorkflow` call and the worker that evaluates the query against its
 //! cached workflow state.
 //!
-//! The defining invariant of this path is that **a query must not advance
-//! history**. A query reads workflow state; it is not a state-changing request,
-//! so it produces no transition, no event, and no change to the run's
-//! `transition_seq`/`last_event_id`. Queries are therefore carried on transient,
-//! non-durable channels (the [`oneshot`] in [`QueryTask::response_tx`]) and never
-//! enter the authoritative transition log. A timed-out or dropped query simply
-//! abandons its channel — there is nothing durable to roll back. This is why the
-//! query path can run concurrently with, and independently of, the run's
-//! workflow-task lane without coordinating on history.
+//! The worker's evaluation writes no history. The owner may separately
+//! reset the cache through the run's lane if the worker is unavailable.
+//! A normal offer ends with its caller. A sticky offer keeps the worker's
+//! independent window, including the right to reply after the caller leaves.
 
 use tokeira_types::{Payloads, QueueKey, RunKey, TaskQueueName, WorkerIdentity, WorkerTaskOrigin};
 use tokio::sync::oneshot;
 
+/// One attempt at a single queue. The receiver never redirects the call.
+#[derive(Clone, Debug)]
+pub struct RelayedQuery {
+    /// Namespace used for placement and checked against the run.
+    pub namespace_id: tokeira_types::NamespaceId,
+    /// Actual poll queue, including any partition suffix.
+    pub task_queue: TaskQueueName,
+    /// Only the worker that cached the run may take this attempt.
+    pub sticky: bool,
+    /// Exact execution chosen at admission.
+    pub run_key: RunKey,
+    /// Minimum committed event the home must see before matching.
+    pub barrier: i64,
+    /// Workflow handler name.
+    pub query_type: String,
+    /// Arguments as received, including payload metadata.
+    pub query_args: Payloads,
+}
+
+/// What the run owner needs to decide the next step within the original deadline.
+#[derive(Debug)]
+pub enum QueryCallEnd {
+    /// The worker answered or failed the query.
+    Answered(QueryResult),
+    /// The cache is unavailable. Try the normal queue immediately.
+    StickyUnavailable,
+    /// The home, connection or read is unavailable. Resolve again.
+    Retry,
+    /// The home could not load the admitted run. Only the owner has
+    /// the original public IDs when the row is already gone.
+    MissingRun,
+    /// No eligible worker remains on this drained pin.
+    Drained(String),
+    /// Matching returned an error to the caller, including a missing poller
+    /// or a failed claim. A sticky attempt must not hide it by falling back.
+    MatchingFailed(anyhow::Error),
+    /// Repeating this call cannot repair the request or the home’s refusal.
+    Failed(anyhow::Error),
+}
+
+/// The edge owns the token registry. The matching attempt only needs to
+/// keep its cleanup guard alive, including when a sticky caller leaves early.
+/// The guard drops after the reply receiver, so the registry can see closure.
+pub(crate) type ClaimOutcome = anyhow::Result<Box<dyn std::fmt::Debug + Send + Sync>>;
+
+/// A claim either registers the worker's token or ends the query before a
+/// token exists. Dropping this handle without either action permits a retry.
+#[derive(Debug)]
+pub struct QueryClaim {
+    /// Public identifiers for reporting a run deleted after admission.
+    pub workflow_id: tokeira_types::WorkflowId,
+    /// The resolved run, even when the caller omitted it.
+    pub run_id: tokeira_types::RunId,
+    pub(crate) outcome: oneshot::Sender<ClaimOutcome>,
+}
+
+impl QueryClaim {
+    /// Keep the home’s token cleanup guard until matching ends. A caller
+    /// that already left drops the guard immediately.
+    pub fn accepted(self, guard: impl std::fmt::Debug + Send + Sync + 'static) {
+        let _ = self.outcome.send(Ok(Box::new(guard)));
+    }
+
+    /// Report a permanent failure before dropping the worker reply sender.
+    pub fn failed(self, error: anyhow::Error) {
+        let _ = self.outcome.send(Err(error));
+    }
+}
+
 /// A transient read-only query task delivered to a worker.
 #[derive(Debug)]
 pub struct QueryTask {
+    /// Workflow priority at dispatch. Sticky retries retain this key for
+    /// matching statistics (service/history/api/queryworkflow/api.go:145,354-360,401-407 @ v1.32.0).
+    pub priority_key: i32,
     /// Durable storage key for the target run.
     pub run_key: RunKey,
+    /// The home must read at least this far before handing history to a worker.
+    pub required_barrier: i64,
     /// Query handler name.
     pub query_type: String,
     /// Serialized query arguments.
@@ -31,23 +100,13 @@ pub struct QueryTask {
     pub queue: QueueKey,
     /// Sticky worker hint when one is currently active.
     pub sticky_preferred: Option<WorkerIdentity>,
-    /// Sticky task-queue name that may claim this query before fallback.
-    ///
-    /// The task remains indexed by its normal queue so a normal poll can take
-    /// it after `sticky_deadline`; this name lets a poll on the SDK-generated
-    /// sticky queue find the same transient task without duplicating it.
+    /// An SDK-generated sticky name addresses this attempt only. The
+    /// owner withdraws it before offering to the normal queue's home.
     pub sticky_queue: Option<TaskQueueName>,
-    /// Deadline after which a sticky-only query becomes live-deliverable.
-    ///
-    /// Temporal v1.31.0 first attempts a direct query on the sticky task queue
-    /// using `StickyTaskQueueScheduleToStartTimeout`, then falls back to the
-    /// normal task queue when that sticky attempt times out
-    /// (`service/history/api/queryworkflow/api.go:350-410 @ v1.31.0`). The
-    /// broker stores the concrete deadline so the timeout decision stays local
-    /// to transient delivery and never becomes workflow correctness state.
-    pub sticky_deadline: Option<time::OffsetDateTime>,
-    /// Caller-facing query deadline; scoped token provenance cannot outlive it.
+    /// Attempt deadline. A sticky token stays valid for the worker's window.
     pub deadline: time::OffsetDateTime,
+    /// Matching supplies this when it needs a claim outcome from the edge.
+    pub claim: Option<QueryClaim>,
     /// One-shot response channel back to the caller.
     pub response_tx: oneshot::Sender<QueryResult>,
     /// Exact final server-authored delivery origin.
@@ -83,7 +142,7 @@ pub enum QueryResult {
     },
     /// The worker's answer was over the blob size limit; the caller gets
     /// `InvalidArgument` (`handleBufferedQueries`,
-    /// respondworkflowtaskcompleted/api.go:956-991 @ v1.31.0).
+    /// respondworkflowtaskcompleted/api.go:1038-1073 @ v1.32.0).
     ResultTooLarge,
 }
 
@@ -209,6 +268,12 @@ mod tests {
         };
 
         quiesce_workflow(&runtime, ns).await;
+        // Measure query evaluation alone. With no sticky poller the independent
+        // cache reset could otherwise commit during the measurement.
+        runtime
+            .reset_sticky_task_queue(exec_ref(ns, "p1"))
+            .await
+            .unwrap();
 
         let before = match store.load_run(run_key).await.unwrap() {
             LoadedRun::Existing(s) => s,
@@ -556,10 +621,14 @@ mod tests {
                 let queue = queue_for(NamespaceId::new());
                 let run_key = RunKey::new();
 
+                let mut waiting = Vec::new();
                 for i in 0..n {
-                    let (tx, _rx) = oneshot::channel();
-                    broker
+                    let (tx, rx) = oneshot::channel();
+                    let offer = broker
                         .publish_query_task(QueryTask {
+                            claim: None,
+                            required_barrier: 0,
+                            priority_key: 0,
                             run_key,
                             query_type: format!("q{i}"),
                             query_args: Payloads::default(),
@@ -571,11 +640,11 @@ mod tests {
                             ),
                             sticky_preferred: None,
                             sticky_queue: None,
-                            sticky_deadline: None,
                             deadline: OffsetDateTime::now_utc() + Duration::minutes(1),
                             response_tx: tx,
                         })
                         .await;
+                    waiting.push((offer, rx));
                 }
 
                 let mut delivered = 0;
@@ -628,6 +697,7 @@ mod tests {
                     run_id: Some(run_id),
                 },
                 tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "done".into(),
                     details: None,
                     identity: "test".into(),
@@ -708,6 +778,7 @@ mod tests {
                 deployment_version: None,
                 worker_deployment_name: None,
                 sticky: Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: tokeira_types::TaskQueueName("sticky-q".into()),
                     schedule_to_start_timeout: time::Duration::seconds(30),
                 }),
@@ -722,9 +793,51 @@ mod tests {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await
             .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_poll_after_an_outage_gets_only_a_live_query() {
+        let runtime = make_runtime(Arc::new(InMemoryStore::default()));
+        let ns = NamespaceId::new();
+        runtime
+            .start_workflow(start_request(ns, "q-retry"))
+            .await
+            .unwrap();
+        quiesce_workflow(&runtime, ns).await;
+        let ask = |name: &str| {
+            runtime.query_workflow(
+                exec_ref(ns, "q-retry"),
+                name.to_owned(),
+                Payloads::default(),
+                Duration::seconds(5),
+            )
+        };
+        let error = ask("expired").await.unwrap_err();
+        assert!(error.to_string().contains("timed out"));
+        let (answer, received) = tokio::join!(ask("live"), async {
+            let Some(crate::WorkflowActivation::QueryTask(task)) = runtime
+                .poll_workflow_activation(
+                    queue_for(ns),
+                    None,
+                    WorkerIdentity("returning-worker".into()),
+                    std::time::Duration::from_secs(1),
+                )
+                .await
+                .unwrap()
+            else {
+                panic!("the worker should receive the live query");
+            };
+            let _ = task.response_tx.send(QueryResult::Completed {
+                result: Payloads::default(),
+            });
+            task.query_type
+        });
+        assert_eq!(received, "live", "the waiting client got {answer:?}");
+        assert!(matches!(answer.unwrap(), QueryResult::Completed { .. }));
     }
 }

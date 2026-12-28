@@ -154,7 +154,7 @@ async fn retryable_activity_failure_redispatches_next_attempt() -> Result<()> {
     assert_eq!(page.candidates.len(), 1, "retry must be discoverable");
 
     // The retried attempt is published only after the 1s retry backoff
-    // (v1.31.0 dispatches retries on a retry timer, activity.go:74 @ v1.31.0),
+    // (v1.32.0 dispatches retries on a retry timer, activity.go:120 @ v1.32.0),
     // so the poll window must cover it.
     let second = runtime
         .poll_activity_task(
@@ -270,7 +270,7 @@ async fn retryable_activity_failure_preserves_versioned_queue() -> Result<()> {
     );
 
     // The retried attempt is published only after the 1s retry backoff
-    // (activity.go:74 @ v1.31.0), so the poll window must cover it.
+    // (activity.go:120 @ v1.32.0), so the poll window must cover it.
     let second = runtime
         .poll_activity_task(
             activity_queue_with_version(
@@ -522,7 +522,7 @@ async fn resolve_activity_token_distinguishes_missing_and_not_started() -> Resul
     Ok(())
 }
 
-/// v1.31.0 checks that a run is still running before it looks an activity up by id, so a
+/// v1.32.0 checks that a run is still running before it looks an activity up by id, so a
 /// closed run refuses resolution alike for a pending activity, which it keeps, and for an
 /// activity it never had.
 #[tokio::test]
@@ -599,6 +599,7 @@ async fn resolve_activity_token_refuses_a_closed_run() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -653,7 +654,7 @@ async fn cancel_activity_task_emits_canceled_history_with_worker_identity() -> R
     let details = payloads("cancel-details");
 
     // A worker may acknowledge only a requested cancellation
-    // (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.31.0).
+    // (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.32.0).
     let now = OffsetDateTime::now_utc();
     runtime
         .submit(
@@ -699,6 +700,7 @@ async fn cancel_activity_task_emits_canceled_history_with_worker_identity() -> R
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(now),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -968,6 +970,7 @@ async fn start_and_schedule_activity_with_version(
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -1515,7 +1518,7 @@ async fn backoff_interval_rule_between_publication_and_start_pauses_durably() ->
     Ok(())
 }
 
-/// Pinned v1.31.0 first-attempt semantics: every `BackoffInterval` predicate —
+/// Pinned v1.32.0 first-attempt semantics: every `BackoffInterval` predicate —
 /// including equality with zero — is a clean non-match on attempt one, so the
 /// first attempt starts normally under such a rule.
 #[tokio::test(flavor = "multi_thread")]

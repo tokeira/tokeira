@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule list and count queries match individual values in custom keyword lists and distinguish an empty list from a missing attribute.
+time: 2026-12-20T16:06:39+00:00
+custom:
+    Slice: db7a808a-3c3d-4a1f-bcb2-7772368363c1

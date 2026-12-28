@@ -5,8 +5,8 @@ use std::{num::NonZeroU32, sync::Arc};
 
 use time::Duration;
 use tokeira_kernel::{
-    ActivityOp, ChildWorkflowState, DispatchOp, HistoryEventKind, OperationKind, ParentClosePolicy,
-    PendingExternalSignal, RequestDedupeOp, TimerOp, TimerState,
+    ActivityOp, ChildWorkflowState, CurrentRunSeen, DispatchOp, HistoryEventKind, OperationKind,
+    ParentClosePolicy, PendingExternalSignal, RequestDedupeOp, TimerOp, TimerState,
 };
 use tokeira_types::{
     EventPrincipal, ExecutionRef, ExecutionStatus, Payloads, QueueKey, RequestId, ShardEpoch,
@@ -21,7 +21,7 @@ use crate::{
 };
 
 pub(crate) fn strategy() -> impl Strategy<Value = (u8, bool, u8)> {
-    (0u8..4, any::<bool>(), 1u8..100)
+    (0u8..5, any::<bool>(), 1u8..100)
 }
 
 fn execution(state: &WorkflowState) -> ExecutionRef {
@@ -102,6 +102,8 @@ fn effects(mut transition: Transition, marker: u8) -> Transition {
         request_id: RequestId(format!("request-{marker}")),
     });
     transition.history_events.push(HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id,
         happened_at: now(),
         kind: crate::bulk_write_tests::signal(usize::from(marker), 8),
@@ -117,7 +119,7 @@ fn effects(mut transition: Transition, marker: u8) -> Transition {
 fn child(state: &mut WorkflowState) {
     let id = WorkflowId("contract-child".into());
     state.children.insert(
-        id.clone(),
+        1,
         ChildWorkflowState {
             child_workflow_id: id,
             namespace_id: state.namespace_id,
@@ -138,6 +140,8 @@ fn close(transition: &mut Transition) {
     transition.next_state.pending_workflow_task = None;
     transition.next_state.last_event_id += 1;
     transition.history_events.push(HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: transition.next_state.last_event_id,
         happened_at: now(),
         kind: HistoryEventKind::WorkflowExecutionCompleted {
@@ -374,7 +378,7 @@ pub(crate) async fn outcomes(
     scope.place(0, HOMES[0]);
     child(&mut scope.states[0]);
     scope.states[1].workflow_id = scope.states[0].workflow_id.clone();
-    scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let baseline = effects(start(&scope.states[0]), 0);
         let state = apply(backend, baseline.clone()).await?;
         let mut attempt = effects(following(&state), marker);
@@ -387,6 +391,15 @@ pub(crate) async fn outcomes(
             1 => attempt.expected_seq = TransitionSeq::ZERO,
             2 => attempt.request_dedupe_ops[0].request_id = RequestId("request-0".into()),
             3 => attempt = effects(start(&scope.states[1]), marker),
+            // A redirect count without a started task is a state the reader
+            // refuses, so the store must refuse it before writing anything.
+            4 => {
+                if let Some(task) = attempt.next_state.pending_workflow_task.as_mut() {
+                    task.started_event_id = None;
+                    task.started_at = None;
+                }
+                attempt.next_state.workflow_task_redirect_counter = 1;
+            }
             _ => {}
         }
         let before = observe(backend, &scope).await?;
@@ -397,7 +410,24 @@ pub(crate) async fn outcomes(
             HOMES[0],
             WriteFence::Unfenced,
         )
-        .await?;
+        .await;
+        if outcome == 4 {
+            let error = result
+                .err()
+                .context("a state the reader refuses was committed")?;
+            ensure!(
+                error.chain().any(|cause| cause
+                    .downcast_ref::<crate::codec::StateExtensionError>()
+                    .is_some_and(|defect| defect.defect == "invalid workflow task build")),
+                "unexpected refusal: {error:#}"
+            );
+            return equal(
+                &observe(backend, &scope).await?,
+                &before,
+                "refused state changed storage",
+            );
+        }
+        let result = result?;
         match (outcome, result) {
             (0, CommitResult::Applied { new_state }) => {
                 equal(&new_state, &attempt.next_state, "accepted return value")?;
@@ -424,12 +454,12 @@ pub(crate) async fn outcomes(
                 3,
                 CommitResult::CurrentExecutionConflict {
                     existing_run_key,
-                    existing_status,
+                    existing_open,
                     request_ids,
                 },
             ) => {
                 ensure!(
-                    existing_run_key == state.run_key && existing_status == state.status,
+                    existing_run_key == state.run_key && existing_open,
                     "wrong incumbent"
                 );
                 equal(
@@ -450,8 +480,107 @@ pub(crate) async fn outcomes(
             (_, other) => anyhow::bail!("unexpected outcome {outcome}: {other:?}"),
         }
         Ok(())
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
+}
+
+/// What the workflow's current run is when a start commits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Current {
+    None,
+    Open,
+    Closed,
+}
+
+/// What the start says about the current run that its caller saw.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Seen {
+    /// The caller looked at no run.
+    Unsaid,
+    Absent,
+    Current,
+    Another,
+}
+
+pub(crate) fn starts_strategy() -> impl Strategy<Value = (Current, Seen, bool)> {
+    (
+        prop_oneof![
+            Just(Current::None),
+            Just(Current::Open),
+            Just(Current::Closed)
+        ],
+        prop_oneof![
+            Just(Seen::Unsaid),
+            Just(Seen::Absent),
+            Just(Seen::Current),
+            Just(Seen::Another)
+        ],
+        any::<bool>(),
+    )
+}
+
+// Feature: v132-lifecycle-fidelity, Property 37: A start is refused for a current run that its caller didn't see
+pub(crate) async fn starts(
+    backend: &impl ContractBackend,
+    (current, seen, bundle): (Current, Seen, bool),
+) -> Result<()> {
+    let mut scope = FixtureScope::new(3);
+    scope.place(0, HOMES[0]);
+    scope.states[1].workflow_id = scope.states[0].workflow_id.clone();
+    let action = Box::pin(async {
+        if current != Current::None {
+            let state = apply(backend, start(&scope.states[0])).await?;
+            if current == Current::Closed {
+                let mut closing = following(&state);
+                close(&mut closing);
+                apply(backend, closing).await?;
+            }
+        }
+        let mut attempt = start(&scope.states[1]);
+        attempt.current_run_seen = match seen {
+            Seen::Unsaid => None,
+            Seen::Absent => Some(CurrentRunSeen::Absent),
+            Seen::Current => Some(CurrentRunSeen::Run(scope.key(0))),
+            Seen::Another => Some(CurrentRunSeen::Run(scope.key(2))),
+        };
+        // An open run always refuses. A closed one refuses unless the caller
+        // saw it, or looked at none. Without a current run nothing refuses.
+        let refused = match current {
+            Current::None => false,
+            Current::Open => true,
+            Current::Closed => matches!(seen, Seen::Absent | Seen::Another),
+        };
+        let before = observe(backend, &scope).await?;
+        let result = commit(backend, attempt, bundle, HOMES[0], WriteFence::Unfenced).await?;
+        let latest = backend
+            .repo()
+            .find_latest_run(scope.states[0].namespace_id, &scope.states[0].workflow_id)
+            .await?;
+        match result {
+            CommitResult::Applied { .. } => {
+                ensure!(!refused, "{current:?} {seen:?}: the start was accepted");
+                equal(&latest, &Some(scope.key(1)), "current run")?;
+            }
+            CommitResult::CurrentExecutionConflict {
+                existing_run_key,
+                existing_open,
+                ..
+            } => {
+                ensure!(refused, "{current:?} {seen:?}: the start was refused");
+                equal(&existing_run_key, &scope.key(0), "run it was refused for")?;
+                equal(&existing_open, &(current == Current::Open), "openness")?;
+                equal(&latest, &Some(scope.key(0)), "current run")?;
+                equal(
+                    &observe(backend, &scope).await?,
+                    &before,
+                    "refused start changed storage",
+                )?;
+            }
+            other => anyhow::bail!("{current:?} {seen:?}: unexpected {other:?}"),
+        }
+        Ok(())
+    });
+    scoped(backend, &scope, action).await
 }
 
 // Feature: storage-contract-tests, Property 6: Competing writers leave one coherent winner
@@ -462,23 +591,28 @@ pub(crate) async fn competing(
     let mut scope = FixtureScope::new(2);
     scope.place(0, HOMES[0]);
     scope.states[1].workflow_id = scope.states[0].workflow_id.clone();
-    scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let starts = mode % 2 == 0;
         let base = if starts {
             None
         } else {
             Some(apply(backend, start(&scope.states[0])).await?)
         };
-        let first = effects(
+        let mut first = effects(
             base.as_ref()
                 .map_or_else(|| start(&scope.states[0]), following),
             marker,
         );
-        let second = effects(
+        let mut second = effects(
             base.as_ref()
                 .map_or_else(|| start(&scope.states[1]), following),
             marker + 100,
         );
+        if starts {
+            // Both callers saw a workflow without a run.
+            first.current_run_seen = Some(CurrentRunSeen::Absent);
+            second.current_run_seen = Some(CurrentRunSeen::Absent);
+        }
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let write = |transition: Transition| {
             let backend = (*backend).clone();
@@ -542,8 +676,8 @@ pub(crate) async fn competing(
             )?;
         }
         Ok(())
-    })
-    .await
+    });
+    scoped(backend, &scope, action).await
 }
 
 async fn acquire(backend: &impl ContractBackend, owner: &str) -> Result<ShardEpoch> {
@@ -566,7 +700,7 @@ pub(crate) async fn fence(
     scope.place(0, HOMES[0]);
     let owner = format!("contract-{}", scope.key(0).0);
     let epoch = acquire(backend, &owner).await?;
-    let result = scoped(backend, &scope, async {
+    let action = Box::pin(async {
         let state = apply(backend, effects(start(&scope.states[0]), 0)).await?;
         backend.expire_lease(HOMES[0]).await?;
         let newer = acquire(backend, &format!("{owner}-new")).await?;
@@ -595,8 +729,8 @@ pub(crate) async fn fence(
             &before,
             "lost fence changed storage",
         )
-    })
-    .await;
+    });
+    let result = scoped(backend, &scope, action).await;
     let cleanup = backend.clear_lease(HOMES[0], &owner).await;
     match (result, cleanup) {
         (Err(error), Err(cleanup)) => {

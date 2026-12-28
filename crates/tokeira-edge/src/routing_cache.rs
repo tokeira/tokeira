@@ -4,23 +4,29 @@
 //! RefreshBundle). Zero-copy views on the response path avoid allocation
 //! for routing snapshot decode.
 
-use std::{future::Future, sync::Arc};
+use std::{future::Future, sync::Arc, time::Duration};
 
 use anyhow::{Result, anyhow};
 use arc_swap::ArcSwap;
 use connectrpc::client::ClientTransport;
 use thiserror::Error;
 use tokeira_proto::connect::tokeira::internal::controller::v1::{
-    self as pb, PlacementControllerClient, RefreshBundleRequest, RoutingUpdateView,
-    SubscribeRoutingRequest, bundle_ownership_entry, node_endpoint_entry,
+    self as pb,
+    __buffa::view::oneof::{
+        bundle_ownership_entry::State as BundleState, node_endpoint_entry::State as NodeState,
+        routing_update::Update,
+    },
+    PlacementControllerClient, RefreshBundleRequest, RoutingUpdateView, SubscribeRoutingRequest,
+    bundle_ownership_entry, node_endpoint_entry,
 };
-use tokeira_runtime::ControllerConnection;
+use tokeira_runtime::{ControllerConnection, controller_connection_builder};
 use tokeira_storage::LeaseRepository;
 use tokeira_types::{
     BundleId, BundleOwner, GenerationCounter, IncarnationId, NamespaceId, NodeEndpoint,
     PlacementConfig, QueuePartitionKey, RoutingDelta, RoutingSnapshot, ShardEpoch, ShardId,
     WorkflowId, execution_home_bundle,
 };
+use tokio::time::Instant;
 
 /// Runtime ownership redirect returned by stale-route handling.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +67,9 @@ pub struct PlacementConfigurationMismatch {
 pub struct RoutingCache {
     snapshot: ArcSwap<RoutingSnapshot>,
     expected_placement: PlacementConfig,
+    // Says only that the snapshot is another one. Whoever wakes reads the newest
+    // snapshot, so several changes at once need no more than one look.
+    changes: tokio::sync::watch::Sender<()>,
 }
 
 impl RoutingCache {
@@ -69,7 +78,35 @@ impl RoutingCache {
         Self {
             expected_placement: placement_config,
             snapshot: ArcSwap::from_pointee(RoutingSnapshot::new(placement_config)),
+            changes: tokio::sync::watch::channel(()).0,
         }
+    }
+
+    // Every change of the snapshot goes through here or through `publish_over`, so that
+    // none escapes a watcher.
+    fn publish(&self, snapshot: RoutingSnapshot) {
+        self.snapshot.store(Arc::new(snapshot));
+        self.changes.send_replace(());
+    }
+
+    // Put `snapshot` in the place of `current`. If another change came first, this one
+    // isn't made, and the error is the snapshot that is there now.
+    fn publish_over(
+        &self,
+        current: &Arc<RoutingSnapshot>,
+        snapshot: RoutingSnapshot,
+    ) -> Result<(), Arc<RoutingSnapshot>> {
+        let prior = self.snapshot.compare_and_swap(current, Arc::new(snapshot));
+        if !Arc::ptr_eq(current, &prior) {
+            return Err(Arc::clone(&prior));
+        }
+        self.changes.send_replace(());
+        Ok(())
+    }
+
+    /// Wait for changes of the snapshot from now on.
+    pub(crate) fn changes(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     fn validate_placement(&self, controller: PlacementConfig) -> Result<()> {
@@ -85,7 +122,7 @@ impl RoutingCache {
 
     /// Replace the full routing snapshot atomically.
     pub fn replace_snapshot(&self, snapshot: RoutingSnapshot) {
-        self.snapshot.store(Arc::new(snapshot));
+        self.publish(snapshot);
     }
 
     /// Return a clone of the current snapshot handle.
@@ -162,7 +199,7 @@ impl RoutingCache {
     pub fn invalidate_bundle(&self, bundle_id: BundleId) {
         let mut snapshot = (*self.snapshot.load_full()).clone();
         snapshot.execution_bundle_owners.remove(&bundle_id);
-        self.snapshot.store(Arc::new(snapshot));
+        self.publish(snapshot);
     }
 
     /// Apply an owner/endpoint pair learned from DSQL fallback.
@@ -175,7 +212,7 @@ impl RoutingCache {
         let mut snapshot = (*self.snapshot.load_full()).clone();
         snapshot.execution_bundle_owners.insert(bundle_id, owner);
         snapshot.node_endpoints.insert(owner.node_id, endpoint);
-        self.snapshot.store(Arc::new(snapshot));
+        self.publish(snapshot);
     }
 
     /// Look up an endpoint by incarnation id.
@@ -194,6 +231,14 @@ pub struct RoutedBundle {
 
 // ── Subscription ────────────────────────────────────────────────────────────
 
+/// The longest that [`run_routing_subscription`] waits before it asks a
+/// controller for the routes again.
+///
+/// An edge refuses a call for a shard that its routes place on another node,
+/// also when its own node has taken that shard since. So a shard whose owner
+/// changes can stay silent this much longer than it had no owner.
+pub const LONGEST_ROUTING_WAIT: Duration = Duration::from_secs(30);
+
 /// Connect to the controller and apply the first routing snapshot.
 ///
 /// `connection` is `None` in production, which dials `controller_endpoint`
@@ -203,13 +248,8 @@ pub async fn subscribe_routing_once(
     controller_endpoint: String,
     connection: Option<ControllerConnection>,
 ) -> Result<()> {
-    let config = client_config(&controller_endpoint);
-    match connection {
-        None => first_routing_snapshot(cache, plaintext_client(config)).await,
-        Some(connection) => {
-            first_routing_snapshot(cache, PlacementControllerClient::new(connection, config)).await
-        }
-    }
+    let client = subscription_client(&controller_endpoint, connection);
+    first_routing_snapshot(cache, client).await
 }
 
 async fn first_routing_snapshot<T>(
@@ -230,10 +270,58 @@ where
         .await
         .map_err(|e| anyhow!("{e}"))?
         .ok_or_else(|| anyhow!("controller ended routing subscription before initial snapshot"))?;
-    anyhow::ensure!(matches!(&update.view().update,
-        Some(tokeira_proto::connect::tokeira::internal::controller::v1::__buffa::view::oneof::routing_update::Update::Full(_))),
-        "controller must send a full initial routing snapshot");
+    drop(stream);
+    anyhow::ensure!(
+        matches!(&update.view().update, Some(Update::Full(_))),
+        "controller must send a full initial routing snapshot"
+    );
     apply_routing_update_view(&cache, update.view())
+}
+
+#[derive(Default)]
+struct Subscription {
+    first_snapshot: Option<Instant>,
+    changed: bool,
+}
+
+impl Subscription {
+    fn reconnect_after(&self, previous: Duration) -> Duration {
+        // Retain the one-second retry for a working stream. A controller
+        // from 0.9.1 closes after each snapshot, so a snapshot alone must
+        // not reset the wait and cause a lease scan every second.
+        const FIRST: Duration = Duration::from_secs(1);
+        // One maximum retry interval without a disconnect also proves
+        // that a quiet controller is keeping the subscription open.
+        // Without a snapshot the cached owners may all have changed
+        // during the outage. Retry within one normal placement interval.
+        const REFUSED: Duration = Duration::from_secs(5);
+        if self.first_snapshot.is_none() {
+            (previous * 2).clamp(FIRST, REFUSED)
+        } else if self.changed
+            || self
+                .first_snapshot
+                .is_some_and(|start| start.elapsed() >= LONGEST_ROUTING_WAIT)
+        {
+            FIRST
+        } else {
+            (previous * 2).clamp(FIRST, LONGEST_ROUTING_WAIT)
+        }
+    }
+}
+
+fn subscription_client(
+    endpoint: &str,
+    connection: Option<ControllerConnection>,
+) -> PlacementControllerClient<ControllerConnection> {
+    let connection = connection.unwrap_or_else(|| {
+        // This connection carries one subscription. Keep the membership
+        // ping deadlines even when placement is quiet for hours.
+        const REQUESTS_QUEUED: usize = 1;
+        controller_connection_builder()
+            .lazy_plaintext(endpoint.parse().expect("invalid controller endpoint URI"))
+            .shared(REQUESTS_QUEUED)
+    });
+    PlacementControllerClient::new(connection, client_config(endpoint))
 }
 
 /// Long-running subscription loop with reconnect backoff.
@@ -246,29 +334,16 @@ pub async fn run_routing_subscription(
     connection: Option<ControllerConnection>,
     shutdown: tokio_util::sync::CancellationToken,
 ) -> Result<()> {
-    let mut backoff = std::time::Duration::from_secs(1);
+    let mut backoff = Duration::ZERO;
     loop {
         if shutdown.is_cancelled() {
             return Ok(());
         }
-        let client_config = client_config(&config.controller_endpoint);
-        let subscribed = match &connection {
-            None => {
-                subscribe_until_disconnect(
-                    Arc::clone(&cache),
-                    plaintext_client(client_config),
-                    shutdown.clone(),
-                )
-                .await
-            }
-            Some(connection) => {
-                subscribe_until_disconnect(
-                    Arc::clone(&cache),
-                    PlacementControllerClient::new(connection.clone(), client_config),
-                    shutdown.clone(),
-                )
-                .await
-            }
+        let client = subscription_client(&config.controller_endpoint, connection.clone());
+        let mut subscription = Subscription::default();
+        let subscribed = tokio::select! {
+            _ = shutdown.cancelled() => return Ok(()),
+            result = subscribe_until_disconnect(&cache,client,&mut subscription) => result,
         };
         match subscribed {
             Ok(()) => return Ok(()),
@@ -277,18 +352,18 @@ pub async fn run_routing_subscription(
                 tracing::warn!(%error, "routing subscription disconnected; serving stale cache");
             }
         }
+        backoff = subscription.reconnect_after(backoff);
         tokio::select! {
             _ = shutdown.cancelled() => return Ok(()),
             _ = tokio::time::sleep(backoff) => {}
         }
-        backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
     }
 }
 
 async fn subscribe_until_disconnect<T>(
-    cache: Arc<RoutingCache>,
+    cache: &RoutingCache,
     client: PlacementControllerClient<T>,
-    shutdown: tokio_util::sync::CancellationToken,
+    subscription: &mut Subscription,
 ) -> Result<()>
 where
     T: ClientTransport,
@@ -299,21 +374,66 @@ where
         .subscribe_routing(SubscribeRoutingRequest::default())
         .await
         .map_err(|e| anyhow!("subscribe_routing failed: {e}"))?;
-    loop {
-        tokio::select! {
-            _ = shutdown.cancelled() => return Ok(()),
-            msg = stream.message() => {
-                let Some(update) = msg.map_err(|e| anyhow!("{e}"))? else {
-                    return Err(anyhow!("routing subscription ended"));
-                };
-                // Zero-copy: read fields directly from the view without allocating.
-                apply_routing_update_view(&cache, update.view())?;
-            }
+    while let Some(update) = stream.message().await.map_err(|e| anyhow!("{e}"))? {
+        apply_routing_update_view(cache, update.view())?;
+        // Headers may be followed by an error instead of a table.
+        // Only an applied snapshot warrants the longer legacy backoff.
+        if matches!(&update.view().update, Some(Update::Full(_))) {
+            subscription.first_snapshot.get_or_insert_with(Instant::now);
         }
+        subscription.changed |= matches!(&update.view().update, Some(Update::Delta(_)));
     }
+    Err(anyhow!("routing subscription ended"))
 }
 
 // ── Refresh ─────────────────────────────────────────────────────────────────
+
+/// The controller that a node asks for a bundle's owner.
+pub(crate) struct RefreshSource {
+    endpoint: String,
+    /// `None` in production, which dials `endpoint` over TCP for every
+    /// question; see [`ControllerConnection`].
+    connection: Option<ControllerConnection>,
+}
+
+impl std::fmt::Debug for RefreshSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefreshSource")
+            .field("endpoint", &self.endpoint)
+            .field("has_connection", &self.connection.is_some())
+            .finish()
+    }
+}
+
+impl RefreshSource {
+    pub(crate) fn new(endpoint: String) -> Self {
+        Self {
+            endpoint,
+            connection: None,
+        }
+    }
+
+    pub(crate) fn with_connection(mut self, connection: ControllerConnection) -> Self {
+        self.connection = Some(connection);
+        self
+    }
+
+    /// Ask for the current owner of `bundle_id`, and put it in `cache`.
+    pub(crate) async fn refresh(
+        &self,
+        cache: &RoutingCache,
+        bundle_id: BundleId,
+    ) -> Result<Option<(NodeEndpoint, ShardEpoch)>, RoutingError> {
+        let config = client_config(&self.endpoint);
+        match &self.connection {
+            Some(connection) => {
+                let client = PlacementControllerClient::new(connection.clone(), config);
+                refresh_bundle_with(cache, client, bundle_id).await
+            }
+            None => refresh_bundle_with(cache, plaintext_client(config), bundle_id).await,
+        }
+    }
+}
 
 /// Ask the controller for the current owner of a specific bundle.
 pub async fn refresh_bundle_from_controller(
@@ -321,7 +441,20 @@ pub async fn refresh_bundle_from_controller(
     controller_endpoint: String,
     bundle_id: BundleId,
 ) -> Result<Option<(NodeEndpoint, ShardEpoch)>, RoutingError> {
-    let client = plaintext_client(client_config(&controller_endpoint));
+    RefreshSource::new(controller_endpoint)
+        .refresh(cache, bundle_id)
+        .await
+}
+
+async fn refresh_bundle_with<T>(
+    cache: &RoutingCache,
+    client: PlacementControllerClient<T>,
+    bundle_id: BundleId,
+) -> Result<Option<(NodeEndpoint, ShardEpoch)>, RoutingError>
+where
+    T: ClientTransport,
+    <T::ResponseBody as connectrpc::http_body::Body>::Error: std::fmt::Display,
+{
     let response = client
         .refresh_bundle(RefreshBundleRequest {
             bundle_id: bundle_id.0,
@@ -442,11 +575,6 @@ fn plaintext_client(
 /// Apply a routing update working directly from the zero-copy view.
 /// String fields are borrowed &str from the wire buffer — no allocation.
 fn apply_routing_update_view(cache: &RoutingCache, update: &RoutingUpdateView<'_>) -> Result<()> {
-    use tokeira_proto::connect::tokeira::internal::controller::v1::__buffa::view::oneof::{
-        bundle_ownership_entry::State as BundleState, node_endpoint_entry::State as NodeState,
-        routing_update::Update,
-    };
-
     match &update.update {
         Some(Update::Full(full)) => {
             let pc = &full.placement_config;
@@ -487,40 +615,53 @@ fn apply_routing_update_view(cache: &RoutingCache, update: &RoutingUpdateView<'_
             cache.replace_snapshot(snapshot);
             Ok(())
         }
-        Some(Update::Delta(delta)) => {
-            let mut snapshot = (*cache.snapshot()).clone();
-            let mut bundle_updates = Vec::new();
-            for entry in delta.bundle_updates.iter() {
-                let update = match &entry.state {
-                    Some(BundleState::Owner(owner)) => Some(BundleOwner {
-                        node_id: owner.owner_node_id.parse()?,
-                        epoch: ShardEpoch(owner.epoch),
-                    }),
-                    _ => None,
-                };
-                bundle_updates.push((ShardId(entry.bundle_id), update));
-            }
-            let mut node_updates = Vec::new();
-            for entry in delta.node_updates.iter() {
-                let update = match &entry.state {
-                    Some(NodeState::Endpoint(ep)) => Some(NodeEndpoint {
-                        host: ep.host.to_owned(),
-                        port: u16::try_from(ep.port)?,
-                    }),
-                    _ => None,
-                };
-                node_updates.push((entry.node_id.parse()?, update));
-            }
-            snapshot.apply_delta(RoutingDelta {
-                base_generation: GenerationCounter(delta.base_generation),
-                bundle_updates,
-                node_updates,
-                generation: GenerationCounter(delta.generation),
-            })?;
-            cache.replace_snapshot(snapshot);
-            Ok(())
-        }
+        Some(Update::Delta(delta)) => apply_delta(cache, cache.snapshot(), delta),
         None => Ok(()),
+    }
+}
+
+fn apply_delta(
+    cache: &RoutingCache,
+    mut current: Arc<RoutingSnapshot>,
+    delta: &pb::RoutingDeltaMessageView<'_>,
+) -> Result<()> {
+    // A concurrent single-bundle refresh leaves the generation unchanged.
+    // Reapply the delta to the winning snapshot so unrelated refreshed
+    // routes survive, checking the generation on every attempt.
+    loop {
+        let mut snapshot = (*current).clone();
+        let mut bundle_updates = Vec::new();
+        for entry in delta.bundle_updates.iter() {
+            let update = match &entry.state {
+                Some(BundleState::Owner(owner)) => Some(BundleOwner {
+                    node_id: owner.owner_node_id.parse()?,
+                    epoch: ShardEpoch(owner.epoch),
+                }),
+                _ => None,
+            };
+            bundle_updates.push((ShardId(entry.bundle_id), update));
+        }
+        let mut node_updates = Vec::new();
+        for entry in delta.node_updates.iter() {
+            let update = match &entry.state {
+                Some(NodeState::Endpoint(ep)) => Some(NodeEndpoint {
+                    host: ep.host.to_owned(),
+                    port: u16::try_from(ep.port)?,
+                }),
+                _ => None,
+            };
+            node_updates.push((entry.node_id.parse()?, update));
+        }
+        snapshot.apply_delta(RoutingDelta {
+            base_generation: GenerationCounter(delta.base_generation),
+            bundle_updates,
+            node_updates,
+            generation: GenerationCounter(delta.generation),
+        })?;
+        match cache.publish_over(&current, snapshot) {
+            Ok(()) => return Ok(()),
+            Err(newer) => current = newer,
+        }
     }
 }
 
@@ -564,8 +705,27 @@ fn apply_refresh_response(
         port: u16::try_from(ep.port).map_err(|err| RoutingError::Other(anyhow!(err)))?,
     };
     let epoch = ShardEpoch(owner.epoch);
-    cache.apply_dsql_fallback(bundle_id, BundleOwner { node_id, epoch }, endpoint.clone());
-    Ok(Some((endpoint, epoch)))
+    // Check and publish against the same snapshot. A delta can land
+    // while the refresh is in flight or between the check and the swap.
+    loop {
+        let current = cache.snapshot();
+        if let Some(owner) = current.lookup_bundle_owner(bundle_id)
+            && owner.epoch.0 > epoch.0
+        {
+            return Ok(current
+                .lookup_node_endpoint(owner.node_id)
+                .cloned()
+                .map(|ep| (ep, owner.epoch)));
+        }
+        let mut updated = (*current).clone();
+        updated
+            .execution_bundle_owners
+            .insert(bundle_id, BundleOwner { node_id, epoch });
+        updated.node_endpoints.insert(node_id, endpoint.clone());
+        if cache.publish_over(&current, updated).is_ok() {
+            return Ok(Some((endpoint, epoch)));
+        }
+    }
 }
 
 async fn apply_dsql_fallback<R>(
@@ -582,7 +742,7 @@ where
         .map_err(|err| RoutingError::Other(anyhow!(err)))?;
     let Some(lease) = leases
         .into_iter()
-        .find(|lease| lease.bundle_id == bundle_id)
+        .find(|lease| lease.bundle_id == bundle_id && !lease.is_free())
     else {
         return Ok(None);
     };
@@ -613,6 +773,13 @@ where
 mod tests {
     use std::collections::HashMap;
 
+    use buffa::view::OwnedView;
+    use connectrpc::client::{Http2Connection, ServiceTransport};
+    use tokio::{
+        io::AsyncReadExt,
+        time::{advance, timeout},
+    };
+
     use tokeira_storage::{InMemoryStore, LeaseRepository};
     use tokeira_types::{
         QueuePartition, QueuePartitionKey, ShardId, TaskKind, TaskQueueName, bundle_for_partition,
@@ -620,6 +787,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::grpc::peer_transport::test_io::ClientIo;
 
     fn placement_config() -> PlacementConfig {
         PlacementConfig {
@@ -628,6 +796,252 @@ mod tests {
             partition_count: 16,
             hash_version: 1,
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_working_stream_resets_the_wait() {
+        let mut stream = Subscription {
+            first_snapshot: Some(Instant::now()),
+            changed: true,
+        };
+        let longest = Duration::from_secs(30);
+        assert_eq!(stream.reconnect_after(longest), Duration::from_secs(1));
+        stream.changed = false;
+        advance(Duration::from_secs(29)).await;
+        assert_eq!(stream.reconnect_after(longest), longest);
+        advance(Duration::from_secs(1)).await;
+        assert_eq!(stream.reconnect_after(longest), Duration::from_secs(1));
+    }
+
+    // A question that dialled for itself would leave a network that the node's
+    // caller supplies.
+    #[tokio::test]
+    async fn a_refresh_goes_over_the_supplied_connection() {
+        let (dialled, mut dials) = tokio::sync::mpsc::unbounded_channel();
+        let connector = tower::service_fn(move |uri: http::Uri| {
+            dialled.send(uri).unwrap();
+            async { Err::<ClientIo, _>(std::io::Error::other("nobody answers")) }
+        });
+        let endpoint = "http://controller:7240";
+        let connection =
+            Http2Connection::lazy_with_connector(connector, endpoint.parse().unwrap()).shared(1);
+        let refreshed = RefreshSource::new(endpoint.to_owned())
+            .with_connection(connection)
+            .refresh(&RoutingCache::new(placement_config()), ShardId(0))
+            .await;
+        assert!(refreshed.is_err());
+        let dialled = dials
+            .try_recv()
+            .expect("the refresh dialled the controller for itself");
+        assert_eq!(dialled.host(), Some("controller"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_refusing_for_two_minutes_is_retried_within_five_seconds() {
+        let start = Instant::now();
+        let mut backoff = Duration::ZERO;
+        let cache = RoutingCache::new(placement_config());
+        while start.elapsed() < Duration::from_secs(120) {
+            let refusing = tower::service_fn(|_| async {
+                Ok::<_, std::convert::Infallible>(
+                    http::Response::builder()
+                        .status(http::StatusCode::SERVICE_UNAVAILABLE)
+                        .body(http_body_util::Full::new(bytes::Bytes::new()))
+                        .unwrap(),
+                )
+            });
+            let client = PlacementControllerClient::new(
+                ServiceTransport::new(refusing),
+                client_config("http://controller"),
+            );
+            let mut attempt = Subscription::default();
+            assert!(
+                subscribe_until_disconnect(&cache, client, &mut attempt)
+                    .await
+                    .is_err()
+            );
+            backoff = attempt.reconnect_after(backoff);
+            assert!(backoff <= Duration::from_secs(5));
+            advance(backoff).await;
+        }
+        assert!(start.elapsed() < Duration::from_secs(125));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_that_ends_each_stream_is_asked_less_and_less_often() {
+        let mut previous = Duration::ZERO;
+        for expected in [1, 2, 4, 8, 16, 30, 30] {
+            let snapshot = Subscription {
+                first_snapshot: Some(Instant::now()),
+                changed: false,
+            };
+            previous = snapshot.reconnect_after(previous);
+            assert_eq!(previous, Duration::from_secs(expected));
+            advance(previous).await;
+        }
+        let working = Subscription {
+            first_snapshot: Some(Instant::now()),
+            changed: true,
+        };
+        previous = working.reconnect_after(previous);
+        assert_eq!(
+            Subscription::default().reconnect_after(previous),
+            Duration::from_secs(2)
+        );
+    }
+
+    fn refresh_answer(shard: ShardId, old: String) -> pb::RefreshBundleResponse {
+        pb::RefreshBundleResponse {
+            bundle: pb::BundleOwnershipEntry {
+                bundle_id: shard.0,
+                state: Some(bundle_ownership_entry::State::Owner(
+                    pb::BundleOwnerMessage {
+                        owner_node_id: old.clone(),
+                        epoch: 8,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            }
+            .into(),
+            node: pb::NodeEndpointEntry {
+                node_id: old,
+                state: Some(node_endpoint_entry::State::Endpoint(
+                    pb::NodeEndpointMessage {
+                        host: "old".into(),
+                        port: 7233,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            }
+            .into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_refresh_between_reading_and_publishing_a_delta_survives() {
+        let cache = RoutingCache::new(placement_config());
+        let refreshed = ShardId(1);
+        let node = IncarnationId::new();
+        let changed = ShardId(2);
+        let owner = IncarnationId::new();
+        let delta = OwnedView::<pb::RoutingDeltaMessageView<'static>>::from_owned(
+            &pb::RoutingDeltaMessage {
+                generation: 1,
+                bundle_updates: vec![pb::BundleOwnershipEntry {
+                    bundle_id: changed.0,
+                    state: Some(bundle_ownership_entry::State::Owner(
+                        pb::BundleOwnerMessage {
+                            owner_node_id: owner.to_string(),
+                            epoch: 5,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base = cache.snapshot();
+        let (endpoint, epoch) = apply_refresh_response(
+            &cache,
+            refreshed,
+            refresh_answer(refreshed, node.to_string()),
+        )
+        .unwrap()
+        .unwrap();
+        apply_delta(&cache, base, delta.reborrow()).unwrap();
+        let after = cache.snapshot();
+        assert_eq!(after.generation, GenerationCounter(1));
+        assert_eq!(after.lookup_bundle_owner(changed).unwrap().node_id, owner);
+        assert_eq!(
+            after.lookup_bundle_owner(refreshed),
+            Some(&BundleOwner {
+                node_id: node,
+                epoch
+            })
+        );
+        assert_eq!(after.lookup_node_endpoint(node), Some(&endpoint));
+    }
+
+    #[test]
+    fn an_older_refresh_answer_changes_nothing() {
+        let cache = RoutingCache::new(placement_config());
+        let shard = ShardId(1);
+        let newer = IncarnationId::new();
+        let old = IncarnationId::new().to_string();
+        let endpoint = NodeEndpoint {
+            host: "new".into(),
+            port: 7233,
+        };
+        cache.apply_dsql_fallback(
+            shard,
+            BundleOwner {
+                node_id: newer,
+                epoch: ShardEpoch(9),
+            },
+            endpoint.clone(),
+        );
+        let before = cache.snapshot();
+        let response = refresh_answer(shard, old);
+        assert_eq!(
+            apply_refresh_response(&cache, shard, response).unwrap(),
+            Some((endpoint, ShardEpoch(9)))
+        );
+        assert_eq!(cache.snapshot(), before);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_silent_controller_is_left_within_fifteen_seconds() {
+        let endpoint = "http://controller:7240";
+        let (sent, mut accepted) = tokio::sync::mpsc::unbounded_channel();
+        let connector = tower::service_fn(move |_: http::Uri| {
+            let (client, peer) = tokio::io::duplex(8192);
+            sent.send(peer).unwrap();
+            std::future::ready(Ok::<_, std::io::Error>(ClientIo(client)))
+        });
+        let connection = controller_connection_builder()
+            .lazy_with_connector(connector, endpoint.parse().unwrap())
+            .shared(1);
+        let client = subscription_client(endpoint, Some(connection));
+        let mut subscription = Subscription::default();
+        let cache = RoutingCache::new(placement_config());
+        let attempt = subscribe_until_disconnect(&cache, client, &mut subscription);
+        let start = Instant::now();
+        let silent = async {
+            let mut peer = accepted.recv().await.unwrap();
+            // Read the HTTP/2 preface and frames without acknowledging a
+            // PING. Observing the frame distinguishes swapped timeouts.
+            let mut preface = [0; 24];
+            peer.read_exact(&mut preface).await.unwrap();
+            loop {
+                let mut header = [0; 9];
+                peer.read_exact(&mut header).await.unwrap();
+                let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+                peer.read_exact(&mut vec![0; len as usize]).await.unwrap();
+                if header[3] == 6 {
+                    assert_eq!(start.elapsed().as_secs(), 5);
+                    return peer;
+                }
+            }
+        };
+        timeout(Duration::from_secs(16), async {
+            tokio::pin!(attempt);
+            let _peer = tokio::select! {
+                result = &mut attempt => panic!("subscription ended before ping: {result:?}"),
+                peer = silent => peer,
+            };
+            assert!(attempt.await.is_err());
+            assert_eq!(start.elapsed().as_secs(), 15);
+        })
+        .await
+        .expect("membership and routing must not wait for TCP retries");
     }
 
     #[test]
@@ -794,6 +1208,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn released_lease_supplies_no_fallback_route() {
+        let cache = RoutingCache::new(placement_config());
+        let store = InMemoryStore::default();
+        let owner = IncarnationId::new().to_string();
+        let home = ShardId(1);
+        let tokeira_storage::LeaseOutcome::Acquired { epoch } = store
+            .try_acquire_bundle(home, owner.clone(), "127.0.0.1:9000".into())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a lease")
+        };
+        store.relinquish_bundle(home, owner, epoch).await.unwrap();
+        assert!(store.list_bundle_leases().await.unwrap()[0].is_marked());
+        assert!(
+            apply_dsql_fallback(&cache, &store, home)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
     async fn retry_updates_cache_from_dsql_fallback() {
         let cache = RoutingCache::new(placement_config());
         let store = InMemoryStore::default();
@@ -838,5 +1275,45 @@ mod tests {
         assert!(attempts >= 2);
         // Cache should now have the DSQL-learned owner.
         assert!(cache.snapshot().lookup_bundle_owner(ShardId(1)).is_some());
+    }
+
+    // Polls and calls to other nodes wait for a change, and would sleep through one that
+    // nobody tells them of.
+    #[test]
+    fn every_change_of_the_routes_wakes_who_waits_for_it() {
+        let cache = RoutingCache::new(placement_config());
+        let shard = ShardId(1);
+        let owner = BundleOwner {
+            node_id: IncarnationId::new(),
+            epoch: ShardEpoch(1),
+        };
+        let endpoint = NodeEndpoint {
+            host: "127.0.0.1".to_owned(),
+            port: 7233,
+        };
+        let delta = OwnedView::<pb::RoutingDeltaMessageView<'static>>::from_owned(
+            &pb::RoutingDeltaMessage {
+                generation: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let refreshed = refresh_answer(shard, IncarnationId::new().to_string());
+
+        let mut changes = cache.changes();
+        let mut woken = |by: &str| {
+            assert!(changes.has_changed().unwrap(), "{by}");
+            changes.mark_unchanged();
+        };
+        cache.replace_snapshot(RoutingSnapshot::new(placement_config()));
+        woken("all routes from the controller");
+        apply_delta(&cache, cache.snapshot(), delta.reborrow()).unwrap();
+        woken("a change from the controller");
+        cache.apply_dsql_fallback(shard, owner, endpoint);
+        woken("a look into the store");
+        apply_refresh_response(&cache, shard, refreshed).unwrap();
+        woken("the controller's answer about one shard");
+        cache.invalidate_bundle(shard);
+        woken("a node that isn't the owner");
     }
 }

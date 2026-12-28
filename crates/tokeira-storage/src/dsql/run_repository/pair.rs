@@ -133,7 +133,12 @@ impl DsqlRunRepository {
             convert::i64_from_u64(closing.next_state.transition_seq.0, "transition_seq")?;
             convert::i64_from_u64(successor.next_state.transition_seq.0, "transition_seq")?;
             let mut permit = self.director.acquire(DbClass::Commit).await?;
-            let tx = permit.begin().await?;
+            // A refusal of the BEGIN is as much a conflict as one of the statements
+            // that `execute_pair` classifies.
+            let tx = match permit.begin().await {
+                Ok(tx) => tx,
+                Err(error) => return classify(Err(error)),
+            };
             Box::pin(execute_pair(SqlPair {
                 tx,
                 closing_state: closing.next_state.clone(),
@@ -232,12 +237,10 @@ impl PairTransaction for SqlPair<'_> {
     }
 
     async fn check_successor(&mut self) -> Result<Option<PairCommitResult>> {
-        let row = sqlx::query_as::<_, (Uuid,)>(
-            "SELECT run_key FROM workflow_hot WHERE run_key = $1 FOR UPDATE",
-        )
-        .bind(self.successor_state.run_key.0)
-        .fetch_optional(&mut *self.tx)
-        .await?;
+        let row = sqlx::query(load::LOCK_HOT_RUN)
+            .bind(self.successor_state.run_key.0)
+            .fetch_optional(&mut *self.tx)
+            .await?;
         if row.is_some() {
             return Ok(Some(PairCommitResult::Conflict {
                 reason: "successor run already exists".into(),
@@ -265,7 +268,7 @@ impl PairTransaction for SqlPair<'_> {
         .await?;
         // The pointer must name the predecessor, including when it is closed.
         // An absent pointer is also a conflict: a successor cannot claim an
-        // unrelated lineage (execution_util.go:966-1009 @ v1.31.0).
+        // unrelated lineage (execution_util.go:966-1010 @ v1.32.0).
         if row.map(|(key,)| key) != Some(self.closing_state.run_key.0) {
             return Ok(Some(PairCommitResult::Conflict {
                 reason: "current execution no longer names closing run".into(),

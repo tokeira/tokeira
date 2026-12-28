@@ -28,7 +28,7 @@ proptest! {
                 client_discards_speculative_with_events: false, identity: WorkerIdentity("worker".into()),
                 sdk_metadata: None, metering_metadata: None, worker_version: None,
                 versioning_behavior: VersioningBehavior::Unspecified, deployment_version: None,
-                worker_deployment_name: None, sticky: None, commands: Vec::new(), command_sizes: Vec::new(),
+                worker_deployment_name: None, sticky: None, commands: Vec::new(), command_annotations: Default::default(), command_sizes: Vec::new(),
                 heartbeat: WorkflowTaskHeartbeat { wire_empty: true, timeout: Duration::seconds(limit) },
                 force_new_workflow_task: true, eager_activities: Default::default(),
                 inline_workflow_task: Some(CompletionWorkflowTaskStart { scope: None, history_size_bytes: 0, advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0 }),

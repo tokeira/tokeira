@@ -1,0 +1,5 @@
+kind: fixed
+body: ListWorkflowExecutions uses the visibility maximum page size when the requested size is omitted, zero, negative or above the maximum.
+time: 2026-12-12T19:24:06+00:00
+custom:
+    Slice: 4a11d64a-20f0-4d9d-af64-55c23da97184

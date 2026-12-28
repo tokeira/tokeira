@@ -8,8 +8,8 @@
 //! returns exactly the subtree rooted at `path` and nothing else
 //! (Requirement 4.2, 4.3).
 //!
-//! This is a tokeira-owned implementation that reproduces the `v1.31.0`
-//! sort/separator **contract** (`chasm/path_encoder.go:25-75 @ v1.31.0`) without
+//! This is a tokeira-owned implementation that reproduces the `v1.32.0`
+//! sort/separator **contract** (`chasm/path_encoder.go:25-75 @ v1.32.0`) without
 //! porting Temporal code (Requirement 4.5, `AGENTS §8`). The contract has three
 //! load-bearing parts, all verified against that source:
 //!
@@ -73,7 +73,7 @@ pub const ESCAPE_CHAR: u8 = b'\\';
 /// It is the minimal value strictly greater than both separators, which is
 /// exactly what makes `[encode(path), encode(path) + SUBTREE_RANGE_END_SUFFIX)`
 /// capture the node and all its descendants while excluding siblings whose
-/// encoding string-extends the node's (`path_encoder.go:25-44 @ v1.31.0`).
+/// encoding string-extends the node's (`path_encoder.go:25-44 @ v1.32.0`).
 const SUBTREE_RANGE_END_SUFFIX: u8 = b'%';
 
 /// Whether a path segment is reached through a field separator or a collection
@@ -98,8 +98,8 @@ pub enum SegmentKind {
 /// `kind` records whether the segment is a field child or a collection child,
 /// which the encoder maps to `$`/`#` (for every segment after the first) and the
 /// decoder recovers from the separator it splits on. `name` MUST be non-empty —
-/// [`encode`] rejects an empty name, mirroring the `v1.31.0` contract
-/// (`path_encoder.go:60 @ v1.31.0`).
+/// [`encode`] rejects an empty name, mirroring the `v1.32.0` contract
+/// (`path_encoder.go:72-74 @ v1.32.0`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PathSegment {
     /// The segment name (a field name or a map key). Must be non-empty.
@@ -132,7 +132,7 @@ impl PathSegment {
 /// `c <= '#'` clause — the collection separator and every code point below it.
 /// After escaping, the smallest byte that can begin a raw segment character is
 /// `%` (`0x25`), strictly above both separators (`path_encoder.go:71-75 @
-/// v1.31.0`).
+/// v1.32.0`).
 #[inline]
 fn must_escape(c: char) -> bool {
     c == ESCAPE_CHAR as char || c == NAME_SEPARATOR as char || c <= COLLECTION_SEPARATOR as char
@@ -142,9 +142,9 @@ fn must_escape(c: char) -> bool {
 /// prefix-range-scannable byte key and back.
 ///
 /// This is a zero-sized, stateless handle — every method is a pure function of
-/// its inputs — that mirrors the shape of the `v1.31.0` `NodePathEncoder`
+/// its inputs — that mirrors the shape of the `v1.32.0` `NodePathEncoder`
 /// interface and its `defaultPathEncoder` implementor
-/// (`path_encoder.go:9-13,25-75 @ v1.31.0`). It is the entry point the node tree
+/// (`path_encoder.go:9-13,25-75 @ v1.32.0`). It is the entry point the node tree
 /// and the storage node table use so their range scans share one contract; the
 /// module-level free functions ([`encode`], [`decode`], [`subtree_range_end`])
 /// are the underlying implementation and remain available for call sites that do
@@ -181,7 +181,7 @@ impl PathEncoder {
     /// # Errors
     ///
     /// Returns [`ChasmError::Internal`] if any segment name is empty
-    /// (`path_encoder.go:60 @ v1.31.0`).
+    /// (`path_encoder.go:72-74 @ v1.32.0`).
     pub fn encode(&self, path: &[PathSegment]) -> Result<Vec<u8>, ChasmError> {
         encode(path)
     }
@@ -195,7 +195,7 @@ impl PathEncoder {
     ///
     /// - [`ChasmError::Validation`] if `encoded` is not valid UTF-8.
     /// - [`ChasmError::Internal`] if the key ends with a dangling escape character
-    ///   (`path_encoder.go:108-110 @ v1.31.0`).
+    ///   (`path_encoder.go:127-129 @ v1.32.0`).
     pub fn decode(&self, encoded: &[u8]) -> Result<Vec<PathSegment>, ChasmError> {
         decode(encoded)
     }
@@ -221,8 +221,8 @@ impl PathEncoder {
 /// # Errors
 ///
 /// Returns [`ChasmError::Internal`] if any segment name is empty, matching the
-/// `v1.31.0` contract which rejects empty node names rather than emitting an
-/// ambiguous key (`path_encoder.go:60 @ v1.31.0`).
+/// `v1.32.0` contract which rejects empty node names rather than emitting an
+/// ambiguous key (`path_encoder.go:72-74 @ v1.32.0`).
 pub fn encode(path: &[PathSegment]) -> Result<Vec<u8>, ChasmError> {
     let mut out = Vec::new();
     for (i, segment) in path.iter().enumerate() {
@@ -234,7 +234,7 @@ pub fn encode(path: &[PathSegment]) -> Result<Vec<u8>, ChasmError> {
 
         // No separator precedes the first segment: the root is never a
         // collection, so its children are bare field names (path_encoder.go:55-66
-        // @ v1.31.0). For later segments the separator carries the field-vs-
+        // @ v1.32.0). For later segments the separator carries the field-vs-
         // collection distinction the decoder recovers.
         if i > 0 {
             match segment.kind {
@@ -266,7 +266,7 @@ pub fn encode(path: &[PathSegment]) -> Result<Vec<u8>, ChasmError> {
 /// - [`ChasmError::Validation`] if `encoded` is not valid UTF-8.
 /// - [`ChasmError::Internal`] if the key ends with a dangling escape character,
 ///   which cannot be produced by [`encode`] and indicates a corrupt key
-///   (`path_encoder.go:108-110 @ v1.31.0`).
+///   (`path_encoder.go:127-129 @ v1.32.0`).
 pub fn decode(encoded: &[u8]) -> Result<Vec<PathSegment>, ChasmError> {
     let encoded = std::str::from_utf8(encoded)
         .map_err(|e| ChasmError::Validation(format!("encoded path is not valid UTF-8: {e}")))?;
@@ -328,7 +328,7 @@ pub fn decode(encoded: &[u8]) -> Result<Vec<PathSegment>, ChasmError> {
 /// strictly above both separators, so descendants (which continue with a
 /// separator `< '%'`) fall inside the range while siblings whose encoding
 /// string-extends the node's (continuing with a content byte `>= '%'`) fall
-/// outside it (`path_encoder.go:38-44 @ v1.31.0`; Requirement 4.3, 4.4).
+/// outside it (`path_encoder.go:38-44 @ v1.32.0`; Requirement 4.3, 4.4).
 pub fn subtree_range_end(encoded_path: &[u8]) -> Vec<u8> {
     let mut end = encoded_path.to_vec();
     end.push(SUBTREE_RANGE_END_SUFFIX);

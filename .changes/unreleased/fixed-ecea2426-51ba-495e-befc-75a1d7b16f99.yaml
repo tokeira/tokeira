@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker's update response that has no meta or names another update fails the workflow task.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: ecea2426-51ba-495e-befc-75a1d7b16f99

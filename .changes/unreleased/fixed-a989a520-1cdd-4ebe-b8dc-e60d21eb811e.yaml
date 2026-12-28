@@ -1,0 +1,5 @@
+kind: fixed
+body: Searching for a schedule's next times no longer holds up other calls or due actions. A server runs at most one search per CPU at a time.
+time: 2026-12-17T21:54:03+00:00
+custom:
+    Slice: a989a520-1cdd-4ebe-b8dc-e60d21eb811e

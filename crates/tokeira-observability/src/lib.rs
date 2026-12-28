@@ -3,8 +3,9 @@
 //! This crate deliberately sits above domain crates and below binary crates. It
 //! owns process-level installation concerns that must be consistent everywhere:
 //! metric manifest validation, bounded metric label vocabularies, structured
-//! logging, trace export setup, readiness reporting, redaction, and local
-//! observability HTTP endpoints.
+//! logging, trace export setup, readiness reporting, redaction, local
+//! observability HTTP endpoints, and what a listener waits and logs after a
+//! connection that it could not accept.
 //!
 //! Domain crates still own their metric recording helpers and metric manifests.
 //! That boundary matters: storage, runtime, projection, edge, controller, and
@@ -18,6 +19,7 @@
 //! the reservation is taken, the reservation is rolled back so tests and
 //! embedding binaries do not end up in a permanently poisoned process.
 
+pub mod accept;
 pub mod config;
 pub mod http;
 pub mod labels;
@@ -38,6 +40,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use thiserror::Error;
 
+pub use accept::AcceptFailures;
 pub use config::{
     LogFormat, ObservabilityRuntime, OtlpMetricsConfig, OtlpProtocol, ProcessObservabilityConfig,
     ServiceName, TraceExportConfig,
@@ -140,7 +143,7 @@ impl Drop for InstallationReservation {
 /// The supplied manifests are governance inputs, not Prometheus registrations.
 /// Validation catches incompatible duplicate descriptors, invalid names, and
 /// unbounded labels before any global recorder or subscriber is installed. After
-/// successful installation, domain crates record metrics through the normal
+/// binding the metrics address, domain crates record metrics through the normal
 /// `metrics` macros and Prometheus renders whatever has been observed.
 pub async fn install_observability(
     config: ProcessObservabilityConfig,
@@ -152,6 +155,17 @@ pub async fn install_observability(
         .map_err(|error| ObservabilityError::Manifest(error.to_string()))?;
 
     let reservation = InstallationReservation::reserve()?;
+    // The daemon may take a store claim as soon as installation returns.
+    // Binding in the spawned task would race that take. Keep the listener
+    // through startup so another process cannot take the port in between.
+    let listener = tokio::net::TcpListener::bind(config.metrics_addr)
+        .await
+        .map_err(|error| {
+            ObservabilityError::Http(format!(
+                "cannot bind metrics address {}: {error}",
+                config.metrics_addr
+            ))
+        })?;
     let metrics_handle = install_prometheus_recorder(&config, manifests)?;
     let log_reload = install_tracing_subscriber(&config)?;
     let shutdown = ObservabilityShutdown::new();
@@ -161,7 +175,8 @@ pub async fn install_observability(
         readiness,
         config_snapshot: config.redacted_config.clone(),
     };
-    let http_task = spawn_observability_server(config.metrics_addr, http_state, shutdown.clone());
+    let http_task =
+        http::spawn_observability_server_with_listener(listener, http_state, shutdown.clone());
 
     reservation.commit();
 
@@ -270,6 +285,18 @@ mod tests {
         let handle = install_prometheus_recorder(&config, &[]).unwrap();
 
         assert!(handle.is_none());
+    }
+
+    #[test]
+    fn https_trace_exporter_builds_a_client() {
+        let mut config = test_config();
+        config.tracing.enabled = true;
+        config.tracing.protocol = OtlpProtocol::Http;
+        config.tracing.endpoint = Some("https://collector.invalid/v1/traces".into());
+
+        let tracer = crate::tracing::install_otlp_tracer(&config).unwrap();
+
+        assert!(tracer.is_some());
     }
 
     #[test]

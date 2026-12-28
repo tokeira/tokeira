@@ -22,15 +22,18 @@ base64.workspace = true
 buffa = { version = "0.9", features = ["json"] }
 buffa-types = { version = "0.9", features = ["json"] }
 chrono.workspace = true
-chrono-tz.workspace = true
 connectrpc = { version = "0.9.1", default-features = false, features = ["client", "gzip", "json"] }
 dashmap.workspace = true
+jiff = { workspace = true, features = ["tzdb-bundle-always"] }
 metrics.workspace = true
 opentelemetry.workspace = true
 opentelemetry_sdk.workspace = true
 percent-encoding = "2"
 prost-types = "0.14"
 reqwest.workspace = true
+rustls = "0.23"
+rustls-native-certs = "0.8"
+webpki-roots = "1"
 url = "2"
 serde.workspace = true
 serde_json = "1"
@@ -63,9 +66,12 @@ dsql-integration = ["tokeira-storage/dsql-integration"]
 # admission sites. The override registry itself is test-harness machinery this
 # crate never links; the serving application installs read functions at boot.
 # Absent from production builds.
-conformance = []
+conformance = ["tokeira-storage/conformance"]
 
 [dev-dependencies]
+aws-lc-rs = "1"
+simple_asn1 = "0.6"
+tokio-rustls = "0.26"
 tokeira-behaviour-model = { path = "../tokeira-behaviour-model" }
 # Version-less on purpose: `cargo publish` strips path-only dev-dependencies,
 # so the never-published override registry stays test-only.
@@ -77,8 +83,9 @@ prost = "0.14"
 tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { version = "0.7", features = ["rt"] }
 tokeira-proto = { path = "../tokeira-proto" }
-# Start-read tests attribute each logical run load, and lease tests renew over
-# the DSQL store's own admission.
+# Start-read tests attribute each logical run load. The registry's tests compare
+# the bytes that DSQL stores with those of the release before, and lease tests
+# renew over the DSQL store's own admission.
 tokeira-storage = { path = "../tokeira-storage", features = ["dsql", "test-support"] }
 tokeira-types = { path = "../tokeira-types", features = ["test-support"] }
 tracing-subscriber.workspace = true

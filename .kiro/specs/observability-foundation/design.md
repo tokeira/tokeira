@@ -96,17 +96,17 @@ pub struct ObservabilityConfig {
     pub log_format: LogFormat,          // text | json
 }
 
-pub fn install_metrics(config: &ObservabilityConfig) -> Option<PrometheusHandle> {
-    if !config.metrics_enabled { return None; }
+pub fn install_metrics(config: &ObservabilityConfig) -> Result<Option<PrometheusHandle>> {
+    if !config.metrics_enabled { return Ok(None); }
     let builder = PrometheusBuilder::new();
     let handle = builder.install_recorder()
-        .expect("metrics recorder already installed");
+        .context("failed to install Prometheus metrics recorder")?;
     record_build_info();
-    Some(handle)
+    Ok(Some(handle))
 }
 ```
 
-The metrics HTTP server is a minimal `hyper` or `axum` handler that calls `handle.render()` on each `/metrics` GET request. It runs on a dedicated Tokio task, separate from the gRPC server.
+The metrics HTTP server is a minimal `hyper` or `axum` handler that calls `handle.render()` on each `/metrics` GET request. It runs on a dedicated Tokio task, separate from the gRPC server. It also runs with metrics disabled, because the same address serves the health endpoints. `/metrics` then answers with an empty body.
 
 ### 2. Per-Crate Metric Modules
 
@@ -380,13 +380,15 @@ When the OTLP endpoint is unreachable:
 
 ### Subscriber Initialization Failures
 
-If `install_recorder()` fails (e.g., a recorder is already installed), `tokeirad` panics at startup. This is intentional — running without metrics when metrics are configured is an operator error that should be caught immediately.
+If `install_recorder()` fails (e.g., a recorder is already installed), the start of `tokeirad` ends with an error. This is intentional: running without metrics when metrics are configured is an operator error that should be caught immediately. With metrics disabled, no recorder is installed.
 
-If the OTLP tracer fails to initialize (e.g., invalid endpoint URL), `tokeirad` logs a warning and falls back to the non-OTLP subscriber stack. Tracing degradation is acceptable; total startup failure is not.
+If OTLP export is enabled and its tracer cannot be built (e.g., the endpoint is missing or its URL is invalid), the start ends with an error too. With OTLP export disabled, no endpoint is needed. An endpoint that is valid but unreachable doesn't stop the start ([OTLP Export Failures](#otlp-export-failures)).
 
 ### Prometheus HTTP Server Failures
 
-If the metrics HTTP listener fails to bind (e.g., port already in use), `tokeirad` logs an error and continues without the metrics endpoint. The metrics are still recorded internally — only the scrape endpoint is unavailable. This matches the principle that observability failures should not block the primary workload.
+If the metrics address cannot be bound, for example because another process has the port, the start ends with an error that names the address. `install_observability` binds the address before it installs the recorder and the log subscriber, and `tokeirad` calls it before it opens the store, so the process has taken nothing when it ends. The controller and the autoscaler end their start with the same error.
+
+The address also serves `/healthz` and `/readyz`. A process that went on without it could not answer a health check. A second process that is started on the same host by mistake must also end before it takes anything from the first ([a process running alone](../online-upgrades/requirements.md#requirement-15-a-process-running-alone-has-a-short-gap-plainly-stated)).
 
 ## Testing Strategy
 
@@ -407,7 +409,7 @@ Property-based tests use the `proptest` crate (already available in the workspac
 - **Build info metric:** Verify `tokeira_build_info` gauge exists with `version`, `commit`, `rustc_version` labels after initialization.
 - **Histogram buckets:** Verify latency and size bucket constants match the documented values.
 - **Standard labels:** Verify label name constants (`namespace`, `task_queue`, `operation`, `status`) are defined.
-- **Disabled exporter:** Verify `tokeirad` starts without binding the metrics port when `TOKEIRA_METRICS_ENABLED=false`.
+- **Disabled exporter:** Verify no recorder is installed when `TOKEIRA_METRICS_ENABLED=false`, and `/metrics` answers with an empty body.
 - **OTLP disabled:** Verify the OpenTelemetry layer is not installed when `TOKEIRA_OTLP_ENABLED=false`.
 - **Root span creation:** Verify a new root span is created when no `traceparent` header is present.
 - **Span naming:** Verify span names match `grpc.{method}`, `kernel.transition`, `storage.{operation}`.

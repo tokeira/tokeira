@@ -115,8 +115,10 @@ apply logic against an already-loaded run, exactly as the runtime `update_workfl
   1. `resolve_conflict` on the start leg (reuses existing conflict/reuse resolution).
   2. `Absent | ClosedAllowReuse | TerminateAndStart` → submit `Command::StartAndUpdate`, then drive the
      update leg's wait-stage on the freshly created run.
-  3. `UseExisting | DedupRetried` (or update id already present in the run's registry) → `update_workflow`
-     on the existing run (attach), start response `started = false`.
+  3. On a running run, `UseExisting | DedupRetried` (or update id already present in the run's
+     registry) → `update_workflow` on the existing run (attach), start response `started = false`.
+     A closed run's `DedupRetried` starts nothing and answers `MultiOperationError::StartDeduped`
+     (Req 1.6).
   4. Existing run whose requested update id already **completed** → return the stored outcome with
      `started = false` and current `status`, no mutation (Req 2.4).
   Returns a typed result carrying both legs' outcomes plus `started`/`status`, or a typed
@@ -155,9 +157,11 @@ failing operation's code.
 **Validates:** Req 4.1–4.6.
 
 ### Property 5: Dedup / Already-Complete Idempotence
-Re-issuing an Update-with-Start whose start dedupes or whose update already completed produces the same
-observable result and performs no additional mutation.
-**Validates:** Req 2.2, 2.4.
+Re-issuing an Update-with-Start whose update already completed, or whose start dedupes against a
+running run, produces the same observable result and performs no additional mutation. A start that
+dedupes against a closed run that did not complete the update starts nothing, answers `StartDeduped`
+and performs no mutation.
+**Validates:** Req 1.6, 2.2, 2.4.
 
 ## Error Handling
 

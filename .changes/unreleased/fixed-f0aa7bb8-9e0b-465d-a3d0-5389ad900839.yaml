@@ -1,0 +1,5 @@
+kind: fixed
+body: An Update-with-Start that starts a workflow on a worker already waiting for work now delivers the update with the first workflow task.
+time: 2026-12-22T15:10:00+00:00
+custom:
+    Slice: f0aa7bb8-9e0b-465d-a3d0-5389ad900839

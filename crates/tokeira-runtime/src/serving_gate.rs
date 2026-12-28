@@ -49,6 +49,9 @@ pub(crate) async fn admit(
     Ok(Some(permit))
 }
 
+/// Wait until no writer of the home is left, and keep new ones out while the
+/// permit lives. A home that leaves meanwhile is refused as [`validate`] refuses
+/// it: a reset waits here too, and its caller comes back for the next owner.
 pub(crate) async fn quiesce(
     owner: &Arc<RwLock<ShardOwner>>,
     acquisition: &ShardAcquisition,
@@ -59,7 +62,7 @@ pub(crate) async fn quiesce(
     };
     tokio::select! {
         biased;
-        _ = acquisition.cancel.cancelled() => anyhow::bail!("acquisition cancelled while draining writers"),
+        _ = acquisition.cancel.cancelled() => Err(NotShardOwner::local(acquisition.shard_id, acquisition.epoch).into()),
         permit = barrier.write_owned() => {
             validate(owner, acquisition)?;
             Ok(Some(permit))
@@ -67,20 +70,22 @@ pub(crate) async fn quiesce(
     }
 }
 
+/// Refuse work admitted under an acquisition that has since been lost or
+/// replaced, as [`admit`] refuses new work: the caller finds the home's owner
+/// and tries again.
 pub(crate) fn validate(
     owner: &Arc<RwLock<ShardOwner>>,
     acquisition: &ShardAcquisition,
 ) -> Result<()> {
-    anyhow::ensure!(
-        acquisition.valid()
-            && owner
-                .read()
-                .expect("shard owner lock poisoned")
-                .matches_acquisition(acquisition),
-        "workflow dispatch acquisition lost for execution home {:?}",
-        acquisition.shard_id
-    );
-    Ok(())
+    if acquisition.valid()
+        && owner
+            .read()
+            .expect("shard owner lock poisoned")
+            .matches_acquisition(acquisition)
+    {
+        return Ok(());
+    }
+    Err(NotShardOwner::local(acquisition.shard_id, acquisition.epoch).into())
 }
 
 #[cfg(test)]
@@ -116,7 +121,8 @@ mod tests {
         let acquisition = owner.read().unwrap().acquisition(home).unwrap();
         *acquisition.deadline.lock().unwrap() = Some(tokio::time::Instant::now());
         assert!(!owner.write().unwrap().activate_acquisition(&acquisition));
-        assert!(validate(&owner, &acquisition).is_err());
+        let refused = validate(&owner, &acquisition).unwrap_err();
+        assert!(refused.is::<NotShardOwner>(), "{refused:?}");
         assert!(admit(&owner, home).await.is_err());
         assert!(!owner.read().unwrap().is_active(home));
         assert!(owner.read().unwrap().owns(home).is_none());

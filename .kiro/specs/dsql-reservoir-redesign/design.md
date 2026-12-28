@@ -151,7 +151,10 @@ impl LiveCount {
 
 **Location:** `crates/tokeira-storage/src/dsql/connection_factory.rs` (new file)
 
-Creates raw `PgConnection` instances via IAM-authenticated TCP/TLS. Each call signs a fresh IAM token for that connection alone; tokens are never cached.
+The factory opens a raw `PgConnection` with a fresh IAM token and verifies the
+certificate and hostname. SQLx follows the [outbound TLS policy](../dsql-connector-sqlx-09/design.md#outbound-tls).
+For example, a cluster that selects X25519 gets the same certificate checks as
+one that selects X25519MLKEM768.
 
 The AWS credentials that sign the tokens are shared by every connect. The factory builds the default credentials chain once and keeps the credentials it returns until five minutes before they expire, then fetches new ones; one connect fetches while concurrent connects wait for its result. The connector would otherwise build a new credentials chain for each connection, and its token signer asks the provider directly rather than through the SDK's credential cache, so every connect would fetch credentials from the ECS credentials endpoint or STS at up to the cluster's connection rate. With the credentials cached, signing a token is a local SigV4 computation, so a token per connection costs no network call.
 
@@ -539,7 +542,7 @@ async fn admit_idle(&self, now: i64) -> Result<i64, Update> {
 - The refiller waits for each admission before it asks for the next, so a node holds at most one scheduled admission at a time. A fleet of N nodes therefore schedules at most N intervals ahead of the burst, and an admission is refused for waiting too long only past 3,000 nodes.
 - Integer microseconds avoid floating point in DynamoDB Number attributes.
 - `ttl_epoch` lets DynamoDB delete an item an hour after the last admission; a deleted item is an idle bucket, which is what an hour without admissions is.
-- The item key is new. While nodes of an earlier release and of this one run side by side during a rolling upgrade, each group follows its own item, and the fleet may create connections at up to twice the cluster's rate. DSQL refuses the excess with `53400`, and the refiller backs off from it. A rolling restart replaces one node's connections at a time, well within the burst, so in practice the overlap goes unnoticed.
+- The item has had this key since 0.8.0. So 0.9.x nodes and nodes of this release follow one item while they run side by side during an upgrade ([dsql-healthy-connections](../dsql-healthy-connections/design.md), Rollout).
 
 **Fallback limiter.** A DynamoDB call that fails after the SDK's own retries, for any reason other than a failed condition (throttling, a network failure, a missing table or a denied permission), puts the node on a process-local limiter for `FALLBACK_PERIOD`. The first admission after that period calls DynamoDB again; another failure begins another period.
 

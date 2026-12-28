@@ -206,14 +206,9 @@ behaviour must remain byte-identical throughout (Invariant I1).
   - [x] 11.1 Give the twenty-two Schedule, Worker Deployment and `UpdateTaskQueueConfig` calls
     their own actions (classification and exact API name per `metadata.go:125-175 @ v1.31.0`) and
     admit each through `begin` before any validation, lookup or store access; refuse an empty
-    namespace after authorization with `Namespace not set on request.`
+    namespace after authorization with `Namespace is empty.`
     - _Requirements: 4.4, 5.1, 5.2, 5.4_
-    - DONE. Every one of the twenty-two handlers now opens with the adapter's admission helper;
-      `UpdateSchedule`'s memo check, `CountSchedules`' and `UpdateTaskQueueConfig`'s namespace
-      checks, and `UpdateTaskQueueConfig`'s task-queue check moved behind it. An audit of every
-      WorkflowService, OperatorService and AdminService handler and of the HTTP API routes found
-      no other namespace-acting handler without admission; the remaining unadmitted handlers
-      answer with a constant refusal and touch no namespace.
+    - DONE. Each handler admits its own method before request checks and store access.
   - [x] 11.2 Table test over the twenty-two calls: a denying authorizer, a caller with no
     credential and one with an unverifiable credential under a configured JWT issuer are each
     refused with `PERMISSION_DENIED` `Request unauthorized.` and the namespace's schedules,
@@ -226,6 +221,15 @@ behaviour must remain byte-identical throughout (Invariant I1).
       `interceptors::tests::namespace_store_actions_carry_their_own_upstream_names`, and
       `tokeira-engine`'s `http_api_namespace_authorization` (`403` and nothing created when
       denied, `200` when allowed, one authorization per request).
+
+- [x] 12. Authorize each public method before request checks and fixed refusals.
+  - _Requirements: 4.4, 5.1, 5.4, 5.6, 6.1, 6.3, 6.4_
+  - DONE. Descriptor tests exercise every method with sparse and malformed
+    requests, compare the action catalog and check the order of authorization,
+    namespace lookup, token checks and handler errors. Separate cases cover
+    ID selectors, custom queue policies, unknown token namespace IDs, oversized
+    replies, request and error counts, validation before attribute writes and
+    the engine's protection of standard names.
 
 ## Task Dependency Graph
 
@@ -240,7 +244,8 @@ behaviour must remain byte-identical throughout (Invariant I1).
     { "id": 5, "tasks": ["6.4", "6.5", "8.2"] },
     { "id": 6, "tasks": ["9.1", "9.2", "9.3", "9.4"] },
     { "id": 7, "tasks": ["10"] },
-    { "id": 8, "tasks": ["11.1", "11.2"] }
+    { "id": 8, "tasks": ["11.1", "11.2"] },
+    { "id": 9, "tasks": ["12"] }
   ]
 }
 ```

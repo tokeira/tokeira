@@ -1,9 +1,11 @@
 //! The same namespace contract runs against memory and the gated live backend.
 
-use super::*;
-use crate::InMemoryStore;
+use proptest::prelude::*;
 
-fn record(name: String) -> StoredNamespace {
+use super::*;
+use crate::{InMemoryStore, previous_release as then};
+
+pub(crate) fn record(name: String) -> StoredNamespace {
     StoredNamespace {
         namespace_id: NamespaceId::new(),
         name,
@@ -161,8 +163,32 @@ async fn contract(repository: &dyn NamespaceRepository) -> Result<()> {
         .create_namespace(record(first.name.clone()))
         .await?;
     assert_ne!(replacement.namespace_id, first.namespace_id);
-    assert!(repository.delete_namespace(first.namespace_id).await?);
-    assert!(!repository.delete_namespace(first.namespace_id).await?);
+    // An earlier revision, and the same revision of a namespace that has the ID later.
+    let later = StoredNamespace {
+        deletion: Some(NamespaceDeletion {
+            delay: time::Duration::hours(1),
+            remove_after: None,
+        }),
+        ..renamed.clone()
+    };
+    for other in [&first, &later] {
+        assert_eq!(
+            repository
+                .delete_namespace(other)
+                .await
+                .unwrap_err()
+                .downcast_ref::<NamespaceWriteError>(),
+            Some(&NamespaceWriteError::Conflict)
+        );
+    }
+    assert_eq!(
+        repository.load_namespace_by_id(first.namespace_id).await?,
+        Some(renamed.clone())
+    );
+    assert!(repository.delete_namespace(&renamed).await?);
+    for gone in [&renamed, &later] {
+        assert!(!repository.delete_namespace(gone).await?);
+    }
     assert!(repository.load_namespace(&renamed.name).await?.is_none());
     assert!(
         repository
@@ -174,12 +200,8 @@ async fn contract(repository: &dyn NamespaceRepository) -> Result<()> {
         repository.load_namespace(&first.name).await?,
         Some(replacement.clone())
     );
-    assert!(
-        repository
-            .delete_namespace(replacement.namespace_id)
-            .await?
-    );
-    assert!(repository.delete_namespace(second.namespace_id).await?);
+    assert!(repository.delete_namespace(&replacement).await?);
+    assert!(repository.delete_namespace(&second).await?);
     Ok(())
 }
 
@@ -220,7 +242,7 @@ async fn dsql_namespace_contract() -> Result<()> {
     let url = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL")?;
     let pool = sqlx::PgPool::connect(&url).await?;
     crate::dsql::MigrationRunner::embedded()
-        .apply(&pool)
+        .apply(&pool, crate::dsql::DsqlPoolConfig::default().shard_count)
         .await?;
     pool.close().await;
     let store = crate::dsql::DsqlStore::from_database_url_for_tests(
@@ -235,11 +257,442 @@ async fn dsql_namespace_contract() -> Result<()> {
         },
     )
     .await?;
-    let repository = crate::dsql::DsqlNamespaceRepository::new(store.connection_director_arc());
-    contract(&repository).await?;
-    earlier_documents_contract(&url, &repository).await?;
+    let repository = |forms| {
+        crate::dsql::DsqlNamespaceRepository::new(
+            store.connection_director_arc(),
+            crate::SharedFormsHandle::new(forms),
+        )
+    };
+    let current = repository(SharedForms::Current);
+    contract(&current).await?;
+    earlier_documents_contract(&url, &current).await?;
+    let previous = repository(SharedForms::Previous);
+    let pool = sqlx::PgPool::connect(&url).await?;
+    let column = async |id: NamespaceId| -> Result<Vec<u8>> {
+        Ok(
+            sqlx::query_scalar("SELECT record_data FROM namespace WHERE namespace_id = $1")
+                .bind(id.0)
+                .fetch_one(&pool)
+                .await?,
+        )
+    };
+    writes_the_previous_release_reads(&previous, &column).await?;
+    changes_that_wait(&previous, &current, &column).await?;
+    pool.close().await;
     store.shutdown().await?;
     Ok(())
+}
+
+/// Two handles on one store: a node that an upgrade still holds back, and one
+/// that has seen its end.
+fn memory_nodes() -> (InMemoryStore, InMemoryStore) {
+    let store = InMemoryStore::default();
+    let previous = store
+        .clone()
+        .with_shared_forms(crate::SharedFormsHandle::new(SharedForms::Previous));
+    (previous, store)
+}
+
+async fn memory_column(store: &InMemoryStore, id: NamespaceId) -> Result<Vec<u8>> {
+    for document in store.namespace_documents().await {
+        if decode_namespace_document(&document)?.namespace_id == id {
+            return Ok(document);
+        }
+    }
+    anyhow::bail!("no namespace {id:?}")
+}
+
+/// The document that 0.9.1 itself would write for `record`.
+fn previous_document(record: &StoredNamespace, deleted: bool) -> then::NamespaceDocument {
+    let deletion = record.deletion;
+    then::NamespaceDocument {
+        version: 1,
+        namespace_id: record.namespace_id,
+        name: record.name.clone(),
+        description: record.description.clone(),
+        owner_email: record.owner_email.clone(),
+        data: record.data.clone(),
+        is_global: record.is_global,
+        visibility_enabled: record.visibility_enabled,
+        deleted,
+        delete_delay: deletion.map_or(time::Duration::ZERO, |deletion| deletion.delay),
+        remove_after: deletion.and_then(|deletion| deletion.remove_after),
+        retention: record.retention,
+        revision: record.revision,
+    }
+}
+
+/// `record` as `DeleteNamespace` first stores it.
+fn renamed_for_deletion(record: &StoredNamespace, delay: time::Duration) -> StoredNamespace {
+    let id = record.namespace_id.0.to_string();
+    StoredNamespace {
+        name: format!("{}-deleted-{}", record.name, &id[..5]),
+        state: NamespaceState::Deleted,
+        deletion: Some(NamespaceDeletion {
+            delay,
+            remove_after: None,
+        }),
+        ..record.clone()
+    }
+}
+
+/// Each write of a namespace's life, while an earlier node may read it.
+async fn writes_the_previous_release_reads(
+    previous: &dyn NamespaceRepository,
+    column: &impl AsyncFn(NamespaceId) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let prefix = uuid::Uuid::new_v4();
+    for delay in [
+        time::Duration::ZERO,
+        time::Duration::new(17, 5),
+        time::Duration::MAX,
+    ] {
+        let check = async |label: &str, stored: &StoredNamespace| -> Result<()> {
+            let bytes = column(stored.namespace_id).await?;
+            let deleted = stored.state == NamespaceState::Deleted;
+            let document = previous_document(stored, deleted);
+            assert_eq!(then::decode_namespace(&bytes)?, document, "{label}");
+            assert_eq!(then::encode_namespace(&document)?, bytes, "{label}");
+            // This release still finds the state and the deletion.
+            assert_eq!(
+                previous.load_namespace_by_id(stored.namespace_id).await?,
+                Some(stored.clone()),
+                "{label}"
+            );
+            Ok(())
+        };
+        let created = previous
+            .create_namespace(record(format!("{prefix}-orders")))
+            .await?;
+        check("created", &created).await?;
+        let updated = StoredNamespace {
+            description: String::new(),
+            data: BTreeMap::new(),
+            retention: time::Duration::days(3),
+            ..created
+        };
+        let updated = previous.replace_namespace(updated, 1).await?;
+        check("updated", &updated).await?;
+        let renamed = renamed_for_deletion(&updated, delay);
+        let mut stored = previous.replace_namespace(renamed, 2).await?;
+        check("deleting", &stored).await?;
+        stored.deletion = Some(NamespaceDeletion {
+            delay,
+            remove_after: Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::new(9, 7)),
+        });
+        let mut stored = previous.replace_namespace(stored, 3).await?;
+        check("reclaimed", &stored).await?;
+        stored.deletion = Some(NamespaceDeletion {
+            delay: time::Duration::ZERO,
+            remove_after: None,
+        });
+        let stored = previous.replace_namespace(stored, 4).await?;
+        check("deleted once more", &stored).await?;
+        assert!(previous.delete_namespace(&stored).await?);
+    }
+    Ok(())
+}
+
+/// The changes without an older document, and a node that hears of the end of
+/// the upgrade later than another.
+async fn changes_that_wait(
+    previous: &dyn NamespaceRepository,
+    current: &dyn NamespaceRepository,
+    column: &impl AsyncFn(NamespaceId) -> Result<Vec<u8>>,
+) -> Result<()> {
+    let name = format!("{}-waits", uuid::Uuid::new_v4());
+    let waits = |result: Result<StoredNamespace>| {
+        assert_eq!(
+            result.unwrap_err().downcast_ref::<UpgradeNotFinished>(),
+            Some(&UpgradeNotFinished)
+        );
+    };
+    let live = previous.create_namespace(record(name)).await?;
+    let id = live.namespace_id;
+    let before = column(id).await?;
+    let in_state = |state| StoredNamespace {
+        state,
+        ..live.clone()
+    };
+    for state in [NamespaceState::Deprecated, NamespaceState::Deleted] {
+        waits(previous.replace_namespace(in_state(state), 1).await);
+        waits(
+            previous
+                .create_namespace(StoredNamespace {
+                    state,
+                    ..record(format!("{}-new", live.name))
+                })
+                .await,
+        );
+        // A lost race keeps its own answer.
+        assert_eq!(
+            previous
+                .replace_namespace(in_state(state), 7)
+                .await
+                .unwrap_err()
+                .downcast_ref::<NamespaceWriteError>(),
+            Some(&NamespaceWriteError::Conflict)
+        );
+    }
+    assert_eq!(column(id).await?, before);
+
+    // The other node has seen the end, so nobody is left who can't read this.
+    let deprecated = current
+        .replace_namespace(in_state(NamespaceState::Deprecated), 1)
+        .await?;
+    let updated = previous
+        .replace_namespace(
+            StoredNamespace {
+                description: "still updatable".into(),
+                ..deprecated.clone()
+            },
+            2,
+        )
+        .await?;
+    assert_eq!(
+        column(id).await?,
+        encode_namespace_document(&updated)?,
+        "an unchanged state keeps the version that holds it"
+    );
+    assert_eq!(previous.load_namespace_by_id(id).await?, Some(updated));
+    waits(
+        previous
+            .replace_namespace(in_state(NamespaceState::Deleted), 3)
+            .await,
+    );
+    let deleted = current
+        .replace_namespace(in_state(NamespaceState::Deleted), 3)
+        .await?;
+    assert_eq!(
+        current.load_namespace_by_id(id).await?,
+        Some(deleted.clone())
+    );
+    assert!(current.delete_namespace(&deleted).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn every_namespace_write_is_readable_by_the_previous_release() -> Result<()> {
+    let (previous, store) = memory_nodes();
+    writes_the_previous_release_reads(&previous, &async |id| memory_column(&store, id).await).await
+}
+
+#[tokio::test]
+async fn a_change_without_an_older_document_waits() -> Result<()> {
+    let (previous, current) = memory_nodes();
+    changes_that_wait(&previous, &current, &async |id| {
+        memory_column(&current, id).await
+    })
+    .await
+}
+
+#[tokio::test]
+async fn a_snapshot_never_holds_the_older_document() -> Result<()> {
+    let (previous, _) = memory_nodes();
+    let record = record("orders".into());
+    let id = record.namespace_id;
+    previous.create_namespace(record.clone()).await?;
+    then::decode_namespace(&memory_column(&previous, id).await?)?;
+    let current = InMemoryStore::default();
+    current.create_namespace(record).await?;
+    assert_eq!(previous.snapshot().await?, current.snapshot().await?);
+    Ok(())
+}
+
+/// 0.9.1 resumes the deletion of every namespace with the flag, so this release
+/// never sets it for a namespace that nobody asked to delete. One that 0.9.1
+/// itself marked stays as it is.
+#[test]
+fn only_a_deletion_sets_the_flag_that_the_previous_release_resumes() {
+    let marked = StoredNamespace {
+        state: NamespaceState::Deleted,
+        revision: 2,
+        ..record("orders".into())
+    };
+    let live = previous_document(
+        &StoredNamespace {
+            revision: 1,
+            ..marked.clone()
+        },
+        false,
+    );
+    let live = then::encode_namespace(&live).unwrap();
+    for stored in [None, Some(live.as_slice())] {
+        assert!(
+            encode_namespace_for(SharedForms::Previous, &marked, stored)
+                .unwrap_err()
+                .is::<UpgradeNotFinished>()
+        );
+    }
+    let by_previous = then::NamespaceDocument {
+        revision: 1,
+        ..previous_document(&marked, true)
+    };
+    let stored = then::encode_namespace(&by_previous).unwrap();
+    assert_eq!(
+        encode_namespace_for(SharedForms::Previous, &marked, Some(&stored)).unwrap(),
+        then::encode_namespace(&previous_document(&marked, true)).unwrap()
+    );
+}
+
+/// Neither release could tell these from another record in version 1.
+#[test]
+fn a_deletion_that_the_older_document_would_lose_waits() {
+    let deletion = Some(NamespaceDeletion {
+        delay: time::Duration::ZERO,
+        remove_after: None,
+    });
+    for (state, deletion) in [
+        // Without the suffix or a deadline this release reads a mere mark.
+        (NamespaceState::Deleted, deletion),
+        (NamespaceState::Registered, deletion),
+        (NamespaceState::Deprecated, deletion),
+    ] {
+        let record = StoredNamespace {
+            state,
+            deletion,
+            revision: 1,
+            ..record("orders".into())
+        };
+        assert!(
+            encode_namespace_for(SharedForms::Previous, &record, None)
+                .unwrap_err()
+                .is::<UpgradeNotFinished>()
+        );
+        assert_eq!(
+            encode_namespace_for(SharedForms::Current, &record, None).unwrap(),
+            encode_namespace_document(&record).unwrap()
+        );
+    }
+}
+
+/// One step of a namespace's life across an upgrade, by either release.
+#[derive(Clone, Copy, Debug)]
+enum Step {
+    Register,
+    Describe(u8),
+    Deprecate,
+    MarkDeleted,
+    Delete(u8),
+    SetDeadline(u8),
+    /// An earlier node reads the document and writes it back with a change.
+    OlderWrite(u8),
+}
+
+fn arb_step() -> impl Strategy<Value = Step> {
+    prop_oneof![
+        2 => Just(Step::Register),
+        2 => any::<u8>().prop_map(Step::Describe),
+        2 => Just(Step::Deprecate),
+        2 => Just(Step::MarkDeleted),
+        2 => any::<u8>().prop_map(Step::Delete),
+        1 => any::<u8>().prop_map(Step::SetDeadline),
+        3 => any::<u8>().prop_map(Step::OlderWrite),
+    ]
+}
+
+/// What the step asks of `stored`, and whether it needs a newer document.
+fn requested(step: Step, stored: &StoredNamespace) -> Option<(StoredNamespace, bool)> {
+    let mut next = stored.clone();
+    let live = stored.state != NamespaceState::Deleted;
+    match step {
+        Step::Describe(value) if live => next.description = value.to_string(),
+        Step::Deprecate if live => next.state = NamespaceState::Deprecated,
+        Step::MarkDeleted if live => next.state = NamespaceState::Deleted,
+        Step::Delete(delay) if stored.deletion.is_none() => {
+            next = renamed_for_deletion(stored, time::Duration::seconds(delay.into()));
+        }
+        Step::SetDeadline(at) => {
+            next.deletion.as_mut()?.remove_after =
+                Some(time::OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(at.into()));
+        }
+        _ => return None,
+    }
+    let newer = next.state == NamespaceState::Deprecated
+        || (next.state == NamespaceState::Deleted && next.deletion.is_none());
+    Some((next, newer))
+}
+
+async fn check_upgrade(steps: Vec<Step>, finish_at: usize) -> Result<()> {
+    let handle = crate::SharedFormsHandle::new(SharedForms::Previous);
+    let store = InMemoryStore::default().with_shared_forms(handle.clone());
+    let mut expected: Option<StoredNamespace> = None;
+    for (at, step) in steps.into_iter().enumerate() {
+        if at == finish_at {
+            handle.finish();
+        }
+        let finished = at >= finish_at;
+        match (step, &expected) {
+            (Step::Register, None) => {
+                expected = Some(store.create_namespace(record("orders".into())).await?);
+            }
+            // No earlier node is left after the end.
+            (Step::OlderWrite(value), Some(_)) if !finished => {
+                let stored = store.namespace_documents().await.remove(0);
+                let mut document = then::decode_namespace(&stored)?;
+                document.owner_email = value.to_string();
+                document.revision += 1;
+                store
+                    .put_namespace_document(then::encode_namespace(&document)?)
+                    .await?;
+                let stored = expected.as_mut().expect("registered");
+                stored.owner_email = value.to_string();
+                stored.revision += 1;
+            }
+            (step, Some(stored)) => {
+                let Some((next, newer)) = requested(step, stored) else {
+                    continue;
+                };
+                let written = store.replace_namespace(next.clone(), stored.revision).await;
+                if newer && !finished {
+                    assert!(written.unwrap_err().is::<UpgradeNotFinished>(), "{step:?}");
+                } else {
+                    let written = written?;
+                    assert_eq!(
+                        written,
+                        StoredNamespace {
+                            revision: stored.revision + 1,
+                            ..next
+                        }
+                    );
+                    expected = Some(written);
+                }
+            }
+            (_, None) => {}
+        }
+        for document in store.namespace_documents().await {
+            if finished {
+                decode_namespace_document(&document)?;
+            } else {
+                then::decode_namespace(&document)?;
+            }
+        }
+        assert_eq!(
+            store.list_namespaces().await?,
+            expected.iter().cloned().collect::<Vec<_>>()
+        );
+    }
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(256))]
+
+    // Feature: online-upgrades, Property 6
+    // Until the end 0.9.1 reads every stored namespace and no change that it
+    // couldn't read is accepted. After it every change is accepted, and what
+    // was stored before is still read.
+    #[test]
+    fn namespaces_stay_readable_until_the_upgrade_is_finished(
+        steps in proptest::collection::vec(arb_step(), 1..24),
+        finish_at in 0_usize..24,
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(check_upgrade(steps, finish_at))
+            .unwrap();
+    }
 }
 
 /// Rows an earlier release wrote read as the current record, and the first
@@ -259,7 +712,7 @@ async fn earlier_documents_contract(
         .bind(id.0)
         .bind(&document.name)
         .bind(i64::try_from(document.revision)?)
-        .bind(encode_namespace_document_v1(&document))
+        .bind(encode_namespace_document_v1(&document)?)
         .execute(&pool)
         .await?;
         assert_eq!(
@@ -291,10 +744,10 @@ async fn earlier_documents_contract(
         );
         assert_eq!(
             repository.load_namespace_by_id(id).await?,
-            Some(replaced),
+            Some(replaced.clone()),
             "{label}: after replacement"
         );
-        assert!(repository.delete_namespace(id).await?);
+        assert!(repository.delete_namespace(&replaced).await?);
     }
     pool.close().await;
     Ok(())
@@ -386,7 +839,7 @@ fn earlier_documents(prefix: &str) -> Vec<(&'static str, NamespaceDocumentV1, St
 fn earlier_documents_read_as_state_and_deletion() {
     for (label, document, expected) in earlier_documents("earlier") {
         assert_eq!(
-            decode_namespace_document(&encode_namespace_document_v1(&document)).unwrap(),
+            decode_namespace_document(&encode_namespace_document_v1(&document).unwrap()).unwrap(),
             expected,
             "{label}"
         );
@@ -461,9 +914,16 @@ fn namespace_document_round_trips_and_rejects_bad_version_revision_and_truncatio
     let body = postcard::take_from_bytes::<u32>(&encoded).unwrap().1;
     let mut future = postcard::to_allocvec(&(NAMESPACE_DOCUMENT_VERSION + 1)).unwrap();
     future.extend_from_slice(body);
+    let error = decode_namespace_document(&future).unwrap_err();
+    assert_eq!(
+        crate::codec::UnknownStoredForm::in_chain(&error).map(|form| form.found),
+        Some(NAMESPACE_DOCUMENT_VERSION + 1)
+    );
+    let zero = [&[0][..], body].concat();
+    let error = decode_namespace_document(&zero).unwrap_err();
+    assert!(crate::codec::UnknownStoredForm::in_chain(&error).is_none());
     assert!(
-        decode_namespace_document(&future)
-            .unwrap_err()
+        error
             .to_string()
             .contains("unsupported namespace document version")
     );

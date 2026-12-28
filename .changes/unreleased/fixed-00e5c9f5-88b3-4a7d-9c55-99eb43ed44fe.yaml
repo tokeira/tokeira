@@ -1,0 +1,5 @@
+kind: fixed
+body: "`tkr schema setup` and preparation of an existing DSQL store start independent index builds together and validate them before publishing their migrations."
+time: 2026-12-25T22:07:54+00:00
+custom:
+    Slice: 00e5c9f5-88b3-4a7d-9c55-99eb43ed44fe

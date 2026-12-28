@@ -43,12 +43,10 @@ impl DsqlRunRepository {
                 reason: "current execution changed during preparation".into(),
             });
         }
-        let exists = sqlx::query_as::<_, (Uuid,)>(
-            "SELECT run_key FROM workflow_hot WHERE run_key=$1 FOR UPDATE",
-        )
-        .bind(token.target_run.0)
-        .fetch_optional(&mut *tx)
-        .await?;
+        let exists = sqlx::query(load::LOCK_HOT_RUN)
+            .bind(token.target_run.0)
+            .fetch_optional(&mut *tx)
+            .await?;
         if exists.is_some() {
             return Ok(PublicationResult::Conflict {
                 reason: "publication target already exists".into(),

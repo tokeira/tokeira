@@ -1,0 +1,5 @@
+kind: changed
+body: Worker compute controller records use format version 2. An earlier build can read them but drops the last provider check result when it rewrites a record.
+time: 2026-12-15T23:04:33+00:00
+custom:
+    Slice: e9866670-d518-4f04-a80f-adca1c219aa3

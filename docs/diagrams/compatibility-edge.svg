@@ -61,7 +61,7 @@
   <text x="744" y="628" class="small">The routing cache (lock-free swap) holds the controller's</text>
   <text x="744" y="648" class="small">snapshot; RefreshBundle and a direct DSQL lease read cover</text>
   <text x="744" y="668" class="small">staleness. A wrong guess costs one retry, never a wrong commit:</text>
-  <text x="744" y="696" class="mono">NotShardOwner → ABORTED + bundle/epoch/owner metadata</text>
+  <text x="744" y="696" class="mono">NotShardOwner → UNAVAILABLE + bundle/epoch/owner metadata</text>
   <text x="744" y="720" class="small">— the client retries with fresh routing.</text>
 
   <!-- shelf -->

@@ -1,0 +1,5 @@
+kind: fixed
+body: Scheduled workflows treat zero execution and run timeouts as unlimited so they do not time out immediately.
+time: 2026-12-20T18:06:29+00:00
+custom:
+    Slice: bdb149f5-e494-4ebe-a3f0-009b4bd4d3d6

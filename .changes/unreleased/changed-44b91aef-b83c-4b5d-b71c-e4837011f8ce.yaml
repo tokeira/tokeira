@@ -1,0 +1,5 @@
+kind: changed
+body: A tokeirad without a controller and an embedded engine can no longer run on the same DSQL cluster at the same time.
+time: 2026-12-22T13:29:44+00:00
+custom:
+    Slice: 44b91aef-b83c-4b5d-b71c-e4837011f8ce

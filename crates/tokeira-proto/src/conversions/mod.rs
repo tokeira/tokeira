@@ -7,7 +7,7 @@ pub mod common;
 
 use thiserror::Error;
 
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error, PartialEq)]
 pub enum ProtoConversionError {
     #[error("invalid UUID in wire value: {0}")]
     InvalidUuid(#[from] uuid::Error),
@@ -22,6 +22,14 @@ pub enum ProtoConversionError {
     /// assert exact `INVALID_ARGUMENT` messages.
     #[error("{0}")]
     InvalidArgument(String),
+
+    /// A request for a feature that the server disables before dispatch.
+    #[error("{0}")]
+    Unimplemented(String),
+
+    /// A frontend check that Temporal reports as an internal error.
+    #[error("{0}")]
+    Internal(String),
 
     #[error("missing required field: {0}")]
     MissingField(&'static str),

@@ -6,6 +6,7 @@
 //! by status, workflow type, and task queue for fast count queries.
 
 use std::{
+    cmp::Reverse,
     collections::{BTreeMap, HashMap, HashSet},
     sync::Arc,
 };
@@ -21,9 +22,10 @@ use crate::{
     store::VisibilityStore,
     types::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
-        FilterExpr, FilterValue, GroupByField, ListResult, PageBounds, PageToken, RollupCounter,
-        RollupDelta, RollupDimension, SearchAttrType, SortOrder, SystemField, VisibilitySnapshot,
-        text_search_tokens, visibility_version_is_newer,
+        FilterExpr, FilterValue, GroupByField, ListResult, NAMESPACE_DIVISION, PageBounds,
+        PageToken, RollupCounter, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
+        SystemField, VisibilitySnapshot, search_attr_type_of, text_search_tokens,
+        visibility_version_is_newer,
     },
 };
 
@@ -54,11 +56,29 @@ struct VisibilityState {
     sa_datetime_idx: HashMap<(NamespaceId, AttrId, i128), HashSet<RunKey>>,
     sa_text_idx: HashMap<(NamespaceId, AttrId, String), HashSet<RunKey>>,
     rollups: HashMap<(NamespaceId, ArchetypeId, RollupDimension, String), i64>,
-    registry: HashMap<(NamespaceId, String), AttrDescriptor>,
+    registry: BTreeMap<(NamespaceId, String), AttrDescriptor>,
+    // The ID identifies a name for the life of the store, independently
+    // of its active definition. Otherwise re-registration would orphan
+    // cells and a later image could not clear them while the name is absent.
+    attr_ids: HashMap<(NamespaceId, String), AttrId>,
     next_attr_id: u64,
 }
 
 impl InMemoryVisibilityStore {
+    // Images can precede the first registration. Reserve the same private
+    // identity for both paths under the registry lock. Only registration
+    // makes a name visible to queries (common/persistence/visibility/store/sql/visibility_store.go:895-903 @ v1.32.0).
+    fn attribute_id(&self, inner: &mut VisibilityState, key: &(NamespaceId, String)) -> AttrId {
+        *inner.attr_ids.entry(key.clone()).or_insert_with(|| {
+            if key.1 == NAMESPACE_DIVISION {
+                self.division_attr_id(key.0)
+            } else {
+                inner.next_attr_id += 1;
+                AttrId(inner.next_attr_id)
+            }
+        })
+    }
+
     pub(crate) fn index_text(text: &str) -> Vec<String> {
         text_search_tokens(text)
     }
@@ -205,13 +225,15 @@ impl VisibilityStore for InMemoryVisibilityStore {
         run_key: RunKey,
         namespace_id: NamespaceId,
         attr_id: AttrId,
-        attr_type: SearchAttrType,
+        _attr_type: SearchAttrType,
     ) -> Result<()> {
         let mut inner = self.inner.lock().await;
         let Some(previous) = inner.sa_current.remove(&(run_key, attr_id)) else {
             return Ok(());
         };
-        match (attr_type, previous) {
+        // A replacement can have a different type. Remove the old index
+        // entry using the stored value, independent of the new registration.
+        match (search_attr_type_of(&previous), previous) {
             (SearchAttrType::Keyword, SearchAttrValue::Keyword(v)) => {
                 if let Some(set) = inner
                     .sa_keyword_idx
@@ -286,28 +308,30 @@ impl VisibilityStore for InMemoryVisibilityStore {
     ) -> Result<ListResult> {
         let inner = self.inner.lock().await;
         let mut rows = Vec::new();
+        let mut phrases = HashMap::new();
         for row in inner.rows.values() {
-            if row.namespace_id == namespace_id && matches_filter(&inner, row, filter)? {
+            if row.namespace_id == namespace_id
+                && matches_filter(&inner, row, filter, &mut phrases)?
+            {
                 rows.push(row.clone());
             }
         }
         sort_rows(&mut rows, sort);
         if let Some(after) = &page.after {
+            after.check_order(sort)?;
             rows.retain(|row| row_after(row, after));
         }
         let limit = page.limit.min(crate::types::MAX_PAGE_SIZE);
-        let next_page_token = if rows.len() >= limit {
-            let last = rows[limit - 1].clone();
-            Some(PageToken {
-                close_time: last.close_time,
-                start_time: last.start_time,
-                run_key: last.run_key,
-                sort_order: sort,
-            })
-        } else {
-            None
-        };
         rows.truncate(limit);
+        for row in &mut rows {
+            row.search_attributes.0.retain(|name, value| {
+                inner
+                    .registry
+                    .get(&(namespace_id, name.clone()))
+                    .is_some_and(|attr| attr.attr_type == search_attr_type_of(value))
+            });
+        }
+        let next_page_token = PageToken::for_page(&rows, limit, sort);
         Ok(ListResult {
             rows,
             next_page_token,
@@ -321,29 +345,47 @@ impl VisibilityStore for InMemoryVisibilityStore {
         group_by: Option<GroupByField>,
     ) -> Result<CountResult> {
         let inner = self.inner.lock().await;
-        let mut rows = Vec::new();
+        let status = group_by == Some(GroupByField::System(SystemField::ExecutionStatus));
+        if status && let Some(division) = filter.default_division_id() {
+            return Ok(rollup_counts(
+                &inner,
+                namespace_id,
+                ArchetypeId::WORKFLOW,
+                RollupDimension::ExecutionStatus,
+                Some(division),
+            ));
+        }
+        let mut counts = BTreeMap::<Option<String>, i64>::new();
+        let mut total_count = 0;
+        let mut phrases = HashMap::new();
         for row in inner.rows.values() {
-            if row.namespace_id == namespace_id && matches_filter(&inner, row, filter)? {
-                rows.push(row);
+            if row.namespace_id == namespace_id
+                && matches_filter(&inner, row, filter, &mut phrases)?
+            {
+                total_count += 1;
+                if let Some(field) = &group_by {
+                    let value = group_value(&inner, row, field);
+                    *counts.entry(value).or_default() += 1;
+                }
             }
         }
-        let total_count = rows.len() as i64;
-        let mut groups = Vec::new();
-        if let Some(group_by) = group_by {
-            let mut counts: BTreeMap<String, i64> = BTreeMap::new();
-            for row in rows {
-                let value = group_value(&inner, row, &group_by).unwrap_or_default();
-                *counts.entry(value).or_insert(0) += 1;
-            }
-            groups = counts
-                .into_iter()
-                .map(|(value, count)| RollupCounter { value, count })
-                .collect();
+        let Some(group_by) = group_by else {
+            return Ok(CountResult {
+                total_count,
+                groups: Vec::new(),
+            });
+        };
+        if let GroupByField::Custom { name, .. } = group_by {
+            return Ok(CountResult::grouped_attributes(&name, counts));
         }
-        Ok(CountResult {
-            total_count,
-            groups,
-        })
+        let groups = counts
+            .into_iter()
+            .map(|(value, count)| RollupCounter {
+                value: value.unwrap_or_default(),
+                count,
+            })
+            .collect();
+        Ok(CountResult::grouped(groups, status))
     }
 
     async fn count_from_rollup(
@@ -353,21 +395,19 @@ impl VisibilityStore for InMemoryVisibilityStore {
         dimension: RollupDimension,
     ) -> Result<CountResult> {
         let inner = self.inner.lock().await;
-        let mut groups = Vec::new();
-        let mut total_count = 0;
-        for ((ns, arch, dim, value), count) in &inner.rollups {
-            if *ns == namespace_id && *arch == archetype_id && *dim == dimension {
-                total_count += *count;
-                groups.push(RollupCounter {
-                    value: value.clone(),
-                    count: *count,
-                });
-            }
-        }
-        Ok(CountResult {
-            total_count,
-            groups,
-        })
+        Ok(rollup_counts(
+            &inner,
+            namespace_id,
+            archetype_id,
+            dimension,
+            None,
+        ))
+    }
+
+    fn division_attr_id(&self, _namespace_id: NamespaceId) -> AttrId {
+        // Sequential IDs start at one. Reserve zero in every namespace so
+        // the implicit filter is stable regardless of registration order.
+        AttrId(0)
     }
 
     async fn resolve_attr(
@@ -391,15 +431,55 @@ impl VisibilityStore for InMemoryVisibilityStore {
         attr_type: SearchAttrType,
     ) -> Result<AttrId> {
         let mut inner = self.inner.lock().await;
-        if let Some(existing) = inner.registry.get(&(namespace_id, name.clone())) {
+        let key = (namespace_id, name);
+        if let Some(existing) = inner.registry.get(&key) {
             return Ok(existing.attr_id);
         }
-        inner.next_attr_id += 1;
-        let attr_id = AttrId(inner.next_attr_id);
+        let attr_id = self.attribute_id(&mut inner, &key);
         inner
             .registry
-            .insert((namespace_id, name), AttrDescriptor { attr_id, attr_type });
+            .insert(key, AttrDescriptor { attr_id, attr_type });
         Ok(attr_id)
+    }
+
+    async fn registered_attrs(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        Ok(self
+            .inner
+            .lock()
+            .await
+            .registry
+            .range((namespace_id, String::new())..)
+            .take_while(|((ns, _), _)| *ns == namespace_id)
+            .map(|((_, name), attr)| (name.clone(), attr.attr_type))
+            .collect())
+    }
+
+    async fn unregister_attrs(&self, namespace_id: NamespaceId, names: &[String]) -> Result<()> {
+        let mut inner = self.inner.lock().await;
+        for name in names {
+            inner.registry.remove(&(namespace_id, name.clone()));
+        }
+        Ok(())
+    }
+
+    async fn projection_attr(
+        &self,
+        namespace_id: NamespaceId,
+        name: &str,
+        value_type: SearchAttrType,
+    ) -> Result<Option<AttrDescriptor>> {
+        let mut inner = self.inner.lock().await;
+        let key = (namespace_id, name.to_owned());
+        Ok(Some(AttrDescriptor {
+            attr_id: self.attribute_id(&mut inner, &key),
+            attr_type: inner
+                .registry
+                .get(&key)
+                .map_or(value_type, |attr| attr.attr_type),
+        }))
     }
 
     async fn get_row(&self, run_key: RunKey) -> Option<ExecutionRow> {
@@ -509,8 +589,53 @@ fn apply_rollup_deltas(inner: &mut VisibilityState, entries: &[RollupDelta]) {
     }
 }
 
+fn rollup_counts(
+    inner: &VisibilityState,
+    namespace: NamespaceId,
+    archetype: ArchetypeId,
+    dimension: RollupDimension,
+    excluded_division: Option<AttrId>,
+) -> CountResult {
+    let mut counts = BTreeMap::new();
+    for ((ns, arch, dim, value), count) in &inner.rollups {
+        if *ns == namespace && *arch == archetype && *dim == dimension {
+            counts.insert(value, *count);
+        }
+    }
+    if let Some(division) = excluded_division {
+        // Hold one lock across the subtraction. A keyword indexes each run once,
+        // including when its value is the empty string.
+        for ((ns, id, _), runs) in &inner.sa_keyword_idx {
+            if *ns == namespace && *id == division {
+                for run in runs {
+                    if let Some(row) = inner.rows.get(run)
+                        && row.archetype_id == archetype
+                        && row.lifecycle_state != VisibilityLifecycleState::Deleted
+                        && let Some(count) = counts.get_mut(&row.status_keyword)
+                    {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+    }
+    let groups = counts
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+        .map(|(value, count)| RollupCounter {
+            value: value.clone(),
+            count,
+        })
+        .collect();
+    CountResult::grouped(groups, dimension == RollupDimension::ExecutionStatus)
+}
+
 fn sort_rows(rows: &mut [ExecutionRow], sort: SortOrder) {
     rows.sort_by(|a, b| match sort {
+        // None precedes every Some, and only the two times descend
+        // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:170-178 @ v1.32.0).
+        SortOrder::Workflow => (a.close_time.map(Reverse), Reverse(a.start_time), a.run_id.0)
+            .cmp(&(b.close_time.map(Reverse), Reverse(b.start_time), b.run_id.0)),
         SortOrder::Default => b
             .close_time
             .cmp(&a.close_time)
@@ -536,14 +661,26 @@ fn sort_rows(rows: &mut [ExecutionRow], sort: SortOrder) {
 }
 
 fn row_after(row: &ExecutionRow, token: &PageToken) -> bool {
+    if token.sort_order == SortOrder::Workflow {
+        return (
+            row.close_time.map(Reverse),
+            Reverse(row.start_time),
+            row.run_id.0,
+        ) > (
+            token.close_time.map(Reverse),
+            Reverse(token.start_time),
+            token.run_key.0,
+        );
+    }
     (row.close_time, row.start_time, row.run_key.0)
         < (token.close_time, token.start_time, token.run_key.0)
 }
 
-fn matches_filter(
+fn matches_filter<'a>(
     inner: &VisibilityState,
     row: &ExecutionRow,
-    filter: &CompiledFilter,
+    filter: &'a CompiledFilter,
+    phrases: &mut HashMap<&'a str, crate::text::Alternatives>,
 ) -> Result<bool> {
     // Deletion tombstones remain stored as version high-water marks but must
     // never reappear through any list/count filter, including an empty filter.
@@ -557,55 +694,93 @@ fn matches_filter(
     {
         return Ok(false);
     }
+    // A row is returned only when the whole expression is true; unknown is not.
     match &filter.expr {
-        Some(expr) => eval_expr(inner, row, expr),
+        Some(expr) => Ok(eval_expr(inner, row, expr, phrases)? == Some(true)),
         None => Ok(true),
     }
 }
 
-fn eval_expr(inner: &VisibilityState, row: &ExecutionRow, expr: &FilterExpr) -> Result<bool> {
+/// Evaluate `expr` with SQL's three-valued logic, as `1.32.0`'s SQL visibility store
+/// does: `None` is unknown. A comparison on a field the row has no value for is
+/// unknown, `NOT` keeps unknown unknown, and `AND`/`OR` combine it as SQL does
+/// (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124 @
+/// v1.32.0` builds `!=` on `KeywordList` and `Text` as SQL `NOT` over the column).
+/// Only `IS NULL` is never unknown.
+fn eval_expr<'a>(
+    inner: &VisibilityState,
+    row: &ExecutionRow,
+    expr: &'a FilterExpr,
+    phrases: &mut HashMap<&'a str, crate::text::Alternatives>,
+) -> Result<Option<bool>> {
     match expr {
-        FilterExpr::And(lhs, rhs) => Ok(eval_expr(inner, row, lhs)? && eval_expr(inner, row, rhs)?),
-        FilterExpr::Or(lhs, rhs) => Ok(eval_expr(inner, row, lhs)? || eval_expr(inner, row, rhs)?),
-        FilterExpr::Not(expr) => Ok(!eval_expr(inner, row, expr)?),
-        FilterExpr::IsNull { field } => Ok(field_value(inner, row, field).is_none()),
-        FilterExpr::Compare { field, op, value } => eval_compare(inner, row, field, *op, value),
+        FilterExpr::And(lhs, rhs) => {
+            let (lhs, rhs) = (
+                eval_expr(inner, row, lhs, phrases)?,
+                eval_expr(inner, row, rhs, phrases)?,
+            );
+            Ok(match (lhs, rhs) {
+                (Some(false), _) | (_, Some(false)) => Some(false),
+                (Some(true), Some(true)) => Some(true),
+                _ => None,
+            })
+        }
+        FilterExpr::Or(lhs, rhs) => {
+            let (lhs, rhs) = (
+                eval_expr(inner, row, lhs, phrases)?,
+                eval_expr(inner, row, rhs, phrases)?,
+            );
+            Ok(match (lhs, rhs) {
+                (Some(true), _) | (_, Some(true)) => Some(true),
+                (Some(false), Some(false)) => Some(false),
+                _ => None,
+            })
+        }
+        FilterExpr::Not(expr) => Ok(eval_expr(inner, row, expr, phrases)?.map(|value| !value)),
+        FilterExpr::IsNull { field } => Ok(Some(field_value(inner, row, field).is_none())),
+        FilterExpr::Compare { field, op, value } => {
+            eval_compare(inner, row, field, *op, value, phrases)
+        }
         FilterExpr::In { field, values } => eval_in(inner, row, field, values),
         FilterExpr::Between { field, low, high } => {
             reject_multi_value_range(field, "BETWEEN")?;
-            Ok(compare(field_value(inner, row, field), CompareOp::Ge, low)
-                && compare(field_value(inner, row, field), CompareOp::Le, high))
+            Ok(field_value(inner, row, field).map(|value| {
+                compare(Some(value.clone()), CompareOp::Ge, low)
+                    && compare(Some(value), CompareOp::Le, high)
+            }))
         }
         FilterExpr::StartsWith { field, prefix } => eval_starts_with(inner, row, field, prefix),
     }
 }
 
-fn eval_compare(
+fn eval_compare<'a>(
     inner: &VisibilityState,
     row: &ExecutionRow,
     field: &FieldRef,
     op: CompareOp,
-    value: &FilterValue,
-) -> Result<bool> {
+    value: &'a FilterValue,
+    phrases: &mut HashMap<&'a str, crate::text::Alternatives>,
+) -> Result<Option<bool>> {
     if matches!(
         op,
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge
     ) {
         reject_multi_value_range(field, "range comparison")?;
     }
-    match (field, custom_value(inner, row, field)) {
-        (_, Some(SearchAttrValue::KeywordList(values))) => {
-            eval_keyword_list_compare(&values, op, value)
+    match custom_value(inner, row, field) {
+        Some(SearchAttrValue::KeywordList(values)) => {
+            eval_keyword_list_compare(&values, op, value).map(Some)
         }
-        (_, Some(SearchAttrValue::Text(text))) => eval_text_compare(&text, op, value),
-        (
-            FieldRef::Custom {
-                attr_type: SearchAttrType::KeywordList | SearchAttrType::Text,
-                ..
-            },
-            None,
-        ) => Ok(matches!(op, CompareOp::Ne)),
-        _ => Ok(compare(field_value(inner, row, field), op, value)),
+        Some(SearchAttrValue::Text(text)) => {
+            let FilterValue::String(literal) = value else {
+                return Ok(Some(false));
+            };
+            let alternatives = phrases
+                .entry(literal)
+                .or_insert_with(|| crate::text::Alternatives::new(literal));
+            Ok(Some(alternatives.matches(&text) != (op == CompareOp::Ne)))
+        }
+        _ => Ok(field_value(inner, row, field).map(|left| compare(Some(left), op, value))),
     }
 }
 
@@ -614,14 +789,14 @@ fn eval_in(
     row: &ExecutionRow,
     field: &FieldRef,
     values: &[FilterValue],
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     match custom_value(inner, row, field) {
-        Some(SearchAttrValue::KeywordList(elements)) => Ok(values.iter().any(|value| {
+        Some(SearchAttrValue::KeywordList(elements)) => Ok(Some(values.iter().any(|value| {
             let FilterValue::String(candidate) = value else {
                 return false;
             };
             elements.iter().any(|element| element == candidate)
-        })),
+        }))),
         Some(SearchAttrValue::Text(text)) => {
             let candidates = values
                 .iter()
@@ -633,15 +808,19 @@ fn eval_in(
                 })
                 .collect::<HashSet<_>>();
             if candidates.is_empty() {
-                return Ok(false);
+                return Ok(Some(false));
             }
-            Ok(InMemoryVisibilityStore::index_text(&text)
-                .iter()
-                .any(|token| candidates.contains(token)))
+            Ok(Some(
+                InMemoryVisibilityStore::index_text(&text)
+                    .iter()
+                    .any(|token| candidates.contains(token)),
+            ))
         }
-        _ => Ok(values
-            .iter()
-            .any(|v| compare(field_value(inner, row, field), CompareOp::Eq, v))),
+        _ => Ok(field_value(inner, row, field).map(|left| {
+            values
+                .iter()
+                .any(|v| compare(Some(left.clone()), CompareOp::Eq, v))
+        })),
     }
 }
 
@@ -650,21 +829,21 @@ fn eval_starts_with(
     row: &ExecutionRow,
     field: &FieldRef,
     prefix: &str,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     match custom_value(inner, row, field) {
         Some(SearchAttrValue::KeywordList(values)) => {
-            Ok(values.iter().any(|value| value.starts_with(prefix)))
+            Ok(Some(values.iter().any(|value| value.starts_with(prefix))))
         }
         Some(SearchAttrValue::Text(text)) => {
             let prefix = prefix.to_ascii_lowercase();
-            Ok(InMemoryVisibilityStore::index_text(&text)
-                .iter()
-                .any(|token| token.starts_with(&prefix)))
+            Ok(Some(
+                InMemoryVisibilityStore::index_text(&text)
+                    .iter()
+                    .any(|token| token.starts_with(&prefix)),
+            ))
         }
-        _ => Ok(matches!(
-            field_value(inner, row, field),
-            Some(FilterValue::String(v)) if v.starts_with(prefix)
-        )),
+        _ => Ok(field_value(inner, row, field)
+            .map(|value| matches!(value, FilterValue::String(v) if v.starts_with(prefix)))),
     }
 }
 
@@ -685,25 +864,6 @@ fn eval_keyword_list_compare(
     }
 }
 
-fn eval_text_compare(text: &str, op: CompareOp, value: &FilterValue) -> Result<bool> {
-    let FilterValue::String(candidate) = value else {
-        return Ok(false);
-    };
-    let candidates = text_search_tokens(candidate);
-    let indexed = InMemoryVisibilityStore::index_text(text);
-    let contains = !candidates.is_empty()
-        && candidates
-            .iter()
-            .all(|candidate| indexed.iter().any(|token| token == candidate));
-    match op {
-        CompareOp::Eq => Ok(contains),
-        CompareOp::Ne => Ok(!contains),
-        CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
-            bail!("Text does not support ordered comparison operators")
-        }
-    }
-}
-
 fn normalize_text_literal(value: &str) -> Option<String> {
     let mut tokens = text_search_tokens(value);
     if tokens.len() == 1 {
@@ -718,10 +878,17 @@ fn custom_value(
     row: &ExecutionRow,
     field: &FieldRef,
 ) -> Option<SearchAttrValue> {
-    let FieldRef::Custom { attr_id, .. } = field else {
+    let FieldRef::Custom {
+        attr_id, attr_type, ..
+    } = field
+    else {
         return None;
     };
-    inner.sa_current.get(&(row.run_key, *attr_id)).cloned()
+    inner
+        .sa_current
+        .get(&(row.run_key, *attr_id))
+        .filter(|v| search_attr_type_of(v) == *attr_type)
+        .cloned()
 }
 
 fn reject_multi_value_range(field: &FieldRef, op: &str) -> Result<()> {
@@ -737,6 +904,16 @@ fn reject_multi_value_range(field: &FieldRef, op: &str) -> Result<()> {
     Ok(())
 }
 
+// Map the row, never the operand. Rewriting equality alone would expose
+// the storage key in ranges, negations and grouped counts.
+fn activity_division(id: ArchetypeId) -> String {
+    if id == crate::STORED_ACTIVITY_ARCHETYPE {
+        crate::ACTIVITY_DIVISION.to_owned()
+    } else {
+        id.0.to_string()
+    }
+}
+
 fn field_value(
     inner: &VisibilityState,
     row: &ExecutionRow,
@@ -745,6 +922,9 @@ fn field_value(
     match field {
         FieldRef::System(SystemField::Archetype) => {
             Some(FilterValue::Int(i64::from(row.archetype_id.0)))
+        }
+        FieldRef::System(SystemField::ActivityDivision) => {
+            Some(FilterValue::String(activity_division(row.archetype_id)))
         }
         FieldRef::System(SystemField::WorkflowId) => {
             Some(FilterValue::String(row.workflow_id.0.clone()))
@@ -789,9 +969,8 @@ fn field_value(
         FieldRef::System(SystemField::RootRunId) => {
             Some(FilterValue::String(row.root_run_id.0.to_string()))
         }
-        FieldRef::Custom { attr_id, .. } => inner
-            .sa_current
-            .get(&(row.run_key, *attr_id))
+        FieldRef::Custom { .. } => custom_value(inner, row, field)
+            .as_ref()
             .map(search_attr_to_filter),
     }
 }
@@ -816,10 +995,20 @@ fn compare(left: Option<FilterValue>, op: CompareOp, right: &FilterValue) -> boo
         (FilterValue::String(a), FilterValue::String(b)) => cmp_ord(&a, b, op),
         (FilterValue::Int(a), FilterValue::Int(b)) => cmp_ord(&a, b, op),
         (FilterValue::Float(a), FilterValue::Float(b)) => cmp_partial(a, *b, op),
+        // `Int` and `Double` fields accept either number kind and compare them
+        // numerically, as SQL does (`converter.go:664-671 @ v1.32.0`).
+        (FilterValue::Int(a), FilterValue::Float(b)) => cmp_partial(int_as_float(a), *b, op),
+        (FilterValue::Float(a), FilterValue::Int(b)) => cmp_partial(a, int_as_float(*b), op),
         (FilterValue::Bool(a), FilterValue::Bool(b)) => cmp_ord(&a, b, op),
         (FilterValue::Datetime(a), FilterValue::Datetime(b)) => cmp_ord(&a, b, op),
         _ => false,
     }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn int_as_float(value: i64) -> f64 {
+    // The same widening SQL applies when it compares a bigint with a double.
+    value as f64
 }
 
 fn cmp_ord<T: Ord>(a: &T, b: &T, op: CompareOp) -> bool {
@@ -850,6 +1039,9 @@ fn group_value(
     field: &GroupByField,
 ) -> Option<String> {
     match field {
+        GroupByField::System(SystemField::ActivityDivision) => {
+            Some(activity_division(row.archetype_id))
+        }
         GroupByField::System(SystemField::Archetype) => Some(row.archetype_id.0.to_string()),
         GroupByField::System(SystemField::ExecutionStatus) => Some(row.status_keyword.clone()),
         GroupByField::System(SystemField::WorkflowType) => Some(row.workflow_type.0.clone()),
@@ -879,20 +1071,21 @@ fn group_value(
         }
         GroupByField::System(SystemField::RootWorkflowId) => Some(row.root_workflow_id.0.clone()),
         GroupByField::System(SystemField::RootRunId) => Some(row.root_run_id.0.to_string()),
-        GroupByField::Custom { attr_id, .. } => {
-            inner
-                .sa_current
-                .get(&(row.run_key, *attr_id))
-                .map(|v| match v {
-                    SearchAttrValue::Keyword(v) => v.clone(),
-                    SearchAttrValue::KeywordList(v) => v.join(","),
-                    SearchAttrValue::Int(v) => v.to_string(),
-                    SearchAttrValue::Double(v) => v.to_string(),
-                    SearchAttrValue::Bool(v) => v.to_string(),
-                    SearchAttrValue::Datetime(v) => v.to_string(),
-                    SearchAttrValue::Text(v) => v.clone(),
-                })
-        }
+        GroupByField::Custom {
+            attr_id, attr_type, ..
+        } => inner
+            .sa_current
+            .get(&(row.run_key, *attr_id))
+            .filter(|v| search_attr_type_of(v) == *attr_type)
+            .map(|v| match v {
+                SearchAttrValue::Keyword(v) => v.clone(),
+                SearchAttrValue::KeywordList(v) => v.join(","),
+                SearchAttrValue::Int(v) => v.to_string(),
+                SearchAttrValue::Double(v) => v.to_string(),
+                SearchAttrValue::Bool(v) => v.to_string(),
+                SearchAttrValue::Datetime(v) => v.to_string(),
+                SearchAttrValue::Text(v) => v.clone(),
+            }),
     }
 }
 

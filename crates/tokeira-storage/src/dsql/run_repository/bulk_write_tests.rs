@@ -56,7 +56,8 @@ impl Fixture {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
+        store.migration_runner().apply(&pool, SHARD_COUNT).await?;
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         Ok(Some(Self { pool, store }))
     }
 
@@ -91,12 +92,13 @@ impl Backend for Fixture {
 
     async fn owned_rows(&self, run_key: RunKey) -> Result<OwnedRows> {
         Ok(OwnedRows {
-            hot: self
-                .count(
-                    "SELECT count(*) FROM workflow_hot WHERE run_key = $1",
-                    run_key,
-                )
-                .await?,
+            hot: usize::from(
+                sqlx::query(load::PROBE_HOT_RUN)
+                    .bind(run_key.0)
+                    .fetch_optional(&self.pool)
+                    .await?
+                    .is_some(),
+            ),
             history: self
                 .count(
                     "SELECT count(*) FROM history_batch WHERE run_key = $1",
@@ -460,6 +462,8 @@ async fn dsql_bulk_purge_pages_delete_exact_rows() -> Result<()> {
                     first_event_id: event_id,
                     last_event_id: event_id,
                     events_data: codec::encode_history_events(&[HistoryEvent {
+                        event_group_markers: Vec::new(),
+                        user_metadata: None,
                         event_id,
                         happened_at,
                         kind: crate::bulk_write_tests::signal(index, 16),

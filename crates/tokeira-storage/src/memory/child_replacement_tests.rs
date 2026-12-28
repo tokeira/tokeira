@@ -10,7 +10,8 @@ use crate::{
 async fn child_pair_is_atomic_at_every_preparation_failure_and_duplicate_after_source_close() {
     for failure in 0..=6 {
         let store = InMemoryStore::default();
-        let (source, old, closing, successor, guard) = seed(&store).await.unwrap();
+        let (source, old, closing, successor, guard) =
+            crate::pin_case(|| seed(&store)).await.unwrap();
         let child = successor.next_state.run_key;
         let before = store.snapshot().await.unwrap();
         store.inner.lock().await.pair_failure = Some(failure);
@@ -70,7 +71,8 @@ async fn child_pair_is_atomic_at_every_preparation_failure_and_duplicate_after_s
 async fn child_pair_refuses_stale_source_pointer_sequence_and_both_fences_without_writes() {
     for refusal in 0..6 {
         let store = InMemoryStore::default();
-        let (source, old, mut closing, successor, guard) = seed(&store).await.unwrap();
+        let (source, old, mut closing, successor, guard) =
+            crate::pin_case(|| seed(&store)).await.unwrap();
         let child = successor.next_state.run_key;
         if refusal == 0 {
             close_source(&store, &source).await.unwrap();

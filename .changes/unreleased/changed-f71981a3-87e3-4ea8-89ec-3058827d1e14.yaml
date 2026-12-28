@@ -1,0 +1,5 @@
+kind: changed
+body: NUL is refused in stored names, IDs and text, after Temporal's own checks. A namespace name with NUL is not found. Search errors name the child, or the next run's type and queue.
+time: 2026-12-17T11:16:17+00:00
+custom:
+    Slice: f71981a3-87e3-4ea8-89ec-3058827d1e14

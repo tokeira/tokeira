@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus records malformed worker replies as retryable calls, backs off on history conversion errors and checks for stale callbacks before converting their causes.
+time: 2026-12-15T16:17:11+00:00
+custom:
+    Slice: 9aacf2ab-44c5-485f-8156-f38bdd63dd68

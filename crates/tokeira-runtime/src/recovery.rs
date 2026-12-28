@@ -34,8 +34,13 @@ use anyhow::{Context, Result, anyhow};
 #[cfg(test)]
 use time::OffsetDateTime;
 use tokeira_storage::{
-    LeaseOutcome, LeaseRepository, RecoveryCursor, RunRepository, WriteFence, recovery_entries,
+    LeaseOutcome, LeaseRepository, RecoveryCursor, RunRepository, WriteFence,
+    answer::{Unanswered, answer_unless, answer_within},
+    codec::skip_unreadable_run,
+    lease::RenewalUnanswered,
+    recovery_entries,
 };
+pub use tokeira_types::SHARDS_RECOVERED_AT_ONCE;
 use tokeira_types::{ShardEpoch, ShardId};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -81,7 +86,7 @@ pub struct SweepResult {
 impl SweepResult {
     /// Add another part of the sweep's counts to these. Every field is named,
     /// so a new counter cannot be left out of the sum.
-    fn absorb(&mut self, other: Self) {
+    pub fn absorb(&mut self, other: Self) {
         let Self {
             workflow_tasks_republished,
             activity_tasks_republished,
@@ -120,19 +125,6 @@ pub(crate) const RECOVERY_PAGE: usize = 100;
 /// `maintenance` class: whatever is free, and one turn in each round, as commits
 /// and reads have, while every connection the node holds is in use.
 const REPAIRS_AT_ONCE: NonZeroUsize = NonZeroUsize::new(RECOVERY_PAGE).expect("a page holds runs");
-
-/// Shards a node acquires and recovers at once: at boot without a placement
-/// controller, and when a controller's directive hands it several.
-///
-/// A Temporal history host likewise acquires its shards several at a time,
-/// ten by default (`acquireShards`, `service/history/shard/controller_impl.go`,
-/// and `history.acquireShardConcurrency` in `common/dynamicconfig/constants.go`,
-/// both @ v1.31.0). Each shard's lease, writer barrier and sweep are its own,
-/// so the order shards recover in changes nothing. The bound keeps what a node
-/// holds at once to ten shards' pages of decoded runs and the repairs they
-/// start; class admission then paces those repairs to the node's connections.
-pub const SHARDS_RECOVERED_AT_ONCE: NonZeroUsize =
-    NonZeroUsize::new(10).expect("a node recovers shards");
 
 /// Rows the sweep reads per page of due timers. A timer row is a few dozen
 /// bytes.
@@ -208,23 +200,112 @@ impl RepairAcquisition {
     pub(crate) fn validate(&self) -> Result<()> {
         crate::serving_gate::validate(&self.owner, &self.acquisition)
     }
+}
+
+/// The repairs of one recovery.
+///
+/// The first one that fails decides the recovery, but the shard is given up only
+/// once the others have ended too. So that this doesn't take long, each ends as
+/// soon as it can. One that stands in line for a connection leaves the line. One
+/// that has a connection finishes the call that it is in, which may be in the
+/// middle of a transaction. None starts a further call. The shard then stays
+/// silent for at most [`ANSWER_LIMIT`] more, however long the line is.
+#[derive(Debug)]
+struct Repairs<'a> {
+    acquisition: &'a RepairAcquisition,
+    /// Cancelled once one has failed.
+    failed: CancellationToken,
+}
+
+/// The end of a repair that would have gone on if another one hadn't failed.
+#[derive(Debug, thiserror::Error)]
+#[error("another repair of the same recovery failed")]
+struct EndedByAnother;
+
+impl<'a> Repairs<'a> {
+    fn under(acquisition: &'a RepairAcquisition) -> Self {
+        Self {
+            acquisition,
+            failed: CancellationToken::new(),
+        }
+    }
+
+    /// An error if the recovery may not go on: its acquisition is over, or a
+    /// repair has failed.
+    fn validate(&self) -> Result<()> {
+        self.acquisition.validate()?;
+        if self.failed.is_cancelled() {
+            return Err(EndedByAnother.into());
+        }
+        Ok(())
+    }
+
+    /// What the store answers to a repair's `call`, as [`recovery_answer`] says,
+    /// unless another repair fails while the call stands in line.
+    async fn answer<T>(&self, call: impl Future<Output = Result<T>>) -> Result<T> {
+        answer_unless(ANSWER_LIMIT, call, self.failed.cancelled())
+            .await
+            .unwrap_or_else(|unanswered| {
+                Err(match unanswered {
+                    Unanswered::Silent => no_answer(),
+                    Unanswered::LeftLine => EndedByAnother.into(),
+                })
+            })
+    }
+
+    /// Only a failure that ends the take may cancel sibling repairs. A run
+    /// that cannot be decoded retains its rows for a future owner. Every start
+    /// must load it again, so those rows cannot authorize a write. Report the
+    /// skip before installing any tracking from an earlier candidate read.
+    fn tell_others(&self, run_key: tokeira_types::RunKey, repaired: Result<()>) -> Result<bool> {
+        match repaired {
+            Ok(()) => Ok(true),
+            Err(error) if skip_unreadable_run(run_key, "shard repair", &error) => Ok(false),
+            Err(error) => {
+                self.failed.cancel();
+                Err(error)
+            }
+        }
+    }
+
+    async fn repair<R: RunRepository + ?Sized>(
+        &self,
+        repo: &R,
+        run_key: tokeira_types::RunKey,
+    ) -> Result<bool> {
+        self.tell_others(run_key, self.repair_all(repo, run_key).await)
+    }
 
     async fn repair_activity<R: RunRepository + ?Sized>(
         &self,
         repo: &R,
         run_key: tokeira_types::RunKey,
+    ) -> Result<bool> {
+        self.tell_others(run_key, self.repair_activity_pages(repo, run_key).await)
+    }
+
+    async fn repair_activity_pages<R: RunRepository + ?Sized>(
+        &self,
+        repo: &R,
+        run_key: tokeira_types::RunKey,
     ) -> Result<()> {
+        let RepairAcquisition {
+            acquisition,
+            max_retries,
+            fence,
+            ..
+        } = self.acquisition;
         let mut after = None::<tokeira_storage::ActivityRepairCursor>;
         let mut restarts = 0u32;
         loop {
             self.validate()?;
-            let result = repo
-                .reconcile_activity_dispatch_page(
-                    self.acquisition.shard_id,
+            let result = self
+                .answer(repo.reconcile_activity_dispatch_page(
+                    acquisition.shard_id,
                     run_key,
                     after,
-                    self.fence.clone(),
-                )
+                    fence.clone(),
+                ))
                 .await;
             // A completed old-generation page may have repaired durable rows,
             // but cannot grant serving rights or install replacement tracking.
@@ -232,7 +313,7 @@ impl RepairAcquisition {
             match result {
                 Err(error)
                     if error.is::<tokeira_storage::ActivityDispatchRepairConflict>()
-                        && restarts < self.max_retries =>
+                        && restarts < *max_retries =>
                 {
                     restarts += 1;
                     after = None;
@@ -247,7 +328,7 @@ impl RepairAcquisition {
                         if previous.observed_seq != next.observed_seq {
                             restarts += 1;
                             anyhow::ensure!(
-                                restarts <= self.max_retries,
+                                restarts <= *max_retries,
                                 "activity repair state kept changing for {run_key:?}"
                             );
                         } else {
@@ -263,24 +344,30 @@ impl RepairAcquisition {
         }
     }
 
-    async fn repair<R: RunRepository + ?Sized>(
+    async fn repair_all<R: RunRepository + ?Sized>(
         &self,
         repo: &R,
         run_key: tokeira_types::RunKey,
     ) -> Result<()> {
-        for attempt in 0..=self.max_retries {
+        let RepairAcquisition {
+            acquisition,
+            max_retries,
+            fence,
+            ..
+        } = self.acquisition;
+        for attempt in 0..=*max_retries {
             self.validate()?;
-            match repo
-                .reconcile_workflow_dispatch_run(
-                    self.acquisition.shard_id,
+            let repaired = self
+                .answer(repo.reconcile_workflow_dispatch_run(
+                    acquisition.shard_id,
                     run_key,
-                    self.fence.clone(),
-                )
-                .await
-            {
+                    fence.clone(),
+                ))
+                .await;
+            match repaired {
                 Err(error)
                     if error.is::<tokeira_storage::WorkflowDispatchRepairConflict>()
-                        && attempt < self.max_retries =>
+                        && attempt < *max_retries =>
                 {
                     continue;
                 }
@@ -290,14 +377,92 @@ impl RepairAcquisition {
             }
             metrics::counter!(crate::metrics::WORKFLOW_DISPATCH_REPAIRS_TOTAL).increment(1);
             self.validate()?;
-            repo.reconcile_outbound_run(self.acquisition.shard_id, run_key, self.fence.clone())
+            self.answer(repo.reconcile_outbound_run(acquisition.shard_id, run_key, fence.clone()))
                 .await
                 .with_context(|| format!("repair outbound operations for {run_key:?}"))?;
             self.validate()?;
-            return self.repair_activity(repo, run_key).await;
+            return self.repair_activity_pages(repo, run_key).await;
         }
         unreachable!("last repair attempt returns")
     }
+}
+
+/// The results of repairs that ran together, or the failure that decided the
+/// recovery. The repairs that it ended can come before it, and what they say
+/// isn't the cause.
+fn all_repaired<T>(repaired: impl IntoIterator<Item = Result<T>>) -> Result<Vec<T>> {
+    let mut results = Vec::new();
+    let mut ended = None;
+    for result in repaired {
+        match result {
+            Ok(result) => results.push(result),
+            Err(error) if error.is::<EndedByAnother>() => ended = Some(error),
+            Err(failure) => return Err(failure),
+        }
+    }
+    ended.map_or(Ok(results), Err)
+}
+
+/// One node liveness window for a store answer during recovery or a deletion
+/// read. Time waiting for a connection does not count.
+pub(crate) const ANSWER_LIMIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The renewer can keep a stuck take alive indefinitely. Allow one full
+/// node liveness window per store answer, however many pages a shard needs.
+/// Even after a lost commit reply, the next sweep reconciles from durable
+/// state again.
+///
+/// The wait for a connection doesn't count. A node recovers
+/// [`SHARDS_RECOVERED_AT_ONCE`] shards with up to [`REPAIRS_AT_ONCE`] repairs
+/// each, and on a busy node the last of all those can stand in line for longer
+/// than this. A recovery that failed over it would leave the shard silent, repair
+/// every run again, and stand in the same line. The wait has an end all the same.
+/// Each class has its turn as connections free. If none do, the renewals of what
+/// lets this node recover the shard wait as well, and the recovery ends with it:
+/// with the shard's lease on a node that has a controller, and with the
+/// cluster's claim in a process that runs alone, which renews no shard's lease.
+///
+/// A repair without an answer ends the recovery. It may still commit after that,
+/// even once the shard serves again. As a rule the epoch shuts it out: every
+/// repair checks it in its own transaction, and giving the shard up raises it.
+/// In two cases it doesn't:
+///
+/// - The release was lost, and the same node takes the shard again before its
+///   lease lapses. That only refreshes the lease, at the same epoch.
+/// - The process runs alone. Its repairs check no epoch.
+///
+/// Neither does harm. The shard serves only after another recovery, which has
+/// repaired the same rows from the run's stored state. If a commit has changed
+/// one of them since, DSQL refuses the late repair, because both write the same
+/// row. A repair never changes a run's state, so at worst it offers work that is
+/// done, and that state refuses it when it is to start. A late mark on a reset
+/// that nobody goes on writing (`crate::purge`) is as harmless: the next reset
+/// writes under a run key of its own.
+pub(crate) async fn recovery_answer<T>(call: impl Future<Output = Result<T>>) -> Result<T> {
+    answer_within(ANSWER_LIMIT, call)
+        .await
+        .unwrap_or_else(|| Err(no_answer()))
+}
+
+/// What a recovery's `read` answers, within the same limit.
+///
+/// It changes nothing, so one without an answer is made once more, over another
+/// connection. A connection that has fallen silent then costs the shard those
+/// seconds, and not a new recovery of all its runs. If the second one gets no
+/// answer either, the store itself is silent, and the recovery ends.
+pub(crate) async fn recovery_read<T, F>(mut read: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    if let Some(answer) = answer_within(ANSWER_LIMIT, read()).await {
+        return answer;
+    }
+    tracing::warn!(error = %no_answer(), "asking again over another connection");
+    recovery_answer(read()).await
+}
+
+fn no_answer() -> anyhow::Error {
+    anyhow!("shard recovery store call exceeded {ANSWER_LIMIT:?}")
 }
 
 pub(crate) async fn sweep_shard_inner<R>(
@@ -315,6 +480,7 @@ pub(crate) async fn sweep_shard_inner<R>(
 where
     R: RunRepository + ?Sized,
 {
+    let repair = &Repairs::under(repair);
     let mut result = SweepResult::default();
 
     // Every run whose stored state holds work to rebuild, a page at a time:
@@ -325,9 +491,10 @@ where
     let mut cursor: Option<RecoveryCursor> = None;
     loop {
         repair.validate()?;
-        let page = repo
-            .list_recovery_candidates_for_shard(shard_id, cursor.as_ref(), RECOVERY_PAGE)
-            .await?;
+        let page = recovery_read(|| {
+            repo.list_recovery_candidates_for_shard(shard_id, cursor.as_ref(), RECOVERY_PAGE)
+        })
+        .await?;
         repair.validate()?;
         // The page's runs are repaired and tracked together: each run's repair
         // and tracking depend on that run alone, and every tracking set takes
@@ -335,7 +502,9 @@ where
         let recovered =
             crate::bounded::run_bounded(&page.states, REPAIRS_AT_ONCE, |state| async move {
                 let mut result = SweepResult::default();
-                repair.repair(repo, state.run_key).await?;
+                if !repair.repair(repo, state.run_key).await? {
+                    return Ok(result);
+                }
                 let entries = recovery_entries(state);
                 if let Some(task) = entries.dispatchable_workflow_task {
                     // Recovery republishes the same derived envelope as the hot
@@ -345,12 +514,16 @@ where
                     if state.pending_workflow_task.as_ref().is_some_and(|pending| {
                         pending.task_type == tokeira_kernel::WorkflowTaskType::Speculative
                     }) {
-                        broker.publish_speculative_workflow_task(task, None).await;
+                        let source = crate::workflow_delivery::workflow_task_source(state);
+                        broker
+                            .publish_speculative_workflow_task(task, source, None)
+                            .await;
                         result.workflow_tasks_republished += 1;
                     }
                 }
                 if let Some(entry) = entries.workflow_timeout {
                     workflow_timeout_tracking.insert(WorkflowTimeoutEntry {
+                        recorded_execution_expiration: None,
                         run_key: entry.run_key,
                         shard_id,
                         workflow_execution_timeout: entry.workflow_execution_timeout,
@@ -375,10 +548,9 @@ where
                     result.wft_timeout_entries_reconstructed += 1;
                 }
                 if let Some(entry) = entries.sticky_deadline {
-                    // Durable sticky timers survive affinity reset and restart
-                    // (workflow/task_generator.go:GenerateScheduleWorkflowTaskTasks
-                    // @ v1.31.0). Anchor directly at the stored deadline, including
-                    // overdue entries; reconstruction never grants another window.
+                    // Recovery must not grant a fresh sticky window, even
+                    // for an overdue task. The deadline is fixed at schedule
+                    // time (service/history/workflow/task_generator.go:433-446 @ v1.32.0).
                     wft_timeout_tracking.insert(WftTimeoutEntry {
                         kind: WftTimeoutKind::ScheduleToStart,
                         run_key: entry.run_key,
@@ -394,14 +566,10 @@ where
                 wft_timeout_tracking.pause_recovery().await?;
                 repair.validate()?;
                 for entry in entries.activities {
-                    // The last heartbeat time comes from the run's state, so the
-                    // heartbeat deadline is the one the previous owner would have
-                    // evaluated (runtime-sweeper-recovery Requirement 8.6;
-                    // timer_sequence.go:341-351 @ v1.31.0). Schedule-to-start
-                    // re-anchors at the CURRENT attempt's durable dispatch time: a
-                    // retry's s2s clock runs from its own dispatch, not from the
-                    // original schedule, which stays the schedule-to-close anchor
-                    // spanning the whole retry chain (retry.go:108-110 @ v1.31.0).
+                    // Restore the last heartbeat and the current attempt's
+                    // dispatch time. Only schedule-to-close spans retries
+                    // (service/history/workflow/activity.go:66-82 and
+                    // service/history/workflow/timer_sequence.go:312-323,343-355,428-438 @ v1.32.0).
                     activity_tracking.insert(ActivityTrackingEntry {
                         timeouts: state
                             .activities
@@ -457,8 +625,8 @@ where
                 Ok::<_, anyhow::Error>(result)
             })
             .await;
-        for part in recovered {
-            result.absorb(part?);
+        for part in all_repaired(recovered)? {
+            result.absorb(part);
         }
         match page.next {
             Some(next) => cursor = Some(next),
@@ -474,18 +642,16 @@ where
         let mut after = None;
         loop {
             repair.validate()?;
-            let keys = repo
-                .list_workflow_dispatch_for_home(shard_id, after, limit)
-                .await?;
+            let keys =
+                recovery_read(|| repo.list_workflow_dispatch_for_home(shard_id, after, limit))
+                    .await?;
             repair.validate()?;
             let exhausted = keys.len() < limit.get() as usize;
             after = keys.last().copied();
             let repaired =
                 crate::bounded::run_bounded(keys, REPAIRS_AT_ONCE, |key| repair.repair(repo, key))
                     .await;
-            for result in repaired {
-                result?;
-            }
+            all_repaired(repaired)?;
             if exhausted {
                 break;
             }
@@ -501,9 +667,9 @@ where
         let mut last_run = None;
         loop {
             repair.validate()?;
-            let page = repo
-                .list_activity_dispatch_home_page(shard_id, after, limit)
-                .await?;
+            let page =
+                recovery_read(|| repo.list_activity_dispatch_home_page(shard_id, after, limit))
+                    .await?;
             repair.validate()?;
             // Positions come in run order, so a run's positions are adjacent
             // and each run is repaired once, never twice at the same time.
@@ -518,9 +684,7 @@ where
                 repair.repair_activity(repo, run)
             })
             .await;
-            for result in repaired {
-                result?;
-            }
+            all_repaired(repaired)?;
             after = page.last_examined.or(after);
             if page.exhausted {
                 break;
@@ -608,7 +772,10 @@ where
 /// long as the lease lasts: on a node whose connections are all in use, or
 /// that can open none, it fails only once there is no lease left to keep.
 /// Then the shard is given up with one warning, and the node's other shards
-/// stay. This function has no acquisition to ask, so it states no deadline.
+/// stay. A renewal that has its connection and gets no answer from the store
+/// ([`RenewalUnanswered`]) is asked for again until the lease ends.
+///
+/// This function has no acquisition to ask, so it states no deadline.
 pub async fn run_lease_renewer<R>(
     repo: Arc<R>,
     shard_id: ShardId,
@@ -735,6 +902,13 @@ pub(crate) async fn run_lease_renewer_scoped<R>(
             Ok(LeaseOutcome::Acquired { .. }) => {
                 failures = 0;
             }
+            // Not one of the failures counted below, which end the lease after
+            // a few: a store that is silent for longer than a renewal may answer
+            // again before the lease has run out, and the deadline ends it soon
+            // enough if not.
+            Err(error) if error.is::<RenewalUnanswered>() => {
+                tracing::warn!(shard_id = ?shard_id, "{error}; asking again");
+            }
             Err(error) => {
                 failures += 1;
                 tracing::warn!(
@@ -843,6 +1017,7 @@ mod tests {
     fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -868,6 +1043,7 @@ mod tests {
                 schedule_to_start_deadline: None,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 logical_seq: LogicalTaskSeq(1),
                 scheduled_event_id: 1,
@@ -879,6 +1055,8 @@ mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -906,11 +1084,13 @@ mod tests {
             activities: Default::default(),
             timers: Default::default(),
             children: Default::default(),
+            closed_children_for_describe: None,
             pending_external_signals: Default::default(),
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
@@ -944,6 +1124,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 
@@ -1056,6 +1237,7 @@ mod tests {
             schedule_to_start_deadline: None,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             logical_seq: LogicalTaskSeq(7),
             scheduled_event_id: 1,
@@ -1120,6 +1302,7 @@ mod tests {
                 schedule_to_start_deadline: None,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 logical_seq: LogicalTaskSeq(1),
                 scheduled_event_id: 1,
@@ -1307,9 +1490,11 @@ mod tests {
                     let act = ActivityState {
                         last_attempt_complete_time: None,
                         cancel_requested: false,
+                        pause_request_id: String::new(),
                         activity_reset: false,
                         reset_heartbeats: false,
                         started_identity: None,
+                        worker_versioning: Default::default(),
                         retry_last_worker_identity: None,
                         activity_id: act_id.clone(),
                         activity_type: "activity-type".into(),
@@ -1328,6 +1513,7 @@ mod tests {
                         start_to_close_timeout: None,
                         heartbeat_timeout: None,
                         scheduled_at: fixed_now(),
+                        kept_retry_expiration: None,
                         current_attempt_scheduled_at:
                             Some(OffsetDateTime::UNIX_EPOCH),
                         started_at: None,
@@ -1472,9 +1658,11 @@ mod tests {
                         OffsetDateTime::UNIX_EPOCH - Duration::seconds(1),
                     ),
                     cancel_requested: false,
+                    pause_request_id: String::new(),
                     activity_reset: false,
                     reset_heartbeats: false,
                     started_identity: None,
+                    worker_versioning: Default::default(),
                     retry_last_worker_identity: None,
                     activity_id: "activity".into(),
                     activity_type: "activity-type".into(),
@@ -1493,6 +1681,7 @@ mod tests {
                     start_to_close_timeout: None,
                     heartbeat_timeout: None,
                     scheduled_at: OffsetDateTime::UNIX_EPOCH - Duration::seconds(2),
+                    kept_retry_expiration: None,
                     current_attempt_scheduled_at: Some(OffsetDateTime::UNIX_EPOCH),
                     started_at: None,
                     started_event_id: None,
@@ -1554,7 +1743,7 @@ mod tests {
                         namespace_id, queue_name: TaskQueueName("q".into()), routing: tokeira_storage::WorkflowDispatchRouting::Live,
                     }, None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
                     let source = crate::discovery::WorkflowSource { repo: Arc::new(store.clone()), registry: Arc::new(RwLock::new(None)) };
-                    let workflow = source.resolve(&page.candidates[0]).await.unwrap().unwrap();
+                    let (workflow, _) = source.resolve(&page.candidates[0]).await.unwrap().unwrap();
                     let page = store.list_activity_dispatch_page(&tokeira_storage::ActivityDiscoveryRange {
                         namespace_id, queue_name: TaskQueueName("q".into()),
                     }, OffsetDateTime::now_utc(), None, std::num::NonZeroU32::new(64).unwrap()).await.unwrap();
@@ -1803,9 +1992,11 @@ mod tests {
                 let act = ActivityState {
                     last_attempt_complete_time: None,
                     cancel_requested: false,
+                    pause_request_id: String::new(),
                     activity_reset: false,
                     reset_heartbeats: false,
                     started_identity: None,
+                    worker_versioning: Default::default(),
                     retry_last_worker_identity: None,
                     activity_id: "act-1".into(),
                     activity_type: "activity-type".into(),
@@ -1832,6 +2023,7 @@ mod tests {
                         Duration::seconds(5),
                     ),
                     scheduled_at: fixed_now(),
+                    kept_retry_expiration: None,
                     current_attempt_scheduled_at: None,
                     started_at: Some(
                         fixed_now()
@@ -1951,9 +2143,11 @@ mod tests {
             let act = ActivityState {
                 last_attempt_complete_time: None,
                 cancel_requested: false,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
+                worker_versioning: Default::default(),
                 retry_last_worker_identity: None,
                 activity_id: "act-1".into(),
                 activity_type: "activity-type".into(),
@@ -1978,6 +2172,7 @@ mod tests {
                 start_to_close_timeout: Some(Duration::hours(2)),
                 heartbeat_timeout: Some(Duration::seconds(10)),
                 scheduled_at: started_at - Duration::seconds(1),
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: Some(started_at - Duration::seconds(1)),
                 started_at: Some(started_at),
                 started_event_id: Some(8),
@@ -2035,9 +2230,9 @@ mod tests {
 
     #[tokio::test]
     async fn recovered_retry_tracking_anchors_schedule_to_start_at_current_attempt() {
-        // A retry attempt's schedule-to-start clock runs from its own durable
-        // dispatch time, not the original schedule (retry.go:108-110 @
-        // v1.31.0 keeps the original as the schedule-to-close anchor only).
+        // Retries advance the attempt's schedule time without changing
+        // the original deadline (service/history/workflow/activity.go:66-82 and
+        // service/history/workflow/timer_sequence.go:312-323,343-355 @ v1.32.0).
         let store = InMemoryStore::with_shard_count(1);
         let shard_id = ShardId(0);
         let run_key = RunKey::new();
@@ -2047,9 +2242,11 @@ mod tests {
         let act = ActivityState {
             last_attempt_complete_time: Some(retry_dispatch - Duration::seconds(5)),
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "act-retry".into(),
             activity_type: "activity-type".into(),
@@ -2068,6 +2265,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: original,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(retry_dispatch),
             started_at: None,
             started_event_id: None,
@@ -2235,6 +2433,7 @@ mod tests {
 
                 let mut t = start_transition(run_key);
                 let nexus_op = PendingNexusOperation {
+                    delivery_stopped: false,
                     operation_id: "nop-1".into(),
                     scheduled_event_id: 42,
                     endpoint: "ep".into(),
@@ -2249,6 +2448,7 @@ mod tests {
                     started: false,
                     started_at: None,
                     attempt: 0,
+                    last_attempt_complete_time: None,
                     last_attempt_failure: None,
                     next_attempt_at: None,
                     operation_token: String::new(),
@@ -2464,9 +2664,11 @@ mod tests {
         let activity = ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "act".into(),
             activity_type: "activity-type".into(),
@@ -2485,6 +2687,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: fixed_now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(OffsetDateTime::UNIX_EPOCH),
             started_at: None,
             started_event_id: None,

@@ -1,0 +1,5 @@
+kind: fixed
+body: Negated visibility filters no longer return runs that lack the field, so CustomKeywordField NOT STARTS_WITH 'x' now skips runs with no CustomKeywordField.
+time: 2026-12-12T15:27:11+00:00
+custom:
+    Slice: f27f09cc-c6c4-404e-8407-93ab1522c595

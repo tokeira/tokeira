@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeTaskQueue lists each worker with the version details it sent, versioned or not. Its enhanced mode refuses sticky queues and partition names.
+time: 2026-12-22T00:00:00+00:00
+custom:
+    Slice: ddda9be2-ede5-4772-bcbd-f068b947956d

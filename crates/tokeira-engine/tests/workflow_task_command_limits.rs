@@ -1,12 +1,12 @@
-//! Temporal v1.31.0's limits on a workflow task's commands, through the
+//! Temporal v1.32.0's limits on a workflow task's commands, through the
 //! in-process gRPC endpoint on the in-memory store
 //! (`workflow-task-command-limits`, Property 2).
 //!
-//! A command over a size limit terminates the workflow: v1.31.0 records
+//! A command over a size limit terminates the workflow: v1.32.0 records
 //! WorkflowTaskFailed with the command's cause, the buffered events and
 //! WorkflowExecutionTerminated, and answers the worker `InvalidArgument`
-//! (`service/history/api/respondworkflowtaskcompleted/api.go:470-512, 739-743
-//! @ v1.31.0`). On a later attempt nothing is persisted. An oversized query
+//! (`service/history/api/respondworkflowtaskcompleted/api.go:502-541, 776-780
+//! @ v1.32.0`). On a later attempt nothing is persisted. An oversized query
 //! result fails that query.
 
 use std::{collections::BTreeMap, time::Duration};
@@ -14,12 +14,14 @@ use std::{collections::BTreeMap, time::Duration};
 use anyhow::{Context as _, Result, ensure};
 use http::{HeaderMap, HeaderValue};
 use proptest::prelude::*;
+use prost::Message;
 use tokeira_engine::{Engine, InProcessGrpcRequest, TemporalEndpoint};
 use tokeira_proto::{
     common::{Memo, Payload, Payloads, SearchAttributes, WorkflowExecution, WorkflowType},
-    enums::{CommandType, QueryResultType, WorkflowTaskFailedCause},
+    enums::{CommandType, IndexedValueType, QueryResultType, WorkflowTaskFailedCause},
     failure::Failure,
     history::{HistoryEvent, history_event::Attributes as EventAttributes},
+    operatorservice::AddSearchAttributesRequest,
     public::temporal::api::{
         command::v1::{
             Command, CompleteWorkflowExecutionCommandAttributes,
@@ -212,11 +214,12 @@ fn command(command_type: CommandType, attributes: Attributes) -> Command {
     Command {
         command_type: command_type as i32,
         user_metadata: None,
+        event_group_markers: Vec::new(),
         attributes: Some(attributes),
     }
 }
 
-/// A command one byte or more over a size limit, with v1.31.0's cause and
+/// A command one byte or more over a size limit, with v1.32.0's cause and
 /// message for it.
 fn oversized(kind: usize, over: usize) -> (Command, WorkflowTaskFailedCause, &'static str) {
     use WorkflowTaskFailedCause as C;
@@ -231,6 +234,7 @@ fn oversized(kind: usize, over: usize) -> (Command, WorkflowTaskFailedCause, &'s
                         activity_type: Some(tokeira_proto::common::ActivityType {
                             name: "work".to_owned(),
                         }),
+                        task_queue: task_queue("activity-queue"),
                         start_to_close_timeout: Some(prost_types::Duration {
                             seconds: 10,
                             nanos: 0,
@@ -252,7 +256,7 @@ fn oversized(kind: usize, over: usize) -> (Command, WorkflowTaskFailedCause, &'s
                     },
                 ),
             ),
-            // v1.31.0's own choice of cause.
+            // v1.32.0's own choice of cause.
             C::BadScheduleActivityAttributes,
             "CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.",
         ),
@@ -375,7 +379,7 @@ async fn check_termination(
     if buffered && CLOSE_KINDS.contains(&kind) {
         // A close command with buffered events fails with UnhandledCommand
         // before its size is checked (workflow_task_completed_handler.go:
-        // 693-695, 748-750 @ v1.31.0).
+        // 801-803, 856-858 @ v1.32.0).
         ensure!(
             status.message() == "UnhandledCommand",
             "{}",
@@ -442,7 +446,7 @@ trait PascalName {
 }
 
 impl PascalName for WorkflowTaskFailedCause {
-    /// v1.31.0's `String()` rendering: `WORKFLOW_TASK_FAILED_CAUSE_BAD_X` as
+    /// v1.32.0's `String()` rendering: `WORKFLOW_TASK_FAILED_CAUSE_BAD_X` as
     /// `BadX`.
     fn as_str_name_pascal(&self) -> String {
         self.as_str_name()
@@ -461,7 +465,7 @@ impl PascalName for WorkflowTaskFailedCause {
     }
 }
 
-// Feature: workflow-task-command-limits, Property 2: A terminating failure is recorded as v1.31.0 records it
+// Feature: workflow-task-command-limits, Property 2: A terminating failure is recorded as v1.32.0 records it
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2))]
 
@@ -499,29 +503,42 @@ fn keyword(value: &str) -> Payload {
     }
 }
 
-/// More than 100 search attributes fail the workflow task with the count
-/// message, before the registered-key check; on the retried attempt an
-/// oversized command persists nothing.
-#[tokio::test]
-async fn a_later_attempt_persists_nothing() -> Result<()> {
-    let engine = Engine::start().await?;
-    let endpoint = engine.endpoint();
-    let name = "command-limits-later-attempt";
-    start(&endpoint, name).await?;
-    let task = poll(&endpoint, name).await?;
-    let unregistered: BTreeMap<String, Payload> = (0..101)
-        .map(|index| (format!("Unregistered{index:03}"), keyword("value")))
+async fn check_upsert_failure(
+    endpoint: &TemporalEndpoint,
+    name: &str,
+    registered: usize,
+    expected: &str,
+) -> Result<()> {
+    let indexed_fields: BTreeMap<_, _> = (0..101)
+        .map(|index| (format!("Custom{index:03}"), keyword("value")))
         .collect();
+    endpoint
+        .call(InProcessGrpcRequest {
+            service: "temporal.api.operatorservice.v1.OperatorService".into(),
+            rpc: "AddSearchAttributes".into(),
+            headers: HeaderMap::new(),
+            proto: AddSearchAttributesRequest {
+                namespace: NAMESPACE.into(),
+                search_attributes: indexed_fields
+                    .keys()
+                    .take(registered)
+                    .map(|key| (key.clone(), IndexedValueType::Keyword as i32))
+                    .collect(),
+            }
+            .encode_to_vec()
+            .into(),
+        })
+        .await?;
+    start(endpoint, name).await?;
+    let task = poll(endpoint, name).await?;
     let status = complete(
-        &endpoint,
+        endpoint,
         task.task_token,
         vec![command(
             CommandType::UpsertWorkflowSearchAttributes,
             Attributes::UpsertWorkflowSearchAttributesCommandAttributes(
                 UpsertWorkflowSearchAttributesCommandAttributes {
-                    search_attributes: Some(SearchAttributes {
-                        indexed_fields: unregistered,
-                    }),
+                    search_attributes: Some(SearchAttributes { indexed_fields }),
                 },
             ),
         )],
@@ -529,13 +546,47 @@ async fn a_later_attempt_persists_nothing() -> Result<()> {
     )
     .await
     .expect_err("the completion is refused");
-    ensure!(status.code() == Code::InvalidArgument);
-    ensure!(
-        status.message()
-            == "BadSearchAttributes: number of search attributes 101 exceeds limit 100",
-        "{}",
-        status.message()
-    );
+    ensure!(status.code() == Code::InvalidArgument, "{status:?}");
+    ensure!(status.message() == expected, "{status:?}");
+    let failure = history(endpoint, name)
+        .await?
+        .into_iter()
+        .find_map(|event| match event.attributes {
+            Some(EventAttributes::WorkflowTaskFailedEventAttributes(failure)) => Some(failure),
+            _ => None,
+        })
+        .context("the first attempt records a failed workflow task")?;
+    ensure!(failure.cause == WorkflowTaskFailedCause::BadSearchAttributes as i32);
+    ensure!(failure.failure.context("a server failure")?.message == expected);
+    Ok(())
+}
+
+#[tokio::test]
+async fn upsert_checks_the_count_after_all_names_map() -> Result<()> {
+    let engine = Engine::start().await?;
+    check_upsert_failure(
+        &engine.endpoint(),
+        "command-limits-mapped-upsert",
+        101,
+        "BadSearchAttributes: number of search attributes 101 exceeds limit 100",
+    )
+    .await?;
+    engine.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_later_attempt_persists_nothing() -> Result<()> {
+    let engine = Engine::start().await?;
+    let endpoint = engine.endpoint();
+    let name = "command-limits-later-attempt";
+    check_upsert_failure(
+        &endpoint,
+        name,
+        100,
+        "BadSearchAttributes: Namespace default has no mapping defined for search attribute Custom100",
+    )
+    .await?;
     let retry = poll(&endpoint, name).await?;
     ensure!(retry.attempt == 2, "attempt {}", retry.attempt);
     let before = history(&endpoint, name).await?;
@@ -617,7 +668,7 @@ async fn oversized_query_results_fail_the_query() -> Result<()> {
     ensure!(status.message() == "Blob data size exceeds limit.");
 
     // A workflow task is outstanding: the query is buffered and rides it
-    // (`safeToDispatchDirectly`, queryworkflow/api.go:147-183 @ v1.31.0).
+    // (`safeToDispatchDirectly`, queryworkflow/api.go:147-183 @ v1.32.0).
     signal(&endpoint, name, "query-signal").await?;
     let waiting = tokio::spawn(query(endpoint.clone(), name.to_owned()));
     // Let the query reach the runtime before the task is polled.

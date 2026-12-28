@@ -222,7 +222,7 @@ is hand-rolled on `hyper` (no new dependency); the lockfile is bumped to `hyper 
       `handle_nexus_callback(runtime, callback_token_header, operation_state_header,
       content_type_header, body) -> CallbackResponse{status,body}`. `succeeded` → `body_to_payloads`
       (the firing path's serializer, now `pub`) → `Completed`; `failed`/`canceled` require
-      `application/json` + a decodable `NexusCompletionFailureBody` (matching v1.31.0's
+      `application/json` + a decodable failure body (matching v1.31.0's
       `isMediaTypeJSON` + `json.Unmarshal` for *both* states, completion.go:257-268) → `Failed{failure}`
       (the body's `failure` is already a kernel `Payload`, so no proto re-wrap) / `Canceled`. Status
       taxonomy: decode failures (missing/bad/wrong-version token, missing/unknown state, non-JSON or
@@ -278,11 +278,11 @@ is hand-rolled on `hyper` (no new dependency); the lockfile is bumped to `hyper 
     handler workflow closes, tokeira fires the loopback `POST /nexus/callback`, and every caller
     observes the result (or the typed `WorkflowExecutionAlreadyStarted` failure). Surfaced + fixed three
     integration-seam bugs not covered by the wave's unit tests:
-    1. **Worker-dispatch callback URL** — the `StartOperation` callback sent to a Worker handler must be
-       a concrete `http(s)://…/nexus/callback` (the handler POSTs it back itself); tokeira was sending
-       the `temporal://system` sentinel, which a Worker SDK rejects ("unknown scheme"). Now resolved up
-       front via `system_callback_post_url` (the `UseSystemCallbackURL=false` shape @ v1.31.0).
-       (`crates/tokeira-runtime/src/publisher.rs`)
+    1. **Worker-dispatch callback URL** — a worker handler receives `temporal://system`
+       and the `Temporal-Callback-Token` callback header
+       (`components/nexusoperations/executors.go:124-141, 258-265 @ v1.32.0`).
+       The runtime resolves the listener address when the callback fires.
+       (`crates/tokeira-runtime/src/publisher/outbound/nexus.rs`)
     2. **Callback-token header case** — the inbound `StartWorkflowExecution` path lowercases callback
        header keys (mirroring v1.31.0's `nexus.Header`), so the firing path's case-SENSITIVE
        `header.get("Temporal-Callback-Token")` missed → empty token → inbound 400 → caller hung. Now a

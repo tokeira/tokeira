@@ -6,7 +6,7 @@
 //! hint, but cannot lose or complete workflow work.
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::{Arc, Mutex, RwLock, TryLockError},
 };
 
@@ -20,6 +20,8 @@ use tokeira_types::{
     ControllerInstanceKey, IncarnationId, QueueKey, ShardId, TaskKind, WorkerComputeQueueKey,
     WorkerComputeTaskType,
 };
+
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     EndpointTarget, InMemoryActivityBroker, InMemoryBroker, NexusEndpointRegistry, NexusTaskBroker,
@@ -37,6 +39,9 @@ pub struct WorkerComputeQueueCounters {
     pub adds: u64,
     /// Successful task handouts observed by this queue home.
     pub dispatches: u64,
+    /// Queued offers removed before handout. These balance publications
+    /// without inflating the worker throughput used for capacity planning.
+    pub removals: u64,
 }
 
 /// Fail-open process-local counters used by the periodic queue sampler.
@@ -61,6 +66,12 @@ impl WorkerComputeQueueMetrics {
     pub fn record_dispatch(&self, key: WorkerComputeQueueKey) {
         self.record(key, |counters| {
             counters.dispatches = counters.dispatches.saturating_add(1);
+        });
+    }
+
+    pub(crate) fn record_removal(&self, key: WorkerComputeQueueKey) {
+        self.record(key, |counters| {
+            counters.removals = counters.removals.saturating_add(1);
         });
     }
 
@@ -167,6 +178,18 @@ where
         active_shards: &[ShardId],
         now: OffsetDateTime,
     ) -> Result<Vec<WorkerComputeQueueSample>> {
+        self.sample_until(&CancellationToken::new(), active_shards, now)
+            .await
+    }
+
+    /// [`Self::sample_once`] until `stop` fires. A pass that is cut short in the
+    /// runs samples nothing, since a part of the backlog would pass for all of it.
+    pub(crate) async fn sample_until(
+        &self,
+        stop: &CancellationToken,
+        active_shards: &[ShardId],
+        now: OffsetDateTime,
+    ) -> Result<Vec<WorkerComputeQueueSample>> {
         let counter_snapshot = self.queue_metrics.snapshot();
         let mut backlog = self.workflow_broker.versioned_backlog_counts().await;
         for (key, count) in self.activity_broker.versioned_backlog_counts().await {
@@ -178,6 +201,10 @@ where
 
         let mut nexus_live = self.nexus_broker.versioned_backlog_counts().await;
         let mut nexus_reconstructed = BTreeMap::<WorkerComputeQueueKey, u64>::new();
+        // One lookup for each endpoint in a pass. The registry never keeps that an
+        // endpoint is missing, so thousands of operations that name a deleted one
+        // would each read the store.
+        let mut endpoints = BTreeMap::new();
         // Only recovery candidates can hold reconstructible deliveries (open
         // runs with pending Nexus operations), so each tick reads those runs,
         // a page at a time, rather than every run of every active shard
@@ -185,6 +212,9 @@ where
         for shard_id in active_shards {
             let mut cursor: Option<RecoveryCursor> = None;
             loop {
+                if stop.is_cancelled() {
+                    return Ok(Vec::new());
+                }
                 let page = self
                     .run_repository
                     .list_recovery_candidates_for_shard(*shard_id, cursor.as_ref(), SAMPLE_PAGE)
@@ -222,7 +252,7 @@ where
 
                     if let Some(row) = tokeira_storage::derive_workflow_dispatch(state, *shard_id)
                         && !row.sticky
-                        && let Some(task) = source.resolve(&row).await?
+                        && let Ok((task, _)) = source.resolve(&row).await?
                         && let Some(key) = sample_key_from_queue(&task.queue)
                     {
                         *backlog.entry(key).or_default() += 1;
@@ -233,13 +263,17 @@ where
                     .iter()
                     .flat_map(|state| reconstructible_nexus_deliveries(state, now))
                 {
-                    let Some(endpoint) = self.nexus_registry.resolve(&delivery.endpoint) else {
-                        continue;
+                    let endpoint = match endpoints.entry(delivery.endpoint) {
+                        Entry::Occupied(known) => known.into_mut(),
+                        Entry::Vacant(unknown) => {
+                            let found = self.nexus_registry.resolve(unknown.key()).await?;
+                            unknown.insert(found)
+                        }
                     };
-                    let EndpointTarget::Worker {
+                    let Some(EndpointTarget::Worker {
                         namespace_id,
                         task_queue,
-                    } = endpoint.target
+                    }) = endpoint.as_ref().map(|endpoint| endpoint.target.clone())
                     else {
                         continue;
                     };
@@ -309,6 +343,9 @@ where
         };
 
         for sample in samples.iter().cloned() {
+            if stop.is_cancelled() {
+                break;
+            }
             self.sample_repository.put_queue_sample(sample).await?;
         }
         Ok(samples)
@@ -483,6 +520,7 @@ mod tests {
             Some(&WorkerComputeQueueCounters {
                 adds: 2,
                 dispatches: 1,
+                removals: 0,
             })
         );
     }
@@ -514,6 +552,12 @@ mod tests {
         let started_at = OffsetDateTime::UNIX_EPOCH + Duration::hours(1);
 
         queue_metrics.record_add(key.clone());
+        // An engine that has ended reads no shard's runs and leaves no sample.
+        let ended = CancellationToken::new();
+        ended.cancel();
+        let cut_short = sampler.sample_until(&ended, &[ShardId(0)], started_at);
+        assert_eq!(cut_short.await.expect("sample"), []);
+
         let first = sampler.sample_once(&[], started_at).await.expect("sample");
         assert_eq!(first.len(), 1);
         assert_eq!(first[0].add_rate, 0.0);

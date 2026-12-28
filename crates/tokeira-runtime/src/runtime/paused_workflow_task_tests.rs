@@ -94,6 +94,7 @@ impl Fixture {
                 continue;
             }
             self.apply(Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 logical_seq: offer.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
                 request_id: format!("start-{seconds}"),
@@ -102,6 +103,7 @@ impl Fixture {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: offer.queue.task_queue,
                 now: at(seconds),
@@ -236,6 +238,7 @@ async fn history_case(problem: Problem, sticky: bool, signal: bool) {
         request.request = context("sticky-complete", 2);
         request.force_new_workflow_task = true;
         request.sticky = Some(StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -261,6 +264,7 @@ async fn history_case(problem: Problem, sticky: bool, signal: bool) {
     let started = pending.started_event_id.unwrap_or(0);
     let command = match problem {
         Problem::Failure => Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: pending.logical_seq,
             started_event_id: started,
             failure_cause: WorkflowTaskFailedCause::NonDeterminismError,
@@ -438,6 +442,7 @@ async fn paused_history_two_cycles_keep_transient_attempts() {
         let base = cycle * 30;
         f.pause(base + 3).await;
         f.apply(Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: task.token.logical_seq,
             started_event_id: task.token.started_event_id,
             failure_cause: WorkflowTaskFailedCause::NonDeterminismError,

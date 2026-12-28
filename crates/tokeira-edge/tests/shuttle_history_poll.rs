@@ -632,6 +632,7 @@ impl WorkflowRuntimeApi for NoRuntime {
         _execution: ExecutionRef,
         _query_type: String,
         _query_args: Payloads,
+        _reject_condition: tokeira_proto::enums::QueryRejectCondition,
         _timeout: std::time::Duration,
     ) -> Result<QueryResult> {
         unreachable!()

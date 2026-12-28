@@ -29,11 +29,10 @@ Add six new top-level commands to `tokeira-kernel` in two groups: workflow pause
     - Add six `Command` variants: `PauseWorkflow(PauseWorkflowRequest)`, `UnpauseWorkflow(UnpauseWorkflowRequest)`, `UpdateActivityOptions(UpdateActivityOptionsRequest)`, `PauseActivity(PauseActivityRequest)`, `UnpauseActivity(UnpauseActivityRequest)`, `ResetActivity(ResetActivityRequest)`
     - _Requirements: 11.13.1–11.13.7_
 
-  - [x] 1.4 Add four `Reject` variants in `kernel.rs`
+  - [x] 1.4 Add three `Reject` variants in `kernel.rs`
     - `WorkflowPaused` with `#[error("workflow is paused")]`
     - `AlreadyPaused` with `#[error("workflow is already paused")]`
     - `NotPaused` with `#[error("workflow is not paused")]`
-    - `ActivityNotPaused(String)` with `#[error("activity is not paused: {0}")]`
     - _Requirements: 11.12.1–11.12.4_
 
   - [x] 1.5 Add two `HistoryEventKind` variants in `event.rs`
@@ -70,7 +69,7 @@ Add six new top-level commands to `tokeira-kernel` in two groups: workflow pause
 
   - [x] 2.6 Add `apply_unpause_activity` method and `Command::UnpauseActivity` match arm
     - New match arm: `Command::UnpauseActivity(req) => self.apply_unpause_activity(loaded, req)`
-    - `apply_unpause_activity`: `expect_open` → lookup activity (reject `UnknownActivity`) → if `pause_info.is_none()` → `Reject::ActivityNotPaused` → emit `RequestDedupeOp` → clear `pause_info` → increment `stamp` → emit `ActivityOp::Upsert` → if `status != Paused` emit `DispatchOp::EnqueueActivityTask` (suppress when workflow paused) → NO history events, NO WFT → `finish`
+    - `apply_unpause_activity`: `expect_open` → lookup activity (reject `UnknownActivity`) → if `pause_info.is_none()` → leave the activity as it is → clear `pause_info` → increment `stamp` → emit `ActivityOp::Upsert` → if `status != Paused` emit `DispatchOp::EnqueueActivityTask` (suppress when workflow paused) → NO history events, NO WFT → `finish`
     - _Requirements: 11.10.1–11.10.11_
 
   - [x] 2.7 Add `apply_reset_activity` method and `Command::ResetActivity` match arm
@@ -115,7 +114,7 @@ Add six new top-level commands to `tokeira-kernel` in two groups: workflow pause
     - _Requirements: 11.13.1–11.13.6_
 
   - [x] 4.3 Update all exhaustive matches on `Reject` across the workspace
-    - Add arms for `WorkflowPaused`, `AlreadyPaused`, `NotPaused`, `ActivityNotPaused` in every exhaustive match
+    - Add arms for `WorkflowPaused`, `AlreadyPaused`, `NotPaused` in every exhaustive match
     - _Requirements: 11.12.1–11.12.4_
 
   - [x] 4.4 Update all exhaustive matches on `HistoryEventKind` across the workspace
@@ -231,7 +230,7 @@ Add six new top-level commands to `tokeira-kernel` in two groups: workflow pause
     - _Requirements: 11.10.1–11.10.7_
 
   - [x] 6.25 Add `unpause_activity_not_paused` test
-    - UnpauseActivity on non-paused activity. Assert: `Reject::ActivityNotPaused`.
+    - UnpauseActivity on non-paused activity. Assert: Ok, no ActivityOp, no EnqueueActivityTask.
     - _Requirements: 11.10.8_
 
   - [x] 6.26 Add `unpause_activity_unknown_activity` test
@@ -306,9 +305,9 @@ Add six new top-level commands to `tokeira-kernel` in two groups: workflow pause
     - **Property 10: UnpauseActivity clears pause_info and re-dispatches**
     - **Validates: Requirements 11.10.2, 11.10.5**
 
-  - [x] 7.12 Add Property 11 test: UnpauseActivity rejects non-paused activity
-    - `proptest!` block: generate random open state with non-paused activity, apply UnpauseActivity, assert: Err(Reject::ActivityNotPaused)
-    - **Property 11: UnpauseActivity rejects non-paused activity**
+  - [x] 7.12 Add Property 11 test: UnpauseActivity leaves a non-paused activity as it is
+    - `proptest!` block: generate random open state with non-paused activity, apply UnpauseActivity, assert: Ok, no ActivityOp, no DispatchOp, activity unchanged
+    - **Property 11: UnpauseActivity leaves a non-paused activity as it is**
     - **Validates: Requirements 11.10.8**
 
   - [x] 7.13 Add Property 12 test: ResetActivity resets attempt and re-dispatches

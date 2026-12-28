@@ -5,6 +5,7 @@ use super::*;
 fn start(state: WorkflowState, at: OffsetDateTime) -> WorkflowState {
     let pending = state.pending_workflow_task.as_ref().unwrap();
     let request = StartWorkflowTaskRequest {
+        worker_version: None,
         logical_seq: pending.logical_seq,
         worker_identity: WorkerIdentity("worker".into()),
         request_id: "start".into(),
@@ -13,6 +14,7 @@ fn start(state: WorkflowState, at: OffsetDateTime) -> WorkflowState {
         deployment_transition: None,
         deployment_transition_revision_number: None,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         polled_task_queue: state.current_workflow_task_queue().clone(),
         now: at,
@@ -84,6 +86,7 @@ pub(super) fn trace(steps: &[(u8, bool, u8)]) {
         let expected_count = state.workflow_task_attempts_since_last_success + u32::from(!sticky);
         let command = if problem == 0 {
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: pending.logical_seq,
                 started_event_id: pending.started_event_id.unwrap(),
                 failure_cause: WorkflowTaskFailedCause::NonDeterminismError,

@@ -131,6 +131,7 @@ mod tests {
                     "127.0.0.1:0".parse().unwrap(),
                     Arc::new(server),
                     crate::ChasmExtensions::default(),
+                    &crate::alone::AloneStart::default(),
                 )
                 .await.unwrap_err();
                 assert_diagnostic(error, PeerError::MissingMaterial, &[]);
@@ -321,6 +322,6 @@ mod tests {
 #[cfg(test)]
 mod activity_delivery_tests;
 #[cfg(test)]
-mod delivery_harness;
+pub(crate) mod delivery_harness;
 #[cfg(test)]
 mod delivery_tests;

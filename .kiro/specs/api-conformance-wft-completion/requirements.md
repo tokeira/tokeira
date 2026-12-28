@@ -113,5 +113,5 @@ and retry behavior is owned by
 #### Acceptance Criteria
 
 1. Malformed task tokens SHALL return `INVALID_ARGUMENT`.
-2. Stale shard epoch or ownership failures SHALL continue to return the existing not-owner error.
+2. A completion or failure at a node that doesn't hold the run's shard SHALL return the not-owner error, which is `UNAVAILABLE` on the wire. At the shard's owner, the shard epoch in the token SHALL decide nothing (`runtime-sweeper-recovery` Requirement 3).
 3. Invalid non-default fields SHALL return `INVALID_ARGUMENT` or `FAILED_PRECONDITION` before command mutation.

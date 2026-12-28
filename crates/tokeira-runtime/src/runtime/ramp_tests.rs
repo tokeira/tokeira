@@ -1,5 +1,5 @@
 //! Ramp routing oracles from go-farm v0.0.0-20240924180020-3414d57e47da and
-//! `common/worker_versioning/worker_versioning.go @ v1.31.0`.
+//! `common/worker_versioning/worker_versioning.go @ v1.32.0`.
 //! Expected choices and IEEE-754 bits are fixed reference outputs, independent
 //! of the implementation under test.
 

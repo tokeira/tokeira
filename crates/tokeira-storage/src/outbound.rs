@@ -16,8 +16,10 @@ use tokeira_kernel::{
 use tokeira_types::{NamespaceId, RunId, RunKey, ShardId, TransitionSeq, WorkflowId};
 
 pub(crate) mod close_batch;
+pub(crate) mod intent_codec;
 pub(crate) mod preparation;
 pub(crate) mod successor;
+pub use close_batch::written_close_intents;
 pub use preparation::{PreparationToken, PublicationResult, RunPreparation};
 
 /// Maximum descriptors returned by one discovery page.
@@ -35,7 +37,9 @@ pub(crate) fn validate_page_limit(limit: usize) -> anyhow::Result<()> {
 #[derive(Debug, thiserror::Error)]
 pub enum RecoveryError {
     /// Ordinary writers must not guess metadata absent from legacy state.
-    #[error("run {0:?} requires checked outbound-recovery preparation before writing")]
+    #[error(
+        "run {0:?} lacks outbound metadata; upgrade the store through Tokeira 0.9.1 before writing"
+    )]
     LegacyState(RunKey),
     /// A future required layout cannot be treated as an empty old layout.
     #[error("run {run:?} has unsupported outbound-state version {version}")]
@@ -228,12 +232,12 @@ pub struct OutboundPage<K, V> {
 /// an incarnation that is still derived. A source lease is not a target fence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeliveryGuard {
-    /// Child creation also fences the current execution used to evaluate its
-    /// reuse policy; a newer closed execution must not bypass that evaluation.
-    ChildStart {
-        /// Exact pending child initiation.
+    /// Fence the execution used for a child's reuse decision or an unpinned
+    /// external command. A concurrent successor forces fresh target selection.
+    CurrentOperation {
+        /// Exact pending initiation.
         incarnation: OperationIncarnation,
-        /// Current pointer observed before applying the accepted reuse policy.
+        /// Current pointer observed at target selection.
         expected_current: Option<RunKey>,
     },
     /// Operation incarnation still derived from the current source state.
@@ -258,7 +262,7 @@ impl DeliveryGuard {
     #[must_use]
     pub fn operation(self) -> Option<OperationIncarnation> {
         match self {
-            Self::Operation { incarnation, .. } | Self::ChildStart { incarnation, .. } => {
+            Self::Operation { incarnation, .. } | Self::CurrentOperation { incarnation, .. } => {
                 Some(incarnation)
             }
             Self::Intent(_) | Self::CurrentIntent { .. } => None,
@@ -365,6 +369,11 @@ pub fn derive_operations(
             );
         }
         for operation in state.pending_nexus_operations.values() {
+            // Commit and recovery derive the same absence. The operation
+            // itself still owns its timers and can accept a callback.
+            if operation.delivery_stopped {
+                continue;
+            }
             if !operation.started {
                 push(
                     OperationKind::NexusStart,
@@ -479,7 +488,7 @@ pub fn derive_close_intents(
                 ..
             } => {
                 children.insert(
-                    child_workflow_id.clone(),
+                    event.event_id,
                     ChildWorkflowState {
                         child_workflow_id: child_workflow_id.clone(),
                         namespace_id: *namespace_id,
@@ -496,37 +505,59 @@ pub fn derive_close_intents(
             HistoryEventKind::ChildWorkflowExecutionStarted {
                 child_workflow_id,
                 child_run_id,
+                initiated_event_id,
                 ..
             } => {
-                if let Some(child) = children.get_mut(child_workflow_id) {
+                if let Some(child) = children.get_mut(initiated_event_id)
+                    && child.child_workflow_id == *child_workflow_id
+                {
                     child.child_run_id = Some(*child_run_id);
                 }
             }
             HistoryEventKind::StartChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionCompleted {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionFailed {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionCanceled {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminated {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut {
-                child_workflow_id, ..
+                child_workflow_id,
+                initiated_event_id,
+                ..
             }
             | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
-                child_workflow_id, ..
-            } => {
-                children.remove(child_workflow_id);
+                child_workflow_id,
+                initiated_event_id,
+                ..
+            } if children
+                .get(initiated_event_id)
+                .is_some_and(|child| child.child_workflow_id == *child_workflow_id) =>
+            {
+                children.remove(initiated_event_id);
             }
             _ => {}
         }
@@ -571,7 +602,7 @@ pub fn derive_close_intents(
     // A historical reset link alone does not suppress a later ordinary close.
     // Temporal checks the terminating identity as well as the link; the pinned
     // AllowResetWithPendingChildren default is true (transfer_queue_active_task_executor.go,
-    // ndc/workflow_resetter.go, common/dynamicconfig/constants.go @ v1.31.0).
+    // ndc/workflow_resetter.go, common/dynamicconfig/constants.go @ v1.32.0).
     let reset_termination = matches!(&terminal.kind,
         HistoryEventKind::WorkflowExecutionTerminated { identity, .. } if identity == "history-resetter");
     if !(reset_termination && state.reset_run_id.is_some()) {
@@ -605,9 +636,8 @@ pub fn derive_close_intents(
                 },
             );
         }
-        let mut children: Vec<_> = children.into_values().collect();
-        children.sort_by_key(|child| child.initiated_event_id);
-        for (ordinal, child) in children.into_iter().enumerate() {
+        // The initiation key preserves the existing close ordinal order.
+        for (ordinal, child) in children.into_values().enumerate() {
             if child.parent_close_policy == ParentClosePolicy::Abandon {
                 continue;
             }
@@ -652,7 +682,7 @@ pub fn derive_close_intents(
             } => new_execution_run_id.is_some(),
             _ => false,
         };
-        // transfer_queue_active_task_executor.go @ v1.31.0: a retry/cron/CAN
+        // transfer_queue_active_task_executor.go @ v1.32.0: a retry/cron/CAN
         // intermediate close must not resolve the parent's pending child.
         if let Some(parent_run) = state.parent_run_key
             && !continues
@@ -664,6 +694,8 @@ pub fn derive_close_intents(
                     parent_run,
                     identity: ChildOutcomeIdentity {
                         parent_initiated_event: state.parent_initiated_event_id,
+                        // As 0.9.1 writes it and compares it. What the parent knows the
+                        // child by is found when the result is sent.
                         child_first_run: state.first_execution_run_id.unwrap_or(state.run_id),
                         child_final_run: state.run_id,
                     },

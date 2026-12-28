@@ -1,0 +1,5 @@
+kind: fixed
+body: Describe, list and stop of a batch operation work from every node. The list shows running batches first, then the latest finished ones, as v1.32.0 does.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: 2ebb733a-d82e-408b-b93d-be0e760693a8

@@ -6,6 +6,7 @@
 
 use prost::Message as _;
 use time::OffsetDateTime;
+use tokeira_auth::AuthPrincipal;
 use tokeira_proto::public::temporal::api::{
     deployment::v1::WorkerDeploymentVersion, worker::v1 as proto_worker,
 };
@@ -14,11 +15,14 @@ use tokeira_types::{
     WorkerInstanceKey,
 };
 
-/// Decode one public heartbeat into the compact runtime observation model.
+/// Classify each observation with the principal propagated by admission. A
+/// worker's queue and principal can change even when its key stays the same
+/// (service/matching/workers/registry_impl.go:118-132,527-532 @ v1.32.0).
 pub fn worker_heartbeat_from_proto(
     namespace_id: NamespaceId,
     proto: proto_worker::WorkerHeartbeat,
     now: OffsetDateTime,
+    principal: Option<&AuthPrincipal>,
 ) -> WorkerHeartbeat {
     tracing::trace!(
         worker_instance_key = %proto.worker_instance_key,
@@ -31,8 +35,16 @@ pub fn worker_heartbeat_from_proto(
         .map(|version| (Some(version.build_id), Some(version.deployment_name)))
         .unwrap_or((None, None));
 
+    // A propagated external principal takes precedence even on an internal
+    // queue (common/authorization/principal.go:7 and
+    // common/primitives/task_queues.go:16,41-43 @ v1.32.0).
+    let system_worker = match principal {
+        Some(principal) => principal.principal_type == "temporal",
+        None => proto.task_queue.starts_with("temporal-sys-"),
+    };
     WorkerHeartbeat {
         namespace_id,
+        system_worker,
         worker_instance_key: WorkerInstanceKey(proto.worker_instance_key),
         task_queue: TaskQueueName(proto.task_queue),
         worker_identity: WorkerIdentity(proto.worker_identity),
@@ -58,6 +70,7 @@ pub fn worker_heartbeat_to_proto(
         return proto_worker::WorkerHeartbeat::decode(heartbeat.encoded_heartbeat.as_slice());
     }
     Ok(proto_worker::WorkerHeartbeat {
+        environment: None,
         worker_instance_key: heartbeat.worker_instance_key.0.clone(),
         worker_identity: heartbeat.worker_identity.0.clone(),
         task_queue: heartbeat.task_queue.0.clone(),
@@ -122,6 +135,15 @@ mod tests {
                 _ => None,
             };
             let heartbeat = proto_worker::WorkerHeartbeat {
+                environment: Some(proto_worker::EnvironmentInfo {
+                    runtimes: vec![proto_worker::environment_info::Runtime {
+                        r#type: status, version: sdk_version.clone(),
+                    }],
+                    hosting_environments: vec![proto_worker::environment_info::HostingEnvironment {
+                        r#type: status, version: sdk_name.clone(),
+                    }],
+                    platform: None,
+                }),
                 worker_instance_key: worker_instance_key.clone(),
                 worker_identity: worker_identity.clone(),
                 host_info: Some(WorkerHostInfo {
@@ -183,7 +205,7 @@ mod tests {
                 }],
             };
 
-            let decoded = worker_heartbeat_from_proto(namespace_id, heartbeat.clone(), now);
+            let decoded = worker_heartbeat_from_proto(namespace_id, heartbeat.clone(), now, None);
             prop_assert_eq!(worker_heartbeat_to_proto(&decoded).unwrap(), heartbeat);
 
             prop_assert_eq!(decoded.namespace_id, namespace_id);
@@ -209,6 +231,7 @@ mod tests {
         let decoded = worker_heartbeat_from_proto(
             NamespaceId(Uuid::from_u128(1)),
             proto_worker::WorkerHeartbeat {
+                environment: None,
                 worker_instance_key: "worker".to_string(),
                 worker_identity: "identity".to_string(),
                 host_info: None,
@@ -235,6 +258,7 @@ mod tests {
                 drivers: Vec::new(),
             },
             OffsetDateTime::UNIX_EPOCH,
+            None,
         );
 
         assert_eq!(decoded.sdk_name, None);

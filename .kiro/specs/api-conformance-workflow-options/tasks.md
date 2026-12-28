@@ -123,6 +123,41 @@ Implement `UpdateWorkflowExecutionOptions` through an edge handler, runtime subm
       `TestDeploymentVersionSuite` leaves twice consecutively.
     - _Requirements: 1.4-1.9, 2.5, 3.1-3.5; Properties 4 and 5_
 
+- [x] 7. Match v1.32.0's event, answer and post-reset options
+  - [x] 7.1 Name both options in the event and keep the run's route
+    - DONE: `apply_update_execution_options` fills in the option that didn't change;
+      `WorkflowState::set_versioning_override` releases the start's route only for a
+      different override. Covered by properties 60 to 64 of
+      `crates/tokeira-kernel/tests/property_tests.rs` and by
+      `an_options_event_names_both_options_and_replay_keeps_them` and
+      `naming_an_equal_override_keeps_the_route_of_the_start`.
+      `release_0_9_1_reads_an_options_event_that_names_both_options` reads the stored
+      event with the layout of 0.9.1.
+    - _Requirements: 3.1, 3.2, 3.3; Property 1_
+  - [x] 7.2 Record an override in the older fields each time and answer it as sent
+    - DONE: `SetAndRecord` and `SetImpliedPinnedAndRecord`, chosen by
+      `workflow_execution_options_change` for an update, a batch of updates and a reset.
+      `update_workflow_execution_options_response_to_proto` answers with the request's
+      override. Covered by `crates/tokeira-edge/tests/grpc_new_endpoints/workflow_options.rs`.
+    - _Requirements: 1.7, 1.8; Property 5_
+  - [x] 7.3 Apply the priority that a reset brings
+    - DONE: `ResetRequest::post_reset_options`, from the one translation
+      `post_reset_updates` that a reset and a batch of resets share. Covered by
+      `a_reset_applies_the_priority_that_it_brings` and
+      `a_batch_of_resets_applies_the_priority_that_it_brings`.
+    - _Requirements: 1.10_
+  - [x] 7.4 Remove a priority that the mask names without a value
+    - DONE: `resolve_priority_change` clears it while the run has one, and makes no change
+      after that. Covered by `the_event_names_both_options` and
+      `a_reset_applies_the_priority_that_it_brings`.
+    - _Requirements: 1.11; Property 1_
+  - [x] 7.5 Read contradicting override fields in v1.32.0's order
+    - DONE: `versioning_override_from_wire` prefers a `pinned_version` that names a version
+      to the `deployment` beside it. Covered by
+      `fields_that_contradict_each_other_give_the_override_of_v1_32_0` and
+      `a_versioning_override_is_read_as_v1_32_0_validates_it`.
+    - _Requirements: 1.12; Property 2_
+
 ## Task Dependency Graph
 
 ```json
@@ -134,7 +169,8 @@ Implement `UpdateWorkflowExecutionOptions` through an edge handler, runtime subm
     { "id": 3, "tasks": ["4.1", "4.2", "4.3", "4.4"] },
     { "id": 4, "tasks": ["6.1"] },
     { "id": 5, "tasks": ["6.2", "6.3"] },
-    { "id": 6, "tasks": ["6.4", "5"] }
+    { "id": 6, "tasks": ["6.4", "5"] },
+    { "id": 7, "tasks": ["7.1", "7.2", "7.3", "7.4", "7.5"] }
   ]
 }
 ```

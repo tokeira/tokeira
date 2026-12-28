@@ -1,0 +1,5 @@
+kind: fixed
+body: Events that a reset reapplies to the new run now carry the principal of the caller that asked for the reset, as v1.32.0 does.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: 61495e90-098a-4cb3-a6aa-d35d0fddb07a

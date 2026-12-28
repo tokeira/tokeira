@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules decide the entire buffer before starting workflows, so a slow start or a permit wait cannot reorder the selected actions.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: cb9f323f-5d25-4a14-9eab-688feeaf3510

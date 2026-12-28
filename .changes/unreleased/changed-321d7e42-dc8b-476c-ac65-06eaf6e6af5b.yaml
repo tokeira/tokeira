@@ -1,0 +1,5 @@
+kind: changed
+body: During an upgrade, a Nexus result with metadata that isn't UTF-8 waits for the caller's shard, or for the end if 0.9.x started the operation. Its callback shows as blocked.
+time: 2026-12-25T12:38:00+00:00
+custom:
+    Slice: 321d7e42-dc8b-476c-ac65-06eaf6e6af5b

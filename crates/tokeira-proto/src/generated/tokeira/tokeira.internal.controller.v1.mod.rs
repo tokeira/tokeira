@@ -35,6 +35,7 @@ pub mod __buffa {
         reg.register_json_any(super::__RUNTIME_MEMBERSHIP_REQUEST_JSON_ANY);
         reg.register_json_any(super::__RUNTIME_REGISTRATION_JSON_ANY);
         reg.register_json_any(super::__RUNTIME_HEARTBEAT_JSON_ANY);
+        reg.register_json_any(super::__TAKE_OUTCOME_JSON_ANY);
         reg.register_json_any(super::__LANE_PRESSURE_JSON_ANY);
         reg.register_json_any(super::__CONTROLLER_DIRECTIVE_JSON_ANY);
         reg.register_json_any(super::__DRAIN_DIRECTIVE_JSON_ANY);
@@ -58,6 +59,8 @@ pub mod __buffa {
         reg.register_json_any(super::__MARK_DRAINING_RESPONSE_JSON_ANY);
         reg.register_json_any(super::__DESCRIBE_NODE_DRAIN_REQUEST_JSON_ANY);
         reg.register_json_any(super::__DESCRIBE_NODE_DRAIN_RESPONSE_JSON_ANY);
+        reg.register_json_any(super::__DESCRIBE_CONTROLLER_REQUEST_JSON_ANY);
+        reg.register_json_any(super::__DESCRIBE_CONTROLLER_RESPONSE_JSON_ANY);
     }
 }
 #[doc(inline)]
@@ -72,6 +75,10 @@ pub use self::__buffa::view::RuntimeRegistrationOwnedView;
 pub use self::__buffa::view::RuntimeHeartbeatView;
 #[doc(inline)]
 pub use self::__buffa::view::RuntimeHeartbeatOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::TakeOutcomeView;
+#[doc(inline)]
+pub use self::__buffa::view::TakeOutcomeOwnedView;
 #[doc(inline)]
 pub use self::__buffa::view::LanePressureView;
 #[doc(inline)]
@@ -164,6 +171,14 @@ pub use self::__buffa::view::DescribeNodeDrainRequestOwnedView;
 pub use self::__buffa::view::DescribeNodeDrainResponseView;
 #[doc(inline)]
 pub use self::__buffa::view::DescribeNodeDrainResponseOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::DescribeControllerRequestView;
+#[doc(inline)]
+pub use self::__buffa::view::DescribeControllerRequestOwnedView;
+#[doc(inline)]
+pub use self::__buffa::view::DescribeControllerResponseView;
+#[doc(inline)]
+pub use self::__buffa::view::DescribeControllerResponseOwnedView;
 #[doc(inline)]
 pub use self::__buffa::register_types;
 include!("tokeira.internal.controller.v1.controller.__connect.rs");

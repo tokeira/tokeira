@@ -10,19 +10,28 @@ use tokeira_types::{Payload, Payloads};
 
 use super::{
     bulk_write_tests::Fixture,
-    load::{READ_HISTORY_BATCHES_SQL, READ_HISTORY_EVENT_BATCH_SQL},
+    load::{
+        READ_HISTORY_BATCHES_SQL, READ_HISTORY_EVENT_BATCH_SQL, READ_HISTORY_EVENT_SEQUENCE_SQL,
+    },
     *,
 };
 use crate::{
     BacklogEntry, BacklogPayload, DeliveryOrder,
-    bulk_write_tests::{commit, noise, timer, with_events},
-    codec::{PreviousBacklogPayload, encode_backlog_payload_as_previous_release},
+    bulk_write_tests::{commit, commit_base, materialize, noise, timer, with_events},
+    codec::{
+        PreviousBacklogPayload,
+        child_tests::{external_event, reason_event},
+        encode_backlog_payload_as_previous_release,
+    },
     history_event_tests::{
+        history_event_sequence_across_reset, read_events_with_details,
         read_from_a_reset_successors_copied_batches, read_from_batches_of_any_size,
+        runs_behind_a_waiting_cancellation,
     },
     memory::projection_accumulator_tests::{
         activity_fixture, applied, following, fresh_transition,
     },
+    previous_release,
 };
 
 #[tokio::test]
@@ -41,13 +50,87 @@ async fn dsql_history_event_read_from_a_reset_successors_copied_batches() -> Res
     Ok(())
 }
 
+#[tokio::test]
+async fn dsql_history_event_sequence_across_reset() -> Result<()> {
+    if let Some(fixture) = Fixture::connect().await? {
+        history_event_sequence_across_reset(&fixture).await;
+    }
+    Ok(())
+}
+
+/// A history with everything that 0.9.1 has no place for, whole and in parts:
+/// 0.9.1 finds every event of the run and of a reset's copy.
+#[tokio::test]
+async fn dsql_history_event_details_beside_their_events() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    for run_key in Box::pin(read_events_with_details(&fixture)).await {
+        let mut tx = fixture.pool.begin().await?;
+        let rows = sqlx::query_as::<_, run_value_parts::StoredBatchRow>(
+            "SELECT first_event_id, last_event_id, transition_seq,
+                    events_data, events_parts, principals_data, principals_parts
+             FROM history_batch WHERE run_key = $1 ORDER BY first_event_id",
+        )
+        .bind(run_key.0)
+        .fetch_all(&mut *tx)
+        .await?;
+        assert!(
+            rows.iter().any(|(.., parts, _, _)| *parts == Some(3)),
+            "the large batch is in three parts"
+        );
+        let last = rows.last().expect("a history").1;
+        let mut ids = Vec::new();
+        for batch in run_value_parts::join_batches(&mut tx, run_key, rows).await? {
+            let older = previous_release::decode_history_events(run_key, &batch.events_data)?;
+            ids.extend(older.iter().map(|event| event.event_id));
+        }
+        tx.commit().await?;
+        assert!(ids.into_iter().eq(1..=last), "0.9.1 reads every event");
+    }
+    fixture.store.shutdown().await
+}
+
+/// A run that holds back an event of a new kind stops no node of 0.9.1: it finds
+/// the activity of that run, and that of the run behind it in the queue.
+#[tokio::test]
+async fn dsql_runs_behind_a_waiting_cancellation() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let runs = Box::pin(runs_behind_a_waiting_cancellation(&fixture)).await;
+    let mut tx = fixture.pool.begin().await?;
+    for run in runs {
+        let keys: Vec<Uuid> =
+            sqlx::query_scalar("SELECT key FROM activity_dispatch WHERE run_key = $1")
+                .bind(run.run_key.0)
+                .fetch_all(&mut *tx)
+                .await?;
+        // `READ_HOT_STATE`,
+        // `crates/tokeira-storage/src/dsql/run_repository/load.rs @ v0.9.1`.
+        let (first, _, count): (Vec<u8>, Option<i64>, Option<i32>) = sqlx::query_as(
+            "SELECT state_data, history_size_bytes, state_parts FROM workflow_hot WHERE run_key = $1",
+        )
+        .bind(run.run_key.0)
+        .fetch_one(&mut *tx)
+        .await?;
+        let bytes = run_value_parts::join_state(&mut tx, run.run_key, first, count).await?;
+        let older = previous_release::decode_workflow_state(run.run_key, &bytes)?;
+        assert_eq!(older.buffered_events.len(), run.buffered_events.len());
+        let rows = previous_release::derive_activity_dispatch(&older, ShardId(0))?;
+        assert_eq!(rows.into_keys().collect::<Vec<_>>(), keys);
+    }
+    tx.commit().await?;
+    fixture.store.shutdown().await
+}
+
 /// Batches the plan's run holds, and events in each.
 const PLAN_BATCHES: i64 = 5_000;
 const PLAN_EVENTS_PER_BATCH: i64 = 3;
 /// Batches in a page of the plan's paged read.
 const PLAN_PAGE: i64 = 4;
 
-/// On a run of 5,000 batches, the lookup reads the batch that holds an event near
+/// On a run of 5,000 batches, both lookups read the batch that holds an event near
 /// the end, and one near the start, with a backward scan of the primary key that
 /// starts at the event's id: both key columns in its index condition, no sort,
 /// and the limit pushed down to storage, which returns one row. The paged read's
@@ -65,6 +148,8 @@ async fn dsql_history_event_lookup_plan() -> Result<()> {
                 let first = batch * PLAN_EVENTS_PER_BATCH + 1;
                 let events = (first..first + PLAN_EVENTS_PER_BATCH)
                     .map(|event_id| HistoryEvent {
+                        event_group_markers: Vec::new(),
+                        user_metadata: None,
                         event_id,
                         happened_at: OffsetDateTime::UNIX_EPOCH,
                         kind: timer(usize::try_from(event_id).expect("positive")),
@@ -99,47 +184,58 @@ async fn dsql_history_event_lookup_plan() -> Result<()> {
             .expect("the run holds the event");
         assert_eq!(event.event_id, event_id);
 
-        let mut explain = QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ANALYZE ");
-        explain.push(READ_HISTORY_EVENT_BATCH_SQL);
-        let plan = explain
-            .build_query_as::<(String,)>()
-            .bind(run_key.0)
-            .bind(event_id)
-            .fetch_all(&fixture.pool)
-            .await?;
-        let lines = plan.iter().map(|(line,)| line.as_str()).collect::<Vec<_>>();
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Scan Backward using history_batch_pkey")),
-            "a backward scan of the primary key: {lines:#?}"
+        let first = event_id - (event_id - 1) % PLAN_EVENTS_PER_BATCH;
+        assert_eq!(
+            repo.history_event_sequence(run_key, event_id).await?,
+            Some(TransitionSeq(u64::try_from(first)?))
         );
-        assert!(
-            lines.iter().any(|line| line.contains("Index Cond:")
-                && line.contains("run_key =")
-                && line.contains("first_event_id <=")),
-            "both key columns in the index condition: {lines:#?}"
-        );
-        assert!(
-            !lines.iter().any(|line| line.contains("Sort")),
-            "no sort: {lines:#?}"
-        );
-        assert!(
-            lines.iter().any(|line| line.trim() == "Limit: 1"),
-            "the limit pushed down to storage: {lines:#?}"
-        );
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("Storage Scan") && line.contains("actual rows=1 ")),
-            "storage returns one row: {lines:#?}"
-        );
-        report.push_str(&format!(
-            "Event {event_id} of a run of {PLAN_BATCHES} batches:\n"
-        ));
-        for line in lines {
-            report.push_str(line);
-            report.push('\n');
+
+        for (lookup, sql) in [
+            ("batch", READ_HISTORY_EVENT_BATCH_SQL),
+            ("sequence", READ_HISTORY_EVENT_SEQUENCE_SQL),
+        ] {
+            let mut explain = QueryBuilder::<sqlx::Postgres>::new("EXPLAIN ANALYZE ");
+            explain.push(sql);
+            let plan = explain
+                .build_query_as::<(String,)>()
+                .bind(run_key.0)
+                .bind(event_id)
+                .fetch_all(&fixture.pool)
+                .await?;
+            let lines = plan.iter().map(|(line,)| line.as_str()).collect::<Vec<_>>();
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Scan Backward using history_batch_pkey")),
+                "a backward scan of the primary key: {lines:#?}"
+            );
+            assert!(
+                lines.iter().any(|line| line.contains("Index Cond:")
+                    && line.contains("run_key =")
+                    && line.contains("first_event_id <=")),
+                "both key columns in the index condition: {lines:#?}"
+            );
+            assert!(
+                !lines.iter().any(|line| line.contains("Sort")),
+                "no sort: {lines:#?}"
+            );
+            assert!(
+                lines.iter().any(|line| line.trim() == "Limit: 1"),
+                "the limit pushed down to storage: {lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Storage Scan") && line.contains("actual rows=1 ")),
+                "storage returns one row: {lines:#?}"
+            );
+            report.push_str(&format!(
+                "Event {event_id} {lookup} of a run of {PLAN_BATCHES} batches:\n"
+            ));
+            for line in lines {
+                report.push_str(line);
+                report.push('\n');
+            }
         }
     }
     // A page from the run's first batch. The table holds this run alone, so a
@@ -235,6 +331,7 @@ async fn dsql_previous_release_dispatch_rows_and_backlog_entries() -> Result<()>
         following(&state),
         first,
         vec![HistoryEventKind::ActivityTaskScheduled {
+            use_workflow_build_id: false,
             workflow_task_completed_event_id: first - 1,
             activity_id: activity.activity_id.clone(),
             activity_type: activity.activity_type.clone(),
@@ -356,4 +453,53 @@ async fn dsql_previous_release_dispatch_rows_and_backlog_entries() -> Result<()>
         input
     );
     Ok(())
+}
+
+// Reset may repack the prefix, but every external initiation keeps its tag and fields.
+#[tokio::test]
+async fn dsql_history_event_external_tags_survive_reset() -> Result<()> {
+    let Some(fixture) = Fixture::connect().await? else {
+        return Ok(());
+    };
+    let repo = fixture.store.run_repository();
+    let kinds = vec![
+        external_event(true, true).kind,
+        external_event(false, true).kind,
+        reason_event(false).kind,
+        reason_event(true).kind,
+    ];
+    let (base, fork) = commit_base(&fixture, vec![kinds.clone()]).await;
+    let run = RunId::new();
+    materialize(&fixture, &base, fork, run, Some(base.run_key)).await?;
+    let copy = RunKey::derive(base.namespace_id, &base.workflow_id, run);
+    let prefix = repo
+        .read_history(base.run_key, 0, usize::try_from(fork - 1)?)
+        .await?;
+    assert_eq!(prefix.len() as i64, fork - 1);
+    assert_eq!(
+        repo.read_history(copy, 0, usize::try_from(fork)?).await?,
+        prefix
+    );
+    for key in [base.run_key, copy] {
+        // The first task ends at event four. Inspect the kind that 0.9.1 finds, a
+        // plain signal and three plain cancel requests, as well as the point read,
+        // so a coordinated encoder/decoder change fails.
+        for (offset, (kind, tag)) in kinds.iter().zip([0x1f, 0x22, 0x22, 0x22]).enumerate() {
+            let id = 5 + offset as i64;
+            let event = repo
+                .read_history_event(key, id)
+                .await?
+                .expect("copied initiation");
+            assert_eq!(event.event_id, id);
+            assert_eq!(&event.kind, kind);
+            let bytes: Vec<u8> = sqlx::query_scalar(
+                "SELECT events_data FROM history_batch WHERE run_key=$1 AND first_event_id <= $2 AND last_event_id >= $2",
+            ).bind(key.0).bind(id).fetch_one(&fixture.pool).await?;
+            let older = previous_release::decode_history_events(key, &bytes)?;
+            let older = older.into_iter().find(|event| event.event_id == id);
+            let stored = postcard::to_allocvec(&older.expect("the event for 0.9.1").kind)?;
+            assert_eq!(stored[0], tag);
+        }
+    }
+    fixture.store.shutdown().await
 }

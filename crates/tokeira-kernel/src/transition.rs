@@ -34,7 +34,12 @@ pub struct Transition {
     /// complete replacement.
     pub next_state: WorkflowState,
     /// History events appended by this transition.
-    pub history_events: SmallVec<[HistoryEvent; 8]>,
+    ///
+    /// Only one is kept inline. An event is about 1.5 KiB, and a transition is
+    /// moved by value from the kernel down to the store. Without optimisation
+    /// each move is one more copy on the stack, and a few inline events are
+    /// enough to overflow a thread's default 2 MiB.
+    pub history_events: SmallVec<[HistoryEvent; 1]>,
     /// Server-computed attribution aligned one-for-one with `history_events`.
     ///
     /// This sidecar keeps the positional postcard encoding of `HistoryEvent`
@@ -50,7 +55,7 @@ pub struct Transition {
     /// Side-effect dispatch operations (task enqueue, child
     /// start, external signal, etc.).
     pub dispatch_ops: SmallVec<[DispatchOp; 4]>,
-    /// How many of `history_events`, at its end, Temporal v1.31.0 numbers only
+    /// How many of `history_events`, at its end, Temporal v1.32.0 numbers only
     /// when it finishes the write, after its growth checks. The history count
     /// check leaves them out (`run-growth-limits` criterion 2.2).
     pub events_numbered_at_close: u32,
@@ -58,6 +63,27 @@ pub struct Transition {
     /// leaves them empty and the runtime sets them before it commits; a commit
     /// without them isn't checked (`run-growth-limits`).
     pub growth_limits: Option<RunGrowthLimits>,
+    /// For a new run, the workflow's current run as its caller saw it. The
+    /// kernel leaves it empty and the runtime sets it before it commits. `None`
+    /// is a start whose caller looked at no run, or one whose current run another
+    /// guard compares in the same commit: a child's start, or a replacement that
+    /// commits together with the end of the run it replaces.
+    pub current_run_seen: Option<CurrentRunSeen>,
+}
+
+/// The current run that a start's caller saw when it decided that a new run may
+/// start.
+///
+/// The request ID and the ID policies were applied to this run alone. A store
+/// refuses the start when the workflow's current run is another by then, even a
+/// closed one, so that the caller applies them to that run too
+/// (`common/persistence/sql/execution.go:108-165 @ v1.32.0`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurrentRunSeen {
+    /// The workflow had no run.
+    Absent,
+    /// The run that was current, closed or about to be replaced.
+    Run(RunKey),
 }
 
 impl Transition {
@@ -126,13 +152,13 @@ pub enum DispatchOp {
         /// sticky) dispatch `queue`. A speculative task dispatched sticky-first
         /// falls back to this queue immediately when no sticky poller is
         /// available, rather than waiting out the schedule-to-start timeout
-        /// (`StickyWorkerUnavailable` swap, updateworkflow/api.go:226-233 @
-        /// v1.31.0; spec speculative-wft R1). Equal to `queue.task_queue` for a
+        /// (`StickyWorkerUnavailable` swap, updateworkflow/api.go:237-244 @
+        /// v1.32.0; spec speculative-wft R1). Equal to `queue.task_queue` for a
         /// normal dispatch.
         normal_task_queue: Option<tokeira_types::TaskQueueName>,
         /// A SPECULATIVE task bypasses the durable backlog and publishes
         /// straight to the broker (direct add-to-matching, no transfer task —
-        /// updateworkflow/api.go:218-252 @ v1.31.0; spec speculative-wft R1).
+        /// updateworkflow/api.go:229-263 @ v1.32.0; spec speculative-wft R1).
         /// Delivery loss recovers via the in-memory schedule-to-start timer,
         /// never via a backlog row.
         speculative: bool,
@@ -144,7 +170,7 @@ pub enum DispatchOp {
     /// (discarded without a trace). The kernel is metric-free, so it emits the
     /// outcome as a post-commit op the runtime counts
     /// (`SpeculativeWorkflowTaskCommits`/`Rollbacks`,
-    /// workflow_task_state_machine.go:676-746 @ v1.31.0; spec speculative-wft
+    /// workflow_task_state_machine.go:687-757 @ v1.32.0; spec speculative-wft
     /// M.1). `namespace_id` lets the runtime label the counter; carries no
     /// authoritative state.
     RecordSpeculativeOutcome {
@@ -156,7 +182,7 @@ pub enum DispatchOp {
     /// start-to-close timeout (also counts `start_to_close_timeout`) from the
     /// schedule-to-start timeout; both count a timer-task request tagged
     /// `TimerActiveTaskSpeculativeWorkflowTaskTimeout`
-    /// (timer_queue_active_task_executor.go:401-456 @ v1.31.0; spec
+    /// (timer_queue_active_task_executor.go:406-461 @ v1.32.0; spec
     /// speculative-wft M.1).
     RecordSpeculativeTimeout {
         namespace_id: NamespaceId,
@@ -178,7 +204,7 @@ pub enum DispatchOp {
         /// the workflow task target's live revision. A strict `>` comparison is
         /// what separates backlog caught up to a newer deployment from a
         /// same-revision independent activity that must not drag the workflow
-        /// into a transition (`recordactivitytaskstarted/api.go:188 @ v1.31.0`).
+        /// into a transition (`recordactivitytaskstarted/api.go:231-234 @ v1.32.0`).
         dispatch_revision: i64,
         /// Activity stamp captured when this task was enqueued.
         ///
@@ -187,14 +213,14 @@ pub enum DispatchOp {
         /// that supersedes an outstanding dispatch — pause, unpause, reset,
         /// options update — bumps the stamp, so a stale offer (e.g. an earlier
         /// retry publish or an old-queue offer after a task-queue move) is
-        /// fenced out (`recordactivitytaskstarted/api.go` stamp check @ v1.31.0).
+        /// fenced out (`recordactivitytaskstarted/api.go` stamp check @ v1.32.0).
         stamp: u64,
         /// Wall-clock time at which this task becomes eligible for delivery.
         ///
         /// The runtime publisher holds the broker offer until this time, so
         /// unpause/reset with a jitter window land in `[now, now+jitter)` like
-        /// v1.31.0's `RegenerateActivityRetryTask(now + rand.Int63n(jitter))`
-        /// (activity.go:368-370 @ v1.31.0). Immediate dispatch uses a past
+        /// v1.32.0's `RegenerateActivityRetryTask(now + rand.Int63n(jitter))`
+        /// (activity.go:367-369 @ v1.32.0). Immediate dispatch uses a past
         /// instant. The durable dispatch row is written immediately regardless,
         /// so recovery is unaffected.
         dispatch_at: OffsetDateTime,
@@ -222,8 +248,8 @@ pub enum DispatchOp {
         // Child start configuration threaded from the StartChildWorkflow
         // command onto the child's own StartRequest, so the child run carries
         // the parent-specified header/memo/search-attributes/timeouts/retry/cron
-        // (v1.31.0's `startWorkflow` copies these from the initiated
-        // attributes, transfer_queue_active_task_executor.go:1606-1685).
+        // (v1.32.0's `startWorkflow` copies these from the initiated
+        // attributes, transfer_queue_active_task_executor.go:1674-1760).
         header: Option<Headers>,
         memo: Memo,
         search_attributes: SearchAttributes,
@@ -264,7 +290,7 @@ pub enum DispatchOp {
         /// The command's header, delivered onto the target's
         /// `WorkflowExecutionSignaled` event (the initiated event's Header is
         /// forwarded into the target signal request,
-        /// transfer_queue_active_task_executor.go:1592 @ v1.31.0).
+        /// transfer_queue_active_task_executor.go:1661 @ v1.32.0).
         header: Option<tokeira_types::Headers>,
     },
     /// Request cancellation of an external workflow.
@@ -310,9 +336,9 @@ pub enum DispatchOp {
     /// owns the actual delivery attempt after storage accepts the transition.
     ///
     /// `outcome` is the terminal result/failure the callback must convey, derived
-    /// from the run's completion event at close time — mirroring v1.31.0's
+    /// from the run's completion event at close time — mirroring v1.32.0's
     /// `GetNexusCompletion`, which reads the workflow completion event to build the
-    /// Nexus completion (`service/history/workflow/mutable_state_impl.go @ v1.31.0`).
+    /// Nexus completion (`service/history/workflow/mutable_state_impl.go @ v1.32.0`).
     /// Carrying it on the op keeps the runtime from having to re-read terminal
     /// history; the kernel only forwards payloads it already holds, so failure
     /// *synthesis* (terminated/timed-out/canceled → a Nexus failure body) stays in
@@ -325,14 +351,14 @@ pub enum DispatchOp {
 }
 
 /// The terminal outcome a completion callback conveys, derived from the run's
-/// completion event (`GetNexusCompletion @ v1.31.0`). The kernel forwards only the
+/// completion event (`GetNexusCompletion @ v1.32.0`). The kernel forwards only the
 /// payloads it already has; the runtime maps each variant to the Nexus completion
 /// wire shape (`succeeded`/`failed`/`canceled` + body), synthesizing the failure
 /// for the terminated/timed-out/canceled/continued-as-new cases (a proto operation
 /// that must not live in the pure kernel).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CallbackCompletionOutcome {
-    /// Workflow completed: the single result payload (v1.31.0 takes the first of the
+    /// Workflow completed: the single result payload (v1.32.0 takes the first of the
     /// result `Payloads`, or nil), → Nexus `succeeded`.
     Success { result: Option<Payload> },
     /// Workflow failed: the already-encoded application failure payload, → `failed`.
@@ -346,7 +372,7 @@ pub enum CallbackCompletionOutcome {
     /// Workflow timed out, → `failed` (runtime synthesizes `TimeoutFailureInfo`
     /// "operation exceeded internal timeout").
     TimedOut,
-    /// Workflow continued-as-new. v1.31.0 has no completion mapping for this
+    /// Workflow continued-as-new. v1.32.0 has no completion mapping for this
     /// (`GetNexusCompletion` returns an internal error); tokeira deliberately maps it
     /// to a `failed` completion so the caller is resolved rather than left to time
     /// out — a documented deviation.

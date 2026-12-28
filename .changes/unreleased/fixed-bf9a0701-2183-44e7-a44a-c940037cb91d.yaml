@@ -1,0 +1,5 @@
+kind: fixed
+body: Namespace descriptions report workflow pause as available only when the server accepts pause calls, so clients no longer offer a pause that is always refused.
+time: 2026-12-21T23:45:00+00:00
+custom:
+    Slice: bf9a0701-2183-44e7-a44a-c940037cb91d

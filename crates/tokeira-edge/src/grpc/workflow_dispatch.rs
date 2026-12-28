@@ -17,8 +17,10 @@ use http::HeaderMap;
 use prost::Message as _;
 use tokeira_proto::{
     internal::runtime::{
-        OfferWorkflowTaskRequest, OfferWorkflowTaskResponse, StartWorkflowTaskRequest,
-        StartWorkflowTaskResponse,
+        FindPolledBuildsRequest, FindPolledBuildsResponse, FollowRoutingRequest,
+        FollowRoutingResponse, OfferWorkflowTaskRequest, OfferWorkflowTaskResponse,
+        ReadVersionQueuesRequest, ReadVersionQueuesResponse, ReleaseStickyQueueRequest,
+        ReleaseStickyQueueResponse, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
         workflow_task_dispatch_client::WorkflowTaskDispatchClient,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     },
@@ -28,23 +30,24 @@ use tokeira_proto::{
     },
 };
 use tokeira_runtime::{
-    StartedWorkflowTask, TokeiraRuntime, WorkflowOfferRejected, WorkflowTaskStarter,
+    StartedWorkflowTask, TokeiraRuntime, WorkflowOfferMoved, WorkflowOfferRejected,
+    WorkflowTaskStarter,
 };
 use tokeira_storage::{DispatchableWorkflowTask, RunRepository};
 use tokeira_types::{
     BuildId, DeploymentId, LogicalTaskSeq, QueueKey, RunKey, ShardId, TaskKind, TaskQueueName,
     WorkerIdentity, WorkerTaskClass,
 };
-use tonic::{Code, Request, Response, Status};
+use tonic::{Code, Request, Response, Status, metadata::MetadataValue};
 
 use crate::{
-    Action, EdgeInterceptors, ProtocolMessageDto, RoutingCache, WorkflowQueryDto, WorkflowService,
+    Action, EdgeInterceptors, ProtocolMessageDto, RoutingCache, WorkflowQueryDto,
     grpc::metadata::metadata_to_header_map, interceptors::normalize_worker_poll_target,
     workflow_service::resolved_namespace_id,
 };
 
 const MAX_START_REQUEST_BYTES: usize = 64 * 1024;
-// common/rpc/grpc.go @ v1.31.0 uses 128 MiB for internode receives.
+// common/rpc/grpc.go @ v1.32.0 uses 128 MiB for internode receives.
 const MAX_START_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 // Start metadata contains bounded identifiers and scalar coordinates, never
 // history or payloads. Reserve ample room beyond the 64 KiB admitted request.
@@ -57,6 +60,30 @@ const START_METADATA_RESERVE: usize = 4 * 1024 * 1024;
 pub(crate) struct WorkflowTaskDecorations {
     pub(crate) queries: HashMap<String, WorkflowQueryDto>,
     pub(crate) messages: Vec<ProtocolMessageDto>,
+}
+
+/// The run's waiting queries that a workflow task carries, by ID: those that ask for
+/// no event after `barrier`, the last one that the task's worker sees.
+///
+/// The worker gets copies. The queries stay with the runtime until the task ends, so
+/// a lost task or a lost reply takes none of them along.
+pub(crate) fn queries_for_task(
+    queries: Vec<tokeira_runtime::BufferedQueryTransport>,
+    barrier: i64,
+) -> HashMap<String, WorkflowQueryDto> {
+    queries
+        .into_iter()
+        .filter(|query| query.required_barrier <= barrier)
+        .map(|query| {
+            (
+                query.query_id,
+                WorkflowQueryDto {
+                    query_type: query.query_type,
+                    query_args: query.query_args,
+                },
+            )
+        })
+        .collect()
 }
 
 impl WorkflowTaskDecorations {
@@ -138,23 +165,17 @@ impl WorkflowTaskDecorations {
     }
 }
 
-fn update_message(
-    update: &tokeira_runtime::PendingUpdateTransport,
+/// The protocol message that delivers an update's request to the worker,
+/// sequenced at `event_id`. v1.32.0 keeps the request it admitted whole and
+/// sends that request as the message body (`Update.Admit` and `Update.Send`,
+/// `service/history/workflow/update/update.go:320-352, 563-591 @ v1.32.0`).
+/// The body is the rendering the accepted event's `accepted_request` uses, so
+/// the worker receives the request an SDK later rebuilds from history.
+pub(crate) fn update_message(
+    update: &tokeira_runtime::AdmittedUpdateRequest,
     event_id: i64,
 ) -> ProtocolMessageDto {
-    let request = tokeira_proto::public::temporal::api::update::v1::Request {
-        meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
-            update_id: update.update_id.clone(),
-            identity: update.identity.clone(),
-        }),
-        input: Some(tokeira_proto::public::temporal::api::update::v1::Input {
-            header: None,
-            name: update.update_name.clone(),
-            args: Some(tokeira_proto::conversions::common::payloads_from_domain(
-                &update.input,
-            )),
-        }),
-    };
+    let request = crate::translate::history_serializer::update_request_to_proto(update);
     ProtocolMessageDto {
         id: format!("{}/request", update.update_id),
         protocol_instance_id: update.update_id.clone(),
@@ -282,10 +303,27 @@ async fn receive_start_response(
         Ok(response) => Ok(response.into_inner()),
         Err(status)
             if status.code() == Code::NotFound
-                && status
-                    .metadata()
-                    .contains_key("x-tokeira-stale-workflow-offer") =>
+                && status.metadata().contains_key(STALE_OFFER_HEADER) =>
         {
+            // The poller's queue home keeps the obsolete-build refusal so its
+            // discovery stops admitting the task there again.
+            if status
+                .metadata()
+                .get(STALE_OFFER_HEADER)
+                .is_some_and(|value| value == OBSOLETE_BUILD_OFFER)
+            {
+                return Err(tokeira_runtime::KernelRejected(
+                    tokeira_kernel::Reject::ObsoleteDispatchBuildId,
+                )
+                .into());
+            }
+            if status
+                .metadata()
+                .get(STALE_OFFER_HEADER)
+                .is_some_and(|value| value == MOVED_OFFER)
+            {
+                return Err(WorkflowOfferMoved.into());
+            }
             Err(WorkflowOfferRejected.into())
         }
         Err(status)
@@ -305,12 +343,59 @@ async fn receive_start_response(
     }
 }
 
+fn forwarded_start_error(error: anyhow::Error) -> Status {
+    if error.is::<WorkflowOfferRejected>() {
+        return stale_offer_status();
+    }
+    if error.is::<WorkflowOfferMoved>() {
+        return refused_offer_status(MOVED_OFFER);
+    }
+    if let Some(rejected) = error.downcast_ref::<tokeira_runtime::KernelRejected>() {
+        match rejected.0 {
+            tokeira_kernel::Reject::MissingRun
+            | tokeira_kernel::Reject::RunClosed(_)
+            | tokeira_kernel::Reject::NoPendingWorkflowTask
+            | tokeira_kernel::Reject::WorkflowPaused
+            | tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
+            | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. } => {
+                return stale_offer_status();
+            }
+            // The forwarding matcher drops it like any superseded offer
+            // (service/matching/matching_engine.go:809-819 @ v1.32.0).
+            tokeira_kernel::Reject::ObsoleteDispatchBuildId => {
+                return refused_offer_status(OBSOLETE_BUILD_OFFER);
+            }
+            // service/history/workflow/mutable_state_impl.go:9756-9759 @ v1.32.0
+            tokeira_kernel::Reject::DeploymentAlreadyEffective => {
+                return Status::internal(rejected.0.to_string());
+            }
+            _ => {}
+        }
+    }
+    Status::unavailable(error.to_string())
+}
+
+/// Marks a forwarded start the owner refused for good. Any value means a
+/// stale offer, so a receiver that knows only presence still drops the task.
+const STALE_OFFER_HEADER: &str = "x-tokeira-stale-workflow-offer";
+
+/// The header's value for a start refused because the queue's build is not
+/// the run's build.
+const OBSOLETE_BUILD_OFFER: &str = "obsolete-build";
+
+/// The header's value for a start refused because the task belongs to another
+/// version by now. The queue's home offers it there.
+const MOVED_OFFER: &str = "moved";
+
 fn stale_offer_status() -> Status {
+    refused_offer_status("1")
+}
+
+fn refused_offer_status(reason: &'static str) -> Status {
     let mut status = Status::not_found("workflow offer is no longer startable");
-    status.metadata_mut().insert(
-        "x-tokeira-stale-workflow-offer",
-        "1".parse().expect("static metadata"),
-    );
+    status
+        .metadata_mut()
+        .insert(STALE_OFFER_HEADER, MetadataValue::from_static(reason));
     status
 }
 
@@ -319,7 +404,6 @@ fn stale_offer_status() -> Status {
 pub struct WorkflowTaskDispatchGrpc<R> {
     runtime: Arc<TokeiraRuntime<R>>,
     interceptors: Arc<EdgeInterceptors>,
-    workflow_service: WorkflowService,
     attachment_limit: usize,
     peer: Option<Arc<super::workflow_offer::PeerOfferEndpoint>>,
 }
@@ -335,25 +419,17 @@ impl<R> Clone for WorkflowTaskDispatchGrpc<R> {
         Self {
             runtime: self.runtime.clone(),
             interceptors: self.interceptors.clone(),
-            workflow_service: self.workflow_service.clone(),
             attachment_limit: self.attachment_limit,
             peer: self.peer.clone(),
         }
     }
 }
 impl<R: RunRepository + 'static> WorkflowTaskDispatchGrpc<R> {
-    /// Construct around the public edge's runtime, interceptors and service.
-    /// `workflow_service` must share its pending-query store with the public
-    /// completion handler, which receives the execution owner's task tokens.
-    pub fn new(
-        runtime: Arc<TokeiraRuntime<R>>,
-        interceptors: Arc<EdgeInterceptors>,
-        workflow_service: WorkflowService,
-    ) -> Self {
+    /// Construct around the public edge's runtime and interceptors.
+    pub fn new(runtime: Arc<TokeiraRuntime<R>>, interceptors: Arc<EdgeInterceptors>) -> Self {
         Self {
             runtime,
             interceptors,
-            workflow_service,
             attachment_limit: MAX_START_RESPONSE_BYTES - START_METADATA_RESERVE,
             peer: None,
         }
@@ -406,17 +482,61 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         )))
     }
 
+    async fn find_polled_builds(
+        &self,
+        request: Request<FindPolledBuildsRequest>,
+    ) -> std::result::Result<Response<FindPolledBuildsResponse>, Status> {
+        if self.peer.is_none() {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        super::version_pollers::answer(&self.runtime, request.into_inner()).map(Response::new)
+    }
+
+    async fn read_version_queues(
+        &self,
+        request: Request<ReadVersionQueuesRequest>,
+    ) -> std::result::Result<Response<ReadVersionQueuesResponse>, Status> {
+        if self.peer.is_none() {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        super::version_stats::answer(&self.runtime, request.into_inner())
+            .await
+            .map(Response::new)
+    }
+
+    async fn release_sticky_queue(
+        &self,
+        request: Request<ReleaseStickyQueueRequest>,
+    ) -> std::result::Result<Response<ReleaseStickyQueueResponse>, Status> {
+        if self.peer.is_none() {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        super::sticky_release::accept(&self.runtime.broker(), request.into_inner()).await?;
+        Ok(Response::new(ReleaseStickyQueueResponse {}))
+    }
+
+    async fn follow_routing(
+        &self,
+        request: Request<FollowRoutingRequest>,
+    ) -> std::result::Result<Response<FollowRoutingResponse>, Status> {
+        if self.peer.is_none() {
+            return Err(Status::unimplemented("unknown method"));
+        }
+        super::routing_notice::accept(&self.runtime, request.into_inner()).await?;
+        Ok(Response::new(FollowRoutingResponse {}))
+    }
+
     async fn start_workflow_task(
         &self,
         request: Request<StartWorkflowTaskRequest>,
     ) -> std::result::Result<Response<StartWorkflowTaskResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
-        let request = request.into_inner();
+        let body = request.get_ref();
         let context = self
             .interceptors
             .begin_worker_preflight(
                 &headers,
-                Some(&request.namespace),
+                Some(&body.namespace),
                 Action::PollWorkflowTaskQueue,
                 false,
             )
@@ -426,16 +546,18 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
                 &context,
                 Action::PollWorkflowTaskQueue,
                 normalize_worker_poll_target(
-                    &request.task_queue,
-                    request.normal_task_queue.as_deref(),
-                    request.sticky,
-                    request.scoped_versioned,
-                    request.deployment.as_deref(),
-                    request.build_id.as_deref(),
+                    &body.task_queue,
+                    body.normal_task_queue.as_deref(),
+                    body.sticky,
+                    body.scoped_versioned,
+                    body.deployment.as_deref(),
+                    body.build_id.as_deref(),
                     WorkerTaskClass::Workflow,
                 ),
             )
             .await?;
+        let stamp = super::peer_transport::poll_stamp(request.metadata())?;
+        let request = request.into_inner();
         let namespace_id = resolved_namespace_id(&context, &request.namespace)?;
         let run_key = RunKey(
             uuid::Uuid::from_slice(&request.run_key)
@@ -485,10 +607,7 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
         // Freeze transport payloads before the commit. New admissions cannot
         // enlarge this response; they remain unsent for a later task. Queries
         // retain their sender and payload until a worker actually answers.
-        let updates = self
-            .runtime
-            .update_registry()
-            .snapshot_pending_updates(run_key);
+        let updates = prepared.updates();
         let queries = self.runtime.buffered_queries().snapshot(run_key);
         // The only variable metadata comes from immutable run coordinates and
         // this request. Six bytes per source byte bounds JSON escaping, with
@@ -506,18 +625,7 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
             ));
         }
         let mut decorations = WorkflowTaskDecorations {
-            queries: queries
-                .iter()
-                .map(|query| {
-                    (
-                        query.query_id.clone(),
-                        WorkflowQueryDto {
-                            query_type: query.query_type.clone(),
-                            query_args: query.query_args.clone(),
-                        },
-                    )
-                })
-                .collect(),
+            queries: queries_for_task(queries.clone(), i64::MAX),
             messages: updates
                 .iter()
                 .map(|update| update_message(update, i64::MAX))
@@ -553,51 +661,31 @@ impl<R: RunRepository + 'static> WorkflowTaskDispatch for WorkflowTaskDispatchGr
             priority: None,
             order: None,
         };
-        let started = self
-            .runtime
-            .start_prepared_workflow_task(prepared, task, worker)
-            .await
-            .map_err(|error| {
-                if error.is::<WorkflowOfferRejected>() {
-                    return stale_offer_status();
-                }
-                if let Some(rejected) = error.downcast_ref::<tokeira_runtime::KernelRejected>() {
-                    match rejected.0 {
-                        tokeira_kernel::Reject::MissingRun
-                        | tokeira_kernel::Reject::RunClosed(_)
-                        | tokeira_kernel::Reject::NoPendingWorkflowTask
-                        | tokeira_kernel::Reject::WorkflowPaused
-                        | tokeira_kernel::Reject::WorkflowTaskSeqMismatch { .. }
-                        | tokeira_kernel::Reject::WorkflowTaskAlreadyStarted { .. } => {
-                            return stale_offer_status();
-                        }
-                        _ => {}
-                    }
-                }
-                Status::unavailable(error.to_string())
-            })?;
-        let task_token = crate::task_token::encode(started.token.clone(), namespace_id)
-            .map_err(|_| Status::internal("failed to encode workflow token"))?;
+        let started = tokeira_runtime::scope_worker_stamp(
+            stamp,
+            self.runtime
+                .start_prepared_workflow_task(prepared, task, worker),
+        )
+        .await
+        .map_err(forwarded_start_error)?;
         // Match the immutable poll-history boundary, including a transient or
         // speculative suffix. Later events must not release queries early.
         let barrier = started
             .last_event_id_at_start
             .max(started.token.started_event_id);
-        let delivered = self.runtime.update_registry().mark_prepared_updates_sent(
-            run_key,
-            &updates,
-            started.token.attempt > 1,
-        );
-        decorations
-            .messages
-            .retain(|message| delivered.contains(&message.protocol_instance_id));
+        let delivered = self
+            .runtime
+            .update_registry()
+            .take_task_updates(&started.token);
+        decorations.messages.retain(|message| {
+            delivered
+                .iter()
+                .any(|update| update.update_id == message.protocol_instance_id)
+        });
         for message in &mut decorations.messages {
             message.sequencing_event_id = Some(started.token.started_event_id - 1);
         }
-        decorations.queries = self
-            .workflow_service
-            .bind_prepared_queries(run_key, barrier, &task_token, queries)
-            .await;
+        decorations.queries = queries_for_task(queries, barrier);
         let response = StartWorkflowTaskResponse {
             started_task_json: serde_json::to_vec(&started)
                 .map_err(|_| Status::internal("failed to encode workflow start"))?,
@@ -620,7 +708,7 @@ mod tests {
     use super::*;
     use crate::{
         EdgeContext, EdgeError, EdgeResult, InMemoryNamespaceCache, NamespaceCache,
-        ResolvedNamespace, interceptors::Authenticator,
+        ResolvedNamespace, WorkflowService, interceptors::Authenticator,
     };
     use std::{
         collections::BTreeMap,
@@ -648,7 +736,20 @@ mod tests {
     use tokio_stream::wrappers::ReceiverStream;
     use tokio_util::sync::CancellationToken;
 
-    pub(super) struct WorkerAuth(pub(super) AtomicUsize);
+    #[derive(Default)]
+    pub(super) struct WorkerAuth {
+        authenticated: AtomicUsize,
+        replies: Mutex<Vec<Action>>,
+    }
+
+    impl WorkerAuth {
+        fn assert_reply(&self, expected: Action) {
+            assert_eq!(
+                std::mem::take(&mut *self.replies.lock().unwrap()),
+                [expected]
+            );
+        }
+    }
     #[async_trait]
     impl Authenticator for WorkerAuth {
         async fn authenticate(&self, headers: &HeaderMap) -> EdgeResult<Option<Claims>> {
@@ -659,7 +760,7 @@ mod tests {
             {
                 return Err(EdgeError::Unauthorized("worker credential required".into()));
             }
-            self.0.fetch_add(1, Ordering::SeqCst);
+            self.authenticated.fetch_add(1, Ordering::SeqCst);
             Ok(None)
         }
         async fn authorize(
@@ -675,8 +776,183 @@ mod tests {
                     | Action::RespondWorkflowTaskFailed
             ));
             assert_eq!(namespace, Some("default"));
+            if action != Action::PollWorkflowTaskQueue {
+                self.replies.lock().unwrap().push(action);
+            }
             Ok(None)
         }
+    }
+
+    #[test]
+    fn equal_transition_target_is_internal_on_both_start_paths() {
+        let rejection =
+            || tokeira_runtime::KernelRejected(tokeira_kernel::Reject::DeploymentAlreadyEffective);
+        let forwarded = forwarded_start_error(anyhow::Error::new(rejection()));
+        assert_eq!(forwarded.code(), tonic::Code::Internal);
+        let local = Status::from(EdgeError::from(anyhow!(rejection().to_string())));
+        assert_eq!(local.code(), tonic::Code::Internal);
+    }
+
+    // Matching drops a task on an obsolete build instead of retrying it, and
+    // the poller's queue home must learn why
+    // (service/matching/matching_engine.go:809-819 @ v1.32.0).
+    #[tokio::test]
+    async fn forwarded_obsolete_build_refusal_is_dropped_not_retried() {
+        let status = forwarded_start_error(anyhow::Error::new(tokeira_runtime::KernelRejected(
+            tokeira_kernel::Reject::ObsoleteDispatchBuildId,
+        )));
+        assert_eq!(status.code(), Code::NotFound);
+        let received = receive_start_response(std::future::ready(Err(status)))
+            .await
+            .unwrap_err();
+        assert!(!received.is::<tokeira_runtime::RetryableWorkflowTaskStart>());
+        assert_eq!(
+            received
+                .downcast_ref::<tokeira_runtime::KernelRejected>()
+                .map(|rejected| &rejected.0),
+            Some(&tokeira_kernel::Reject::ObsoleteDispatchBuildId)
+        );
+        let superseded = forwarded_start_error(anyhow::Error::new(
+            tokeira_runtime::KernelRejected(tokeira_kernel::Reject::NoPendingWorkflowTask),
+        ));
+        let received = receive_start_response(std::future::ready(Err(superseded)))
+            .await
+            .unwrap_err();
+        assert!(received.is::<WorkflowOfferRejected>());
+        let moved = forwarded_start_error(WorkflowOfferMoved.into());
+        // A home of 0.9.1 asks only whether a header of this name is there. It must
+        // take the task for gone and not send the start again.
+        assert_eq!(moved.code(), Code::NotFound);
+        let known = moved.metadata().get("x-tokeira-stale-workflow-offer");
+        assert!(known.is_some());
+        let received = receive_start_response(std::future::ready(Err(moved)))
+            .await
+            .unwrap_err();
+        assert!(received.is::<WorkflowOfferMoved>());
+    }
+
+    // The owner has let the shard go since the poll chose it. The poll has to
+    // try again at the next owner instead of losing the task.
+    #[tokio::test]
+    async fn a_start_that_meets_a_moved_shard_is_retried() {
+        let status = forwarded_start_error(anyhow::Error::new(tokeira_runtime::NotShardOwner {
+            bundle_id: tokeira_types::ShardId(4),
+            current_epoch: tokeira_types::ShardEpoch(9),
+            current_owner_node_id: None,
+        }));
+        assert_eq!(status.code(), Code::Unavailable);
+        let received = receive_start_response(std::future::ready(Err(status)))
+            .await
+            .unwrap_err();
+        assert!(received.is::<tokeira_runtime::RetryableWorkflowTaskStart>());
+    }
+
+    /// Keeps each call waiting for its authorization, and tells when a call is there and
+    /// when it is dropped.
+    #[derive(Default)]
+    struct StandsStill {
+        entered: tokio::sync::Notify,
+        dropped: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl Authenticator for StandsStill {
+        async fn authenticate(&self, _: &HeaderMap) -> EdgeResult<Option<Claims>> {
+            Ok(None)
+        }
+
+        async fn authorize(
+            &self,
+            _: Option<&Claims>,
+            _: Action,
+            _: Option<&str>,
+        ) -> EdgeResult<Option<AuthPrincipal>> {
+            struct TellsWhenDropped(Arc<tokio::sync::Notify>);
+            impl Drop for TellsWhenDropped {
+                fn drop(&mut self) {
+                    self.0.notify_one();
+                }
+            }
+            let _call = TellsWhenDropped(self.dropped.clone());
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    // A poll that goes away drops its call to the owner of the run. The owner's lane commits
+    // no start that nobody waits for, but it sees only whether the handler of the call still
+    // waits. So the handler has to end with the call.
+    #[tokio::test]
+    async fn a_start_ends_at_the_owner_with_the_call_that_asked_for_it() {
+        // Less than the ten seconds after which a call that nobody drops ends by itself.
+        const PATIENCE: Duration = Duration::from_secs(5);
+        let owner = read_baseline::runtime(Arc::new(InMemoryStore::default()), "owner");
+        let auth = Arc::new(StandsStill::default());
+        let service = read_baseline::owner_service(owner.clone(), auth.clone()).await;
+        let bound = "127.0.0.1:0".parse().unwrap();
+        let incoming = tonic::transport::server::TcpIncoming::bind(bound).unwrap();
+        let address = incoming.local_addr().unwrap();
+        let server = tokio::spawn(
+            tonic::transport::Server::builder()
+                .add_service(service.into_service())
+                .serve_with_incoming(incoming),
+        );
+        let placement = PlacementConfig {
+            shard_count: 1,
+            bundle_count: 1,
+            partition_count: 1,
+            hash_version: 1,
+        };
+        let node_id = IncarnationId(uuid::Uuid::new_v4());
+        let epoch = ShardEpoch::ZERO;
+        let mut routes = RoutingSnapshot::new(placement);
+        let owners = &mut routes.execution_bundle_owners;
+        owners.insert(ShardId(0), BundleOwner { node_id, epoch });
+        let endpoint = NodeEndpoint {
+            host: address.ip().to_string(),
+            port: address.port(),
+        };
+        routes.node_endpoints.insert(node_id, endpoint);
+        let cache = Arc::new(RoutingCache::new(placement));
+        cache.replace_snapshot(routes);
+
+        let offered = DispatchableWorkflowTask {
+            run_key: RunKey(uuid::Uuid::new_v4()),
+            logical_seq: LogicalTaskSeq::ONE,
+            queue: QueueKey {
+                namespace_id: ResolvedNamespace::default().namespace_id,
+                task_queue: TaskQueueName("queue".into()),
+                task_kind: TaskKind::Workflow,
+                deployment: None,
+                build_id: None,
+            },
+            sticky_preferred: None,
+            normal_queue: None,
+            sticky_deadline: None,
+            priority: None,
+            order: None,
+        };
+        let poll = ForwardedPoll {
+            headers: HeaderMap::new(),
+            namespace: "default".into(),
+            sticky: false,
+            normal_task_queue: None,
+            scoped_versioned: false,
+            decorations: Arc::new(Mutex::new(None)),
+        };
+        let call = tokio::spawn(FORWARDED_POLL.scope(poll, async move {
+            let worker = WorkerIdentity("worker".into());
+            let starter = RemoteWorkflowTaskStarter::new(cache);
+            starter.start(ShardId(0), offered, worker).await
+        }));
+        let entered = tokio::time::timeout(PATIENCE, auth.entered.notified()).await;
+        entered.expect("the call doesn't reach the owner");
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+        let dropped = tokio::time::timeout(PATIENCE, auth.dropped.notified()).await;
+        dropped.expect("the owner goes on with the call");
+        server.abort();
+        read_baseline::stop(&owner).await;
     }
 
     #[tokio::test(start_paused = true)]
@@ -723,17 +999,17 @@ mod tests {
 
     #[test]
     fn protobuf_attachments_carry_the_default_inflight_update_budget_and_query() {
-        let updates: Vec<_> =
-            (0..10)
-                .map(|index| tokeira_runtime::PendingUpdateTransport {
-                    update_id: format!("update-{index}"),
-                    update_name: "handler".into(),
-                    identity: "worker".into(),
-                    input: tokeira_types::Payloads(vec![tokeira_types::Payload::new(
-                        vec![255; 2 * 1024 * 1024 - 1024],
-                    )]),
-                })
-                .collect();
+        let updates: Vec<_> = (0..10)
+            .map(|index| tokeira_runtime::AdmittedUpdateRequest {
+                update_id: format!("update-{index}"),
+                update_name: "handler".into(),
+                identity: "worker".into(),
+                input: Some(tokeira_types::Payloads(vec![tokeira_types::Payload::new(
+                    vec![255; 2 * 1024 * 1024 - 1024],
+                )])),
+                ..Default::default()
+            })
+            .collect();
         let decorations = WorkflowTaskDecorations {
             messages: updates
                 .iter()
@@ -831,13 +1107,19 @@ mod tests {
         runtime
             .update_workflow(
                 execution.clone(),
-                "owner-update".into(),
-                "update-handler".into(),
-                tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![255; update_bytes])]),
+                tokeira_kernel::AdmittedUpdateRequest::new(
+                    "owner-update".to_string(),
+                    "update-handler".to_string(),
+                    tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![
+                        255;
+                        update_bytes
+                    ])]),
+                ),
                 tokeira_types::RequestContext::unattributed(clock.now()),
                 time::Duration::seconds(30),
                 tokeira_runtime::UpdateWaitPolicy::Admitted,
                 64,
+                false,
             )
             .await
             .unwrap();
@@ -859,7 +1141,7 @@ mod tests {
             .insert(ResolvedNamespace::default())
             .await
             .unwrap();
-        let auth = Arc::new(WorkerAuth(AtomicUsize::new(0)));
+        let auth = Arc::new(WorkerAuth::default());
         let interceptors = Arc::new(
             EdgeInterceptors::configured(namespaces.clone(), auth.clone(), false)
                 .with_clock(clock.clone()),
@@ -884,10 +1166,9 @@ mod tests {
             crate::HistoryWaitRegistry::default(),
         );
         let public_service =
-            crate::grpc::workflow_service::WorkflowServiceGrpc::new(workflow_service.clone());
+            crate::grpc::workflow_service::WorkflowServiceGrpc::new(workflow_service);
         let owner_reply_service = public_service.clone();
-        let service =
-            WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone(), workflow_service);
+        let service = WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone());
         let mut small_envelope_service = service.clone();
         small_envelope_service.attachment_limit = 1024;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1050,8 +1331,14 @@ mod tests {
             runtime.buffered_queries().has_buffered(key),
             "delivery must retain the query until answered"
         );
-        let token =
-            crate::task_token::encode(started.token.clone(), offer.queue.namespace_id).unwrap();
+        // The bytes the forwarded start delivers, to which it bound the query.
+        let token = crate::task_token::encode_workflow(
+            started.token.clone(),
+            offer.queue.namespace_id,
+            &started.workflow_id.0,
+            &started.run_id.0.to_string(),
+        )
+        .unwrap();
         let committed = store.snapshot().await.unwrap();
         let stale = FORWARDED_POLL
             .scope(
@@ -1062,7 +1349,7 @@ mod tests {
             .unwrap_err();
         assert!(stale.is::<WorkflowOfferRejected>());
         assert_eq!(store.snapshot().await.unwrap(), committed);
-        assert_eq!(auth.0.load(Ordering::SeqCst), 5);
+        assert_eq!(auth.authenticated.load(Ordering::SeqCst), 5);
         let queue_runtime = Arc::new(TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
             store.clone(),
             1,
@@ -1081,6 +1368,7 @@ mod tests {
             None,
             clock.clone(),
         ));
+        let ingress = Arc::new(WorkerAuth::default());
         let queue_service = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
             Arc::new(crate::grpc::runtime_adapter::RuntimeAdapter::new(
                 queue_runtime.clone(),
@@ -1089,18 +1377,26 @@ mod tests {
             Arc::new(crate::EmptyVisibilityApi),
             store.clone(),
             Arc::new(crate::InMemoryOperatorApi::new("test", "test")),
-            namespaces,
-            interceptors,
+            namespaces.clone(),
+            Arc::new(
+                EdgeInterceptors::configured(namespaces, ingress.clone(), false)
+                    .with_clock(clock.clone()),
+            ),
             crate::PollerRegistry::default(),
             crate::PendingQueryStore::default(),
             queue_runtime.buffered_queries(),
             queue_runtime.broker(),
             crate::LongPollGate::new(None),
-            Arc::new(crate::CacheBackedRouter::new(cache, IncarnationId::new())),
+            Arc::new(crate::CacheBackedRouter::new(
+                cache,
+                IncarnationId::new(),
+                |_| false,
+            )),
             crate::HistoryWaitRegistry::default(),
         );
         let queue_service = crate::grpc::workflow_service::WorkflowServiceGrpc::new(queue_service);
         let completion = owner_completion(token, query_id, started.token.started_event_id - 1);
+        let unanswered = completion.clone();
         let error = queue_service
             .respond_workflow_task_completed(Request::new(completion.clone()))
             .await
@@ -1117,27 +1413,34 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.code(), Code::Unavailable);
         assert_eq!(store.snapshot().await.unwrap(), committed);
+        ingress.assert_reply(Action::RespondWorkflowTaskCompleted);
+        assert!(auth.replies.lock().unwrap().is_empty());
         let response = queue_service
             .respond_workflow_task_completed(authorized_reply(completion.clone()))
             .await
             .unwrap();
+        ingress.assert_reply(Action::RespondWorkflowTaskCompleted);
+        auth.assert_reply(Action::RespondWorkflowTaskCompleted);
         assert!(!response.metadata().contains_key("grpc-encoding"));
         assert!(!response.metadata().contains_key("content-length"));
         let local_stale = owner_reply_service
             .respond_workflow_task_completed(authorized_reply(completion.clone()))
             .await
             .unwrap_err();
+        auth.assert_reply(Action::RespondWorkflowTaskCompleted);
         let stale = queue_service
             .respond_workflow_task_completed(authorized_reply(completion))
             .await
             .unwrap_err();
+        ingress.assert_reply(Action::RespondWorkflowTaskCompleted);
+        auth.assert_reply(Action::RespondWorkflowTaskCompleted);
         assert_eq!(stale.code(), Code::NotFound);
         assert_eq!(stale.code(), local_stale.code());
         assert_eq!(stale.message(), local_stale.message());
         assert_eq!(stale.message(), "Workflow task not found.");
         assert!(!stale.metadata().contains_key("grpc-encoding"));
         assert!(matches!(
-            query_reply.await.unwrap(),
+            query_reply.await.unwrap().unwrap(),
             tokeira_runtime::QueryResult::Completed { .. }
         ));
         let update = update_reply.await.unwrap();
@@ -1153,7 +1456,7 @@ mod tests {
         assert!(
             history.iter().any(|event| matches!(
                 event.kind,
-                tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+                tokeira_kernel::HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. }
             )),
             "owner history: {history:#?}"
         );
@@ -1191,9 +1494,11 @@ mod tests {
         queue_service
             .respond_workflow_task_failed(authorized_reply(RespondWorkflowTaskFailedRequest {
                 namespace: "default".into(),
-                task_token: crate::task_token::encode(
+                task_token: crate::task_token::encode_workflow(
                     future_started.token,
                     offer.queue.namespace_id,
+                    &future_started.workflow_id.0,
+                    &future_started.run_id.0.to_string(),
                 )
                 .unwrap(),
                 cause: WorkflowTaskFailedCause::UnhandledCommand as i32,
@@ -1202,6 +1507,8 @@ mod tests {
             }))
             .await
             .unwrap();
+        ingress.assert_reply(Action::RespondWorkflowTaskFailed);
+        auth.assert_reply(Action::RespondWorkflowTaskFailed);
         let history = store.read_history_to_end(future_key, 0).await.unwrap();
         assert!(history.iter().any(|event| matches!(
             event.kind,
@@ -1259,15 +1566,42 @@ mod tests {
             runtime.buffered_queries().has_buffered(large_key),
             "a dropped start reply must not consume the query"
         );
+        stop.cancel();
+        server.await.unwrap();
+        accept.await.unwrap();
+        // With the owner gone no node answers the forward, so the forwarding
+        // node counts it once.
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let guard = metrics::set_default_local_recorder(&recorder);
+        let lost = queue_service
+            .respond_workflow_task_completed(authorized_reply(unanswered))
+            .await
+            .unwrap_err();
+        drop(guard);
+        assert!(std::error::Error::source(&lost).is_some(), "{lost:?}");
+        for name in [
+            crate::metrics::GRPC_REQUEST_TOTAL,
+            crate::metrics::GRPC_ERROR_TOTAL,
+        ] {
+            let counted: u64 = snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .filter(|(key, ..)| key.key().name() == name)
+                .map(|(.., value)| match value {
+                    metrics_util::debugging::DebugValue::Counter(count) => count,
+                    other => panic!("{name} is not a counter: {other:?}"),
+                })
+                .sum();
+            assert_eq!(counted, 1, "{name}");
+        }
         queue_runtime.shutdown_handle().begin_shutdown();
         queue_runtime
             .shutdown_handle()
             .wait(std::time::Instant::now() + Duration::from_secs(10))
             .await
             .unwrap();
-        stop.cancel();
-        server.await.unwrap();
-        accept.await.unwrap();
         runtime.shutdown_handle().begin_shutdown();
         runtime
             .shutdown_handle()
@@ -1304,7 +1638,10 @@ mod tests {
                 "response",
                 "Response",
                 UpdateResponse {
-                    meta: None,
+                    meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
+                        update_id: "owner-update".into(),
+                        identity: String::new(),
+                    }),
                     outcome: Some(Outcome {
                         value: Some(outcome::Value::Success(Default::default())),
                     }),
@@ -1359,7 +1696,7 @@ mod tests {
         key: RunKey,
         barrier: i64,
         data: Vec<u8>,
-    ) -> tokio::sync::oneshot::Receiver<tokeira_runtime::QueryResult> {
+    ) -> tokio::sync::oneshot::Receiver<anyhow::Result<tokeira_runtime::QueryResult>> {
         let (response_tx, response_rx) = tokio::sync::oneshot::channel();
         runtime
             .buffered_queries()
@@ -1397,7 +1734,6 @@ mod tests {
             completion_callback_limit: usize::MAX,
             user_metadata: None,
             links: Vec::new(),
-            eager_worker_deployment_options: None,
             workflow_execution_timeout: None,
             workflow_run_timeout: None,
             workflow_task_timeout: None,
@@ -1409,6 +1745,8 @@ mod tests {
             on_conflict_options: None,
             priority: None,
             cron_schedule: None,
+            continued_failure: None,
+            last_completion_result: None,
             own_refusal: None,
             run_key: None,
             run_id: None,

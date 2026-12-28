@@ -56,9 +56,9 @@ fn the_same_seed_replays_the_same_trace() {
     assert_eq!(run_once(), run_once());
 }
 
-// Invariant: what the worker sees on the cluster replays from its seed. The
-// controller orders nodes by incarnation id, so this holds only while ids come
-// from the seed. The worker acts only once placement has settled.
+// Invariant: a run of the cluster replays from its seed, the counts of its
+// store calls included. The controller orders nodes by incarnation id, so this
+// holds only while ids come from the seed.
 #[test]
 fn the_same_seed_replays_the_same_cluster_trace() {
     logs();
@@ -66,11 +66,10 @@ fn the_same_seed_replays_the_same_cluster_trace() {
 }
 
 // Invariant: the lease handovers while the cluster forms replay too, to the
-// millisecond.
+// millisecond. Turmoil draws each message's latency in the order in which
+// messages are sent, so this fails if a host sends in hash-map order, or in
+// one that tokio draws and turmoil can't seed (`.cargo/config.toml`).
 #[test]
-#[ignore = "the controller sends placement directives in hash-map order, and turmoil draws \
-            each message's latency in send order, so which node acquires its bundles first \
-            differs between processes: this fails about half the time"]
 fn the_same_seed_replays_the_same_lease_handovers() {
     logs();
     assert_eq!(cluster_run(true), cluster_run(true));
@@ -83,6 +82,7 @@ fn cluster_run(observed: bool) -> Trace {
     if observed {
         run.observe(oracle::one_owner_per_epoch);
     }
-    run.worker(|trace| workload::one_activity_across_nodes(trace, QueuePlacement::Any));
+    let store = run.store();
+    run.worker(|trace| workload::one_activity_across_nodes(trace, store, QueuePlacement::Any));
     run.drive([]).expect("the simulation runs to the end")
 }

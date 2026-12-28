@@ -8,7 +8,9 @@ These 10 methods are currently `bail!("Feature 3: dsql-side-tables")` stubs. Thi
 
 The key insight: `activity_state` is a materialized open-activity table for timeout/sweep reconstruction — it is not a dispatch queue. Activities that are started, paused, or otherwise not ready for dispatch remain in `activity_state`. Dispatch should come from a dedicated table derived from `DispatchOp::EnqueueActivityTask`, matching the in-memory store's `activity_dispatch` HashMap.
 
-Since [activity-state-writes](../activity-state-writes/bugfix.md), no release writes `activity_state` and none reads it, and [activity-state-drop](../activity-state-drop/bugfix.md) drops it. `recovery-index` replaced the open-activity listing with run state, where every activity already lives (Requirement 9).
+Since [activity-state-writes](../activity-state-writes/bugfix.md), no release writes `activity_state` and none reads it, and [activity-state-drop](../activity-state-drop/bugfix.md) drops it. `recovery-index` replaced the open-activity listing with run state, where every activity already lives (Requirement 9). It did the same with the four other shard sweeps over `workflow_hot` (Requirements 4, 7, 8 and 10): one listing of the runs that need recovery returns their states.
+
+An activity's dispatch row carries the time from which it may be delivered. The listings of Requirements 2 and 5 are `list_due_dispatchable_activity_tasks` and `list_due_dispatchable_activity_tasks_for_shard`, which return the rows whose time has come. `list_all_dispatchable_activity_tasks` returns every row of a queue and serves inspection only.
 
 ### Scope
 
@@ -17,13 +19,13 @@ Since [activity-state-writes](../activity-state-writes/bugfix.md), no release wr
 | `list_dispatchable_workflow_tasks` | `workflow_hot` | Queue-filtered dispatch |
 | `list_dispatchable_activity_tasks` | `activity_dispatch` | Queue-filtered dispatch |
 | `list_due_timers` | `timer_bucket` | Global timer sweep |
-| `list_dispatchable_workflow_tasks_for_shard` | `workflow_hot` | Shard-filtered dispatch |
+| `list_dispatchable_workflow_tasks_for_shard` | `workflow_hot` | Shard-filtered dispatch (withdrawn, Requirement 4) |
 | `list_dispatchable_activity_tasks_for_shard` | `activity_dispatch` | Shard-filtered dispatch |
 | `list_due_timers_for_shard` | `timer_bucket` | Shard-filtered timer sweep |
-| `list_runs_with_workflow_timeouts_for_shard` | `workflow_hot` | Shard-filtered timeout sweep |
-| `list_started_workflow_tasks_for_shard` | `workflow_hot` | Shard-filtered WFT timeout sweep |
+| `list_runs_with_workflow_timeouts_for_shard` | `workflow_hot` | Shard-filtered timeout sweep (withdrawn, Requirement 7) |
+| `list_started_workflow_tasks_for_shard` | `workflow_hot` | Shard-filtered WFT timeout sweep (withdrawn, Requirement 8) |
 | `list_open_activities_for_shard` | `activity_state` | Shard-filtered activity timeout sweep (withdrawn, Requirement 9) |
-| `list_pending_nexus_operations_for_shard` | `workflow_hot` | Shard-filtered Nexus timeout sweep |
+| `list_pending_nexus_operations_for_shard` | `workflow_hot` | Shard-filtered Nexus timeout sweep (withdrawn, Requirement 10) |
 
 ### What This Spec Does NOT Cover
 
@@ -83,8 +85,8 @@ continue to read run state and do not read these projection tables.
 - **ShardId**: A `u32` shard identifier. Stored as UUID in DSQL via `DsqlRunRepository::shard_id_to_uuid`.
 - **DbClass**: Enumerated workload class, by which the connection director admits operations. Any class takes any free connection, and while every connection is in use the classes take turns ([dsql-healthy-connections](../dsql-healthy-connections/requirements.md) Requirement 12). All methods in this spec use `DbClass::Read`.
 - **Codec**: The `tokeira-storage/src/dsql/codec.rs` module providing postcard-based `encode`/`decode` helpers for all BYTEA column types.
-- **StickyAffinity**: Binding a run to a specific worker for cache-local dispatch. Contains `worker_identity` and `expires_at`.
-- **DispatchableWorkflowTask**: Return type for workflow dispatch queries. Contains `run_key`, `queue`, `logical_seq`, `sticky_preferred`, `sticky_expires_at`.
+- **StickyAffinity**: Binding a run to a specific worker for cache-local dispatch. Contains `worker_identity`, `sticky_queue` and `schedule_to_start_timeout`. It has no expiry.
+- **DispatchableWorkflowTask**: Return type for workflow dispatch queries. Contains `run_key`, `queue`, `logical_seq`, `sticky_preferred`, `normal_queue`, `sticky_deadline`, `priority`, `order`.
 - **DispatchableActivityTask**: Return type for activity dispatch queries. Contains `run_key`, `queue`, `activity_id`, `schedule_event_id`, `attempt`.
 - **DueTimer**: Return type for timer sweep queries. Contains `run_key` and `timer_id`.
 - **WorkflowTimeoutSweepEntry**: Return type for workflow timeout sweep. Contains `run_key`, `workflow_execution_timeout`, `workflow_run_timeout`, `started_at`, `first_run_started_at`, `has_retry_policy`.
@@ -100,12 +102,12 @@ continue to read run state and do not read these projection tables.
 
 #### Acceptance Criteria
 
-1. WHEN `list_dispatchable_workflow_tasks` is called with a `QueueKey`, THE DsqlRunRepository SHALL query `workflow_hot` rows, deserialize each `state_data` to `WorkflowState`, and return runs where `pending_workflow_task` is present and `pending_workflow_task.started_event_id` is `None`.
-2. THE DsqlRunRepository SHALL filter results to only include runs whose `namespace_id` and `task_queue` match the given `QueueKey`.
+1. WHEN `list_dispatchable_workflow_tasks` is called with a `QueueKey`, THE DsqlRunRepository SHALL query `workflow_hot` rows, deserialize each `state_data` to `WorkflowState`, and return runs whose status is `Running`, whose `pending_workflow_task` is present and whose `pending_workflow_task.started_event_id` is `None`.
+2. THE DsqlRunRepository SHALL filter results to only include runs whose own queue equals the given `QueueKey`: namespace, task queue, deployment and build ID. The run's own queue is the one before stickiness, also where Criterion 6 returns the sticky queue in `queue`.
 3. THE DsqlRunRepository SHALL return at most `limit` results.
 4. THE DsqlRunRepository SHALL use a `DbClass::Read` connection for the query.
-5. THE DsqlRunRepository SHALL populate `DispatchableWorkflowTask.queue` with `task_kind` set to `Workflow` and `deployment` and `build_id` set to `None`, matching the in-memory store behavior.
-6. THE DsqlRunRepository SHALL populate `sticky_preferred` and `sticky_expires_at` from the deserialized `WorkflowState.sticky` field, clearing expired sticky affinities where `expires_at` is at or before the current time.
+5. THE DsqlRunRepository SHALL populate `DispatchableWorkflowTask.queue` with `task_kind` set to `Workflow` and `deployment` and `build_id` taken from the run, matching the in-memory store behavior.
+6. WHERE the run's sticky affinity names a queue and its pending workflow task has a schedule-to-start deadline, THE DsqlRunRepository SHALL return the sticky queue in `queue`, the affinity's worker in `sticky_preferred` and the run's own queue in `normal_queue`. OTHERWISE `sticky_preferred` and `normal_queue` SHALL be `None`. THE pending task's deadline, if it has one, SHALL be returned in `sticky_deadline`. A deadline that has passed SHALL change none of these fields, and the read SHALL leave the stored affinity as it is.
 
 ### Requirement 2: Queue-Filtered Dispatchable Activity Tasks
 
@@ -132,6 +134,8 @@ continue to read run state and do not read these projection tables.
 
 ### Requirement 4: Shard-Filtered Dispatchable Workflow Tasks
 
+**Withdrawn.** `recovery-index` removed `list_dispatchable_workflow_tasks_for_shard`: the sweep finds a shard's pending workflow tasks in the run states that [`list_recovery_candidates_for_shard`](../recovery-index/design.md#runrepository) returns. The criteria below record what the method did.
+
 **User Story:** As a Tokeira developer, I want `list_dispatchable_workflow_tasks_for_shard` to query DSQL for workflow runs with pending workflow tasks within a specific shard, so that shard-based sweep recovery can republish pending workflow work after failover.
 
 #### Acceptance Criteria
@@ -140,7 +144,7 @@ continue to read run state and do not read these projection tables.
 2. THE DsqlRunRepository SHALL bind `shard_id` as UUID via `DsqlRunRepository::shard_id_to_uuid(shard_id)`.
 3. THE DsqlRunRepository SHALL return at most `limit` results.
 4. THE DsqlRunRepository SHALL use a `DbClass::Read` connection for the query.
-5. THE DsqlRunRepository SHALL clear expired sticky affinities where `expires_at` is at or before the current time before populating the result.
+5. THE DsqlRunRepository SHALL fill the sticky fields as Requirement 1.6 says.
 
 ### Requirement 5: Shard-Filtered Dispatchable Activity Tasks
 
@@ -169,6 +173,8 @@ continue to read run state and do not read these projection tables.
 
 ### Requirement 7: Shard-Filtered Workflow Timeout Sweep
 
+**Withdrawn.** `recovery-index` removed `list_runs_with_workflow_timeouts_for_shard`: the sweep finds a shard's workflow timeouts in the run states that [`list_recovery_candidates_for_shard`](../recovery-index/design.md#runrepository) returns. The criteria below record what the method did.
+
 **User Story:** As a Tokeira developer, I want `list_runs_with_workflow_timeouts_for_shard` to query DSQL for open runs with workflow timeout configuration within a specific shard, so that shard-based sweep recovery can reconstruct workflow timeout tracking after failover.
 
 #### Acceptance Criteria
@@ -180,6 +186,8 @@ continue to read run state and do not read these projection tables.
 5. THE DsqlRunRepository SHALL populate `WorkflowTimeoutSweepEntry` fields (`run_key`, `workflow_execution_timeout`, `workflow_run_timeout`, `started_at`, `first_run_started_at`, `has_retry_policy`) from the deserialized `WorkflowState`.
 
 ### Requirement 8: Shard-Filtered Started Workflow Task Sweep
+
+**Withdrawn.** `recovery-index` removed `list_started_workflow_tasks_for_shard`: the sweep finds a shard's started workflow tasks in the run states that [`list_recovery_candidates_for_shard`](../recovery-index/design.md#runrepository) returns. The criteria below record what the method did.
 
 **User Story:** As a Tokeira developer, I want `list_started_workflow_tasks_for_shard` to query DSQL for runs with started (in-progress) workflow tasks within a specific shard, so that shard-based sweep recovery can reconstruct WFT timeout tracking after failover.
 
@@ -206,6 +214,8 @@ continue to read run state and do not read these projection tables.
 5. THE DsqlRunRepository SHALL populate `ActivitySweepEntry` fields (`run_key`, `activity_id`, `schedule_event_id`, `attempt`, `original_scheduled_at`, `started_at`, `schedule_to_close_timeout`, `schedule_to_start_timeout`, `start_to_close_timeout`, `heartbeat_timeout`) from the deserialized `ActivityState`.
 
 ### Requirement 10: Shard-Filtered Pending Nexus Operation Sweep
+
+**Withdrawn.** `recovery-index` removed `list_pending_nexus_operations_for_shard`: the sweep finds a shard's pending Nexus operations in the run states that [`list_recovery_candidates_for_shard`](../recovery-index/design.md#runrepository) returns. The criteria below record what the method did.
 
 **User Story:** As a Tokeira developer, I want `list_pending_nexus_operations_for_shard` to query DSQL for pending Nexus operations with timeouts within a specific shard, so that shard-based sweep recovery can reconstruct Nexus timeout tracking after failover.
 

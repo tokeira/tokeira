@@ -1,0 +1,5 @@
+kind: changed
+body: RespondActivityTaskFailedById records the last heartbeat details it carries, so the activity's retry starts from them, as in v1.32.0.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: fd4fc2e1-4008-4f79-916b-b90e5d1f3102

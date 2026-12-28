@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeSchedule supplies the registered type when a search attribute clear in the start action has no type metadata.
+time: 2026-12-18T22:24:37+00:00
+custom:
+    Slice: e5f543ea-e8bd-4d9d-9856-8e815aabc7c9

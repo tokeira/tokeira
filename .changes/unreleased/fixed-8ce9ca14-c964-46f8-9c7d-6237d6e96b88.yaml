@@ -1,0 +1,5 @@
+kind: fixed
+body: A query no longer times out when the workflow task it waits for ends as the query arrives, with a reply whose worker has hung up, or because the run timed out or was reset.
+time: 2026-12-24T23:10:00+00:00
+custom:
+    Slice: 8ce9ca14-c964-46f8-9c7d-6237d6e96b88

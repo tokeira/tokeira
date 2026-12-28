@@ -1,0 +1,5 @@
+kind: fixed
+body: A batch reset now passes its post_reset_operations and reapply settings to each workflow's reset, and an operation a reset refuses fails each reset, as in v1.32.0.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: 2aafffde-e03a-48cc-86db-b0af0f7f428c

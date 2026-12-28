@@ -1,0 +1,5 @@
+kind: fixed
+body: HTTP JSON writes float and double fields and wrappers with the shortest digits for their declared precision, including 0.1 for a float task rate.
+time: 2026-12-16T02:03:54+00:00
+custom:
+    Slice: 14cacf38-8e29-4795-87e9-9ccdf60bf254

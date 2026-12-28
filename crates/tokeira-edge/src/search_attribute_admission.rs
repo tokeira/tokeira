@@ -1,18 +1,28 @@
-//! v1.31.0's check of the search attributes a request sets.
+//! Search attribute admission for requests and workflow task commands.
+//!
+//! [`admit_commands`] checks bound command targets and search attributes
+//! in command order. Mapping precedes the key count, so an unmapped name wins
+//! even on an oversized map. A continue-as-new refusal waits for the lane
+//! because a remaining buffered event must fail the close first
+//! (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078,1172-1199,1328-1351`
+//! and `common/searchattribute/validator.go:79-96 @ v1.32.0`).
 //!
 //! StartWorkflowExecution, SignalWithStartWorkflowExecution, the start
 //! operation of ExecuteMultiOperation and StartActivityExecution all check
 //! their search attributes the same way, in two stages
-//! (`service/frontend/workflow_handler.go:656-665, 715-728, 2342`;
-//! `chasm/lib/activity/validator.go:248-271 @ v1.31.0`):
+//! (`service/frontend/workflow_handler.go:667-676,
+//! 862, 2355`; `chasm/lib/workflow/validator.go:126-146, 210-214`;
+//! `chasm/lib/activity/validator.go:297-319 @ v1.32.0`):
 //!
-//! 1. **Un-alias** every key (`common/searchattribute/mapper.go:173-207`).
-//!    System and predefined names pass through. Any other name the namespace
-//!    has not registered is refused before anything else is looked at.
-//! 2. **Validate** (`common/searchattribute/validator.go:60-177`): the key
-//!    count; then per key, that it is not a system attribute, that it is not a
-//!    predefined attribute reserved to the server, and that its value decodes
-//!    as the key's registered type; then each value's size and the map's size.
+//! 1. **Un-alias** every key (`common/searchattribute/mapper.go:185-223
+//!    @ v1.32.0`). System and predefined names pass through. Any other name the
+//!    namespace has not registered is refused before anything else is looked
+//!    at.
+//! 2. **Validate** (`common/searchattribute/validator.go:79-232
+//!    @ v1.32.0`): the key count; then per key, that it is not a system
+//!    attribute, that it is not a predefined attribute reserved to the server,
+//!    and that its value decodes as the key's registered type; then each
+//!    value's size and the map's size.
 //!
 //! This module owns that order. The registry belongs to the projection plane
 //! and is read through [`VisibilityApi::search_attribute_types`], one read per
@@ -21,54 +31,136 @@
 //! no custom attribute's type; the checks that need no registry still apply.
 //!
 //! Go visits a map's keys in random order, so with several faulty keys the key
-//! v1.31.0 names varies from call to call. Keys are visited here in their
-//! sorted order, which is one of the orders v1.31.0 can take.
+//! v1.32.0 names varies from call to call. Keys are visited here in their
+//! sorted order, which is one of the orders v1.32.0 can take.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
+use tokeira_kernel::{FieldChange, WorkflowCommand};
 use tokeira_projection::{
     STANDARD_SEARCH_ATTRIBUTES, SearchAttrType, SearchAttributeLookup, StandardSearchAttr,
     StandardSearchAttrCategory, VisibilityApi,
 };
 use tokeira_proto::public::temporal::api::common::v1 as proto_common;
+use tokeira_runtime::ContinueAsNewError;
 use tokeira_types::{NamespaceId, SearchAttrValue};
 
 use crate::{
     errors::{EdgeError, EdgeResult},
-    grpc::payload_limits,
+    grpc::{
+        payload_limits,
+        translate::{
+            CROSS_NAMESPACE_DENIED, child_attribute_error, external_command_failure, invalid_child,
+        },
+    },
+    text_admission::check_text,
+    translate::CommandAdmission,
 };
 
 /// Whether a list of several values is accepted for a search attribute of a
-/// scalar type. v1.31.0 decides it by the visibility store: a SQL store never
+/// scalar type. v1.32.0 decides it by the visibility store: a SQL store never
 /// allows it, and only another store consults `system.visibilityAllowList`
 /// (`common/persistence/visibility/defs.go:19-35`;
-/// `service/frontend/workflow_handler.go:366-369 @ v1.31.0`). Tokeira's
-/// visibility is SQL, so it is off: an empty list and a list of one value are
-/// accepted, a longer list is refused
-/// (`common/searchattribute/sadefs/encode_value.go:105-129 @ v1.31.0`).
+/// `common/resource/fx.go:215-218 @ v1.32.0`). Tokeira's visibility is SQL, so
+/// it is off: an empty list and a list of one value are accepted, a longer list
+/// is refused (`common/searchattribute/sadefs/encode_value.go:106-134 @
+/// v1.32.0`).
 const SCALAR_TYPES_ALLOW_LISTS: bool = false;
 
-fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {
+/// Standard names have a type even without a namespace registry.
+pub(crate) fn standard_attribute(name: &str) -> Option<&'static StandardSearchAttr> {
     STANDARD_SEARCH_ATTRIBUTES
         .iter()
         .find(|attribute| attribute.name == name)
 }
 
-/// The keys of `attributes` the namespace's registry must be asked about, in
-/// the order [`validate`] expects their answers: every key that is neither a
-/// system nor a predefined name. Those two kinds are not mappable in v1.31.0
-/// and never reach the namespace's mapper
-/// (`common/searchattribute/sadefs/constants.go:298-306 @ v1.31.0`).
-pub(crate) fn registry_keys(attributes: &proto_common::SearchAttributes) -> Vec<String> {
+// A NUL alias can never be registered. Give the mapper's normal error
+// without binding the name as TEXT (common/namespace/namespace.go:365-373
+// @ v1.32.0), including when there is no registry to consult.
+pub(crate) fn unmappable_name(attributes: &proto_common::SearchAttributes) -> Option<&str> {
     attributes
         .indexed_fields
         .keys()
+        .find(|key| key.contains('\0'))
+        .map(String::as_str)
+}
+
+pub(crate) fn missing_mapping(namespace: &str, key: &str) -> String {
+    format!("Namespace {namespace} has no mapping defined for search attribute {key}")
+}
+
+// The scheduler checks aliases before decoding the action's search values
+// (service/frontend/workflow_handler.go:3971-3978 @ v1.32.0).
+pub(crate) fn check_text_fields(
+    namespace: &str,
+    attributes: Option<&proto_common::SearchAttributes>,
+) -> Result<(), String> {
+    if let Some(attributes) = attributes {
+        if let Some(name) = unmappable_name(attributes) {
+            return Err(missing_mapping(namespace, name));
+        }
+        for (name, value) in &attributes.indexed_fields {
+            check_strings(name, value, None)?;
+        }
+    }
+    Ok(())
+}
+
+// Extend validateStrings (common/searchattribute/sadefs/encode_value.go:62-89
+// @ v1.32.0) for DSQL. Only a Unicode escape can encode NUL in JSON. Decode
+// candidates before checking so a literal backslash followed by u0000 passes.
+fn check_strings(
+    name: &str,
+    value: &proto_common::Payload,
+    registered: Option<SearchAttrType>,
+) -> Result<(), String> {
+    if !value.data.contains(&b'\\') {
+        return Ok(());
+    }
+    let Some(json) = go_json(&value.data) else {
+        return Ok(());
+    };
+    fn strings(value: &serde_json::Value) -> Result<(), String> {
+        match value {
+            serde_json::Value::String(text) => check_text("value", text),
+            serde_json::Value::Array(items) => items.iter().try_for_each(strings),
+            _ => Ok(()),
+        }
+    }
+    strings(&json).map_err(|reason| {
+        let kind = registered
+            .map(type_name)
+            .or_else(|| tokeira_proto::conversions::common::search_attr_payload_type(value))
+            .unwrap_or(if json.is_array() {
+                "KeywordList"
+            } else {
+                "Keyword"
+            });
+        // common/searchattribute/validator.go:155-169 @ v1.32.0
+        format!("invalid value for search attribute {name} of type {kind}: {reason}")
+    })
+}
+
+/// The keys of `attributes` the namespace's registry must be asked about, in
+/// the order [`validate`] expects their answers: every key that is neither a
+/// system nor a predefined name. Those two kinds are not mappable in v1.32.0
+/// and never reach the namespace's mapper
+/// (`common/searchattribute/sadefs/constants.go:314-322 @ v1.32.0`).
+pub(crate) fn registry_keys(attributes: &proto_common::SearchAttributes) -> Vec<String> {
+    mappable_keys(attributes.indexed_fields.keys())
+}
+
+/// Only user-defined names need a namespace mapping, including on child
+/// starts (common/searchattribute/mapper.go:200-210 and
+/// common/searchattribute/sadefs/constants.go:314-322 @ v1.32.0).
+pub(crate) fn mappable_keys<'a>(names: impl Iterator<Item = &'a String>) -> Vec<String> {
+    names
         .filter(|name| standard_attribute(name).is_none())
         .cloned()
         .collect()
 }
 
-/// Check `attributes` in v1.31.0's order and return its first fault's text.
+/// Check `attributes` in v1.32.0's order and return its first fault's text.
 /// `lookup` is the registry's answer for [`registry_keys`] of the same map.
 pub(crate) fn validate(
     namespace: &str,
@@ -76,12 +168,23 @@ pub(crate) fn validate(
     lookup: &SearchAttributeLookup,
 ) -> Result<(), String> {
     // Un-aliasing comes first, so an unregistered key outranks the key count
-    // (`common/namespace/namespace.go:348-356 @ v1.31.0`).
+    // (`common/namespace/namespace.go:365-373 @ v1.32.0`).
     if let SearchAttributeLookup::Unknown(key) = lookup {
-        return Err(format!(
-            "Namespace {namespace} has no mapping defined for search attribute {key}"
-        ));
+        return Err(missing_mapping(namespace, key));
     }
+    validate_values(attributes, lookup, true)?;
+    payload_limits::check_search_attribute_sizes(Some(attributes))
+}
+
+// Command sizes are checked against the merged image by the kernel.
+// Reject an invalid value before those limits can terminate the workflow
+// (common/searchattribute/validator.go:79-170 and
+// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1344-1360 @ v1.32.0).
+fn validate_values(
+    attributes: &proto_common::SearchAttributes,
+    lookup: &SearchAttributeLookup,
+    check_text_now: bool,
+) -> Result<(), String> {
     let registered = registered_types(attributes, lookup);
     if attributes.indexed_fields.is_empty() {
         return Ok(());
@@ -95,7 +198,7 @@ pub(crate) fn validate(
         {
             // A banned predefined name always has a type, so its refusal is
             // never preceded by a type lookup error
-            // (`common/searchattribute/validator.go:87-121 @ v1.31.0`).
+            // (`common/searchattribute/validator.go:106-138 @ v1.32.0`).
             return Err(format!("{name} attribute can't be set in SearchAttributes"));
         }
         let attr_type = standard
@@ -110,8 +213,13 @@ pub(crate) fn validate(
                 invalid_value_text(value)
             ));
         }
+        // The kernel checks a command's decoded text after its pending
+        // and size limits. A request has no later storage check.
+        if check_text_now && (attr_type.is_none() || encoding(value) == Some(b"json/plain")) {
+            check_strings(name, value, attr_type)?;
+        }
     }
-    payload_limits::check_search_attribute_sizes(Some(attributes))
+    Ok(())
 }
 
 /// The registered type of each custom key of `attributes` that `lookup`
@@ -130,7 +238,7 @@ fn registered_types(
 }
 
 /// Read the registry for `attributes` and check them, as a request's error.
-/// An absent map passes every stage, as a nil map does in v1.31.0. The
+/// An absent map passes every stage, as a nil map does in v1.32.0. The
 /// registry's answer is returned for [`to_stored`], so one read serves both.
 pub(crate) async fn admit(
     visibility: &dyn VisibilityApi,
@@ -142,7 +250,9 @@ pub(crate) async fn admit(
         return Ok(SearchAttributeLookup::Registered(Vec::new()));
     };
     let keys = registry_keys(attributes);
-    let lookup = if keys.is_empty() {
+    let lookup = if let Some(name) = unmappable_name(attributes) {
+        SearchAttributeLookup::Unknown(name.to_owned())
+    } else if keys.is_empty() {
         SearchAttributeLookup::Registered(Vec::new())
     } else {
         visibility
@@ -158,15 +268,31 @@ pub(crate) async fn admit(
 /// the registry's answer [`admit`] returned for the same map.
 ///
 /// A value is read as its key's type, the registered one or a standard
-/// attribute's own, as v1.31.0 decodes it; the payload's `type` metadata is
+/// attribute's own, as v1.32.0 decodes it; the payload's `type` metadata is
 /// consulted only where no type is known, which here is a custom key in a
 /// deployment without a registry
-/// (`common/searchattribute/sadefs/encode_value.go:39-69 @ v1.31.0`). What
+/// (`common/searchattribute/sadefs/encode_value.go:40-70 @ v1.32.0`). What
 /// that decoding yields is what is stored
-/// (`encode_value.go:105-129 @ v1.31.0`): a list of one value for a scalar
+/// (`encode_value.go:106-134 @ v1.32.0`): a list of one value for a scalar
 /// type as the value, a null element as the type's zero value, and a
-/// KeywordList given as a list holding one list as the inner list. A nil value
-/// is left out, as before.
+/// KeywordList given as a list holding one list as the inner list.
+///
+/// A nil value is left out before any decoding, by the same test the run's
+/// events and Describe apply
+/// ([`tokeira_proto::conversions::common::is_temporal_nil_payload`]): data
+/// that is empty, `null` or `[]`, whatever its encoding. That is v1.32.0's
+/// test for a start's search attributes, which keeps such a value out of the
+/// started event and so out of Describe and visibility (`isNilPayload` and
+/// `FilterNilSearchAttributes`, `common/payload/payload.go:84-95, 101-111
+/// @ v1.32.0`). v1.31.0 kept an exact `null` in the started event
+/// (`common/payload/payload.go:65-92, 98-108 @ v1.31.0`).
+///
+/// A value of a known type that only decodes as nil, such as ` null` or
+/// `[ ]` for a scalar, is left out too. v1.32.0 keeps it in the started event and Describe
+/// (`service/history/api/describeworkflow/api.go:254-259 @ v1.32.0`) and
+/// leaves it out of visibility only
+/// (`common/searchattribute/sadefs/encode_value.go:110-123 @ v1.32.0`), but a
+/// run stores one typed map for all three, and that map has no nil value.
 pub(crate) fn to_stored(
     attributes: &proto_common::SearchAttributes,
     lookup: &SearchAttributeLookup,
@@ -174,6 +300,9 @@ pub(crate) fn to_stored(
     let registered = registered_types(attributes, lookup);
     let mut stored = std::collections::BTreeMap::new();
     for (name, value) in &attributes.indexed_fields {
+        if tokeira_proto::conversions::common::is_temporal_nil_payload(value) {
+            continue;
+        }
         let attr_type = standard_attribute(name)
             .map(|attribute| attribute.attr_type)
             .or_else(|| registered.get(name).copied());
@@ -189,6 +318,224 @@ pub(crate) fn to_stored(
     Ok(tokeira_types::SearchAttributes(stored))
 }
 
+/// Use the namespace IDs bound during authorization and target lookup.
+/// A second lookup could see a new namespace under the same name.
+/// Resolve attribute names before checking the key count or decoding values.
+/// The first refusal remains in command order so an earlier command can
+/// still fail the task (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1199,1328-1351 @ v1.32.0).
+pub(crate) async fn admit_commands(
+    visibility: &dyn VisibilityApi,
+    namespace_id: NamespaceId,
+    namespace: &str,
+    allow_cross_namespace: bool,
+    commands: &mut [WorkflowCommand],
+    sizes: &[tokeira_kernel::CommandPayloadSizes],
+    pending: &BTreeMap<usize, CommandAdmission>,
+) -> EdgeResult<Option<ContinueAsNewError>> {
+    // All registered namespaces are local. An alias with the same ID
+    // passes even when commands to other namespaces are disabled
+    // (service/history/api/command_attr_validator.go:585-614 @ v1.32.0).
+    let denied = |target| !allow_cross_namespace && target != namespace_id;
+    for (index, original) in commands.iter_mut().enumerate() {
+        let command = original.semantic_command_mut();
+        let admission = pending.get(&index);
+        match command {
+            WorkflowCommand::InvalidSearchAttributes { .. }
+            | WorkflowCommand::InvalidDuration { .. } => break,
+            WorkflowCommand::SignalExternalWorkflowExecution {
+                target_namespace_id,
+                ..
+            }
+            | WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                target_namespace_id,
+                ..
+            } => {
+                let denied = denied(*target_namespace_id);
+                if let Some(failure) = external_command_failure(
+                    command,
+                    admission.and_then(|entry| entry.external_error.as_ref()),
+                    denied,
+                ) {
+                    *original = failure;
+                    break;
+                }
+                continue;
+            }
+            _ => {}
+        }
+        let wire = admission.and_then(|entry| entry.search_attributes.as_ref());
+        let (target, name, keys) = match &*command {
+            WorkflowCommand::UpsertSearchAttributesPatch(patch) => (
+                namespace_id,
+                namespace,
+                wire.map_or_else(|| mappable_keys(patch.0.keys()), registry_keys),
+            ),
+            WorkflowCommand::StartChildWorkflow {
+                search_attributes, ..
+            }
+            | WorkflowCommand::ContinueAsNew {
+                search_attributes, ..
+            } => {
+                let (target, name) = match &*command {
+                    WorkflowCommand::StartChildWorkflow {
+                        namespace_id,
+                        namespace: child,
+                        ..
+                    } => (*namespace_id, child.as_deref().unwrap_or(namespace)),
+                    _ => (namespace_id, namespace),
+                };
+                // Nil values disappear from history. The original names
+                // still need mappings, even on a nil-only command
+                // (common/searchattribute/mapper.go:196-215 @ v1.32.0).
+                let keys = if let Some(wire) = wire {
+                    registry_keys(wire)
+                } else if let Some(info) =
+                    sizes.get(index).and_then(|s| s.search_attributes.as_ref())
+                {
+                    mappable_keys(info.value_sizes.keys())
+                } else {
+                    mappable_keys(search_attributes.0.keys())
+                };
+                (target, name, keys)
+            }
+            _ => continue,
+        };
+        let lookup = if let Some(key) = keys.iter().find(|key| key.contains('\0')) {
+            SearchAttributeLookup::Unknown(key.clone())
+        } else if keys.is_empty() {
+            SearchAttributeLookup::Registered(Vec::new())
+        } else {
+            visibility
+                .search_attribute_types(target, &keys)
+                .await
+                .map_err(EdgeError::from)?
+        };
+        if let SearchAttributeLookup::Unknown(key) = lookup {
+            let message = missing_mapping(name, &key);
+            if matches!(command, WorkflowCommand::ContinueAsNew { .. }) {
+                // No part of an unmapped command is admitted. Keep the
+                // close intact until the lane checks for buffered events
+                // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1060 @ v1.32.0).
+                return Ok(Some(ContinueAsNewError::Mapping(message)));
+            }
+            *original = WorkflowCommand::InvalidSearchAttributes { message };
+            break;
+        }
+        // Mapping precedes command validation. Leave a refused close intact
+        // so that buffered events and the inherited queue still take priority
+        // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1047-1078,1172-1199
+        // and service/history/api/command_attr_validator.go:418-453,489-535 @ v1.32.0).
+        let timing = admission.and_then(|entry| entry.timing_error.as_deref());
+        match &*command {
+            WorkflowCommand::ContinueAsNew { .. } => {
+                if let Some(message) = timing {
+                    return Ok(Some(ContinueAsNewError::Timing(message.to_owned())));
+                }
+            }
+            WorkflowCommand::StartChildWorkflow {
+                child_workflow_id,
+                workflow_type,
+                cron_schedule,
+                ..
+            } => {
+                // Unalias in the destination before comparing IDs, then
+                // validate the child's own fields (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1172-1199
+                // and service/history/api/command_attr_validator.go:467-505 @ v1.32.0).
+                if denied(target) {
+                    *original = invalid_child(CROSS_NAMESPACE_DENIED.to_owned());
+                    break;
+                }
+                if let Some(message) = child_attribute_error(
+                    &child_workflow_id.0,
+                    &workflow_type.0,
+                    name,
+                    timing,
+                    cron_schedule.as_deref(),
+                ) {
+                    *original = invalid_child(message);
+                    break;
+                }
+            }
+            _ => {}
+        }
+        let message = if let Some(wire) = wire
+            && let Err(message) = apply_command_types(command, wire, &lookup)
+        {
+            // Only validation errors carry command context. Mapping
+            // failures go directly to the task failure handler
+            // (service/history/api/command_attr_validator.go:365-367,451-453,529-531 @ v1.32.0).
+            match command {
+                WorkflowCommand::ContinueAsNew { .. } => {
+                    return Ok(Some(ContinueAsNewError::Validation(message)));
+                }
+                WorkflowCommand::StartChildWorkflow {
+                    child_workflow_id,
+                    workflow_type,
+                    namespace: child,
+                    ..
+                } => format!(
+                    "invalid SearchAttributes on StartChildWorkflowCommand: {message}. \
+                        WorkflowId={} WorkflowType={} Namespace={}",
+                    child_workflow_id.0,
+                    workflow_type.0,
+                    child.as_deref().unwrap_or(namespace)
+                ),
+                _ => message,
+            }
+        } else if let Some(message) = admission.and_then(|entry| entry.priority_error.as_ref()) {
+            *original = invalid_child(message.clone());
+            break;
+        } else if let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command
+            && patch.0.len() > payload_limits::search_attributes_number_of_keys_limit()
+        {
+            format!(
+                "number of search attributes {} exceeds limit {}",
+                patch.0.len(),
+                payload_limits::search_attributes_number_of_keys_limit()
+            )
+        } else {
+            continue;
+        };
+        *original = WorkflowCommand::InvalidSearchAttributes { message };
+        break;
+    }
+    Ok(None)
+}
+
+fn apply_command_types(
+    command: &mut WorkflowCommand,
+    sent: &proto_common::SearchAttributes,
+    lookup: &SearchAttributeLookup,
+) -> Result<(), String> {
+    validate_values(sent, lookup, false)?;
+    let mut stored = to_stored(sent, lookup)?;
+    match command {
+        WorkflowCommand::UpsertSearchAttributesPatch(patch) => {
+            // Starts omit nils, but an upsert must also retire the old
+            // value of each key whose payload decoded as nil.
+            patch.0 = sent
+                .indexed_fields
+                .keys()
+                .map(|key| {
+                    let change = stored
+                        .0
+                        .remove(key)
+                        .map_or(FieldChange::Clear, FieldChange::Set);
+                    (key.clone(), change)
+                })
+                .collect();
+        }
+        WorkflowCommand::StartChildWorkflow {
+            search_attributes, ..
+        }
+        | WorkflowCommand::ContinueAsNew {
+            search_attributes, ..
+        } => *search_attributes = stored,
+        _ => unreachable!("only search attribute commands carry a map"),
+    }
+    Ok(())
+}
+
 /// A value of a key whose type is unknown, typed by the payload's own `type`
 /// metadata, as before: a list of one value for a scalar type is its value.
 fn untyped_value(
@@ -197,8 +544,8 @@ fn untyped_value(
 ) -> Result<Option<SearchAttrValue>, String> {
     let mut value = value.clone();
     let scalar_type = matches!(
-        value.metadata.get("type").map(Vec::as_slice),
-        Some(b"Keyword" | b"Text" | b"Int" | b"Double" | b"Bool" | b"Datetime")
+        tokeira_proto::conversions::common::search_attr_payload_type(&value),
+        Some("Keyword" | "Text" | "Int" | "Double" | "Bool" | "Datetime")
     );
     if scalar_type
         && encoding(&value) == Some(b"json/plain")
@@ -252,12 +599,11 @@ fn typed_value(
                 .collect::<Option<Vec<_>>>()
         };
         let items = json.as_array()?;
-        if items.is_empty() {
-            return Some(None);
-        }
-        // A list of strings first; failing that, a list holding one list.
+        // The exact [] clear has already been filtered by payload bytes.
+        // Both [ ] and [[]] decode to a present list with zero elements
+        // (common/payload/payload.go:90-95 and
+        // common/searchattribute/sadefs/encode_value.go:65-66,110-129 @ v1.32.0).
         let list = strings(items).or_else(|| match items.as_slice() {
-            [serde_json::Value::Null] => Some(Vec::new()),
             [serde_json::Value::Array(inner)] => strings(inner),
             _ => None,
         })?;
@@ -316,8 +662,8 @@ fn is_negative_zero_literal(data: &[u8]) -> bool {
     inner == "-0"
 }
 
-/// Parse a time as Go's `time.Time` reads it from JSON under the Go 1.26.2
-/// that v1.31.0 builds with (`go.mod:3 @ v1.31.0`). `Time.UnmarshalJSON`
+/// Parse a time as Go's `time.Time` reads it from JSON under the Go 1.26.8
+/// that v1.32.0 builds with (`go.mod:3 @ v1.32.0`). `Time.UnmarshalJSON`
 /// hands the text between the quotes to `parseStrictRFC3339`, whose strict
 /// checks are switched off, so whatever `time.Parse(time.RFC3339, text)`
 /// accepts is accepted (`time/time.go:1604-1616`,
@@ -331,7 +677,7 @@ fn is_negative_zero_literal(data: &[u8]) -> bool {
 ///
 /// A value whose offset is 24 hours or more is returned in UTC, so that it
 /// can be written back as RFC 3339. Tokeira refuses one whose instant in UTC
-/// falls in a year outside 0000 to 9999, which v1.31.0 accepts.
+/// falls in a year outside 0000 to 9999, which v1.32.0 accepts.
 fn go_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
     let digit = |bytes: &[u8], index: usize| -> Option<u32> {
         bytes
@@ -438,7 +784,7 @@ fn go_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
 /// `serde_json`: inside a string, a byte that is not valid UTF-8 and an
 /// escape of a surrogate without its pair each become U+FFFD instead of
 /// failing the document (`encoding/json/decode.go` `unquoteBytes` in the Go
-/// toolchain v1.31.0 builds with).
+/// toolchain v1.32.0 builds with).
 fn go_json(data: &[u8]) -> Option<serde_json::Value> {
     // One U+FFFD for each invalid byte, as `utf8.DecodeRune` reports them.
     let mut text = String::with_capacity(data.len());
@@ -511,9 +857,9 @@ fn datetime_is_unescaped(value: &proto_common::Payload) -> bool {
     !value.data.contains(&b'\\')
 }
 
-/// `IndexedValueType.String()`, the form v1.31.0's message prints
-/// (`enums/v1/common.go-helpers.pb.go:28-37 @ go.temporal.io/api v1.62.8`).
-fn type_name(attr_type: SearchAttrType) -> &'static str {
+/// Short name shared by validation errors and payload metadata
+/// (enums/v1/common.pb.go:128-148 @ go.temporal.io/api v1.63.5).
+pub(crate) fn type_name(attr_type: SearchAttrType) -> &'static str {
     match attr_type {
         SearchAttrType::Keyword => "Keyword",
         SearchAttrType::KeywordList => "KeywordList",
@@ -530,7 +876,7 @@ fn encoding(value: &proto_common::Payload) -> Option<&[u8]> {
 }
 
 /// Whether `value` decodes as `attr_type`, as `sadefs.DecodeValue` judges it
-/// (`common/searchattribute/sadefs/encode_value.go:39-129 @ v1.31.0`). Only the
+/// (`common/searchattribute/sadefs/encode_value.go:40-134 @ v1.32.0`). Only the
 /// registered type counts: the payload's own `type` metadata is ignored.
 ///
 /// The value is decoded by its `encoding` metadata. `binary/null` is a nil
@@ -602,14 +948,14 @@ fn json_scalar_is(json: &serde_json::Value, attr_type: SearchAttrType) -> bool {
     }
 }
 
-/// The refused value as v1.31.0 prints it: the payload decoded without a type
+/// The refused value as v1.32.0 prints it: the payload decoded without a type
 /// and formatted with Go's `%v`
-/// (`common/searchattribute/validator.go:124-128 @ v1.31.0`).
+/// (`common/searchattribute/validator.go:156-160 @ v1.32.0`).
 ///
 /// A payload that does not decode at all is printed there as the payload's
 /// protobuf text form, whose spacing Go deliberately varies between builds.
 /// That case is written here in the same form with single spaces, so it is
-/// close to, not equal to, v1.31.0's text.
+/// close to, not equal to, v1.32.0's text.
 fn invalid_value_text(value: &proto_common::Payload) -> String {
     match encoding(value) {
         Some(b"binary/null") => "<nil>".to_owned(),
@@ -640,18 +986,58 @@ fn undecodable_payload_text(value: &proto_common::Payload) -> String {
         .map(|(key, bytes)| {
             format!(
                 "metadata:{{key:{} value:{}}}",
-                crate::go_quote::go_quote(key),
-                crate::go_quote::go_quote(&String::from_utf8_lossy(bytes))
+                prototext_quote(key.as_bytes()),
+                prototext_quote(bytes)
             )
         })
         .collect();
     if !value.data.is_empty() {
-        fields.push(format!(
-            "data:{}",
-            crate::go_quote::go_quote(&String::from_utf8_lossy(&value.data))
-        ));
+        fields.push(format!("data:{}", prototext_quote(&value.data)));
     }
     format!("value from <{}>", fields.join(" "))
+}
+
+/// Quote a string or bytes field as the protobuf text format writes it in a
+/// message's `String()`, which is how v1.32.0 prints the payload
+/// (`common/searchattribute/validator.go:159, 179 @ v1.32.0`; `appendString`,
+/// `internal/encoding/text/encode.go:118-164` in google.golang.org/protobuf
+/// v1.36.11, the version v1.32.0 builds with, `go.mod:85 @ v1.32.0`; its
+/// `Format` leaves ASCII-only output off).
+///
+/// A quote, a backslash, a line feed, a carriage return and a tab take a
+/// backslash; any other control character, delete, and each byte that isn't
+/// part of a well-formed UTF-8 character are `\x` and two lower-case hex
+/// digits; a character from U+0080 to U+009F is `\u` and four; every other
+/// character, non-ASCII included, stands for itself. So the bytes `caf` `e9`
+/// are `"caf\xe9"` and `café` is `"café"`. Go decodes each byte of a malformed
+/// sequence on its own, as Rust's UTF-8 chunks split them, so the escapes
+/// match byte for byte.
+fn prototext_quote(bytes: &[u8]) -> String {
+    let mut quoted = String::with_capacity(bytes.len() + 2);
+    quoted.push('"');
+    for chunk in bytes.utf8_chunks() {
+        for character in chunk.valid().chars() {
+            match character {
+                '"' => quoted.push_str("\\\""),
+                '\\' => quoted.push_str("\\\\"),
+                '\n' => quoted.push_str("\\n"),
+                '\r' => quoted.push_str("\\r"),
+                '\t' => quoted.push_str("\\t"),
+                '\0'..='\u{1f}' | '\u{7f}' => {
+                    quoted.push_str(&format!("\\x{:02x}", u32::from(character)));
+                }
+                '\u{80}'..='\u{9f}' => {
+                    quoted.push_str(&format!("\\u{:04x}", u32::from(character)));
+                }
+                character => quoted.push(character),
+            }
+        }
+        for byte in chunk.invalid() {
+            quoted.push_str(&format!("\\x{byte:02x}"));
+        }
+    }
+    quoted.push('"');
+    quoted
 }
 
 /// Go's `%v` of a value `json.Unmarshal` decoded into an `any`: `<nil>`, a
@@ -689,8 +1075,8 @@ fn go_value_text(json: &serde_json::Value) -> String {
 /// Go's `%v` of a `float64`, which is `strconv.FormatFloat(value, 'g', -1, 64)`:
 /// the shortest digits that read back as the value, in exponent form when the
 /// decimal exponent is below -4 or at least 6, with an exponent of at least two
-/// digits (`fmt/print.go`, `strconv/ftoa.go` in the Go toolchain that v1.31.0
-/// builds with, `go.mod:3 @ v1.31.0`). A whole number from JSON is a `float64`
+/// digits (`fmt/print.go`, `strconv/ftoa.go` in the Go toolchain that v1.32.0
+/// builds with, `go.mod:3 @ v1.32.0`). A whole number from JSON is a `float64`
 /// too, so 1234567 prints as `1.234567e+06`.
 fn go_float_text(value: f64) -> String {
     if value == 0.0 {

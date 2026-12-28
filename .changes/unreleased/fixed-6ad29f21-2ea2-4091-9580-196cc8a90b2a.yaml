@@ -1,0 +1,5 @@
+kind: fixed
+body: External cancellation requests preserve the supplied reason in the sending workflow’s history and as the cancellation cause in the target’s history.
+time: 2026-12-21T00:50:30+00:00
+custom:
+    Slice: 6ad29f21-2ea2-4091-9580-196cc8a90b2a

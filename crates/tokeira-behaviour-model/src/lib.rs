@@ -1,4 +1,4 @@
-//! Independent, pure decisions derived from Temporal server v1.31.0.
+//! Independent, pure decisions derived from Temporal server v1.32.0.
 //!
 //! Expected behaviour must not inherit the implementation it evaluates. This crate
 //! therefore cannot depend on Tokeira's kernel, runtime, edge, storage, or

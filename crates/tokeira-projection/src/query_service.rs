@@ -6,37 +6,152 @@
 //! encoding, and namespace resolution happen here so that the store
 //! implementations stay purely mechanical.
 
+use std::collections::HashMap;
+
 use crate::visibility_api::{
     ActivityExecutionSummary, CountActivityExecutionsRequest, CountActivityExecutionsResponse,
     CountWorkflowExecutionsRequest, CountWorkflowExecutionsResponse, GroupCount,
     ListActivityExecutionsRequest, ListActivityExecutionsResponse, ListWorkflowExecutionsRequest,
     ListWorkflowExecutionsResponse, SearchAttributeLookup, VisibilityApi, WorkflowExecutionSummary,
 };
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 use async_trait::async_trait;
 use tokeira_types::{ArchetypeId, NamespaceId};
 use uuid::Uuid;
 
 use crate::{
-    filter::compile_filter,
+    filter::{CompiledQuery, QueryRefusal, QuerySurface, SqlFailure, compile_query},
     store::VisibilityStore,
-    types::{GroupByField, PageBounds, PageToken, RollupDimension, SortOrder, SystemField},
+    types::{
+        CountResult, GroupByField, PageBounds, PageToken, RollupDimension, SearchAttrType,
+        SortOrder, SystemField,
+    },
 };
 
 /// A caller-supplied visibility expression that cannot be parsed, typed, or
-/// resolved against the namespace search-attribute registry.
+/// resolved against the namespace search-attribute registry. It displays as the
+/// whole `INVALID_ARGUMENT` message `1.32.0` sends, `invalid query: ` followed by the
+/// converter's text (`ConverterError.ToInvalidArgument`,
+/// `common/persistence/visibility/store/query/errors.go:34-36 @ v1.32.0`); the field
+/// holds the converter's text alone.
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
+#[error("invalid query: {0}")]
 pub struct InvalidVisibilityQuery(pub String);
 
+/// A visibility query accepted by the converter but rejected by SQL.
+/// The edge forwards this message unchanged with UNAVAILABLE, as in
+/// common/persistence/visibility/store/sql/visibility_store.go:97-102 @ v1.32.0.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct VisibilityQueryFailed(pub String);
+
+/// The SQL store chooses a different error prefix for a list and a count.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Operation {
+    List,
+    Count,
+}
+
+/// Conversion and execution can fail independently. List operations must
+/// decode their cursor between the two even when the SQL failure is known
+/// in advance (common/persistence/visibility/store/sql/visibility_store.go:383-423 @ v1.32.0).
+pub(crate) type PreparedQuery = Result<CompiledQuery, VisibilityQueryFailed>;
+
+/// Only conversion and registry errors interrupt preparation. The returned
+/// result carries any SQL failure to the operation's execution step.
+pub(crate) async fn prepare_query<S: VisibilityStore + ?Sized>(
+    store: &S,
+    query: Option<&str>,
+    namespace_id: NamespaceId,
+    surface: QuerySurface,
+    operation: Operation,
+) -> Result<PreparedQuery> {
+    let error = match compile_query(query, namespace_id, store, surface).await {
+        Ok(compiled) => return Ok(Ok(compiled)),
+        Err(error) => error,
+    };
+    let error = match error.downcast::<QueryRefusal>() {
+        Ok(refusal) => return Err(InvalidVisibilityQuery(refusal.0).into()),
+        Err(other) => other.downcast::<SqlFailure>()?,
+    };
+    // Both list endpoints use listExecutionsInternal. Grouped counts
+    // share a third prefix (common/persistence/visibility/store/sql/visibility_store.go:291-299,420-422,644-650,704-707 @ v1.32.0).
+    let prefix = match (operation, surface) {
+        (Operation::List, _) => "ListWorkflowExecutions operation failed.",
+        (Operation::Count, _) if error.grouped => "CountExecutions operation failed.",
+        (Operation::Count, QuerySurface::Activity(_) | QuerySurface::Component) => {
+            "CountChasmExecutions operation failed. Query failed"
+        }
+        (Operation::Count, QuerySurface::Workflow) => "CountWorkflowExecutions operation failed.",
+    };
+    Ok(Err(VisibilityQueryFailed(format!("{prefix}: {error}"))))
+}
+
+fn list_page(size: usize, token: Option<&str>, sort: SortOrder) -> Result<PageBounds> {
+    let after = token.map(PageToken::decode).transpose()?;
+    if let Some(cursor) = &after {
+        cursor.check_order(sort)?;
+    }
+    Ok(PageBounds {
+        // The workflow edge supplies a positive size. Scans and direct callers
+        // can still pass zero (service/frontend/workflow_handler.go:2736-2739 @ v1.32.0).
+        limit: size.clamp(1, crate::types::MAX_PAGE_SIZE),
+        after,
+    })
+}
+
+/// Read workflow and activity visibility with a caller-independent archetype scope.
 #[derive(Debug)]
 pub struct VisibilityQueryService<S> {
     store: S,
 }
 
 impl<S> VisibilityQueryService<S> {
+    /// Use the same store for attribute resolution and execution reads.
     pub fn new(store: S) -> Self {
         Self { store }
+    }
+}
+
+impl<S: VisibilityStore> VisibilityQueryService<S> {
+    async fn count(
+        &self,
+        namespace_id: NamespaceId,
+        archetype: ArchetypeId,
+        CompiledQuery {
+            mut filter,
+            group_by,
+        }: CompiledQuery,
+    ) -> Result<CountResult> {
+        // Force scope after conversion even when the query names a division.
+        // A workflow's implicit IS NULL reaches the store intact so the rollup
+        // and the divided runs can be read in the same snapshot.
+        filter.archetype = Some(archetype);
+        let grouped = group_by.is_some();
+        let result = if filter.expr.is_none()
+            && group_by == Some(GroupByField::System(SystemField::ExecutionStatus))
+        {
+            self.store
+                .count_from_rollup(namespace_id, archetype, RollupDimension::ExecutionStatus)
+                .await
+        } else {
+            self.store
+                .count_executions(namespace_id, &filter, group_by)
+                .await
+        };
+        // Only the compiled query identifies a grouped count. Both surfaces
+        // and the rollup use the same prefix. Context keeps typed causes
+        // such as persistence exhaustion available to the edge
+        // (common/persistence/visibility/store/sql/visibility_store.go:291-299,644-650,704-707 @ v1.32.0).
+        result.map_err(|error| {
+            if grouped && !error.is::<VisibilityQueryFailed>() {
+                let failure =
+                    VisibilityQueryFailed(format!("CountExecutions operation failed.: {error}"));
+                error.context(failure)
+            } else {
+                error
+            }
+        })
     }
 }
 
@@ -50,24 +165,24 @@ where
         req: ListWorkflowExecutionsRequest,
     ) -> Result<ListWorkflowExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
-        // Scope to the workflow archetype so the shared index never lists
-        // activities (or other archetypes) through the workflow endpoint
-        // (Requirement 13.1). Set after compiling the user query — no escape.
+        let prepared = prepare_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Workflow,
+            Operation::List,
+        )
+        .await?;
+        let page = list_page(
+            req.page_size,
+            req.next_page_token.as_deref(),
+            SortOrder::Workflow,
+        )?;
+        let mut filter = prepared?.filter;
         filter.archetype = Some(ArchetypeId::WORKFLOW);
-        let page = PageBounds {
-            limit: req.page_size.clamp(1, crate::types::MAX_PAGE_SIZE),
-            after: req
-                .next_page_token
-                .as_deref()
-                .map(PageToken::decode)
-                .transpose()?,
-        };
         let result = self
             .store
-            .list_executions(namespace_id, &filter, SortOrder::Default, &page)
+            .list_executions(namespace_id, &filter, SortOrder::Workflow, &page)
             .await?;
         Ok(ListWorkflowExecutionsResponse {
             executions: result.rows.into_iter().map(map_summary).collect(),
@@ -80,50 +195,17 @@ where
         req: CountWorkflowExecutionsRequest,
     ) -> Result<CountWorkflowExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
-        // Workflow-scoped count: the unfiltered grouped paths below already pin
-        // `ArchetypeId::WORKFLOW` on the rollup; pin it on the filtered path too so
-        // a query-filtered count never spans archetypes (Requirement 13.1).
-        filter.archetype = Some(ArchetypeId::WORKFLOW);
-        let group_by = parse_group_by(req.group_by.as_deref(), namespace_id, &self.store).await?;
-        let result = match (&filter.expr, &group_by) {
-            // This service answers the workflow visibility endpoints, so the
-            // rollup is scoped to the workflow archetype.
-            (None, Some(GroupByField::System(SystemField::ExecutionStatus))) => {
-                self.store
-                    .count_from_rollup(
-                        namespace_id,
-                        ArchetypeId::WORKFLOW,
-                        RollupDimension::ExecutionStatus,
-                    )
-                    .await?
-            }
-            (None, Some(GroupByField::System(SystemField::WorkflowType))) => {
-                self.store
-                    .count_from_rollup(
-                        namespace_id,
-                        ArchetypeId::WORKFLOW,
-                        RollupDimension::WorkflowType,
-                    )
-                    .await?
-            }
-            (None, Some(GroupByField::System(SystemField::TaskQueue))) => {
-                self.store
-                    .count_from_rollup(
-                        namespace_id,
-                        ArchetypeId::WORKFLOW,
-                        RollupDimension::TaskQueue,
-                    )
-                    .await?
-            }
-            _ => {
-                self.store
-                    .count_executions(namespace_id, &filter, group_by)
-                    .await?
-            }
-        };
+        let compiled = prepare_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Workflow,
+            Operation::Count,
+        )
+        .await??;
+        let result = self
+            .count(namespace_id, ArchetypeId::WORKFLOW, compiled)
+            .await?;
         Ok(CountWorkflowExecutionsResponse {
             total_count: result.total_count,
             groups: result
@@ -143,19 +225,21 @@ where
         req: ListActivityExecutionsRequest,
     ) -> Result<ListActivityExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
-        // Force the activity archetype the edge resolved; no caller escape (Req 13.1).
+        let prepared = prepare_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Activity(archetype_id),
+            Operation::List,
+        )
+        .await?;
+        let page = list_page(
+            req.page_size,
+            req.next_page_token.as_deref(),
+            SortOrder::Default,
+        )?;
+        let mut filter = prepared?.filter;
         filter.archetype = Some(archetype_id);
-        let page = PageBounds {
-            limit: req.page_size.clamp(1, crate::types::MAX_PAGE_SIZE),
-            after: req
-                .next_page_token
-                .as_deref()
-                .map(PageToken::decode)
-                .transpose()?,
-        };
         let result = self
             .store
             .list_executions(namespace_id, &filter, SortOrder::Default, &page)
@@ -172,36 +256,15 @@ where
         req: CountActivityExecutionsRequest,
     ) -> Result<CountActivityExecutionsResponse> {
         let namespace_id = parse_namespace(&req.namespace)?;
-        let mut filter = compile_filter(req.query.as_deref(), namespace_id, &self.store)
-            .await
-            .map_err(|error| InvalidVisibilityQuery(error.to_string()))?;
-        filter.archetype = Some(archetype_id);
-        let group_by = parse_group_by(req.group_by.as_deref(), namespace_id, &self.store).await?;
-        let result = match (&filter.expr, &group_by) {
-            // Unfiltered grouped counts read the archetype-scoped striped rollup,
-            // pinned to the activity archetype the edge resolved.
-            (None, Some(GroupByField::System(SystemField::ExecutionStatus))) => {
-                self.store
-                    .count_from_rollup(namespace_id, archetype_id, RollupDimension::ExecutionStatus)
-                    .await?
-            }
-            (None, Some(GroupByField::System(SystemField::WorkflowType))) => {
-                self.store
-                    .count_from_rollup(namespace_id, archetype_id, RollupDimension::WorkflowType)
-                    .await?
-            }
-            (None, Some(GroupByField::System(SystemField::TaskQueue))) => {
-                self.store
-                    .count_from_rollup(namespace_id, archetype_id, RollupDimension::TaskQueue)
-                    .await?
-            }
-            // The filtered path honours `filter.archetype` directly.
-            _ => {
-                self.store
-                    .count_executions(namespace_id, &filter, group_by)
-                    .await?
-            }
-        };
+        let compiled = prepare_query(
+            &self.store,
+            req.query.as_deref(),
+            namespace_id,
+            QuerySurface::Activity(archetype_id),
+            Operation::Count,
+        )
+        .await??;
+        let result = self.count(namespace_id, archetype_id, compiled).await?;
         Ok(CountActivityExecutionsResponse {
             total_count: result.total_count,
             groups: result
@@ -217,6 +280,19 @@ where
 
     async fn apply_deletion(&self, tombstone: tokeira_storage::ProjectionRecord) -> Result<()> {
         self.store.apply_deletion(&tombstone).await
+    }
+
+    async fn registered_search_attributes(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Option<HashMap<String, SearchAttrType>>> {
+        Ok(Some(
+            self.store
+                .registered_attrs(namespace_id)
+                .await?
+                .into_iter()
+                .collect(),
+        ))
     }
 
     async fn search_attribute_types(
@@ -246,46 +322,6 @@ fn parse_namespace(input: &str) -> Result<NamespaceId> {
     Ok(NamespaceId(Uuid::parse_str(input)?))
 }
 
-async fn parse_group_by<S: VisibilityStore>(
-    input: Option<&str>,
-    namespace_id: NamespaceId,
-    store: &S,
-) -> Result<Option<GroupByField>> {
-    let Some(input) = input.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    let system = match input {
-        "ExecutionStatus" => Some(SystemField::ExecutionStatus),
-        "WorkflowType" => Some(SystemField::WorkflowType),
-        "TaskQueue" => Some(SystemField::TaskQueue),
-        "WorkflowId" => Some(SystemField::WorkflowId),
-        "RunId" => Some(SystemField::RunId),
-        "StartTime" => Some(SystemField::StartTime),
-        "ExecutionTime" => Some(SystemField::ExecutionTime),
-        "CloseTime" => Some(SystemField::CloseTime),
-        "HistoryLength" => Some(SystemField::HistoryLength),
-        "ExecutionDuration" => Some(SystemField::ExecutionDuration),
-        "StateTransitionCount" => Some(SystemField::StateTransitionCount),
-        "HistorySizeBytes" => Some(SystemField::HistorySizeBytes),
-        "ParentWorkflowId" => Some(SystemField::ParentWorkflowId),
-        "ParentRunId" => Some(SystemField::ParentRunId),
-        "RootWorkflowId" => Some(SystemField::RootWorkflowId),
-        "RootRunId" => Some(SystemField::RootRunId),
-        _ => None,
-    };
-    if let Some(field) = system {
-        return Ok(Some(GroupByField::System(field)));
-    }
-    let Some(attr) = store.resolve_attr(namespace_id, input).await? else {
-        return Err(anyhow!("unknown search attribute: {input}"));
-    };
-    Ok(Some(GroupByField::Custom {
-        name: input.to_string(),
-        attr_id: attr.attr_id,
-        attr_type: attr.attr_type,
-    }))
-}
-
 fn map_summary(row: crate::types::ExecutionRow) -> WorkflowExecutionSummary {
     WorkflowExecutionSummary {
         namespace: row.namespace_id.0.to_string(),
@@ -308,12 +344,25 @@ fn map_summary(row: crate::types::ExecutionRow) -> WorkflowExecutionSummary {
         // APIs return it just as Describe does; dropping it here made indexed
         // filtering succeed while the matching execution's public payload was
         // empty (`ListWorkflowExecutions` response construction,
-        // visibility_manager_impl.go @ v1.31.0).
+        // visibility_manager_impl.go @ v1.32.0).
         search_attributes: row.search_attributes,
     }
 }
 
-fn map_activity_summary(row: crate::types::ExecutionRow) -> ActivityExecutionSummary {
+fn map_activity_summary(mut row: crate::types::ExecutionRow) -> ActivityExecutionSummary {
+    // The visibility writer overrides a supplied division. Only numbered
+    // CHASM fields are split out of the list's public map. Do this on the
+    // reply so Describe still reads the original attributes
+    // (service/history/visibility_queue_task_executor.go:482-486,
+    // common/persistence/visibility/visibility_manager_impl.go:272-282,
+    // common/searchattribute/sadefs/constants.go:375-385 and
+    // chasm/lib/activity/frontend.go:208-214 @ v1.32.0).
+    if row.archetype_id == crate::STORED_ACTIVITY_ARCHETYPE {
+        row.search_attributes.0.insert(
+            crate::NAMESPACE_DIVISION.to_owned(),
+            tokeira_types::SearchAttrValue::Keyword(crate::ACTIVITY_DIVISION.to_owned()),
+        );
+    }
     ActivityExecutionSummary {
         namespace: row.namespace_id.0.to_string(),
         // Generic business identity / execution type carry the activity id / type.
@@ -325,23 +374,22 @@ fn map_activity_summary(row: crate::types::ExecutionRow) -> ActivityExecutionSum
         // the `ActivityExecutionStatus` wire enum.
         status_keyword: row.status_keyword,
         schedule_time: Some(row.start_time),
+        execution_time: row.execution_time,
         close_time: row.close_time,
         // `transition_count` → `state_transition_count` (Requirement 10.14).
         state_transition_count: row.transition_count,
         state_size_bytes: row.history_size_bytes,
         execution_duration: row.execution_duration,
-        // The row carries the custom attributes that selected it. Returning that
-        // full image matches v1.31.0 and lets clients inspect the matched value.
         search_attributes: row.search_attributes,
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         memory::InMemoryVisibilityStore, sink::ProjectionSink, store::VisibilityStore,
-        types::SearchAttrType, visibility_sink::VisibilitySink,
+        visibility_sink::VisibilitySink,
     };
     use time::OffsetDateTime;
     use tokeira_storage::{ProjectionContext, ProjectionRecord};
@@ -350,6 +398,8 @@ mod tests {
         TaskQueueName, TransitionSeq, WorkflowId, WorkflowType,
     };
     use uuid::Uuid;
+
+    pub(crate) mod grouping;
 
     #[tokio::test]
     async fn search_attribute_types_reports_types_and_the_first_unregistered_key() {
@@ -365,6 +415,21 @@ mod tests {
                 .expect("register custom SA");
         }
         let svc = VisibilityQueryService::new(store);
+        assert_eq!(
+            svc.registered_search_attributes(namespace_id)
+                .await
+                .unwrap(),
+            Some(HashMap::from([
+                ("CustomKeywordField".into(), SearchAttrType::Keyword),
+                ("CustomIntField".into(), SearchAttrType::Int),
+            ]))
+        );
+        assert_eq!(
+            svc.registered_search_attributes(NamespaceId(Uuid::from_u128(8)))
+                .await
+                .unwrap(),
+            Some(HashMap::new())
+        );
         let keys = |names: &[&str]| {
             names
                 .iter()
@@ -529,6 +594,7 @@ mod tests {
         act.context.archetype_id = activity;
         act.context.workflow_type = WorkflowType("MyActivity".to_string());
         act.context.transition_count = 5;
+        act.context.execution_time = Some(act.context.start_time + time::Duration::seconds(10));
         sink.apply(&act, 0).await.unwrap();
 
         let service = VisibilityQueryService::new(store);
@@ -552,6 +618,20 @@ mod tests {
         assert_eq!(a.activity_type, "MyActivity"); // execution_type, not the workflow type
         assert_eq!(a.task_queue, "act-q");
         assert_eq!(a.status_keyword, "Running");
+        assert_eq!(a.execution_time, act.context.execution_time);
+        let paused = service
+            .list_activities(
+                activity,
+                ListActivityExecutionsRequest {
+                    namespace: namespace_id.0.to_string(),
+                    query: Some("ExecutionStatus = 'Paused'".into()),
+                    page_size: 10,
+                    next_page_token: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(paused.executions.is_empty());
         assert_eq!(a.state_transition_count, 5); // generic transition_count (Req 10.14)
 
         // The workflow endpoint excludes the activity (the leak fix, end to end).
@@ -574,7 +654,6 @@ mod tests {
                 CountActivityExecutionsRequest {
                     namespace: namespace_id.0.to_string(),
                     query: None,
-                    group_by: None,
                 },
             )
             .await
@@ -702,6 +781,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first.executions.len(), 1);
+        assert_eq!(first.executions[0].workflow_id, "wf-a");
         assert!(first.next_page_token.is_some());
 
         let second = service
@@ -721,18 +801,53 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_workflows_rejects_invalid_page_token() {
+    async fn lists_reject_malformed_and_wrong_order_tokens() {
         let (namespace_id, service) = build_service().await;
-        let error = service
-            .list_workflows(ListWorkflowExecutionsRequest {
-                namespace: namespace_id.0.to_string(),
-                query: None,
-                page_size: 10,
-                next_page_token: Some("nope".to_string()),
-            })
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("malformed page token"));
+        let token = |sort_order| {
+            PageToken {
+                close_time: None,
+                start_time: OffsetDateTime::UNIX_EPOCH,
+                run_key: RunKey(Uuid::nil()),
+                sort_order,
+            }
+            .encode()
+            .unwrap()
+        };
+        for malformed in [true, false] {
+            let workflow = service
+                .list_workflows(ListWorkflowExecutionsRequest {
+                    namespace: namespace_id.0.to_string(),
+                    query: None,
+                    page_size: 10,
+                    next_page_token: Some(if malformed {
+                        "nope".into()
+                    } else {
+                        token(SortOrder::Default)
+                    }),
+                })
+                .await
+                .unwrap_err();
+            let activity = service
+                .list_activities(
+                    ArchetypeId(17),
+                    ListActivityExecutionsRequest {
+                        namespace: namespace_id.0.to_string(),
+                        query: None,
+                        page_size: 10,
+                        next_page_token: Some(if malformed {
+                            "nope".into()
+                        } else {
+                            token(SortOrder::Workflow)
+                        }),
+                    },
+                )
+                .await
+                .unwrap_err();
+            for error in [workflow, activity] {
+                assert!(error.is::<crate::InvalidVisibilityPageToken>());
+                assert!(error.to_string().contains("restart from its first page"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -742,7 +857,6 @@ mod tests {
             .count_workflows(CountWorkflowExecutionsRequest {
                 namespace: namespace_id.0.to_string(),
                 query: None,
-                group_by: None,
             })
             .await
             .unwrap();
@@ -751,12 +865,23 @@ mod tests {
         let grouped = service
             .count_workflows(CountWorkflowExecutionsRequest {
                 namespace: namespace_id.0.to_string(),
-                query: Some("CustomKeyword = \"blue\"".to_string()),
-                group_by: Some("TaskQueue".to_string()),
+                query: Some("CustomKeyword = \"blue\" GROUP BY ExecutionStatus".to_string()),
             })
             .await
             .unwrap();
         assert_eq!(grouped.total_count, 2);
-        assert_eq!(grouped.groups.len(), 2);
+        assert_eq!(
+            grouped.groups,
+            vec![
+                GroupCount {
+                    value: "Running".into(),
+                    count: 1
+                },
+                GroupCount {
+                    value: "Completed".into(),
+                    count: 1
+                },
+            ]
+        );
     }
 }

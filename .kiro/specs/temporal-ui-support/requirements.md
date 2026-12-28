@@ -39,7 +39,7 @@ This feature enables the Temporal UI to connect to tokeirad, either through the 
 
 1. WHEN a GetClusterInfo request is received, THE WorkflowServiceGrpc SHALL return a GetClusterInfoResponse containing the cluster name, server version, and cluster identifier.
 2. THE WorkflowServiceGrpc SHALL delegate to the existing `OperatorApi::cluster_info()` method to retrieve cluster metadata.
-3. THE WorkflowServiceGrpc SHALL populate the `supported_clients` map with an empty map (no client version restrictions).
+3. THE WorkflowServiceGrpc SHALL set every other field as Requirement 5 of [edge-describe-pending](../edge-describe-pending/requirements.md) says.
 4. THE WorkflowServiceGrpc SHALL pass the GetClusterInfo request through Edge_Interceptors for authorization before returning the response.
 
 ### Requirement 3: Namespace Listing — ListNamespaces
@@ -147,8 +147,8 @@ These semantics are verified against `service/frontend/workflow_handler.go`,
 
 #### Acceptance Criteria
 
-1. WHEN a DescribeTaskQueue request is received, THE WorkflowServiceGrpc SHALL return one poller entry per worker identity observed on the specified task queue during the preceding five minutes.
-2. WHEN no worker identity has been observed on the specified task queue during the preceding five minutes, THE WorkflowServiceGrpc SHALL return an empty pollers list.
+1. WHEN a DescribeTaskQueue request is received, THE WorkflowServiceGrpc SHALL return one poller entry per worker identity observed polling the specified task queue for the requested type (workflow, activity or Nexus) during the preceding five minutes. An identity that polls for two deployment versions has one entry for each.
+2. WHEN no worker identity has been observed polling the specified task queue for the requested type during the preceding five minutes, THE WorkflowServiceGrpc SHALL return an empty pollers list.
 3. THE WorkflowServiceGrpc SHALL pass the request through Edge_Interceptors for authorization before returning the response.
 4. WHEN the same worker identity polls repeatedly, THE WorkflowServiceGrpc SHALL return one entry whose last_access_time reflects its latest poll observation.
 5. WHEN a poll returns a task or reaches its long-poll deadline, THE Edge_Layer SHALL refresh that identity's last_access_time at poll completion.

@@ -18,16 +18,91 @@ use crate::{
     WorkerComputeActionFinalizeResult, WorkerComputeControllerAdmission,
     WorkerComputeControllerClaim, WorkerComputeControllerCommitResult,
     WorkerComputeControllerHealthView, WorkerComputeControllerRecord, WorkerComputeHealthFilter,
-    WorkerComputeProviderAction, WorkerComputeQueueSample, WorkerComputeRepository,
+    WorkerComputeProviderAction, WorkerComputeProviderCheck, WorkerComputeQueueSample,
+    WorkerComputeRepository,
 };
 use anyhow::Result;
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 use time::OffsetDateTime;
 use tokeira_types::{ControllerInstanceKey, IncarnationId, NamespaceId};
 
 #[async_trait]
 impl<R: WorkerComputeRepository + ?Sized> WorkerComputeRepository for HookedRepository<Arc<R>> {
+    async fn load_controller(
+        &self,
+        key: &ControllerInstanceKey,
+    ) -> Result<Option<WorkerComputeControllerRecord>> {
+        let call = self.call(
+            "WorkerComputeRepository",
+            "load_controller",
+            StoreAccess::Read,
+            controller_key(key),
+        )?;
+        self.invoke(
+            call,
+            self.inner.load_controller(key),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
+    async fn load_provider_checks(
+        &self,
+        deployment: &crate::DeploymentKey,
+        build_ids: &[&str],
+    ) -> Result<BTreeMap<String, WorkerComputeProviderCheck>> {
+        let call = self.call(
+            "WorkerComputeRepository",
+            "load_provider_checks",
+            StoreAccess::Read,
+            vec![ResourceKey::Namespace(deployment.namespace_id)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.load_provider_checks(deployment, build_ids),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
+    async fn record_provider_check(
+        &self,
+        key: &ControllerInstanceKey,
+        namespace_name: &str,
+        expected_revision: Option<u64>,
+        check: WorkerComputeProviderCheck,
+    ) -> Result<bool> {
+        let call = self.call(
+            "WorkerComputeRepository",
+            "record_provider_check",
+            StoreAccess::Write(vec![WriteDomain::ControlPlane]),
+            controller_key(key),
+        )?;
+        self.invoke(
+            call,
+            self.inner
+                .record_provider_check(key, namespace_name, expected_revision, check),
+            |written| {
+                outcomes::completion(if *written {
+                    StoreOutcome::Applied
+                } else {
+                    StoreOutcome::Conflict
+                })
+            },
+            |fault| {
+                if fault == super::super::StoreFault::SerializationConflict {
+                    Ok(false)
+                } else {
+                    faults::raw(fault)
+                }
+            },
+        )
+        .await
+    }
+
     async fn list_controllers(
         &self,
         namespace_id: NamespaceId,

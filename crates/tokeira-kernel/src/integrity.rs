@@ -7,12 +7,12 @@
 //! it) are given `last_event_id + 1` for their `WorkflowTaskScheduled` and
 //! `+ 2` for their `WorkflowTaskStarted`; the worker holding a started task sees
 //! history only up to those ids, and the update request delivered with a
-//! speculative task points at the reserved Scheduled id. v1.31.0 keeps those
+//! speculative task points at the reserved Scheduled id. v1.32.0 keeps those
 //! ids valid by structure: external events wait in a buffer during the request,
 //! and at transaction close a speculative task is converted before the buffer
-//! is flushed (`closeTransaction`, mutable_state_impl.go:7086-7100;
+//! is flushed (`closeTransaction`, mutable_state_impl.go:7667-7689;
 //! `convertSpeculativeWorkflowTaskToNormal`,
-//! workflow_task_state_machine.go:1466-1537 @ v1.31.0). The kernel instead
+//! workflow_task_state_machine.go:1517-1588 @ v1.32.0). The kernel instead
 //! decides at append time, so this check refuses a transition in which any
 //! path got that wrong, rather than letting it commit:
 //!
@@ -23,9 +23,9 @@
 //!   a task that is written lands its Scheduled and Started exactly on them.
 //!
 //! The check is pure and linear in the transition's events, and runs in release
-//! builds: a refused transition commits nothing, the outcome v1.31.0 gives when
+//! builds: a refused transition commits nothing, the outcome v1.32.0 gives when
 //! a speculative task's Scheduled id disagrees with its reserved one ("it could
-//! be a bug", workflow_task_state_machine.go:1501-1503 @ v1.31.0).
+//! be a bug", workflow_task_state_machine.go:1552-1554 @ v1.32.0).
 
 use tokeira_types::LogicalTaskSeq;
 
@@ -84,8 +84,8 @@ impl PriorTask {
     /// A speculative task holds them from scheduling. A retry task holds them
     /// only once started: before that no worker has seen them, so an event may
     /// take a scheduled retry task's id and the task gets new ids when it starts
-    /// (`AddWorkflowTaskStartedEvent`, workflow_task_state_machine.go:559-576
-    /// @ v1.31.0).
+    /// (`AddWorkflowTaskStartedEvent`, workflow_task_state_machine.go:571-588
+    /// @ v1.32.0).
     ///
     /// Only a task whose reserved Scheduled id is still the run's next id is
     /// protected. A task that already lost it did so before this check existed,
@@ -285,6 +285,7 @@ mod tests {
             schedule_to_start_deadline: None,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             logical_seq: SEQ,
             scheduled_event_id: scheduled,
@@ -304,6 +305,8 @@ mod tests {
 
     fn event(event_id: i64, kind: HistoryEventKind) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: OffsetDateTime::UNIX_EPOCH,
             kind,
@@ -373,6 +376,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 

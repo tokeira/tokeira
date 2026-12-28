@@ -182,6 +182,13 @@ async fn invalid_inputs_are_named_and_do_not_write() {
             Err(ComponentQueryError::InvalidQuery(_))
         ));
     }
+    assert_eq!(
+        view.count(Some("Unknown = 1"))
+            .await
+            .unwrap_err()
+            .to_string(),
+        "invalid query: invalid search attribute: Unknown"
+    );
     for size in [0, MAX_PAGE_SIZE + 1] {
         assert!(matches!(
             view.list(ComponentQuery {
@@ -201,4 +208,42 @@ async fn invalid_inputs_are_named_and_do_not_write() {
         Err(ComponentQueryError::InvalidPageToken(_))
     ));
     assert_eq!(view.count(None).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn component_queries_separate_conversion_cursor_and_sql_failures() {
+    let view = handle(&InMemoryVisibilityStore::default(), 1, 1);
+    let query = "WorkflowId = ('x','y')";
+    for error in [
+        view.count(Some(query)).await.unwrap_err(),
+        view.list(ComponentQuery {
+            query: Some(query.into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err(),
+    ] {
+        let ComponentQueryError::Store(source) = error else {
+            panic!("{error}")
+        };
+        assert!(source.is::<crate::VisibilityQueryFailed>());
+        assert!(source.to_string().ends_with(
+            "ERROR: operator does not exist: character varying = record (SQLSTATE 42883)"
+        ));
+    }
+    for (query, invalid) in [(query, false), ("Unknown = 1", true)] {
+        let error = view
+            .list(ComponentQuery {
+                query: Some(query.into()),
+                next_page_token: Some("garbage".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        if invalid {
+            assert!(matches!(error, ComponentQueryError::InvalidQuery(_)));
+        } else {
+            assert!(matches!(error, ComponentQueryError::InvalidPageToken(_)));
+        }
+    }
 }

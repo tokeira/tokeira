@@ -18,7 +18,7 @@ pub(super) fn schedule(id: &str, retry: bool) -> WorkflowCommand {
         request_eager_execution: true,
         use_workflow_build_id: false,
         retry_policy: retry.then(|| RetryPolicy {
-            // A nonpositive uncapped interval ends retries (service/history/workflow/retry.go:100-107 @ v1.31.0).
+            // A nonpositive uncapped interval ends retries (service/history/workflow/retry.go:99-106 @ v1.32.0).
             initial_interval: Duration::nanoseconds(1),
             backoff_coefficient: 1.0,
             maximum_interval: None,
@@ -360,10 +360,6 @@ async fn eager_reply_loss_reload_and_both_timeouts_retry_normally() {
         stop(&runtime).await;
         let restored =
             Arc::new(InMemoryStore::from_snapshot(&store.snapshot().await.unwrap()).unwrap());
-        tokeira_storage::prepare_execution_placement(restored.as_ref())
-            .await
-            .unwrap();
-        restored.ensure_outbound_prepared().await.unwrap();
         let reloaded = TokeiraRuntime::new(
             restored.clone(),
             1,
@@ -469,8 +465,8 @@ proptest! {
 }
 
 // An eager start takes its scheduling transition's instant, and its schedule-to-close
-// deadline still fires before an equal start-to-close deadline, as v1.31.0's later start
-// stamp orders them (service/history/workflow/mutable_state_impl.go:4147 @ v1.31.0).
+// deadline still fires before an equal start-to-close deadline, as v1.32.0's later start
+// stamp orders them (service/history/workflow/mutable_state_impl.go:4416 @ v1.32.0).
 #[tokio::test]
 async fn eager_start_with_equal_close_timeouts_times_out_schedule_to_close() {
     let (store, runtime, first, _) = fixture().await;

@@ -111,8 +111,24 @@ that cluster's namespace mappings.
 
 ### HTTP request translation
 
-The handler converts the request body and `Content-*` headers into one Temporal
-Payload. General headers are lower-cased and preserve their first value while
+The listener captures the first value of each `Content-*` field before converting
+routing headers to text. The runtime reader uses these bytes for both starts and
+succeeded completions. For example, a quoted message type containing `ff` keeps
+that byte, and `message-type*0=a; message-type*1*=%FF` gives `61 ff`
+(`common/nexus/nexusrpc/api.go:53-63` and `common/nexus/payload_serializer.go:31-97 @ v1.32.0`,
+Go 1.26.8 `src/mime/mediatype.go:175-234,279-316`). Authorization precedes payload
+decoding. A decoding error produces a Nexus `BAD_REQUEST` with `invalid input`
+on start or `invalid result content` on completion. No worker task or workflow
+transition follows (`service/frontend/nexus_handler.go:438-450` and
+`service/frontend/nexus_completion_http_handler.go:219-236 @ v1.32.0`).
+
+The shared reader lowercases the media type before checking its syntax. It also
+lowercases the charset inside an extended value. For example, `İ` becomes a single
+`i`. A non-ASCII parameter name fails the token check before lowercasing
+(Go 1.26.8 `src/mime/mediatype.go:142-146,239-269,321-328` and
+`src/strings/strings.go:727-763`).
+
+General headers are lower-cased and preserve their first value while
 excluding content and callback headers. Callback URL/headers, links,
 `Nexus-Request-Id`, timeout, failure-support capability, arrival time, and
 endpoint name are preserved per the requirements policy tables.
@@ -138,6 +154,29 @@ requirements.md: sync `200`, async `201`, operation error `424`, cancel `202`,
 typed HandlerError statuses, upstream timeout `520`, worker failure-source,
 retryable, operation-state, content metadata, links, and legacy/modern failure
 selection.
+
+For a synchronous `unknown/nexus-content` result, the body is the worker's data
+and the metadata values are bytes. The edge prefixes each field name with
+`Content-`, skips the encoding marker and sets one length from the body.
+For example, a metadata value of `ff` goes into its field as one byte
+(`common/nexus/payload_serializer.go:120-130`, `common/nexus/nexusrpc/server.go:73-87`
+and `common/nexus/nexusrpc/api.go:65-69 @ v1.32.0`).
+
+The shared listener serves HTTP/1.1 and HTTP/2. The adapter takes the version
+from the request and validates each field separately so an invalid name cannot
+turn a successful response into an empty HTTP 500. On HTTP/1.1 it replaces
+each CR and LF with a space, then trims outer spaces and tabs. On HTTP/2 it
+omits a field containing any control byte except tab, including CR, LF and DEL.
+Both versions preserve high bytes and interior tabs (Go 1.26.8
+`src/net/http/header.go:139,198-208`, `src/net/textproto/textproto.go:127-135,148-150`,
+`src/net/http/h2_bundle.go:11096-11121` and
+`src/vendor/golang.org/x/net/http/httpguts/httplex.go:173,180-182,303-310`).
+
+**Decision for HTTP/1.1.** Go writes values containing NUL, DEL or another
+control byte that survives the replacements above. Those bytes are invalid
+in an HTTP field. Tokeira omits just that field because the safe header type
+rejects it (`http` 1.4.0 `src/header/value.rs:212-220,557-559`). This keeps
+the body and all valid fields without unsafe code or a second HTTP writer.
 
 ## Correctness Properties
 
@@ -174,10 +213,11 @@ affects exactly the waiter sharing its `task_id`.
 
 ### Property 5: Response mapping fidelity
 
-*For any* valid worker outcome, serialization produces the v1.31.0 status, body,
-headers, failure mode, and links for that outcome.
+*For any* valid worker outcome, serialization produces the specified status,
+body, headers, failure mode and links. Arbitrary bytes in an opaque result's
+metadata leave its data and computed length intact.
 
-**Validates: Requirements 6.1-6.11**
+**Validates: Requirements 6.1-6.15**
 
 ### Property 6: Scoped authorization isolation
 

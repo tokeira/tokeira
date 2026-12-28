@@ -101,13 +101,21 @@ impl NexusWorkerComputeProvider {
         now: OffsetDateTime,
     ) -> WorkerComputeProviderAttempt {
         let invocation = provider_nexus_invocation(action);
-        let Some(endpoint) = self.endpoints.resolve(&action.endpoint_name) else {
-            return WorkerComputeProviderAttempt {
-                target_kind: WorkerComputeProviderTargetKind::Unresolved,
-                outcome: WorkerComputeProviderOutcome::RetryableFailure(
-                    tokeira_types::WorkerComputeFailureCategory::EndpointNotFound,
-                ),
-            };
+        let endpoint = match self.endpoints.resolve(&action.endpoint_name).await {
+            Ok(Some(endpoint)) => endpoint,
+            unresolved => {
+                let category = match unresolved {
+                    Ok(_) => tokeira_types::WorkerComputeFailureCategory::EndpointNotFound,
+                    Err(error) => {
+                        tracing::warn!(%error, "worker compute provider call deferred");
+                        tokeira_types::WorkerComputeFailureCategory::Transport
+                    }
+                };
+                return WorkerComputeProviderAttempt {
+                    target_kind: WorkerComputeProviderTargetKind::Unresolved,
+                    outcome: WorkerComputeProviderOutcome::RetryableFailure(category),
+                };
+            }
         };
         let (target_kind, completion) = match endpoint.target {
             EndpointTarget::External { address } => {
@@ -129,9 +137,9 @@ impl NexusWorkerComputeProvider {
                     Ok(NexusStartResult::SyncCompleted { result, .. }) => {
                         WorkerComputeProviderCompletion::Synchronous(result)
                     }
-                    Ok(NexusStartResult::SyncFailed { .. }) => {
-                        WorkerComputeProviderCompletion::OperationUnsuccessful
-                    }
+                    Ok(
+                        NexusStartResult::SyncFailed { .. } | NexusStartResult::SyncCanceled { .. },
+                    ) => WorkerComputeProviderCompletion::OperationUnsuccessful,
                     Ok(NexusStartResult::AsyncAccepted { .. }) => {
                         WorkerComputeProviderCompletion::Asynchronous
                     }
@@ -146,6 +154,23 @@ impl NexusWorkerComputeProvider {
                 namespace_id,
                 task_queue,
             } => {
+                // Resolve before allocating a waiter so a registry error
+                // can take the same retry path as a transport failure.
+                let queue = match self
+                    .task_broker
+                    .dispatch_queue(namespace_id, task_queue)
+                    .await
+                {
+                    Ok(queue) => queue,
+                    Err(_) => {
+                        return WorkerComputeProviderAttempt {
+                            target_kind: WorkerComputeProviderTargetKind::Worker,
+                            outcome: WorkerComputeProviderOutcome::RetryableFailure(
+                                tokeira_types::WorkerComputeFailureCategory::Transport,
+                            ),
+                        };
+                    }
+                };
                 let Some(receiver) = self
                     .task_broker
                     .register_worker_compute_waiter(action.action_id, claim_epoch)
@@ -185,16 +210,13 @@ impl NexusWorkerComputeProvider {
                 });
                 let lease = self
                     .task_broker
-                    .publish_worker_compute(
-                        namespace_id,
-                        task_queue,
-                        action.action_id,
-                        claim_epoch,
-                        request,
-                    )
+                    .publish_worker_compute(queue, action.action_id, claim_epoch, request)
                     .await;
                 let completion = tokio::time::timeout(self.attempt_timeout, receiver).await;
-                lease.cancel().await;
+                let window_end = lease.cancel().await;
+                if completion.is_err() {
+                    window_end.record();
+                }
                 let completion = match completion {
                     Ok(Ok(completion)) => completion,
                     Ok(Err(_)) | Err(_) => WorkerComputeProviderCompletion::TransportFailure,
@@ -231,14 +253,20 @@ mod tests {
     use prost::Message;
     use time::OffsetDateTime;
     use tokeira_proto::compute::v1::InvokeWorkerResponse;
+    use tokeira_storage::{
+        InMemoryStore,
+        test_hooks::{
+            StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskKey, in_task,
+        },
+    };
     use tokeira_types::{
         NamespaceId, Payload, Payloads, TaskQueueName, WorkerComputeFailureCategory,
     };
 
     use super::*;
     use crate::{
-        InMemoryNexusEndpointStore, NexusCancelResult, NexusEndpointSpec, NexusEndpointSpecTarget,
-        NexusEndpointStore, WorkerComputeProviderCompletion,
+        NexusCancelResult, NexusEndpointSpec, NexusEndpointSpecTarget,
+        WorkerComputeProviderCompletion, nexus_store_hooks::HookedNexusEndpoints,
     };
 
     #[derive(Clone, Copy, Debug)]
@@ -309,7 +337,10 @@ mod tests {
                     links: Vec::new(),
                 }),
                 TestHttpOutcome::OperationUnsuccessful => Ok(NexusStartResult::SyncFailed {
-                    message: "provider rejected request".to_owned(),
+                    failure: crate::NexusHttpFailureBody {
+                        message: "provider rejected request".to_owned(),
+                        ..Default::default()
+                    },
                 }),
                 TestHttpOutcome::RetryableHandler => Ok(NexusStartResult::HandlerError {
                     error_type: "TEST".to_owned(),
@@ -331,6 +362,7 @@ mod tests {
             _service: &str,
             _operation: &str,
             _operation_token: &str,
+            _timeouts: crate::NexusRequestOptions,
             _trace_headers: &[KeyValue],
         ) -> Result<NexusCancelResult> {
             Ok(NexusCancelResult::Succeeded)
@@ -344,10 +376,12 @@ mod tests {
             }
             .encode_to_vec(),
             metadata: std::collections::BTreeMap::from([
-                ("encoding".to_owned(), "binary/protobuf".to_owned()),
+                ("encoding".to_owned(), b"binary/protobuf".to_vec()),
                 (
                     "messageType".to_owned(),
-                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE.to_owned(),
+                    tokeira_proto::compute::INVOKE_WORKER_RESPONSE_MESSAGE_TYPE
+                        .as_bytes()
+                        .to_vec(),
                 ),
             ]),
             external_payloads: Vec::new(),
@@ -446,18 +480,16 @@ mod tests {
                 ),
             ),
         ];
-        let store = Arc::new(InMemoryNexusEndpointStore::new());
-        store
+        let endpoints = NexusEndpointRegistry::default();
+        endpoints
             .create(external_spec("provider", "https://provider.example"), 0)
+            .await
             .expect("external endpoint");
         let client = Arc::new(RecordingHttpClient::with_outcomes(
             cases.iter().map(|(outcome, _)| *outcome),
         ));
-        let provider = NexusWorkerComputeProvider::new(
-            NexusEndpointRegistry::new(store),
-            client,
-            NexusTaskBroker::default(),
-        );
+        let provider =
+            NexusWorkerComputeProvider::new(endpoints, client, NexusTaskBroker::default());
         let action = action("provider");
 
         for (claim_epoch, (_, expected)) in cases.into_iter().enumerate() {
@@ -477,13 +509,14 @@ mod tests {
 
     #[tokio::test]
     async fn endpoint_delete_and_recreate_are_observed_without_mutating_action_bytes() {
-        let store = Arc::new(InMemoryNexusEndpointStore::new());
-        let first = store
+        let endpoints = NexusEndpointRegistry::default();
+        let first = endpoints
             .create(external_spec("provider", "https://first.example"), 0)
+            .await
             .expect("first endpoint");
         let client = Arc::new(RecordingHttpClient::default());
         let provider = NexusWorkerComputeProvider::new(
-            NexusEndpointRegistry::new(store.clone()),
+            endpoints.clone(),
             client.clone(),
             NexusTaskBroker::default(),
         );
@@ -497,7 +530,7 @@ mod tests {
             WorkerComputeProviderOutcome::Delivered,
         );
 
-        store.delete(&first.id).expect("delete endpoint");
+        endpoints.delete(&first.id).await.expect("delete endpoint");
         assert_eq!(
             provider
                 .deliver(&action, 2, OffsetDateTime::UNIX_EPOCH)
@@ -507,8 +540,9 @@ mod tests {
                 WorkerComputeFailureCategory::EndpointNotFound,
             ),
         );
-        store
+        endpoints
             .create(external_spec("provider", "https://second.example"), 1)
+            .await
             .expect("recreated endpoint");
         assert_eq!(
             provider
@@ -528,10 +562,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_endpoint_lookup_without_an_answer_is_not_a_missing_endpoint() {
+        #[derive(Debug)]
+        struct Silent;
+        #[async_trait]
+        impl StoreHook for Silent {
+            async fn before(&self, _: &StoreCall) -> StoreDecision {
+                StoreDecision::Fault(StoreFault::TimeoutBeforeApply)
+            }
+            fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
+            fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
+        }
+        let store = Arc::new(InMemoryStore::default());
+        let endpoints = HookedNexusEndpoints::new(store, Arc::new(Silent));
+        let provider = NexusWorkerComputeProvider::new(
+            NexusEndpointRegistry::new(Arc::new(endpoints)),
+            Arc::new(RecordingHttpClient::default()),
+            NexusTaskBroker::default(),
+        );
+        let action = action("provider");
+        let delivery = provider.deliver(&action, 1, OffsetDateTime::UNIX_EPOCH);
+        assert_eq!(
+            in_task(TaskKey::root("silent endpoints"), delivery)
+                .await
+                .outcome,
+            WorkerComputeProviderOutcome::RetryableFailure(WorkerComputeFailureCategory::Transport),
+        );
+    }
+
+    #[tokio::test]
     async fn worker_target_timeout_removes_task_route_and_waiter() {
-        let store = Arc::new(InMemoryNexusEndpointStore::new());
+        let endpoints = NexusEndpointRegistry::default();
         let worker_namespace_id = NamespaceId::new();
-        store
+        endpoints
             .create(
                 NexusEndpointSpec {
                     name: "provider".to_owned(),
@@ -544,10 +607,11 @@ mod tests {
                 },
                 0,
             )
+            .await
             .expect("worker endpoint");
         let broker = NexusTaskBroker::default();
         let provider = NexusWorkerComputeProvider::new(
-            NexusEndpointRegistry::new(store),
+            endpoints,
             Arc::new(RecordingHttpClient::default()),
             broker.clone(),
         )
@@ -579,9 +643,9 @@ mod tests {
 
     #[tokio::test]
     async fn worker_target_uses_existing_broker_and_attempt_correlation() {
-        let store = Arc::new(InMemoryNexusEndpointStore::new());
+        let endpoints = NexusEndpointRegistry::default();
         let worker_namespace_id = NamespaceId::new();
-        store
+        endpoints
             .create(
                 NexusEndpointSpec {
                     name: "provider".to_owned(),
@@ -594,10 +658,11 @@ mod tests {
                 },
                 0,
             )
+            .await
             .expect("worker endpoint");
         let broker = NexusTaskBroker::default();
         let provider = NexusWorkerComputeProvider::new(
-            NexusEndpointRegistry::new(store),
+            endpoints,
             Arc::new(RecordingHttpClient::default()),
             broker.clone(),
         );
@@ -678,12 +743,12 @@ mod tests {
                 .build()
                 .expect("test runtime");
             runtime.block_on(async {
-                let store = Arc::new(InMemoryNexusEndpointStore::new());
+                let endpoints = NexusEndpointRegistry::default();
                 let worker_namespace_id = NamespaceId::new();
                 let client = Arc::new(RecordingHttpClient::default());
                 let broker = NexusTaskBroker::default();
                 let provider = NexusWorkerComputeProvider::new(
-                    NexusEndpointRegistry::new(store.clone()),
+                    endpoints.clone(),
                     client.clone(),
                     broker.clone(),
                 );
@@ -710,13 +775,20 @@ mod tests {
                     };
                     if let Some(spec) = spec {
                         record = Some(match record {
-                            Some(ref current) => store
+                            Some(ref current) => endpoints
                                 .update(&current.id, current.version, spec, now)
+                                .await
                                 .expect("endpoint update"),
-                            None => store.create(spec, now).expect("endpoint create"),
+                            None => endpoints
+                                .create(spec, now)
+                                .await
+                                .expect("endpoint create"),
                         });
                     } else if let Some(current) = record.take() {
-                        store.delete(&current.id).expect("endpoint delete");
+                        endpoints
+                            .delete(&current.id)
+                            .await
+                            .expect("endpoint delete");
                     }
 
                     let claim_epoch = u64::try_from(index).expect("small generated index");

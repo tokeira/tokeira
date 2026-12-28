@@ -224,11 +224,12 @@ components without ambient injection or panic-as-control-flow.
 4. THE CHASM_Engine SHALL make `MutableContext` available only inside an `UpdateComponent` or
    `StartExecution` Transition.
 5. WHILE a `PollComponent` long-poll is blocked, THE CHASM_Engine SHALL resolve it when the component's
-   VersionedTransition advances past the caller's token, or return an empty outcome when the deadline
-   (minus the long-poll buffer) elapses without the VT advancing. *Verified by: Property 7*
-6. WHEN `PollComponent` returns a non-empty outcome, THE CHASM_Engine SHALL return a state whose
-   VersionedTransition is `Advanced` past the caller's token and SHALL NOT return a state whose VT is
-   `Behind` the caller's token. *Verified by: Property 7*
+   VersionedTransition advances past the caller's token: at once when a commit of the same node advances
+   it, and within ten seconds when another node does. The engine SHALL set no limit of its own; the
+   caller ends the wait (`service/history/chasm_engine.go:736-746 @ v1.32.0`). *Verified by: Property 7*
+6. WHEN `PollComponent` resolves, THE CHASM_Engine SHALL return a state whose VersionedTransition is
+   `Advanced` past the caller's token and SHALL NOT return a state whose VT is `Behind` the caller's
+   token. *Verified by: Property 7*
 7. THE CHASM_Engine SHALL accept the engine as an explicit handle rather than an ambient context value,
    and component transition functions SHALL return `Result<_, ChasmError>` rather than panicking.
 8. THE CHASM_Crate SHALL NOT use `unwrap` or `expect` outside test code.
@@ -396,8 +397,10 @@ activities directly on the CHASM substrate matching the targeted release.
    (`validator.go @ v1.31.0`).
 10. WHERE `activity.enableStandalone` is disabled for a namespace, THE Edge_Bridge SHALL NOT admit the
     activity request and SHALL return the status the targeted release returns for the disabled feature.
-11. THE Activity_Component configuration SHALL default `enableStandalone` to `false` per namespace,
-    `longPollTimeout` to 20 seconds, and `longPollBuffer` to 1 second (foundation §7).
+11. THE Activity_Component configuration SHALL default `enableStandalone` to `true`,
+    `longPollTimeout` to 29 seconds, the longest wait that a client of `v1.32.0` sees, and
+    `longPollBuffer` to 1 second
+    ([why 29 and not the 60 of the setting](../v132-standalone-activities/requirements.md#requirement-15-describe-and-outcome-fidelity)).
 12. THE Activity_Component configuration SHALL reject unknown fields and SHALL round-trip through
     serialization without loss. *Verified by: Property 10*
 
@@ -410,9 +413,8 @@ rather than the Go corpus, so that this feature is verifiable despite the out-of
 
 1. THE CHASM Foundation SHALL gate correctness on tokeira's own unit and property-based tests against
    the CHASM substrate and the activity component.
-2. THE CHASM Foundation SHALL NOT depend on the Temporal `v1.31.0` functional Go corpus to verify the
-   standalone-activity feature, because the out-of-process conformance harness cannot deliver the
-   in-process `OverrideDynamicConfig` override (foundation §7).
+2. THE CHASM Foundation SHALL NOT depend on Temporal's functional Go corpus to verify its properties.
+   The `v1.32.0` corpus checks standalone activities beside them (`v132-standalone-activities`).
 3. THE CHASM Foundation SHALL implement each named correctness property as a `proptest` property test
    running at least 100 iterations and carrying a `// Feature: chasm-foundation, Property N` tag.
 
@@ -429,9 +431,10 @@ scoped, and SDK/UI-compatible.
    plane with the archetype forced to `activity`, AND SHALL force the archetype to `workflow` for
    `ListWorkflowExecutions` / `CountWorkflowExecutions`, such that a caller cannot widen its endpoint's
    archetype scope.
-2. WHERE a visibility query references `TemporalNamespaceDivision`, THE Edge_Bridge SHALL treat it as a
-   virtual system search attribute that compiles to `archetype_id`, AND SHALL NOT store or resolve it as
-   a generic string search attribute.
+2. WHERE a visibility query references `TemporalNamespaceDivision` on the embedder component query,
+   THE Edge_Bridge SHALL treat it as a virtual system search attribute that compiles to `archetype_id`;
+   on the public workflow and activity endpoints it SHALL resolve as
+   `v132-visibility-query-converter` Requirement 8 states.
 3. THE Edge_Bridge SHALL translate projected activity rows into the `ActivityExecutionListInfo` wire
    shape the targeted release returns.
 4. THE namespace capability `standalone_activities` SHALL be reported from the effective

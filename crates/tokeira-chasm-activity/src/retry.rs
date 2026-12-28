@@ -1,57 +1,37 @@
 //! The pure activity retry decision.
 //!
-//! Ground truth: `chasm/lib/activity/activity.go @ v1.31.0` — `shouldRetry` +
-//! `hasEnoughTimeForRetry`. Given the current [`ActivityState`], the transition
-//! clock, and an optional override interval (the worker failure's
-//! `NextRetryDelay`), decide whether the activity reschedules and with what
-//! backoff. This is the pure, proto-free decision the edge and the timeout sweeper
-//! both feed into; whether a *worker failure* is retryable at all
-//! (`ApplicationFailureInfo`/`NonRetryable`/non-retryable types) is decided at the
-//! edge from the failure proto, not here.
+//! The fenced update records the reason a retry was denied so Describe and Poll
+//! can return the same decision even after the deadline has passed
+//! (chasm/lib/activity/activity.go:1430-1471,2002-2007 @ v1.32.0).
 
 use crate::{
     backoff::exponential_retry_interval,
     state::{ActivityState, ActivityStatus},
 };
+use tokeira_proto::enums::RetryState;
 
 /// The outcome of a retry decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RetryOutcome {
     /// Reschedule the activity after this backoff interval (in nanoseconds).
     Reschedule(i64),
-    /// No retry — the activity goes terminal.
-    Terminal,
+    /// The terminal reason is part of the failed outcome.
+    Terminal(RetryState),
 }
 
-/// Decide whether the activity reschedules, mirroring `shouldRetry` +
-/// `hasEnoughTimeForRetry @ v1.31.0`.
-///
-/// Reschedules iff **all** hold:
-/// 1. a reschedule is legal from the current status — `TransitionRescheduled.Possible`
-///    is true only from `STARTED` (`statemachine.go:87 @ v1.31.0`), so a timeout
-///    firing from `CANCEL_REQUESTED` goes terminal;
-/// 2. attempts remain — `maximum_attempts == 0` (unlimited) or `attempt <
-///    maximum_attempts` (`attempt.Count < MaximumAttempts`);
-/// 3. there is enough time before the schedule-to-close deadline —
-///    `now + interval < scheduled_time + schedule_to_close` (or no schedule-to-close,
-///    which is always enough).
-///
-/// `override_nanos > 0` (the failure's `NextRetryDelay`) replaces the exponential
-/// interval; otherwise the interval is
-/// [`exponential_retry_interval`] over
-/// the current `attempt` count, exactly as `hasEnoughTimeForRetry` computes it.
+/// Decide whether an otherwise retryable attempt fits its policy and deadline.
+/// A positive worker override replaces exponential backoff. The attempt limit
+/// takes precedence over the deadline (chasm/lib/activity/activity.go:1456-1500 @ v1.32.0).
 pub fn retry_decision(state: &ActivityState, now: i64, override_nanos: i64) -> RetryOutcome {
-    // (1) Reschedule is only possible from STARTED (the v1.31.0 transition source
-    // set). A timeout firing from CANCEL_REQUESTED therefore cannot retry.
-    if state.status() != ActivityStatus::Started {
-        return RetryOutcome::Terminal;
+    if state.status() == ActivityStatus::CancelRequested {
+        return RetryOutcome::Terminal(RetryState::CancelRequested);
     }
-
-    // (2) Enough attempts: unlimited (max == 0) or the current count is still below
-    // the cap. `state.attempt` is the 1-based count of the attempt being failed.
+    if state.status() != ActivityStatus::Started {
+        return RetryOutcome::Terminal(RetryState::Unspecified);
+    }
     let enough_attempts = state.maximum_attempts == 0 || state.attempt < state.maximum_attempts;
     if !enough_attempts {
-        return RetryOutcome::Terminal;
+        return RetryOutcome::Terminal(RetryState::MaximumAttemptsReached);
     }
 
     // The interval: honour the override (NextRetryDelay) when positive, else the
@@ -67,21 +47,18 @@ pub fn retry_decision(state: &ActivityState, now: i64, override_nanos: i64) -> R
         )
     };
 
-    // (3) Budget: an unset schedule-to-close is always enough; otherwise the next
-    // attempt must start strictly before the schedule-to-close deadline anchored at
-    // the *original* schedule time (`a.ScheduleTime`, which is not advanced on
-    // retry — `activity.go:537 @ v1.31.0`).
+    // Waiting for initial dispatch does not consume the retry budget.
     if state.schedule_to_close_nanos == 0 {
         return RetryOutcome::Reschedule(interval);
     }
     let deadline = crate::timeouts::deadline_after_nanos(
-        state.scheduled_time_nanos,
+        state.first_dispatch_nanos(),
         state.schedule_to_close_nanos,
     );
     if crate::timeouts::deadline_after_nanos(now, interval) < deadline {
         RetryOutcome::Reschedule(interval)
     } else {
-        RetryOutcome::Terminal
+        RetryOutcome::Terminal(RetryState::Timeout)
     }
 }
 
@@ -123,7 +100,10 @@ mod tests {
     fn exhausted_attempts_is_terminal() {
         let mut s = started(3);
         s.maximum_attempts = 3; // attempt 3 of 3 → no retry.
-        assert_eq!(retry_decision(&s, 0, 0), RetryOutcome::Terminal);
+        assert_eq!(
+            retry_decision(&s, 0, 0),
+            RetryOutcome::Terminal(RetryState::MaximumAttemptsReached)
+        );
     }
 
     #[test]
@@ -148,7 +128,10 @@ mod tests {
         let mut s = started(1);
         s.schedule_to_close_nanos = 10 * SEC;
         let now = 9_500_000_000; // 9.5s
-        assert_eq!(retry_decision(&s, now, 0), RetryOutcome::Terminal);
+        assert_eq!(
+            retry_decision(&s, now, 0),
+            RetryOutcome::Terminal(RetryState::Timeout)
+        );
     }
 
     #[test]
@@ -164,6 +147,9 @@ mod tests {
         // A reschedule is impossible from CANCEL_REQUESTED (only STARTED).
         let mut s = started(1);
         s.set_status(ActivityStatus::CancelRequested);
-        assert_eq!(retry_decision(&s, 0, 0), RetryOutcome::Terminal);
+        assert_eq!(
+            retry_decision(&s, 0, 0),
+            RetryOutcome::Terminal(RetryState::CancelRequested)
+        );
     }
 }

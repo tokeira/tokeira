@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus calls quote message types as Temporal does, send json/plain payloads that carry other metadata whole as in v1.32.0, and keep non-ASCII UTF-8 headers.
+time: 2026-12-11T04:00:00+00:00
+custom:
+    Slice: c6d3548f-9cdf-408a-8531-bc2d50f2c29d

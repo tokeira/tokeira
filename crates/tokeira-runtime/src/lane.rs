@@ -5,10 +5,12 @@
 //! enters its run's queue on the run's lane, and the lane applies each run's
 //! commands one at a time in the order it accepted them: a run has at most
 //! one activation in flight, and that activation takes the run's commands
-//! from the front of its queue. That is the per-execution exclusion v1.31.0
+//! from the front of its queue. That is the per-execution exclusion v1.32.0
 //! keeps with a weight-one lock on each workflow context (`ContextImpl.Lock`,
-//! `service/history/workflow/context.go @ v1.31.0`), so no other per-run
-//! locking is needed.
+//! `service/history/workflow/context.go @ v1.32.0`), so no other per-run
+//! locking is needed. The start of a workflow task is the one command that a
+//! lane may leave out: if its poll has gone away before the commit begins, the
+//! lane goes on with the run's next command.
 //!
 //! Different runs on one lane are not serialised. Their activations run
 //! concurrently, each holding one of the node's activation slots, which every
@@ -18,8 +20,8 @@
 //!
 //! Admission is bounded and never waits. A lane holds at most 1024
 //! accepted-but-unstarted commands, and a run at most half of that. Past either
-//! bound a submit is refused at once with v1.31.0's matching overload shape
-//! (`service/history/consts/const.go`, `common/cache/lru.go @ v1.31.0`).
+//! bound a submit is refused at once with v1.32.0's matching overload shape
+//! (`service/history/consts/const.go`, `common/cache/lru.go @ v1.32.0`).
 //! Internal submitters treat a refusal as transient and retry from their
 //! durable source.
 //!
@@ -49,17 +51,18 @@ use async_trait::async_trait;
 use smallvec::SmallVec;
 use tokeira_clock::{Clock, system_clock};
 use tokeira_kernel::{
-    ActivityOp, Command, DispatchOp, HistoryEvent, HistoryEventKind, Kernel, LoadedRun,
-    StartRequest, WorkflowState,
+    ActivityOp, Command, CurrentRunSeen, DispatchOp, HistoryEvent, HistoryEventKind, Kernel,
+    LoadedRun, StartRequest, WorkflowState,
 };
 use tokeira_observability::{
     ChannelTraceContext, ErrorBiasedSamplingReason, NotShardOwnerOperationLabel, RetryOutcomeLabel,
     mark_error_biased_sample,
 };
-use tokeira_storage::{CommitResult, PairCommitResult, RunRepository, metrics as storage_metrics};
-use tokeira_types::{
-    NamespaceId, QueueKey, RunKey, ShardId, TaskKind, WorkflowId, execution_home_bundle,
+use tokeira_storage::{
+    CommitResult, ConflictsExhausted, PairCommitResult, RequestRecord, RunRepository,
+    metrics as storage_metrics,
 };
+use tokeira_types::{NamespaceId, RunId, RunKey, ShardId, WorkflowId, execution_home_bundle};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tracing::Instrument;
 use tracing_opentelemetry::OpenTelemetrySpanExt;
@@ -76,7 +79,11 @@ use run_queues::{LANE_BUDGET, RunQueues};
 use crate::{
     UpdateRegistry, UpdateResolution,
     broker::ReservedPoller,
+    buffered_queries::QueryAnswers,
+    close_attempts::CloseAttempts,
     metrics as runtime_metrics,
+    outbound::{announced::added_by, driver::Work as OutboundWork},
+    runtime::SignalWithStartResult,
     shard::ShardOwner,
     successor::{SuccessorPlan, build_successor_start},
 };
@@ -160,15 +167,52 @@ pub trait DispatchPublisher: Send + Sync {
         self.publish(committed.run_key, execution_home, ops).await
     }
 
+    /// Name the work for other workflows that a commit of the run has just added, so
+    /// that the outbound driver tries it without waiting for its round.
+    ///
+    /// Call it only after the commit. It is a hint: the work is in the store, and a
+    /// publisher that drops the hint delays the work until the round comes by. The
+    /// default does so.
+    fn announce_outbound(
+        &self,
+        _run_key: RunKey,
+        _execution_home: ShardId,
+        _work: Vec<OutboundWork>,
+    ) {
+    }
+
+    /// Settle the queries that wait for a workflow task of the run, now that
+    /// `committed` is its state. `answers` are the worker's, if the commit ended the
+    /// task that carried the queries.
+    ///
+    /// The lane calls this before it answers the command, so nothing here may wait:
+    /// whatever needs a read is left to a task of its own. A publisher that takes no
+    /// queries has none to settle.
+    fn settle_queries(&self, _committed: &WorkflowState, _answers: Option<&QueryAnswers>) {}
+
+    /// Resolve the caller's namespace for metrics after commit. A publisher
+    /// without a namespace registry cannot supply an accurate label.
+    async fn metric_namespace(&self, _namespace_id: NamespaceId) -> Option<String> {
+        None
+    }
+
     /// Submit a command to a specific run, used by
     /// orchestration follow-up paths such as child
     /// resolution delivery.
     async fn submit_to_run(&self, run_key: RunKey, command: Command) -> Result<CommitResult>;
 
-    /// Reserve a poll parked at `queue` for a start's first workflow task. The
-    /// reserved poll takes no other work until the lane hands it the task or
-    /// returns it. The default reserves none.
-    async fn reserve_start_poller(&self, _queue: &QueueKey) -> Option<ReservedPoller> {
+    /// Reserve a poll for a start's first workflow task, waiting where
+    /// publication would send that task, with what the start then records.
+    /// `state` is the run as the start commits it. The reserved poll takes no
+    /// other work until the lane hands it the task or returns it.
+    ///
+    /// The start holds its lane meanwhile, so this reads no storage. A node that
+    /// doesn't hold the queue's routing reserves none, and publication routes the
+    /// task. The default reserves none.
+    async fn reserve_start_poller(
+        &self,
+        _state: &WorkflowState,
+    ) -> Option<(ReservedPoller, tokeira_kernel::ReservedStartTarget)> {
         None
     }
 
@@ -210,6 +254,9 @@ pub struct LaneHandle {
 /// outcome cannot borrow a replacement acquisition, even at the same lease epoch.
 #[derive(Clone, Debug)]
 pub(crate) struct OutboundSubmission {
+    /// Derived at the receiver from the committed external initiation. A
+    /// sending peer cannot assert or suppress the parent restriction.
+    pub(crate) required_parent: Option<(tokeira_types::WorkflowId, RunId)>,
     pub(crate) attempt: crate::outbound::driver::Attempt,
     pub(crate) source_fence: tokeira_storage::WriteFence,
     pub(crate) authority: tokeira_storage::DeliveryGuard,
@@ -234,11 +281,45 @@ struct OutboundMetadataRequest {
     reply: oneshot::Sender<Result<CommitResult>>,
 }
 
+/// Why an existing run may answer a system delivery that commits nothing new.
+#[derive(Clone, Debug)]
+pub(crate) enum SystemProof {
+    /// The operation's request record names the run. `proposed` is the run that
+    /// this delivery would itself start.
+    Recorded {
+        record: Box<RequestRecord>,
+        proposed: RunKey,
+    },
+    /// The store refused this delivery's create in favour of `winner`. The run
+    /// answers if its own request IDs hold `request_id`, whatever its status.
+    LostCreate {
+        winner: RunKey,
+        request_id: tokeira_types::RequestId,
+    },
+}
+
+impl SystemProof {
+    fn run_key(&self) -> RunKey {
+        match self {
+            Self::Recorded { record, .. } => record.run_key,
+            Self::LostCreate { winner, .. } => *winner,
+        }
+    }
+}
+
+#[derive(Debug)]
+struct SystemObservation {
+    proof: SystemProof,
+    submission: OutboundSubmission,
+    reply: oneshot::Sender<Result<Option<SignalWithStartResult>>>,
+}
+
 /// One unit of work in a run's queue. Outbound metadata commits share the
 /// run's queue so they apply in arrival order with the run's commands.
 enum LaneItem {
     Command(LaneMessage),
     OutboundMetadata(OutboundMetadataRequest),
+    SystemObservation(Box<SystemObservation>),
 }
 
 impl std::fmt::Debug for LaneItem {
@@ -249,6 +330,10 @@ impl std::fmt::Debug for LaneItem {
                 .field("run_key", &message.run_key)
                 .field("command", &command_type_name(&message.command))
                 .finish_non_exhaustive(),
+            Self::SystemObservation(request) => formatter
+                .debug_tuple("SystemObservation")
+                .field(&request.proof.run_key())
+                .finish(),
             Self::OutboundMetadata(request) => formatter
                 .debug_tuple("OutboundMetadata")
                 .field(request)
@@ -265,6 +350,7 @@ impl std::fmt::Debug for LaneItem {
 /// await.
 struct LaneShared {
     state: Mutex<LaneState>,
+    schedule_watchers: crate::schedule::ScheduleWatchers,
     shard_owner: Arc<RwLock<ShardOwner>>,
     /// Where this lane records how long its runs waited for a slot, shared by
     /// every lane whose activations use the same slots.
@@ -291,9 +377,11 @@ impl LaneShared {
     fn new(
         config: &LaneConfig,
         shard_owner: Arc<RwLock<ShardOwner>>,
+        schedule_watchers: crate::schedule::ScheduleWatchers,
         activation_waits: Arc<ActivationWaits>,
     ) -> Arc<Self> {
         let shared = Arc::new(Self {
+            schedule_watchers,
             state: Mutex::new(LaneState {
                 queues: RunQueues::new(LANE_BUDGET),
                 cache: LaneCache::new(config),
@@ -383,7 +471,7 @@ impl SubmitReservation {
         command: Command,
         reserve_poller: bool,
     ) -> Result<CommitResult> {
-        self.submit_checked_start(command, reserve_poller, None)
+        self.submit_checked(command, reserve_poller, None, None)
             .await
     }
 
@@ -395,6 +483,7 @@ impl SubmitReservation {
         command: Command,
         replacement: Command,
         reserve_poller: bool,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<(CommitResult, Option<Box<tokeira_kernel::WorkflowState>>)> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let (replacement_tx, replacement_rx) = oneshot::channel();
@@ -402,22 +491,29 @@ impl SubmitReservation {
         message.reserve_poller = reserve_poller;
         message.replacement = Some(Box::new(replacement));
         message.replacement_reply = Some(replacement_tx);
+        message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
         let result = reply_rx.await??;
         Ok((result, replacement_rx.await?))
     }
 
-    /// Carry owner validation with a start while preserving ordinary lane admission.
-    pub(crate) async fn submit_checked_start(
+    /// Keep run-dependent checks inside the retry loop under ordinary lane admission.
+    pub(crate) async fn submit_checked(
         self,
         command: Command,
         reserve_poller: bool,
-        check: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+        check: Option<WorkflowCheck>,
+        outbound: Option<OutboundSubmission>,
     ) -> Result<CommitResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, self.run_key, command, reply_tx);
         message.reserve_poller = reserve_poller;
-        message.workflow_start = check;
+        if let Some(WorkflowCheck::Delete(deletion)) = &check {
+            // The tracked deletion submits from a different task than the RPC.
+            message.trace_context.clone_from(&deletion.origin);
+        }
+        message.workflow_check = check;
+        message.outbound = outbound;
         self.enqueue(LaneItem::Command(message));
         reply_rx.await?
     }
@@ -532,6 +628,25 @@ impl LaneHandle {
         self.send(message, received).await
     }
 
+    /// Answer a system delivery from an existing run while the delivery still
+    /// holds its lease. Queue the check behind earlier commands on this run. The
+    /// lane reads the image after dequeue so its own writes cannot consume the
+    /// observation's OCC budget. `None` leaves the call to the policies.
+    pub(crate) async fn observe_system_request(
+        &self,
+        proof: SystemProof,
+        submission: OutboundSubmission,
+    ) -> Result<Option<SignalWithStartResult>> {
+        let (reply, received) = oneshot::channel();
+        self.reserve(proof.run_key())?
+            .enqueue(LaneItem::SystemObservation(Box::new(SystemObservation {
+                proof,
+                submission,
+                reply,
+            })));
+        received.await?
+    }
+
     /// Persist runtime observations without inventing kernel commands or history.
     /// The caller's sequence fences all reads used to select these metadata.
     ///
@@ -558,8 +673,22 @@ impl LaneHandle {
         command: Command,
         successor_plan: Option<SuccessorPlan>,
     ) -> Result<CommitResult> {
+        self.submit_with_workflow_check(run_key, command, successor_plan, None)
+            .await
+    }
+
+    /// Submit a command with the check its lane repeats on every run image it
+    /// applies the command to.
+    pub(crate) async fn submit_with_workflow_check(
+        &self,
+        run_key: RunKey,
+        command: Command,
+        successor_plan: Option<SuccessorPlan>,
+        check: Option<WorkflowCheck>,
+    ) -> Result<CommitResult> {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut message = LaneMessage::new(self.lane_id, run_key, command, reply_tx);
+        message.workflow_check = check;
         message.successor_plan = successor_plan;
         self.send(message, reply_rx).await
     }
@@ -592,6 +721,20 @@ impl LaneHandle {
         reserve_poller: bool,
     ) -> Result<CommitResult> {
         self.reserve(run_key)?.submit(command, reserve_poller).await
+    }
+
+    /// The run's identity if the lane has its state cached, with no read.
+    ///
+    /// The cache first drops images from before an ownership change, as an
+    /// activation does, so an answer also means that the image is still in use.
+    pub(crate) fn cached_identity(&self, run_key: RunKey) -> Option<(NamespaceId, WorkflowId)> {
+        let generation = self.shared.owner_generation();
+        let mut state = self.shared.lock();
+        state.cache.synchronize_to(generation);
+        state
+            .cache
+            .get_with(run_key, loaded_execution_identity)?
+            .ok()
     }
 
     /// Resolve routing identity from the lane's cache, or by a load in the
@@ -662,7 +805,7 @@ enum SuccessorEffect {
 struct CommittedSuccessor {
     state: tokeira_kernel::WorkflowState,
     dispatch: SmallVec<[DispatchOp; 4]>,
-    history: SmallVec<[HistoryEvent; 8]>,
+    history: SmallVec<[HistoryEvent; 1]>,
 }
 
 // Scope the whole command, including post-commit publication, without allocating
@@ -698,7 +841,169 @@ struct LaneMessage {
     outbound: Option<OutboundSubmission>,
     observed: Option<ObservedSubmission>,
     activity_check: Option<ActivityCheck>,
-    workflow_start: Option<crate::runtime::workflow_task::WorkflowStartCheck>,
+    workflow_check: Option<WorkflowCheck>,
+}
+
+/// Per-attempt workflow inputs that depend on the loaded run and never
+/// belong in a stored command or event.
+pub(crate) enum WorkflowCheck {
+    /// Recheck the prepared worker routing decision.
+    Start(Box<crate::runtime::workflow_task::WorkflowStartCheck>),
+    /// Recheck the worker before applying its commands or publishing any effects.
+    Completion {
+        /// The original wire form, kept across retries: a legacy deployment and
+        /// versioned options can translate to the same version.
+        deployment: crate::CompletionDeployment,
+        /// The lane gives these out if the commit ends the task.
+        answers: Arc<QueryAnswers>,
+    },
+    /// The answers of a completion that the run refused. They count all the same
+    /// if this command fails the task in its place
+    /// (service/history/api/respondworkflowtaskcompleted/api.go:510-513,768
+    /// @ v1.32.0).
+    RefusedCompletion(Arc<QueryAnswers>),
+    /// The attempt a worker's failed-task reply names. The kernel compares it
+    /// for a completion, and the task and its start for both
+    /// (service/history/api/respondworkflowtaskfailed/api.go:61-69 @ v1.32.0).
+    FailedAttempt(u32),
+    /// Deleting an open run first terminates it. Only this commit may
+    /// clear the buffered queries in place of dispatching them on close.
+    Delete(Arc<crate::runtime::DeletionProgress>),
+    /// A late refusal must never clear a successor's sticky cache.
+    ResetSpeculativeSticky(tokeira_types::WorkflowTaskToken),
+    /// A later recorded task protects a renewed affinity. A discarded
+    /// speculative task or late completion can renew the same affinity
+    /// without advancing the recorded start, so a reset can still clear it.
+    ResetQuerySticky {
+        previous_started_event_id: i64,
+        affinity: tokeira_types::StickyAffinity,
+    },
+    /// The run that a start's caller saw as the workflow's current one. It joins
+    /// the start's transition, and the store compares it in the commit.
+    Create(CurrentRunSeen),
+    /// The ID to record a signal under, once its own request ID has proved to be
+    /// another request's in this run (`crate::signal_limits::signal_record_id`).
+    SignalRecord(tokeira_types::RequestId),
+    /// The hold on the registry entry of the update to admit. The lane keeps the
+    /// entry if the run has the update by the end, and gives it up otherwise,
+    /// also when the caller has gone.
+    Admission(crate::update::Admission),
+    /// Only inferred pins depend on a particular pre-merge run image.
+    /// An eligible request can reactivate the committed target even if the
+    /// mask selects only priority.
+    Options {
+        /// Sequence that supplied an inferred pin. A mismatch requires
+        /// fresh inference and queue validation before another attempt.
+        inferred_at: Option<tokeira_types::TransitionSeq>,
+        /// Present only when admission permits reactivation and the registry
+        /// is installed. The committed merge determines which version to use.
+        reactivation: Option<Box<(crate::DeploymentRegistry, crate::VersionReactivation)>>,
+    },
+}
+
+/// Retry outside the lane so the new run image gets its own membership check.
+#[derive(Debug, thiserror::Error)]
+#[error("workflow changed during implied pin validation")]
+pub(crate) struct StaleImpliedPin;
+
+fn completion_request(command: &Command) -> Option<&tokeira_kernel::WorkflowTaskCompletedRequest> {
+    match command {
+        Command::WorkflowTaskCompleted(request)
+        | Command::WorkflowTaskCompletedWithRetry { request, .. }
+        | Command::WorkflowTaskCompletedWithCron { request, .. } => Some(request),
+        _ => None,
+    }
+}
+
+/// Whether a command carries a worker's reply to a workflow task, or the
+/// failure this node records in the place of a reply it refused.
+fn is_workflow_task_reply(command: &Command) -> bool {
+    completion_request(command).is_some()
+        || matches!(
+            command,
+            Command::WorkflowTaskCompletionFailed(_)
+                | Command::WorkflowTaskFailed(_)
+                | Command::TerminateOnWorkflowTaskFailed(_)
+        )
+}
+
+impl WorkflowCheck {
+    /// The worker's answers to queries that come with its reply.
+    fn query_answers(&self) -> Option<&QueryAnswers> {
+        match self {
+            Self::Completion { answers, .. } | Self::RefusedCompletion(answers) => Some(answers),
+            _ => None,
+        }
+    }
+
+    fn validate(&self, loaded: &LoadedRun, command: &Command) -> Result<()> {
+        match self {
+            Self::Start(check) => check.validate(loaded),
+            Self::Completion { deployment, .. } => {
+                let req = completion_request(command)
+                    .expect("a completion check accompanies a completion");
+                crate::runtime::workflow_task::validate_completion_version(loaded, req, *deployment)
+            }
+            Self::FailedAttempt(attempt) => {
+                // A closed run or a missing task is the kernel's to refuse.
+                if let LoadedRun::Existing(state) = loaded
+                    && state.is_open()
+                    && let Some(task) = &state.pending_workflow_task
+                    && task.attempt != *attempt
+                {
+                    return Err(
+                        KernelRejected(tokeira_kernel::Reject::WorkflowTaskTokenMismatch).into(),
+                    );
+                }
+                Ok(())
+            }
+            Self::ResetQuerySticky {
+                previous_started_event_id,
+                affinity,
+            } => {
+                // Run on every OCC retry. A separate read before submitting
+                // ResetSticky would let a completion race the reset.
+                if let LoadedRun::Existing(state) = loaded
+                    && state.status == tokeira_types::ExecutionStatus::Running
+                    && state.previous_started_event_id == *previous_started_event_id
+                    && state.sticky.as_ref() == Some(affinity)
+                {
+                    Ok(())
+                } else {
+                    Err(KernelRejected(tokeira_kernel::Reject::WorkflowTaskTokenMismatch).into())
+                }
+            }
+            Self::ResetSpeculativeSticky(token) => {
+                if !crate::runtime::workflow_task::speculative_sticky_matches(loaded, token) {
+                    return Err(
+                        KernelRejected(tokeira_kernel::Reject::WorkflowTaskTokenMismatch).into(),
+                    );
+                }
+                Ok(())
+            }
+            // No loaded image answers this: the current run is another run's.
+            Self::Create(_)
+            | Self::SignalRecord(_)
+            | Self::Admission(_)
+            | Self::RefusedCompletion(_)
+            | Self::Delete(_)
+            | Self::Options {
+                inferred_at: None, ..
+            } => Ok(()),
+            Self::Options {
+                inferred_at: Some(seq),
+                ..
+            } => {
+                // Every attempt, including a reload after an OCC conflict,
+                // must still name the image that supplied the checked pin.
+                // The commit fences a writer racing this comparison.
+                if !matches!(loaded, LoadedRun::Existing(state) if state.transition_seq == *seq) {
+                    return Err(StaleImpliedPin.into());
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// What an activity resolution claims about its activity. The lane checks the
@@ -738,7 +1043,7 @@ impl LaneMessage {
             outbound: None,
             observed: None,
             activity_check: None,
-            workflow_start: None,
+            workflow_check: None,
         }
     }
 }
@@ -1035,7 +1340,7 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
-        Arc::new(Mutex::new(HashSet::new())),
+        CloseAttempts::default(),
         config,
         system_clock(),
         Arc::new(Semaphore::new(slots)),
@@ -1077,7 +1382,7 @@ struct LaneContext<K, R, P> {
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
-    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    close_attempt_tracking: CloseAttempts,
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     shared: Arc<LaneShared>,
@@ -1104,7 +1409,7 @@ pub(crate) fn spawn_lane_with_id<K, R, P>(
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
-    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    close_attempt_tracking: CloseAttempts,
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     slots: Arc<Semaphore>,
@@ -1125,6 +1430,7 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
+        Default::default(),
         close_attempt_tracking,
         config,
         clock,
@@ -1150,7 +1456,8 @@ pub(crate) fn spawn_lane_owned<K, R, P>(
     wft_timeout_tracking: crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: crate::nexus::NexusTimeoutTrackingState,
     update_registry: UpdateRegistry,
-    close_attempt_tracking: Arc<Mutex<HashSet<RunKey>>>,
+    schedule_watchers: crate::schedule::ScheduleWatchers,
+    close_attempt_tracking: CloseAttempts,
     config: LaneConfig,
     clock: Arc<dyn Clock>,
     slots: Arc<Semaphore>,
@@ -1167,7 +1474,12 @@ where
     // wake covers any number of runs that became ready since the last look.
     let (wake, wake_rx) = mpsc::channel::<()>(1);
     let max_occ_retries = config.max_occ_retries;
-    let shared = LaneShared::new(&config, shard_owner.clone(), activation_waits);
+    let shared = LaneShared::new(
+        &config,
+        shard_owner.clone(),
+        schedule_watchers,
+        activation_waits,
+    );
     let context = Arc::new(LaneContext {
         lane_id,
         kernel,
@@ -1335,6 +1647,101 @@ where
     slot
 }
 
+/// Confirm `proof` without appending history, and return the run's answer. An
+/// outside writer can still invalidate the target sequence. Keep the same leases
+/// and pending attempt through every reload and guarded no-op.
+pub(crate) async fn verify_system_target<R: RunRepository + 'static>(
+    repo: &R,
+    owner: &Arc<RwLock<ShardOwner>>,
+    proof: &SystemProof,
+    submission: &OutboundSubmission,
+    max_occ_retries: u32,
+) -> Result<Option<SignalWithStartResult>> {
+    let run_key = proof.run_key();
+    let home = submission.attempt.acquisition.shard_id;
+    submission.attempt.validate(owner)?;
+    let _permit = crate::serving_gate::admit(owner, home).await?;
+    let mut retries = 0;
+    loop {
+        submission.attempt.validate(owner)?;
+        let target = match (repo.load_outbound_source(run_key).await?, proof) {
+            (LoadedRun::Existing(target), _) => target,
+            // A winner that has been deleted by now leaves the workflow ID free.
+            (LoadedRun::Absent, SystemProof::LostCreate { .. }) => return Ok(None),
+            (LoadedRun::Absent, SystemProof::Recorded { .. }) => {
+                anyhow::bail!("system Nexus target unavailable")
+            }
+        };
+        match proof {
+            SystemProof::Recorded { record, proposed } => {
+                anyhow::ensure!(
+                    target.namespace_id == record.namespace_id
+                        && target.workflow_id == record.workflow_id
+                        && target.run_id == record.run_id
+                        && target.transition_seq >= record.first_seen_transition_seq,
+                    "system Nexus target record mismatch"
+                );
+                // Only a retransmission can observe its own successful start after
+                // close. A new invocation must apply reuse policy, even when this
+                // attempt recorded the signal (service/history/api/workflow_id_dedup.go:48-76 @ v1.32.0).
+                if !target.status.is_open()
+                    && !(record.run_key == *proposed
+                        && crate::outbound::delivery::committed_by_attempt(
+                            record,
+                            submission.authority,
+                        ))
+                {
+                    return Ok(None);
+                }
+            }
+            // A create that lost to this run is answered from it whatever its
+            // status, and from its own IDs, not from the request record: an
+            // update's ID has no record, and a later start with the same ID
+            // takes the record over
+            // (service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:291-305 @ v1.32.0).
+            SystemProof::LostCreate { request_id, .. } => {
+                if !crate::runtime::run_records_request(repo, &target, request_id).await? {
+                    return Ok(None);
+                }
+            }
+        }
+        let answer = crate::runtime::signaled(&target);
+        let observation = Box::new(tokeira_kernel::Transition {
+            expected_seq: target.transition_seq,
+            next_state: target,
+            history_events: Default::default(),
+            event_principals: Default::default(),
+            request_dedupe_ops: Default::default(),
+            activity_ops: Default::default(),
+            timer_ops: Default::default(),
+            dispatch_ops: Default::default(),
+            events_numbered_at_close: 0,
+            workflow_task_heartbeat_timed_out: false,
+            growth_limits: None,
+            current_run_seen: None,
+        });
+        submission.attempt.validate(owner)?;
+        let result = single_commit(
+            repo,
+            run_key,
+            home,
+            observation,
+            Some(submission),
+            submission.attempt.fence.clone(),
+        )
+        .await
+        .map_err(|error| crate::errors::lease_loss(error, owner))?;
+        match result {
+            CommitResult::Applied { .. } => {
+                submission.attempt.validate(owner)?;
+                return Ok(Some(answer));
+            }
+            CommitResult::Conflict { .. } if retries < max_occ_retries => retries += 1,
+            _ => anyhow::bail!("system Nexus target observation conflicted"),
+        }
+    }
+}
+
 /// Commit an outbound metadata transition; returns whether it committed.
 async fn commit_outbound_metadata<R: RunRepository, C: ActivationCache>(
     repo: &R,
@@ -1393,7 +1800,12 @@ where
     R: RunRepository + Clone + 'static,
     P: DispatchPublisher + Clone + 'static,
 {
-    let shared = LaneShared::new(config, shard_owner.clone(), Arc::default());
+    let shared = LaneShared::new(
+        config,
+        shard_owner.clone(),
+        Default::default(),
+        Arc::default(),
+    );
     let now = tokio::time::Instant::now();
     {
         let mut state = shared.lock();
@@ -1424,7 +1836,7 @@ where
         wft_timeout_tracking,
         nexus_timeout_tracking,
         update_registry,
-        &Arc::new(Mutex::new(HashSet::new())),
+        &CloseAttempts::default(),
         &shared,
         run_key,
         config,
@@ -1437,7 +1849,7 @@ where
     let (next, _) = state.queues.pop_ready()?;
     match state.queues.take_next(next)? {
         LaneItem::Command(message) => Some(message),
-        LaneItem::OutboundMetadata(_) => None,
+        LaneItem::OutboundMetadata(_) | LaneItem::SystemObservation(_) => None,
     }
 }
 
@@ -1462,7 +1874,7 @@ async fn run_activation_with_cache<K, R, P, C>(
     wft_timeout_tracking: &crate::wft_timeout::WftTimeoutTrackingState,
     nexus_timeout_tracking: &crate::nexus::NexusTimeoutTrackingState,
     update_registry: &UpdateRegistry,
-    close_attempt_tracking: &Arc<Mutex<HashSet<RunKey>>>,
+    close_attempt_tracking: &CloseAttempts,
     shared: &LaneShared,
     run_key: RunKey,
     config: &LaneConfig,
@@ -1484,6 +1896,22 @@ async fn run_activation_with_cache<K, R, P, C>(
         drained += 1;
         let mut message = match item {
             LaneItem::Command(message) => message,
+            LaneItem::SystemObservation(request) => {
+                let result = verify_system_target(
+                    repo,
+                    shard_owner,
+                    &request.proof,
+                    &request.submission,
+                    config.max_occ_retries,
+                )
+                .await;
+                let failed = result.is_err();
+                let _ = request.reply.send(result);
+                if failed {
+                    break;
+                }
+                continue;
+            }
             LaneItem::OutboundMetadata(request) => {
                 if commit_outbound_metadata(repo, shard_owner, cache, request).await {
                     continue;
@@ -1497,6 +1925,7 @@ async fn run_activation_with_cache<K, R, P, C>(
             // a busy lane holds none.
             let reserved_poller = if message.reserve_poller {
                 reserve_start_poller(
+                    kernel,
                     publisher,
                     message
                         .replacement
@@ -1508,6 +1937,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                 None
             };
             let committed_command = message.command.clone();
+            // Once the write lands, discovery can retire the acquisition's
+            // retry entry before the lane resumes. Keep the diagnostic out
+            // of the kernel command and take it before the commit.
+            let nexus_stop = match &message.command {
+                Command::NexusDeliveryStopped { .. } => message
+                    .outbound
+                    .as_ref()
+                    .and_then(|submission| submission.attempt.nexus_stop()),
+                _ => None,
+            };
             let command_type = command_type_name(&message.command);
             runtime_metrics::record_lane_queue_wait(message.enqueued_at.elapsed());
             let processing_start = std::time::Instant::now();
@@ -1526,16 +1965,28 @@ async fn run_activation_with_cache<K, R, P, C>(
                 message.outbound.as_ref(),
                 message.observed.as_ref(),
                 message.activity_check.as_ref(),
-                message.workflow_start.as_ref(),
+                message.workflow_check.as_ref(),
                 &mut successor_effect,
                 config.max_occ_retries,
                 cache,
                 &mut write_admission,
                 clock,
+                Some(&message.reply_tx),
             ))
             .instrument(processing_span.clone())
-            .await
-            .map(LaneOutcome::into_effects);
+            .await;
+            // A terminal event can still be buffered behind a started workflow
+            // task. Count the winning resolution once, independent of when the
+            // event becomes visible or whether dispatch succeeds.
+            if let Ok(LaneOutcome {
+                result: CommitResult::Applied { new_state },
+                effects: Some(effects),
+            }) = &result
+                && let Some(metric) = &effects.nexus_metric
+                && let Some(namespace) = publisher.metric_namespace(new_state.namespace_id).await
+            {
+                metric.record(&namespace, &new_state.workflow_type.0);
+            }
             // A commit refused for a limit that terminates the run: terminate the
             // run as stored in this activation, treat the terminate as the
             // committed command so every post-commit step runs for it, and answer
@@ -1555,18 +2006,26 @@ async fn run_activation_with_cache<K, R, P, C>(
                 Some(breach) => {
                     let terminate =
                         crate::run_growth::terminate_command(message.run_key, breach, clock.now());
-                    let terminated = handle_message_with_cache(
+                    let terminated = Box::pin(handle_message_with_replacement(
                         kernel,
                         repo,
                         shard_owner,
                         update_registry,
                         message.run_key,
                         terminate.clone(),
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &mut None,
                         config.max_occ_retries,
                         cache,
                         &mut write_admission,
                         clock,
-                    )
+                        None,
+                    ))
                     .instrument(processing_span.clone())
                     .await;
                     if let Err(error) = &terminated {
@@ -1582,49 +2041,36 @@ async fn run_activation_with_cache<K, R, P, C>(
                 None => (result, committed_command),
             };
 
+            // Close clears pending operations in the kernel. Only the
+            // winning pre-commit image can tell us whether to visit the
+            // broker. For a growth breach this must be the termination's
+            // own image, which may have changed since the refused write.
+            let had_nexus = result.as_ref().is_ok_and(|outcome| {
+                outcome
+                    .effects
+                    .as_ref()
+                    .is_some_and(|effects| effects.had_nexus)
+            });
+            let result = result.map(|mut outcome| {
+                let outbound = outcome
+                    .effects
+                    .as_mut()
+                    .map(|it| std::mem::take(&mut it.outbound));
+                (outcome.into_effects(), outbound.unwrap_or_default())
+            });
             let stop_draining = result.is_err() || breach.is_some();
             let mut replacement_state = None;
             let reply = match result {
                 Ok((
-                    commit_result,
-                    mut dispatch_ops,
-                    history_events,
-                    activity_starts,
-                    heartbeat_timed_out,
+                    (
+                        commit_result,
+                        mut dispatch_ops,
+                        history_events,
+                        activity_starts,
+                        heartbeat_timed_out,
+                    ),
+                    outbound,
                 )) => {
-                    if let CommitResult::Applied { new_state } = &commit_result {
-                        // Clear on every committed started-task closure, including
-                        // transient failures with no history event. Do this in the
-                        // lane before publishing a retry: an RPC/scanner callback
-                        // could otherwise race a newer close attempt. Only an
-                        // UnhandledCommand failure sets it again
-                        // (service/history/workflow/workflow_task_state_machine.go:
-                        // 923-925, 1094-1108 @ v1.31.0).
-                        let closes_started_task = match &committed_command {
-                            Command::WorkflowTaskFailed(_)
-                            | Command::TerminateOnWorkflowTaskFailed(_) => true,
-                            Command::WorkflowTaskTimedOut(request) => matches!(
-                                request.timeout_type,
-                                tokeira_kernel::WorkflowTaskTimeoutType::StartToClose
-                            ),
-                            _ => crate::run_growth::completes_workflow_task(&committed_command),
-                        };
-                        if closes_started_task || new_state.closed_at.is_some() {
-                            let mut tracking = close_attempt_tracking
-                                .lock()
-                                .expect("close-attempt tracking lock");
-                            tracking.remove(&message.run_key);
-                            if new_state.closed_at.is_none()
-                                && matches!(
-                                    &committed_command,
-                                    Command::WorkflowTaskFailed(request)
-                                        if request.failure_cause == tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand
-                                )
-                            {
-                                tracking.insert(message.run_key);
-                            }
-                        }
-                    }
                     // Only an applied transition has post-commit effects. Derive
                     // their home from that state, with no run-hash fallback for a
                     // duplicate or conflict.
@@ -1641,6 +2087,90 @@ async fn run_activation_with_cache<K, R, P, C>(
                     };
                     if let CommitResult::Applied { new_state } = &commit_result {
                         let shard_id = shard_id.expect("applied transition has an execution home");
+                        // Both worker and HTTP replies can retry a stop write.
+                        // Only the winning commit replaces the terminal queue
+                        // disposition (service/history/queues/executable.go:614-620 @ v1.32.0).
+                        if let Command::NexusDeliveryStopped {
+                            operation_id,
+                            incarnation,
+                            ..
+                        } = &committed_command
+                        {
+                            let (kind, method) = match incarnation.key.kind {
+                                tokeira_kernel::OperationKind::NexusStart => {
+                                    ("start", "StartOperation")
+                                }
+                                tokeira_kernel::OperationKind::NexusCancel => {
+                                    ("cancel", "CancelOperation")
+                                }
+                                _ => unreachable!("the kernel fences stops to Nexus deliveries"),
+                            };
+                            let namespace =
+                                publisher.metric_namespace(new_state.namespace_id).await;
+                            let namespace = namespace.as_deref().unwrap_or("_unknown_");
+                            // The invocation's completed attempts stay unchanged
+                            // while history retries conversion of the reply.
+                            let (unexpected_error_attempts, error) = nexus_stop.unzip();
+                            // If storage commits but returns an error, the log
+                            // and count can be lost. The delivery_stopped guard
+                            // in apply_nexus_delivery_stopped rejects a second
+                            // stop, preventing a double count
+                            // (crates/tokeira-kernel/src/kernel.rs:3268-3278).
+                            tracing::error!(
+                                namespace,
+                                namespace_id = %new_state.namespace_id.0,
+                                workflow_id = %new_state.workflow_id.0,
+                                run_id = %new_state.run_id.0,
+                                %operation_id,
+                                kind,
+                                attempt = incarnation.attempt,
+                                unexpected_error_attempts,
+                                error = error.flatten().as_deref(),
+                                "Nexus delivery stopped after repeated conversion errors. The operation stays pending until it completes, times out or is canceled, or the run is reset."
+                            );
+                            runtime_metrics::record_nexus_delivery_stop(namespace, method);
+                        }
+                        // Clear on every committed started-task closure, including
+                        // transient failures with no history event. Do this in the
+                        // lane before publishing a retry: an RPC/scanner callback
+                        // could otherwise race a newer close attempt. Only an
+                        // UnhandledCommand failure sets it again
+                        // (service/history/workflow/workflow_task_state_machine.go:
+                        // 963, 1146 @ v1.32.0).
+                        let closes_started_task = match &committed_command {
+                            Command::WorkflowTaskCompletionFailed(_) => !new_state
+                                .pending_workflow_task
+                                .as_ref()
+                                .is_some_and(|task| task.started_event_id.is_some()),
+                            Command::WorkflowTaskFailed(_)
+                            | Command::TerminateOnWorkflowTaskFailed(_) => true,
+                            Command::WorkflowTaskTimedOut(request) => matches!(
+                                request.timeout_type,
+                                tokeira_kernel::WorkflowTaskTimeoutType::StartToClose
+                            ),
+                            _ => crate::run_growth::completes_workflow_task(&committed_command),
+                        };
+                        if closes_started_task || new_state.closed_at.is_some() {
+                            close_attempt_tracking.remove(message.run_key);
+                            if new_state.closed_at.is_none()
+                                && matches!(
+                                    &committed_command,
+                                    Command::WorkflowTaskFailed(request) | Command::WorkflowTaskCompletionFailed(request)
+                                        if request.failure_cause == tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand
+                                )
+                            {
+                                // The home may have left since the commit, and its
+                                // marks with it. A new acquisition isn't active
+                                // before this activation has given back its write
+                                // permit, so a home that is active now is held as it
+                                // was at the commit, and this lock keeps it until the
+                                // mark is in.
+                                let owner = shard_owner.read().expect("shard_owner lock poisoned");
+                                if owner.is_active(shard_id) {
+                                    close_attempt_tracking.record(message.run_key, shard_id);
+                                }
+                            }
+                        }
                         // An option update can expose a deferred attempt to eligibility.
                         // Its old retry anchors must be reset before that wake escapes.
                         if let Command::UpdateActivityOptions(request) = &committed_command {
@@ -1711,21 +2241,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 HistoryEventKind::WorkflowExecutionUpdateAccepted {
                                     update_id,
                                     ..
+                                }
+                                | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                                    update_id,
+                                    ..
                                 } => {
                                     update_registry.notify_accepted(
                                         message.run_key,
                                         update_id,
                                         event.event_id,
                                     );
-                                }
-                                // An attempt-1 workflow task ending without a
-                                // completion re-arms update delivery: the
-                                // replacement task must carry still-unaccepted
-                                // updates again (transient attempt>1 retries are
-                                // covered by include_sent at the poll edge).
-                                HistoryEventKind::WorkflowTaskFailed { .. }
-                                | HistoryEventKind::WorkflowTaskTimedOut { .. } => {
-                                    update_registry.reset_sent_for_run(message.run_key);
                                 }
                                 HistoryEventKind::WorkflowExecutionUpdateCompleted {
                                     update_id,
@@ -1744,6 +2269,11 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     update_id,
                                     outcome,
                                     ..
+                                }
+                                | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                                    update_id,
+                                    outcome,
+                                    ..
                                 } => {
                                     let resolution = match outcome {
                                         tokeira_kernel::UpdateEventOutcome::Success(result) => {
@@ -1753,7 +2283,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         }
                                         // A COMPLETED update whose outcome is a
                                         // Failure resolves waiters exactly like a
-                                        // rejection: v1.31.0's caller-visible
+                                        // rejection: v1.32.0's caller-visible
                                         // Outcome carries the same Failure value
                                         // either way — rejected and
                                         // completed-with-failure are
@@ -1764,6 +2294,16 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         tokeira_kernel::UpdateEventOutcome::Failure(failure) => {
                                             UpdateResolution::Rejected {
                                                 failure: failure.clone(),
+                                            }
+                                        }
+                                        // The payloads only wake the waiter: it
+                                        // reads the empty outcome from the
+                                        // committed event, as every completed
+                                        // waiter does
+                                        // (`wait_for_update_stage_with_receiver`).
+                                        tokeira_kernel::UpdateEventOutcome::Empty => {
+                                            UpdateResolution::Completed {
+                                                result: Default::default(),
                                             }
                                         }
                                     };
@@ -1785,6 +2325,32 @@ async fn run_activation_with_cache<K, R, P, C>(
                                 _ => {}
                             }
                         }
+                        // Resolve the previous task before selecting an inline
+                        // successor. Otherwise its freshly sent updates would
+                        // be rejected as ignored by the previous worker.
+                        let started_task = update_registry.commit_workflow_task(
+                            new_state,
+                            &committed_command,
+                            match &message.workflow_check {
+                                Some(WorkflowCheck::Start(check)) => Some(check.updates.as_slice()),
+                                _ => None,
+                            },
+                            heartbeat_timed_out,
+                        );
+                        if started_task && !new_state.history_admitted_updates.is_empty() {
+                            // These entries can stay without a caller, so none may be
+                            // made once the home's departure has cleared the others.
+                            // An active home is held as it was at the commit, as for
+                            // the close mark above.
+                            let owner = shard_owner.read().expect("shard_owner lock poisoned");
+                            if owner.is_active(shard_id) {
+                                update_registry.send_by_event(
+                                    shard_id,
+                                    message.run_key,
+                                    &new_state.history_admitted_updates,
+                                );
+                            }
+                        }
                         if new_state.closed_at.is_some() {
                             // The run is durably closed; tear down its in-memory
                             // timeout/update tracking so background scanners can't
@@ -1792,11 +2358,38 @@ async fn run_activation_with_cache<K, R, P, C>(
                             // against a run that can no longer transition.
                             workflow_timeout_tracking.remove(message.run_key);
                             wft_timeout_tracking.remove(message.run_key);
-                            nexus_timeout_tracking.remove_all_for_run(message.run_key);
-                            update_registry.drain_for_run(
-                                message.run_key,
-                                close_continues_into_successor(&history_events),
-                            );
+                            if had_nexus {
+                                nexus_timeout_tracking.remove_all_for_run(message.run_key);
+                                if let Some(broker) = &nexus_timeout_tracking.broker {
+                                    broker.remove_run(message.run_key).await;
+                                }
+                            }
+                            let continuing = close_continues_into_successor(&history_events);
+                            update_registry.drain_for_run(message.run_key, continuing);
+                            // A successor still holds the schedule slot. Only the
+                            // committed end of the chain can wake a waiting start
+                            // (service/worker/scheduler/activities.go:316-365 @ v1.32.0).
+                            if !continuing {
+                                shared.schedule_watchers.closed(new_state);
+                            }
+                        }
+                        // A reply that leaves its task started answers nothing, and
+                        // neither does one whose write was replaced by a termination
+                        // (service/history/api/respondworkflowtaskcompleted/api.go:
+                        // 510-513,673-710,768 @ v1.32.0).
+                        let answers = message
+                            .workflow_check
+                            .as_ref()
+                            .filter(|_| closes_started_task)
+                            .and_then(WorkflowCheck::query_answers);
+                        // Deletion terminates first (service/history/api/deleteworkflow/api.go:49-81
+                        // @ v1.32.0). The ordinary close path would turn a buffered query
+                        // into a direct offer before cleanup could clear it. Decide here,
+                        // after the fenced commit, even if the delete caller has left.
+                        if let Some(WorkflowCheck::Delete(deletion)) = &message.workflow_check {
+                            deletion.terminated(message.run_key);
+                        } else {
+                            publisher.settle_queries(new_state, answers);
                         }
                     }
                     if reserved_start_has_direct_delivery(&committed_command) {
@@ -1805,6 +2398,13 @@ async fn run_activation_with_cache<K, R, P, C>(
                         // broker-enqueue op to avoid scheduling the same WFT twice.
                         dispatch_ops
                             .retain(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. }));
+                    }
+                    // Only an applied commit has any, and an ordinary close has no other
+                    // dispatch to publish.
+                    if !outbound.is_empty()
+                        && let Some(shard_id) = shard_id
+                    {
+                        publisher.announce_outbound(message.run_key, shard_id, outbound);
                     }
                     // Route from the state this activation just committed: the lane
                     // holds the run until the publish returns, so a reload would read
@@ -1836,12 +2436,23 @@ async fn run_activation_with_cache<K, R, P, C>(
                                     tokeira_kernel::NexusResolution::Completed { .. }
                                         | tokeira_kernel::NexusResolution::Failed { .. }
                                         | tokeira_kernel::NexusResolution::Canceled
+                                        | tokeira_kernel::NexusResolution::CanceledWithFailure { .. }
                                         | tokeira_kernel::NexusResolution::CompletionReceived { .. }
                                         | tokeira_kernel::NexusResolution::TimedOut { .. }
                                 )
                             {
                                 nexus_timeout_tracking
                                     .remove(message.run_key, &request.operation_id);
+                                // Completion or the operation timer can win before a
+                                // worker answers, even with no dispatch to publish.
+                                if let Some(broker) = &nexus_timeout_tracking.broker {
+                                    broker
+                                        .remove_operation(
+                                            message.run_key,
+                                            request.scheduled_event_id,
+                                        )
+                                        .await;
+                                }
                             }
                             // Retry authority lives in durable operation discovery. Keep
                             // timeout tracking aligned with the original deadline while
@@ -1891,6 +2502,13 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         workflow_timeout_tracking,
                                         wft_timeout_tracking,
                                     );
+                                    // The replacing start may have started its first task for
+                                    // a reserved poll. Select that task's updates now, as for
+                                    // the run that this message names, before the hand-over.
+                                    if let Some(command) = message.replacement.as_deref() {
+                                        update_registry
+                                            .commit_workflow_task(&state, command, None, false);
+                                    }
                                     let published = if message.replacement_reply.is_some() {
                                         publisher.publish_committed(&state, home, &dispatch).await
                                     } else {
@@ -1945,6 +2563,19 @@ async fn run_activation_with_cache<K, R, P, C>(
             );
             if let Some(sender) = message.replacement_reply {
                 let _ = sender.send(replacement_state);
+            }
+            if let Some(WorkflowCheck::Admission(admission)) = message.workflow_check {
+                let run_has_update = match &reply {
+                    Ok(result) => matches!(result, CommitResult::Applied { .. }),
+                    Err(error) => crate::update::is_duplicate_update(error),
+                };
+                if run_has_update {
+                    admission.keep();
+                } else {
+                    // Before the reply, so that the caller's next try finds no
+                    // entry and admits the update.
+                    drop(admission);
+                }
             }
             let _ = message.reply_tx.send(reply);
 
@@ -2001,7 +2632,7 @@ async fn handle_message<K, R>(
 ) -> Result<(
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
 )>
 where
     K: Kernel + Send + Sync + 'static,
@@ -2034,12 +2665,6 @@ where
 /// no update can be admitted, accepted or completed between this look at the
 /// registry and the kernel's transition. A look taken before the command
 /// reached the lane could miss an update admitted in between.
-///
-/// A completion claims each update its worker rejected before it commits, so
-/// the forget finds that update without a request and drops it; the kernel then
-/// takes the rejection as one of an update the run doesn't hold, which the
-/// update's own admission keeps within the total limit, and the outcome is the
-/// same.
 fn reconcile_held_updates(
     mut loaded: LoadedRun,
     mut command: Command,
@@ -2052,6 +2677,13 @@ fn reconcile_held_updates(
     tokeira_kernel::forget_lost_updates(state, |update_id| {
         update_registry.contains_registered_update(run_key, update_id)
     });
+    if let Command::AttachUpdateCallbacks { options, sent, .. } = &mut command {
+        // Admission alone says nothing about worker delivery. Re-sample for
+        // each OCC attempt so acceptance can win the race with this request.
+        *sent = update_registry
+            .sent_update_ids(run_key)
+            .contains(&options.update_id);
+    }
     if let Command::Update(request) = &mut command {
         request.in_flight_request_bytes = update_registry.held_request_bytes(
             run_key,
@@ -2070,6 +2702,7 @@ fn reconcile_held_updates(
 /// won the previous commit race, never replayed blindly. Returns the dispatch
 /// ops and history events from the *committed* transition so the caller can
 /// publish derived effects only after durability is established.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_message_with_cache<K, R, C>(
     kernel: &K,
@@ -2085,7 +2718,7 @@ async fn handle_message_with_cache<K, R, C>(
 ) -> Result<(
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
     SmallVec<[String; 4]>,
     bool,
 )>
@@ -2115,6 +2748,7 @@ where
     .await
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_message_with_successor<K, R, C>(
     kernel: &K,
@@ -2127,7 +2761,7 @@ async fn handle_message_with_successor<K, R, C>(
     outbound: Option<&OutboundSubmission>,
     observed: Option<&ObservedSubmission>,
     activity_check: Option<&ActivityCheck>,
-    workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
+    workflow_check: Option<&WorkflowCheck>,
     successor_effect: &mut Option<SuccessorEffect>,
     max_retries: u32,
     cache: &mut C,
@@ -2136,7 +2770,7 @@ async fn handle_message_with_successor<K, R, C>(
 ) -> Result<(
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
     SmallVec<[String; 4]>,
     bool,
 )>
@@ -2157,12 +2791,13 @@ where
         outbound,
         observed,
         activity_check,
-        workflow_start,
+        workflow_check,
         successor_effect,
         max_retries,
         cache,
         write_admission,
         clock,
+        None,
     ))
     .await
     .map(LaneOutcome::into_effects)
@@ -2175,7 +2810,7 @@ fn without_commit_effects(
 ) -> (
     CommitResult,
     SmallVec<[DispatchOp; 4]>,
-    SmallVec<[HistoryEvent; 8]>,
+    SmallVec<[HistoryEvent; 1]>,
     SmallVec<[String; 4]>,
     bool,
 ) {
@@ -2200,19 +2835,23 @@ struct LaneOutcome {
 
 // The committed transition's effects, cloned before its commit takes it.
 struct CommitEffects {
+    had_nexus: bool,
+    nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
     timer_due: Option<time::OffsetDateTime>,
     dispatch_ops: SmallVec<[DispatchOp; 4]>,
-    history_events: SmallVec<[HistoryEvent; 8]>,
+    history_events: SmallVec<[HistoryEvent; 1]>,
     activity_starts: SmallVec<[String; 4]>,
     fabricated_activity_start: bool,
     heartbeat_timed_out: bool,
+    // What the commit adds for the outbound driver.
+    outbound: Vec<OutboundWork>,
 }
 
 // The successor's effects, cloned before the pair takes the successor.
 struct SuccessorEffects {
     timer_due: Option<time::OffsetDateTime>,
     dispatch: SmallVec<[DispatchOp; 4]>,
-    history: SmallVec<[HistoryEvent; 8]>,
+    history: SmallVec<[HistoryEvent; 1]>,
 }
 
 impl LaneOutcome {
@@ -2228,7 +2867,7 @@ impl LaneOutcome {
     ) -> (
         CommitResult,
         SmallVec<[DispatchOp; 4]>,
-        SmallVec<[HistoryEvent; 8]>,
+        SmallVec<[HistoryEvent; 1]>,
         SmallVec<[String; 4]>,
         bool,
     ) {
@@ -2268,8 +2907,13 @@ fn apply_attempt<K: Kernel>(
     run_key: RunKey,
     transition_span: &tracing::Span,
 ) -> Result<Box<tokeira_kernel::Transition>> {
-    let (loaded, attempt_command) =
+    let (loaded, mut attempt_command) =
         reconcile_held_updates(loaded, command.clone(), update_registry, run_key);
+    if let (LoadedRun::Existing(state), Command::NexusOperationResolved(request)) =
+        (&loaded, &mut attempt_command)
+    {
+        crate::nexus::prepare_callback(state, request)?;
+    }
     transition_span.in_scope(|| {
         kernel
             .apply(loaded, attempt_command)
@@ -2281,8 +2925,13 @@ fn apply_attempt<K: Kernel>(
 fn commit_effects(
     transition: &tokeira_kernel::Transition,
     command: &Command,
+    nexus_metric: Option<runtime_metrics::NexusOperationMetric>,
+    had_nexus: bool,
+    outbound: Vec<OutboundWork>,
 ) -> Box<CommitEffects> {
     Box::new(CommitEffects {
+        had_nexus,
+        nexus_metric,
         timer_due: crate::scanner::earliest_timer_write(&transition.timer_ops),
         dispatch_ops: transition.dispatch_ops.clone(),
         history_events: transition.history_events.clone(),
@@ -2295,7 +2944,33 @@ fn commit_effects(
             ActivityOp::Upsert(activity) if activity.started_event_id.is_some())
             }),
         heartbeat_timed_out: transition.workflow_task_heartbeat_timed_out,
+        outbound,
     })
+}
+
+// What `transition` adds for the outbound driver, with the start of a `successor` that the
+// store keeps with it. The kernel took the image that the command applied to, and a close
+// needs that image's children, so take it from the cache again. If it isn't there any
+// more, name nothing: the round finds the rows.
+fn outbound_work<C: ActivationCache>(
+    transition: &tokeira_kernel::Transition,
+    successor: Option<&StartRequest>,
+    had_children: bool,
+    cache: &mut C,
+    home: ShardId,
+    shard_owner: &RwLock<ShardOwner>,
+) -> Vec<OutboundWork> {
+    let before = if had_children && !transition.next_state.is_open() {
+        match cache.get(transition.next_state.run_key) {
+            Some(LoadedRun::Existing(state)) if state.transition_seq == transition.expected_seq => {
+                Some(state)
+            }
+            _ => return Vec::new(),
+        }
+    } else {
+        None
+    };
+    added_by(before.as_ref(), transition, successor, home, shard_owner)
 }
 
 fn boxed_successor_start(
@@ -2310,14 +2985,18 @@ fn apply_successor<K: Kernel>(
     kernel: &K,
     replacement: Option<&Command>,
     successor_start: Option<&StartRequest>,
+    expiration: Option<time::OffsetDateTime>,
 ) -> Result<Box<tokeira_kernel::Transition>> {
-    let command = replacement.cloned().unwrap_or_else(|| {
-        Command::Start(successor_start.expect("successor start prepared").clone())
-    });
-    kernel
-        .apply(LoadedRun::Absent, command)
-        .map(Box::new)
-        .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
+    // Replacing a running execution starts a separate chain.
+    match replacement {
+        Some(command) => kernel.apply(LoadedRun::Absent, command.clone()),
+        None => kernel.start_successor(
+            successor_start.expect("successor start prepared").clone(),
+            expiration,
+        ),
+    }
+    .map(Box::new)
+    .map_err(|reject| anyhow::Error::new(KernelRejected(reject)))
 }
 
 fn successor_effects(successor: &tokeira_kernel::Transition) -> Box<SuccessorEffects> {
@@ -2418,12 +3097,13 @@ async fn handle_message_with_replacement<K, R, C>(
     outbound: Option<&OutboundSubmission>,
     observed: Option<&ObservedSubmission>,
     activity_check: Option<&ActivityCheck>,
-    workflow_start: Option<&crate::runtime::workflow_task::WorkflowStartCheck>,
+    workflow_check: Option<&WorkflowCheck>,
     successor_effect: &mut Option<SuccessorEffect>,
     max_retries: u32,
     cache: &mut C,
     write_admission: &mut Option<crate::serving_gate::WritePermit>,
     clock: &dyn Clock,
+    reply: Option<&oneshot::Sender<Result<CommitResult>>>,
 ) -> Result<LaneOutcome>
 where
     K: Kernel + Send + Sync + 'static,
@@ -2446,7 +3126,17 @@ where
         .map(|submission| &submission.attempt)
         .or_else(|| observed.map(|submission| &submission.attempt))
         .map(|attempt| (attempt.acquisition.clone(), attempt.fence.clone()));
+    // A start is for the poll that waits for its answer. Committed for nobody, it would
+    // keep the task from every worker until its start-to-close timeout. In v1.32.0 a start
+    // that waits for the workflow ends with its poll as well
+    // (service/history/workflow/cache/cache.go:327-357 @ v1.32.0). Every other command
+    // counts whether or not its caller still waits.
+    let start_reply = reply.filter(|_| matches!(command, Command::WorkflowTaskStarted(_)));
+    let nobody_waits = || start_reply.is_some_and(oneshot::Sender::is_closed);
     loop {
+        if nobody_waits() {
+            break;
+        }
         let transition_span = tracing::info_span!(
             "kernel.transition",
             command_type = command_type_name(&command),
@@ -2479,7 +3169,7 @@ where
         };
         // A replacement must re-resolve a displaced or closed incumbent at the
         // facade. Reapplying terminate to it would turn a pointer race into a
-        // false kernel refusal (startworkflow/api.go:523-529 @ v1.31.0).
+        // false kernel refusal (startworkflow/api.go:556-562 @ v1.32.0).
         if replacement.is_some()
             && !matches!(&loaded, LoadedRun::Existing(state) if state.status.is_open())
         {
@@ -2516,10 +3206,16 @@ where
         };
         if original_acquisition.is_none() {
             let owner = shard_owner.read().expect("shard owner lock poisoned");
+            // The home can leave this node after its command was accepted here.
+            // That is the refusal `admit` gives below, not a conflict: the
+            // caller has to find the new owner, and trying again here cannot
+            // succeed.
             let Some(acquisition) = owner.acquisition(execution_home_bundle) else {
-                return Ok(LaneOutcome::bare(CommitResult::Conflict {
-                    reason: format!("not owner of execution-home shard {execution_home_bundle:?}"),
-                }));
+                return Err(crate::NotShardOwner::local(
+                    execution_home_bundle,
+                    tokeira_types::ShardEpoch::ZERO,
+                )
+                .into());
             };
             let fence = owner.fence_at(execution_home_bundle, acquisition.epoch);
             original_acquisition = Some((acquisition, fence));
@@ -2590,21 +3286,46 @@ where
             cache.insert(run_key, loaded.clone());
             check.validate(&loaded)?;
         }
-        if let Some(check) = workflow_start {
-            // Re-derive decisions synchronously from this image, including after
-            // an OCC reload. Preparation never overwrites fresher lane state.
-            if let Err(error) = check.validate(&loaded) {
-                cache.evict(run_key);
-                return Err(error);
+        // A closed cancel succeeds without advancing even the transition
+        // sequence (service/history/api/requestcancelworkflow/api.go:44-53 @ v1.32.0).
+        // Return this image so the caller can distinguish that no-op from
+        // cancelling an open run. Outbound delivery still needs its receipt.
+        if matches!(command, Command::Cancel(_))
+            && outbound.is_none()
+            && observed.is_none()
+            && let LoadedRun::Existing(state) = &loaded
+            && !state.is_open()
+        {
+            return Ok(LaneOutcome::bare(CommitResult::Applied {
+                new_state: state.clone(),
+            }));
+        }
+        let command = &command;
+        if let Some(check) = workflow_check
+            && let Err(error) = check.validate(&loaded, command)
+        {
+            cache.evict(run_key);
+            if cached && !matches!(check, WorkflowCheck::Start(_)) {
+                continue;
             }
+            return Err(error);
         }
         let processing_span = tracing::Span::current();
         processing_span.record("tokeira.shard_id", execution_home_bundle.0);
         processing_span.record("tokeira.bundle_id", execution_home_bundle.0);
+        // Recording a new signal backlink, or resolving a buffered one at a
+        // flush, needs the image the command applied to, and both happen only
+        // while the override is on. Keep the image only then, so the usual
+        // commit takes no extra state copy.
+        let backlink_previous = crate::signal_backlinks::enabled().then(|| loaded.clone());
+        let had_nexus =
+            matches!(&loaded, LoadedRun::Existing(run) if !run.pending_nexus_operations.is_empty());
+        let had_children = matches!(&loaded, LoadedRun::Existing(run) if !run.children.is_empty());
+        let nexus_metric = runtime_metrics::NexusOperationMetric::for_attempt(&loaded, command);
         let mut transition = match apply_attempt(
             kernel,
             loaded,
-            &command,
+            command,
             update_registry,
             run_key,
             &transition_span,
@@ -2613,17 +3334,64 @@ where
             // A refusal writes nothing, so no sequence check tells a cached
             // image from the stored state. A response refused on a cached image
             // is judged again on the stored state, where the attempt check
-            // comes first, as it does under v1.31.0's workflow lock
-            // (service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0).
-            Err(_) if cached && matches!(activity_check, Some(ActivityCheck::Response(_))) => {
+            // comes first, as it does under v1.32.0's workflow lock
+            // (service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.32.0).
+            //
+            // A worker's workflow-task reply is judged the same way. A node that
+            // lost the home without noticing keeps the images it cached, and the
+            // task its new owner started is not in them. Refusing from such an
+            // image would tell the worker that its task is gone. On the stored
+            // state the reply is accepted instead, and its fenced commit finds
+            // the lost lease. v1.32.0 compares the token's shard clock for this,
+            // and reloads an image that is behind the token
+            // (service/history/api/consistency_checker.go:201-226,
+            // service/history/api/respondworkflowtaskcompleted/api.go:132-144 @ v1.32.0).
+            Err(_)
+                if cached
+                    && (matches!(activity_check, Some(ActivityCheck::Response(_)))
+                        || is_workflow_task_reply(command)) =>
+            {
                 cache.evict(run_key);
                 continue;
             }
             Err(error) => return Err(error),
         };
+        // Check the exact image each OCC attempt would commit. Neither
+        // command changes parentage. Signal validation comes first and a
+        // closed cancel succeeds even for an unrelated sender. An open
+        // duplicate cancel still needs the same parent. Refuse before any
+        // effects or receipt can escape (service/history/api/signalworkflow/api.go:45-85
+        // and service/history/api/requestcancelworkflow/api.go:46-79 @ v1.32.0).
+        if let Some((workflow, run)) = outbound.and_then(|s| s.required_parent.as_ref())
+            && transition.next_state.is_open()
+            && (transition.next_state.parent_workflow_id.as_ref() != Some(workflow)
+                || transition.next_state.parent_run_id != Some(*run))
+        {
+            if cached {
+                cache.evict(run_key);
+                continue;
+            }
+            return Err(KernelRejected(tokeira_kernel::Reject::MissingRun).into());
+        }
+        // The backlinks join the transition before its fenced commit: they are
+        // part of the run's image, never a side map.
+        crate::signal_backlinks::record(repo, backlink_previous.as_ref(), command, &mut transition)
+            .await?;
         // The store checks the commit's growth against these limits and writes
         // nothing of a commit over one (`run-growth-limits`).
         transition.growth_limits = Some(crate::run_growth::run_growth_limits());
+        match workflow_check {
+            Some(WorkflowCheck::Create(seen)) => transition.current_run_seen = Some(*seen),
+            // The store looks for this record in the commit's own transaction, so
+            // of two copies of the signal only one is applied. Nothing about the
+            // run is read again when another commit comes between.
+            Some(WorkflowCheck::SignalRecord(id)) => {
+                for op in &mut transition.request_dedupe_ops {
+                    op.request_id = id.clone();
+                }
+            }
+            _ => {}
+        }
         transition_span.record("tokeira.run_id", transition.next_state.run_id.0.to_string());
         transition_span.record(
             "tokeira.workflow_type",
@@ -2638,31 +3406,70 @@ where
             transition.next_state.transition_seq.0 as i64,
         );
         if transition.is_noop() && outbound.is_none() && observed.is_none() {
+            // A no-op has no commit fence. Verify an inferred version on a
+            // fresh image before returning success for an unchanged pin.
+            if cached
+                && matches!(
+                    workflow_check,
+                    Some(WorkflowCheck::Options {
+                        inferred_at: Some(_),
+                        ..
+                    })
+                )
+            {
+                cache.evict(run_key);
+                continue;
+            }
             // A state-equivalent options update is linearized by this lane
             // load/apply turn but has no durable write set. Temporal returns
             // `Noop=true` without persisting mutable state in the equivalent
-            // lease-protected path (`updateworkflowoptions/api.go @ v1.31.0`).
+            // lease-protected path (`updateworkflowoptions/api.go @ v1.32.0`).
             // Ownership was checked above, so returning the authoritative
             // loaded state cannot bypass shard routing or a fencing decision.
             return Ok(LaneOutcome::bare(CommitResult::Applied {
                 new_state: transition.next_state,
             }));
         }
-        let effects = commit_effects(&transition, &command);
+        let mut effects = commit_effects(
+            &transition,
+            command,
+            nexus_metric,
+            had_nexus,
+            outbound_work(
+                &transition,
+                None,
+                had_children,
+                cache,
+                execution_home_bundle,
+                shard_owner,
+            ),
+        );
 
         let successor_start = if replacement.is_none() && outbound.is_none() {
             boxed_successor_start(&transition, successor_plan, successor_now)?
         } else {
             None
         };
+        // The last look, with nothing awaited between it and the commit. A commit under way
+        // is never dropped: it may have landed, and its timeout is tracked only after it.
+        if nobody_waits() {
+            break;
+        }
         let commit_result = if replacement.is_some() || successor_start.is_some() {
             // Temporal rejects a completion whose new run cannot be set up:
-            // workflow_task_completed_handler.go:1029-1039, 1354-1369 @ v1.31.0.
-            // Replacements have the same all-or-none boundary (service/history/api/
-            // startworkflow/api.go:464-530 and signalwithstartworkflow/
-            // signal_with_start_workflow.go:193-214 @ v1.31.0). Apply before
-            // committing either run, so rejection cannot strand a close.
-            let mut successor = apply_successor(kernel, replacement, successor_start.as_deref())?;
+            // workflow_task_completed_handler.go:1137-1146, 1466-1481 @ v1.32.0.
+            // Replacements have the same all-or-none boundary
+            // (service/history/api/startworkflow/api.go:496-563 and
+            // signalwithstartworkflow/signal_with_start_workflow.go:217-238 @
+            // v1.32.0). Apply before committing either run, so rejection cannot
+            // strand a close.
+            let expiration = transition
+                .next_state
+                .execution_expiration(successor_plan.and_then(SuccessorPlan::recorded_expiration));
+            let mut successor =
+                apply_successor(kernel, replacement, successor_start.as_deref(), expiration)?;
+            // A signal-with-start replacement authors its signal in the new run.
+            crate::signal_backlinks::record_new_run(&mut successor);
             successor.growth_limits = transition.growth_limits;
             let successor_effects = successor_effects(&successor);
             // Select the boxed store future before awaiting it. Each pair
@@ -2719,15 +3526,20 @@ where
                         .await
                         .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
                     } else {
-                        successor_fallback(
-                            repo,
-                            run_key,
-                            transition,
-                            successor_start.expect("continuation has a start request"),
-                            fence,
-                        )
-                        .await
-                        .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                        // The store keeps the new run's start with the close. That takes
+                        // room, so the children's rows may no longer fit beside it.
+                        let start = successor_start.expect("continuation has a start request");
+                        effects.outbound = outbound_work(
+                            &transition,
+                            Some(&start),
+                            had_children,
+                            cache,
+                            execution_home_bundle,
+                            shard_owner,
+                        );
+                        successor_fallback(repo, run_key, transition, start, fence)
+                            .await
+                            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
                     }
                 }
             }
@@ -2782,11 +3594,27 @@ where
                 }
                 runtime_metrics::record_transition_committed(
                     &new_state.namespace_id.0.to_string(),
-                    command_type_name(&command),
+                    command_type_name(command),
                 );
-                runtime_metrics::record_commands_processed(command_type_name(&command));
+                runtime_metrics::record_commands_processed(command_type_name(command));
                 for event in &effects.history_events {
                     runtime_metrics::record_events_emitted(history_event_type_name(event), 1);
+                }
+                // Only this branch persisted a change. The no-op path also
+                // returns Applied, and an edge reload can see another writer.
+                // Eligibility belongs to the request, the target to the merge
+                // (service/history/api/updateworkflowoptions/api.go:85-107,123-125 @ v1.32.0).
+                if let Some(WorkflowCheck::Options {
+                    reactivation: Some(attempt),
+                    ..
+                }) = workflow_check
+                {
+                    let (registry, reactivation) = attempt.as_ref();
+                    registry.reactivate_override(
+                        new_state.namespace_id,
+                        new_state.versioning_override(),
+                        *reactivation,
+                    );
                 }
                 return Ok(LaneOutcome {
                     result: CommitResult::Applied { new_state },
@@ -2798,7 +3626,7 @@ where
             }
             CommitResult::CurrentExecutionConflict {
                 existing_run_key,
-                existing_status,
+                existing_open,
                 request_ids,
             } => {
                 // A current-execution conflict is terminal, not a stale-base OCC
@@ -2807,7 +3635,7 @@ where
                 // the start path resolves it by the request's conflict policy.
                 return Ok(LaneOutcome::bare(CommitResult::CurrentExecutionConflict {
                     existing_run_key,
-                    existing_status,
+                    existing_open,
                     request_ids,
                 }));
             }
@@ -2827,12 +3655,21 @@ where
                     mark_error_biased_sample(ErrorBiasedSamplingReason::OccRetryExhausted);
                     tracing::warn!(?run_key, conflicts = attempts + 1, %reason,
                     "lane OCC retry exhausted");
-                    return Err(anyhow!("lane OCC retry exhausted"));
+                    return Err(ConflictsExhausted { write: "lane" }.into());
                 }
                 attempts += 1;
             }
         }
     }
+    tracing::debug!(
+        run_key = %run_key.0,
+        "the poll of a workflow task went away, so its start isn't committed"
+    );
+    // Not an error, which would end the run's turn. Its next command is often the start for
+    // the poll that has the task now.
+    Ok(LaneOutcome::bare(CommitResult::Conflict {
+        reason: "nobody waits for this start of a workflow task".into(),
+    }))
 }
 
 // Lane-owned starts are completion starts: scheduling emits an unstarted upsert
@@ -2876,7 +3713,7 @@ fn storage_commit_span(
 /// Display is identical to the old stringified form ("kernel rejected
 /// command: …") so every existing string matcher keeps working, while the
 /// typed reject stays downcastable — the completion path needs
-/// [`tokeira_kernel::Reject::InvalidCommandAttributes`] to run v1.31.0's
+/// [`tokeira_kernel::Reject::InvalidCommandAttributes`] to run v1.32.0's
 /// fail-the-WFT-then-error contract.
 #[derive(Debug, thiserror::Error)]
 #[error("kernel rejected command: {0}")]
@@ -2888,6 +3725,7 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::SignalWithStart(_) => "SignalWithStart",
         Command::StartAndUpdate(_) => "StartAndUpdate",
         Command::Update(_) => "Update",
+        Command::AttachUpdateCallbacks { .. } => "AttachUpdateCallbacks",
         Command::Signal(_) => "Signal",
         Command::Cancel(_) => "Cancel",
         Command::Terminate(_) => "Terminate",
@@ -2907,7 +3745,9 @@ fn command_type_name(command: &Command) -> &'static str {
         Command::WorkflowTaskCompleted(_)
         | Command::WorkflowTaskCompletedWithCron { .. }
         | Command::WorkflowTaskCompletedWithRetry { .. } => "WorkflowTaskCompleted",
-        Command::WorkflowTaskFailed(_) => "WorkflowTaskFailed",
+        Command::WorkflowTaskFailed(_) | Command::WorkflowTaskCompletionFailed(_) => {
+            "WorkflowTaskFailed"
+        }
         Command::WorkflowTaskTimedOut(_) => "WorkflowTaskTimedOut",
         Command::ActivityResolved(_) => "ActivityResolved",
         Command::ActivityCompletedById(_) => "ActivityResolved",
@@ -2921,6 +3761,8 @@ fn command_type_name(command: &Command) -> &'static str {
             "ExternalCancelResolved"
         }
         Command::NexusOperationResolved(_) => "NexusOperationResolved",
+        Command::NexusDeliveryStopped { .. } => "NexusDeliveryStopped",
+        Command::ForgetLostWorkflowTask { .. } => "ForgetLostWorkflowTask",
         Command::NexusOperationRetry(_) => "NexusOperationRetry",
         Command::NexusCancellationAttempted(_) => "NexusCancellationAttempted",
         Command::NexusCancellationRetry(_) => "NexusCancellationRetry",
@@ -2950,12 +3792,17 @@ fn reserved_start_has_direct_delivery(command: &Command) -> bool {
     )
 }
 
-/// Reserve a poll parked at a start's queue as its lane takes the start, and
-/// start the run's first workflow task for that poll in the start's own commit
+/// Reserve a poll for a start as its lane takes the start, and start the run's
+/// first workflow task for that poll in the start's own commit
 /// (`reserved-poll-handoff`). A start with an eager worker carries its own
 /// identity and reserves none.
-async fn reserve_start_poller<P>(publisher: &P, command: &mut Command) -> Option<ReservedPoller>
+async fn reserve_start_poller<K, P>(
+    kernel: &K,
+    publisher: &P,
+    command: &mut Command,
+) -> Option<ReservedPoller>
 where
+    K: Kernel,
     P: DispatchPublisher + ?Sized,
 {
     let request = match command {
@@ -2966,15 +3813,20 @@ where
     if request.reserved_poller_identity.is_some() {
         return None;
     }
-    let queue = QueueKey {
-        namespace_id: request.namespace_id,
-        task_queue: request.task_queue.clone(),
-        task_kind: TaskKind::Workflow,
-        deployment: request.deployment.clone(),
-        build_id: request.build_id.clone(),
-    };
-    let reserved = publisher.reserve_start_poller(&queue).await?;
-    request.reserved_poller_identity = Some(reserved.worker_identity().clone());
+    // Publication routes the state that a start commits. Derive that state here
+    // too, so that the reservation can't follow a rule of its own. Routing never
+    // reads the input, so the draft goes without a copy of it.
+    let input = std::mem::take(&mut request.input);
+    let draft = kernel.apply(LoadedRun::Absent, Command::Start(request.clone()));
+    request.input = input;
+    let (reserved, target) = publisher
+        .reserve_start_poller(&draft.ok()?.next_state)
+        .await?;
+    request.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
+        identity: reserved.worker_identity().clone(),
+        worker_version: reserved.worker_version().cloned(),
+        target: Some(target),
+    });
     Some(reserved)
 }
 
@@ -3044,7 +3896,8 @@ async fn hand_over_start_poller<P>(
 fn history_event_type_name(event: &HistoryEvent) -> &'static str {
     match &event.kind {
         HistoryEventKind::WorkflowExecutionStarted { .. }
-        | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => "WorkflowExecutionStarted",
+        | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => "WorkflowExecutionStarted",
         HistoryEventKind::WorkflowExecutionSignaled { .. } => "WorkflowExecutionSignaled",
         HistoryEventKind::WorkflowExecutionCancelRequested { .. } => {
             "WorkflowExecutionCancelRequested"
@@ -3059,7 +3912,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::WorkflowTaskFailed { .. } => "WorkflowTaskFailed",
         HistoryEventKind::WorkflowTaskTimedOut { .. } => "WorkflowTaskTimedOut",
         HistoryEventKind::ActivityTaskScheduled { .. } => "ActivityTaskScheduled",
-        HistoryEventKind::ActivityTaskStarted { .. } => "ActivityTaskStarted",
+        HistoryEventKind::ActivityTaskStarted { .. }
+        | HistoryEventKind::ActivityTaskStartedWithVersion { .. } => "ActivityTaskStarted",
         HistoryEventKind::ActivityTaskCompleted { .. } => "ActivityTaskCompleted",
         HistoryEventKind::ActivityTaskFailed { .. } => "ActivityTaskFailed",
         HistoryEventKind::ActivityTaskTimedOut { .. } => "ActivityTaskTimedOut",
@@ -3090,7 +3944,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => {
             "ChildWorkflowExecutionTimedOut"
         }
-        HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. } => {
+        HistoryEventKind::SignalExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::SignalExternalWorkflowExecutionInitiatedChildOnly { .. } => {
             "SignalExternalWorkflowExecutionInitiated"
         }
         HistoryEventKind::ExternalWorkflowExecutionSignaled { .. }
@@ -3101,7 +3956,9 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         | HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 { .. } => {
             "SignalExternalWorkflowExecutionFailed"
         }
-        HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. } => {
+        HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedChildOnly { .. }
+        | HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. } => {
             "RequestCancelExternalWorkflowExecutionInitiated"
         }
         HistoryEventKind::ExternalWorkflowExecutionCancelRequested { .. } => {
@@ -3115,7 +3972,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::NexusOperationStarted { .. } => "NexusOperationStarted",
         HistoryEventKind::NexusOperationCompleted { .. } => "NexusOperationCompleted",
         HistoryEventKind::NexusOperationFailed { .. } => "NexusOperationFailed",
-        HistoryEventKind::NexusOperationCanceled { .. } => "NexusOperationCanceled",
+        HistoryEventKind::NexusOperationCanceled { .. }
+        | HistoryEventKind::NexusOperationCanceledWithFailure { .. } => "NexusOperationCanceled",
         HistoryEventKind::NexusOperationTimedOut { .. } => "NexusOperationTimedOut",
         HistoryEventKind::NexusOperationCancelRequested { .. } => "NexusOperationCancelRequested",
         HistoryEventKind::NexusOperationCancelRequestCompleted { .. } => {
@@ -3124,10 +3982,12 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::NexusOperationCancelRequestFailed { .. } => {
             "NexusOperationCancelRequestFailed"
         }
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. } => {
             "WorkflowExecutionUpdateAccepted"
         }
-        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. } => {
+        HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. } => {
             "WorkflowExecutionUpdateAdmitted"
         }
         HistoryEventKind::WorkflowPropertiesModified { .. } => "WorkflowPropertiesModified",
@@ -3138,7 +3998,8 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => {
             "WorkflowExecutionUpdateRejected"
         }
-        HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
+        HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+        | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => {
             "WorkflowExecutionOptionsUpdated"
         }
         HistoryEventKind::WorkflowExecutionCompleted { .. } => "WorkflowExecutionCompleted",
@@ -3147,9 +4008,9 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
             "WorkflowExecutionContinuedAsNew"
         }
         HistoryEventKind::WorkflowExecutionCanceled { .. } => "WorkflowExecutionCanceled",
-        // The failure-capable V2 shape serializes to the same public event
-        // type as its decode-only predecessor (spec speculative-wft K6).
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. } => {
+        // Every completed variant serializes to the one public event type.
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { .. }
+        | HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. } => {
             "WorkflowExecutionUpdateCompleted"
         }
     }
@@ -3157,10 +4018,10 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
 
 /// Whether a close authored by this transition continues into a SUCCESSOR
 /// run — continue-as-new, or a retry/cron chain successor named on the close
-/// event. Distinguishes v1.31.0's `AbortReasonWorkflowContinuing` (in-flight
+/// event. Distinguishes v1.32.0's `AbortReasonWorkflowContinuing` (in-flight
 /// updates abort RETRYABLE so a retried request lands on the new run) from
 /// `AbortReasonWorkflowCompleted` (abort_reason.go:25-121,
-/// respondworkflowtaskcompleted/api.go:681-700 @ v1.31.0).
+/// respondworkflowtaskcompleted/api.go:717-736 @ v1.32.0).
 fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
     history_events.iter().any(|event| match &event.kind {
         HistoryEventKind::WorkflowExecutionContinuedAsNew { .. } => true,
@@ -3182,48 +4043,70 @@ fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
     })
 }
 
-/// Select eligible reapply events from a captured lineage segment. The caller
-/// retains attribution alongside these kinds; this selection performs no I/O.
+/// Select eligible reapply events from a captured lineage segment. This
+/// selection performs no I/O.
+/// The reset coordinator limits the history walk. Child events and options
+/// updates remain eligible in the current base's termination batch even
+/// when the walk skips the entire tail
+/// (service/history/ndc/workflow_resetter.go:179-203,730-734,1038-1102 @ v1.32.0).
 pub(crate) fn collect_reset_reapply(
     base_history: &[HistoryEvent],
     fork_event_id: i64,
-    exclude_signal: bool,
-    exclude_update: bool,
+    exclusions: crate::ResetReapplyExclusions,
 ) -> Vec<HistoryEventKind> {
+    let exclude_signal = exclusions.signal || exclusions.all;
+    let exclude_update = exclusions.update || exclusions.all;
+    let exclude_nexus = exclusions.nexus || exclusions.all;
     base_history
         .iter()
         .filter(|event| event.event_id > fork_event_id)
         .filter_map(|event| match &event.kind {
-            HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => Some(event.kind.clone()),
+            HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+            | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. } => Some(event.kind.clone()),
             HistoryEventKind::WorkflowExecutionSignaled { .. } if !exclude_signal => {
                 Some(event.kind.clone())
             }
+            // v1.32.0 reapplies an accepted update as an admitted event that
+            // carries the accepted event's request, with origin REAPPLY, and an
+            // admitted event with its own request and origin. An accepted event
+            // without a request is skipped: the admitted event before it
+            // carries the request and is reapplied itself
+            // (`service/history/ndc/workflow_resetter.go:970-1013 @ v1.32.0`).
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
+                accepted_request, ..
+            } if !exclude_update => accepted_request.as_ref().map(|request| {
+                HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                    request: request.clone(),
+                    origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+                }
+            }),
+            HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. } if !exclude_update => {
+                Some(event.kind.clone())
+            }
+            // The earlier forms hold the update's id, name and arguments, which
+            // become the reapplied request. A reset writes them only in the
+            // current form.
             HistoryEventKind::WorkflowExecutionUpdateAccepted {
                 update_id,
                 update_name,
                 input,
                 ..
-            } if !exclude_update => Some(HistoryEventKind::WorkflowExecutionUpdateAdmitted {
-                update_id: update_id.clone(),
-                update_name: update_name.clone(),
-                input: input.clone(),
-            }),
-            // A base that is itself a reset successor may carry re-admitted
-            // updates from ITS reset; a further reset reapplies them as-is
-            // (still admitted, still unprocessed).
-            HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. } if !exclude_update => {
-                Some(event.kind.clone())
             }
-            // Child lifecycle events on the tail re-deliver onto the successor
-            // when it still holds the matching pending child (whose Initiated
-            // event lies inside the copied prefix) — v1.31.0 `reapplyChildEvents`
-            // (workflow_resetter.go:1039 @ v1.31.0). `StartChildWorkflowExecution-
-            // Initiated` is NOT reapplied (no switch case; the phase-2
-            // terminate-and-start producer is commented out upstream). Child
-            // events are not gated by the signal/update exclude bits except the
-            // all-eligible-excluded short-circuit (`shouldExcludeAllReapplyEvents`,
-            // workflow_resetter.go:662-665). The pending-child guard itself
-            // lives in the kernel's reapply loop, which holds successor state.
+            | HistoryEventKind::WorkflowExecutionUpdateAdmitted {
+                update_id,
+                update_name,
+                input,
+            } if !exclude_update => Some(HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+                request: tokeira_kernel::AdmittedUpdateRequest::new(
+                    update_id.clone(),
+                    update_name.clone(),
+                    input.clone(),
+                ),
+                origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+            }),
+            // Initiations stay in the copied prefix. Only the kernel has the
+            // successor state needed to match subsequent child events to them
+            // (service/history/ndc/workflow_resetter.go:1088-1102,1252-1346 @ v1.32.0).
             HistoryEventKind::ChildWorkflowExecutionStarted { .. }
             | HistoryEventKind::StartChildWorkflowExecutionFailed { .. }
             | HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
@@ -3232,8 +4115,19 @@ pub(crate) fn collect_reset_reapply(
             | HistoryEventKind::ChildWorkflowExecutionTerminated { .. }
             | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { .. }
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
-            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. }
-                if !(exclude_signal && exclude_update) =>
+            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { .. } => Some(event.kind.clone()),
+            // What the handler did is reapplied, and the kernel matches each
+            // event to a copied operation. Scheduled and the three
+            // cancel-request events never are
+            // (components/nexusoperations/events.go:32-35,55-58,89-92,124-127,
+            // 151-156,182-187,214-219,245-250,275-280 @ v1.32.0).
+            HistoryEventKind::NexusOperationStarted { .. }
+            | HistoryEventKind::NexusOperationCompleted { .. }
+            | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceled { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
+            | HistoryEventKind::NexusOperationTimedOut { .. }
+                if !exclude_nexus =>
             {
                 Some(event.kind.clone())
             }
@@ -3251,11 +4145,12 @@ pub(crate) fn track_committed_run(
     workflow_timeout_tracking: &crate::timeout::WorkflowTimeoutTrackingState,
     wft_timeout_tracking: &crate::wft_timeout::WftTimeoutTrackingState,
 ) {
-    if history_events.iter().any(|event| {
+    if let Some(start) = history_events.iter().find(|event| {
         matches!(
             event.kind,
             HistoryEventKind::WorkflowExecutionStarted { .. }
                 | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
         )
     }) && (new_state.workflow_execution_timeout.is_some()
         || new_state.workflow_run_timeout.is_some())
@@ -3265,6 +4160,8 @@ pub(crate) fn track_committed_run(
         // reply must not lose the deadline, and a caller resuming
         // after reacquisition must not replace recovered tracking.
         workflow_timeout_tracking.insert(crate::timeout::WorkflowTimeoutEntry {
+            recorded_execution_expiration: new_state
+                .execution_expiration(start.kind.recorded_execution_expiration()),
             run_key: new_state.run_key,
             shard_id,
             workflow_execution_timeout: new_state.workflow_execution_timeout,
@@ -3367,6 +4264,7 @@ mod tests {
     mod concurrency;
     mod heartbeat;
     mod outbound_publication;
+    mod reset_reapply_updates;
     use std::{
         collections::{BTreeMap, HashMap, VecDeque},
         future::poll_fn,
@@ -3577,6 +4475,7 @@ mod tests {
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
                     growth_limits: None,
+                    current_run_seen: None,
                 });
             }
 
@@ -3614,6 +4513,8 @@ mod tests {
                 expected_seq: current.transition_seq,
                 next_state,
                 history_events: smallvec![HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: event_kind,
@@ -3626,6 +4527,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }
@@ -3862,6 +4764,15 @@ mod tests {
             Ok(None)
         }
 
+        async fn lookup_run(
+            &self,
+            _namespace_id: tokeira_types::NamespaceId,
+            _workflow_id: &tokeira_types::WorkflowId,
+            _run_id: Option<tokeira_types::RunId>,
+        ) -> Result<Option<tokeira_storage::RunLookup>> {
+            Ok(None)
+        }
+
         async fn list_runs_for_namespace(
             &self,
             _namespace_id: tokeira_types::NamespaceId,
@@ -3892,6 +4803,16 @@ mod tests {
                 image.wft_stamp = stamp;
             }
             Ok(loaded)
+        }
+
+        async fn load_run_identity(
+            &self,
+            _run_key: RunKey,
+        ) -> Result<Option<(tokeira_types::NamespaceId, tokeira_types::WorkflowId)>> {
+            Ok(match &self.state.lock().await.loaded {
+                LoadedRun::Existing(state) => Some((state.namespace_id, state.workflow_id.clone())),
+                LoadedRun::Absent => None,
+            })
         }
 
         async fn read_history(
@@ -4197,6 +5118,10 @@ mod tests {
 
     #[async_trait]
     impl LeaseRepository for MockRepo {
+        async fn prepare_to_take(&self) -> Result<()> {
+            Ok(())
+        }
+
         fn bundle_lease_duration(&self) -> Option<time::Duration> {
             None
         }
@@ -4298,6 +5223,10 @@ mod tests {
 
     #[async_trait]
     impl DispatchPublisher for MockPublisher {
+        async fn metric_namespace(&self, _: NamespaceId) -> Option<String> {
+            Some("default".to_string())
+        }
+
         async fn publish(
             &self,
             run_key: RunKey,
@@ -4330,8 +5259,18 @@ mod tests {
                 .unwrap_or(CommitResult::Duplicate))
         }
 
-        async fn reserve_start_poller(&self, queue: &QueueKey) -> Option<ReservedPoller> {
-            self.broker.as_ref()?.try_reserve_poller(queue).await
+        async fn reserve_start_poller(
+            &self,
+            state: &WorkflowState,
+        ) -> Option<(ReservedPoller, tokeira_kernel::ReservedStartTarget)> {
+            // A task queue that no deployment routes.
+            let routing = tokeira_storage::StoredRoutingConfig::default();
+            let (queue, target) =
+                crate::runtime::workflow_task::reserved_start_target(state, Some(&routing))?;
+            Some((
+                self.broker.as_ref()?.try_reserve_poller(&queue).await?,
+                target,
+            ))
         }
 
         async fn return_start_poller(&self, reserved: ReservedPoller) {
@@ -4346,7 +5285,6 @@ mod tests {
     struct ContinueAsNewKernel {
         status: ExecutionStatus,
         include_continue_event: bool,
-        workflow_execution_timeout: Option<Duration>,
         workflow_run_timeout: Option<Duration>,
         retry_policy: Option<tokeira_types::RetryPolicy>,
         first_run_started_at: Option<OffsetDateTime>,
@@ -4359,7 +5297,6 @@ mod tests {
             Self {
                 status: ExecutionStatus::ContinuedAsNew,
                 include_continue_event: true,
-                workflow_execution_timeout: Some(Duration::minutes(30)),
                 workflow_run_timeout: Some(Duration::minutes(5)),
                 retry_policy: None,
                 first_run_started_at: None,
@@ -4389,16 +5326,19 @@ mod tests {
 
             let history_events = if self.include_continue_event {
                 smallvec![HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionContinuedAsNew {
+                        inherit_build_id: false,
                         new_run_id: RunId::new(),
                         workflow_type: WorkflowType("continued".to_string()),
                         task_queue: TaskQueueName("continued-q".to_string()),
                         input: Payloads(vec![]),
                         memo: Memo::default(),
                         search_attributes: SearchAttributes::default(),
-                        workflow_execution_timeout: self.workflow_execution_timeout,
+                        workflow_execution_timeout: current.workflow_execution_timeout,
                         workflow_run_timeout: self.workflow_run_timeout,
                         workflow_task_timeout: Duration::seconds(15),
                         retry_policy: self.retry_policy.clone(),
@@ -4415,6 +5355,8 @@ mod tests {
                 }]
             } else {
                 smallvec![HistoryEvent {
+                    event_group_markers: Vec::new(),
+                    user_metadata: None,
                     event_id: current.last_event_id + 1,
                     happened_at: OffsetDateTime::now_utc(),
                     kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionCompleted {
@@ -4437,6 +5379,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }
@@ -4474,6 +5417,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             })
         }
     }
@@ -4482,6 +5426,7 @@ mod tests {
         let namespace_id = NamespaceId::new();
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -4507,6 +5452,7 @@ mod tests {
                 schedule_to_start_deadline: None,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 logical_seq: LogicalTaskSeq::ONE,
                 scheduled_event_id: 1,
@@ -4518,6 +5464,8 @@ mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -4545,11 +5493,13 @@ mod tests {
             activities: BTreeMap::<String, ActivityState>::new(),
             timers: BTreeMap::new(),
             children: BTreeMap::new(),
+            closed_children_for_describe: None,
             pending_external_signals: BTreeMap::new(),
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),
             admitted_updates: std::collections::HashSet::new(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             versioning_info: None,
@@ -4638,7 +5588,7 @@ mod tests {
             crate::wft_timeout::WftTimeoutTrackingState::default(),
             crate::nexus::NexusTimeoutTrackingState::default(),
             crate::UpdateRegistry::new(),
-            Arc::new(Mutex::new(HashSet::new())),
+            CloseAttempts::default(),
             config,
             system_clock(),
             slots,
@@ -4875,7 +5825,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(result.1, SmallVec::<[DispatchOp; 4]>::new());
-        assert_eq!(result.2, SmallVec::<[HistoryEvent; 8]>::new());
+        assert_eq!(result.2, SmallVec::<[HistoryEvent; 1]>::new());
         assert_eq!(result.0, CommitResult::Applied { new_state: state });
         let (load_calls, commit_calls, _) = repo.snapshot().await;
         assert_eq!(load_calls, 1);
@@ -4946,6 +5896,7 @@ mod tests {
         );
         let kernel = MockKernel::new(SmallVec::new());
         let command = Command::WorkflowTaskStarted(tokeira_kernel::StartWorkflowTaskRequest {
+            worker_version: None,
             logical_seq: LogicalTaskSeq(17),
             worker_identity: WorkerIdentity("worker".into()),
             request_id: "one-submission".into(),
@@ -4954,6 +5905,7 @@ mod tests {
             deployment_transition: None,
             deployment_transition_revision_number: None,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             polled_task_queue: TaskQueueName("queue".into()),
             now: OffsetDateTime::UNIX_EPOCH,
@@ -4997,7 +5949,12 @@ mod tests {
         LaneHandle {
             lane_id: 0,
             max_occ_retries: LaneConfig::default().max_occ_retries,
-            shared: LaneShared::new(&LaneConfig::default(), test_shard_owner(), Arc::default()),
+            shared: LaneShared::new(
+                &LaneConfig::default(),
+                test_shard_owner(),
+                Default::default(),
+                Arc::default(),
+            ),
             wake,
             identity_requests: Arc::default(),
             identities: Arc::new(tokeira_types::RandomIdentities),
@@ -5683,6 +6640,121 @@ mod tests {
         );
     }
 
+    #[test]
+    fn nexus_operation_metrics_only_count_the_committed_attempt() {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        for start in [false, true] {
+            for (results, expected) in [
+                (vec![CommitBehavior::Error], 0),
+                (vec![CommitBehavior::Duplicate], 0),
+                (vec![CommitBehavior::Conflict, CommitBehavior::Applied], 1),
+            ] {
+                let recorder = metrics_util::debugging::DebuggingRecorder::new();
+                metrics::with_local_recorder(&recorder, || {
+                    executor.block_on(async {
+                        let key = RunKey::new();
+                        let mut state = sample_state(key);
+                        state.transition_seq = DurableTransitionSeq::ZERO.next();
+                        state.last_event_id = 3;
+                        let now = OffsetDateTime::UNIX_EPOCH;
+                        state.pending_nexus_operations.insert(
+                            "op".into(),
+                            tokeira_kernel::PendingNexusOperation {
+                                delivery_stopped: false,
+                                operation_id: "op".into(),
+                                scheduled_event_id: 2,
+                                endpoint: "billing".into(),
+                                service: "service".into(),
+                                operation: "charge".into(),
+                                scheduled_at: now,
+                                schedule_to_close_timeout: None,
+                                schedule_to_start_timeout: None,
+                                start_to_close_timeout: None,
+                                started: false,
+                                started_at: None,
+                                attempt: 1,
+                                last_attempt_complete_time: None,
+                                last_attempt_failure: None,
+                                next_attempt_at: None,
+                                operation_token: String::new(),
+                                input: Default::default(),
+                                cancellation: None,
+                            },
+                        );
+                        let repo = MockRepo::new(LoadedRun::Existing(state), results);
+                        let (mut message, reply) = lane_message(key, "resolve");
+                        message.command = Command::NexusOperationResolved(
+                            tokeira_kernel::NexusOperationResolvedRequest {
+                                operation_id: "op".into(),
+                                scheduled_event_id: 2,
+                                expected_attempt: None,
+                                resolution: if start {
+                                    tokeira_kernel::NexusResolution::Started {
+                                        operation_token: "token".into(),
+                                        links: vec![],
+                                    }
+                                } else {
+                                    tokeira_kernel::NexusResolution::Completed {
+                                        result: Default::default(),
+                                        links: vec![],
+                                    }
+                                },
+                                now: now + Duration::seconds(3),
+                            },
+                        );
+                        let (_tx, mut rx) = mpsc::channel(1);
+                        run_activation(
+                            &tokeira_kernel::BasicKernel,
+                            &repo,
+                            &MockPublisher::new(),
+                            &test_shard_owner(),
+                            &Default::default(),
+                            &Default::default(),
+                            &Default::default(),
+                            &Default::default(),
+                            &crate::UpdateRegistry::new(),
+                            &mut rx,
+                            message,
+                            &LaneConfig::default(),
+                        )
+                        .await;
+                        let result = reply.await.unwrap();
+                        assert_eq!(
+                            matches!(result, Ok(CommitResult::Applied { .. })),
+                            expected == 1,
+                            "{result:?}"
+                        );
+                    })
+                });
+                let samples = recorder.snapshotter().snapshot().into_vec();
+                let mut found = 0;
+                for (key, _, _, value) in samples {
+                    match key.key().name() {
+                        runtime_metrics::NEXUS_OPERATION_SUCCESS_TOTAL => {
+                            assert_eq!(value, metrics_util::debugging::DebugValue::Counter(1));
+                            found += 1;
+                        }
+                        runtime_metrics::NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS
+                        | runtime_metrics::NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS => {
+                            assert!(
+                                matches!(value, metrics_util::debugging::DebugValue::Histogram(v) if v.len() == 1 && v[0].into_inner() == 3.0)
+                            );
+                            found += 1;
+                        }
+                        runtime_metrics::NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS => {
+                            panic!("unexpected async close")
+                        }
+                        _ => {}
+                    }
+                }
+                assert_eq!(found, if start { expected } else { expected * 3 });
+            }
+        }
+    }
+
     #[tokio::test]
     async fn run_activation_does_not_publish_when_commit_fails() {
         let run_key = RunKey::new();
@@ -5839,6 +6911,7 @@ mod tests {
         state.run_id = RunId::new();
         state.first_execution_run_id = Some(first_run_id);
         state.first_run_started_at = Some(chain_start);
+        state.workflow_execution_timeout = Some(Duration::minutes(30));
         state.retry_policy = Some(tokeira_types::RetryPolicy {
             initial_interval: Duration::seconds(1),
             backoff_coefficient: 2.0,
@@ -5904,7 +6977,11 @@ mod tests {
             })
             .await;
         let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            recorded_expiration: None,
+            zero_execution_timeout: false,
+        });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
@@ -5991,7 +7068,11 @@ mod tests {
                 kernel.include_continue_event = is_continued_as_new;
                 let publisher = MockPublisher::new();
                 let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+                first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+                    links: Vec::new(),
+                    recorded_expiration: None,
+                    zero_execution_timeout: false,
+                });
                 let (_tx, mut rx) = mpsc::channel(8);
                 let activity_tracking =
                     crate::activity_timeout::ActivityTrackingState::default();
@@ -6035,7 +7116,11 @@ mod tests {
         let kernel = ContinueAsNewKernel::continued_as_new();
         let publisher = MockPublisher::new().with_failure().await;
         let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            recorded_expiration: None,
+            zero_execution_timeout: false,
+        });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
@@ -6082,7 +7167,11 @@ mod tests {
             .with_submit_result(CommitResult::Duplicate)
             .await;
         let (mut first, first_reply) = lane_message(run_key, "continue");
-        first.successor_plan = Some(SuccessorPlan::ContinueAsNew { links: Vec::new() });
+        first.successor_plan = Some(SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            recorded_expiration: None,
+            zero_execution_timeout: false,
+        });
         let (_tx, mut rx) = mpsc::channel(8);
         let activity_tracking = crate::activity_timeout::ActivityTrackingState::default();
         let tracking = crate::timeout::WorkflowTimeoutTrackingState::default();
@@ -6325,6 +7414,44 @@ mod tests {
         assert!(!publishes_workflow_task(
             &publisher.snapshot().await.publishes
         ));
+    }
+
+    #[tokio::test]
+    async fn one_time_start_reserves_only_the_target_poll() {
+        let broker = crate::broker::InMemoryBroker::default();
+        let mut request = crate::runtime::tests::sample_start_request(None, None);
+        request.versioning_override = Some(tokeira_kernel::VersioningOverride::OneTime {
+            target: tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: "b1".into(),
+            },
+        });
+        let queue = QueueKey {
+            deployment: Some(tokeira_types::DeploymentId("d".into())),
+            build_id: Some(tokeira_types::BuildId("b1".into())),
+            ..start_queue(&request)
+        };
+        let poll = parked_workflow_poll(&broker, &queue, &WorkerIdentity("worker".into())).await;
+        let publisher = MockPublisher::new().with_broker(broker);
+        let (message, reply) = reserving_start_message(&request);
+        let repo = MockRepo::new(LoadedRun::Absent, vec![CommitBehavior::Applied]);
+        run_start_activation(&publisher, &repo, &test_shard_owner(), message).await;
+        let Ok(CommitResult::Applied { new_state }) = reply.await.unwrap() else {
+            panic!("start")
+        };
+        assert!(
+            new_state
+                .pending_workflow_task
+                .unwrap()
+                .started_event_id
+                .is_some()
+        );
+        assert_eq!((new_state.deployment, new_state.build_id), (None, None));
+        let Some(crate::broker::WorkflowPollResult::Started(task)) = poll.await.unwrap().unwrap()
+        else {
+            panic!("missing task")
+        };
+        assert_eq!(task.origin.build_id.0, "b1");
     }
 
     // Feature: reserved-poll-handoff, Property 3. The lane hands the task over
@@ -6595,9 +7722,11 @@ mod tests {
         tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),
@@ -6616,6 +7745,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(scheduled_at),
             started_at: Some(scheduled_at),
             started_event_id: Some(8),
@@ -6630,7 +7760,7 @@ mod tests {
     // while a retry commits outside the lane. The lane checks the response's
     // attempt against the state it would change, so the response is refused
     // and the retry stands
-    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.31.0).
+    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.32.0).
     #[tokio::test]
     async fn a_response_held_in_its_lane_while_a_retry_commits_is_refused() {
         let run_key = RunKey::new();
@@ -6659,6 +7789,7 @@ mod tests {
             0,
             run_key,
             Command::ActivityResolved(tokeira_kernel::ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: activity.activity_id.clone(),
                 resolution: tokeira_kernel::ActivityResolution::Completed {
                     result: Payloads::default(),

@@ -101,13 +101,12 @@ impl tokeira_runtime::ActivityStartResponsePreflight for ActivityResponsePreflig
             ),
             Status::permission_denied("activity origin is outside worker scope")
         );
+        // The backoff coefficient is any double. Scheduling refuses only one below 1, which
+        // infinity and NaN are not, and a refusal here would come at every poll
+        // (common/retrypolicy/retry_policy.go:117-119 @ v1.32.0).
         if let Some(policy) = &task.retry_policy {
             i32::try_from(policy.maximum_attempts)
                 .map_err(|_| tokeira_runtime::InvalidActivityStart)?;
-            ensure!(
-                policy.backoff_coefficient.is_finite(),
-                tokeira_runtime::InvalidActivityStart
-            );
         }
         for value in [
             task.schedule_to_close_timeout,
@@ -361,6 +360,7 @@ impl<R: RunRepository + 'static> ActivityTaskDispatch for ActivityTaskDispatchGr
         }
         validate_request(request.get_ref())?;
         let headers = super::metadata::metadata_to_header_map(request.metadata());
+        let stamp = super::peer_transport::poll_stamp(request.metadata())?;
         let request = request.into_inner();
         let context = self
             .interceptors
@@ -421,7 +421,10 @@ impl<R: RunRepository + 'static> ActivityTaskDispatch for ActivityTaskDispatchGr
         };
         let outcome = tokeira_runtime::scope_activity_start_response(
             ActivityResponsePreflight::new(context, namespace.clone(), namespace_id),
-            self.runtime.start_forwarded_activity_task(request),
+            tokeira_runtime::scope_worker_stamp(
+                stamp,
+                self.runtime.start_forwarded_activity_task(request),
+            ),
         )
         .await
         .map_err(start_status)?;
@@ -473,7 +476,7 @@ fn duration(value: Option<prost_types::Duration>) -> Result<Option<time::Duratio
 }
 
 // Disabled retries bypass admission validation on the owner as well as at the
-// receiving node (common/retrypolicy/retry_policy.go:65-68 @ v1.31.0).
+// receiving node (common/retrypolicy/retry_policy.go:109-112 @ v1.32.0).
 fn retry_duration(
     value: Option<prost_types::Duration>,
     maximum_attempts: i32,

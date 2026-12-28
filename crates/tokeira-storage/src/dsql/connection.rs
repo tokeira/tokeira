@@ -33,7 +33,10 @@ use tokio::{
     time::Instant as TokioInstant,
 };
 
-use crate::{ConnectionDirector, DbClass, PersistenceCapacityExhausted, StorageSignals, metrics};
+use crate::{
+    ConnectionDirector, DbClass, PersistenceCapacityExhausted, StorageClosed, StorageSignals,
+    answer::stand_in_line, metrics,
+};
 
 use super::{
     MIN_TARGET, Reservoir, ReservoirEntry, ReservoirError,
@@ -228,6 +231,19 @@ const CLASSES: [DbClass; 5] = [
     DbClass::Projection,
     DbClass::Maintenance,
 ];
+
+/// The refusal of a checkout for good. Its `reason` says for the logs which part
+/// of this node closed; [`StorageClosed`] tells the caller's code what it means.
+fn closed(reason: &'static str) -> anyhow::Error {
+    anyhow::anyhow!(reason).context(StorageClosed)
+}
+
+/// The refusal once shutdown has closed admission or the reservoir. It is
+/// [`closed`] for callers, with the reservoir's own error underneath for those
+/// that tell a pool that is closed from one that is empty.
+fn pool_closed() -> anyhow::Error {
+    anyhow::Error::new(ReservoirError::Closed).context(StorageClosed)
+}
 
 /// A class's place in [`CLASSES`].
 const fn class_index(class: DbClass) -> usize {
@@ -457,7 +473,7 @@ impl ClassAdmission {
         let (earlier, queued) = {
             let mut state = self.lock();
             if state.closed {
-                return Err(ReservoirError::Closed.into());
+                return Err(pool_closed());
             }
             let held = self.supply.held();
             // Those who wait come first. The connections held may have risen
@@ -484,7 +500,7 @@ impl ClassAdmission {
             }
             return Ok(self.permit(class));
         };
-        // These two end with the wait, however it ends: with a connection,
+        // These end with the wait, however it ends: with a connection,
         // with an error, or because the caller dropped this future.
         let _waiter = ClassWaiter::new(
             Arc::clone(&self.pressure[&class]),
@@ -493,6 +509,7 @@ impl ClassAdmission {
             a_start_waits_in_line_of(class).then(|| self.signals.permit_wait.begin()),
         );
         let _waiting = self.demand.wait();
+        let _standing = stand_in_line();
         InLine {
             admission: self,
             class,
@@ -646,7 +663,7 @@ impl InLine<'_> {
         loop {
             let until = deadline.unwrap_or_else(|| TokioInstant::now() + CHECKOUT_WAIT);
             match tokio::time::timeout_at(until, &mut self.granted).await {
-                Ok(granted) => return granted.map_err(|_closed| ReservoirError::Closed.into()),
+                Ok(granted) => return granted.map_err(|_closed| pool_closed()),
                 // A node holding its starting connections or more can
                 // connect: a connection comes back, or one opens.
                 Err(_elapsed)
@@ -658,9 +675,7 @@ impl InLine<'_> {
                     }
                     // Out of the line already: its grant is sent or on its
                     // way, or admission closed. Either tells it at once.
-                    return (&mut self.granted)
-                        .await
-                        .map_err(|_closed| ReservoirError::Closed.into());
+                    return (&mut self.granted).await.map_err(|_closed| pool_closed());
                 }
             }
         }
@@ -677,7 +692,7 @@ impl Drop for InLine<'_> {
 }
 
 /// No connection came in time. The typed context lets the edge answer as
-/// v1.31.0 does when persistence capacity is spent, and the reservoir's error
+/// v1.32.0 does when persistence capacity is spent, and the reservoir's error
 /// stays underneath for callers that retry on it.
 fn capacity_exhausted() -> anyhow::Error {
     anyhow::Error::new(ReservoirError::Empty).context(PersistenceCapacityExhausted)
@@ -775,6 +790,19 @@ impl DsqlConnectionDirector {
         self.reservoir.ready_count()
     }
 
+    /// The connections this node holds now, whether they are in use or not.
+    /// Background work takes its share of these, not of the target: a node
+    /// that has just started, or can't connect, has fewer.
+    pub fn held_connections(&self) -> usize {
+        self.reservoir.held()
+    }
+
+    /// The operations of every class that wait for a connection now. While
+    /// there are any, work that can wait should leave the pool to them.
+    pub fn waiting_operations(&self) -> usize {
+        self.reservoir.demand().waiting()
+    }
+
     /// The most connections this node should hold now: the lower of its
     /// allocation from the fleet's ledger and what its process allows.
     pub fn reservoir_target(&self) -> usize {
@@ -791,21 +819,24 @@ impl DsqlConnectionDirector {
         self.commit_ceiling
     }
 
-    /// Install the singleton-owner gate on the director exactly once.
+    /// Install the gate of the owner claim that this process holds.
     ///
     /// The shared gate makes loss of the DSQL owner claim close subsequent
     /// physical connection checkouts, and for the embedded engine its
     /// in-process RPC boundary too. Both modes honour it the same way.
+    ///
+    /// The gate of an earlier hold is replaced once that one is closed for good
+    /// and nothing that it admitted goes on. Before that this fails: a commit
+    /// that belongs to the earlier hold could count as one of the new hold,
+    /// although another process may have owned the store in between. A task
+    /// that is left from the earlier hold would pass the new gate, so the
+    /// caller ends all of them first.
     pub fn install_ownership_gate(&self, gate: OwnershipAdmissionGate) -> Result<()> {
         let mut installed = self
             .ownership_gate
             .write()
             .expect("DSQL ownership gate lock poisoned");
-        if installed.is_some() {
-            bail!("DSQL ownership admission is already installed");
-        }
-        *installed = Some(gate);
-        Ok(())
+        install_gate(&mut installed, gate)
     }
 
     /// Acquire a control connection, waiting for it until `deadline` however
@@ -813,16 +844,18 @@ impl DsqlConnectionDirector {
     ///
     /// For work that a node must not give up while there is time: the renewal
     /// of a shard's lease, the acquisition of the owner claim, and the schema
-    /// step of an embedded engine's start. Other control work states no
-    /// deadline and gives up after a second on a node that cannot connect.
+    /// step of a start. Other control work states no deadline and gives up after
+    /// a second on a node that cannot connect.
     pub async fn acquire_control(&self, deadline: TokioInstant) -> Result<DsqlPermit> {
         self.acquire_with(DbClass::Control, true, Some(deadline))
             .await
     }
 
-    /// Acquire a control connection past the owner gate, for the owner
-    /// claim's own renewals and its conditional release once ordinary
-    /// admission has closed. It waits as [`Self::acquire_control`] does.
+    /// Acquire a control connection past the owner gate: for the owner claim's
+    /// own renewals, for its conditional release once ordinary admission has
+    /// closed, and for a process that has given up one claim and waits for the
+    /// next, while the gate of the first is still installed. It waits as
+    /// [`Self::acquire_control`] does.
     ///
     /// This narrow seam bypasses only the owner gate. Director shutdown
     /// admission, class admission and the reservoir still apply.
@@ -951,7 +984,7 @@ impl DsqlConnectionDirector {
     ) -> Result<DsqlPermit> {
         let operation = hold_admission();
         if self.mode == Mode::Embedded && !self.accepting.load(Ordering::Acquire) {
-            bail!("embedded DSQL connection director is closed");
+            return Err(closed("embedded DSQL connection director is closed"));
         }
         // Class admission, then a checkout, each bounded by the deadline or,
         // without one, by `CHECKOUT_WAIT`. An installed owner gate admits the
@@ -967,7 +1000,8 @@ impl DsqlConnectionDirector {
         let ownership_guard = ownership_gate
             .as_ref()
             .map(OwnershipAdmissionGate::admit)
-            .transpose()?;
+            .transpose()
+            .map_err(|refused| anyhow::Error::new(refused).context(StorageClosed))?;
         let started = Instant::now();
         let mut class_permit = Some(self.admission.acquire(class, deadline).await?);
         // Admission may have waited while the gate closed: a closed gate
@@ -976,7 +1010,7 @@ impl DsqlConnectionDirector {
             .as_ref()
             .is_some_and(|gate| gate.state() != OwnershipAdmissionState::Open)
         {
-            bail!("DSQL connection admission is closed");
+            return Err(closed("DSQL connection admission is closed"));
         }
         // A reservoir still empty when the wait ends is backpressure: the
         // admission drops with this frame, unless the checkout sent it to the
@@ -988,7 +1022,7 @@ impl DsqlConnectionDirector {
             .await
             .map_err(|error| match error {
                 ReservoirError::Empty => capacity_exhausted(),
-                ReservoirError::Closed => error.into(),
+                ReservoirError::Closed => pool_closed(),
             })?;
         let return_path = self.reservoir.return_path();
         let in_flight = if self.mode == Mode::Embedded {
@@ -1001,7 +1035,7 @@ impl DsqlConnectionDirector {
                     .is_some_and(|gate| gate.state() != OwnershipAdmissionState::Open)
             {
                 return_path.give_back(entry, class_permit);
-                bail!("embedded DSQL connection admission is closed");
+                return Err(closed("embedded DSQL connection admission is closed"));
             }
             self.in_flight.fetch_add(1, Ordering::AcqRel) + 1
         } else {
@@ -1042,6 +1076,18 @@ impl Drop for DsqlConnectionDirector {
     fn drop(&mut self) {
         self.stop_tasks();
     }
+}
+
+/// See [`DsqlConnectionDirector::install_ownership_gate`].
+fn install_gate(
+    installed: &mut Option<OwnershipAdmissionGate>,
+    gate: OwnershipAdmissionGate,
+) -> Result<()> {
+    if installed.as_ref().is_some_and(|earlier| !earlier.retire()) {
+        bail!("DSQL ownership admission is already installed");
+    }
+    *installed = Some(gate);
+    Ok(())
 }
 
 #[async_trait]
@@ -1203,13 +1249,17 @@ impl DsqlPermit {
 
     /// Start a write transaction, settling this connection if startup fails or
     /// is cancelled. A returned transaction retains SQLx's rollback-on-drop.
-    #[allow(clippy::disallowed_methods)] // The permit guards this raw start against cancellation.
     pub async fn begin(&mut self) -> Result<Transaction<'_, Postgres>> {
-        let entry = self
-            .entry
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("DSQL permit connection already returned"))?;
-        Ok(guard_transaction_start(&mut self.unsettled, entry.connection.begin()).await?)
+        Ok(self.begin_write().await?)
+    }
+
+    // Recording needs the original SQLSTATE to decide whether to retry.
+    #[allow(clippy::disallowed_methods)] // The permit guards this raw start against cancellation.
+    pub(super) async fn begin_write(&mut self) -> Result<Transaction<'_, Postgres>, sqlx::Error> {
+        let entry = self.entry.as_mut().ok_or_else(|| {
+            sqlx::Error::Protocol("DSQL permit connection already returned".into())
+        })?;
+        guard_transaction_start(&mut self.unsettled, entry.connection.begin()).await
     }
 
     /// Start a repeatable-read, read-only snapshot with the same cancellation
@@ -1375,7 +1425,10 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
-    use crate::dsql::{ReservoirConfig, reservoir::LiveCharge};
+    use crate::{
+        answer::{Unanswered, answer_unless},
+        dsql::{ReservoirConfig, reservoir::LiveCharge},
+    };
 
     /// One more connection held in `live`, until its charge drops.
     pub(super) fn hold(live: &Arc<LiveCount>) -> LiveCharge {
@@ -1410,6 +1463,38 @@ mod tests {
         {
             Poll::Ready(permit) => Some(permit.expect("admission stays open in this test")),
             Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn a_gate_is_replaced_only_when_it_is_closed_and_empty() {
+        let gate = || OwnershipAdmissionGate::new(OwnershipAdmissionState::Open);
+        let replace = |earlier: &OwnershipAdmissionGate| {
+            let mut installed = Some(earlier.clone());
+            let replaced = install_gate(&mut installed, gate()).is_ok();
+            // The one that is installed admits only if it is the new one.
+            earlier.fence();
+            assert_eq!(installed.expect("a gate").admit().is_ok(), replaced);
+            replaced
+        };
+        let mut none = None;
+        install_gate(&mut none, gate()).expect("there is none yet");
+        assert!(none.is_some());
+
+        assert!(!replace(&gate()), "open");
+        for close in [
+            OwnershipAdmissionGate::begin_closing,
+            OwnershipAdmissionGate::fence,
+        ] {
+            let busy = gate();
+            let commit = busy.admit().expect("it is open");
+            close(&busy);
+            assert!(!replace(&busy), "{:?} with a commit in it", busy.state());
+            drop(commit);
+            assert!(replace(&busy), "{:?} and empty", busy.state());
+            let empty = gate();
+            close(&empty);
+            assert!(replace(&empty), "{:?} and empty", empty.state());
         }
     }
 
@@ -1467,6 +1552,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_the_waits_of_commits_and_reads_count_for_the_start_limit() {
+        let recorded = |admission: &ClassAdmission| {
+            let mut drained = [0; tokeira_observability::LatencyHistogram::BUCKETS];
+            admission.signals().permit_wait.drain_into(&mut drained);
+            drained.iter().sum::<u64>()
+        };
+        for class in CLASSES {
+            let counts = u64::from(matches!(class, DbClass::Commit | DbClass::Read));
+            let (live, _charges) = holding(1);
+            let demand: Arc<Demand> = Arc::default();
+            let admission = ClassAdmission::new(live, Arc::clone(&demand));
+            let busy = acquired(&admission, DbClass::Control);
+            assert_eq!(recorded(&admission), 0);
+
+            // One waits, and is seen to wait whatever its class.
+            let mut waiting = acquiring(&admission, class);
+            assert!(poll(&mut waiting).is_none());
+            assert_eq!(demand.waiting(), 1);
+            drop(busy);
+            drop(poll(&mut waiting).expect("the freed connection is its own"));
+            assert_eq!((demand.waiting(), recorded(&admission)), (0, counts));
+
+            // One doesn't wait at all: its wait, close to zero, counts too.
+            drop(acquired(&admission, class));
+            assert_eq!(recorded(&admission), counts, "{class:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_waiter_that_gives_up_leaves_no_place_behind() {
         let (live, _charges) = holding(2);
         let admission = ClassAdmission::new(live, Arc::default());
@@ -1511,6 +1625,41 @@ mod tests {
         admission.send(granted);
         assert_eq!(admission.in_use(DbClass::Commit), 0);
         assert!(poll(&mut next).is_some());
+    }
+
+    /// Its place is given back, and so is a connection that it was granted at the
+    /// same moment.
+    #[tokio::test]
+    async fn an_unwanted_waiter_lets_those_behind_it_move_up() {
+        let (live, _charges) = holding(1);
+        let admission = ClassAdmission::new(live, Arc::default());
+        for granted in [false, true] {
+            let mut running = Some(acquired(&admission, DbClass::Read));
+            let (tell, told) = oneshot::channel::<()>();
+            let mut unwanted = Box::pin(answer_unless(
+                StdDuration::from_secs(30),
+                acquiring(&admission, DbClass::Commit),
+                async { told.await.expect("the test tells it") },
+            ));
+            let mut look = || {
+                unwanted
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            };
+            assert!(look().is_pending());
+            let mut next = acquiring(&admission, DbClass::Commit);
+            assert!(poll(&mut next).is_none());
+            if granted {
+                running = None;
+            }
+            assert_eq!(admission.in_use(DbClass::Commit), usize::from(granted));
+            tell.send(()).expect("the waiter listens");
+            assert!(matches!(look(), Poll::Ready(Err(Unanswered::LeftLine))));
+            assert_eq!(admission.waiting(DbClass::Commit), usize::from(!granted));
+            drop(running);
+            let _next = poll(&mut next).expect("it is first now");
+            assert_eq!(admission.in_use(DbClass::Commit), 1);
+        }
     }
 
     #[test]
@@ -1827,6 +1976,32 @@ mod tests {
             DsqlConnectionAcquirer::commit_concurrency_ceiling(&director),
             Some(ceiling)
         );
+    }
+
+    #[tokio::test]
+    async fn a_closed_store_refuses_by_type() {
+        let start = || {
+            let reservoir = Reservoir::idle_for_tests(ReservoirConfig::default());
+            DsqlConnectionDirector::start(reservoir).unwrap()
+        };
+        let refused = |director: DsqlConnectionDirector| async move {
+            let refused = ConnectionDirector::acquire(&director, DbClass::Read)
+                .await
+                .err();
+            refused.is_some_and(|error| error.is::<StorageClosed>())
+        };
+        for state in [
+            OwnershipAdmissionState::Closing,
+            OwnershipAdmissionState::Fenced,
+        ] {
+            let director = start();
+            let gate = OwnershipAdmissionGate::new(state);
+            director.install_ownership_gate(gate).unwrap();
+            assert!(refused(director).await, "{state:?}");
+        }
+        let director = start();
+        director.admission.close();
+        assert!(refused(director).await, "closed admission");
     }
 
     #[test]

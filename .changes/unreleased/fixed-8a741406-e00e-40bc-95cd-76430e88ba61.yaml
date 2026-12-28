@@ -1,0 +1,5 @@
+kind: fixed
+body: Inherited builds and stamps survive runs and resets, pending activities keep offered builds, tasks start only on the run's build, and a retry that moves build counts a redirect.
+time: 2026-12-17T10:36:05+00:00
+custom:
+    Slice: 8a741406-e00e-40bc-95cd-76430e88ba61

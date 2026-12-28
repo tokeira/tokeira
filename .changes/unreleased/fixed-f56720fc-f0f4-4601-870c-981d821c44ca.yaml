@@ -1,0 +1,5 @@
+kind: fixed
+body: The HTTP API writes binary/null, null data and mixed payload lists as Temporal does, reads shorthand list members, and fails undecodable data with Temporal's code and message.
+time: 2026-12-12T14:34:24+00:00
+custom:
+    Slice: f56720fc-f0f4-4601-870c-981d821c44ca

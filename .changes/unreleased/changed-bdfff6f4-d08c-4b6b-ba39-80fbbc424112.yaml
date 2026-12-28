@@ -1,0 +1,5 @@
+kind: changed
+body: Startup refuses a DSQL store older than 0.9.0 or with unfinished conversions. Upgrade it to 0.9.1 first, which finishes them. Outbound recovery needs its plan and apply commands.
+time: 2026-12-24T18:56:28+00:00
+custom:
+    Slice: bdfff6f4-d08c-4b6b-ba39-80fbbc424112

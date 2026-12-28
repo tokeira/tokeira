@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeWorkflowExecution reports the reset time on the run created by a workflow reset.
+time: 2026-12-21T21:31:20+00:00
+custom:
+    Slice: 406847e2-3fe3-42bd-b544-b276e82b5c03

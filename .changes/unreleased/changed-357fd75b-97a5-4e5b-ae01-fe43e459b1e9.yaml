@@ -1,0 +1,5 @@
+kind: changed
+body: Task queue statistics report recent add and dispatch rates and whether a rate limit delayed a ready task, as in Temporal v1.32.0.
+time: 2026-12-13T13:54:21+00:00
+custom:
+    Slice: 357fd75b-97a5-4e5b-ae01-fe43e459b1e9

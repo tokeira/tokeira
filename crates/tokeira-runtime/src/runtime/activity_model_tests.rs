@@ -103,7 +103,7 @@ fn check_retry(
 
 #[test]
 fn model_retry_branch_table() {
-    // service/history/workflow/retry.go:115-149,96-112 @ v1.31.0.
+    // common/retrypolicy/retry_policy.go:27-64; service/history/workflow/retry.go:95-111 @ v1.32.0.
     for (attempt, maximum, non_retryable, kind, expiration) in [
         (1, 0, false, "retryable", None),
         (1, 1, false, "retryable", None),
@@ -119,7 +119,7 @@ fn model_retry_branch_table() {
         p.maximum_attempts = maximum;
         check_retry(&p, attempt, non_retryable, kind, expiration);
     }
-    // common/backoff/retry.go:183-185; service/history/workflow/retry.go:105-107 @ v1.31.0.
+    // common/backoff/retry.go:178-183; service/history/workflow/retry.go:104-106 @ v1.32.0.
     let mut p = policy();
     p.backoff_coefficient = 2.0;
     p.maximum_interval = Some(Duration::seconds(3));
@@ -194,24 +194,8 @@ async fn reschedule(
     }
     let before = f.state().await.activities[&f.token.activity_id].clone();
     let now = f.runtime.clock.now();
-    let p = RetryPolicy {
-        initial_interval: initial,
-        maximum_interval: maximum,
-        backoff_coefficient: coefficient,
-        ..policy()
-    };
-    let expected = model::next_scheduled_time(
-        &wire_policy(&p),
-        before.attempt as i32,
-        before
-            .current_attempt_scheduled_at
-            .unwrap()
-            .unix_timestamp_nanos(),
-        before
-            .last_attempt_complete_time
-            .map(|t| t.unix_timestamp_nanos()),
-    );
-    f.runtime
+    let update = f
+        .runtime
         .update_activity_options(
             f.token.run_key,
             UpdateActivitiesOptionsRequest {
@@ -233,8 +217,43 @@ async fn reschedule(
                 now,
             },
         )
-        .await
-        .unwrap();
+        .await;
+    if maximum.is_some_and(|cap| cap.is_positive() && cap < initial) {
+        // History rejects this pair before deriving a new schedule
+        // (service/history/api/updateactivityoptions/api.go:204-212,
+        // common/retrypolicy/retry_policy.go:123-125 @ v1.32.0).
+        let error = update.unwrap_err();
+        assert!(matches!(
+            error.downcast_ref::<crate::KernelRejected>(),
+            Some(crate::KernelRejected(
+                tokeira_kernel::Reject::InvalidActivityRetryPolicy(_)
+            ))
+        ));
+        assert_eq!(f.state().await.activities[&f.token.activity_id], before);
+        discovery_tests::stop(&f.runtime).await;
+        return;
+    }
+    update.unwrap();
+    // The schedule uses the validated policy, including the duration cap
+    // (common/primitives/timestamp/duration.go:10-12,82-85 @ v1.32.0).
+    let limit = Duration::days(100 * 365);
+    let p = RetryPolicy {
+        initial_interval: initial.min(limit),
+        maximum_interval: maximum.map(|d| d.min(limit)),
+        backoff_coefficient: coefficient,
+        ..policy()
+    };
+    let expected = model::next_scheduled_time(
+        &wire_policy(&p),
+        before.attempt as i32,
+        before
+            .current_attempt_scheduled_at
+            .unwrap()
+            .unix_timestamp_nanos(),
+        before
+            .last_attempt_complete_time
+            .map(|t| t.unix_timestamp_nanos()),
+    );
     let actual = f.state().await.activities[&f.token.activity_id]
         .current_attempt_scheduled_at
         .unwrap()
@@ -253,7 +272,7 @@ async fn model_options_reschedule_table() {
         true,
     )
     .await;
-    // service/history/workflow/activity.go:238-251 @ v1.31.0.
+    // service/history/workflow/activity.go:229-242 @ v1.32.0.
     for worker in [false, true] {
         for (initial, maximum, coefficient) in [
             (0, None, 2.0),
@@ -302,7 +321,7 @@ fn model_retry_zero_interval_without_maximum() {
 
 #[test]
 fn model_retry_submillisecond() {
-    // service/history/workflow/retry.go:100-112; common/backoff/retry.go:183-185 @ v1.31.0.
+    // service/history/workflow/retry.go:99-111; common/backoff/retry.go:178-183 @ v1.32.0.
     check_retry(
         &RetryPolicy {
             initial_interval: Duration::nanoseconds(1),
@@ -318,7 +337,7 @@ fn model_retry_submillisecond() {
 
 #[test]
 fn model_retry_zero_with_cap() {
-    // service/history/workflow/retry.go:100-112; common/backoff/retry.go:183-185 @ v1.31.0.
+    // service/history/workflow/retry.go:99-111; common/backoff/retry.go:178-183 @ v1.32.0.
     check_retry(
         &RetryPolicy {
             initial_interval: Duration::ZERO,
@@ -334,7 +353,7 @@ fn model_retry_zero_with_cap() {
 
 #[test]
 fn model_retry_zero_maximum() {
-    // service/history/workflow/retry.go:100-112; common/backoff/retry.go:183-185 @ v1.31.0.
+    // service/history/workflow/retry.go:99-111; common/backoff/retry.go:178-183 @ v1.32.0.
     check_retry(
         &RetryPolicy {
             initial_interval: Duration::seconds(2),
@@ -350,7 +369,7 @@ fn model_retry_zero_maximum() {
 
 #[test]
 fn model_retry_negative_without_cap() {
-    // service/history/workflow/retry.go:100-112; common/backoff/retry.go:183-185 @ v1.31.0.
+    // service/history/workflow/retry.go:99-111; common/backoff/retry.go:178-183 @ v1.32.0.
     check_retry(
         &RetryPolicy {
             initial_interval: Duration::seconds(-1),
@@ -397,7 +416,7 @@ async fn completion_case(worker_first: bool, heartbeat: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn model_completion_provenance_table() {
-    // respondactivitytaskfailed/api.go:97-105; timer_queue_active_task_executor.go:292-361 @ v1.31.0 (under service/history).
+    // respondactivitytaskfailed/api.go:97-105; timer_queue_active_task_executor.go:297-366 @ v1.32.0 (under service/history).
     for worker in [false, true] {
         for heartbeat in [false, true] {
             completion_case(worker, heartbeat).await;
@@ -435,7 +454,7 @@ async fn cancel_response_case(requested: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn model_heartbeat_and_cancel_response() {
-    // service/history/api/recordactivitytaskheartbeat/api.go:73-105; service/history/api/respondactivitytaskcanceled/api.go:81-107 @ v1.31.0.
+    // service/history/api/recordactivitytaskheartbeat/api.go:73-105; service/history/api/respondactivitytaskcanceled/api.go:81-107 @ v1.32.0.
     cancel_response_case(true).await;
 }
 
@@ -446,7 +465,7 @@ async fn model_cancel_response_requires_request() {
 
 #[tokio::test(start_paused = true)]
 async fn model_requested_delay_overrides_policy_cap() {
-    // service/history/workflow/mutable_state_impl.go:6300-6317 @ v1.31.0.
+    // service/history/workflow/mutable_state_impl.go:6824-6841 @ v1.32.0.
     let f = Fixture::new(Some(policy()), false).await;
     let failure = application_failure(false, "retryable", Some(3_000_000_000));
     let at = f.runtime.clock.now();
@@ -489,17 +508,17 @@ proptest! {
     // Feature: conformance-harness, Property 10. Current-attempt rescheduling retains its completion anchor.
     #[test]
     fn model_options_generated(initial in 1i64..100, maximum in 1i64..100, coefficient in 1u32..4, worker in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause();
             reschedule(Duration::seconds(initial), Some(Duration::seconds(maximum)), f64::from(coefficient), worker, false).await;
-        });
+        }));
     }
     // Feature: conformance-harness, Property 10. Timeout retries preserve the latest worker completion.
     #[test]
     fn model_completion_generated(worker in any::<bool>(), heartbeat in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause(); completion_case(worker, heartbeat).await;
-        });
+        }));
     }
 }
 
@@ -539,7 +558,11 @@ fn assert_timeout_failure(actual: &Failure, expected: &Failure) {
 async fn timeout_failure_case(case: usize, prior: u8, details: u8, bytes: Vec<u8>) {
     let (kind, outcome) = TIMEOUT_FAILURE_CASES[case];
     let started = matches!(kind, TimeoutType::StartToClose | TimeoutType::Heartbeat);
-    let mut f = Fixture::scheduled(Some(policy()), kind == TimeoutType::Heartbeat).await;
+    // Only a schedule without a policy can produce RetryPolicyNotSet.
+    // An options update cannot remove the policy after an earlier retry
+    // (service/history/api/updateactivityoptions/api.go:288-291 @ v1.32.0).
+    let mut f =
+        Fixture::scheduled((outcome != 3).then(policy), kind == TimeoutType::Heartbeat).await;
     let heartbeat = match details {
         0 => None,
         1 => Some(tokeira_proto::common::Payloads::default()),
@@ -708,8 +731,8 @@ async fn timeout_failure_case(case: usize, prior: u8, details: u8, bytes: Vec<u8
         }
     );
     // The cause is whichever failure is recorded when the timer fires. A started
-    // attempt keeps the earlier failure through an options update, as in v1.31.0
-    // (service/history/api/updateactivityoptions/api.go:389-405); what an update
+    // attempt keeps the earlier failure through an options update, as in v1.32.0
+    // (service/history/api/updateactivityoptions/api.go:302-318); what an update
     // to a scheduled attempt keeps is a separate rule.
     let recorded = before.last_failure.as_ref().map(payload_to_failure);
     if started {
@@ -757,8 +780,11 @@ async fn timeout_failure_case(case: usize, prior: u8, details: u8, bytes: Vec<u8
 
 #[tokio::test(start_paused = true)]
 async fn model_timeout_failure_table() {
-    for (case, (kind, _)) in TIMEOUT_FAILURE_CASES.iter().enumerate() {
+    for (case, (kind, outcome)) in TIMEOUT_FAILURE_CASES.iter().enumerate() {
         for prior in 0..3 {
+            if *outcome == 3 && prior != 0 {
+                continue;
+            }
             for details in 0..3 {
                 if prior == 0
                     && matches!(
@@ -783,7 +809,7 @@ async fn timeout_result_case(
     heartbeat: bool,
     expires: bool,
 ) {
-    // service/history/workflow/mutable_state_impl.go:6243-6319; service/history/timer_queue_active_task_executor.go:292-361 @ v1.31.0.
+    // service/history/workflow/mutable_state_impl.go:6770-6843; service/history/timer_queue_active_task_executor.go:297-366 @ v1.32.0.
     let mut p = policy();
     p.maximum_attempts = if exhausted { 1 } else { 0 };
     if expires {
@@ -932,8 +958,8 @@ async fn model_schedule_to_start_close_tie_unpolled() {
     assert!(activity.started_at.is_none());
     assert!(activity.started_event_id.is_none());
     // This tie is created by admission itself, not by supplying two deadlines:
-    // chasm/lib/activity/validator.go:166-176 and
-    // service/history/api/command_attr_validator.go:112-131 @ v1.31.0.
+    // chasm/lib/activity/validator.go:175-185 and
+    // service/history/api/command_attr_validator.go:117-136 @ v1.32.0.
     assert_eq!(activity.schedule_to_close_timeout, Some(timeout));
     assert_eq!(activity.schedule_to_start_timeout, Some(timeout));
     let timing = model::ActivityTiming {
@@ -947,8 +973,8 @@ async fn model_schedule_to_start_close_tie_unpolled() {
     };
     tokio::time::advance(std::time::Duration::from_secs(6)).await;
     let now = runtime.clock.now().unix_timestamp_nanos();
-    // service/history/workflow/timer_sequence.go:393-425 and
-    // service/history/timer_queue_active_task_executor.go:243-267 @ v1.31.0.
+    // service/history/workflow/timer_sequence.go:480-512 and
+    // service/history/timer_queue_active_task_executor.go:248-272 @ v1.32.0.
     let (_, kind) = model::deadlines(&timing)
         .into_iter()
         .find(|(at, _)| model::timer_due(*at, now, 0))
@@ -970,8 +996,8 @@ async fn model_schedule_to_start_close_tie_unpolled() {
         Some(&failure),
         now,
     );
-    // service/history/workflow/mutable_state_impl.go:6260-6266 and
-    // service/history/timer_queue_active_task_executor.go:300-361 @ v1.31.0.
+    // service/history/workflow/mutable_state_impl.go:6787-6793 and
+    // service/history/timer_queue_active_task_executor.go:305-366 @ v1.32.0.
     let model::TimeoutDecision::Closed(expected_kind, expected_state) =
         model::timeout_disposition(1, 1, kind, retry)
     else {
@@ -990,8 +1016,8 @@ async fn model_schedule_to_start_close_tie_unpolled() {
         panic!("open workflow after timeout");
     };
     discovery_tests::stop(&runtime).await;
-    // Deletion makes the other timer inert: service/history/workflow/mutable_state_impl.go:4345-4351;
-    // service/history/timer_queue_active_task_executor.go:251-255 @ v1.31.0.
+    // Deletion makes the other timer inert: service/history/workflow/mutable_state_impl.go:4614-4620;
+    // service/history/timer_queue_active_task_executor.go:256-260 @ v1.32.0.
     assert!(!after.activities.contains_key("unpolled-tie"));
     assert!(
         !history
@@ -1033,7 +1059,7 @@ async fn model_schedule_to_start_close_tie_unpolled() {
 }
 
 async fn cancel_command_case(started: bool, duplicate: bool, missing: bool, buffered: bool) {
-    // service/history/workflow/mutable_state_impl.go:4364-4396; service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:647-667 @ v1.31.0.
+    // service/history/workflow/mutable_state_impl.go:4633-4665; service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:701-715 @ v1.32.0.
     let f = Fixture::new(if buffered { None } else { Some(policy()) }, false).await;
     if !started {
         f.fail(false, "retryable").await;
@@ -1150,39 +1176,40 @@ proptest! {
     // Feature: conformance-harness, Property 10. Retained and terminal timeout failures preserve every observed field.
     #[test]
     fn model_timeout_failure_generated(case in 0usize..12, prior in 0u8..3, details in 0u8..3, bytes in prop::collection::vec(any::<u8>(), 0..32)) {
-        let kind = TIMEOUT_FAILURE_CASES[case].0;
+        let (kind, outcome) = TIMEOUT_FAILURE_CASES[case];
+        let prior = if outcome == 3 { 0 } else { prior };
         let details = if prior == 0 && matches!(kind, TimeoutType::ScheduleToStart | TimeoutType::ScheduleToClose) { 0 } else { details };
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause();
             timeout_failure_case(case, prior, details, bytes).await;
-        });
+        }));
     }
     // Feature: conformance-harness, Property 10. Timeout retry states and final types match the same decision.
     #[test]
     fn model_timeout_result_generated(policy in any::<bool>(), cancel in any::<bool>(), excluded in any::<bool>(), exhausted in any::<bool>(), heartbeat in any::<bool>(), expires in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { tokio::time::pause(); timeout_result_case(policy,cancel,excluded,exhausted,heartbeat,expires).await; });
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async { tokio::time::pause(); timeout_result_case(policy,cancel,excluded,exhausted,heartbeat,expires).await; }));
     }
     // Feature: conformance-harness, Property 10. Scheduled retries cancel immediately; started attempts await the worker.
     #[test]
     fn model_cancel_command_generated(case in 0usize..5) {
         let (started,duplicate,missing,buffered) = [(true,false,false,false),(false,false,false,false),(true,true,false,false),(true,false,true,false),(true,false,false,true)][case];
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async { tokio::time::pause(); cancel_command_case(started,duplicate,missing,buffered).await; });
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async { tokio::time::pause(); cancel_command_case(started,duplicate,missing,buffered).await; }));
     }
     // Feature: conformance-harness, Property 10. Heartbeats reflect the durable request before acknowledging cancellation.
     #[test]
     fn model_heartbeat_generated(requested in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause(); let f = Fixture::new(Some(policy()), false).await;
             if requested { f.cancel().await; }
             assert_eq!(f.runtime.record_activity_heartbeat(f.token.clone(), None, None).await.unwrap().cancel_requested, model::heartbeat_cancel_requested(requested));
             discovery_tests::stop(&f.runtime).await;
-        });
+        }));
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn model_paused_spent_budget_and_timer_suppression() {
-    // service/history/workflow/mutable_state_impl.go:6277-6298; service/history/workflow/timer_sequence.go:180-184 @ v1.31.0.
+    // service/history/workflow/mutable_state_impl.go:6804-6822; service/history/workflow/timer_sequence.go:191-195 @ v1.32.0.
     for maximum_attempts in [0, 1] {
         let p = RetryPolicy {
             maximum_attempts,
@@ -1219,11 +1246,8 @@ async fn model_paused_spent_budget_and_timer_suppression() {
             model::RetryDecision::Paused
         );
         f.fail(false, "retryable").await;
-        f.assert_parked(
-            before.activities[&f.token.activity_id].stamp,
-            worker_failure(),
-        )
-        .await;
+        f.assert_parked(&before.activities[&f.token.activity_id], worker_failure())
+            .await;
         discovery_tests::stop(&f.runtime).await;
     }
 }
@@ -1234,7 +1258,7 @@ proptest! {
     #[test]
 
     fn model_requested_delay_generated(delay in 2i64..10) {
-        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(Box::pin(async {
             tokio::time::pause();
             let f = Fixture::new(Some(policy()), false).await;
             let at = f.runtime.clock.now();
@@ -1244,6 +1268,6 @@ proptest! {
             let next = f.state().await.activities[&f.token.activity_id].current_attempt_scheduled_at.unwrap();
             discovery_tests::stop(&f.runtime).await;
             assert_eq!(model::RetryDecision::After((next-at).whole_nanoseconds().try_into().unwrap()), expected);
-        });
+        }));
     }
 }

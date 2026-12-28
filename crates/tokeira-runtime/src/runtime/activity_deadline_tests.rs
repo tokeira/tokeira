@@ -2,6 +2,7 @@
 
 use std::{future::Future, task::Poll};
 
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use tokeira_types::WorkflowId;
 
 use super::{
@@ -115,6 +116,72 @@ fn short_activity(started: bool) -> WorkflowCommand {
         *heartbeat_timeout = None;
     }
     command
+}
+
+struct MetricNamespace;
+
+#[async_trait::async_trait]
+impl crate::nexus::NexusNamespaceResolver for MetricNamespace {
+    async fn name_for_id(&self, _: tokeira_types::NamespaceId) -> anyhow::Result<Option<String>> {
+        Ok(Some("payments".into()))
+    }
+}
+
+#[tokio::test]
+async fn activity_metrics_count_committed_workflow_timeout_once() {
+    let (_, runtime, first, _) = counting_fixture().await;
+    let mut complete = completion(&first, false);
+    complete.commands = vec![short_activity(false)];
+    runtime
+        .complete_workflow_task_with_result(complete)
+        .await
+        .unwrap();
+    let mut deps = runtime.activity_retry_deps();
+    deps.tracking = deps
+        .tracking
+        .with_metric_namespaces(Some(Arc::new(MetricNamespace)));
+    let now = OffsetDateTime::now_utc() + Duration::seconds(1);
+    let recorder = DebuggingRecorder::new();
+    let _guard = ::metrics::set_default_local_recorder(&recorder);
+    for _ in 0..2 {
+        crate::activity_timeout::scan_activity_timeouts_at(
+            &deps,
+            None,
+            &runtime.lanes,
+            runtime.lanes.len(),
+            &ActivityTimeoutScannerConfig::default(),
+            now,
+        )
+        .await;
+    }
+    let samples = recorder.snapshotter().snapshot().into_vec();
+    for name in [
+        crate::metrics::ACTIVITY_TASK_TIMEOUT_TOTAL,
+        crate::metrics::ACTIVITY_TIMEOUT_TOTAL,
+    ] {
+        let (key, _, _, value) = samples
+            .iter()
+            .find(|(k, ..)| k.key().name() == name)
+            .unwrap();
+        assert_eq!(value, &DebugValue::Counter(1));
+        let labels = key
+            .key()
+            .labels()
+            .map(|l| (l.key(), l.value()))
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(labels["namespace"], "payments");
+        assert_eq!(labels["timeout_type"], "ScheduleToStart");
+        assert_eq!(labels["operation"], "TimerActiveTaskActivityTimeout");
+        assert_eq!(labels.len(), 8);
+    }
+    let (_, _, _, latency) = samples
+        .iter()
+        .find(|(k, ..)| {
+            k.key().name() == crate::metrics::ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS
+        })
+        .unwrap();
+    assert!(matches!(latency,DebugValue::Histogram(v) if v.len()==1));
+    finish(&runtime).await;
 }
 
 async fn timeout_loop(started: bool) {
@@ -727,6 +794,7 @@ async fn applied_commits_refresh_only_their_runs_changed_activity_caches() {
         .pause_activities(
             first.run_key,
             tokeira_kernel::PauseActivityRequest {
+                pause_request_id: String::new(),
                 target: ActivityControlTarget::Id("target".into()),
                 identity: "test".into(),
                 reason: "test".into(),
@@ -830,22 +898,23 @@ async fn nexus_scanner_fixture() -> (
     QueueKey,
 ) {
     let store = Arc::new(tokeira_storage::InMemoryStore::default());
-    let endpoints = Arc::new(crate::InMemoryNexusEndpointStore::new());
+    let endpoints = crate::NexusEndpointRegistry::default();
     let start = tests::sample_start_request(None, None);
-    crate::NexusEndpointStore::create(
-        endpoints.as_ref(),
-        crate::NexusEndpointSpec {
-            name: "missing".into(),
-            description: vec![],
-            target: crate::NexusEndpointSpecTarget::Worker {
-                namespace_name: String::new(),
-                namespace_id: start.namespace_id.0.to_string(),
-                task_queue: "nexus".into(),
+    endpoints
+        .create(
+            crate::NexusEndpointSpec {
+                name: "missing".into(),
+                description: vec![],
+                target: crate::NexusEndpointSpecTarget::Worker {
+                    namespace_name: String::new(),
+                    namespace_id: start.namespace_id.0.to_string(),
+                    task_queue: "nexus".into(),
+                },
             },
-        },
-        0,
-    )
-    .unwrap();
+            0,
+        )
+        .await
+        .unwrap();
     let mut runtime = TokeiraRuntime::new_with_nexus(
         store.clone(),
         1,
@@ -854,7 +923,7 @@ async fn nexus_scanner_fixture() -> (
         WorkflowTimeoutScannerConfig::default(),
         ActivityTimeoutScannerConfig::default(),
         NexusTimeoutScannerConfig::default(),
-        crate::NexusEndpointRegistry::new(endpoints),
+        endpoints,
         Arc::new(crate::NoopNexusHttpClient),
         crate::NexusCompletionDeps::default(),
     );
@@ -1052,6 +1121,7 @@ async fn callback_retry_wakes_one_hour_scanner() {
         events_numbered_at_close: 0,
         workflow_task_heartbeat_timed_out: false,
         growth_limits: None,
+        current_run_seen: None,
     };
     store
         .commit_transition(
@@ -1178,6 +1248,7 @@ async fn nexus_timeout_history_precedes_later_activity_deadline() {
 
 fn cached_operation(id: usize, now: OffsetDateTime) -> tokeira_kernel::PendingNexusOperation {
     tokeira_kernel::PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: format!("cached-{id}"),
         scheduled_event_id: 100 + id as i64,
         endpoint: "unused".into(),
@@ -1190,6 +1261,7 @@ fn cached_operation(id: usize, now: OffsetDateTime) -> tokeira_kernel::PendingNe
         started: false,
         started_at: None,
         attempt: 1,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: Some(now + Duration::hours(1)),
         operation_token: String::new(),
@@ -1216,6 +1288,7 @@ async fn install_deadline_state<R: RunRepository>(
         events_numbered_at_close: 0,
         workflow_task_heartbeat_timed_out: false,
         growth_limits: None,
+        current_run_seen: None,
     };
     assert!(matches!(
         store

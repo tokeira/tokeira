@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow task completion records the options name or legacy series and sets behavior to unspecified when non-versioned options accompany a legacy deployment.
+time: 2026-12-16T18:34:00+00:00
+custom:
+    Slice: b01cf3b1-37a5-4f28-8fcd-da6eec12ced8

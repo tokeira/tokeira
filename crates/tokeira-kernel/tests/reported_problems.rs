@@ -1,9 +1,9 @@
 //! Consecutive workflow-task problem accounting (`TemporalReportedProblems`).
 //!
 //! The accumulator and problem identity live on `WorkflowState` and advance
-//! inside the kernel's failed/timed-out transitions under exactly v1.31.0's
-//! `failWorkflowTask` rules (`workflow_task_state_machine.go:1010-1027 @
-//! v1.31.0`): non-sticky failures and non-sticky start-to-close timeouts
+//! inside the kernel's failed/timed-out transitions under exactly v1.32.0's
+//! `failWorkflowTask` rules (`workflow_task_state_machine.go:1048-1065 @
+//! v1.32.0`): non-sticky failures and non-sticky start-to-close timeouts
 //! count (transient or not); a problem while the run's real sticky queue is
 //! set counts nothing, clears the affinity, and retries fresh at attempt 1;
 //! schedule-to-start timeouts never count; completion clears both fields.
@@ -36,6 +36,7 @@ fn kernel() -> BasicKernel {
 fn open_state() -> WorkflowState {
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -60,6 +61,8 @@ fn open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -87,11 +90,13 @@ fn open_state() -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: std::collections::HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -119,6 +124,7 @@ fn with_started_attempt1(mut state: WorkflowState) -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -140,6 +146,7 @@ fn with_started_attempt2_virtual(mut state: WorkflowState) -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 10,
@@ -161,6 +168,7 @@ fn real_sticky() -> StickyAffinity {
 
 fn fail_request(started_event_id: i64) -> WorkflowTaskFailedRequest {
     WorkflowTaskFailedRequest {
+        worker_version: None,
         history_size_bytes: 0,
         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
         logical_seq: LogicalTaskSeq(3),
@@ -225,8 +233,8 @@ fn transient_failure_counts_without_touching_recorded_cause() {
         .unwrap();
 
     // Counted, no event, and the recorded (attempt-1) cause is untouched —
-    // v1.31.0 only rewrites `LastWorkflowTaskFailure` when the event is
-    // emitted (workflow_task_state_machine.go:907-911 @ v1.31.0).
+    // v1.32.0 only rewrites `LastWorkflowTaskFailure` when the event is
+    // emitted (workflow_task_state_machine.go:945-949 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -254,9 +262,9 @@ fn sticky_failure_counts_nothing_and_retries_fresh_attempt1() {
         )
         .unwrap();
 
-    // No count; the recorded cause IS set (the event was emitted) — v1.31.0's
+    // No count; the recorded cause IS set (the event was emitted) — v1.32.0's
     // sticky rule suppresses only the increments
-    // (workflow_task_state_machine.go:1010-1027 @ v1.31.0).
+    // (workflow_task_state_machine.go:1048-1065 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -399,6 +407,7 @@ fn schedule_to_start_timeout_never_counts() {
         schedule_to_start_deadline: Some(now()),
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -419,9 +428,9 @@ fn schedule_to_start_timeout_never_counts() {
         )
         .unwrap();
 
-    // v1.31.0: `failWorkflowTask(false)` — no count, no stored cause
+    // v1.32.0: `failWorkflowTask(false)` — no count, no stored cause
     // (`ApplyWorkflowTaskTimedOutEvent`,
-    // workflow_task_state_machine.go:263-268 @ v1.31.0).
+    // workflow_task_state_machine.go:260-265 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -467,14 +476,15 @@ fn completion_clears_count_and_recorded_problem() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
         .unwrap();
 
-    // v1.31.0 zeroes the accumulator and removes the SA plus its stored
-    // cause on success (workflow_task_state_machine.go:838-846,
-    // mutable_state_impl.go:6530-6541 @ v1.31.0).
+    // v1.32.0 zeroes the accumulator and removes the SA plus its stored
+    // cause on success (workflow_task_state_machine.go:870-878,
+    // mutable_state_impl.go:7054-7065 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -495,6 +505,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -507,6 +518,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
                 worker_identity: WorkerIdentity("worker".into()),
@@ -515,6 +527,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue:sticky".into()),
                 now: now(),
@@ -522,7 +535,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
         )
         .unwrap();
 
-    // v1.31.0 preserves affinity when the task starts on the recorded sticky
+    // v1.32.0 preserves affinity when the task starts on the recorded sticky
     // queue; only an actual normal-queue fallback start clears it.
     let sticky = transition.next_state.sticky.expect("sticky retained");
     assert_eq!(sticky.sticky_queue, TaskQueueName("queue:sticky".into()));

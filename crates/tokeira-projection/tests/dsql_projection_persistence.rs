@@ -9,7 +9,8 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 use time::OffsetDateTime;
 use tokeira_projection::{
     ApplyOutcome, ComponentQuery, ComponentQueryError, ComponentVisibility, DsqlVisibilityStore,
-    ProjectionSink, VisibilityStore, seed_predefined_search_attributes, workflow_status_keyword,
+    InMemoryVisibilityStore, ProjectionSink, VisibilitySink, VisibilityStore,
+    seed_predefined_search_attributes, workflow_status_keyword,
 };
 use tokeira_storage::{
     ProjectionContext, ProjectionLog, ProjectionRecord,
@@ -149,6 +150,208 @@ async fn component_visibility_hydrates_typed_images_and_scopes_pages() -> Result
         store.apply_deletion(record).await?;
     }
     assert_eq!(handle.count(None).await?, 0);
+    Ok(())
+}
+
+// Feature: v132-visibility-query-converter, Property 8: three-valued negation
+#[tokio::test]
+async fn negated_comparisons_answer_as_the_in_memory_store_does() -> Result<()> {
+    let Some(context) = TestContext::connect().await? else {
+        return Ok(());
+    };
+    let dsql = Arc::new(context.visibility_store().await?);
+    let memory = InMemoryVisibilityStore::default();
+    let memory_sink = VisibilitySink::new(memory.clone());
+    let namespace = NamespaceId(Uuid::new_v4());
+    let archetype = ArchetypeId(9873);
+    for (name, value) in [
+        ("Kw", SearchAttrValue::Keyword(String::new())),
+        ("Tags", SearchAttrValue::KeywordList(vec![])),
+        ("Num", SearchAttrValue::Int(0)),
+    ] {
+        let attr_type = tokeira_projection::search_attr_type_of(&value);
+        dsql.register_attr(namespace, name.into(), attr_type)
+            .await?;
+        memory
+            .register_attr(namespace, name.into(), attr_type)
+            .await?;
+    }
+    let rows: [SearchAttributes; 3] = [
+        SearchAttributes::default(),
+        SearchAttributes(
+            [
+                ("Kw".into(), SearchAttrValue::Keyword("b".into())),
+                (
+                    "Tags".into(),
+                    SearchAttrValue::KeywordList(vec!["a".into()]),
+                ),
+                ("Num".into(), SearchAttrValue::Int(2)),
+            ]
+            .into(),
+        ),
+        SearchAttributes(
+            [
+                ("Kw".into(), SearchAttrValue::Keyword("a".into())),
+                (
+                    "Tags".into(),
+                    SearchAttrValue::KeywordList(vec!["b".into()]),
+                ),
+                ("Num".into(), SearchAttrValue::Int(1)),
+            ]
+            .into(),
+        ),
+    ];
+    for attributes in rows {
+        let run_key = RunKey(Uuid::new_v4());
+        let mut image = sample_context(run_key);
+        image.namespace_id = namespace;
+        image.archetype_id = archetype;
+        image.search_attributes = attributes;
+        let record = ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key,
+            transition_seq: TransitionSeq(1),
+            context: image,
+        };
+        dsql.apply(&record, 0).await?;
+        memory_sink.apply(&record, 0).await?;
+    }
+    let dsql = ComponentVisibility::new(dsql, namespace, archetype);
+    let memory = ComponentVisibility::new(Arc::new(memory), namespace, archetype);
+    let run_ids = |page: tokeira_projection::ComponentPage| {
+        page.executions
+            .into_iter()
+            .map(|row| row.run_id.0)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    for (query, expected) in [
+        ("Kw != 'a'", 1),
+        ("NOT Kw = 'a'", 1),
+        ("Kw NOT STARTS_WITH 'a'", 1),
+        ("Kw NOT IN ('a')", 1),
+        ("Kw NOT BETWEEN 'a' AND 'a'", 1),
+        ("Tags != 'a'", 1),
+        ("NOT Tags = 'a'", 1),
+        ("Tags NOT IN ('a')", 1),
+        ("Tags = ('a','b')", 0),
+        ("Tags != ('a','b')", 2),
+        ("Tags IN ('a',('a','b'))", 1),
+        ("Tags NOT IN (('a','b'))", 2),
+        ("Num != 2", 1),
+        ("NOT (Num = 1 AND Kw = 'x')", 2),
+        ("NOT Kw IS NULL", 2),
+        ("Kw IS NULL", 1),
+    ] {
+        let request = || ComponentQuery {
+            query: Some(query.into()),
+            ..Default::default()
+        };
+        let from_dsql = run_ids(dsql.list(request()).await?);
+        assert_eq!(from_dsql, run_ids(memory.list(request()).await?), "{query}");
+        assert_eq!(from_dsql.len(), expected, "{query}");
+    }
+    Ok(())
+}
+
+// A workflow's `Text` set to a string with no tokens is a stored value, as `1.32.0`'s
+// empty `tsvector` is: one run with no value, one with `""`, one with `"hello"`.
+#[tokio::test]
+async fn a_workflows_tokenless_text_is_a_value_negation_returns() -> Result<()> {
+    let Some(context) = TestContext::connect().await? else {
+        return Ok(());
+    };
+    let dsql = Arc::new(context.visibility_store().await?);
+    let memory = InMemoryVisibilityStore::default();
+    let memory_sink = VisibilitySink::new(memory.clone());
+    let namespace = NamespaceId(Uuid::new_v4());
+    let attr_type = tokeira_projection::search_attr_type_of(&SearchAttrValue::Text(String::new()));
+    dsql.register_attr(namespace, "Notes".into(), attr_type)
+        .await?;
+    memory
+        .register_attr(namespace, "Notes".into(), attr_type)
+        .await?;
+    for attributes in [
+        SearchAttributes::default(),
+        SearchAttributes([("Notes".into(), SearchAttrValue::Text(String::new()))].into()),
+        SearchAttributes(
+            [(
+                "Notes".into(),
+                SearchAttrValue::Text("hello café crème 東京".into()),
+            )]
+            .into(),
+        ),
+    ] {
+        let run_key = RunKey(Uuid::new_v4());
+        let mut image = sample_context(run_key);
+        image.namespace_id = namespace;
+        image.archetype_id = ArchetypeId::WORKFLOW;
+        image.search_attributes = attributes;
+        let record = ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key,
+            transition_seq: TransitionSeq(1),
+            context: image,
+        };
+        dsql.apply(&record, 0).await?;
+        memory_sink.apply(&record, 0).await?;
+    }
+    let dsql = ComponentVisibility::new(dsql, namespace, ArchetypeId::WORKFLOW);
+    let memory = ComponentVisibility::new(Arc::new(memory), namespace, ArchetypeId::WORKFLOW);
+    let run_ids = |page: tokeira_projection::ComponentPage| {
+        page.executions
+            .into_iter()
+            .map(|row| row.run_id.0)
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let words = (0..70_000).map(|i| format!("word{i}")).collect::<Vec<_>>();
+    let large_text = format!("Notes = '{} hello'", words.join(" "));
+    let late_miss = format!("Notes != '{} hello'", words.join(" "));
+    let all_miss = format!("Notes = '{}'", words.join(" "));
+    let no_hit = format!("Notes != '{}'", words.join(" "));
+    let large_in = format!("WorkflowId IN ('{}')", words.join("','"));
+    for (query, expected) in [
+        (large_text.as_str(), 1),
+        (late_miss.as_str(), 1),
+        (all_miss.as_str(), 0),
+        (no_hit.as_str(), 2),
+        ("Notes = '東京'", 1),
+        ("Notes = 'cafe-creme'", 1),
+        ("Notes = 'cafe\0creme'", 1),
+        (r"Notes = 'cafe\0creme'", 1),
+        ("Notes != 'hello\0creme'", 2),
+        (r"Notes != 'hello\0creme'", 2),
+        (r"Notes = '\0'", 0),
+        ("Notes != '\0'", 2),
+        ("Notes = 'hello-creme'", 0),
+        ("Notes = 'cafe\"creme'", 1),
+        ("Notes = '!!!'", 0),
+        ("Notes != '!!!'", 2),
+        (large_in.as_str(), 0),
+        ("Notes != 'a'", 2),
+        ("NOT Notes = 'hello'", 1),
+        ("Notes = 'hello'", 1),
+        ("Notes = 'hello goodbye'", 1),
+        ("Notes = 'hello hello'", 1),
+        ("Notes = 'goodbye world'", 0),
+        ("Notes != 'hello goodbye'", 1),
+        ("Notes != 'goodbye world'", 2),
+        ("NOT Notes = 'hello goodbye'", 1),
+        ("NOT Notes != 'hello goodbye'", 1),
+        ("Notes IS NULL", 1),
+        ("Notes IS NOT NULL", 2),
+    ] {
+        let request = || ComponentQuery {
+            query: Some(query.into()),
+            ..Default::default()
+        };
+        assert_eq!(dsql.count(Some(query)).await?, expected as i64);
+        assert_eq!(memory.count(Some(query)).await?, expected as i64);
+        let from_dsql = run_ids(dsql.list(request()).await?);
+        assert_eq!(from_dsql, run_ids(memory.list(request()).await?), "{query}");
+        assert_eq!(from_dsql.len(), expected, "{query}");
+    }
     Ok(())
 }
 
@@ -337,9 +540,10 @@ async fn memo_merge_persists_across_visibility_updates() -> Result<()> {
     Ok(())
 }
 
-// Feature: projection-passes, criterion 2.4: the storage load seeds a workflow's
-// used-versions list from any one of the attribute's index rows, so each apply must leave
-// every row of the list carrying the whole list of the image it applied.
+// Storage seeds the run from the whole list at the applied version. Each distinct
+// version's cell must join to that list, including duplicates in their original order.
+// A present empty list needs one cell with a NULL keyword so presence matches
+// without making the empty string searchable.
 #[tokio::test]
 async fn used_versions_index_rows_each_carry_the_applied_list() -> Result<()> {
     let Some(context) = TestContext::connect().await? else {
@@ -352,17 +556,16 @@ async fn used_versions_index_rows_each_carry_the_applied_list() -> Result<()> {
     base.namespace_id = NamespaceId(Uuid::new_v4());
     seed_predefined_search_attributes(&store, base.namespace_id).await?;
 
-    let lists: [&[&str]; 3] = [&["a", "b", "a"], &["c"], &[]];
-    for (seq, versions) in (1..).zip(lists) {
-        let list: Vec<String> = versions
-            .iter()
-            .map(|version| (*version).to_owned())
-            .collect();
+    let cases = [
+        (vec!["a", "b", "a"], vec![Some("a"), Some("b")]),
+        (vec!["c"], vec![Some("c")]),
+        (vec![], vec![None]),
+    ];
+    for (seq, (versions, expected)) in (1..).zip(cases) {
+        let list = SearchAttrValue::KeywordList(versions.into_iter().map(str::to_owned).collect());
         let mut image = base.clone();
-        image.search_attributes = SearchAttributes(BTreeMap::from([(
-            USED_VERSIONS.to_owned(),
-            SearchAttrValue::KeywordList(list.clone()),
-        )]));
+        image.search_attributes =
+            SearchAttributes(BTreeMap::from([(USED_VERSIONS.to_owned(), list.clone())]));
         let outcome = store
             .apply(
                 &ProjectionRecord {
@@ -380,23 +583,27 @@ async fn used_versions_index_rows_each_carry_the_applied_list() -> Result<()> {
         let rows = context
             .read_used_versions_rows(base.namespace_id, run_key)
             .await?;
-        let mut keywords: Vec<&str> = rows.iter().map(|(keyword, _)| keyword.as_str()).collect();
+        let mut keywords: Vec<_> = rows.iter().map(|(keyword, _)| keyword.as_deref()).collect();
         keywords.sort_unstable();
-        let mut expected = versions.to_vec();
-        expected.sort_unstable();
-        expected.dedup();
-        assert_eq!(
-            keywords, expected,
-            "one row per distinct version at seq {seq}"
-        );
+        assert_eq!(keywords, expected, "used-versions cells at seq {seq}");
         for (keyword, value) in &rows {
             assert_eq!(
-                value,
-                &SearchAttrValue::KeywordList(list.clone()),
-                "row {keyword} at seq {seq} carries the whole applied list"
+                value, &list,
+                "row {keyword:?} at seq {seq} carries the whole applied list"
             );
         }
     }
+
+    let visibility =
+        ComponentVisibility::new(Arc::new(store), base.namespace_id, base.archetype_id);
+    let page = visibility.list(Default::default()).await?;
+    assert_eq!(page.executions.len(), 1);
+    let run = &page.executions[0];
+    assert_eq!(run.run_id, base.run_id);
+    assert_eq!(
+        run.search_attributes.0.get(USED_VERSIONS),
+        Some(&SearchAttrValue::KeywordList(vec![]))
+    );
 
     context.forget_namespace(base.namespace_id).await?;
     Ok(())
@@ -430,7 +637,10 @@ impl TestContext {
             ..DsqlPoolConfig::default()
         };
         let store = DsqlStore::from_database_url_for_tests(url.clone(), config).await?;
-        store.migration_runner().apply(&pool).await?;
+        store
+            .migration_runner()
+            .apply(&pool, DsqlPoolConfig::default().shard_count)
+            .await?;
         Ok(Some(Self { pool, store }))
     }
 
@@ -506,7 +716,7 @@ impl TestContext {
         &self,
         namespace_id: NamespaceId,
         run_key: RunKey,
-    ) -> Result<Vec<(String, SearchAttrValue)>> {
+    ) -> Result<Vec<(Option<String>, SearchAttrValue)>> {
         let rows = sqlx::query(
             "SELECT c.keyword_value, value.value_data FROM execution_visibility_current v \
              JOIN sa_registry r ON r.namespace_id = v.namespace_id AND r.attr_name = $3 \
@@ -528,10 +738,7 @@ impl TestContext {
             .map(|row| {
                 let keyword: Option<String> = row.try_get("keyword_value")?;
                 let data: Vec<u8> = row.try_get("value_data")?;
-                Ok((
-                    keyword.unwrap_or_default(),
-                    codec::decode::<SearchAttrValue>(&data)?,
-                ))
+                Ok((keyword, codec::decode::<SearchAttrValue>(&data)?))
             })
             .collect()
     }
@@ -647,4 +854,32 @@ fn memo_entries(entries: &[(&str, &str)]) -> Memo {
             .insert((*key).to_owned(), Payload::new(value.as_bytes().to_vec()));
     }
     memo
+}
+
+// Admission protects both authoritative keys and asynchronous visibility writes.
+// Exercise the actual driver path, since SQL string escapes use a different parser.
+#[tokio::test]
+#[ignore = "requires a live DSQL cluster"]
+async fn dsql_text_parameter_refuses_nul() -> Result<()> {
+    let context = TestContext::connect()
+        .await?
+        .expect("set TOKEIRA_DSQL_TEST_DATABASE_URL");
+    let text = "a\0日本語";
+    let error = sqlx::query_scalar::<_, String>("SELECT $1::TEXT")
+        .bind(text)
+        .fetch_one(&context.pool)
+        .await
+        .expect_err("DSQL must refuse a NUL in TEXT");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("22021"),
+        "{error}"
+    );
+    let valid = text.replace('\0', "");
+    let result: String = sqlx::query_scalar("SELECT $1::TEXT")
+        .bind(&valid)
+        .fetch_one(&context.pool)
+        .await?;
+    assert_eq!(result, valid);
+    Ok(())
 }

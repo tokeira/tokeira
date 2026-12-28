@@ -73,6 +73,33 @@ impl VisibilitySink for ProjectionVisibilitySink {
         let partition_id = record.partition_id;
         self.sink.apply(&record, partition_id).await.map(|_| ())
     }
+
+    /// Publishes a `Deleted` image, as a workflow's deletion does. The row stays as a
+    /// fence for late publications and holds no user data.
+    async fn delete(
+        &self,
+        key: &ExecutionKey,
+        archetype_id: u32,
+        version: VersionedTransition,
+    ) -> anyhow::Result<()> {
+        let nothing = VisibilitySnapshot {
+            status_keyword: String::new(),
+            lifecycle_state: LifecycleState::Completed,
+            execution_type: None,
+            task_queue: None,
+            start_time_unix_nanos: None,
+            execution_time_unix_nanos: None,
+            close_time_unix_nanos: None,
+            search_attributes: Default::default(),
+            memo: Default::default(),
+        };
+        let mut record = build_record(key, archetype_id, version, nothing, self.partition_count)?;
+        record.context.lifecycle_state = VisibilityLifecycleState::Deleted;
+        self.sink
+            .apply(&record, record.partition_id)
+            .await
+            .map(|_| ())
+    }
 }
 
 /// Map a component's typed snapshot plus the engine-stamped identity/version into a
@@ -130,7 +157,7 @@ pub(crate) fn build_record(
         execution_status: ExecutionStatus::Running,
         start_time,
         update_time,
-        execution_time: None,
+        execution_time: snapshot.execution_time_unix_nanos.and_then(to_offset),
         close_time,
         history_length: transition_count,
         execution_duration: None,
@@ -182,6 +209,7 @@ mod tests {
             execution_type: Some("MyActivity".to_owned()),
             task_queue: Some("tq-1".to_owned()),
             start_time_unix_nanos: Some(100),
+            execution_time_unix_nanos: Some(150),
             close_time_unix_nanos: None,
             search_attributes: SearchAttributes::default(),
             memo: Default::default(),
@@ -224,6 +252,7 @@ mod tests {
         );
         // status_keyword is authoritative; the typed enum is a placeholder (23.7).
         assert_eq!(record.context.status_keyword, "Running");
+        assert_eq!(record.context.execution_time, to_offset(150));
         assert_eq!(record.context.execution_status, ExecutionStatus::Running);
         assert_eq!(
             record.context.lifecycle_state,

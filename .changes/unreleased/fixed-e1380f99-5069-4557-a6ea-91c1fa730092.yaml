@@ -1,0 +1,5 @@
+kind: fixed
+body: An activity's options update, unpause and reset are carried out even if their request ID was used before.
+time: 2026-12-23T12:01:00+00:00
+custom:
+    Slice: e1380f99-5069-4557-a6ea-91c1fa730092

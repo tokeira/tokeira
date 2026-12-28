@@ -122,10 +122,15 @@ A runtime node:
 
 A placement controller:
 
-- receives runtime heartbeats and demand over internal gRPC,
-- computes desired bundle and queue-partition placement,
-- publishes routing snapshots and incremental changes,
+- records what it hears from each runtime node,
+- plans shard moves from the store,
+- publishes routes and sends changes as it sees them,
 - never becomes the correctness authority for ownership.
+
+It doesn't move shards for balance. As a rule it offers a free shard to the node that owns
+the fewest among those with a free place. It asks a node to give shards up only if that node
+is of an older release during an upgrade, or is being drained. So a node that joins when
+every shard has an owner gets none until another node gives some up or is lost.
 
 This controller should run as a small internal ECS service. ECS Service Connect is a good fit for the controller/runtime and edge/controller traffic because it gives ECS services stable service endpoints and connectivity without introducing a separate gossip substrate.[^ecs-sc][^ecs-sc-concepts]
 
@@ -179,43 +184,140 @@ Tokeira therefore uses:
 > **queue-home to choose where work should naturally start and where pollers should go,**  
 > **execution-home to decide where workflow state is authoritatively mutated.**
 
-## Membership without DynamoDB
+## Membership during an upgrade
 
-Instead of storing membership in DynamoDB, use **controller-managed live membership**.
+A fleet can go to a new release while it serves. In this note an **old**
+node or controller runs the release before, and a **new** one runs this
+release.
 
-### Proposed mechanism
+Each release has a data version, a number that says which stored values
+its processes can read. A node reports its own when it opens a membership
+stream, its long-lived connection to a controller. A missing version
+counts as zero, the version of Tokeira 0.9.1. Before it registers, a new
+node asks the controller for the data version that the controller
+understands. If the controller can't answer or gives a lower one, the
+node keeps asking and takes no shards.
 
-- Each runtime opens a long-lived gRPC stream to the controller over Service Connect.
-- The stream carries:
-  - node identity,
-  - version/build info,
-  - queue pressure,
-  - lane pressure,
-  - connection-budget headroom,
-  - drain state.
-- The controller keeps live node state in memory.
-- If the stream drops, the node is considered unavailable for new placement after a grace interval.
-
-This makes membership cheap and immediate without turning it into a database workload.
-
-### Why this is acceptable
-
-Membership is **not authoritative**. If the controller loses track of a node prematurely, correctness is still protected because only the DSQL lease holder can commit.
+New nodes send a heartbeat at least every five seconds. Once the schema
+is prepared for the new release, each controller writes what it hears to
+the table `node_sighting` in DSQL. A row gives the node's address, its
+data version, the time of the last contact, the free places and the offers
+that the node still has to answer. A **place** is room to take and recover
+one shard, and a node has ten. A node that drains or disconnects has no
+free places.
 
 ## Controller availability model
 
-Run the controller as a small **REPLICA** ECS service. ECS services are built to maintain the requested task count, and Service Connect can give the controller a stable internal endpoint.[^ecs-services][^ecs-sc]
+There is no leader. Every controller plans every move. Each reads the
+reports of the nodes, the shard leases, the failed takes and the record of
+the upgrade in one snapshot of the store. So controllers with the same
+view choose the same next owner, even when the old and the next owner of a
+shard talk to different controllers. Their clocks can disagree about when
+a lease lapses or an offer times out. That does no harm, because only the
+lease in DSQL gives a node the shard.
 
-Use a small DSQL control lease for leader election. Only the leader computes or publishes new placement. Followers are hot standbys.
+A controller ends a membership stream with `UNAVAILABLE`, even when it
+stops. This tells a 0.9.1 node to reconnect. A new node reconnects even
+after a clean end. Takes already under way continue and the node reports
+their outcomes on the next stream. If all controllers are down, nodes
+keep renewing their leases and using cached routes. New offers wait.
 
-If the controller fleet is temporarily unavailable:
+## Moving shards to a new release
 
-- existing runtime owners continue renewing bundle leases directly in DSQL,
-- edges continue using cached routing maps,
-- correctness is unaffected,
-- rebalance and new-placement decisions pause until a leader returns.
+A shard moves in three steps: its old owner **releases** the lease, a new
+node **takes** it, and that node **recovers** the shard before it answers
+calls. New nodes start beside the old ones and prepare the schema, and the
+old ones serve every shard meanwhile.
 
-That is an acceptable failure mode.
+**When the move begins.** It waits until at least as many new nodes as old
+ones have been live for 30 seconds, or for less if an old node stops in
+that time, and until no [process running alone](050-dsql-storage.md#standalone-ownership-in-tokeira_control_lease)
+holds the store. Then a new node
+[records the migrations](050-dsql-storage.md#prepared-migrations), and no
+old node can start on the store after that. If no old node is left, the
+node that takes the first shard records them.
+
+**No way back for a shard.** The new node that takes a shard
+[marks its lease](050-dsql-storage.md#coreshard_lease), and an old node can
+never take a marked shard. Until the first mark, each pass checks again
+that there are enough new nodes. If there are too few, free shards go to
+old nodes. From the first mark on, controllers of this release offer
+shards only to new nodes. An old controller can still offer an unmarked
+shard to an old node.
+
+**An old node gets one shard at a time.** A node of 0.9.x takes the shards
+that it is offered one after another, and sends no heartbeat meanwhile. If
+it is offered a shard that it already has, it recovers the shard again,
+and the shard answers nothing until that is done. So a controller offers
+each shard once, and offers the node another only when the store names an
+owner for the last one and the node was heard from within one heartbeat
+interval, five seconds by default. One more shard can thus wait behind a
+long recovery. If the node is silent for three intervals, a shard that
+waits there goes to another old node. If the node sends two heartbeats and
+still nobody owns the shard, the shard is offered again, and nodes without
+a missed offer come first. Small shards wait as well, because each node
+gets at most one in a pass: the last of n free shards waits about
+n / (4 × nodes) seconds, so about four seconds for 32 shards on two nodes.
+
+**A standalone claim stops new offers in every stage.** Controllers of
+this release reserve and offer no shards while a standalone server or
+embedded engine holds the store, even after the upgrade finishes. Fleet
+nodes keep renewing and serving the shards they hold. A process running
+alone leaves those leases in place. After a crash the fleet waits up to
+60 seconds for the claim to expire and another five minutes for the last
+writes. An orderly release avoids that wait. Neither time grows with the
+amount of data.
+
+Controllers deal with free shards first. While shards move, they read
+the store every 250 milliseconds, if it answers in time. Before a
+controller asks for the first release, it waits for one normal placement
+interval, which is five seconds by default, and one second more. By then
+the other controllers read as often. A shard that is already free doesn't
+wait for this.
+
+1. The controller to which the old owner is connected asks it to release
+   the shard. Before that it has found a new node with a free place that
+   was heard from in the last ten seconds. A new node that hasn't
+   recovered a shard yet gets only one. The controllers ask for no further
+   release while a take is failing or a shard has been free for two
+   seconds.
+2. Once the shard is free, the controller to which the chosen new node is
+   connected offers it to that node. It first reserves the place in DSQL.
+   The place stays taken until the node reports that it serves the shard,
+   has refused it or has failed to take it. A heartbeat can cross an offer
+   on its way, so a heartbeat that doesn't name the shard frees no place.
+3. If there is no outcome after five seconds and the shard is still free,
+   it can be offered to another node. The first node still owes its
+   answer. If two nodes try to take the shard, the one that finds another
+   owner reports a refusal.
+
+If a shard stays free for two seconds without an offer or a failure, any
+controller can offer it to a new node that it hears. So the shard goes on
+moving if the controller of the chosen node stops.
+
+**After a failed take** the node stays connected. Its controller returns
+the place and records the node, shard, error and time in the table
+`take_failure`. Until its next success that node gets one shard at a time.
+The controllers choose the next node like this:
+
+- They prefer a node that hasn't failed this shard.
+- If the shard's lease has lapsed, they avoid its last owner as long as
+  another node has room and hasn't failed the shard twice. Once the last
+  owner has failed too, it is treated like the others.
+- If every node has failed, they wait five seconds after the latest
+  failure. Then they try the node whose last failure is the oldest.
+
+If a failing shard stays free for 30 seconds without an offer or another
+failure, each controller can try its own nodes. A node that has already
+failed the shard waits five seconds more, so that an untried node comes
+first. When a node reports that it serves the shard, its controller
+clears the failures.
+
+**What stops answering.** Calls for a moving shard need retries from its
+release until its [recovery](090-failover-and-recovery.md#shard-failover)
+has ended. The more open runs the shard has, the longer that takes. The
+other shards answer. See [Upgrading Tokeira](../operations/upgrades.md)
+for when to remove the old nodes.
 
 ## Queue partitions and lease bundles
 
@@ -246,68 +348,51 @@ If authoritative ownership were per queue partition or per routing shard, the sy
 
 ## DSQL authoritative lease table
 
-```sql
-CREATE TABLE control.bundle_lease (
-  bundle_id        integer PRIMARY KEY,
-  owner_node_id    uuid NOT NULL,
-  epoch            bigint NOT NULL,
-  lease_until      timestamptz NOT NULL,
-  updated_at       timestamptz NOT NULL
-);
-```
-
-### Semantics
-
-- `bundle_id` is the authoritative ownership unit.
-- `epoch` is the fencing generation.
-- `lease_until` is the expiry time.
-- `owner_node_id` is the runtime currently entitled to commit for that bundle.
-
-### Rules
-
-- owner changes bump `epoch`,
-- ordinary renewals keep the same `epoch`,
-- every mutating workflow commit validates the expected `bundle_id` and `epoch`,
-- stale owners fail closed.
+A bundle's lease is the [shard lease](050-dsql-storage.md#coreshard_lease),
+a row that names the owner and the time until which it holds the shard.
+Its `epoch` is a number that grows on each release and takeover. Renewing
+a lease leaves the epoch alone. The mark of an upgrade keeps the shard out
+of reach of 0.9.1, even after a release.
 
 ## Commit fencing
 
-A run commit should validate the bundle fence as part of the same DSQL transaction that updates workflow state.
-
-Conceptually:
-
-```sql
-SELECT epoch, owner_node_id, lease_until
-FROM control.bundle_lease
-WHERE bundle_id = $bundle_id;
-
--- verify owner == self, epoch == expected, lease_until > now()
--- then commit workflow transition
-```
-
-The important point is that the authoritative fence is in the same storage system that commits workflow transitions.
+A fleet node reads the owner and epoch of the execution's home in
+`shard_lease` with `FOR KEY SHARE` in the transaction that writes the run.
+Both must match the lease it holds. The epoch is part of a key, so a
+concurrent release or takeover conflicts with that write. A renewal
+leaves the key alone.
 
 ## Routing state distribution
 
-Edges and runtimes should not query DSQL for placement on each request.
+Edges and runtimes don't ask DSQL where a shard is on each request. They
+get the routes from a controller and keep them. The controller sends a
+snapshot of shard owners, epochs and node addresses, then keeps the
+routing stream open. It publishes a change as soon as a pass sees it. Each
+stream numbers its own updates. A slow reader gets the changes from its
+last table to the latest one.
 
-Instead, the controller publishes a compact routing snapshot containing at least:
+While a shard has no owner, the route names the next one. The call
+`RefreshBundle`, which asks for a single route, uses the same rule. If
+there is nobody to name, the controller keeps the last route. This matters
+because an old node takes a missing route to mean that the shard is its
+own. A call that reaches the next owner too early gets `UNAVAILABLE`.
+Taking the lease changes the epoch, so the route goes out again even if
+the address is unchanged.
 
-- `queue_partition -> preferred_cell_id`
-- `bundle_id -> owner_node_id`
-- `generation`
-
-Edges and runtimes cache this data locally and update incrementally.
+If a controller can't refresh its view of the store for 20 seconds, it
+ends its routing streams with `UNAVAILABLE`. (That is three placement
+intervals and five seconds, so it is longer if the interval is set above
+its default of five seconds.) It needs a fresh view to serve a new stream.
+Nodes keep their last routes and reconnect. On both the routing and the
+membership connection, a new node sends a ping after five seconds of quiet
+and allows ten seconds for an answer.
 
 ## Stale-route recovery
 
-If an edge routes to the wrong runtime:
-
-1. the runtime rejects the request with `NotShardOwner` / stale placement,
-2. the edge refreshes the relevant placement map,
-3. the edge retries.
-
-This is acceptable because correctness is fenced at DSQL commit time, not at route-computation time.
+A runtime that doesn't hold a shard rejects a request for it with
+`NotShardOwner`. The edge can discard that route and ask for a fresh one.
+If it cannot reach the owner, a gRPC client gets `UNAVAILABLE` and can
+retry. The lease check protects the run even when the route is wrong.
 
 ## How this note relates to dynamic placement
 
@@ -335,4 +420,3 @@ The policy for *when* to move queue partitions or rebias starts belongs in [037-
 [^dsql-working-with]: Aurora DSQL migration / working guide: https://docs.aws.amazon.com/aurora-dsql/latest/userguide/working-with-postgresql-compatibility-migration-guide.html
 [^ecs-sc]: Amazon ECS Service Connect: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-connect.html
 [^ecs-sc-concepts]: Amazon ECS Service Connect concepts: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/service-connect-concepts.html
-[^ecs-services]: Amazon ECS services: https://docs.aws.amazon.com/AmazonECS/latest/developerguide/ecs_services.html

@@ -68,7 +68,7 @@ Changes span three planes; only the first two touch the kernel.
 
 - **Kernel (Req 1.1, 1.2):** add the `new_execution_run_id` field; replace the hardcoded failure-close
   `retry_state` with a recorded `RetryContinuation` decision.
-- **Runtime (Req 2.1, 2.2):** compute the `RetryContinuation` (`retry_continuation_for_completion`) and,
+- **Runtime (Req 2.1, 2.2):** compute the `RetryContinuation` (from `workflow_retry`) and,
   on a committed Failed-with-retry close, start the successor run (mirroring the continue-as-new block).
 - **Edge (Req 3.1, 3.2):** apply workflow retry-policy defaults at start; implement `FixFollowEvents` for
   CLOSE_EVENT-filtered reads (the piece that actually stops the corpus hang).
@@ -76,7 +76,7 @@ Changes span three planes; only the first two touch the kernel.
 ```mermaid
 flowchart TD
     Worker -->|RespondWorkflowTaskCompleted with FailWorkflowExecution| RtCWT["runtime: complete_workflow_task"]
-    RtCWT --> Eval["retry_continuation_for_completion<br/>(retry.go semantics, mint successor id)"]
+    RtCWT --> Eval["workflow_retry<br/>(retry.go semantics, mint successor id)"]
     Eval -->|retry| CmdR["failure-close command carrying<br/>RetryContinuation::Retry{run_id, backoff}"]
     Eval -->|terminal and no cron| CmdT["failure-close command carrying<br/>RetryContinuation::Terminal{retry_state}"]
     Eval -->|terminal with cron| CmdC["cron completion carrying evaluated retry state"]
@@ -109,7 +109,7 @@ match retry_continuation {
     Retry { new_run_id, .. } =>
         emit WorkflowExecutionFailed { retry_state: InProgress,
                                        new_execution_run_id: Some(new_run_id), .. }
-    Terminal { retry_state } =>   // MaximumAttemptsReached | NonRetryableFailure | RetryPolicyNotSet
+    Terminal { retry_state } =>   // MaximumAttemptsReached | NonRetryableFailure | Timeout | RetryPolicyNotSet
         emit WorkflowExecutionFailed { retry_state, new_execution_run_id: None, .. }
 }
 ```
@@ -143,19 +143,22 @@ Scope).
 > means the kernel records exactly one, and the mutual-exclusion invariant is a runtime property, not a
 > kernel branch.
 
-### Runtime: `retry_continuation_for_completion` (Req 2.1)
+### Runtime: `workflow_retry` (Req 2.1)
 
-Mirrors `cron_continuation_for_completion` (`workflow_task.rs:469`). Invoked when a WFT completion
-carries a `FailWorkflowExecution` command. Evaluates, per `retry.go:32-116` /
-`mutable_state_impl.go:1630-1649 @ v1.31.0`:
+Called when a WFT completion carries a `FailWorkflowExecution` command, and when a run reaches its
+run timeout. Evaluates, per `service/history/workflow/retry.go:30-113` /
+`service/history/workflow/mutable_state_impl.go:1763-1784 @ v1.32.0`:
 
-1. failure type ∈ `NonRetryableErrorTypes` → `Terminal(NonRetryableFailure)`.
-2. `MaximumAttempts > 0 && attempt >= MaximumAttempts` → `Terminal(MaximumAttemptsReached)`.
-3. next-run start strictly after workflow-execution expiration → `Terminal(Timeout)`; equality permits retry. An unrepresentable next start remains after any representable expiration, rather than saturating into equality (`service/history/workflow/retry.go:109-112 @ v1.31.0`).
-4. otherwise → `Retry { new_run_id: mint(), backoff: InitialInterval × Coefficient^(attempt-1) capped by
-   MaximumInterval }`.
+1. failure type ∈ `NonRetryableErrorTypes` → `NonRetryableFailure`.
+2. `MaximumAttempts > 0 && attempt >= MaximumAttempts` → `MaximumAttemptsReached`.
+3. backoff = the application failure's `next_retry_delay` if it has one, otherwise
+   `InitialInterval × Coefficient^(attempt-1)`; a `MaximumInterval` caps it and replaces one that is
+   zero or negative. Still zero or negative → `Timeout`.
+4. next-run start strictly after workflow-execution expiration → `Timeout`; equality permits retry. An unrepresentable next start remains after any representable expiration, rather than saturating into equality (`service/history/workflow/retry.go:108-111 @ v1.32.0`).
+5. otherwise → a retry after that backoff.
 
-The minted `new_run_id` and backoff flow into the failure-close command (shape (a)).
+The caller mints `new_run_id` for the close command. The backoff goes into the successor's start,
+which commits with the close.
 
 ### Runtime: successor start (Req 2.2)
 
@@ -178,17 +181,21 @@ Idempotency (Req 5.1.3): the successor id is fixed by the predecessor's committe
 Apply v1.31.0 workflow retry-policy defaults at the start leg, start-child and continue-as-new
 command translation, and both schedule firing paths: `InitialInterval` 1s,
 `BackoffCoefficient` 2.0, `MaximumInterval` 100×`InitialInterval`, `MaximumAttempts` 0 (unlimited) unless
-set (`service/history/api/command_attr_validator.go:442,516,566-578` and `common/retrypolicy/retry_policy.go:32-56 @ v1.31.0`). Reuse the workflow translation helper for commands; its domain defaulting
-function is shared with schedule firing in the runtime. Child initiated history and successor started
+set (`service/history/api/command_attr_validator.go:442,516,566-578` and `common/retrypolicy/retry_policy.go:32-56 @ v1.31.0`). Child initiated history and successor started
 history carry the normalized policy. Schedule create/update retains zero fields until firing
 (`service/frontend/workflow_handler.go:3812-3861,4528-4532`;
 `service/worker/scheduler/activities.go:67-74 @ v1.31.0`). Activity defaults are unchanged.
+
+The edge does this for client starts and commands, on the policy as it was sent. The runtime does
+it for a schedule's start, because the edge has no part in that. Both multiply the initial interval
+in signed 64-bit nanoseconds and check what comes out, so a schedule never starts a run that a
+direct start refuses. A property test compares the two for the same policy.
 
 The three client starts (`StartWorkflowExecution`, signal-with-start, the multi-operation start) default
 and then validate the policy with the activity path's two functions, through one thin wrapper that keeps
 an absent policy absent (`service/frontend/workflow_handler.go:6594-6603`;
 `common/retrypolicy/retry_policy.go:32-97 @ v1.31.0`). The start-child and continue-as-new command
-translations keep the defaulting-only helper.
+translations use the same two functions.
 
 ### Edge: CLOSE_EVENT chain-following (Req 3.2)
 

@@ -28,12 +28,38 @@ struct Fixture {
 
 impl Fixture {
     async fn new(policy: Option<RetryPolicy>, heartbeat: bool) -> Self {
-        let mut fixture = Self::scheduled(policy, heartbeat).await;
+        let mut fixture = Box::pin(Self::scheduled(policy, heartbeat)).await;
         fixture.next_attempt().await;
         fixture
     }
 
     async fn scheduled(policy: Option<RetryPolicy>, heartbeat: bool) -> Self {
+        Self::with_window(policy, heartbeat, Some(Duration::seconds(20))).await
+    }
+
+    async fn with_window(
+        policy: Option<RetryPolicy>,
+        heartbeat: bool,
+        window: Option<Duration>,
+    ) -> Self {
+        let mut command = completion_eager_tests::schedule("cancel-retry", false);
+        if let WorkflowCommand::ScheduleActivity {
+            retry_policy,
+            schedule_to_close_timeout,
+            start_to_close_timeout,
+            heartbeat_timeout,
+            ..
+        } = &mut command
+        {
+            *retry_policy = policy;
+            *schedule_to_close_timeout = window;
+            *start_to_close_timeout = Some(Duration::seconds(if heartbeat { 10 } else { 1 }));
+            *heartbeat_timeout = heartbeat.then_some(Duration::seconds(1));
+        }
+        Self::with_activities(vec![command]).await
+    }
+
+    async fn with_activities(commands: Vec<WorkflowCommand>) -> Self {
         let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
         let repo = Arc::new(Repo::with_inner(
             InMemoryStore::default().with_clock(clock.clone()),
@@ -57,24 +83,10 @@ impl Fixture {
             .await
             .unwrap()
             .unwrap();
-        let mut command = completion_eager_tests::schedule("cancel-retry", false);
-        if let WorkflowCommand::ScheduleActivity {
-            retry_policy,
-            schedule_to_close_timeout,
-            start_to_close_timeout,
-            heartbeat_timeout,
-            ..
-        } = &mut command
-        {
-            *retry_policy = policy;
-            *schedule_to_close_timeout = Some(Duration::seconds(20));
-            *start_to_close_timeout = Some(Duration::seconds(if heartbeat { 10 } else { 1 }));
-            *heartbeat_timeout = heartbeat.then_some(Duration::seconds(1));
-        }
         let mut completion = completion_inline_tests::completion(&first, false);
         completion.now = runtime.clock.now();
         completion.request.received_at = completion.now;
-        completion.commands = vec![command];
+        completion.commands = commands;
         runtime.complete_workflow_task(completion).await.unwrap();
         let LoadedRun::Existing(state) = repo.load_run(first.run_key).await.unwrap() else {
             panic!("run");
@@ -95,20 +107,25 @@ impl Fixture {
         }
     }
 
+    fn control_request(&self) -> RequestContext {
+        RequestContext {
+            request_id: RequestId(self.runtime.identities.next_uuid().to_string()),
+            ..RequestContext::unattributed(self.runtime.clock.now())
+        }
+    }
+
     async fn pause(&self) {
         let now = self.runtime.clock.now();
         self.runtime
             .pause_activities(
                 self.token.run_key,
                 PauseActivityRequest {
+                    pause_request_id: String::new(),
                     target: ActivityControlTarget::Id(self.token.activity_id.clone()),
                     identity: "worker".into(),
                     reason: "pause".into(),
                     rule_id: None,
-                    request: RequestContext {
-                        request_id: RequestId("pause".into()),
-                        ..RequestContext::unattributed(now)
-                    },
+                    request: self.control_request(),
                     now,
                 },
             )
@@ -126,10 +143,7 @@ impl Fixture {
                     reset_attempts: false,
                     reset_heartbeat: false,
                     jitter: None,
-                    request: RequestContext {
-                        request_id: RequestId("unpause".into()),
-                        ..RequestContext::unattributed(now)
-                    },
+                    request: self.control_request(),
                     now,
                 },
             )
@@ -178,17 +192,20 @@ impl Fixture {
             .collect()
     }
 
-    async fn assert_parked(&self, stamp: u64, failure: Payload) {
+    async fn assert_parked(&self, before: &tokeira_kernel::ActivityState, failure: Payload) {
         let state = self.state().await;
         let activity = state
             .activities
             .get(&self.token.activity_id)
             .expect("failed attempt must park");
         assert_eq!(activity.attempt, self.token.attempt + 1);
-        assert_eq!(activity.stamp, stamp + 1);
+        assert_eq!(activity.stamp, before.stamp + 1);
         assert!(activity.started_at.is_none());
         assert!(activity.started_event_id.is_none());
-        assert!(activity.current_attempt_scheduled_at.is_none());
+        assert_eq!(
+            activity.current_attempt_scheduled_at,
+            before.current_attempt_scheduled_at
+        );
         assert!(activity.pause_info.is_some());
         assert_eq!(activity.last_failure, Some(failure));
         assert!(self.terminal_events().await.is_empty());
@@ -303,15 +320,15 @@ impl Fixture {
             self.runtime.clock.now(),
         )
         .await;
-        let offer = self
-            .runtime
-            .activity_broker
-            .try_claim_activity_offer(&queue, self.token.run_key, &self.token.activity_id)
-            .await
-            .unwrap();
+        // An edit can leave a fenced offer ahead of the current attempt.
+        // The worker poll discards it and keeps waiting for the replacement.
         self.token = self
             .runtime
-            .start_activity_task_offer(offer, WorkerIdentity("worker".into()))
+            .poll_activity_task(
+                queue,
+                WorkerIdentity("worker".into()),
+                std::time::Duration::from_secs(1),
+            )
             .await
             .unwrap()
             .unwrap()
@@ -552,17 +569,17 @@ async fn retry_race(timeout: Option<bool>) {
 
 #[tokio::test(start_paused = true)]
 async fn cancel_requested_during_worker_retry_commit_ends_once() {
-    retry_race(None).await;
+    Box::pin(retry_race(None)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancel_requested_during_start_to_close_retry_commit_ends_once() {
-    retry_race(Some(false)).await;
+    Box::pin(retry_race(Some(false))).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn cancel_requested_during_heartbeat_retry_commit_ends_once() {
-    retry_race(Some(true)).await;
+    Box::pin(retry_race(Some(true))).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -571,9 +588,9 @@ async fn paused_spent_attempt_parks_then_unpause_delivers_final_attempt() {
     retry.maximum_attempts = 1;
     let mut f = Fixture::new(Some(retry), false).await;
     f.pause().await;
-    let stamp = f.state().await.activities[&f.token.activity_id].stamp;
+    let before = &f.state().await.activities[&f.token.activity_id];
     f.fail(false, "retryable").await;
-    f.assert_parked(stamp, worker_failure()).await;
+    f.assert_parked(before, worker_failure()).await;
     f.unpause().await;
     f.next_attempt().await;
     assert_eq!(f.token.attempt, 2);
@@ -598,10 +615,10 @@ async fn paused_spent_attempt_parks_then_unpause_delivers_final_attempt() {
 async fn paused_expired_worker_failure_parks_then_unpause_times_out() {
     let f = Fixture::new(Some(policy()), false).await;
     f.pause().await;
-    let stamp = f.state().await.activities[&f.token.activity_id].stamp;
+    let before = &f.state().await.activities[&f.token.activity_id];
     tokio::time::advance(std::time::Duration::from_secs(30)).await;
     f.fail(false, "retryable").await;
-    f.assert_parked(stamp, worker_failure()).await;
+    f.assert_parked(before, worker_failure()).await;
     f.unpause().await;
     f.scan().await;
     assert!(matches!(f.terminal_events().await.as_slice(),
@@ -622,9 +639,9 @@ async fn failure_rule_parks_spent_attempt() {
     retry.maximum_attempts = 1;
     let f = Fixture::new(Some(retry), false).await;
     f.rule("Attempts = 1").await;
-    let stamp = f.state().await.activities[&f.token.activity_id].stamp;
+    let before = &f.state().await.activities[&f.token.activity_id];
     f.fail(false, "retryable").await;
-    f.assert_parked(stamp, worker_failure()).await;
+    f.assert_parked(before, worker_failure()).await;
     assert_eq!(
         f.state().await.activities[&f.token.activity_id]
             .pause_info
@@ -644,7 +661,7 @@ fn timeout_failure(heartbeat: bool) -> Payload {
         TimeoutType::StartToClose
     };
     // Paused retries keep NewTimeoutFailure's origin just like scheduled retries
-    // (common/failure/failure.go:36-46 @ v1.31.0).
+    // (common/failure/failure.go:36-46 @ v1.32.0).
     failure_to_payload(&Failure {
         source: "Server".into(),
         message: format!(
@@ -671,10 +688,10 @@ async fn timeout_rule_parks(heartbeat: bool, attempts_spent: bool) {
     }
     let f = Fixture::new(Some(retry), heartbeat).await;
     f.rule("Attempts = 1").await;
-    let stamp = f.state().await.activities[&f.token.activity_id].stamp;
+    let before = &f.state().await.activities[&f.token.activity_id];
     tokio::time::advance(std::time::Duration::from_nanos(1_000_000_001)).await;
     f.scan().await;
-    f.assert_parked(stamp, timeout_failure(heartbeat)).await;
+    f.assert_parked(before, timeout_failure(heartbeat)).await;
     f.scan().await;
     assert!(f.terminal_events().await.is_empty());
     discovery_tests::stop(&f.runtime).await;
@@ -705,7 +722,7 @@ async fn failure_rule_attempt(predicate: &str, matches: bool) {
     let activity = &state.activities[&f.token.activity_id];
     assert_eq!(activity.attempt, 2);
     assert_eq!(activity.pause_info.is_some(), matches);
-    assert_eq!(activity.current_attempt_scheduled_at.is_none(), matches);
+    assert!(activity.current_attempt_scheduled_at.is_some());
     assert!(f.terminal_events().await.is_empty());
     discovery_tests::stop(&f.runtime).await;
 }
@@ -728,7 +745,7 @@ async fn failure_rule_fields(timeout: bool) {
     } else {
         "Attempts = 2 AND BackoffInterval = -1 AND LastFailure contains 'retryable worker failure' AND Status = 'Started'"
     }).await;
-    let stamp = f.state().await.activities[&f.token.activity_id].stamp;
+    let before = &f.state().await.activities[&f.token.activity_id];
     tokio::time::advance(std::time::Duration::from_nanos(1_000_000_001)).await;
     let failure = if timeout {
         f.scan().await;
@@ -752,7 +769,7 @@ async fn failure_rule_fields(timeout: bool) {
             .unwrap();
         failure
     };
-    f.assert_parked(stamp, failure).await;
+    f.assert_parked(before, failure).await;
     discovery_tests::stop(&f.runtime).await;
 }
 
@@ -763,6 +780,43 @@ async fn worker_failure_rule_sees_failed_attempt_fields() {
 #[tokio::test(start_paused = true)]
 async fn timeout_rule_sees_failed_attempt_fields() {
     failure_rule_fields(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn overdue_started_timeout_fires_on_unpause_or_reset() {
+    for reset in [false, true] {
+        let mut retry = policy();
+        retry.maximum_attempts = 1;
+        let f = Fixture::new(Some(retry), false).await;
+        f.pause().await;
+        tokio::time::advance(std::time::Duration::from_secs(3)).await;
+        f.scan().await;
+        assert!(f.terminal_events().await.is_empty());
+        if reset {
+            let now = f.runtime.clock.now();
+            f.runtime
+                .reset_activities(
+                    f.token.run_key,
+                    ResetActivitiesRequest {
+                        target: ActivityControlTarget::All,
+                        keep_paused: false,
+                        reset_heartbeat: false,
+                        restore_original_options: false,
+                        jitter: None,
+                        request: RequestContext::unattributed(now),
+                        now,
+                    },
+                )
+                .await
+                .unwrap();
+        } else {
+            f.unpause().await;
+        }
+        f.scan().await;
+        assert!(matches!(f.terminal_events().await.as_slice(),
+            [HistoryEventKind::ActivityTaskTimedOut { timeout_type, .. }] if timeout_type == "start_to_close"));
+        discovery_tests::stop(&f.runtime).await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -796,7 +850,7 @@ proptest! {
             if cancel { f.cancel().await; }
             if paused {
                 let now = f.runtime.clock.now();
-                f.runtime.pause_activities(f.token.run_key, PauseActivityRequest {
+                f.runtime.pause_activities(f.token.run_key, PauseActivityRequest { pause_request_id: String::new(),
                     target: ActivityControlTarget::Id(f.token.activity_id.clone()), identity: "worker".into(), reason: "pause".into(), rule_id: None, request: RequestContext::unattributed(now), now,
                 }).await.unwrap();
             }
@@ -826,7 +880,7 @@ proptest! {
                 let activity = &state.activities[&f.token.activity_id];
                 assert_eq!(activity.attempt, f.token.attempt + 1);
                 assert_eq!(activity.pause_info.is_some(), paused || rule == 1);
-                assert_eq!(activity.current_attempt_scheduled_at.is_none(), paused || rule == 1);
+                assert!(activity.current_attempt_scheduled_at.is_some());
             }
             discovery_tests::stop(&f.runtime).await;
         });
@@ -854,8 +908,8 @@ async fn retry_after_timeout(
 async fn timeout_preserves_completion(worker_failed_first: bool, heartbeat: bool) {
     // Only worker failure records completion; timeout retry preserves it
     // (service/history/api/respondactivitytaskfailed/api.go:104,
-    // service/history/workflow/mutable_state_impl.go:6336-6341,
-    // service/history/timer_queue_active_task_executor.go:302 @ v1.31.0).
+    // service/history/workflow/mutable_state_impl.go:6860-6865,
+    // service/history/timer_queue_active_task_executor.go:307 @ v1.32.0).
     let (mut f, completed_at) = retry_after_timeout(worker_failed_first, heartbeat).await;
     let expected_attempt = if worker_failed_first { 3 } else { 2 };
     let activity = &f.state().await.activities[&f.token.activity_id];
@@ -911,7 +965,7 @@ async fn heartbeat_timeout_preserves_worker_failure_completion_and_starts_retry(
 async fn timeout_backoff_rule(worker_failed_first: bool, at_start: bool) {
     // BackoffInterval is ScheduledTime minus the last worker failure, or the
     // Unix epoch when absent, truncated to seconds
-    // (service/history/workflow/matcher/activity_evaluator.go:245-253 @ v1.31.0).
+    // (service/history/workflow/matcher/activity_evaluator.go:245-253 @ v1.32.0).
     let (f, completed_at) = retry_after_timeout(worker_failed_first, false).await;
     let activity = &f.state().await.activities[&f.token.activity_id];
     let scheduled = activity.current_attempt_scheduled_at.unwrap();
@@ -981,6 +1035,296 @@ async fn timeout_backoff_rule_uses_worker_failure_at_start() {
     timeout_backoff_rule(true, true).await;
 }
 
+async fn restore_while_last_activity_closes(
+    f: &Fixture,
+) -> Result<(
+    CommitResult,
+    Option<tokeira_kernel::ActivityOriginalOptions>,
+)> {
+    let restore = UpdateActivitiesOptionsRequest {
+        target: ActivityControlTarget::All,
+        task_queue: FieldChange::Unchanged,
+        schedule_to_close_timeout: FieldChange::Unchanged,
+        schedule_to_start_timeout: FieldChange::Unchanged,
+        start_to_close_timeout: FieldChange::Unchanged,
+        heartbeat_timeout: FieldChange::Unchanged,
+        retry_policy: ActivityRetryPolicyPatch::default(),
+        priority: tokeira_kernel::ActivityPriorityPatch::Unchanged,
+        restore_original_options: true,
+        request: f.control_request(),
+        now: f.runtime.clock.now(),
+    };
+    let (loaded, resume) = f.repo.pause(Point::Loaded);
+    let close = async {
+        loaded.await.unwrap();
+        f.runtime
+            .complete_activity_task(
+                f.token.clone(),
+                Payloads::default(),
+                None,
+                f.control_request(),
+            )
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+    };
+    let (result, ()) = tokio::join!(
+        f.runtime.update_activity_options(f.token.run_key, restore),
+        close
+    );
+    result
+}
+
+#[tokio::test(start_paused = true)]
+async fn restore_activity_options_rejects_an_empty_selection_at_commit() {
+    let f = Fixture::new(None, false).await;
+    let error = restore_while_last_activity_closes(&f).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<crate::KernelRejected>(),
+        Some(crate::KernelRejected(
+            tokeira_kernel::Reject::UnknownActivity(_)
+        ))
+    ));
+    discovery_tests::stop(&f.runtime).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn restore_activity_options_returns_the_last_surviving_schedule() {
+    let mut other = completion_eager_tests::schedule("a-survivor", false);
+    if let WorkflowCommand::ScheduleActivity { task_queue, .. } = &mut other {
+        *task_queue = TaskQueueName("other".into());
+    }
+    let mut f = Fixture::with_activities(vec![
+        other,
+        completion_eager_tests::schedule("cancel-retry", false),
+    ])
+    .await;
+    f.next_attempt().await;
+    assert_eq!(f.token.activity_id, "cancel-retry");
+    let (result, restored) = restore_while_last_activity_closes(&f).await.unwrap();
+    let CommitResult::Applied { new_state } = result else {
+        panic!("restore must commit")
+    };
+    assert_eq!(new_state.activities.len(), 1);
+    assert_eq!(
+        restored.unwrap().task_queue,
+        new_state.activities["a-survivor"].task_queue
+    );
+    discovery_tests::stop(&f.runtime).await;
+}
+
+async fn change_window(f: &Fixture, edited: i64, restore: bool) {
+    let now = f.runtime.clock.now();
+    let (_, restored) = f
+        .runtime
+        .update_activity_options(
+            f.token.run_key,
+            UpdateActivitiesOptionsRequest {
+                target: ActivityControlTarget::Id(f.token.activity_id.clone()),
+                task_queue: FieldChange::Unchanged,
+                schedule_to_close_timeout: FieldChange::Set(Some(Duration::seconds(edited))),
+                schedule_to_start_timeout: FieldChange::Unchanged,
+                start_to_close_timeout: FieldChange::Unchanged,
+                heartbeat_timeout: FieldChange::Unchanged,
+                retry_policy: ActivityRetryPolicyPatch {
+                    replacement: FieldChange::Set(Some(policy())),
+                    ..Default::default()
+                },
+                priority: tokeira_kernel::ActivityPriorityPatch::Unchanged,
+                restore_original_options: restore,
+                request: f.control_request(),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.is_some(), restore);
+    if let Some(options) = restored {
+        assert_eq!(options.retry_policy, Some(policy()));
+    }
+}
+
+async fn restore_on_activity_reset(f: &Fixture) {
+    let now = f.runtime.clock.now();
+    f.runtime
+        .reset_activities(
+            f.token.run_key,
+            ResetActivitiesRequest {
+                target: ActivityControlTarget::Id(f.token.activity_id.clone()),
+                reset_heartbeat: false,
+                keep_paused: false,
+                jitter: None,
+                restore_original_options: true,
+                request: f.control_request(),
+                now,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_window_edit_then_restore_keeps_the_first_record() {
+    for reset in [true, false] {
+        let f = Fixture::new(Some(policy()), false).await;
+        let expected =
+            f.state().await.activities[&f.token.activity_id].scheduled_at + Duration::seconds(20);
+        change_window(&f, 45, false).await;
+        change_window(&f, 60, false).await;
+        assert_eq!(
+            f.state().await.activities[&f.token.activity_id].schedule_to_close_timeout,
+            Some(Duration::seconds(60))
+        );
+        if reset {
+            restore_on_activity_reset(&f).await;
+        } else {
+            change_window(&f, 0, true).await;
+        }
+        let state = f.state().await;
+        let activity = &state.activities[&f.token.activity_id];
+        assert_eq!(
+            activity.schedule_to_close_timeout,
+            Some(Duration::seconds(20))
+        );
+        assert_eq!(activity.kept_retry_expiration, Some(Some(expected)));
+        discovery_tests::stop(&f.runtime).await;
+    }
+}
+
+async fn check_retry_window(
+    original: Option<i64>,
+    actions: Vec<u8>,
+) -> proptest::test_runner::TestCaseResult {
+    let mut f = Fixture::with_window(Some(policy()), false, original.map(Duration::seconds)).await;
+    let event = f
+        .repo
+        .read_history_event(f.token.run_key, f.token.schedule_event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let HistoryEventKind::ActivityTaskScheduled {
+        retry_policy,
+        schedule_to_close_timeout,
+        ..
+    } = event.kind
+    else {
+        panic!("schedule")
+    };
+    let expected = schedule_to_close_timeout
+        .filter(|d| retry_policy.is_some() && d.is_positive())
+        .map(|d| event.happened_at + d);
+    for action in actions {
+        match action {
+            0 | 1 => change_window(&f, if action == 0 { 30 } else { 90 }, false).await,
+            2 => restore_on_activity_reset(&f).await,
+            3 => change_window(&f, 0, true).await,
+            4 => {
+                f.pause().await;
+                prop_assert!(
+                    f.state().await.activities[&f.token.activity_id]
+                        .pause_info
+                        .is_some()
+                );
+                prop_assert_eq!(
+                    f.state().await.activities[&f.token.activity_id].retry_expiration(),
+                    expected
+                );
+                f.unpause().await;
+            }
+            _ => {
+                f.next_attempt().await;
+                f.fail(false, "retryable").await;
+            }
+        }
+        prop_assert_eq!(
+            f.state().await.activities[&f.token.activity_id].retry_expiration(),
+            expected
+        );
+    }
+    discovery_tests::stop(&f.runtime).await;
+    Ok(())
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, failure_persistence: None, ..ProptestConfig::default() })]
+    // Feature: v132-lifecycle-fidelity, Property 34
+    // The schedule event fixes expiration across controls and actual worker retries.
+    #[test]
+    fn retry_window_matches_schedule_event(
+        original in prop::option::of(30i64..90),
+        actions in prop::collection::vec(0u8..6, 1..16),
+    ) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .start_paused(true)
+            .build()
+            .unwrap()
+            .block_on(Box::pin(check_retry_window(original, actions)))?;
+    }
+}
+
+async fn retry_after_window_edit(
+    original: Option<i64>,
+    edited: i64,
+    has_policy: bool,
+    failure_at: u64,
+    retry: bool,
+) {
+    let mut f = Fixture::with_window(
+        has_policy.then(policy),
+        false,
+        original.map(Duration::seconds),
+    )
+    .await;
+    f.next_attempt().await;
+    let before = f.state().await.activities[&f.token.activity_id].retry_expiration();
+    change_window(&f, edited, false).await;
+    assert_eq!(
+        f.state().await.activities[&f.token.activity_id].retry_expiration(),
+        before
+    );
+    tokio::time::advance(std::time::Duration::from_secs(failure_at)).await;
+    f.fail(false, "retryable").await;
+    let after = f.state().await;
+    if retry {
+        assert_eq!(after.activities[&f.token.activity_id].attempt, 2);
+        assert!(f.terminal_events().await.is_empty());
+    } else {
+        assert!(matches!(
+            f.terminal_events().await.as_slice(),
+            [HistoryEventKind::ActivityTaskFailed { retry_state, .. }]
+                if *retry_state == if has_policy {
+                    RetryState::Timeout
+                } else {
+                    RetryState::RetryPolicyNotSet
+                }
+        ));
+    }
+    discovery_tests::stop(&f.runtime).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_window_edit_cannot_extend_retries() {
+    retry_after_window_edit(Some(30), 60, true, 40, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_window_edit_cannot_shorten_retries_before_the_timer_fires() {
+    retry_after_window_edit(Some(60), 30, true, 40, true).await;
+    retry_after_window_edit(Some(60), 30, true, 59, true).await;
+    retry_after_window_edit(Some(60), 30, true, 60, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_window_edit_with_an_existing_policy_cannot_add_expiration() {
+    retry_after_window_edit(None, 30, true, 40, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn retry_window_edit_cannot_enable_retries_without_a_policy() {
+    retry_after_window_edit(Some(30), 30, false, 40, false).await;
+}
+
 async fn update_retry_options(f: &Fixture, coefficient: f64) {
     let now = f.runtime.clock.now();
     f.runtime
@@ -1012,8 +1356,8 @@ async fn update_retry_options(f: &Fixture, coefficient: f64) {
 async fn timeout_options_anchor(worker_failed_first: bool) {
     // GetNextScheduledTime anchors retries on LastAttemptCompleteTime.AsTime(),
     // including the Unix epoch when nil. Coefficient 1 isolates that anchor
-    // (service/history/workflow/activity.go:238-248,
-    // service/history/api/updateactivityoptions/api.go:401 @ v1.31.0).
+    // (service/history/workflow/activity.go:229-239,
+    // service/history/api/updateactivityoptions/api.go:314 @ v1.32.0).
     let (f, completed_at) = retry_after_timeout(worker_failed_first, false).await;
     update_retry_options(&f, 1.0).await;
     assert_eq!(
@@ -1037,8 +1381,8 @@ async fn timeout_options_reschedule_from_previous_worker_failure() {
 async fn options_reschedule_backoff_uses_current_attempt_exponent() {
     // An options update at attempt 2 gives 4 * 2^(2 - 1), capped to 5 seconds,
     // even though that attempt's original retry wait used the preceding exponent
-    // (service/history/workflow/activity.go:241-248,
-    // common/backoff/retry.go:183-185 @ v1.31.0).
+    // (service/history/workflow/activity.go:232-239,
+    // common/backoff/retry.go:178-183 @ v1.32.0).
     let f = Fixture::new(Some(policy()), false).await;
     let completed_at = f.runtime.clock.now();
     f.fail(false, "retryable").await;

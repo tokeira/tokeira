@@ -39,7 +39,7 @@ The authoritative specifications are [010-history-as-authority](../../../docs/ar
 #### Acceptance Criteria
 
 1. WHEN a workflow has a configured `workflow_execution_timeout` and the current time exceeds the checked sum of its chain anchor and timeout, THE Workflow_Timeout_Scanner SHALL submit a `Command::WorkflowExecutionTimedOut` with `timeout_type` set to `WorkflowTimeoutType::ExecutionTimeout` to the owning run via the lane.
-2. THE Workflow_Timeout_Scanner SHALL set the `retry_state` field in the `WorkflowExecutionTimedOutRequest` to `RetryState::Timeout` when the workflow has a retry policy configured, or `RetryState::RetryPolicyNotSet` when no retry policy is configured. This feature does not evaluate retry eligibility (max attempts, non-retryable errors); full retry evaluation is a runtime concern handled by the retry/continue-as-new path.
+2. WHEN the execution timeout has passed, THE Workflow_Timeout_Scanner SHALL set the `retry_state` field in the `WorkflowExecutionTimedOutRequest` to `RetryState::Timeout`, whether or not the workflow has a retry policy, and SHALL start no further run (`service/history/timer_queue_active_task_executor.go:834 @ v1.32.0`).
 3. THE Workflow_Timeout_Scanner SHALL set the `now` field in the `WorkflowExecutionTimedOutRequest` to the wall-clock time at which the timeout violation was detected.
 4. THE Workflow_Timeout_Scanner SHALL only check execution timeout for runs that have a non-None `workflow_execution_timeout` in the Workflow_Timeout_Tracking_State.
 
@@ -55,6 +55,7 @@ The authoritative specifications are [010-history-as-authority](../../../docs/ar
 2. THE Workflow_Timeout_Scanner SHALL check workflow run timeouts as part of the same scan cycle used for execution timeouts.
 3. WHEN both execution timeout and run timeout fire for the same run in the same scan cycle, THE Workflow_Timeout_Scanner SHALL submit only one `WorkflowExecutionTimedOut` command. The execution timeout SHALL take precedence over the run timeout.
 4. THE Workflow_Timeout_Scanner SHALL only check run timeout for runs that have a non-None `workflow_run_timeout` in the Workflow_Timeout_Tracking_State.
+5. WHEN the run timeout has passed and the execution deadline has not, THE Workflow_Timeout_Scanner SHALL decide on a retry as for a failed run (`workflow-retry-chain` Requirement 2.1), with a start-to-close timeout as the failure, and SHALL set `retry_state` to that decision's: `InProgress` with a retry, and otherwise why there is none, also when a cron run follows. An execution deadline within the millisecond after the scan counts as passed (`service/history/timer_queue_active_task_executor.go:685-719`, `service/history/shard/task_key_generator.go:76-78 @ v1.32.0`).
 
 ---
 

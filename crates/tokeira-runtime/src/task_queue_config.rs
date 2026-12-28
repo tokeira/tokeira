@@ -174,7 +174,7 @@ pub enum TaskQueueConfigError {
 /// Failure from the live task-queue policy facade.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum TaskQueueConfigStoreError {
-    /// The public patch violates v1.31.0 validation.
+    /// The public patch violates v1.32.0 validation.
     #[error(transparent)]
     Validation(#[from] TaskQueueConfigError),
     /// The durable repository could not complete an operation.
@@ -188,7 +188,7 @@ pub enum TaskQueueConfigStoreError {
     ConflictExhausted,
 }
 
-/// v1.31.0's maximum fairness-weight override count (default 1000).
+/// v1.32.0's maximum fairness-weight override count (default 1000).
 const MAX_FAIRNESS_WEIGHT_OVERRIDES: usize = 1000;
 
 /// Live limit used by the UpdateTaskQueueConfig admission path.
@@ -371,19 +371,18 @@ impl RepositoryBackedTaskQueueConfigStore {
     }
 
     /// Hydrate the complete cache before task polls are admitted.
-    pub async fn hydrate(&self) -> Result<(), TaskQueueConfigStoreError> {
-        self.refresh_once().await
+    ///
+    /// The error is the repository's own: a start decides by it whether to try
+    /// again.
+    pub async fn hydrate(&self) -> anyhow::Result<()> {
+        let records = self.repository.list_all_task_queue_configs().await?;
+        self.replace_cache(records);
+        Ok(())
     }
 
     /// Refresh the cache once from the durable source.
     pub async fn refresh_once(&self) -> Result<(), TaskQueueConfigStoreError> {
-        let records = self
-            .repository
-            .list_all_task_queue_configs()
-            .await
-            .map_err(storage_error)?;
-        self.replace_cache(records);
-        Ok(())
+        self.hydrate().await.map_err(storage_error)
     }
 
     /// Start bounded remote-write refresh until `cancel` is triggered.
@@ -892,7 +891,7 @@ mod tests {
                 1,
             )
             .await
-            .expect_err("v1.31.0 counts raw unset entries before deduplication");
+            .expect_err("v1.32.0 counts raw unset entries before deduplication");
 
         assert_eq!(
             error,

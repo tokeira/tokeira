@@ -305,7 +305,7 @@ proptest! {
             let held = broker.try_claim_activity_offer(&selected, flight.run_key, "activity").await.unwrap();
             let old_reservation = broker.reserve_offers(&old, &selected, slots).await;
             let other_reservation = broker.reserve_offers(&unrelated_home, &other, slots).await;
-            let old_token = broker.inner.lock().await.ready[&selected].front().unwrap().token;
+            let old_token = broker.inner.lock().await.ready.get(&selected).unwrap().front().unwrap().token;
             let mut replacement = old.clone();
             replacement.generation += 1;
             replacement.cancel = Default::default();
@@ -315,7 +315,7 @@ proptest! {
             let operation = async {
                 match boundary {
                     0 => broker.admit_activity_offer(crate::ActivityQueueOffer { task: admission.clone(), execution_home: ShardId(0), dispatch_at: OffsetDateTime::UNIX_EPOCH, expires_at: OffsetDateTime::UNIX_EPOCH + time::Duration::seconds(5) }, Some(&old), OfferSource::Pushed, OffsetDateTime::UNIX_EPOCH, None).await == crate::ActivityOfferOutcome::Admitted,
-                    1 => matches!(broker.try_take(&selected).await.unwrap(), ActivityTakeOutcome::Ready(_)),
+                    1 => matches!(broker.try_take(&selected, Instant::now()).await.unwrap(), ActivityTakeOutcome::Ready(_)),
                     2 => broker.try_claim_activity_offer(&selected, ready.run_key, "activity").await.is_some(),
                     _ => broker.reserve_offers(&old, &selected, 1).await.remaining() == 1,
                 }
@@ -420,7 +420,17 @@ async fn activity_unmanaged_has_no_retention_or_hint() {
             .unwrap();
     }
     tokio::time::advance(Duration::from_secs(6)).await;
-    assert_eq!(broker.inner.lock().await.ready[&selected].len(), 8200);
+    assert_eq!(
+        broker
+            .inner
+            .lock()
+            .await
+            .ready
+            .get(&selected)
+            .unwrap()
+            .len(),
+        8200
+    );
     assert!(broker.inner.lock().await.acquisitions.is_empty());
     for id in 0..8200 {
         let task = task(&selected, id);

@@ -190,6 +190,7 @@ impl Run {
             .logical_seq;
         let request_id = self.next_request("poll").request_id.0;
         self.apply(Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+            worker_version: None,
             advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq,
             worker_identity: WorkerIdentity("worker".into()),
@@ -198,6 +199,7 @@ impl Run {
             deployment_transition: None,
             deployment_transition_revision_number: None,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             polled_task_queue: TaskQueueName("queue".into()),
             now: now(),
@@ -235,6 +237,7 @@ impl Run {
                 deployment_version: version,
                 sticky: None,
                 commands,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
@@ -268,6 +271,7 @@ impl Run {
         let pending = self.state.pending_workflow_task.clone().unwrap();
         let request = self.next_request("fail");
         self.apply(Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: pending.logical_seq,
             started_event_id: pending.started_event_id.unwrap(),
             failure_cause: WorkflowTaskFailedCause::UnhandledCommand,
@@ -528,6 +532,7 @@ fn a_closing_completion_lists_its_version_and_a_successor_starts_with_none() {
             VersioningBehavior::AutoUpgrade,
             2048,
             vec![WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("wf".into()),
                 task_queue: TaskQueueName("queue".into()),
@@ -593,6 +598,7 @@ fn a_dropped_speculative_completion_leaves_the_list() {
         attempt: 1,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
     });
     run.state.next_workflow_task_seq = logical_seq.next();
@@ -636,7 +642,7 @@ fn an_override_and_a_transition_leave_the_list() {
     run.completion(Some(version("v0")), VersioningBehavior::AutoUpgrade, 2048);
     run.apply(Command::StartDeploymentTransition(
         StartDeploymentTransitionRequest {
-            target: version("v8"),
+            target: tokeira_kernel::VersionTarget::Deployment(version("v8")),
             revision_number: 1,
             now: now(),
         },
@@ -647,7 +653,7 @@ fn an_override_and_a_transition_leave_the_list() {
             .versioning_info
             .as_ref()
             .and_then(|info| info.version_transition.clone()),
-        Some(version("v8"))
+        Some(tokeira_kernel::VersionTarget::Deployment(version("v8")))
     );
     assert_eq!(run.list(), Some(&vec!["d:v0".to_owned()]));
 }

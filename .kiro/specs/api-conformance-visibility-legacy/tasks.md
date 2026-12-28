@@ -2,14 +2,14 @@
 
 ## Overview
 
-Implement legacy visibility RPCs by translating filters to the existing visibility API, including archived and scan compatibility wrappers.
+Implement legacy visibility RPCs by translating filters to the existing visibility API, including the scan compatibility wrapper, and refuse the archived listing.
 
 ## Tasks
 
 - [ ] 1. Add legacy visibility DTOs and translators
   - [ ] 1.1 Add request DTOs in `crates/tokeira-edge/src/translate/mod.rs`
-    - Cover open, closed, archived, scan, and search attributes.
-    - _Requirements: 1.1-1.5, 2.1-2.3, 3.1_
+    - Cover open, closed, scan, and search attributes.
+    - _Requirements: 1.1-1.5, 2.2, 2.3, 3.1_
   - [ ] 1.2 Add free translation functions in `crates/tokeira-edge/src/grpc/translate.rs`
     - Validate filter variants and map invalid combinations to `INVALID_ARGUMENT`.
     - _Requirements: 1.3, 1.4, 2.3_
@@ -23,7 +23,7 @@ Implement legacy visibility RPCs by translating filters to the existing visibili
 - [ ] 3. Wire gRPC handlers
   - [ ] 3.1 Implement open/closed/scan handlers
     - _Requirements: 1.1-1.5, 2.2, 2.3_
-  - [ ] 3.2 Implement archived handler as a modern visibility query wrapper
+  - [x] 3.2 Refuse the archived listing in its handler, without a read of the store
     - _Requirements: 2.1_
   - [ ] 3.3 Implement `GetSearchAttributes`
     - _Requirements: 3.1, 3.2, 3.3_
@@ -33,7 +33,7 @@ Implement legacy visibility RPCs by translating filters to the existing visibili
     - _Requirements: 1.1, 1.2_
   - [ ] 4.2 Property test: Filter Equivalence
     - _Requirements: 1.3, 2.3_
-  - [ ] 4.3 Property test: Archived Wrapper Equivalence
+  - [x] 4.3 Test: Archived Listing Refusal
     - _Requirements: 2.1_
 
 - [ ] 5. Checkpoint

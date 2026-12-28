@@ -1,0 +1,5 @@
+kind: fixed
+body: A start leaves one line in the log if the database or another node doesn't answer, or the server is at fault. A refused start leaves none, also for want of a database connection.
+time: 2026-12-25T18:03:00+00:00
+custom:
+    Slice: e4b26d08-5f71-4c9a-a7e3-19c0f8d3b645

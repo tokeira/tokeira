@@ -1,0 +1,5 @@
+kind: fixed
+body: Startup stops before claiming shards if another process holds the metrics address.
+time: 2026-12-26T15:54:27+00:00
+custom:
+    Slice: 7fbd0084-a9ac-4895-8f1e-d2e41c6a726a

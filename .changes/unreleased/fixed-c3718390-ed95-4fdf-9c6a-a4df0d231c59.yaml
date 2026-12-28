@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow task upserts, child starts, continue-as-new and scheduled starts reject search attribute values that do not match their registered types.
+time: 2026-12-18T16:02:19+00:00
+custom:
+    Slice: c3718390-ed95-4fdf-9c6a-a4df0d231c59

@@ -1,7 +1,7 @@
 //! The activity state proto, status enum, and lifecycle mapping.
 //!
 //! Ground truth: `chasm/lib/activity/proto/v1/activity_state.proto` (states) and
-//! `chasm/lib/activity/activity.go:90` (lifecycle mapping) `@ v1.31.0`.
+//! `chasm/lib/activity/activity.go:166-178` (lifecycle mapping) `@ v1.32.0`.
 //! Callback fields follow `chasm/lib/callback @ v1.32.0`; lifecycle retention
 //! until their settlement is Tokeira-owned so rebuild scans can finish delivery.
 //!
@@ -11,13 +11,14 @@
 //! is ours; only the *behaviour* (states, lifecycle mapping, stamp semantics)
 //! tracks the targeted release.
 
-use std::collections::BTreeMap;
+use std::{borrow::Cow, collections::BTreeMap};
 
+use prost::Message as _;
 use serde::{Deserialize, Serialize};
 use tokeira_chasm::LifecycleState;
-use tokeira_proto::enums::CallbackState;
+use tokeira_proto::{enums::CallbackState, failure::Failure};
 
-/// The eight activity execution states (`activity_state.proto @ v1.31.0`), plus the
+/// The eight activity execution states (`activity_state.proto @ v1.32.0`), plus the
 /// `Unspecified` zero value a freshly constructed state carries before its first
 /// `Scheduled` transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ::prost::Enumeration)]
@@ -60,7 +61,7 @@ impl ActivityStatus {
 }
 
 /// Map an activity status to the component [`LifecycleState`]
-/// (`activity.go:90 @ v1.31.0`): `COMPLETED → Completed`;
+/// (`activity.go:166-178 @ v1.32.0`): `COMPLETED → Completed`;
 /// `FAILED | CANCELED | TERMINATED | TIMED_OUT → Failed`; everything else
 /// (`UNSPECIFIED`, `SCHEDULED`, `STARTED`, `CANCEL_REQUESTED`) `→ Running`
 /// (Requirement 11.3).
@@ -87,6 +88,30 @@ pub fn lifecycle_of(state: &ActivityState) -> LifecycleState {
         .iter()
         .any(|callback| !callback.is_settled())
     {
+        LifecycleState::Running
+    } else {
+        lifecycle_for(state.status())
+    }
+}
+
+/// What a start with the same activity ID takes this activity for: what its status says,
+/// however many callbacks it still has to send
+/// (`chasm/lib/activity/activity.go:166-178 @ v1.32.0`).
+///
+/// An activity that a component of this server started counts as running until the
+/// component knows the outcome. Until then every scan of the outboxes starts it again,
+/// and only the current run's request ID tells that it was started already. With another
+/// run in its place, the component would get a second one or be told that it has none.
+/// v1.32.0 makes no such difference: it decides on the status alone.
+pub fn lifecycle_for_start(state: &ActivityState) -> LifecycleState {
+    let component_waits = state.callbacks.iter().any(|callback| {
+        !callback.is_settled()
+            && matches!(
+                callback.target,
+                Some(activity_callback::Target::Internal(_))
+            )
+    });
+    if component_waits {
         LifecycleState::Running
     } else {
         lifecycle_for(state.status())
@@ -247,12 +272,12 @@ pub struct ActivityState {
     /// Identity of the worker that polled/started the current attempt (empty until a
     /// worker picks the activity up). Surfaced as
     /// `DescribeActivityExecution.info.last_worker_identity`
-    /// (`activity-executions-first-class` Req 3; `standalone_activity_test.go:4831`).
+    /// (`activity-executions-first-class` Req 3; `activity_standalone_test.go:9746`).
     #[prost(string, tag = "18")]
     pub last_worker_identity: String,
     /// Encoded `temporal.api.common.v1.Header` from the Start request, stored opaque
     /// and surfaced verbatim on `DescribeActivityExecution.info.header` (Req 5;
-    /// `standalone_activity_test.go:3122` asserts `ProtoEqual`). Empty when unset.
+    /// `activity_standalone_test.go:4100` asserts `ProtoEqual`). Empty when unset.
     #[prost(bytes = "vec", tag = "19")]
     pub header: Vec<u8>,
     /// Encoded `temporal.api.common.v1.RetryPolicy` from the Start request. Stored in
@@ -272,38 +297,37 @@ pub struct ActivityState {
     /// `info.user_metadata`. Empty when unset.
     #[prost(bytes = "vec", tag = "23")]
     pub user_metadata: Vec<u8>,
-    /// Encoded `temporal.api.failure.v1.Failure` recorded on a worker
-    /// `RespondActivityTaskFailed` — the full structured failure (e.g. carrying
-    /// `ApplicationFailureInfo`), stored so `DescribeActivityExecution.outcome`
-    /// round-trips it exactly rather than only the `failure` message (Req 5;
-    /// `standalone_activity_test.go:3047` asserts `ProtoEqual` on the failure).
-    /// Empty for non-failure terminals (Terminated/Canceled build their failure from
-    /// the reason at the edge).
+    /// The failure that closed the activity: set for every activity that closed
+    /// as failed or timed out, because 0.9.1 reads nothing else. If the last
+    /// attempt's failure closed it, that failure is here and tag 45 is unset.
+    /// Older records also used this field for the last failed attempt, so keep
+    /// it readable until the next failed attempt.
     #[prost(bytes = "vec", tag = "24")]
     pub failure_payload: Vec<u8>,
     /// Encoded `temporal.api.common.v1.Payloads` carrying the worker's last
     /// heartbeat details. Set when a worker supplies `LastHeartbeatDetails` on
-    /// `RespondActivityTaskFailed` (`statemachine.go:220 @ v1.31.0` records it onto
+    /// `RespondActivityTaskFailed` (`activity.go:629-632 @ v1.32.0` records it onto
     /// `LastHeartbeat.Details`), echoed verbatim on
     /// `DescribeActivityExecution.info.heartbeat_details`
-    /// (`activity.go:215,674 @ v1.31.0`; `standalone_activity_test.go:4908`). Empty
+    /// (`activity.go:338,1879-1880 @ v1.32.0`; `activity_standalone_test.go:9825`). Empty
     /// when no heartbeat details were captured.
     #[prost(bytes = "vec", tag = "25")]
     pub last_heartbeat_details: Vec<u8>,
-    /// The `request_id` of the cancel request that drove the activity into
-    /// `CANCEL_REQUESTED` (`ActivityCancelState.request_id`, `activity.go:290 @
-    /// v1.31.0`). A second `RequestCancelActivityExecution` with a different
-    /// request_id is `FailedPrecondition`; the same id is an idempotent no-op
-    /// (`activity.go:402-409`). Empty until a cancel is requested.
+    /// The `request_id` of the cancel request that the activity recorded
+    /// (`ActivityCancelState.request_id`). It is kept when the activity closes, so
+    /// the same request still succeeds then, where any other is
+    /// `FailedPrecondition` (`chasm/lib/activity/activity.go:947-967 @ v1.32.0`).
+    /// Empty until a cancel is requested, and after one that release 0.9.1 took
+    /// without an id.
     #[prost(string, tag = "26")]
     pub cancel_request_id: String,
     /// The cancel request's reason, echoed on `info.canceled_reason`
-    /// (`ActivityCancelState.reason`; `standalone_activity_test.go:1313`). Empty
+    /// (`ActivityCancelState.reason`; `activity_standalone_test.go:2038`). Empty
     /// until a cancel is requested.
     #[prost(string, tag = "27")]
     pub cancel_reason: String,
     /// The `request_id` of the terminate request (`ActivityTerminateState.request_id`,
-    /// `activity.go:363 @ v1.31.0`). A second `TerminateActivityExecution` with a
+    /// `activity.go:701 @ v1.32.0`). A second `TerminateActivityExecution` with a
     /// different request_id is `FailedPrecondition`; the same id is an idempotent
     /// no-op. Empty until a terminate is requested.
     #[prost(string, tag = "28")]
@@ -312,19 +336,19 @@ pub struct ActivityState {
     /// Folded out of the opaque `retry_policy` blob into a scalar so the pure retry
     /// decision can compute backoff without decoding the proto — the pure crate
     /// stays proto-free (the edge parses the policy and applies Temporal's defaults
-    /// before Start, `retrypolicy.EnsureDefaults @ v1.31.0`). `0` is only seen on
+    /// before Start, `retrypolicy.EnsureDefaults @ v1.32.0`). `0` is only seen on
     /// states predating a retry policy (none in the build phase); the edge always
     /// writes the defaulted `1s`.
     #[prost(int64, tag = "29")]
     pub retry_initial_interval_nanos: i64,
     /// Retry-policy backoff coefficient (`RetryPolicy.backoff_coefficient`). Stored
     /// as the proto's `double` so `exponential_retry_interval` reproduces
-    /// `backoff.ExponentialBackoffAlgorithm @ v1.31.0` exactly. The edge writes the
+    /// `backoff.ExponentialBackoffAlgorithm @ v1.32.0` exactly. The edge writes the
     /// defaulted `2.0` when unset.
     #[prost(double, tag = "30")]
     pub retry_backoff_coefficient: f64,
     /// Retry-policy maximum interval cap in nanoseconds (`RetryPolicy.maximum_interval`).
-    /// `0` means "no cap" — matching `CalculateExponentialRetryInterval @ v1.31.0`,
+    /// `0` means "no cap" — matching `CalculateExponentialRetryInterval @ v1.32.0`,
     /// which only caps when the maximum is non-zero. The edge writes the defaulted
     /// `100 × initial_interval` when unset.
     #[prost(int64, tag = "31")]
@@ -332,28 +356,24 @@ pub struct ActivityState {
     /// The time of the most recent worker heartbeat, Unix nanoseconds (`0` = none
     /// this attempt). The heartbeat-timeout deadline is
     /// `max(last_heartbeat, started) + heartbeat`, mirroring `lastHbTime :=
-    /// MaxTime(lastHb.RecordedTime, attemptStartTime)` in the v1.31.0
-    /// heartbeat-timeout `Validate` (`activity_tasks.go @ v1.31.0`); a fresh
+    /// MaxTime(lastHb.RecordedTime, attemptStartTime)` in the v1.32.0
+    /// heartbeat-timeout `Validate` (`activity_tasks.go @ v1.32.0`); a fresh
     /// heartbeat pushes the deadline out.
     #[prost(int64, tag = "32")]
     pub last_heartbeat_time_nanos: i64,
-    /// The current attempt's scheduled-to-start anchor, Unix nanoseconds. On the
-    /// first `Scheduled` this equals [`scheduled_time_nanos`](Self::scheduled_time_nanos);
-    /// on a retry it is the retry's start time (`completeTime + retryInterval`,
-    /// `attemptScheduleTimeForRetry @ v1.31.0`), which is when the delayed dispatch
-    /// fires and from which the schedule-to-start timer is re-anchored
-    /// (`statemachine.go:109,119 @ v1.31.0`). It is distinct from
-    /// `scheduled_time_nanos` because the schedule-to-close budget stays pinned to
-    /// the original schedule time across retries while schedule-to-start tracks each
-    /// attempt.
+    /// Dispatch time of this attempt. The first includes any start delay, while
+    /// retries use the previous completion plus backoff (chasm/lib/activity/activity.go:362-380 @ v1.32.0).
     #[prost(int64, tag = "33")]
     pub attempt_scheduled_time_nanos: i64,
     /// Identity of the client that requested cancellation. The canceled outcome
     /// reports this requester (not the worker acknowledging cancellation), matching
-    /// `CanceledFailureInfo.identity` (`statemachine.go @ v1.31.0`).
+    /// `CanceledFailureInfo.identity` (`statemachine.go @ v1.32.0`).
     #[prost(string, tag = "34")]
     pub cancel_identity: String,
-    /// Encoded `Payloads` supplied when the worker acknowledged cancellation.
+    /// Encoded `Payloads` of the canceled outcome: what the worker sent with its
+    /// acknowledgement, or the cancel request's reason where the request itself
+    /// closed the activity (`chasm/lib/activity/activity.go:979-997 @ v1.32.0`).
+    /// Release 0.9.1 left them empty in the second case.
     #[prost(bytes = "vec", tag = "35")]
     pub canceled_details: Vec<u8>,
     /// Identity of the client that terminated the activity, surfaced through the
@@ -374,6 +394,89 @@ pub struct ActivityState {
     /// `Callbacks chasm.Map` is flattened into this root per decision D4.
     #[prost(message, repeated, tag = "40")]
     pub callbacks: Vec<ActivityCallback>,
+    /// Only the first dispatch is deferred. Absence preserves an immediate start.
+    #[prost(int64, optional, tag = "41")]
+    pub start_delay_nanos: Option<i64>,
+    /// Client name on the most recent worker pickup, absent for a headerless poll.
+    #[prost(string, optional, tag = "42")]
+    pub sdk_name: Option<String>,
+    /// Client version from the same poll as the worker identity.
+    #[prost(string, optional, tag = "43")]
+    pub sdk_version: Option<String>,
+    /// Wire RetryState at failure. Older executions have no recorded decision.
+    #[prost(int32, optional, tag = "44")]
+    pub retry_state: Option<i32>,
+    /// Encoded failure of the most recent failed attempt, unless it closed the
+    /// activity: then it is in tag 24 and this is unset. An explicitly empty
+    /// value says that no attempt had failed before a schedule timeout.
+    #[prost(bytes = "vec", optional, tag = "45")]
+    pub attempt_failure_payload: Option<Vec<u8>>,
+    /// Includes empty heartbeats and failure checkpoints across attempts.
+    #[prost(int64, tag = "46")]
+    pub total_heartbeat_count: i64,
+    /// One entry per contributing start, retaining duplicates within each request.
+    #[prost(message, repeated, tag = "47")]
+    pub request_links: Vec<RequestLinks>,
+}
+
+/// The request id is the idempotency key, even when two requests have identical links.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct RequestLinks {
+    /// Start that contributed these links.
+    #[prost(string, tag = "1")]
+    pub request_id: String,
+    /// Encoded Link messages in request order.
+    #[prost(bytes = "vec", repeated, tag = "2")]
+    pub links: Vec<Vec<u8>>,
+}
+
+impl ActivityState {
+    /// A failure that closed the activity is in tag 24. Older records have
+    /// structured bytes only there, so an in-flight retry retained just the
+    /// message, which must survive the first timeout that overwrites it. A
+    /// present but empty tag 45 rules out either fallback.
+    pub(crate) fn attempt_failure(&self) -> Cow<'_, [u8]> {
+        if let Some(bytes) = &self.attempt_failure_payload {
+            return Cow::Borrowed(bytes);
+        }
+        if self.failure_payload.is_empty()
+            && !self.status().is_terminal()
+            && !self.failure.is_empty()
+        {
+            return Cow::Owned(
+                Failure {
+                    message: self.failure.clone(),
+                    ..Default::default()
+                }
+                .encode_to_vec(),
+            );
+        }
+        Cow::Borrowed(&self.failure_payload)
+    }
+
+    /// An explicit schedule timeout takes precedence over the failed attempt.
+    /// Cancellation and termination have their own outcomes and cannot inherit
+    /// an earlier retry's failure (chasm/lib/activity/activity.go:2011-2022 @ v1.32.0).
+    pub fn outcome_failure(&self) -> &[u8] {
+        if !matches!(
+            self.status(),
+            ActivityStatus::Failed | ActivityStatus::TimedOut
+        ) {
+            return &[];
+        }
+        if self.failure_payload.is_empty() {
+            self.attempt_failure_payload.as_deref().unwrap_or_default()
+        } else {
+            &self.failure_payload
+        }
+    }
+
+    /// Anchor shared by visibility and the entire schedule-to-close budget.
+    /// Retries move only the per-attempt schedule (chasm/lib/activity/activity.go:1494-1505,1669-1675 @ v1.32.0).
+    pub fn first_dispatch_nanos(&self) -> i64 {
+        self.scheduled_time_nanos
+            .saturating_add(self.start_delay_nanos.unwrap_or_default())
+    }
 }
 
 // `status()` and `set_status()` accessors for the `status` enumeration field are
@@ -382,8 +485,30 @@ pub struct ActivityState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use prost::Message as _;
     use tokeira_chasm::DeploymentVersionTarget;
+
+    #[test]
+    fn frozen_activity_extensions_preserve_legacy_fields_in_both_directions() {
+        #[derive(Clone, PartialEq, ::prost::Message)]
+        struct Legacy {
+            #[prost(int32, tag = "1")]
+            status: i32,
+            #[prost(bytes = "vec", optional, tag = "45")]
+            attempt_failure_payload: Option<Vec<u8>>,
+        }
+        let old = b"\x08\x02\xea\x02\x01f";
+        let new = b"\x08\x02\xea\x02\x01f\xf0\x02\x03\xfa\x02\x09\x0a\x01r\x12\x01l\x12\x01l";
+        let mut state = ActivityState::decode(old.as_slice()).unwrap();
+        assert_eq!(state.encode_to_vec(), old);
+        state.total_heartbeat_count = 3;
+        state.request_links.push(RequestLinks {
+            request_id: "r".into(),
+            links: vec![vec![b'l'], vec![b'l']],
+        });
+        assert_eq!(state.encode_to_vec(), new);
+        assert_eq!(ActivityState::decode(new.as_slice()).unwrap(), state);
+        assert_eq!(Legacy::decode(new.as_slice()).unwrap().encode_to_vec(), old);
+    }
 
     #[test]
     fn legacy_state_bytes_leave_extension_fields_absent() {
@@ -392,7 +517,25 @@ mod tests {
         assert_eq!(state.status(), ActivityStatus::Started);
         assert!(state.version_target.is_none());
         assert!(state.callbacks.is_empty());
+        assert_eq!(state.start_delay_nanos, None);
+        assert_eq!(state.sdk_name, None);
+        assert_eq!(state.sdk_version, None);
+        assert_eq!(state.retry_state, None);
+        assert_eq!(state.attempt_failure_payload, None);
+        assert_eq!(state.total_heartbeat_count, 0);
+        assert!(state.request_links.is_empty());
+        assert_eq!(state.first_dispatch_nanos(), state.scheduled_time_nanos);
         assert_eq!(state.encode_to_vec(), bytes);
+    }
+
+    #[test]
+    fn legacy_tag_24_supplies_both_failures_without_rewriting_the_record() {
+        let bytes = b"\x08\x05\xc2\x01\x08\x0a\x06legacy";
+        let state = ActivityState::decode(bytes.as_slice()).unwrap();
+        assert_eq!(state.attempt_failure_payload, None);
+        assert_eq!(state.attempt_failure().as_ref(), b"\x0a\x06legacy");
+        assert_eq!(state.outcome_failure(), state.attempt_failure().as_ref());
+        assert_eq!(state.encode_to_vec(), bytes.as_slice());
     }
 
     #[test]

@@ -66,7 +66,7 @@ impl ClaimMapper for MultiSourceClaimMapper {
     }
 }
 
-/// Temporal role bitmask (`common/authorization/roles.go @ v1.31.0`).
+/// Temporal role bitmask (`common/authorization/roles.go @ v1.32.0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Role(pub i16);
@@ -90,7 +90,7 @@ impl Role {
         self.0 & !Self::ALL == 0
     }
 
-    /// Apply Temporal v1.31.0's numeric role comparison.
+    /// Apply Temporal v1.32.0's numeric role comparison.
     ///
     /// This intentionally preserves the upstream quirk that `WORKER` alone
     /// satisfies none of Reader, Writer, or Admin.
@@ -116,7 +116,7 @@ impl BitOrAssign for Role {
 /// Authenticated identity and its cluster/namespace roles.
 ///
 /// The unused Go `Extensions` bucket is omitted because Tokeira has no consumer
-/// for it (`common/authorization/roles.go @ v1.31.0`).
+/// for it (`common/authorization/roles.go @ v1.32.0`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Claims {
     /// Identity-provider subject.
@@ -148,7 +148,7 @@ impl AuthPrincipal {
 }
 
 /// Authentication failure retained for logging while the edge exposes only the
-/// generic v1.31.0 permission-denied response.
+/// generic v1.32.0 permission-denied response.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct AuthError {
@@ -244,6 +244,14 @@ impl AuthzError {
 
 /// Decide whether authenticated claims may invoke a target method.
 pub trait Authorizer: Send + Sync {
+    /// Return true only if an ordinary Worker's API and namespace determine
+    /// access to every resource. By default the edge submits the normalized
+    /// queue or other target too, using the same authenticated claims.
+    /// Scoped Workers always require the resource check.
+    fn worker_preflight_is_final(&self) -> bool {
+        false
+    }
+
     /// Return an intentional decision or an authorizer implementation failure.
     fn authorize(
         &self,
@@ -252,18 +260,24 @@ pub trait Authorizer: Send + Sync {
     ) -> Result<AuthzDecision, AuthzError>;
 }
 
-/// Temporal v1.31.0's built-in role authorizer.
+/// Temporal v1.32.0's built-in role authorizer.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DefaultAuthorizer;
 
 impl Authorizer for DefaultAuthorizer {
+    fn worker_preflight_is_final(&self) -> bool {
+        // The built-in role check uses only method metadata and namespace
+        // (common/authorization/default_authorizer.go:45-64 @ v1.32.0).
+        true
+    }
+
     fn authorize(
         &self,
         claims: Option<&Claims>,
         target: &CallTarget<'_>,
     ) -> Result<AuthzDecision, AuthzError> {
         // Upstream permits these two exact APIs before checking claims
-        // (`common/authorization/default_authorizer.go:37-43 @ v1.31.0`).
+        // (`common/authorization/default_authorizer.go:37-43 @ v1.32.0`).
         if matches!(
             target.api_name,
             "/grpc.health.v1.Health/Check"

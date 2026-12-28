@@ -1,7 +1,7 @@
 //! `external-command-namespace-default` through the runtime on the in-memory store.
 //!
 //! A signal or cancel command whose namespace is empty targets the workflow's own
-//! namespace, as v1.31.0's workflow task completion handler defaults it, and the
+//! namespace, as v1.32.0's workflow task completion handler defaults it, and the
 //! event that resolves the request records that namespace's name and id.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
@@ -188,6 +188,7 @@ async fn complete(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -198,6 +199,7 @@ async fn complete(
 /// the nil id.
 fn signal(target: &WorkflowId, signal_name: &str) -> WorkflowCommand {
     WorkflowCommand::SignalExternalWorkflowExecution {
+        child_workflow_only: false,
         target_namespace_id: NamespaceId(Uuid::nil()),
         target_namespace: None,
         target_workflow_id: target.clone(),
@@ -212,6 +214,8 @@ fn signal(target: &WorkflowId, signal_name: &str) -> WorkflowCommand {
 /// A cancel command that names no namespace.
 fn cancel(target: &WorkflowId) -> WorkflowCommand {
     WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        reason: String::new(),
+        child_workflow_only: false,
         target_namespace_id: NamespaceId(Uuid::nil()),
         target_namespace: None,
         target_workflow_id: target.clone(),
@@ -428,7 +432,7 @@ proptest! {
                 history.iter().any(signaled(&sender)) && history.iter().any(signaled(&receiver))
             })
             .await?;
-            // A workflow can't signal itself (`transfer_queue_active_task_executor.go:683-697 @ v1.31.0`).
+            // A workflow can't signal itself (`transfer_queue_active_task_executor.go:715-734 @ v1.32.0`).
             anyhow::ensure!(history.iter().any(|event| matches!(
                 &event.kind,
                 HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 {

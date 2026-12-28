@@ -39,13 +39,13 @@ const TABLES: &[(&str, &str)] = &[
 ];
 
 #[derive(Clone)]
-struct Fixture {
-    pool: PgPool,
-    store: Arc<DsqlStore>,
+pub(super) struct Fixture {
+    pub(super) pool: PgPool,
+    pub(super) store: Arc<DsqlStore>,
 }
 
 impl Fixture {
-    async fn connect() -> Result<Self> {
+    pub(super) async fn connect() -> Result<Self> {
         let url = contract::required_url(std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL").ok())?;
         let pool = PgPoolOptions::new()
             .min_connections(2)
@@ -67,18 +67,33 @@ impl Fixture {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
-        crate::prepare_execution_placement(store.run_repository()).await?;
+        store.migration_runner().apply(&pool, SHARD_COUNT).await?;
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         Ok(Self {
             pool,
             store: Arc::new(store),
         })
     }
 
-    async fn stop(&self) -> Result<()> {
+    pub(super) async fn stop(&self) -> Result<()> {
         let result = self.store.connection_director().shutdown().await;
         self.pool.close().await;
         result
+    }
+
+    pub(super) async fn delete_runs(&self, keys: &[Uuid]) -> Result<()> {
+        for &(table, column) in TABLES {
+            let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new("DELETE FROM ");
+            query
+                .push(table)
+                .push(" WHERE ")
+                .push(column)
+                .push(" = ANY(")
+                .push_bind(keys)
+                .push(")");
+            query.build().execute(&self.pool).await?;
+        }
+        Ok(())
     }
 }
 
@@ -146,19 +161,7 @@ impl ContractBackend for Fixture {
 
     async fn cleanup(&self, scope: &FixtureScope) -> Result<()> {
         let keys: Vec<_> = scope.states.iter().map(|state| state.run_key.0).collect();
-        for &(table, column) in TABLES {
-            {
-                let mut query = sqlx::QueryBuilder::<sqlx::Postgres>::new("DELETE FROM ");
-                query
-                    .push(table)
-                    .push(" WHERE ")
-                    .push(column)
-                    .push(" = ANY(")
-                    .push_bind(&keys)
-                    .push(")");
-                query.build().execute(&self.pool).await?;
-            }
-        }
+        self.delete_runs(&keys).await?;
         anyhow::ensure!(
             self.rows(scope).await?.values().all(Vec::is_empty),
             "owned DSQL rows survived cleanup"
@@ -176,7 +179,7 @@ impl ContractBackend for Fixture {
 
     async fn expire_lease(&self, home: ShardId) -> Result<()> {
         sqlx::query(
-            "UPDATE shard_lease SET lease_expiry = now() - interval '1 second' WHERE shard_id = $1",
+            "UPDATE shard_lease SET held_until = now() - interval '1 second' WHERE shard_id = $1",
         )
         .bind(DsqlRunRepository::shard_id_to_uuid(home))
         .execute(&self.pool)
@@ -258,6 +261,12 @@ shared_property!(
     7,
     contract::commits::strategy,
     contract::commits::fence
+);
+shared_property!(
+    storage_contract_live_starts_after_a_current_run,
+    37,
+    contract::commits::starts_strategy,
+    contract::commits::starts
 );
 
 shared_property!(

@@ -255,11 +255,14 @@ embedding crates; the engine release that carries it is a minor version bump.
   `CheckSpeculativeWorkflowTaskTimeoutTask`). No durable timer rows.
   **Owner amendment (F2, review 2026-07-06) — re-arm-on-load:** a pending speculative WFT lives in
   mutable state with no persisted events, so on a bundle/shard reload the state survives but the
-  in-memory timer does not. When a load/sweep observes a pending speculative task, the runtime
-  RE-DERIVES the appropriate timer from the persisted attempt/timestamps — schedule-to-start if
-  scheduled-not-started, start-to-close if started — with the same stale-guard invalidation.
-  Without this an update caller is stranded (no dispatch, no timeout, no completion); "history is
-  authority, queues are disposable" holds only if timers re-derive from authoritative state.
+  in-memory timer does not. A started task's start-to-close timer is RE-DERIVED from the persisted
+  timestamps by the sweep, which has the deadline scanner watch it. An unstarted task gets its
+  schedule-to-start timer back with its update. The update's request went with the last owner's
+  memory, and its caller was told to ask again (`runtime-sweeper-recovery` Requirement 15.6). The
+  commit that admits the update again keeps the stored task and arms the timer for the stored
+  deadline, with no new window. Any other command drops the task first, since nothing is left for it
+  to deliver, and a timeout of it would write nothing. So no caller is stranded: an update that
+  somebody waits for was admitted by a commit of the present owner.
 - **Rollback bookkeeping (Invariant I.1):** on kernel drop, clear the broker in-flight entry,
   disarm the timers, and leave sticky state consistent — the seam that already handles WFT
   completion cleanup grows a rollback arm. A dropped task must not leave the run undispatchable.
@@ -269,7 +272,8 @@ embedding crates; the engine release that carries it is a minor version bump.
   update admitted (redelivery via the registry's non-accepted set).
 - **RejectUnprocessed (Req 9):** after a successful non-heartbeat completion, resolve every
   update the task delivered but the worker ignored with `unprocessedUpdateFailure`; remove from
-  the sendable set.
+  the sendable set. An update that an admitted event delivers has no request in the registry, so the
+  task's start makes an entry for it, already sent.
 - **Metrics (Req 10):** commit/rollback counters (namespace label) at the completion seam; timer
   operation tag on the start-to-close firing.
 

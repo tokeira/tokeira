@@ -5,6 +5,7 @@
 //! router remain in `tokeirad`; workflow semantics remain in the existing edge
 //! services and authoritative runtime.
 
+mod go_json;
 mod json;
 mod policy;
 mod response;
@@ -18,6 +19,7 @@ use base64::{
 };
 
 pub use json::{JsonRepresentation, decode_json_message, encode_json_message};
+pub(crate) use json::{decode_nexus_json, decode_nexus_plain};
 pub use policy::{HttpApiMetadata, HttpApiPolicy};
 pub use response::{HttpApiRenderedResponse, render_error, render_success};
 pub use route::{HttpApiBinding, HttpApiCatalog, HttpApiMatch, HttpVerb, PathCapture};
@@ -27,10 +29,10 @@ pub use transcode::{HttpApiDispatch, HttpApiTranscoder};
 /// Decode one gRPC binary (`-bin`) metadata value: padded when its length is a multiple of
 /// four, unpadded otherwise.
 ///
-/// This is gRPC's own rule, and both halves of Temporal v1.31.0's HTTP API apply it:
+/// This is gRPC's own rule, and both halves of Temporal v1.32.0's HTTP API apply it:
 /// gRPC-Gateway to a `-bin` request header, and grpc-go to the `grpc-status-details-bin`
-/// trailer it reads back (`decodeBinHeader`, `runtime/context.go` @ grpc-gateway v2.27.1 and
-/// `internal/transport/http_util.go` @ grpc-go v1.79.3, the versions v1.31.0's `go.mod` pins).
+/// trailer it reads back (`decodeBinHeader`, `runtime/context.go` @ grpc-gateway v2.29.0 and
+/// `internal/transport/http_util.go` @ grpc-go v1.83.2, the versions v1.32.0's `go.mod` pins).
 /// Tonic writes binary metadata unpadded, so a padded-only decoder refuses every value whose
 /// decoded length is not a multiple of three. A value whose padding is partial, such as
 /// `YQ=`, is refused, as it is by gRPC.
@@ -45,12 +47,12 @@ pub fn decode_binary_metadata(value: &[u8]) -> Result<Vec<u8>, base64::DecodeErr
 /// Maximum body bytes read by a binding that declares an HTTP body.
 ///
 /// Temporal applies `rpc.MaxHTTPAPIRequestBytes` through `http.MaxBytesReader`
-/// (`service/frontend/http_api_server.go @ v1.31.0`). Generated no-body
+/// (`service/frontend/http_api_server.go @ v1.32.0`). Generated no-body
 /// handlers do not read merely to trigger this limit.
 pub const MAX_HTTP_API_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
 /// Failure while constructing or translating the public HTTP API.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum HttpApiError {
     /// The vendored descriptor set or an annotation is internally inconsistent.
     #[error("HTTP API descriptor error: {0}")]
@@ -59,12 +61,20 @@ pub enum HttpApiError {
     #[error("invalid HTTP API request: {0}")]
     InvalidRequest(String),
     /// A caller's `Grpc-Timeout` header is not a count and unit; carries the raw value.
-    /// The message is gRPC-Gateway's (`annotateContext`, `runtime/context.go` @ v2.27.1).
+    /// The message is gRPC-Gateway's (`annotateContext`, `runtime/context.go` @ v2.29.0).
     #[error("invalid grpc-timeout: {0}")]
     InvalidGrpcTimeout(String),
     /// The existing Tonic service returned an invalid unary gRPC envelope.
     #[error("invalid inner gRPC response: {0}")]
     InvalidGrpcResponse(String),
+    /// A payload in a successful response has data its shorthand can't be written
+    /// from, such as `json/plain` data that isn't JSON; carries v1.32.0's whole
+    /// message for it.
+    #[error("{0}")]
+    PayloadShorthand(String),
+    /// Writing the next JSON token or its indentation would exceed this byte limit.
+    #[error("HTTP JSON response exceeds the limit of {0} bytes")]
+    ResponseTooLarge(usize),
 }
 
 #[cfg(test)]

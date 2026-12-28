@@ -9,6 +9,7 @@ use super::{
 };
 use crate::{
     ProjectionImageKey,
+    api::current_run_refuses,
     dsql::{
         projection_image_parts,
         value_parts::{self, Split},
@@ -42,7 +43,7 @@ impl DsqlRunRepository {
             tokeira.dsql_class = "commit",
             tokeira.shard_id = shard_id.0,
         );
-        measure_commit(&self.signals, async move {
+        let result = measure_commit(&self.signals, async move {
             record_dsql_commit_operation!(self, "commit_transition", Some(shard_id), {
                 // Validate i64 conversions before acquiring a connection or starting a
                 // transaction. This prevents mid-transaction failures from overflow on
@@ -123,13 +124,8 @@ impl DsqlRunRepository {
                     // Commit the locked source/target/fence reads to validate
                     // the observation. Rewriting a no-op would collide with the
                     // projection image already stored at this sequence.
-                    return match tx.commit().await {
-                        Ok(()) => Ok(CommitResult::Applied { new_state: state }),
-                        Err(error) if Self::is_serialization_failure(&error) => Ok(CommitResult::Conflict {
-                            reason: "DSQL serialization conflict validating outbound observation".into(),
-                        }),
-                        Err(error) => Err(error.into()),
-                    };
+                    tx.commit().await?;
+                    return Ok(CommitResult::Applied { new_state: state });
                 }
 
                 for op in &transition.request_dedupe_ops {
@@ -151,11 +147,11 @@ impl DsqlRunRepository {
                         "dedupe_check",
                         started.elapsed(),
                     );
-                    // Request-id dedupe is scoped to the RUN, mirroring v1.31.0
+                    // Request-id dedupe is scoped to the RUN, mirroring v1.32.0
                     // where request ids live in the run's mutable state: a
                     // request id reused against a NEW run (e.g. signal-with-start
                     // after the prior run closed) is fresh, not a duplicate
-                    // (mutable_state_impl.go:2361-2398 @ v1.31.0). Dedupe is
+                    // (mutable_state_impl.go:2511-2568 @ v1.32.0). Dedupe is
                     // checked before any state mutation so idempotent retries
                     // short-circuit without turning into conflicts.
                     if row.is_some_and(|(run_id,)| run_id == state.run_id.0) {
@@ -179,31 +175,41 @@ impl DsqlRunRepository {
                         "current_execution_check",
                         started.elapsed(),
                     );
-                    // Both Reject and AllowAfterClose reject when an open execution
-                    // exists for a different run. When is_open is false under
-                    // AllowAfterClose, the code intentionally falls through — the
-                    // write set will replace the closed row via upsert_current_execution_start.
+                    // A start that passes writes this row too
+                    // (`upsert_current_execution_start`), as do a racing start
+                    // and the close of its run. A write after this read
+                    // therefore fails the commit with a serialization conflict,
+                    // and the retry reads the row again. The comparison is
+                    // settled by the commit and costs no statement of its own.
                     if let Some((existing_run_key, is_open)) = row
-                        && is_open
-                        && existing_run_key != run_key.0
+                        && current_run_refuses(
+                            transition.current_run_seen,
+                            run_key,
+                            RunKey(existing_run_key),
+                            is_open,
+                        )
                         && matches!(
                             self.conflict_policy,
                             CurrentExecutionConflictPolicy::Reject
                                 | CurrentExecutionConflictPolicy::AllowAfterClose
                         )
                     {
+                        // A closed run with a reserved successor is no longer
+                        // the answer: the successor is current as soon as it is
+                        // published. Only this lost race reads the reservation
+                        // here; a start that passes reads it when it writes.
+                        if !is_open {
+                            super::successor::guard_pointer(&mut tx, &state).await?;
+                        }
                         tx.rollback().await?;
                         // Report the current-execution collision so the runtime
-                        // applies the request's WorkflowIdConflictPolicy (Fail /
-                        // UseExisting / TerminateExisting); distinct from a transient
-                        // `Conflict` so the lane does not OCC-retry it. The incumbent
-                        // is open here (is_open), so its status is Running; DSQL does
-                        // not eagerly load the incumbent's request-id map (the
-                        // already-started error's request-id detail is best-effort and
-                        // can be loaded by a follow-up if needed).
+                        // applies the request's ID and policies to that run;
+                        // distinct from a transient `Conflict` so the lane does not
+                        // OCC-retry it. DSQL does not load the incumbent's
+                        // request-id map: a caller that needs it reads the run.
                         return Ok(CommitResult::CurrentExecutionConflict {
                             existing_run_key: RunKey(existing_run_key),
-                            existing_status: ExecutionStatus::Running,
+                            existing_open: is_open,
                             request_ids: Vec::new(),
                         });
                     }
@@ -232,30 +238,22 @@ impl DsqlRunRepository {
                             .bind(incarnation.requested_event).bind(i64::from(incarnation.attempt)).execute(&mut *tx).await?;
                     }
                 }
-                match tx.commit().await {
-                    Ok(()) => {
-                        metrics::record_dsql_commit_retries(0);
-                        Ok(CommitResult::Applied { new_state: state })
-                    }
-                    // Aurora DSQL can reject a transaction at commit because another
-                    // transaction won serialization. The runtime already knows how to
-                    // reload and retry `Conflict`, so normalize SQLSTATE 40001 here.
-                    Err(err) if Self::is_serialization_failure(&err) => {
-                        Ok(CommitResult::Conflict {
-                            reason: "DSQL serialization conflict".to_owned(),
-                        })
-                    }
-                    Err(err) => {
+                tx.commit().await.inspect_err(|error| {
+                    // A lost serialization race is contention, not a failed commit.
+                    if !Self::is_serialization_failure(error) {
                         tokeira_observability::mark_error_biased_sample(
                             tokeira_observability::ErrorBiasedSamplingReason::StorageCommitError,
                         );
-                        Err(err.into())
                     }
-                }
+                })?;
+                metrics::record_dsql_commit_retries(0);
+                Ok(CommitResult::Applied { new_state: state })
             })
         })
         .instrument(span)
-        .await
+        .await;
+        // The runtime already knows how to reload and retry `Conflict`.
+        conflict_of(result, |reason| CommitResult::Conflict { reason })
     }
 
     pub(super) async fn do_commit_transition_for_bundle(

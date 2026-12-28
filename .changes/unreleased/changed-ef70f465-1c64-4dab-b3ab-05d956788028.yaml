@@ -1,0 +1,5 @@
+kind: changed
+body: During an upgrade from 0.9.x, a system Nexus call that an older node refuses is retried with backoff until it times out or the target workflow's shard has moved.
+time: 2026-12-14T19:38:00+00:00
+custom:
+    Slice: ef70f465-1c64-4dab-b3ab-05d956788028

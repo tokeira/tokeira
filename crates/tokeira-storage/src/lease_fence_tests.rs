@@ -12,6 +12,7 @@ use tokeira_types::{ExecutionStatus, RunKey, ShardEpoch, ShardId, WorkflowId};
 use crate::{
     CommitResult, DeleteRunRequest, ExecutionHomeFence, LeaseFenceLost, LeaseOutcome,
     LeaseRepository, RunBulkWrite, RunRepository, WriteFence,
+    lease::RELEASED_OWNER,
     memory::projection_accumulator_tests::{applied, following, fresh_transition},
 };
 
@@ -29,6 +30,9 @@ pub(crate) trait LeaseBackend: Sync {
     fn home(&self) -> ShardId;
     /// The home's lease: its owner, if any, and its epoch.
     async fn lease(&self) -> Result<Option<(Option<String>, ShardEpoch)>>;
+    /// Install an unmarked first epoch. A lapsed holder can still commit
+    /// until a change of epoch invalidates its fence.
+    async fn seed_previous(&self, owner: &str, lapsed: bool) -> Result<()>;
     /// Make the home's lease expire now, as if its owner had stopped renewing.
     async fn expire_lease(&self) -> Result<()>;
     /// Remove the home's lease, so the next acquisition inserts it.
@@ -73,6 +77,77 @@ pub(crate) fn start_at_home(backend: &impl LeaseBackend) -> Transition {
         })
         .expect("some workflow id lands on the home");
     transition
+}
+
+// Feature: online-upgrades, Property 2: No commit from an old node lands on a moved run
+/// Only writes before the move can land under the first epoch.
+pub(crate) async fn commits_across_move(
+    backend: &impl LeaseBackend,
+    before: usize,
+    after: usize,
+    release: bool,
+) {
+    let home = backend.home();
+    backend.clear_lease().await.unwrap();
+    backend.seed_previous(OWNERS[0], !release).await.unwrap();
+    let epoch = ShardEpoch(1);
+    let old = fence(home, OWNERS[0], epoch);
+    let start = start_at_home(backend);
+    let key = start.next_state.run_key;
+    let repo = backend.repo();
+    let mut state = applied(
+        repo.commit_transition_for_bundle(key, home, start, old.clone())
+            .await
+            .unwrap(),
+    );
+    for _ in 0..before {
+        state = applied(
+            repo.commit_transition_for_bundle(key, home, following(&state), old.clone())
+                .await
+                .unwrap(),
+        );
+    }
+    if release {
+        assert_eq!(
+            backend
+                .leases()
+                .relinquish_bundle(home, OWNERS[0].into(), epoch)
+                .await
+                .unwrap(),
+            LeaseOutcome::Acquired {
+                epoch: ShardEpoch(2)
+            }
+        );
+    }
+    let next = acquire(backend, OWNERS[1]).await;
+    assert_eq!(next, ShardEpoch(if release { 3 } else { 2 }));
+    let moved = observe(backend, key).await;
+    for _ in 0..after {
+        let err = repo
+            .commit_transition_for_bundle(key, home, following(&state), old.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.downcast_ref::<LeaseFenceLost>(),
+            Some(&LeaseFenceLost {
+                home,
+                epoch,
+                found: Some((OWNERS[1].into(), next)),
+            })
+        );
+    }
+    assert_eq!(observe(backend, key).await, moved);
+    applied(
+        repo.commit_transition_for_bundle(
+            key,
+            home,
+            following(&state),
+            fence(home, OWNERS[1], next),
+        )
+        .await
+        .unwrap(),
+    );
+    backend.clear_lease().await.unwrap();
 }
 
 // Property 5: only a change of ownership writes the epoch.
@@ -162,7 +237,11 @@ impl LeaseModel {
     fn expected(&self) -> Option<(Option<String>, ShardEpoch)> {
         self.row.map(|(owner, epoch)| {
             (
-                owner.map(|owner| OWNERS[owner].to_owned()),
+                Some(
+                    owner
+                        .map_or(RELEASED_OWNER, |owner| OWNERS[owner])
+                        .to_owned(),
+                ),
                 ShardEpoch(epoch),
             )
         })
@@ -254,7 +333,7 @@ pub(crate) enum FencedWrite {
 }
 
 /// Lose `OWNERS[0]`'s lease at `epoch` as `loss` says, and return what the
-/// lease then holds: its owner (empty once released) and epoch, if any.
+/// lease then holds, including the reserved owner after a release.
 pub(crate) async fn lose(
     backend: &impl LeaseBackend,
     loss: Loss,
@@ -282,7 +361,7 @@ pub(crate) async fn lose(
             let LeaseOutcome::Acquired { epoch } = outcome else {
                 panic!("the release answered {outcome:?}");
             };
-            Some((String::new(), epoch))
+            Some((RELEASED_OWNER.to_owned(), epoch))
         }
     }
 }

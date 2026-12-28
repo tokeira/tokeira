@@ -449,11 +449,11 @@ impl StartLimit {
     /// fifth overloaded tick in a row until the limit is open and a minute of
     /// ticks in a row was healthy.
     ///
-    /// For the engine's own background work, which should then slow down. Work
-    /// such as a batch of terminations can overload an engine on which no
-    /// client starts runs, and no limit is set there. One atomic load. Work
-    /// that is handed no limit at all, in mode `off`, takes the engine as not
-    /// overloaded.
+    /// For the engine's own background work, which should then slow down: batch
+    /// operations ask before every attempt. A batch of terminations can overload
+    /// an engine on which no client starts runs, and no limit is set there. One
+    /// atomic load. Work that is handed no limit at all, in mode `off`, takes
+    /// the engine as not overloaded.
     pub fn is_overloaded(&self) -> bool {
         self.overloaded.load(Ordering::Acquire)
     }
@@ -496,6 +496,12 @@ impl StartLimit {
             refilled_at: Duration::MAX,
         };
         self.publish(&state.rule);
+    }
+
+    /// Open the limit and end the overload, for tests of what follows its state.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn open_for_test(&self) {
+        self.fail_open();
     }
 
     /// The starts admitted and the starts refused (or, in shadow mode, that

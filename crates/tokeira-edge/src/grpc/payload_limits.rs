@@ -1,18 +1,16 @@
-//! Temporal v1.31.0's limits on what a request may carry, checked when the
+//! Payload limits on what a request may carry, checked when the
 //! request arrives (`payload-admission-limits`).
 //!
 //! A client call over a limit fails with `InvalidArgument`; a worker response
 //! over a limit is recorded as a non-retryable server failure instead. Sizes
-//! are protobuf-encoded sizes, `prost::Message::encoded_len`, which is what Go's
-//! `Size()` returns (`common/util.go:578-608 @ v1.31.0`).
+//! include empty map keys and values at every nesting level, as Go's Size does.
 //!
-//! The limits are v1.31.0's values and Tokeira offers no setting to change
+//! The limits are v1.32.0's values and Tokeira offers no setting to change
 //! them. Only the Temporal functional harness's build can override the
 //! accessors below, so that its tests that shrink a limit can run
 //! (`conformance-config-override`).
 
-use prost::Message as _;
-// v1.31.0's values, defined once in the kernel crate, which the runtime also
+// v1.32.0's values, defined once in the kernel crate, which the runtime also
 // hands to the kernel for a workflow task's commands.
 use tokeira_kernel::limits::{
     BLOB_SIZE_LIMIT_ERROR, BLOB_SIZE_LIMIT_WARN, MEMO_SIZE_LIMIT_ERROR, MEMO_SIZE_LIMIT_WARN,
@@ -21,21 +19,23 @@ use tokeira_kernel::limits::{
 };
 use tokeira_proto::{
     conversions::ProtoConversionError,
-    // v1.31.0's replacement for an oversized failure, shared with the runtime.
     failure_limits,
-    public::temporal::api::{common::v1 as proto_common, failure::v1 as failure_proto},
+    payload_size::{GoSize, go_payload_map_size},
+    public::temporal::api::{
+        common::v1 as proto_common, failure::v1 as failure_proto, sdk::v1::UserMetadata,
+    },
 };
 use tracing::warn;
 
-/// `common.ErrBlobSizeExceedsLimit` (`common/util.go:118 @ v1.31.0`).
+/// `common.ErrBlobSizeExceedsLimit` (`common/util.go:120 @ v1.32.0`).
 pub(crate) const BLOB_SIZE_EXCEEDS_LIMIT: &str = "Blob data size exceeds limit.";
-/// `common.ErrMemoSizeExceedsLimit` (`common/util.go:120 @ v1.31.0`).
+/// `common.ErrMemoSizeExceedsLimit` (`common/util.go:122 @ v1.32.0`).
 pub(crate) const MEMO_SIZE_EXCEEDS_LIMIT: &str = "Memo size exceeds limit.";
-/// `common.FailureReasonCompleteResultExceedsLimit` (`common/util.go:97 @ v1.31.0`).
+/// `common.FailureReasonCompleteResultExceedsLimit` (`common/util.go:99 @ v1.32.0`).
 pub(crate) const COMPLETE_RESULT_EXCEEDS_LIMIT: &str = "Complete result exceeds size limit.";
-/// `common.FailureReasonCancelDetailsExceedsLimit` (`common/util.go:101 @ v1.31.0`).
+/// `common.FailureReasonCancelDetailsExceedsLimit` (`common/util.go:103 @ v1.32.0`).
 pub(crate) const CANCEL_DETAILS_EXCEED_LIMIT: &str = "Cancel details exceed size limit.";
-/// `common.FailureReasonHeartbeatExceedsLimit` (`common/util.go:103 @ v1.31.0`).
+/// `common.FailureReasonHeartbeatExceedsLimit` (`common/util.go:105 @ v1.32.0`).
 pub(crate) const HEARTBEAT_DETAILS_EXCEED_LIMIT: &str = "Heartbeat details exceed size limit.";
 
 #[cfg(feature = "conformance")]
@@ -96,9 +96,8 @@ limit_accessor!(
     "frontend.searchAttributesTotalSizeLimit"
 );
 
-/// Whether `size` exceeds a limit: only when it is greater
-/// (`common.CheckEventBlobSizeLimit`, `common/util.go:578-608 @ v1.31.0`).
-/// Above the warn limit it logs, as v1.31.0 does.
+/// Equality at the error limit still admits the request, even when its size
+/// warrants a warning (`common/util.go:614-633 @ v1.32.0`).
 fn exceeds(size: usize, warn_limit: usize, error_limit: usize, operation: &str) -> bool {
     if size > warn_limit {
         warn!(
@@ -125,7 +124,7 @@ pub(crate) fn blob_exceeds_limit(size: usize, operation: &str) -> bool {
 /// the blob size limit. The standalone validator compares the error limit on
 /// its own, where `CheckEventBlobSizeLimit` errors only above the warn limit
 /// too; the two agree unless the error limit is set below the warn limit
-/// (`chasm/lib/activity/validator.go:222-247 @ v1.31.0`).
+/// (`chasm/lib/activity/validator.go:270-295 @ v1.32.0`).
 pub(crate) fn standalone_blob_exceeds_limit(size: usize, operation: &str) -> bool {
     let warn_limit = blob_size_limit_warn();
     if size > warn_limit {
@@ -135,6 +134,25 @@ pub(crate) fn standalone_blob_exceeds_limit(size: usize, operation: &str) -> boo
         );
     }
     size > blob_size_limit_error()
+}
+
+/// The limits on a standalone activity's user metadata, for a client's start and
+/// a component's. Each applies to the encoded Payload, including its metadata,
+/// and independently of the input's limit (`chasm/lib/activity/validator.go:416-432`,
+/// `common/dynamicconfig/constants.go:3550-3559 @ v1.32.0`).
+pub(crate) fn check_activity_user_metadata(metadata: &UserMetadata) -> Result<(), String> {
+    for (field, payload, limit) in [
+        ("summary", metadata.summary.as_ref(), 400),
+        ("details", metadata.details.as_ref(), 20_000),
+    ] {
+        let size = encoded_size(payload);
+        if size > limit {
+            return Err(format!(
+                "user_metadata.{field} exceeds size limit. Length={size} Limit={limit}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Whether a memo of `size` bytes exceeds the memo size limit.
@@ -148,7 +166,7 @@ pub(crate) fn memo_exceeds_limit(size: usize, operation: &str) -> bool {
 }
 
 /// Logs a workflow task command's payload above the blob warn limit, as
-/// v1.31.0 does; the kernel decides whether it is over the limit
+/// v1.32.0 does; the kernel decides whether it is over the limit
 /// (`workflow-task-command-limits` criterion 2.13).
 pub(crate) fn note_blob_size(size: usize, operation: &str) {
     let _ = blob_exceeds_limit(size, operation);
@@ -161,12 +179,12 @@ pub(crate) fn note_memo_size(size: usize, operation: &str) {
 
 /// The encoded size of an optional message; an absent field has size 0, as
 /// Go's `Size()` on a nil message does.
-pub(crate) fn encoded_size<M: prost::Message>(message: Option<&M>) -> usize {
-    message.map_or(0, prost::Message::encoded_len)
+pub(crate) fn encoded_size<M: GoSize>(message: Option<&M>) -> usize {
+    message.map_or(0, GoSize::go_size)
 }
 
 /// The key count limit (`validator.Validate`,
-/// `common/searchattribute/validator.go:60-75 @ v1.31.0`).
+/// `common/searchattribute/validator.go:79-94 @ v1.32.0`).
 pub(crate) fn check_search_attribute_count(
     search_attributes: Option<&proto_common::SearchAttributes>,
 ) -> Result<(), String> {
@@ -181,8 +199,8 @@ pub(crate) fn check_search_attribute_count(
 }
 
 /// Each value's data length, then the map's encoded size
-/// (`validator.ValidateSize`, `common/searchattribute/validator.go:145-175 @
-/// v1.31.0`). The map iterates in key order, so the error names the same
+/// (`validator.ValidateSize`, `common/searchattribute/validator.go:203-232 @
+/// v1.32.0`). The map iterates in key order, so the error names the same
 /// attribute on every call.
 pub(crate) fn check_search_attribute_sizes(
     search_attributes: Option<&proto_common::SearchAttributes>,
@@ -199,7 +217,7 @@ pub(crate) fn check_search_attribute_sizes(
             ));
         }
     }
-    let total = attributes.encoded_len();
+    let total = go_payload_map_size(&attributes.indexed_fields);
     let total_limit = search_attributes_total_size_limit();
     if total > total_limit {
         return Err(format!(
@@ -209,9 +227,8 @@ pub(crate) fn check_search_attribute_sizes(
     Ok(())
 }
 
-/// A start's input and memo against history's limits, which v1.31.0 checks
-/// after the frontend's request checks
-/// (`service/history/api/create_workflow_util.go:230-256 @ v1.31.0`). The
+/// History checks the whole input and memo independently after frontend
+/// validation (`service/history/api/create_workflow_util.go:232-260,310-319 @ v1.32.0`). The
 /// search attributes' count and sizes are judged with their keys and types,
 /// against the namespace's registry (`crate::search_attribute_admission`).
 pub(crate) fn check_start_input_and_memo(
@@ -241,7 +258,7 @@ pub(crate) fn check_blob(size: usize, operation: &str) -> Result<(), ProtoConver
 /// RespondActivityTaskFailed's limits, by task token or by id: oversized last
 /// heartbeat details are dropped, then an oversized failure is replaced. The
 /// server failures for both are returned, for the response to list
-/// (`service/frontend/workflow_handler.go:1804-1838, 1927-1962 @ v1.31.0`).
+/// (`service/frontend/workflow_handler.go:1859-1900,1985-2026 @ v1.32.0`).
 pub(crate) fn limit_activity_failure(
     last_heartbeat_details: &mut Option<proto_common::Payloads>,
     failure: &mut Option<failure_proto::Failure>,
@@ -267,20 +284,19 @@ pub(crate) fn oversized_replacement(
     operation: &str,
 ) -> Option<failure_proto::Failure> {
     failure
-        .filter(|failure| blob_exceeds_limit(failure.encoded_len(), operation))
+        .filter(|failure| blob_exceeds_limit(failure.go_size(), operation))
         .map(oversized_failure)
 }
 
 /// A non-retryable server failure (`failure.NewServerFailure`,
-/// `common/failure/failure.go:14-23 @ v1.31.0`).
+/// `common/failure/failure.go:14-23 @ v1.32.0`).
 pub(crate) fn server_failure(message: &str) -> failure_proto::Failure {
     failure_limits::server_failure(message, true)
 }
 
-/// What v1.31.0 records in place of a failure over the blob size limit: a
-/// non-retryable server failure whose cause is the original cut down to fit
-/// the warn limit (`service/frontend/workflow_handler.go:1231-1245, 1824-1838
-/// @ v1.31.0`).
+/// The error limit triggers replacement, but the cause gets the entire
+/// warning limit. The server failure itself is extra
+/// (`service/frontend/workflow_handler.go:1285-1302,1884-1900,2010-2026 @ v1.32.0`).
 pub(crate) fn oversized_failure(original: &failure_proto::Failure) -> failure_proto::Failure {
     failure_limits::oversized_failure(original, blob_size_limit_warn(), true)
 }
@@ -288,12 +304,14 @@ pub(crate) fn oversized_failure(original: &failure_proto::Failure) -> failure_pr
 #[cfg(test)]
 mod tests {
     use proptest::prelude::*;
+    use prost::Message as _;
     use std::collections::BTreeMap;
 
     use super::*;
     use crate::grpc::translate;
     use tokeira_proto::{
         failure_limits::{FAILURE_EXCEEDS_LIMIT, truncate_failure},
+        public::temporal::api::{failure::v1::failure::FailureInfo as Info, update::v1 as update},
         workflowservice,
     };
 
@@ -347,6 +365,156 @@ mod tests {
         })
     }
 
+    fn empty_metadata(len: usize) -> proto_common::Payload {
+        proto_common::Payload {
+            metadata: BTreeMap::from([("codec".to_string(), Vec::new())]),
+            data: vec![0; len],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn empty_map_fields_count_at_the_blob_and_memo_limits() {
+        for delta in [-1, 0, 1] {
+            for limit in [
+                400usize,
+                20_000,
+                blob_size_limit_warn(),
+                blob_size_limit_error(),
+            ] {
+                let size = limit.checked_add_signed(delta).unwrap();
+                let single = of_size(size - 2, empty_metadata);
+                assert_eq!(encoded_size(Some(&single)), size);
+                let input = of_size(size - 2, |n| proto_common::Payloads {
+                    payloads: vec![empty_metadata(n)],
+                });
+                assert_eq!(encoded_size(Some(&input)), size);
+                assert_eq!(
+                    check_start_input_and_memo(Some(&input), None, "start").is_err(),
+                    size > blob_size_limit_error()
+                );
+                let failure = of_size(size - 2, |n| failure_proto::Failure {
+                    cause: Some(Box::new(failure_proto::Failure {
+                        encoded_attributes: Some(empty_metadata(n)),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                });
+                assert_eq!(encoded_size(Some(&failure)), size);
+                assert_eq!(
+                    oversized_replacement(Some(&failure), "failed").is_some(),
+                    size > blob_size_limit_error()
+                );
+            }
+            for limit in [memo_size_limit_warn(), memo_size_limit_error()] {
+                let size = limit.checked_add_signed(delta).unwrap();
+                let memo = of_size(size - 4, |n| proto_common::Memo {
+                    fields: BTreeMap::from([
+                        (String::new(), proto_common::Payload::default()),
+                        ("m".into(), payload(n)),
+                    ]),
+                });
+                assert_eq!(encoded_size(Some(&memo)), size);
+                assert_eq!(
+                    check_start_input_and_memo(None, Some(&memo), "start").is_err(),
+                    size > memo_size_limit_error()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn command_and_update_limits_count_empty_map_fields() {
+        for delta in [-1, 0, 1] {
+            let total = search_attributes_total_size_limit()
+                .checked_add_signed(delta)
+                .unwrap();
+            let attributes = of_size(total - 2, |n| proto_common::SearchAttributes {
+                indexed_fields: [("name".into(), empty_metadata(n))].into(),
+            });
+            let sizes = translate::command_payload_sizes(&sent_command(
+                command::command::Attributes::StartChildWorkflowExecutionCommandAttributes(
+                    command::StartChildWorkflowExecutionCommandAttributes {
+                        search_attributes: Some(attributes),
+                        ..Default::default()
+                    },
+                ),
+            ));
+            assert_eq!(sizes.search_attributes.unwrap().total, total);
+
+            let size = tokeira_kernel::limits::MAX_IN_FLIGHT_UPDATE_PAYLOADS
+                .checked_add_signed(delta)
+                .unwrap();
+            let mut request = update::Request {
+                input: Some(update::Input {
+                    header: Some(proto_common::Header {
+                        fields: [("h".into(), proto_common::Payload::default())].into(),
+                    }),
+                    args: Some(proto_common::Payloads {
+                        payloads: vec![empty_metadata(10)],
+                    }),
+                    name: "change".into(),
+                }),
+                meta: Some(update::Meta::default()),
+                request_id: "x".repeat(size),
+                completion_callbacks: vec![proto_common::Callback {
+                    variant: Some(proto_common::callback::Variant::Nexus(
+                        proto_common::callback::Nexus {
+                            header: [("key".into(), String::new())].into(),
+                            ..Default::default()
+                        },
+                    )),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            let overhead = request.encoded_len() - size + 6;
+            request.request_id.truncate(size - overhead);
+            let admitted = translate::update_request_to_edge(
+                workflowservice::UpdateWorkflowExecutionRequest {
+                    workflow_execution: Some(proto_common::WorkflowExecution {
+                        workflow_id: "wf".into(),
+                        ..Default::default()
+                    }),
+                    request: Some(request),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(admitted.request_bytes, size as u64);
+        }
+    }
+
+    #[test]
+    fn a_nested_failure_recomputes_length_prefixes_at_varint_boundaries() {
+        let payload = of_size(127, empty_metadata);
+        let details = proto_common::Payloads {
+            payloads: vec![payload],
+        };
+        for info in [
+            Info::CanceledFailureInfo(failure_proto::CanceledFailureInfo {
+                details: Some(details.clone()),
+                ..Default::default()
+            }),
+            Info::TimeoutFailureInfo(failure_proto::TimeoutFailureInfo {
+                last_heartbeat_details: Some(details.clone()),
+                ..Default::default()
+            }),
+            Info::ResetWorkflowFailureInfo(failure_proto::ResetWorkflowFailureInfo {
+                last_heartbeat_details: Some(details.clone()),
+            }),
+        ] {
+            let failure = failure_proto::Failure {
+                cause: Some(Box::new(failure_proto::Failure {
+                    failure_info: Some(info),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            };
+            assert_eq!(encoded_size(Some(&failure)), failure.encoded_len() + 3);
+        }
+    }
+
     fn search_attributes(values: &[(String, usize)]) -> proto_common::SearchAttributes {
         proto_common::SearchAttributes {
             indexed_fields: values
@@ -356,7 +524,7 @@ mod tests {
         }
     }
 
-    // Feature: payload-admission-limits, Property 1: The limits match v1.31.0's
+    // Feature: payload-admission-limits, Property 1: The limits match v1.32.0's
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -369,12 +537,12 @@ mod tests {
             ],
             values in prop::collection::vec(("[a-z]{1,12}", 0usize..3 * 1024), 0..120),
         ) {
-            // `CheckEventBlobSizeLimit` with v1.31.0's defaults: greater than 2 MiB.
+            // `CheckEventBlobSizeLimit` with v1.32.0's defaults: greater than 2 MiB.
             prop_assert_eq!(blob_exceeds_limit(size, "test"), size > 2 * 1024 * 1024);
             prop_assert_eq!(memo_exceeds_limit(size, "test"), size > 2 * 1024 * 1024);
             prop_assert_eq!(standalone_blob_exceeds_limit(size, "test"), size > 2 * 1024 * 1024);
 
-            // The search attribute checks measure what v1.31.0 measures.
+            // The search attribute checks measure what v1.32.0 measures.
             let mut deduped: Vec<(String, usize)> = Vec::new();
             for (name, len) in values {
                 if !deduped.iter().any(|(existing, _)| *existing == name) {
@@ -468,202 +636,87 @@ mod tests {
         })
     }
 
-    /// A cut-down failure's text fields in the order they are filled: an
-    /// application failure's type, the source, the message and the stack
-    /// trace.
-    fn text_fields(failure: &failure_proto::Failure) -> Vec<&str> {
-        let mut fields = Vec::new();
-        if let Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(info)) =
-            &failure.failure_info
-        {
-            fields.push(info.r#type.as_str());
+    fn check_text(
+        original: &str,
+        kept: &str,
+        limit: usize,
+        spent: &mut usize,
+    ) -> Result<(), TestCaseError> {
+        let available = limit.saturating_sub(*spent);
+        prop_assert!(original.starts_with(kept));
+        prop_assert!(kept.len() <= available);
+        if let Some(next) = original[kept.len()..].chars().next() {
+            prop_assert!(kept.len() + next.len_utf8() > available);
         }
-        fields.extend([
-            failure.source.as_str(),
-            failure.message.as_str(),
-            failure.stack_trace.as_str(),
-        ]);
-        fields
-    }
-
-    /// `failure` with its text field at `index`, in [`text_fields`] order, set
-    /// to `text`.
-    fn with_text_field(
-        failure: &failure_proto::Failure,
-        index: usize,
-        text: &str,
-    ) -> failure_proto::Failure {
-        let mut changed = failure.clone();
-        let offset = match &mut changed.failure_info {
-            Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(info)) => {
-                if index == 0 {
-                    info.r#type = text.to_owned();
-                    return changed;
-                }
-                1
-            }
-            _ => 0,
-        };
-        match index - offset {
-            0 => changed.source = text.to_owned(),
-            1 => changed.message = text.to_owned(),
-            _ => changed.stack_trace = text.to_owned(),
+        if !kept.is_empty() {
+            *spent += kept.len() + 4;
         }
-        changed
+        Ok(())
     }
 
-    /// Whether `failure`, and its causes to a depth of twenty, carry nothing a
-    /// cut-down failure drops.
-    fn nothing_to_drop(failure: &failure_proto::Failure, depth: usize) -> bool {
-        matches!(
-            failure.failure_info,
-            None | Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-                _
-            )) | Some(failure_proto::failure::FailureInfo::ServerFailureInfo(_))
-        ) && failure
-            .cause
-            .as_deref()
-            .is_none_or(|cause| depth < 20 && nothing_to_drop(cause, depth + 1))
-    }
-
-    /// `failure` with the text field at `index` of its cause `depth` deep set
-    /// to `text`.
-    fn with_nested_text_field(
-        failure: &failure_proto::Failure,
-        depth: usize,
-        index: usize,
-        text: &str,
-    ) -> failure_proto::Failure {
-        if depth == 0 {
-            return with_text_field(failure, index, text);
-        }
-        let mut changed = failure.clone();
-        let cause = failure.cause.as_deref().expect("the cause is kept");
-        changed.cause = Some(Box::new(with_nested_text_field(
-            cause,
-            depth - 1,
-            index,
-            text,
-        )));
-        changed
-    }
-
-    /// Check that `cut` is `original` cut down to `limit`, as the truncation
-    /// promises: it fits, and at each depth an application or server failure
-    /// keeps its kind and flag, each field is a prefix of the original's,
-    /// filled in order, the first cut one holding as much as fits and every
-    /// later one empty, and a cause is kept only when every field is whole.
     fn check_cut(
-        original: &failure_proto::Failure,
-        cut: &failure_proto::Failure,
+        mut original: &failure_proto::Failure,
+        mut cut: &failure_proto::Failure,
         limit: usize,
     ) -> Result<(), TestCaseError> {
-        use failure_proto::failure::FailureInfo as Info;
-        prop_assert!(
-            cut.encoded_len() <= limit,
-            "{} > {limit}",
-            cut.encoded_len()
-        );
-        if *cut == failure_proto::Failure::default() {
-            return Ok(());
-        }
-        let (mut was, mut is, mut depth) = (original, cut, 0);
-        loop {
-            match (&was.failure_info, &is.failure_info) {
+        let mut spent = 0;
+        for depth in 0..=20 {
+            match (&original.failure_info, &cut.failure_info) {
                 (
-                    Some(Info::ApplicationFailureInfo(was_info)),
-                    Some(Info::ApplicationFailureInfo(is_info)),
-                ) => prop_assert_eq!(was_info.non_retryable, is_info.non_retryable),
-                (
-                    Some(Info::ServerFailureInfo(was_info)),
-                    Some(Info::ServerFailureInfo(is_info)),
+                    Some(Info::ApplicationFailureInfo(before)),
+                    Some(Info::ApplicationFailureInfo(after)),
                 ) => {
-                    prop_assert_eq!(was_info.non_retryable, is_info.non_retryable);
+                    prop_assert_eq!(before.non_retryable, after.non_retryable);
+                    check_text(&before.r#type, &after.r#type, limit, &mut spent)?;
+                    spent += 8;
                 }
-                (Some(Info::ApplicationFailureInfo(_)) | Some(Info::ServerFailureInfo(_)), _)
-                | (_, Some(_)) => prop_assert!(
-                    false,
-                    "kind {:?} kept as {:?}",
-                    was.failure_info,
-                    is.failure_info
-                ),
+                (Some(Info::ServerFailureInfo(before)), Some(Info::ServerFailureInfo(after))) => {
+                    prop_assert_eq!(before.non_retryable, after.non_retryable);
+                    spent += 4;
+                }
+                (Some(Info::ApplicationFailureInfo(_) | Info::ServerFailureInfo(_)), _)
+                | (_, Some(_)) => {
+                    prop_assert!(false, "unexpected failure kind at depth {depth}");
+                }
                 (_, None) => {}
             }
-            let mut cut_field = false;
-            for (index, (was_text, is_text)) in
-                text_fields(was).iter().zip(text_fields(is)).enumerate()
-            {
-                if cut_field {
-                    prop_assert!(is_text.is_empty(), "field {index} kept after a cut");
-                    continue;
-                }
-                prop_assert!(
-                    was_text.starts_with(is_text),
-                    "field {index} {is_text:?} isn't a prefix of {was_text:?}"
-                );
-                if *was_text != is_text {
-                    cut_field = true;
-                    // One more character anywhere would overflow the limit.
-                    let next = was_text[is_text.len()..]
-                        .chars()
-                        .next()
-                        .expect("a cut field has more");
-                    let longer =
-                        with_nested_text_field(cut, depth, index, &format!("{is_text}{next}"));
-                    prop_assert!(
-                        longer.encoded_len() > limit,
-                        "field {index}, {depth} causes deep, could hold more"
-                    );
-                }
-            }
-            match (&was.cause, &is.cause) {
-                (Some(was_cause), Some(is_cause)) => {
-                    prop_assert!(!cut_field, "a cause kept after a cut");
-                    (was, is, depth) = (was_cause, is_cause, depth + 1);
-                }
-                (None, Some(_)) => prop_assert!(false, "a cause appeared"),
-                (_, None) => return Ok(()),
-            }
+            check_text(&original.source, &cut.source, limit, &mut spent)?;
+            check_text(&original.message, &cut.message, limit, &mut spent)?;
+            check_text(&original.stack_trace, &cut.stack_trace, limit, &mut spent)?;
+            let Some(next) = original
+                .cause
+                .as_deref()
+                .filter(|_| depth < 20 && spent + 4 < limit)
+            else {
+                prop_assert!(cut.cause.is_none());
+                break;
+            };
+            spent += 4;
+            original = next;
+            cut = cut
+                .cause
+                .as_deref()
+                .expect("a cause with a positive budget is kept");
         }
+        Ok(())
     }
 
-    // Feature: payload-admission-limits, Property 2: A truncated failure fits its limit
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
+        // Feature: v132-lifecycle-fidelity, Property 28
+        // Each field keeps the longest prefix its remaining budget allows.
         #[test]
-        fn property_a_truncated_failure_fits_its_limit(
+        fn a_truncated_failure_spends_its_budget_in_field_order(
             failure in arb_failure(),
             limit in prop_oneof![0usize..400, 0usize..4000],
         ) {
-            let cut = truncate_failure(&failure, limit);
-            check_cut(&failure, &cut, limit)?;
-            if nothing_to_drop(&failure, 0) && failure.encoded_len() <= limit {
-                prop_assert_eq!(cut, failure);
-            }
+            check_cut(&failure, &truncate_failure(&failure, limit), limit)?;
         }
     }
 
     #[test]
-    fn truncation_cuts_at_character_boundaries_and_follows_causes_twenty_deep() {
-        let accented = failure_proto::Failure {
-            message: "héllo".to_owned(),
-            ..Default::default()
-        };
-        // Four bytes hold the message's tag, its length and two bytes of
-        // text, which would split the é, so only the h fits.
-        assert_eq!(truncate_failure(&accented, 4).message, "h");
-
-        // Cutting a long message shortens its length prefix too, which frees
-        // a byte for one more character.
-        let long = failure_proto::Failure {
-            message: "x".repeat(200),
-            ..Default::default()
-        };
-        let cut = truncate_failure(&long, 103);
-        assert_eq!(cut.message.len(), 101);
-        assert_eq!(cut.encoded_len(), 103);
-
+    fn truncation_follows_causes_twenty_deep() {
         let mut chain = failure_proto::Failure {
             message: "level-25".to_owned(),
             ..Default::default()
@@ -687,8 +740,8 @@ mod tests {
 
     #[test]
     fn an_oversized_failure_becomes_a_server_failure_with_a_truncated_cause() {
-        let original = failure_proto::Failure {
-            message: "x".repeat(3 * 1024 * 1024),
+        let mut original = of_size(2 * 1024 * 1024, |len| failure_proto::Failure {
+            message: "x".repeat(len),
             failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
                 failure_proto::ApplicationFailureInfo {
                     r#type: "Boom".to_owned(),
@@ -697,7 +750,10 @@ mod tests {
                 },
             )),
             ..Default::default()
-        };
+        });
+        assert!(oversized_replacement(Some(&original), "test").is_none());
+        original.message.push('x');
+        assert_eq!(original.encoded_len(), 2 * 1024 * 1024 + 1);
         let mut failure = Some(original.clone());
         let mut details = Some(payloads_of_size(2 * 1024 * 1024 + 1));
         let failures = limit_activity_failure(&mut details, &mut failure, "test");
@@ -715,12 +771,11 @@ mod tests {
                 }
             ))
         ));
-        // The replacement fits the warn limit, with as much of the original's
-        // message as fits.
-        assert!(recorded.encoded_len() <= 512 * 1024);
         let cause = recorded.cause.expect("the original is kept as the cause");
-        assert!(cause.message.len() > 500 * 1024);
-        assert!(original.message.starts_with(&cause.message));
+        assert_eq!(cause.failure_info, original.failure_info);
+        // "Boom" costs 4 + 4 and the application information costs 8
+        // (common/failure/failure.go:57-75 @ v1.32.0).
+        assert_eq!(cause.message, "x".repeat(524_272));
 
         // Within the limits nothing changes.
         let mut small = Some(original.clone());
@@ -785,6 +840,9 @@ mod tests {
                                     run_id: String::new(),
                                 }),
                                 request: Some(update::Request {
+                                    request_id: String::new(),
+                                    completion_callbacks: Vec::new(),
+                                    links: Vec::new(),
                                     meta: Some(update::Meta {
                                         update_id: String::new(),
                                         identity: "client".to_owned(),
@@ -803,9 +861,9 @@ mod tests {
                 ..Default::default()
             }
         };
-        // History checks the start's input only when the call starts a new
-        // run, so the fault travels with the converted request
-        // (service/history/api/multioperation/api.go:186-236 @ v1.31.0).
+        // History checks the start's input only where the call goes to the
+        // start, so the fault travels with the converted request
+        // (service/history/api/multioperation/api.go:183-233 @ v1.32.0).
         assert_eq!(
             translate::multi_operation_request_to_edge(multi_operation(start(over.clone())))
                 .unwrap()
@@ -829,8 +887,8 @@ mod tests {
             .search_attribute_admission
             .expect("search attributes carried as sent");
         assert_eq!(
-            admission.later_refusal.as_deref(),
-            Some(BLOB_SIZE_EXCEEDS_LIMIT)
+            admission.later_refusal.unwrap().to_string(),
+            BLOB_SIZE_EXCEEDS_LIMIT
         );
         assert_eq!(
             crate::search_attribute_admission::validate(
@@ -970,12 +1028,42 @@ mod tests {
 
     fn sent_command(attributes: command::command::Attributes) -> command::Command {
         command::Command {
+            command_type: translate::attributes_command_type(&attributes) as i32,
             attributes: Some(attributes),
             ..Default::default()
         }
     }
 
-    // Feature: workflow-task-command-limits, Property 3: Sizes match v1.31.0's measurements
+    // Encode both map fields explicitly so the oracle is independent of
+    // the size calculation, including when an enclosing varint grows.
+    fn explicit_map<V>(map: &BTreeMap<String, V>, encode: impl Fn(&V) -> Vec<u8>) -> Vec<u8> {
+        let mut result = Vec::new();
+        for (key, value) in map {
+            let mut pair = Vec::new();
+            prost::encoding::string::encode(1, key, &mut pair);
+            prost::encoding::bytes::encode(2, &encode(value), &mut pair);
+            prost::encoding::bytes::encode(1, &pair, &mut result);
+        }
+        result
+    }
+
+    fn explicit_payload(payload: &proto_common::Payload) -> Vec<u8> {
+        let mut result = explicit_map(&payload.metadata, Clone::clone);
+        if !payload.data.is_empty() {
+            prost::encoding::bytes::encode(2, &payload.data, &mut result);
+        }
+        result
+    }
+
+    fn explicit_payloads(input: &proto_common::Payloads) -> Vec<u8> {
+        let mut result = Vec::new();
+        for payload in &input.payloads {
+            prost::encoding::bytes::encode(1, &explicit_payload(payload), &mut result);
+        }
+        result
+    }
+
+    // Feature: workflow-task-command-limits, Property 3: Sizes match v1.32.0's measurements
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
@@ -998,7 +1086,7 @@ mod tests {
                     .iter()
                     .map(|(key, payload)| (key.clone(), payload.data.len()))
                     .collect(),
-                total: search_attributes.encoded_len(),
+                total: explicit_map(&search_attributes.indexed_fields, explicit_payload).len(),
             };
 
             let schedule = translate::command_payload_sizes(&sent_command(
@@ -1007,7 +1095,7 @@ mod tests {
                     ..Default::default()
                 }),
             ));
-            prop_assert_eq!(schedule.payload, Some(input.encoded_len()));
+            prop_assert_eq!(schedule.payload, Some(explicit_payloads(&input).len()));
 
             let marker = translate::command_payload_sizes(&sent_command(
                 Attributes::RecordMarkerCommandAttributes(command::RecordMarkerCommandAttributes {
@@ -1015,7 +1103,7 @@ mod tests {
                     ..Default::default()
                 }),
             ));
-            let marker_size: usize = details.iter().map(|(key, payloads)| key.len() + payloads.encoded_len()).sum();
+            let marker_size: usize = details.iter().map(|(key, payloads)| key.len() + explicit_payloads(payloads).len()).sum();
             prop_assert_eq!(marker.payload, Some(marker_size));
 
             let child = translate::command_payload_sizes(&sent_command(
@@ -1028,8 +1116,8 @@ mod tests {
                     },
                 ),
             ));
-            prop_assert_eq!(child.payload, Some(input.encoded_len()));
-            prop_assert_eq!(child.memo, Some(memo.encoded_len()));
+            prop_assert_eq!(child.payload, Some(explicit_payloads(&input).len()));
+            prop_assert_eq!(child.memo, Some(explicit_map(&memo.fields, explicit_payload).len()));
             prop_assert_eq!(child.search_attributes.as_ref(), Some(&expected_attributes));
 
             let continued = translate::command_payload_sizes(&sent_command(
@@ -1058,10 +1146,12 @@ mod tests {
             prop_assert_eq!(fields.fields_size, fields_size);
             let set: BTreeMap<String, tokeira_kernel::PayloadSize> = upserted
                 .iter()
-                .filter(|(_, payload)| payload.data != b"null")
+                // Empty, `null` and `[]` data all remove the key
+                // (common/payload/payload.go:84-94 @ v1.32.0).
+                .filter(|(_, payload)| !matches!(payload.data.as_slice(), b"" | b"null" | b"[]"))
                 .map(|(key, payload)| (key.clone(), tokeira_kernel::PayloadSize {
                     data: payload.data.len(),
-                    encoded: payload.encoded_len(),
+                    encoded: explicit_payload(payload).len(),
                 }))
                 .collect();
             prop_assert_eq!(fields.set_fields, set);
@@ -1075,16 +1165,16 @@ mod tests {
                     },
                 ),
             ));
-            prop_assert_eq!(nexus("endpoint").payload, Some(single.encoded_len()));
+            prop_assert_eq!(nexus("endpoint").payload, Some(explicit_payload(&single).len()));
             prop_assert_eq!(nexus("__temporal_system").payload, None);
         }
     }
 
     #[test]
-    fn leftover_messages_keep_their_sizes_through_the_splice() {
+    fn a_message_that_no_command_names_follows_the_close_with_its_size() {
         use command::command::Attributes;
         use tokeira_proto::public::temporal::api::{
-            protocol::v1 as protocol, update::v1 as update,
+            protocol::v1 as protocol, taskqueue::v1 as taskqueue, update::v1 as update,
         };
         let input = payloads_of_size(1000);
         let result = payloads_of_size(2000);
@@ -1092,6 +1182,9 @@ mod tests {
             accepted_request_message_id: "request".to_owned(),
             accepted_request_sequencing_event_id: 3,
             accepted_request: Some(update::Request {
+                request_id: String::new(),
+                completion_callbacks: Vec::new(),
+                links: Vec::new(),
                 meta: Some(update::Meta {
                     update_id: "update".to_owned(),
                     identity: "client".to_owned(),
@@ -1107,11 +1200,22 @@ mod tests {
             type_url: "type.googleapis.com/temporal.api.update.v1.Acceptance".to_owned(),
             value: acceptance.encode_to_vec(),
         };
-        let request = workflowservice::RespondWorkflowTaskCompletedRequest {
+        let mut request = workflowservice::RespondWorkflowTaskCompletedRequest {
             commands: vec![
                 sent_command(Attributes::ScheduleActivityTaskCommandAttributes(
                     command::ScheduleActivityTaskCommandAttributes {
                         activity_id: "activity".to_owned(),
+                        activity_type: Some(proto_common::ActivityType {
+                            name: "charge".to_owned(),
+                        }),
+                        task_queue: Some(taskqueue::TaskQueue {
+                            name: "queue".to_owned(),
+                            ..Default::default()
+                        }),
+                        start_to_close_timeout: Some(prost_types::Duration {
+                            seconds: 1,
+                            nanos: 0,
+                        }),
                         input: Some(input.clone()),
                         ..Default::default()
                     },
@@ -1122,7 +1226,6 @@ mod tests {
                     },
                 )),
             ],
-            // Not referenced by a command: it is spliced in before the close.
             messages: vec![protocol::Message {
                 id: "message".to_owned(),
                 protocol_instance_id: "update".to_owned(),
@@ -1131,22 +1234,35 @@ mod tests {
             }],
             ..Default::default()
         };
+        request.commands[1].user_metadata = Some(Default::default());
+        request.commands[1]
+            .event_group_markers
+            .push(Default::default());
         let translated = translate::respond_completed_request_to_edge(request).unwrap();
+        assert_eq!(translated.command_annotations.len(), 1);
+        assert_eq!(
+            translated.command_annotations[&1],
+            tokeira_kernel::CommandAnnotations {
+                event_group_markers: vec![tokeira_kernel::EventGroupMarker::Unset],
+                user_metadata: Some(Default::default()),
+                ..Default::default()
+            }
+        );
         assert_eq!(translated.commands.len(), 3);
         assert!(matches!(
-            translated.commands[1],
+            translated.commands[2],
             tokeira_kernel::WorkflowCommand::ProtocolMessage { .. }
         ));
         assert_eq!(translated.command_sizes.len(), 3);
         assert_eq!(translated.command_sizes[0].payload, Some(1000));
+        assert_eq!(translated.command_sizes[1].payload, Some(2000));
         assert_eq!(
-            translated.command_sizes[1].protocol_message,
+            translated.command_sizes[2].protocol_message,
             Some(tokeira_kernel::ProtocolMessageSize {
                 body: body.encoded_len(),
                 type_name: "temporal.api.update.v1.Acceptance".to_owned(),
             })
         );
-        assert_eq!(translated.command_sizes[2].payload, Some(2000));
     }
 
     #[test]

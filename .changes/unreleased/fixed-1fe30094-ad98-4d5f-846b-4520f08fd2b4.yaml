@@ -1,0 +1,5 @@
+kind: fixed
+body: Visibility queries and batch selectors return “max ast depth reached” at depth 1,000, including in UNION arms, and recognize COLLATE after a parenthesized value.
+time: 2026-12-16T22:30:03+00:00
+custom:
+    Slice: 1fe30094-ad98-4d5f-846b-4520f08fd2b4

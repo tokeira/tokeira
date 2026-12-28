@@ -1,7 +1,8 @@
 //! Edge namespace registry used for admission and namespace metadata responses.
 //!
-//! Management reads persistence directly; admission uses a reconstructible per-node
-//! view (`service/frontend/namespace_handler.go:282,325,351-358 @ v1.31.0`).
+//! Weak Describe reads only this node's view. Ordinary admission may fill
+//! a miss, while strong Describe reads persistence directly
+//! (service/frontend/namespace_handler.go:325-365 @ v1.32.0).
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -24,21 +25,23 @@ pub use repository::*;
 /// Workflow-execution retention of the namespaces Tokeira creates itself, in
 /// seconds (24h): the bootstrap `default` namespace and other pre-seeded records.
 /// A `RegisterNamespace` request has no default and must name its retention
-/// (`service/frontend/namespace_handler.go:110-115 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:115-120 @ v1.32.0`).
 pub const DEFAULT_NAMESPACE_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
-/// Longest namespace name, in bytes, a request may carry: the ID length limit
-/// (`common/rpc/interceptor/namespace_validator.go:124-129 @ v1.31.0`).
+/// Namespace names use the default ID limit in bytes, including names
+/// decoded from Nexus URLs (service/frontend/fx.go:676-684,
+/// common/dynamicconfig/constants.go:494-496 and
+/// common/rpc/interceptor/namespace_validator.go:131-137 @ v1.32.0).
 pub const MAX_NAMESPACE_NAME_LENGTH: usize = 1000;
 
 /// Shortest retention a request may set on a local namespace:
 /// `system.namespaceMinRetentionLocal`
-/// (`common/dynamicconfig/constants.go:198-202 @ v1.31.0`).
+/// (`common/dynamicconfig/constants.go:218-222 @ v1.32.0`).
 pub const MIN_NAMESPACE_RETENTION_LOCAL: time::Duration = time::Duration::hours(1);
 
 /// Shortest retention a request may set on a global namespace:
 /// `system.namespaceMinRetentionGlobal`
-/// (`common/dynamicconfig/constants.go:203-207 @ v1.31.0`).
+/// (`common/dynamicconfig/constants.go:213-217 @ v1.32.0`).
 pub const MIN_NAMESPACE_RETENTION_GLOBAL: time::Duration = time::Duration::hours(24);
 
 /// Namespace metadata resolved at the edge.
@@ -50,33 +53,33 @@ pub const MIN_NAMESPACE_RETENTION_GLOBAL: time::Duration = time::Duration::hours
 pub struct ResolvedNamespace {
     pub name: String,
     /// Caller-supplied description, retained verbatim on registration and replaced
-    /// only by non-empty updates (`service/frontend/namespace_handler.go:184-191,
-    /// 418-421 @ v1.31.0`).
+    /// only by non-empty updates (`service/frontend/namespace_handler.go:189-196,
+    /// 456-459 @ v1.32.0`).
     pub description: String,
     /// Caller-supplied owner email, retained without validation and replaced only by
-    /// non-empty updates (`service/frontend/namespace_handler.go:184-191, 422-425
-    /// @ v1.31.0`).
+    /// non-empty updates (`service/frontend/namespace_handler.go:189-196, 460-463
+    /// @ v1.32.0`).
     pub owner_email: String,
     /// Caller metadata, retained on registration and merged by key on updates;
-    /// omitted keys are never removed (`service/frontend/namespace_handler.go:184-191,
-    /// 426-430, 930-942 @ v1.31.0`).
+    /// omitted keys are never removed (`service/frontend/namespace_handler.go:189-196,
+    /// 464-468, 977-987 @ v1.32.0`).
     pub data: BTreeMap<String, String>,
     /// Immutable ID from the namespace record, allocated at registration
-    /// (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:190 @ v1.32.0`).
     pub namespace_id: NamespaceId,
     /// Repository revision used for conditional management writes.
     pub revision: u64,
     pub is_global: bool,
     pub visibility_enabled: bool,
     /// Lifecycle state. `UpdateNamespace` and `DeprecateNamespace` change only
-    /// this (`service/frontend/namespace_handler.go:434-440, 619-663 @ v1.31.0`).
+    /// this (`service/frontend/namespace_handler.go:472-478, 657-701 @ v1.32.0`).
     pub state: NamespaceState,
     /// The `DeleteNamespace` in progress, if any. Only `DeleteNamespace` sets it,
     /// and only a record that has it is reclaimed: the delay is the request's
-    /// (`service/worker/deletenamespace/workflow.go:170-188 @ v1.31.0`), and the
+    /// (`service/worker/deletenamespace/workflow.go:170-188 @ v1.32.0`), and the
     /// removal deadline is set once with a revision check after reclaim, so
     /// recovery retains it rather than restarting the delay
-    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.32.0`).
     pub deletion: Option<NamespaceDeletion>,
 
     /// Workflow-execution retention period for this namespace, echoed on
@@ -123,10 +126,22 @@ impl ResolvedNamespace {
 
 /// Namespace admission registry and direct management access.
 ///
-/// Management reads bypass the admission view, matching
-/// `service/frontend/namespace_handler.go:282,325,351-358 @ v1.31.0`.
+/// Ordinary management reads go directly to persistence. A weak Describe
+/// consults only the admission view and never fetches a miss
+/// (service/frontend/namespace_handler.go:325-335,350-365 @ v1.32.0).
 #[async_trait]
 pub trait NamespaceCache: Send + Sync + 'static {
+    /// A weak read must never populate the registry. A cache without a
+    /// local snapshot knows no names.
+    async fn cached(&self, _name: &str) -> Result<Option<ResolvedNamespace>> {
+        Ok(None)
+    }
+
+    /// Consult only the local ID index, including deletion tombstones.
+    async fn cached_by_id(&self, _namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
+        Ok(None)
+    }
+
     /// Read persistence by name without consulting the admission cache.
     async fn load(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         self.get(name).await
@@ -185,11 +200,17 @@ pub trait NamespaceCache: Send + Sync + 'static {
         Err(anyhow!("atomic namespace rename is not supported"))
     }
 
-    /// Remove by immutable ID after reclaim. A missing record is already done;
-    /// a later registration reusing its name must never be removed.
-    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
-        let _ = namespace_id;
-        Err(anyhow!("namespace removal by ID is not supported"))
+    /// Remove `namespace` after its reclaim, only while it is stored exactly as the
+    /// caller read it. A missing record is already done, and a later registration that
+    /// reuses the name is another record.
+    ///
+    /// # Errors
+    ///
+    /// [`NamespaceWriteError::Conflict`] when the record under this ID is another one:
+    /// its deletion was repeated, or `default` was registered again under its fixed ID.
+    async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
+        let _ = namespace;
+        Err(anyhow!("conditional namespace removal is not supported"))
     }
 
     /// Remove and return a namespace record by its current name.
@@ -287,6 +308,14 @@ impl InMemoryNamespaceCache {
 
 #[async_trait]
 impl NamespaceCache for InMemoryNamespaceCache {
+    async fn cached(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        self.get(name).await
+    }
+
+    async fn cached_by_id(&self, namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
+        self.get_by_id(namespace_id).await
+    }
+
     async fn create(&self, mut namespace: ResolvedNamespace) -> Result<()> {
         let mut inner = self.inner.write().await;
         if inner.contains_key(&namespace.name) {
@@ -348,11 +377,15 @@ impl NamespaceCache for InMemoryNamespaceCache {
         Ok(())
     }
 
-    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
-        self.inner
-            .write()
-            .await
-            .retain(|_, namespace| namespace.namespace_id != namespace_id);
+    async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
+        let mut inner = self.inner.write().await;
+        let stored = inner
+            .values()
+            .find(|stored| stored.namespace_id == namespace.namespace_id);
+        if stored.is_some_and(|stored| stored != namespace) {
+            return Err(NamespaceWriteError::Conflict.into());
+        }
+        inner.retain(|_, stored| stored.namespace_id != namespace.namespace_id);
         Ok(())
     }
 

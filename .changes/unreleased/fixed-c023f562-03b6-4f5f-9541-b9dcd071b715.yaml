@@ -1,0 +1,5 @@
+kind: fixed
+body: An error message truncated at 4000 bytes is truncated in grpc-status-details-bin too, so clients that read the status details see the same message, as in v1.32.0.
+time: 2026-12-09T00:20:00+00:00
+custom:
+    Slice: c023f562-03b6-4f5f-9541-b9dcd071b715

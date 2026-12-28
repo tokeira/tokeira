@@ -102,7 +102,7 @@ shuttle = ["tokio/shuttle"]
 
 [dev-dependencies]
 tokeira-behaviour-model = { path = "../tokeira-behaviour-model" }
-tokeira-runtime = { path = "../tokeira-runtime", features = ["conformance"] }
+tokeira-runtime = { path = "../tokeira-runtime", features = ["conformance", "test-support"] }
 tokeira-storage = { path = "../tokeira-storage", features = ["test-support"] }
 metrics-util.workspace = true
 proptest = "1"

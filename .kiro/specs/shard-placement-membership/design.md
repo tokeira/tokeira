@@ -53,6 +53,8 @@ controller ──snapshot──▶ edge
 edge ──route──▶ actual owner
 ```
 
+Between a release and the next take a bundle has no owner. For that time the snapshot names the node that is to own the bundle next, because without a route an edge of this release answers UNAVAILABLE, and one of 0.9.x treats the bundle's runs as its own. Such a route confers nothing: the named node refuses the calls until its lease is committed, and the snapshot after that names it as the owner.
+
 ### Crate Dependency Graph
 
 | Crate | New Dependencies | Role |
@@ -132,8 +134,9 @@ pub struct QueuePartitionKey {
     pub partition: QueuePartition,
 }
 
-/// Monotonically increasing counter on routing snapshots.
-/// Persisted in DSQL with CAS protection.
+/// Counts the updates of one routing subscription: the snapshot is 1, and
+/// each delta adds one. The row that the controllers advance in DSQL for
+/// controllers of 0.9.x has the same type.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct GenerationCounter(pub u64);
 
@@ -241,22 +244,22 @@ pub struct PlacementConfig {
 /// Compact routing state distributed by the controller.
 ///
 /// Edges cache this via ArcSwap for lock-free reads.
-/// Contains ONLY actual (DSQL-confirmed) ownership, never desired placement.
-/// Node endpoints are sourced from the `node_endpoint` column on `shard_lease`
-/// rows in DSQL, not from membership streams.
+/// Names the actual (DSQL-confirmed) owner of every bundle that has one, and
+/// the next owner of a bundle between owners. A route never confers ownership.
 ///
 /// Queue-home is NOT a pre-materialized map because queue families are unbounded.
 /// Instead, `resolve_queue_home` derives the bundle on demand from the partition.
 #[derive(Clone, Debug)]
 pub struct RoutingSnapshot {
-    /// Execution bundle ownership: bundle_id → owner with epoch.
+    /// Execution bundle routes: bundle_id → owner or next owner, with epoch.
     execution_bundle_owners: HashMap<BundleId, BundleOwner>,
     /// Node endpoints: node_id → network address.
-    /// Sourced from shard_lease.node_endpoint in DSQL.
+    /// An owner's comes from shard_lease.node_endpoint in DSQL, a next owner's
+    /// from its node_sighting row, or from its registration before that row.
     node_endpoints: HashMap<IncarnationId, NodeEndpoint>,
     /// Hash and mapping configuration.
     placement_config: PlacementConfig,
-    /// Monotonically increasing generation.
+    /// The number of this subscription's last update.
     generation: GenerationCounter,
 }
 
@@ -322,7 +325,7 @@ impl RoutingSnapshot {
 pub struct RoutingDelta {
     /// Generation this delta is based on. Must match the snapshot's current generation.
     pub base_generation: GenerationCounter,
-    /// Changed bundle ownership. None value means bundle is unowned.
+    /// Changed bundle routes. None removes a route.
     pub bundle_updates: Vec<(BundleId, Option<BundleOwner>)>,
     /// Changed node endpoints. None value means node removed.
     pub node_updates: Vec<(IncarnationId, Option<NodeEndpoint>)>,
@@ -349,7 +352,8 @@ pub enum RoutingDeltaError {
 /// Attempt to acquire ownership of `bundle`.
 /// The `node_endpoint` is written to the lease row so controllers
 /// can source endpoints from DSQL for active-active snapshot computation.
-/// Treats `owner IS NULL` rows as immediately acquirable (after relinquish).
+/// Treats a released lease as immediately acquirable, whether this release or
+/// 0.9.x (`owner IS NULL`) released it.
 async fn try_acquire_bundle(
     &self,
     bundle: ShardId,
@@ -377,9 +381,12 @@ async fn list_bundle_leases(&self) -> Result<Vec<BundleLease>>;
 
 /// Explicitly relinquish ownership of a bundle using epoch-checked CAS.
 ///
-/// Clears the owner and advances the epoch so another node
-/// can acquire the bundle immediately without waiting for
-/// lease expiry.
+/// Advances the epoch and writes a release: the all-zero UUID as the
+/// owner, no address, and a fixed past date as the real expiry, so
+/// another node can acquire the bundle immediately without waiting
+/// for lease expiry. A 0.9.x node would take a lease without an owner,
+/// so the owner isn't NULL. Only the autoscaler's leader lease is
+/// released with a NULL owner.
 async fn relinquish_bundle(
     &self,
     bundle: ShardId,
@@ -391,15 +398,20 @@ async fn relinquish_bundle(
 #[derive(Clone, Debug, PartialEq)]
 pub struct BundleLease {
     pub bundle_id: ShardId,
-    /// None when the bundle is unowned (after relinquish).
+    /// None after a 0.9.x node's release, the all-zero UUID after this one's.
     pub owner_node_id: Option<String>,
     pub epoch: ShardEpoch,
+    /// The real expiry: `held_until` where the row has one, else `lease_expiry`.
     pub lease_until: OffsetDateTime,
+    /// Zero for a lease that a 0.9.x node wrote.
+    pub data_version: DataVersion,
     /// Network endpoint written by the runtime when acquiring the lease.
     /// Sourced from shard_lease.node_endpoint in DSQL.
     pub node_endpoint: Option<String>,
 }
 ```
+
+`BundleLease::is_free` is true for a lease without an owner and for one whose `lease_until` is the fixed past date of a release. A lapsed lease is not free by it, because its holder can still renew it until another node's take changes the epoch.
 
 ### 5. Controller gRPC Service (`tokeira-proto`)
 
@@ -644,7 +656,7 @@ tokeira-controller/
 
 #### Active-Active Coordination (`generation.rs`)
 
-No leader election. All controllers read DSQL lease rows independently. The generation counter is the only shared mutable state, protected by CAS:
+No leader election. All controllers read DSQL lease rows independently. They go on advancing the persisted generation, protected by CAS, because controllers of 0.9.x number their snapshots by it:
 
 ```rust
 pub struct GenerationManager {
@@ -672,7 +684,7 @@ pub enum GenerationAdvanceResult {
 
 #### Control Repository (`tokeira-storage`)
 
-The `ControlRepository` trait provides the storage surface for the generation counter, the CAS-protected DSQL row that active-active controllers coordinate through. It exposes no connection budget allocation (Req 4.3a.4):
+The `ControlRepository` trait provides the storage surface for the CAS-protected generation row, and for the rows about nodes, failed takes and the upgrade that [online-upgrades](../online-upgrades/design.md) adds. It exposes no connection budget allocation (Req 4.3a.4):
 
 ```rust
 /// Repository for controller coordination state: the generation counter.
@@ -710,9 +722,9 @@ pub struct LiveNode {
     pub reachability: NodeReachability,
     /// Handle to the stream for sending directives.
     pub directive_tx: mpsc::Sender<ControllerDirective>,
-    // Note: node_endpoint is NOT stored here. Endpoints are sourced from
-    // shard_lease.node_endpoint in DSQL. Membership streams carry pressure
-    // metrics only.
+    // Note: an owner's endpoint is sourced from shard_lease.node_endpoint in
+    // DSQL. The registration's host and port serve only for a next owner that
+    // has no node_sighting row yet.
 }
 
 pub enum NodeMembershipState {
@@ -723,29 +735,28 @@ pub enum NodeMembershipState {
 }
 ```
 
-#### Routing Snapshot Computation (`placement.rs`)
+#### Routing Snapshot Computation (`service/routes.rs`)
 
-The controller computes the routing snapshot by combining live membership with DSQL lease state. It also computes desired placement and sends directives:
+Each placement pass reads the lease rows and the rows about the nodes, computes desired placement, sends the directives, and then publishes one table of routes for all subscribers:
 
 ```rust
-pub fn compute_routing_snapshot(
-    membership: &LiveMembership,
-    leases: &[BundleLease],
-    placement_config: &PlacementConfig,
-    previous_generation: GenerationCounter,
-) -> (RoutingSnapshot, RoutingDelta) {
-    // 1. Build execution_bundle_owners from DSQL lease rows alone (BundleOwner with epoch).
-    //    Include ALL owned bundles regardless of membership state — DSQL is authoritative.
-    //    Membership is NOT consulted for actual ownership; only DSQL leases determine
-    //    what the RoutingSnapshot advertises. This ensures active-active determinism.
-    //    Parse owner string as IncarnationId UUID; skip rows with malformed owner (log warning).
-    // 2. Build node_endpoints from shard_lease.node_endpoint (DSQL), NOT from membership
-    //    Parse node_endpoint string as host:port; skip rows with missing/malformed endpoint.
-    // 3. Queue-home is derived on demand — no pre-materialized map needed.
-    // 4. Compute delta from previous snapshot
-    // 5. Set base_generation on delta
+fn publish_routes(memory, rows: &UpgradeRows, membership: &LiveMembership, directives: &Directives) {
+    // 1. A bundle with an owner: the route comes from its DSQL lease row alone
+    //    (owner, epoch, node_endpoint), whatever membership says. A row with a
+    //    malformed owner or endpoint is skipped with a warning.
+    // 2. A free or lapsed bundle: name its next owner, with the epoch of its
+    //    row. In order: the node that a recorded offer, the last plan, an open
+    //    take or a directive of this pass names; the node named before, while
+    //    it is live; the live node of the current release with the fewest
+    //    bundles.
+    // 3. Nobody to name: the whole last entry stays.
+    // 4. Queue-home is derived on demand — no pre-materialized map needed.
 }
+```
 
+Each subscription computes its own deltas from the table it sent last, and sets `base_generation` and `generation` from its own count. When two controllers name different next owners for a moment, the node that takes the lease decides.
+
+```rust
 pub fn compute_desired_placement(
     membership: &LiveMembership,
     leases: &[BundleLease],
@@ -868,6 +879,37 @@ impl RoutingCache {
 }
 ```
 
+#### Polls of a queue that has moved
+
+A new poll at the wrong node is refused by its route. A poll that already waits there
+would stay for the rest of its minute, although the node gets no more tasks for the
+queue. So the node ends it.
+
+The signal comes from the routes and not from the lost lease. The lease goes first, and
+until the routes follow, the worker's next poll would come straight back to the node
+that has just lost the queue. v1.32.0 waits half a second for the same reason and then
+looks at the membership once more.
+
+The routing cache tells its watchers of each change. The router offers a poll one future,
+`task_queue_moved`, which ends once another node has taken the poll's queue over. It looks
+at the queue's owner when the poll begins to wait and after each change. So it also sees a
+change that came just after the poll had passed its route check. When another node is the
+owner, it looks again half a second later and ends if that is still so. A bundle without an
+owner, or with one whose address is unknown, changes nothing.
+
+Each poll waits for this future beside its queue's wake. That covers all kinds of queues,
+since each finds its bundle by its own name. The poll ends as it does at the end of its
+minute, but does not count as a poll that found no work. A poll that begins to wait after
+the queue has moved ends within half a second as well. This happens when its worker version
+takes long to register.
+
+A worker's own rate limit can hold an activity poll back before it reaches the broker, and
+such a poll ends in the same way. A workflow poll that a start has reserved waits for that
+start's task first.
+
+A standalone node or an embedded engine has no routes, so its polls are never ended in this
+way.
+
 ### 9. NotShardOwner Recovery Flow with Redirect Hints
 
 When the edge receives a `NotShardOwner` error:
@@ -977,7 +1019,7 @@ The controller's `dsql_connection_rate_budget`, `dsql_connection_capacity_budget
 
 #### Shard Lease (updated in-place in V002)
 
-The `shard_lease` table is updated in-place (schema version 1 convention) to make `owner` nullable and add `node_endpoint`:
+The `shard_lease` table is updated in-place (schema version 1 convention) to make `owner` nullable and add `node_endpoint`. The two columns of the mark, `held_until` and `data_version`, came later, each with a migration of its own ([online-upgrades](../online-upgrades/design.md)):
 
 ```sql
 CREATE TABLE IF NOT EXISTS shard_lease (
@@ -990,7 +1032,7 @@ CREATE TABLE IF NOT EXISTS shard_lease (
 );
 ```
 
-`owner` is nullable so that `relinquish_bundle` can set it to `NULL` to represent an unowned bundle. `node_endpoint` stores the runtime's `host:port` so controllers can source endpoints from DSQL lease rows rather than membership streams.
+`owner` is nullable because a 0.9.x node, and the autoscaler with its leader lease, releases by setting it to `NULL`. Any other release writes the all-zero UUID, which a 0.9.x node doesn't take for a free lease. `node_endpoint` stores the runtime's `host:port` so controllers can source endpoints from DSQL lease rows rather than membership streams.
 
 #### Generation Counter
 
@@ -1040,10 +1082,11 @@ This section documents the safety properties the design relies on, the failure m
 
 ### Why active-active controllers are safe
 
-All controllers read the same DSQL lease rows and compute routing snapshots deterministically from that state. Node endpoints are sourced from the `node_endpoint` column on `shard_lease` rows — not from membership streams — so any controller reading the same lease rows produces the same endpoint map. The only shared mutable state is the generation counter, which is protected by CAS:
+All controllers read the same DSQL lease rows and compute the routes to owned bundles deterministically from that state. An owner's endpoint is sourced from the `node_endpoint` column on its `shard_lease` row, so any controller reading the same lease rows produces the same owners with the same endpoints. Only for a bundle between owners can two controllers differ, because each may have sent its own offer:
 
-- **No split-brain risk from dual computation:** Two controllers computing snapshots from the same DSQL state produce identical routing maps. If they read at slightly different times, the CAS on the generation counter ensures only one publishes per increment.
-- **CAS failure is benign:** A controller that loses the CAS race simply re-reads the current generation and retries. No stale snapshot is published because the generation counter is monotonically increasing.
+- **No split-brain risk from dual computation:** A route confers nothing. If two controllers name different nodes, or read at slightly different times, a call that reaches the wrong node is refused there and follows the hint or a refresh.
+- **Subscriptions count for themselves:** Each controller numbers the updates of each subscription from its snapshot on, so no controller waits for another one before it publishes. A controller whose reads of the store fail ends its subscriptions, and the subscribers connect to another controller or keep their last routes.
+- **CAS failure is benign:** A controller that loses the CAS race on the persisted generation goes on from the one that won. Only controllers of 0.9.x number their snapshots by it.
 - **No connection allocation:** Controllers allocate no DSQL connections. Nodes share the cluster's connections through the fleet's connection ledger, whose conditional writes keep the fleet within the cluster's limit.
 
 **Compared to leader election:** The previous design used a DSQL time-based lease for leader election, which had a stale-leader window where two controllers could both believe they were leader. Active-active eliminates this failure mode entirely — there is no leader, so there is no stale leader.
@@ -1070,14 +1113,14 @@ Bundle leases in DSQL are the authoritative fence for workflow commits. The safe
 
 ### Desired vs actual placement safety
 
-The desired-vs-actual split ensures the RoutingSnapshot never advertises ownership that DSQL has not confirmed:
+The desired-vs-actual split ensures that nothing a controller computes makes a node the owner of a bundle:
 
 1. Controller computes desired placement and sends directives to runtimes.
 2. Runtimes attempt to acquire leases in DSQL (may fail due to CAS conflict).
 3. Controller reads actual lease state from DSQL.
-4. Controller publishes snapshot with only actual ownership.
+4. Controller publishes a snapshot with the actual owner of each owned bundle, and the next owner of each bundle between owners.
 
-**Key invariant:** The RoutingSnapshot is always a lagging view of DSQL truth. It may be stale (a lease expired but the snapshot hasn't updated yet), but it never advertises ownership that doesn't exist in DSQL. Stale routing is repaired by NotShardOwner.
+**Key invariant:** Only a committed lease row makes a node an owner. For an owned bundle, the RoutingSnapshot is a lagging view of DSQL truth. For a bundle between owners, it is a hint that can run ahead of the take, and the named node refuses calls until its lease is committed. Both kinds of wrong route are repaired by NotShardOwner.
 
 ### DSQL connections during controller coordination
 
@@ -1085,7 +1128,7 @@ The controller takes no part in DSQL connections, so a controller outage, or con
 
 ### Two-phase drain safety
 
-The two-phase drain protocol ensures routing moves before ownership is relinquished, but routing does not advertise the new owner until DSQL confirms the new lease:
+The two-phase drain protocol moves bundles away from the node without its work being lost:
 
 1. Node marked DRAINING → the controller sends the `DrainDirective`, stops placing bundles on the node, and routing stops sending it new work.
 2. Runtime relinquishes bundles with epoch-checked CAS, without waiting for in-flight work: a transition still in flight for a relinquished bundle is rejected at commit by the epoch fence, and the successor's recovery sweep rebuilds anything not committed.
@@ -1093,7 +1136,7 @@ The two-phase drain protocol ensures routing moves before ownership is relinquis
 4. Controller observes new ownership in DSQL → publishes updated snapshot.
 5. The runtime re-evaluates `SAFE_TO_TERMINATE` on every heartbeat from live counters; the autoscaler reads that verdict through `DescribeNodeDrain` and clears scale-in protection only on it.
 
-**Key invariant:** There is no window where the routing snapshot advertises a new owner that hasn't actually acquired the DSQL lease.
+**Key invariant:** A new owner that a route names before its lease is committed serves nothing for the bundle. It refuses the call, and the caller's edge tries again within the call's own time.
 
 ### Execution-home correctness
 
@@ -1107,21 +1150,21 @@ The previous design had a correctness bug: Start routed by queue partition (prod
 |---|---|---|---|
 | No leader election needed | Active-active with CAS generation | High | Eliminates stale-leader window entirely |
 | At most one bundle owner can commit | DSQL epoch fence in same transaction | High | Depends on DSQL OCC detecting epoch read conflicts |
-| Routing snapshots are monotonically ordered | CAS-protected generation counter in DSQL | High | Any controller can advance; CAS ensures ordering |
-| Routing snapshot reflects only actual ownership | Controller reads DSQL leases, not desired state | High | Desired-vs-actual split is explicit |
+| A subscriber applies updates in order | Each subscription numbers its own updates from its snapshot on | High | A gap makes the subscriber ask for a new snapshot |
+| An owned bundle is routed to its actual owner | Controller reads DSQL leases, not desired state | High | Only a bundle between owners is routed to its next owner, which refuses calls until it holds the lease |
 | Stale routing is recoverable | NotShardOwner + hint + controller refresh + DSQL fallback | High | Multiple recovery paths; request_dedupe ensures retry safety |
 | Controller unavailability does not affect correctness | DSQL leases + cached routing | High | Only rebalance pauses; no node's DSQL connections change |
 | Start and Signal route to same execution-home | Both use hash(namespace_id, workflow_id) | High | Correctness fix from previous design |
 | Commit fencing matches routing path | commit_transition accepts execution-home BundleId from edge | High | Prevents mismatch between routing hash and fencing hash |
-| Node endpoints are deterministic across controllers | Sourced from shard_lease.node_endpoint in DSQL | High | All controllers reading same lease rows produce same endpoint map |
-| Drain does not lose in-flight work | Epoch fence rejects commits for relinquished bundles; successor sweep rebuilds; termination gated on the node's own SAFE_TO_TERMINATE via DescribeNodeDrain | High | Routing advertises the successor only after DSQL confirms its lease |
+| Owners' endpoints are deterministic across controllers | Sourced from shard_lease.node_endpoint in DSQL | High | All controllers reading same lease rows produce the same owners and endpoints |
+| Drain does not lose in-flight work | Epoch fence rejects commits for relinquished bundles; successor sweep rebuilds; termination gated on the node's own SAFE_TO_TERMINATE via DescribeNodeDrain | High | A successor that is named early refuses calls until DSQL confirms its lease |
 
 ### Candidates for TLA+ verification
 
 1. **Epoch-fenced commit protocol** — two concurrent owners, one stale, verify no dual-commit.
 2. **Bundle lease acquire/renew/expire lifecycle** — verify epoch monotonicity and single-owner invariant.
-3. **Routing snapshot generation monotonicity with CAS** — verify no regression across multiple active controllers.
-4. **Two-phase drain** — verify no window where routing advertises unconfirmed ownership.
+3. **Persisted generation with CAS** — verify no regression across multiple active controllers.
+4. **Two-phase drain** — verify that a node named before its take never serves the bundle.
 
 ---
 
@@ -1151,8 +1194,8 @@ The controller binary is a thin process wrapper around the `crates/tokeira-contr
    a. PlacementController service (RuntimeMembership, SubscribeRouting, RefreshBundle, NominateScaleInCandidates, MarkNodeDraining, DescribeNodeDrain)
    b. gRPC health service for ECS health checks
 9. Spawn placement loop (tokio::spawn):
-   a. Every placement_interval_secs: list_bundle_leases → compute_routing_snapshot → advance_generation (CAS) → publish to subscribers
-   b. On CAS conflict: re-read generation, retry
+   a. Every placement_interval_secs, and sooner when a place becomes free: read lease rows → compute desired placement → send directives → publish routes to subscribers
+   b. Beside it, at most every 5 s: advance the persisted generation (CAS)
 10. Await shutdown signal (SIGTERM / ctrl-c via tokio::signal)
 11. Graceful drain:
     a. Cancel the placement loop
@@ -1267,8 +1310,8 @@ cluster_name = "tokeira-prod"
 The binary imports from `tokeira-controller`:
 - `PlacementControllerService` — the tonic gRPC service implementation
 - `LiveMembership` — tracks connected runtime nodes
-- `PlacementEngine` / `compute_routing_snapshot` — computes routing snapshots from lease state
-- `GenerationManager` — CAS-based generation counter for snapshot versioning
+- `PlacementControllerState` — reads the store, computes desired placement and publishes the routes
+- `GenerationManager` — the CAS-based generation that controllers of 0.9.x number their snapshots by
 - `DrainCoordinator` — two-phase drain coordination
 - `ControllerConfig` — library-level configuration (placement parameters, intervals)
 
@@ -1283,70 +1326,27 @@ The binary does NOT contain placement logic — it only:
 
 ```rust
 async fn run_placement_loop(
-    lease_repo: Arc<dyn LeaseRepository>,
-    generation_mgr: Arc<GenerationManager>,
-    placement_engine: Arc<PlacementEngine>,
-    membership: Arc<RwLock<LiveMembership>>,
-    subscribers: Arc<RoutingSubscribers>,
+    state: PlacementControllerState,
     interval: Duration,
     cancel: CancellationToken,
 ) {
-    let mut ticker = tokio::time::interval(interval);
-    let mut previous_generation = generation_mgr.current_generation().await
-        .unwrap_or(GenerationCounter::ZERO);
-
     loop {
-        tokio::select! {
+        // Wait for the next tick, or for a place that a finished recovery freed.
+        let tick = tokio::select! {
             _ = cancel.cancelled() => break,
-            _ = ticker.tick() => {
-                // 1. Read current lease state from DSQL
-                let leases = match lease_repo.list_bundle_leases().await {
-                    Ok(l) => l,
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to read lease state, skipping cycle");
-                        continue;
-                    }
-                };
+            _ = sleep_until(next) => true,
+            _ = state.place_returned() => false,
+        };
 
-                // 2. Compute routing snapshot and delta
-                let membership_guard = membership.read().await;
-                let placement_config = placement_engine.placement_config();
-                let (snapshot, delta) = compute_routing_snapshot(
-                    &membership_guard,
-                    &leases,
-                    &placement_config,
-                    previous_generation,
-                );
-                drop(membership_guard);
+        // One pass: read the lease rows and the rows about the nodes, compute
+        // desired placement, send the directives, publish the routes. A failed
+        // read is logged, and subscribers keep the last routes.
+        let result = publish_pass(tick, /* … */).await;
 
-                // 3. Advance generation via CAS
-                match generation_mgr.advance_generation(previous_generation).await {
-                    Ok(GenerationAdvanceResult::Advanced(gen)) => {
-                        previous_generation = gen;
-                        // 4. Publish to subscribers
-                        subscribers.publish(delta).await;
-                    }
-                    Ok(GenerationAdvanceResult::Conflict(current)) => {
-                        // Another controller advanced — re-read and retry next cycle
-                        previous_generation = current;
-                        tracing::debug!(generation = current.0, "CAS conflict, will retry");
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "generation advance failed");
-                    }
-                }
-
-                // 5. Compute and send desired placement directives
-                let membership_guard = membership.read().await;
-                let directives = compute_desired_placement(
-                    &membership_guard,
-                    &leases,
-                    placement_config.bundle_count,
-                );
-                for directive in directives {
-                    membership_guard.send_directive(directive).await;
-                }
-            }
+        // The persisted generation is advanced beside the loop, at most every
+        // 5 seconds. No route waits for it, and a failure is only logged.
+        if tick && result.is_ok() && no_update_under_way {
+            spawn(state.update_generation(next));
         }
     }
 }
@@ -1355,11 +1355,11 @@ async fn run_placement_loop(
 ### Deployment
 
 - Runs as an ECS REPLICA service (1-3 instances, `cp-control` capacity provider)
-- Active-active: all instances run independently, CAS on generation counter prevents conflicting snapshots
+- Active-active: all instances run independently, and each numbers the updates of its own subscriptions
 - No leader election needed (unlike the autoscaler which uses a shard lease)
 - Health check: gRPC health service (`grpc.health.v1.Health`) for ECS health monitoring
 - Resource requirements: minimal (no workflow execution, no history storage) — 0.5 vCPU, 1 GiB RAM per instance
-- The controller's own DSQL connection pool is small (5-10 connections) since it only reads lease rows and performs CAS updates on singleton rows
+- The controller's own DSQL connection pool is small (5-10 connections) since it only reads lease rows, keeps one small row for each node, and performs CAS updates on singleton rows
 
 ### Metrics Exposed
 
@@ -1367,15 +1367,17 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `tokeira_controller_placement_cycles_total` | Counter | `result={success,cas_conflict,error}` | Placement loop iterations |
-| `tokeira_controller_placement_duration_seconds` | Histogram | — | Time per placement cycle |
-| `tokeira_controller_active_nodes` | Gauge | — | Number of active runtime nodes in membership |
-| `tokeira_controller_draining_nodes` | Gauge | — | Number of nodes in drain state |
-| `tokeira_controller_owned_bundles` | Gauge | — | Total bundles with active owners |
-| `tokeira_controller_unowned_bundles` | Gauge | — | Bundles without an owner |
-| `tokeira_controller_routing_generation` | Gauge | — | Current routing snapshot generation |
-| `tokeira_controller_routing_subscribers` | Gauge | — | Active routing subscription count |
-| `tokeira_controller_membership_streams` | Gauge | — | Active membership stream count |
+| `tokeira_controller_placement_loop_duration_seconds` | Histogram | — | Time of one placement pass |
+| `tokeira_controller_generation_cas_total` | Counter | `outcome={success,conflict,error}` | Attempts to advance the persisted generation |
+| `tokeira_controller_routing_snapshot_size` | Gauge | — | Bundles in the published routing table |
+| `tokeira_controller_bundle_ownership_churn_total` | Counter | — | Bundles whose route was new or different in a published table |
+| `tokeira_controller_drain_active_nodes` | Gauge | — | Nodes that are draining now, without those that have gone silent |
+| `tokeira_controller_membership_nodes_total` | Gauge | — | Nodes in the controller's membership |
+| `tokeira_store_upgrade_shard_count` | Gauge | — | Shards of the store |
+| `tokeira_store_upgrade_moved_shard_count` | Gauge | — | Shards that the current release has taken over |
+| `tokeira_store_upgrade_is_finished` | Gauge | — | 1 once the store's upgrade has ended, otherwise 0 |
+
+Each controller reports the same totals of the store in the last three. They must not be added up across controllers.
 
 ---
 
@@ -1407,7 +1409,7 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 
 ### Property 5: Bundle ownership consistency
 
-*For any* set of `BundleLease` rows where each bundle has at most one owner, `compute_routing_snapshot` SHALL produce a `RoutingSnapshot` where each bundle maps to at most one `BundleOwner`, and that owner's `node_id` and `epoch` match the lease row.
+*For any* set of `BundleLease` rows where each bundle has at most one owner, the published `RoutingSnapshot` SHALL map each bundle to at most one `BundleOwner`. For a held lease, that owner's `node_id` and `epoch` match the lease row. For a free or lapsed one, the epoch matches the row and the node is the next owner.
 
 **Validates: Requirements 4.1.1, 4.1.7**
 
@@ -1429,13 +1431,19 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 
 **Validates: Requirements 9.2.1**
 
+### Property 9: Polls end when their queue has moved, and only then
+
+*For any* sequence of routes, a poll without a task SHALL end empty because of them only if they name another node as its queue's home and also did so half a second earlier. It SHALL have ended when they have named another node for half a second without a break.
+
+**Validates: Requirements 6.2.4, 6.2.5**
+
 ## Error Handling
 
 ### Active-Active Controller Coordination Failures
 
-- If DSQL is unreachable, the controller retries with exponential backoff. It does not publish stale snapshots.
-- If the CAS generation advance fails (another controller advanced first), the controller re-reads the current generation and retries.
-- Multiple controllers racing to advance the generation is safe — CAS ensures exactly one succeeds per increment.
+- If DSQL is unreachable, the controller tries again at its next pass. It publishes no routes from a failed read, and it ends its routing subscriptions once its last good read is several intervals old, so that a subscriber can try another controller. The subscriber keeps its last routes meanwhile.
+- If the CAS generation advance fails (another controller advanced first), the controller goes on from the generation that won.
+- Multiple controllers racing to advance the generation is safe — CAS ensures exactly one succeeds per increment, and no snapshot waits for it.
 
 ### Membership Stream Failures
 
@@ -1466,10 +1474,11 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 | Property 2: Bundle-for-partition determinism | `tokeira-types/src/routing.rs` | Generate random QueuePartition values and bundle counts 1..256. Assert same input -> same output, result in range. |
 | Property 3: Routing snapshot delta round-trip | `tokeira-types/src/routing.rs` | Generate random snapshots and deltas with matching base_generation. Apply delta, verify entries match. Generate mismatched base_generation, verify Err. |
 | Property 4: Generation monotonicity | `tokeira-types/src/routing.rs` | Generate sequences of deltas with increasing generations and correct base_generation chaining. Apply in order, verify generation always increases. |
-| Property 5: Bundle ownership consistency | `tokeira-controller/src/placement.rs` | Generate random BundleLease sets (at most one owner per bundle). Compute snapshot, verify 1:1 mapping with epoch. |
+| Property 5: Bundle ownership consistency | `tokeira-controller/src/connect_service/tests/upgrades/` | Run controllers against stores with held, released and lapsed leases. Verify that each bundle has one route, with the owner and epoch of a held lease's row, and the next owner of a bundle between owners. |
 | Property 6: Queue partition distribution | `tokeira-types/src/routing.rs` | Generate 10,000 random keys with deterministic seed, compute partitions, chi-squared test for uniformity. |
 | Property 7: Execution-home consistency | `tokeira-types/src/routing.rs` | Generate random (namespace_id, workflow_id) pairs, verify execution_home_bundle produces same result for same input. |
 | Property 8: A budget directive changes nothing | `tokeira-runtime/src/membership.rs` | Generate sequences of owned and view-decoded directives; verify the heartbeat, drain state, owned shards and leases are unchanged. |
+| Property 9: Polls end when their queue has moved | `tokeira-edge/src/routing.rs` | Generate owners (this node, another, none) and the times between them on a paused clock. Check who owned the queue when the router's future ended and half a second before, and that it never outlasts half a second of another owner. |
 
 ### Unit Tests
 
@@ -1485,5 +1494,5 @@ The controller binary exposes the following Prometheus metrics on the metrics en
 ### Integration Tests
 
 - **End-to-end routing:** Start controller + 2 runtimes + 1 edge. Verify edge routes Start and Signal for same workflow_id to same runtime. Kill one runtime, verify edge recovers via NotShardOwner with hints.
-- **Active-active controllers:** Start 2 controllers. Verify both can serve routing snapshots. Verify CAS generation ordering.
+- **Active-active controllers:** Start 2 controllers. Verify both can serve routing snapshots, and that each subscription's updates are numbered from its own snapshot on.
 - **Two-phase drain:** Mark a runtime as draining. Verify routing moves first, then ownership relinquished, then SAFE_TO_TERMINATE reported.

@@ -19,6 +19,10 @@ use crate::{
 #[path = "outbound_delivery_tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "exact_delivery_tests.rs"]
+mod exact_tests;
+
 impl<R: RunRepository + 'static> TokeiraRuntime<R> {
     /// Install the bootstrap-validated transport used by the owned recovery driver.
     pub fn set_outbound_delivery_transport(&self, transport: Arc<dyn OutboundDeliveryTransport>) {
@@ -44,6 +48,14 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         );
     }
 
+    /// Where whoever follows an upgrade says which shards have yet to move. The
+    /// recovery driver then tries the work again that waited for a shard, as soon
+    /// as the shard has moved.
+    #[must_use]
+    pub fn unmoved_shards(&self) -> crate::UnmovedShards {
+        self.outbound_publisher.unmoved_shards.clone()
+    }
+
     /// Apply an authenticated committed reference at its current destination home.
     /// A remote request must carry a durable source lease; single-node unfenced
     /// execution has no peer route and uses the local handler directly.
@@ -60,6 +72,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let Some(attempt) = Attempt::capture(&self.shard_owner, reference.destination_home) else {
             return OutboundDeliveryOutcome::NotOwner;
         };
+        if reference.phase.system_call_id().is_some() {
+            return self
+                .outbound_publisher
+                .receive_system(&reference, attempt, &self.shard_owner)
+                .await;
+        }
         match self
             .outbound_publisher
             .receive_outbound(&reference, attempt, &self.shard_owner)

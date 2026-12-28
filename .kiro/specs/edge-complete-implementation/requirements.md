@@ -286,8 +286,8 @@ The table below maps every gap identified in `reference/proto-field-audit.md` to
 3. WHEN the History_Serializer serializes a `WorkflowExecutionStarted` event for a child workflow, THE History_Serializer SHALL populate `parent_initiated_event_id` with the event ID of the `StartChildWorkflowExecutionInitiated` event in the parent's history.
 4. WHEN the History_Serializer serializes a `WorkflowExecutionStarted` event for a continued-as-new run, THE History_Serializer SHALL populate `continued_failure` with the failure from the predecessor run if the predecessor failed.
 5. WHEN the History_Serializer serializes a `WorkflowExecutionStarted` event for a continued-as-new or retried run, THE History_Serializer SHALL populate `last_completion_result` with the result from the last successful run in the chain.
-6. THE History_Serializer SHALL populate `original_execution_run_id` with the run ID of the original run that started the execution chain (before any retries or continue-as-new).
-7. THE History_Serializer SHALL populate `first_execution_run_id` with the run ID of the first run in the current retry chain.
+6. THE History_Serializer SHALL populate `original_execution_run_id` with the run's own run ID, also for a retried, cron or continued-as-new run. A run that a reset created SHALL keep the ID in the start event that it copies (`service/history/workflow/mutable_state_impl.go:2929-2936,2999-3008 @ v1.32.0`).
+7. THE History_Serializer SHALL populate `first_execution_run_id` with the run ID of the first run in the execution chain of retries, cron runs and continue-as-new, which is the run itself for a run that begins a chain, also as a child (`service/history/workflow/mutable_state_impl.go:2893-2904,6256` and `service/history/workflow/retry.go:158 @ v1.32.0`).
 8. WHEN the kernel emits a `WorkflowExecutionStarted` event, THE kernel SHALL include parent workflow metadata, continued failure, last completion result, and execution chain run IDs in the event data.
 
 ### Requirement 3.2: WorkflowExecutionContinuedAsNew — missing fields
@@ -363,7 +363,7 @@ The table below maps every gap identified in `reference/proto-field-audit.md` to
 
 1. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `history_archival_state` and `visibility_archival_state` from the namespace's configuration rather than hardcoding them to defaults.
 2. IF Tokeira does not support archival, THEN THE Edge_Layer SHALL set archival state to `ARCHIVAL_STATE_DISABLED` and document archival as unsupported.
-3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `clusters` and `failover_version` from the namespace's configuration rather than hardcoding them to empty/zero.
+3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `clusters` from the namespace's configuration rather than leaving it empty, and SHALL answer the `failover_version` 0 of a namespace that isn't global.
 
 ### Requirement 4.5: Cluster info fields
 
@@ -372,7 +372,7 @@ The table below maps every gap identified in `reference/proto-field-audit.md` to
 #### Acceptance Criteria
 
 1. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `supported_clients` with the SDK client versions that Tokeira supports.
-2. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `version_info` with the Tokeira server version and supported feature set.
+2. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `version_info` with the Tokeira server version.
 3. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `history_shard_count` from the actual shard configuration rather than hardcoding 0.
 
 ### Requirement 4.6: Worker versioning capabilities on PollerInfo

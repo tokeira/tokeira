@@ -137,71 +137,76 @@ crate::public_methods!(dispatch);
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cluster::tests::{on_cluster_stack, run_paused};
     use std::time::Duration;
 
-    #[tokio::test(start_paused = true)]
-    async fn deadline_metadata_uses_remaining_time_and_respects_explicit_or_missing_headers() {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        tokio::time::advance(Duration::from_secs(2)).await;
-        let automatic = request((), &Metadata::default(), Some(deadline)).unwrap();
-        let mut client = Request::new(());
-        client.set_timeout(Duration::from_secs(3));
-        assert_eq!(
-            automatic.metadata().get("grpc-timeout"),
-            client.metadata().get("grpc-timeout")
-        );
-        for value in [b"500m".as_slice(), b"120S", b"malformed"] {
-            let explicit = Metadata {
-                entries: vec![("grpc-timeout".into(), value.to_vec())],
-            };
+    #[test]
+    fn deadline_metadata_uses_remaining_time_and_respects_explicit_or_missing_headers() {
+        run_paused(async || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            tokio::time::advance(Duration::from_secs(2)).await;
+            let automatic = request((), &Metadata::default(), Some(deadline)).unwrap();
+            let mut client = Request::new(());
+            client.set_timeout(Duration::from_secs(3));
             assert_eq!(
-                request((), &explicit, Some(deadline))
+                automatic.metadata().get("grpc-timeout"),
+                client.metadata().get("grpc-timeout")
+            );
+            for value in [b"500m".as_slice(), b"120S", b"malformed"] {
+                let explicit = Metadata {
+                    entries: vec![("grpc-timeout".into(), value.to_vec())],
+                };
+                assert_eq!(
+                    request((), &explicit, Some(deadline))
+                        .unwrap()
+                        .metadata()
+                        .get("grpc-timeout")
+                        .unwrap()
+                        .as_bytes(),
+                    value
+                );
+            }
+            assert!(
+                request((), &Metadata::default(), None)
                     .unwrap()
                     .metadata()
                     .get("grpc-timeout")
-                    .unwrap()
-                    .as_bytes(),
-                value
+                    .is_none()
             );
-        }
-        assert!(
-            request((), &Metadata::default(), None)
-                .unwrap()
-                .metadata()
-                .get("grpc-timeout")
-                .is_none()
-        );
+        });
     }
 
     #[test]
     fn status_and_metadata_keep_details_and_duplicate_binary_values() {
-        let source = Metadata {
-            entries: vec![
-                ("x-caller".into(), b"worker".to_vec()),
-                ("x-proof-bin".into(), vec![0, 255]),
-                ("x-proof-bin".into(), vec![1, 254]),
-            ],
-        };
-        let request = request((), &source, None).unwrap();
-        let captured = metadata(request.metadata());
-        let roundtrip = request_to_metadata(&captured);
-        assert_eq!(captured, roundtrip);
-        let status = Status::with_details_and_metadata(
-            tonic::Code::AlreadyExists,
-            "duplicate",
-            vec![0, 127, 255].into(),
-            request.metadata().clone(),
-        );
-        let reply = Reply::status(status);
-        assert_eq!(reply.metadata, captured);
-        assert_eq!(
-            reply.outcome.unwrap_err(),
-            RpcStatus {
-                code: 6,
-                message: "duplicate".into(),
-                details: vec![0, 127, 255]
-            }
-        );
+        on_cluster_stack(|| {
+            let source = Metadata {
+                entries: vec![
+                    ("x-caller".into(), b"worker".to_vec()),
+                    ("x-proof-bin".into(), vec![0, 255]),
+                    ("x-proof-bin".into(), vec![1, 254]),
+                ],
+            };
+            let request = request((), &source, None).unwrap();
+            let captured = metadata(request.metadata());
+            let roundtrip = request_to_metadata(&captured);
+            assert_eq!(captured, roundtrip);
+            let status = Status::with_details_and_metadata(
+                tonic::Code::AlreadyExists,
+                "duplicate",
+                vec![0, 127, 255].into(),
+                request.metadata().clone(),
+            );
+            let reply = Reply::status(status);
+            assert_eq!(reply.metadata, captured);
+            assert_eq!(
+                reply.outcome.unwrap_err(),
+                RpcStatus {
+                    code: 6,
+                    message: "duplicate".into(),
+                    details: vec![0, 127, 255]
+                }
+            );
+        });
     }
     fn request_to_metadata(value: &Metadata) -> Metadata {
         metadata(request((), value, None).unwrap().metadata())

@@ -1,0 +1,5 @@
+kind: changed
+body: Workflow starts refuse external callback URLs by default and allow up to 2,000 callbacks per execution. Nexus workers receive temporal://system for completion.
+time: 2026-12-13T22:24:27+00:00
+custom:
+    Slice: 8d512c47-0cd6-4f6e-96f1-8c06e54307ee

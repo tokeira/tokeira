@@ -1,6 +1,7 @@
 //! Runtime metric definitions and recording helpers.
 
 use metrics::{counter, gauge, histogram};
+use tokeira_kernel::{NexusCompletionOutcome, NexusResolution};
 use tokeira_observability::{
     NotShardOwnerOperationLabel, OutcomeLabel, QueryBufferOutcomeLabel, QueryDispatchOutcomeLabel,
     QueryDispatchPathLabel, RetryOutcomeLabel,
@@ -14,9 +15,14 @@ use tokeira_types::{
 
 use crate::worker_compute::{ObserveResult, ScalerSuppression, WorkerComputeProviderTargetKind};
 
+/// Successful writes rebuilding deliveries that a deployment with routing history has lost. The
+/// first write after an upgrade adds them to a record that never had any, and doesn't count.
+pub const QUEUE_ROUTING_RESEEDS_TOTAL: &str = "tokeira_runtime_queue_routing_reseeds_total";
+
 /// Workflow hint admission attempts by bounded source and outcome labels.
 pub const WORKFLOW_OFFER_ADMISSIONS_TOTAL: &str = "tokeira_runtime_workflow_offer_admissions_total";
-/// Workflow hint refusals by count or aggregate serialized-byte bound.
+/// Workflow hints refused, or given up for a more urgent one, by count or aggregate
+/// serialized-byte bound.
 pub const WORKFLOW_OFFER_SATURATION_TOTAL: &str = "tokeira_runtime_workflow_offer_saturation_total";
 /// Queue-home acquisition cleanup by cancellation, deadline or shutdown.
 pub const WORKFLOW_OFFER_RETIREMENTS_TOTAL: &str =
@@ -56,6 +62,9 @@ pub const WORKFLOW_OFFER_SWEEP_SKIPPED_TOTAL: &str =
 pub const WORKFLOW_DISPATCH_READS_TOTAL: &str = "tokeira_runtime_workflow_dispatch_reads_total";
 /// Examined workflow candidates skipped, labelled only by a bounded reason.
 pub const WORKFLOW_DISPATCH_SKIPS_TOTAL: &str = "tokeira_runtime_workflow_dispatch_skips_total";
+/// Runs that a task queue's statistics left out, so that they read low, labelled only
+/// by a bounded reason.
+pub const QUEUE_STATS_SKIPS_TOTAL: &str = "tokeira_runtime_queue_stats_skips_total";
 /// Workflow offers admitted by durable discovery.
 pub const WORKFLOW_DISPATCH_ADMISSIONS_TOTAL: &str =
     "tokeira_runtime_workflow_dispatch_admissions_total";
@@ -95,35 +104,45 @@ pub const LANE_ACTIVE_ACTIVATIONS: &str = "tokeira_runtime_lane_active_activatio
 /// for a run past its share, `overloaded` for a lane past its budget.
 pub const LANE_REFUSALS_TOTAL: &str = "tokeira_runtime_lane_refusals_total";
 pub const NOT_SHARD_OWNER_TOTAL: &str = "tokeira_runtime_not_shard_owner_total";
+/// Attempts to take a direct query to another node, by outcome.
+pub const QUERY_DISPATCH_CALLS_TOTAL: &str = "tokeira_runtime_query_dispatch_calls_total";
 pub const QUERY_DISPATCH_TOTAL: &str = "tokeira_runtime_query_dispatch_total";
 pub const QUERY_BUFFER_WAIT_SECONDS: &str = "tokeira_runtime_query_buffer_wait_seconds";
 pub const WORKFLOW_TASK_STARTED_TOTAL: &str = "tokeira_runtime_workflow_task_started_total";
+/// Workflow-task completion calls, one per call, by `outcome`:
+/// `success` when the completion committed; `rejected` when the call was
+/// refused and its own transition committed nothing (a stale token or task, a
+/// version or page check, an invalid command, a heartbeat timeout; a failed or
+/// timed-out task may be recorded in its place); `failure` when storage failed
+/// or the commit lost a conflict. Refusals the edge makes before the runtime
+/// sees the call, and a forwarded call that got no answer from its owner, are
+/// counted by the edge's request metrics instead.
 pub const WORKFLOW_TASK_COMPLETED_TOTAL: &str = "tokeira_runtime_workflow_task_completed_total";
 pub const WORKFLOW_TASK_TIMED_OUT_TOTAL: &str = "tokeira_runtime_workflow_task_timed_out_total";
 /// Workflow-task starts whose recorded Advice suggested continue-as-new, one
 /// increment per reason (`WorkflowSuggestContinueAsNewCount`,
-/// `workflow_task_state_machine.go:539-548 @ v1.31.0`).
+/// `workflow_task_state_machine.go:551-560 @ v1.32.0`).
 pub const WORKFLOW_SUGGEST_CONTINUE_AS_NEW_TOTAL: &str =
     "tokeira_runtime_workflow_suggest_continue_as_new_total";
 /// Speculative workflow task that MATERIALIZED into history (worker returned
 /// commands, heartbeat, interleaved events, or an update acceptance) — the
 /// bridge renames this to Temporal's `speculative_workflow_task_commits`
-/// (metric_defs.go:940 @ v1.31.0; spec speculative-wft M.1).
+/// (metric_defs.go:998 @ v1.32.0; spec speculative-wft M.1).
 pub const SPECULATIVE_WFT_COMMITS_TOTAL: &str =
     "tokeira_runtime_speculative_workflow_task_commits_total";
 /// Speculative workflow task that was DISCARDED without a trace (rejection-only
 /// completion in the drop window) — renamed to Temporal's
-/// `speculative_workflow_task_rollbacks` (metric_defs.go:941 @ v1.31.0).
+/// `speculative_workflow_task_rollbacks` (metric_defs.go:999 @ v1.32.0).
 pub const SPECULATIVE_WFT_ROLLBACKS_TOTAL: &str =
     "tokeira_runtime_speculative_workflow_task_rollbacks_total";
 /// One in-memory speculative-WFT timer task processed — renamed to Temporal's
 /// generic `task_requests`, tagged `operation=TimerActiveTaskSpeculative
-/// WorkflowTaskTimeout` (queues/metrics.go:93-97 @ v1.31.0).
+/// WorkflowTaskTimeout` (queues/metrics.go:93-97 @ v1.32.0).
 pub const SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL: &str =
     "tokeira_runtime_speculative_timer_task_requests_total";
 /// A speculative workflow task that timed out on its START-to-close deadline —
 /// renamed to Temporal's `start_to_close_timeout`, same operation tag
-/// (metric_defs.go:964 + timer_queue_active_task_executor.go:424-437 @ v1.31.0).
+/// (metric_defs.go:1023 + timer_queue_active_task_executor.go:429-442 @ v1.32.0).
 pub const SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL: &str =
     "tokeira_runtime_speculative_start_to_close_timeout_total";
 pub const ACTIVITY_TASK_STARTED_TOTAL: &str = "tokeira_runtime_activity_task_started_total";
@@ -177,8 +196,8 @@ pub const WORKER_COMPUTE_METRIC_LABEL_KEYS: &[(&str, &[&str])] = &[
 ];
 
 // Outbound Nexus requests the runtime (history-service analogue) makes on a caller's
-// behalf. v1.31.0 records these in the history service (`OutboundRequestCounter`,
-// `components/nexusoperations/executors.go:320-331 @ v1.31.0`); tokeira observes them at two
+// behalf. v1.32.0 records these in the history service (`OutboundRequestCounter`,
+// `components/nexusoperations/executors.go:318-329 @ v1.32.0`); tokeira observes them at two
 // sites that both record this one metric — the External-endpoint HTTP `start_operation` in
 // the publisher, and the worker-endpoint StartOperation resolved by a worker's
 // `RespondNexusTask{Completed,Failed}` at the edge (which calls these helpers across the
@@ -186,12 +205,65 @@ pub const WORKER_COMPUTE_METRIC_LABEL_KEYS: &[(&str, &[&str])] = &[
 // `nexus_outbound_requests` / `nexus_outbound_latency`.
 pub const NEXUS_OUTBOUND_REQUESTS_TOTAL: &str = "tokeira_runtime_nexus_outbound_requests_total";
 pub const NEXUS_OUTBOUND_LATENCY_SECONDS: &str = "tokeira_runtime_nexus_outbound_latency_seconds";
+/// Deliveries stopped after repeated conversion failures, by namespace and
+/// method. A stop leaves the operation pending, so it has no terminal outcome.
+pub const NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL: &str =
+    "tokeira_runtime_nexus_outbound_delivery_stops_total";
+/// Calls that took a Nexus task to its queue's home at another node, by outcome.
+pub const NEXUS_DISPATCH_CALLS_TOTAL: &str = "tokeira_runtime_nexus_dispatch_calls_total";
+/// Deliveries put off because their endpoint had its full number of open calls.
+pub const NEXUS_WAITS_FOR_PLACE_TOTAL: &str = "tokeira_runtime_nexus_waits_for_place_total";
+/// Times to answer a Nexus task that ended while no node had the task, or after its
+/// queue's home had failed with it, by reason.
+pub const NEXUS_UNSENT_TASKS_TOTAL: &str = "tokeira_runtime_nexus_unsent_tasks_total";
+
+/// Workflow operations that returned a result.
+pub const NEXUS_OPERATION_SUCCESS_TOTAL: &str = "tokeira_runtime_nexus_operation_success_total";
+/// Terminal failures, excluding failures that will be retried.
+pub const NEXUS_OPERATION_FAIL_TOTAL: &str = "tokeira_runtime_nexus_operation_fail_total";
+/// Canceled operations, independent of cancellation delivery attempts.
+pub const NEXUS_OPERATION_CANCEL_TOTAL: &str = "tokeira_runtime_nexus_operation_cancel_total";
+/// Expired operations by the deadline that fired.
+pub const NEXUS_OPERATION_TIMEOUT_TOTAL: &str = "tokeira_runtime_nexus_operation_timeout_total";
+/// Caller latency including all attempts, measured from the original schedule.
+pub const NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS: &str =
+    "tokeira_runtime_nexus_operation_schedule_to_close_latency_seconds";
+
+/// Delay until an async start, or until close if no start was recorded.
+pub const NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS: &str =
+    "tokeira_runtime_nexus_operation_schedule_to_start_latency_seconds";
+/// Time spent running asynchronously, by terminal outcome.
+pub const NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS: &str =
+    "tokeira_runtime_nexus_operation_start_to_close_latency_seconds";
+
+/// Time from the dispatch of this attempt until accepted pickup.
+pub const TASK_SCHEDULE_TO_START_LATENCY_SECONDS: &str =
+    "tokeira_runtime_task_schedule_to_start_latency_seconds";
+/// Time from the initial schedule until a terminal timeout, including retries.
+pub const ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS: &str =
+    "tokeira_runtime_activity_schedule_to_close_latency_seconds";
+/// Fired activity deadlines, including retried attempts.
+pub const ACTIVITY_TASK_TIMEOUT_TOTAL: &str = "tokeira_runtime_activity_task_timeout_total";
+/// Timeouts that close the activity.
+pub const ACTIVITY_TIMEOUT_TOTAL: &str = "tokeira_runtime_activity_timeout_total";
+/// Standalone terminations, excluding repeated requests.
+pub const ACTIVITY_TERMINATE_TOTAL: &str = "tokeira_runtime_activity_terminate_total";
+/// Accepted heartbeats, including failure checkpoints.
+pub const ACTIVITY_HEARTBEAT_COUNT_TOTAL: &str = "tokeira_runtime_activity_heartbeat_count_total";
+/// Encoded activity payload bytes, counted only for nonempty payloads.
+pub const ACTIVITY_PAYLOAD_SIZE_TOTAL: &str = "tokeira_runtime_activity_payload_size_total";
 
 /// Discovery observations, including repeated observations of unresolved work.
 pub const OUTBOUND_PENDING_OBSERVATIONS_TOTAL: &str =
     "tokeira_runtime_outbound_pending_observations_total";
-/// Attempt outcomes: advanced, retrying, blocked_by_data or obsolete only.
+/// Attempt outcomes: advanced, retrying, waiting, blocked_by_data or obsolete only.
+/// "waiting" means that the endpoint had no place, so no attempt was made.
 pub const OUTBOUND_ATTEMPTS_TOTAL: &str = "tokeira_runtime_outbound_attempts_total";
+/// Delivery refusals, with no caller-controlled destination labels. The `task`
+/// is nexus_start, nexus_cancel or callback for a destination that is down, and
+/// nexus_endpoint for a call that waits for its endpoint to be created.
+pub const OUTBOUND_CIRCUIT_BREAKER_BLOCKED_TOTAL: &str =
+    "tokeira_runtime_outbound_circuit_breaker_blocked_total";
 
 /// Each start-admission signal's value, labelled by `signal`: seconds for a
 /// latency, a ratio for `commit_failures`. NaN while the signal has too few
@@ -252,6 +324,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ADMISSION_STARTS_WOULD_REFUSE_TOTAL, MetricType::Counter),
     (OUTBOUND_PENDING_OBSERVATIONS_TOTAL, MetricType::Counter),
     (OUTBOUND_ATTEMPTS_TOTAL, MetricType::Counter),
+    (QUEUE_ROUTING_RESEEDS_TOTAL, MetricType::Counter),
     (WORKFLOW_OFFER_ADMISSIONS_TOTAL, MetricType::Counter),
     (WORKFLOW_OFFER_SWEEP_EXAMINED_TOTAL, MetricType::Counter),
     (WORKFLOW_OFFER_SWEEP_ENQUEUED_TOTAL, MetricType::Counter),
@@ -266,6 +339,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (ACTIVITY_OFFER_RETIREMENTS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_READS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_SKIPS_TOTAL, MetricType::Counter),
+    (QUEUE_STATS_SKIPS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_ADMISSIONS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_SLICE_YIELDS_TOTAL, MetricType::Counter),
     (WORKFLOW_DISPATCH_CAPACITY_BLOCKS_TOTAL, MetricType::Counter),
@@ -290,12 +364,20 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (LANE_ACTIVE_ACTIVATIONS, MetricType::Gauge),
     (LANE_REFUSALS_TOTAL, MetricType::Counter),
     (NOT_SHARD_OWNER_TOTAL, MetricType::Counter),
+    (QUERY_DISPATCH_CALLS_TOTAL, MetricType::Counter),
     (QUERY_DISPATCH_TOTAL, MetricType::Counter),
     (QUERY_BUFFER_WAIT_SECONDS, MetricType::DurationHistogram),
     (WORKFLOW_TASK_STARTED_TOTAL, MetricType::Counter),
     (WORKFLOW_SUGGEST_CONTINUE_AS_NEW_TOTAL, MetricType::Counter),
     (WORKFLOW_TASK_COMPLETED_TOTAL, MetricType::Counter),
     (WORKFLOW_TASK_TIMED_OUT_TOTAL, MetricType::Counter),
+    (SPECULATIVE_WFT_COMMITS_TOTAL, MetricType::Counter),
+    (SPECULATIVE_WFT_ROLLBACKS_TOTAL, MetricType::Counter),
+    (SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL, MetricType::Counter),
+    (
+        SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL,
+        MetricType::Counter,
+    ),
     (ACTIVITY_TASK_STARTED_TOTAL, MetricType::Counter),
     (ACTIVITY_TASK_COMPLETED_TOTAL, MetricType::Counter),
     (ACTIVITY_TASK_FAILED_TOTAL, MetricType::Counter),
@@ -326,7 +408,40 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
         MetricType::DurationHistogram,
     ),
     (WORKER_COMPUTE_HEALTH, MetricType::Gauge),
+    (
+        TASK_SCHEDULE_TO_START_LATENCY_SECONDS,
+        MetricType::DurationHistogram,
+    ),
+    (
+        ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS,
+        MetricType::DurationHistogram,
+    ),
+    (ACTIVITY_TASK_TIMEOUT_TOTAL, MetricType::Counter),
+    (ACTIVITY_TIMEOUT_TOTAL, MetricType::Counter),
+    (ACTIVITY_TERMINATE_TOTAL, MetricType::Counter),
+    (ACTIVITY_HEARTBEAT_COUNT_TOTAL, MetricType::Counter),
+    (ACTIVITY_PAYLOAD_SIZE_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_SUCCESS_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_FAIL_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_CANCEL_TOTAL, MetricType::Counter),
+    (NEXUS_OPERATION_TIMEOUT_TOTAL, MetricType::Counter),
+    (
+        NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS,
+        MetricType::Histogram,
+    ),
+    (
+        NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS,
+        MetricType::Histogram,
+    ),
+    (
+        NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS,
+        MetricType::Histogram,
+    ),
     (NEXUS_OUTBOUND_REQUESTS_TOTAL, MetricType::Counter),
+    (NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL, MetricType::Counter),
+    (NEXUS_DISPATCH_CALLS_TOTAL, MetricType::Counter),
+    (NEXUS_WAITS_FOR_PLACE_TOTAL, MetricType::Counter),
+    (NEXUS_UNSENT_TASKS_TOTAL, MetricType::Counter),
     (
         NEXUS_OUTBOUND_LATENCY_SECONDS,
         MetricType::DurationHistogram,
@@ -483,12 +598,273 @@ pub fn record_broker_publish(queue: &QueueKey) {
     .increment(1);
 }
 
+// The namespace and queue remain in the same scope when breakdown is off.
+// Only the queue value changes (common/metrics/task_queues.go:13-26,64-79
+// and common/dynamicconfig/constants.go:1361-1366 @ v1.32.0).
+fn activity_queue_label(queue: &str) -> String {
+    #[cfg(feature = "conformance")]
+    if crate::conformance::reads().get_bool("metrics.breakdownByTaskQueue") == Some(false) {
+        return "__omitted__".into();
+    }
+    queue.to_owned()
+}
+
+/// Record only a new worker pickup. Backoff and start delay precede dispatch
+/// (chasm/lib/activity/activity.go:291-317,362-380 and
+/// service/history/api/recordactivitytaskstarted/api.go:261-282 @ v1.32.0).
+pub fn record_activity_pickup(namespace: &str, queue: &str, wait: std::time::Duration) {
+    histogram!(TASK_SCHEDULE_TO_START_LATENCY_SECONDS,
+        "namespace" => namespace.to_owned(), "operation" => "RecordActivityTaskStarted",
+        "partition" => "__normal__", "service_name" => "history",
+        "task_type" => "Activity", "taskqueue" => activity_queue_label(queue)
+    )
+    .record(wait.as_secs_f64());
+}
+
+/// A present, empty checkpoint counts as a heartbeat with no payload bytes
+/// (chasm/lib/activity/activity.go:2123-2138 and
+/// service/history/workflow/mutable_state_impl.go:2117-2127 @ v1.32.0).
+pub fn record_activity_heartbeat(namespace: &str, bytes: usize) {
+    counter!(ACTIVITY_HEARTBEAT_COUNT_TOTAL,
+        "namespace" => namespace.to_owned(), "service_name" => "history",
+        "operation" => "RecordActivityTaskHeartbeat", "has_details" => (bytes > 0).to_string()
+    )
+    .increment(1);
+    if bytes > 0 {
+        counter!(ACTIVITY_PAYLOAD_SIZE_TOTAL,
+            "namespace" => namespace.to_owned(), "service_name" => "history",
+            "operation" => "RecordActivityTaskHeartbeat"
+        )
+        .increment(bytes as u64);
+    }
+}
+
+/// History's activity dimensions, independent of the attempt that closed
+/// (common/metrics/activity.go:9-29 @ v1.32.0).
+#[derive(Debug)]
+pub struct ActivityMetrics<'a> {
+    namespace: &'a str,
+    queue: &'a str,
+    activity: &'a str,
+    workflow: &'a str,
+    behavior: &'static str,
+}
+
+impl<'a> ActivityMetrics<'a> {
+    /// A standalone execution has no owning workflow or workflow version
+    /// (chasm/lib/activity/activity.go:71,2085-2104 @ v1.32.0).
+    pub fn standalone(namespace: &'a str, queue: &'a str, activity: &'a str) -> Self {
+        Self {
+            namespace,
+            queue,
+            activity,
+            workflow: "__temporal_standalone_activity__",
+            behavior: "Unspecified",
+        }
+    }
+
+    pub(crate) fn workflow(
+        namespace: &'a str,
+        state: &'a tokeira_kernel::WorkflowState,
+        activity: &'a tokeira_kernel::ActivityState,
+    ) -> Self {
+        let behavior = match state.effective_behavior() {
+            tokeira_kernel::VersioningBehavior::Unspecified => "Unspecified",
+            tokeira_kernel::VersioningBehavior::Pinned => "Pinned",
+            tokeira_kernel::VersioningBehavior::AutoUpgrade => "AutoUpgrade",
+        };
+        Self {
+            namespace,
+            queue: &activity.task_queue.0,
+            activity: &activity.activity_type,
+            workflow: &state.workflow_type.0,
+            behavior,
+        }
+    }
+
+    fn labels(&self, operation: &'static str) -> Vec<metrics::Label> {
+        vec![
+            metrics::Label::new("namespace", self.namespace.to_owned()),
+            metrics::Label::new("service_name", "history"),
+            metrics::Label::new("operation", operation),
+            metrics::Label::new("taskqueue", activity_queue_label(self.queue)),
+            metrics::Label::new("activityType", self.activity.to_owned()),
+            metrics::Label::new("workflowType", self.workflow.to_owned()),
+            metrics::Label::new("versioning_behavior", self.behavior),
+        ]
+    }
+
+    /// Termination bypasses completion latency (chasm/lib/activity/activity.go:2182-2188 @ v1.32.0).
+    pub fn terminated(&self) {
+        counter!(ACTIVITY_TERMINATE_TOTAL, self.labels("ActivityTerminated")).increment(1);
+    }
+
+    /// Preserve the fired timer even when the final failure reports a different
+    /// timeout. Supply elapsed time only for a terminal timeout
+    /// (service/history/timer_queue_active_task_executor.go:312-337,
+    /// service/history/workflow/metrics.go:203-217,229-233 and
+    /// chasm/lib/activity/activity.go:2107-2110,2211-2220 @ v1.32.0).
+    pub fn timed_out(&self, kind: &'static str, terminal_age: Option<std::time::Duration>) {
+        let mut labels = self.labels("TimerActiveTaskActivityTimeout");
+        if let Some(elapsed) = terminal_age {
+            histogram!(ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS, labels.clone())
+                .record(elapsed.as_secs_f64());
+        }
+        labels.push(metrics::Label::new("timeout_type", kind));
+        counter!(ACTIVITY_TASK_TIMEOUT_TOTAL, labels.clone()).increment(1);
+        if terminal_age.is_some() {
+            counter!(ACTIVITY_TIMEOUT_TOTAL, labels).increment(1);
+        }
+    }
+}
+
+/// The resolving transition removes its operation, so capture the schedule
+/// and endpoint from the exact image being fenced. Nothing is emitted until
+/// the store confirms that attempt committed.
+#[derive(Debug)]
+pub(crate) struct NexusOperationMetric {
+    endpoint: String,
+    schedule_to_start: Option<time::Duration>,
+    close: Option<NexusOperationClose>,
+}
+
+#[derive(Debug)]
+struct NexusOperationClose {
+    schedule_to_close: time::Duration,
+    start_to_close: Option<time::Duration>,
+    counter: &'static str,
+    outcome: &'static str,
+    timeout_type: Option<&'static str>,
+}
+
+impl NexusOperationMetric {
+    pub(crate) fn for_attempt(
+        loaded: &tokeira_kernel::LoadedRun,
+        command: &tokeira_kernel::Command,
+    ) -> Option<Self> {
+        let (
+            tokeira_kernel::LoadedRun::Existing(state),
+            tokeira_kernel::Command::NexusOperationResolved(req),
+        ) = (loaded, command)
+        else {
+            return None;
+        };
+        let op = state.pending_nexus_operations.get(&req.operation_id)?;
+        Self::for_resolution(
+            &req.resolution,
+            &op.endpoint,
+            op.scheduled_at,
+            op.started_at,
+            req.now,
+        )
+    }
+
+    // A callback can supply the missing start and close in one transaction.
+    // With a prior start, its timestamp wins and schedule-to-start was already
+    // counted (components/nexusoperations/completion.go:138-163,207-213,261-281,
+    // components/nexusoperations/executors.go:511-518 @ v1.32.0).
+    fn for_resolution(
+        resolution: &NexusResolution,
+        endpoint: &str,
+        scheduled: time::OffsetDateTime,
+        started: Option<time::OffsetDateTime>,
+        now: time::OffsetDateTime,
+    ) -> Option<Self> {
+        let (counter, outcome, timeout_type) = match resolution {
+            NexusResolution::AttemptFailed { .. } => return None,
+            NexusResolution::Started { .. } => {
+                return Some(Self {
+                    endpoint: endpoint.to_owned(),
+                    schedule_to_start: Some(now - scheduled),
+                    close: None,
+                });
+            }
+            NexusResolution::Completed { .. }
+            | NexusResolution::CompletionReceived {
+                outcome: NexusCompletionOutcome::Succeeded { .. },
+                ..
+            } => (NEXUS_OPERATION_SUCCESS_TOTAL, "succeeded", None),
+            NexusResolution::Failed { .. }
+            | NexusResolution::CompletionReceived {
+                outcome: NexusCompletionOutcome::Failed { .. },
+                ..
+            } => (NEXUS_OPERATION_FAIL_TOTAL, "failed", None),
+            NexusResolution::Canceled
+            | NexusResolution::CanceledWithFailure { .. }
+            | NexusResolution::CompletionReceived {
+                outcome: NexusCompletionOutcome::Canceled { .. },
+                ..
+            } => (NEXUS_OPERATION_CANCEL_TOTAL, "canceled", None),
+            NexusResolution::TimedOut { timeout_type } => (
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some(crate::nexus::nexus_timeout_name(*timeout_type)),
+            ),
+        };
+        let async_start = started.or_else(|| match resolution {
+            NexusResolution::CompletionReceived { start_time, .. } => {
+                Some(start_time.unwrap_or(now))
+            }
+            _ => None,
+        });
+        Some(Self {
+            endpoint: endpoint.to_owned(),
+            schedule_to_start: started
+                .is_none()
+                .then(|| async_start.unwrap_or(now) - scheduled),
+            close: Some(NexusOperationClose {
+                schedule_to_close: now - scheduled,
+                start_to_close: async_start.map(|start| now - start),
+                counter,
+                outcome,
+                timeout_type,
+            }),
+        })
+    }
+
+    // Only timers ending at close carry outcome, and only the timeout
+    // counter carries timeout_type (components/nexusoperations/metrics.go:22-39,62-63,80-115,
+    // chasm/lib/nexusoperation/gen/nexusoperationpb/v1/operation.pb.go:99-106 @ v1.32.0).
+    pub(crate) fn record(&self, namespace: &str, workflow_type: &str) {
+        let mut labels = vec![
+            metrics::Label::new("service_name", "history"),
+            metrics::Label::new("namespace", namespace.to_owned()),
+            metrics::Label::new("nexus_endpoint", self.endpoint.clone()),
+            metrics::Label::new("workflowType", workflow_type.to_owned()),
+        ];
+        if let Some(elapsed) = self.schedule_to_start {
+            histogram!(
+                NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS,
+                labels.clone()
+            )
+            .record(elapsed.as_seconds_f64());
+        }
+        let Some(close) = &self.close else { return };
+        let mut counter_labels = labels.clone();
+        if let Some(timeout) = close.timeout_type {
+            counter_labels.push(metrics::Label::new("timeout_type", timeout));
+        }
+        counter!(close.counter, counter_labels).increment(1);
+        labels.push(metrics::Label::new("outcome", close.outcome));
+        if let Some(elapsed) = close.start_to_close {
+            histogram!(
+                NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS,
+                labels.clone()
+            )
+            .record(elapsed.as_seconds_f64());
+        }
+        histogram!(NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS, labels)
+            .record(close.schedule_to_close.as_seconds_f64());
+    }
+}
+
 /// Record one outbound Nexus request, tagged by the originator `namespace` (name), the
 /// Nexus `method` (`StartOperation` / `CancelOperation`), the `failure_source` (`worker`
 /// when the worker reported the failure, else `_unknown_`), and the `outcome`
 /// (`startCallOutcomeTag` taxonomy: `successful` / `pending` / `operation-unsuccessful:<state>`
-/// / `handler-error:<TYPE>` / `unknown-error`). Mirrors `OutboundRequestCounter`
-/// (`components/nexusoperations/executors.go:330 @ v1.31.0`).
+/// / `handler-error:<TYPE>` / `operation-timeout` / `unknown-error`). A call
+/// below the minimum counts even without transport I/O
+/// (`components/nexusoperations/executors.go:326-329,784-787,962-968,998-1006 @ v1.32.0`).
 pub fn record_nexus_outbound_request(
     namespace: &str,
     method: &str,
@@ -505,8 +881,40 @@ pub fn record_nexus_outbound_request(
     .increment(1);
 }
 
+pub(crate) fn record_nexus_delivery_stop(namespace: &str, method: &'static str) {
+    counter!(
+        NEXUS_OUTBOUND_DELIVERY_STOPS_TOTAL,
+        "namespace" => namespace.to_owned(),
+        "method" => method,
+    )
+    .increment(1);
+}
+
+/// Count a query relay separately from admission and from Nexus traffic.
+pub fn record_query_dispatch_call(outcome: &'static str) {
+    counter!(QUERY_DISPATCH_CALLS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+/// Count one call with a Nexus task to the node of its workers. A task whose home can't
+/// be reached makes one each second.
+pub fn record_nexus_dispatch_call(outcome: &'static str) {
+    counter!(NEXUS_DISPATCH_CALLS_TOTAL, "outcome" => outcome).increment(1);
+}
+
+/// Count a delivery that found its endpoint's places taken. The driver then passes over the
+/// operation until a place is free, which counts nothing.
+pub fn record_nexus_wait_for_place(method: &'static str) {
+    counter!(NEXUS_WAITS_FOR_PLACE_TOTAL, "method" => method).increment(1);
+}
+
+/// Count a Nexus task whose time to answer ended while no node had it, or after the home
+/// of its queue had failed with it (`failed`).
+pub fn record_nexus_unsent_task(reason: &'static str) {
+    counter!(NEXUS_UNSENT_TASKS_TOTAL, "reason" => reason).increment(1);
+}
+
 /// Record the wall-clock latency of one outbound Nexus request (`OutboundRequestLatency`,
-/// `executors.go:331 @ v1.31.0`).
+/// `executors.go:329 @ v1.32.0`).
 pub fn record_nexus_outbound_latency(namespace: &str, method: &str, duration: std::time::Duration) {
     histogram!(
         NEXUS_OUTBOUND_LATENCY_SECONDS,
@@ -630,14 +1038,14 @@ pub fn record_workflow_task_timed_out(outcome: OutcomeLabel) {
     counter!(WORKFLOW_TASK_TIMED_OUT_TOTAL, "outcome" => outcome.as_str()).increment(1);
 }
 
-/// v1.31.0's `metrics.TaskTypeTimerActiveTaskSpeculativeWorkflowTaskTimeout`
-/// operation tag (metric_defs.go:597 @ v1.31.0), the value the corpus filters
+/// v1.32.0's `metrics.TaskTypeTimerActiveTaskSpeculativeWorkflowTaskTimeout`
+/// operation tag (metric_defs.go:608 @ v1.32.0), the value the corpus filters
 /// the timer-task metrics on.
 const SPECULATIVE_TIMER_OPERATION: &str = "TimerActiveTaskSpeculativeWorkflowTaskTimeout";
 
 /// Record a speculative workflow task's commit-vs-rollback outcome at
 /// completion (spec speculative-wft M.1): a materialized task commits, a
-/// dropped (discarded) task rolls back. Count-only — v1.31.0's reason tags are
+/// dropped (discarded) task rolls back. Count-only — v1.32.0's reason tags are
 /// not asserted by the corpus (F4). `namespace` is the namespace NAME, which
 /// the fork's metric bridge filters on.
 pub fn record_speculative_workflow_task_outcome(namespace: &str, committed: bool) {
@@ -797,7 +1205,11 @@ pub(crate) fn record_outbound_pending(count: usize) {
     counter!(OUTBOUND_PENDING_OBSERVATIONS_TOTAL).increment(count as u64);
 }
 
-/// The driver supplies one of its four fixed outcome labels.
+pub(crate) fn record_breaker_blocked(task: &'static str) {
+    counter!(OUTBOUND_CIRCUIT_BREAKER_BLOCKED_TOTAL, "task" => task).increment(1);
+}
+
+/// The driver supplies one of its five fixed outcome labels.
 pub(crate) fn record_outbound_attempt(outcome: &'static str) {
     counter!(OUTBOUND_ATTEMPTS_TOTAL, "outcome" => outcome).increment(1);
 }
@@ -810,6 +1222,7 @@ mod tests {
     use metrics::with_local_recorder;
     use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use proptest::prelude::*;
+    use tokeira_kernel::NexusTimeoutType;
     use tokeira_storage::WorkerComputeControllerHealthView;
     use tokeira_types::{
         BuildId, ConfigurationFingerprint, ControllerInstanceKey, DeploymentId, NamespaceId,
@@ -841,6 +1254,282 @@ mod tests {
         for (name, kind) in METRIC_NAMES {
             validate_metric_name(name, *kind).unwrap();
         }
+    }
+
+    #[test]
+    fn activity_metric_scopes_preserve_counts_bytes_and_terminal_latency() {
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || {
+            let tags = ActivityMetrics::standalone("ns", "queue", "ship");
+            tags.timed_out("StartToClose", None);
+            tags.timed_out("StartToClose", Some(std::time::Duration::from_secs(7)));
+            tags.terminated();
+            record_activity_heartbeat("ns", 23);
+            record_activity_pickup("ns", "queue", std::time::Duration::from_secs(1));
+            record_activity_pickup("ns", "queue", std::time::Duration::from_secs(2));
+        });
+        let snapshot = snapshot_map(&recorder);
+        let (labels, value) = &snapshot[TASK_SCHEDULE_TO_START_LATENCY_SECONDS];
+        assert_eq!(
+            labels,
+            &HashMap::from([
+                ("namespace".into(), "ns".into()),
+                ("operation".into(), "RecordActivityTaskStarted".into()),
+                ("service_name".into(), "history".into()),
+                ("partition".into(), "__normal__".into()),
+                ("task_type".into(), "Activity".into()),
+                ("taskqueue".into(), "queue".into()),
+            ])
+        );
+        assert!(matches!(value, DebugValue::Histogram(values) if values.len()==2));
+        for (name, count) in [
+            (ACTIVITY_TASK_TIMEOUT_TOTAL, 2),
+            (ACTIVITY_TIMEOUT_TOTAL, 1),
+        ] {
+            let (labels, value) = &snapshot[name];
+            assert_eq!(value, &DebugValue::Counter(count));
+            assert_eq!(labels.len(), 8);
+            assert_eq!(labels["timeout_type"], "StartToClose");
+            assert_eq!(labels["operation"], "TimerActiveTaskActivityTimeout");
+            assert_eq!(labels["activityType"], "ship");
+            assert_eq!(labels["versioning_behavior"], "Unspecified");
+            assert_eq!(labels["workflowType"], "__temporal_standalone_activity__");
+        }
+        let (labels, value) = &snapshot[ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS];
+        assert_eq!(labels.len(), 7);
+        assert!(!labels.contains_key("timeout_type"));
+        assert!(
+            matches!(value, DebugValue::Histogram(values) if values.len()==1 && values[0].into_inner()==7.0)
+        );
+        assert_eq!(
+            snapshot[ACTIVITY_TERMINATE_TOTAL].0["operation"],
+            "ActivityTerminated"
+        );
+        assert_eq!(snapshot[ACTIVITY_TERMINATE_TOTAL].1, DebugValue::Counter(1));
+        assert_eq!(
+            snapshot[ACTIVITY_HEARTBEAT_COUNT_TOTAL].0["has_details"],
+            "true"
+        );
+        assert_eq!(
+            snapshot[ACTIVITY_PAYLOAD_SIZE_TOTAL].1,
+            DebugValue::Counter(23)
+        );
+        assert!(
+            !snapshot[ACTIVITY_PAYLOAD_SIZE_TOTAL]
+                .0
+                .contains_key("has_details")
+        );
+    }
+
+    #[test]
+    fn empty_activity_heartbeat_has_no_payload_sample() {
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || record_activity_heartbeat("ns", 0));
+        let snapshot = snapshot_map(&recorder);
+        assert_eq!(
+            snapshot[ACTIVITY_HEARTBEAT_COUNT_TOTAL].0["has_details"],
+            "false"
+        );
+        assert_eq!(
+            snapshot[ACTIVITY_HEARTBEAT_COUNT_TOTAL].1,
+            DebugValue::Counter(1)
+        );
+        assert!(!snapshot.contains_key(ACTIVITY_PAYLOAD_SIZE_TOTAL));
+    }
+
+    #[cfg(feature = "conformance")]
+    #[test]
+    fn activity_metrics_queue_override_is_live_for_pickup_and_timeout() {
+        crate::conformance::install_registry_reads();
+        let overrides = tokeira_conformance::overrides();
+        let key = "metrics.breakdownByTaskQueue";
+        for (enabled, expected) in [(false, "__omitted__"), (true, "queue")] {
+            overrides
+                .set(key, tokeira_conformance::OverrideValue::Bool(enabled))
+                .unwrap();
+            let recorder = DebuggingRecorder::new();
+            with_local_recorder(&recorder, || {
+                record_activity_pickup("ns", "queue", std::time::Duration::ZERO);
+                ActivityMetrics::standalone("ns", "queue", "ship").timed_out("Heartbeat", None);
+            });
+            let snapshot = snapshot_map(&recorder);
+            assert_eq!(
+                snapshot[TASK_SCHEDULE_TO_START_LATENCY_SECONDS].0["taskqueue"],
+                expected
+            );
+            assert_eq!(
+                snapshot[ACTIVITY_TASK_TIMEOUT_TOTAL].0["taskqueue"],
+                expected
+            );
+            assert!(!snapshot.contains_key(ACTIVITY_TIMEOUT_TOTAL));
+            assert!(!snapshot.contains_key(ACTIVITY_SCHEDULE_TO_CLOSE_LATENCY_SECONDS));
+        }
+        overrides.clear(key);
+        assert_eq!(activity_queue_label("queue"), "queue");
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(48))]
+        // Feature: v132-nexus, Property 10: caller latency by start kind and outcome
+        // Each start contributes one untagged delay and only async closes have a running time.
+        #[test]
+        fn nexus_operation_metrics_distinguish_terminal_outcomes(
+            wait in 1i64..20_000, active in 1i64..20_000,
+        ) {
+            check_caller_metrics(wait, active)?;
+        }
+    }
+
+    fn check_caller_metrics(wait: i64, active: i64) -> Result<(), TestCaseError> {
+        let scheduled = time::OffsetDateTime::UNIX_EPOCH;
+        let start = scheduled + time::Duration::milliseconds(wait);
+        let close = start + time::Duration::milliseconds(active);
+        let started = NexusResolution::Started {
+            operation_token: "token".into(),
+            links: vec![],
+        };
+        let retry = NexusResolution::AttemptFailed {
+            completed_at: start,
+            failure: tokeira_types::Payload::new(vec![]),
+            next_attempt_at: start,
+        };
+        prop_assert!(
+            NexusOperationMetric::for_resolution(&retry, "payments", scheduled, None, start)
+                .is_none()
+        );
+        let record = |resolution: &NexusResolution, since, now| {
+            let recorder = DebuggingRecorder::new();
+            with_local_recorder(&recorder, || {
+                NexusOperationMetric::for_resolution(resolution, "payments", scheduled, since, now)
+                    .unwrap()
+                    .record("tenant", "Purchase");
+            });
+            snapshot_map(&recorder)
+        };
+        let delayed = NEXUS_OPERATION_SCHEDULE_TO_START_LATENCY_SECONDS;
+        let running = NEXUS_OPERATION_START_TO_CLOSE_LATENCY_SECONDS;
+        let total = NEXUS_OPERATION_SCHEDULE_TO_CLOSE_LATENCY_SECONDS;
+        let start_samples = record(&started, None, start);
+        prop_assert_eq!(start_samples.len(), 1);
+        assert_nexus_timer(&start_samples[delayed], None, start - scheduled);
+        for (resolution, name, outcome, timeout) in [
+            (
+                NexusResolution::Completed {
+                    result: Default::default(),
+                    links: Vec::new(),
+                },
+                NEXUS_OPERATION_SUCCESS_TOTAL,
+                "succeeded",
+                None,
+            ),
+            (
+                NexusResolution::Failed {
+                    failure: tokeira_types::Payload::new(vec![]),
+                },
+                NEXUS_OPERATION_FAIL_TOTAL,
+                "failed",
+                None,
+            ),
+            (
+                NexusResolution::Canceled,
+                NEXUS_OPERATION_CANCEL_TOTAL,
+                "canceled",
+                None,
+            ),
+            (
+                NexusResolution::TimedOut {
+                    timeout_type: NexusTimeoutType::ScheduleToClose,
+                },
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some("ScheduleToClose"),
+            ),
+            (
+                NexusResolution::TimedOut {
+                    timeout_type: NexusTimeoutType::StartToClose,
+                },
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some("StartToClose"),
+            ),
+            (
+                NexusResolution::TimedOut {
+                    timeout_type: NexusTimeoutType::ScheduleToStart,
+                },
+                NEXUS_OPERATION_TIMEOUT_TOTAL,
+                "timedout",
+                Some("ScheduleToStart"),
+            ),
+        ] {
+            for since in [None, Some(start)] {
+                let samples = record(&resolution, since, close);
+                prop_assert_eq!(samples.len(), 3);
+                let (labels, count) = &samples[name];
+                prop_assert_eq!(count, &DebugValue::Counter(1));
+                prop_assert_eq!(labels.len(), 4 + usize::from(timeout.is_some()));
+                prop_assert_eq!(labels.get("timeout_type").map(String::as_str), timeout);
+                assert_nexus_labels(labels);
+                assert_nexus_timer(&samples[total], Some(outcome), close - scheduled);
+                if since.is_some() {
+                    assert_nexus_timer(&samples[running], Some(outcome), close - start);
+                } else {
+                    assert_nexus_timer(&samples[delayed], None, close - scheduled);
+                }
+            }
+            let callback = match resolution {
+                NexusResolution::Completed { result, .. } => {
+                    NexusCompletionOutcome::Succeeded { result }
+                }
+                NexusResolution::Failed { failure } => NexusCompletionOutcome::Failed { failure },
+                NexusResolution::Canceled => NexusCompletionOutcome::Canceled {
+                    failure: tokeira_types::Payload::new(Vec::new()),
+                },
+                _ => continue,
+            };
+            for supplied in [Some(start), None] {
+                let reply = NexusResolution::CompletionReceived {
+                    namespace_id: None,
+                    workflow_id: None,
+                    operation_token: "token".into(),
+                    start_links: vec![],
+                    start_time: supplied,
+                    outcome: callback.clone(),
+                };
+                for since in [None, Some(start)] {
+                    let samples = record(&reply, since, close);
+                    prop_assert_eq!(samples.len(), 3 + usize::from(since.is_none()));
+                    prop_assert_eq!(&samples[name].1, &DebugValue::Counter(1));
+                    assert_nexus_labels(&samples[name].0);
+                    let effective = since.or(supplied).unwrap_or(close);
+                    assert_nexus_timer(&samples[total], Some(outcome), close - scheduled);
+                    assert_nexus_timer(&samples[running], Some(outcome), close - effective);
+                    if since.is_none() {
+                        assert_nexus_timer(&samples[delayed], None, effective - scheduled);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn assert_nexus_labels(tags: &HashMap<String, String>) {
+        assert_eq!(tags["namespace"], "tenant");
+        assert_eq!(tags["service_name"], "history");
+        assert_eq!(tags["nexus_endpoint"], "payments");
+        assert_eq!(tags["workflowType"], "Purchase");
+    }
+
+    fn assert_nexus_timer(
+        (labels, value): &(HashMap<String, String>, DebugValue),
+        outcome: Option<&str>,
+        elapsed: time::Duration,
+    ) {
+        assert_nexus_labels(labels);
+        assert_eq!(labels.len(), 4 + usize::from(outcome.is_some()));
+        assert_eq!(labels.get("outcome").map(String::as_str), outcome);
+        assert!(
+            matches!(value, DebugValue::Histogram(samples) if samples.len() == 1 && samples[0].into_inner() == elapsed.as_seconds_f64())
+        );
     }
 
     #[test]
@@ -876,6 +1565,27 @@ mod tests {
         assert_eq!(value, &DebugValue::Counter(1));
 
         assert!(snapshot.contains_key(NEXUS_OUTBOUND_LATENCY_SECONDS));
+    }
+
+    #[test]
+    fn nexus_dispatch_helpers_name_no_run_and_no_queue() {
+        let recorder = DebuggingRecorder::new();
+        with_local_recorder(&recorder, || {
+            record_nexus_dispatch_call("moved");
+            record_nexus_wait_for_place("StartOperation");
+            record_nexus_unsent_task("unreachable");
+        });
+        let snapshot = snapshot_map(&recorder);
+        for (metric, label, value) in [
+            (NEXUS_DISPATCH_CALLS_TOTAL, "outcome", "moved"),
+            (NEXUS_WAITS_FOR_PLACE_TOTAL, "method", "StartOperation"),
+            (NEXUS_UNSENT_TASKS_TOTAL, "reason", "unreachable"),
+        ] {
+            let (labels, count) = snapshot.get(metric).expect(metric);
+            assert_eq!(labels.len(), 1, "{metric}");
+            assert_eq!(labels.get(label), Some(&value.to_owned()), "{metric}");
+            assert_eq!(count, &DebugValue::Counter(1), "{metric}");
+        }
     }
 
     #[test]

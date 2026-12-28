@@ -34,3 +34,20 @@
 
 - [x] 9. Checkpoint: the broker's, lane's and runtime's suites pass, and the full bar of root `AGENTS.md` §10.4 passes
   - _Requirements: 3.1-3.5_
+
+- [x] 10. Tests of starts with and without waiting polls under a current version, a ramp and a pin, each run before the
+  fix
+  - DONE. Seven runtime tests and the gRPC cutover test fail there. The test of a queue with no current version passes
+    before and after.
+  - _Requirements: 1.6, 1.7, 3.6_
+
+- [x] 11. Reserve from the queue that publication would use, and record what a published task's start records
+  - DONE. Publication, discovery and the reservation share `routed_queue`. A polled start and a reserved one share
+    `resolve_start_versions`.
+  - _Requirements: 2.6, 2.7, 2.8_
+
+- [x] 12. Give the waiting worker the update of the Update-with-Start whose task it receives
+  - DONE. The test of every client call checks the updates of the task, and
+    `a_first_task_that_closes_the_workflow_answers_its_update` has a worker answer the update and end the workflow in
+    that task, through gRPC. Each covers a start that replaces a running workflow too, and fails before the change.
+  - _Requirements: 1.8, 2.9_

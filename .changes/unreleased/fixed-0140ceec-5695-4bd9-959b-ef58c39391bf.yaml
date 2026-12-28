@@ -1,0 +1,5 @@
+kind: fixed
+body: ShutdownWorker releases the worker's sticky task queue on the node that serves it, so another worker gets a waiting workflow task without its timeout.
+time: 2026-12-22T02:22:06+00:00
+custom:
+    Slice: 0140ceec-5695-4bd9-959b-ef58c39391bf

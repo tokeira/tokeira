@@ -1,0 +1,5 @@
+kind: changed
+body: Schedule requests are checked in v1.32.0's order, refusing an over-long schedule or workflow ID, an invalid interval duration and an over-limit payload.
+time: 2026-12-12T13:49:36+00:00
+custom:
+    Slice: 15019821-5c72-400a-bba3-b604e8e96df0

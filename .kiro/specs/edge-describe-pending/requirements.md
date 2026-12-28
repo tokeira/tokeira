@@ -4,11 +4,13 @@
 
 This spec addresses the operational response completeness gaps identified in `../edge-complete-implementation/reference/proto-field-audit.md` §2 — the `DescribeWorkflowExecution`, `DescribeNamespace`, `GetClusterInfo`, and `DescribeTaskQueue` responses that return hardcoded empty/zero values instead of real data. The Temporal UI and operational tooling depend on these fields for workflow inspection, namespace configuration display, and cluster health monitoring.
 
-This is Feature 4 from the umbrella spec `edge-complete-implementation`. It has no dependencies on other features and is the lowest priority among the field fidelity gaps. The work divides into two categories:
+This is Feature 4 from the umbrella spec `edge-complete-implementation`. It has no dependencies on other features and is the lowest priority among the field fidelity gaps. The work divides into three categories:
 
 1. **Pending entity extraction** (Requirements 1–3): The main work. `DescribeWorkflowExecutionResponse` is missing `pending_activities`, `pending_children`, and `pending_workflow_task`. The kernel's `WorkflowState` already carries `activities: BTreeMap<String, ActivityState>`, `children: BTreeMap<WorkflowId, ChildWorkflowState>`, and `pending_workflow_task: Option<PendingWorkflowTask>`. The data exists — it needs to be threaded through the `ExecutionResolver` → edge DTO → proto translation pipeline.
 
-2. **Cosmetic defaults** (Requirements 4–6): `DescribeNamespaceResponse`, `GetClusterInfoResponse`, and `DescribeTaskQueueResponse` hardcode empty/zero values where sensible defaults or configuration-derived values should appear. Tokeira is single-cluster with no archival support — the fix is to set explicit disabled/default values rather than ambiguous zeros.
+2. **Cosmetic defaults** (Requirements 4–5): `DescribeNamespaceResponse` and `GetClusterInfoResponse` hardcode empty/zero values where sensible defaults or configuration-derived values should appear. Tokeira is single-cluster with no archival support — the fix is to set explicit disabled/default values rather than ambiguous zeros.
+
+3. **Version fields** (Requirement 6): `DescribeTaskQueueResponse` shows the version fields of each worker. `v132-batch-operations-and-workers` owns their rules.
 
 ## Glossary
 
@@ -83,28 +85,31 @@ This is Feature 4 from the umbrella spec `edge-complete-implementation`. It has 
 
 1. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL set `history_archival_state` to `ARCHIVAL_STATE_DISABLED` (proto enum value 1) and `visibility_archival_state` to `ARCHIVAL_STATE_DISABLED` (proto enum value 1), because Tokeira does not support archival.
 2. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL populate `clusters` with at least one `ClusterReplicationConfig` entry containing the local cluster name (from `ClusterInfo.cluster_name`), rather than returning an empty list.
-3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL set `failover_version` to a non-zero default (e.g., 1) rather than hardcoding 0, because Tokeira is single-cluster and does not support failover.
+3. WHEN the Edge_Layer builds a `DescribeNamespaceResponse`, THE Edge_Layer SHALL set `failover_version` to 0 and the replication `state` to `REPLICATION_STATE_NORMAL`, as a namespace registered on a cluster without peers has them: only a global namespace has a failover version (`service/frontend/namespace_handler.go:206-233` and `common/constants.go:15-16 @ v1.32.0`). The replies to `ListNamespaces` and `UpdateNamespace` SHALL carry the same values.
 4. THE `NamespaceDescription` edge DTO SHALL carry fields for `description: String`, `owner_email: String`, and `custom_search_attribute_aliases: BTreeMap<String, String>` so that the proto translation layer can populate them from namespace configuration rather than hardcoding empty values.
 5. IF the namespace configuration does not provide `description` or `owner_email`, THE Edge_Layer SHALL use empty strings as defaults.
 
-### Requirement 5: GetClusterInfoResponse — version and client fields
+### Requirement 5: GetClusterInfoResponse
 
-**User Story:** As a Tokeira operator, I want `GetClusterInfoResponse` to include `supported_clients`, `version_info`, and `history_shard_count`, so that SDK clients can verify compatibility and operational tooling can inspect cluster configuration.
+**User Story:** As a Tokeira operator, I want `GetClusterInfo` to describe the cluster that answers it, so that the UI and the CLI show the store, the version and the shard count that are really in use.
 
-#### Acceptance Criteria
-
-1. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `supported_clients` with a map of SDK language to minimum supported version. The initial set SHALL include at least `{"temporal-go": "1.26.0", "temporal-java": "1.22.0", "temporal-python": "1.6.0", "temporal-typescript": "1.10.0"}` or the versions that Tokeira's proto API version supports.
-2. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `version_info` with a `VersionInfo` message containing the Tokeira server version (from `ClusterInfo.version`).
-3. WHEN the Edge_Layer builds a `GetClusterInfoResponse`, THE Edge_Layer SHALL populate `history_shard_count` with the actual shard count from the runtime configuration rather than hardcoding 0. IF the shard count is not available, THE Edge_Layer SHALL use 1 as the default (single-shard).
-4. THE `ClusterInfo` struct SHALL carry a `shard_count: i32` field so that the proto translation layer can populate `history_shard_count`.
-5. THE `ClusterInfo` struct SHALL carry a `supported_clients: BTreeMap<String, String>` field so that the proto translation layer can populate the `supported_clients` map.
-
-### Requirement 6: DescribeTaskQueueResponse — worker versioning documentation
-
-**User Story:** As a Tokeira operator, I want `DescribeTaskQueueResponse` to clearly indicate that worker versioning capabilities are not yet supported, so that operational tooling does not misinterpret absent fields as errors.
+For example, a cluster named `north` that runs on Aurora DSQL with eight shards answers `north`, `dsql` and 8.
 
 #### Acceptance Criteria
 
-1. WHEN the Edge_Layer builds a `DescribeTaskQueueResponse`, THE Edge_Layer SHALL continue to set `worker_version_capabilities` to `None` on each `PollerInfo` entry, because Tokeira does not yet support worker versioning capabilities on pollers.
-2. WHEN the Edge_Layer builds a `DescribeTaskQueueResponse`, THE Edge_Layer SHALL continue to set `versions_info` to the default empty value, because Tokeira does not yet support task queue versioning info.
-3. THE codebase SHALL include a documentation comment on the `describe_task_queue_response_to_proto` function noting that `worker_version_capabilities` and `versions_info` are intentionally unsupported, replacing the current silent `None`/`Default::default()` with an explicit comment explaining the omission.
+1. THE Edge_Layer SHALL set `supported_clients` to the clients and version ranges that Temporal v1.32.0 names (`common/headers/version_checker.go:44-53 @ v1.32.0`).
+2. THE Edge_Layer SHALL set `server_version` and `version_info.current.version` to the version of the running server. It SHALL leave the other fields of `version_info` empty, because Tokeira doesn't ask an outside service about newer releases.
+3. THE Edge_Layer SHALL set `history_shard_count` to the shard count that the node runs with. IF the shard count is not available, THE Edge_Layer SHALL use 1.
+4. THE Edge_Layer SHALL set `persistence_store` and `visibility_store` to the store in use, `dsql` or `in-memory`. One setting chooses both.
+5. THE Edge_Layer SHALL set `initial_failover_version` to 1 and `failover_version_increment` to 10. A v1.32.0 cluster without peers has these values, and v1.32.0 refuses to start with an initial version of zero.
+6. THE Edge_Layer SHALL set `cluster_name` and `cluster_id` to the configured cluster name.
+7. `ListClusters` SHALL give the same name, ID, shard count and initial failover version.
+
+### Requirement 6: DescribeTaskQueueResponse — version fields
+
+**User Story:** As a Tokeira operator, I want `DescribeTaskQueueResponse` to show the version that each worker polled with, so that I can see which workers run which build.
+
+#### Acceptance Criteria
+
+1. WHEN the Edge_Layer builds a `DescribeTaskQueueResponse`, THE Edge_Layer SHALL set `worker_version_capabilities` and `deployment_options` on each `PollerInfo` entry as `v132-batch-operations-and-workers` 11.15 requires.
+2. WHEN the request is in enhanced mode, THE Edge_Layer SHALL set `versions_info` as `v132-batch-operations-and-workers` 11.9 requires. In the default mode it SHALL be empty.

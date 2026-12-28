@@ -7,11 +7,11 @@
 use super::*;
 use crate::{EdgeContext, InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace};
 use proptest::prelude::*;
-use std::{collections::BTreeMap, sync::atomic::AtomicUsize};
+use std::collections::BTreeMap;
 use tokeira_kernel::{BasicKernel, Command, Kernel, LoadedRun, SignalRequest, TerminateRequest};
 use tokeira_runtime::{
     ActivityTimeoutScannerConfig, LaneConfig, NexusCompletionDeps, NexusEndpointRegistry,
-    NexusTimeoutScannerConfig, NoopNexusHttpClient, TimerScannerConfig,
+    NexusTimeoutScannerConfig, NoopNexusHttpClient, TaskSource, TimerScannerConfig,
     WorkflowTimeoutScannerConfig,
 };
 #[cfg(feature = "dsql-integration")]
@@ -137,7 +137,6 @@ fn read_baseline_separates_background_reads_and_rejects_extra_start_reads() {
 }
 
 pub(super) async fn owner_service<R: RunRepository + 'static>(
-    repo: Arc<R>,
     owner: Arc<TokeiraRuntime<R>>,
     auth: Arc<dyn crate::interceptors::Authenticator>,
 ) -> WorkflowTaskDispatchGrpc<R> {
@@ -150,30 +149,8 @@ pub(super) async fn owner_service<R: RunRepository + 'static>(
         .insert(ResolvedNamespace::active("other"))
         .await
         .unwrap();
-    let interceptors = Arc::new(EdgeInterceptors::configured(
-        namespaces.clone(),
-        auth,
-        false,
-    ));
-    let workflow = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
-        Arc::new(crate::grpc::runtime_adapter::RuntimeAdapter::new(
-            owner.clone(),
-        )),
-        Arc::new(crate::InMemoryExecutionResolver::new()),
-        Arc::new(crate::EmptyVisibilityApi),
-        repo.clone(),
-        Arc::new(crate::InMemoryOperatorApi::new("test", "test")),
-        namespaces,
-        interceptors.clone(),
-        crate::PollerRegistry::default(),
-        crate::PendingQueryStore::default(),
-        owner.buffered_queries(),
-        owner.broker(),
-        crate::LongPollGate::new(None),
-        Arc::new(crate::LocalOnlyRouter),
-        crate::HistoryWaitRegistry::default(),
-    );
-    WorkflowTaskDispatchGrpc::new(owner.clone(), interceptors, workflow)
+    let interceptors = Arc::new(EdgeInterceptors::configured(namespaces, auth, false));
+    WorkflowTaskDispatchGrpc::new(owner, interceptors)
 }
 
 async fn case<R: RunRepository + LeaseRepository + 'static>(
@@ -283,12 +260,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
             .unwrap();
     }
 
-    let service = owner_service(
-        repo.clone(),
-        owner.clone(),
-        Arc::new(super::tests::WorkerAuth(AtomicUsize::new(0))),
-    )
-    .await;
+    let service = owner_service(owner.clone(), Arc::new(super::tests::WorkerAuth::default())).await;
     let cancel = CancellationToken::new();
     let (address, transport) = if sockets {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -365,6 +337,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
                 priority: None,
                 order: None,
             },
+            TaskSource::Default,
             None,
             Some(execution_home),
         )
@@ -384,22 +357,39 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         scoped_versioned: false,
         decorations: Arc::new(Mutex::new(None)),
     };
-    let started = FORWARDED_POLL
-        .scope(
+    let stamp = tokeira_kernel::WorkerVersionStamp {
+        build_id: "b".into(),
+        use_versioning: false,
+    };
+    let started = tokeira_runtime::scope_worker_stamp(
+        Some(stamp.clone()),
+        FORWARDED_POLL.scope(
             forwarded,
             queue_runtime.poll_workflow_task(selected, worker, Duration::from_secs(5)),
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(started.run_key, key);
     let report = probe.report();
     drop(probe);
+    let event = repo
+        .read_history_event(key, started.token.started_event_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        event.kind,
+        tokeira_kernel::HistoryEventKind::WorkflowTaskStarted { worker_version: Some(build), .. }
+        if build == stamp
+    ));
     let now = time::OffsetDateTime::now_utc();
     owner
         .submit(
             key,
             Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "baseline fixture cleanup".into(),
                 details: None,
                 identity: "read-baseline".into(),
@@ -520,10 +510,9 @@ async fn queue_home_delivery_live_read_baseline() -> Result<()> {
         .await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, 8)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
     let mut executed = 0;

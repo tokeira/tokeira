@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeSchedule and ListSchedules hide internal fields and omit empty search attributes. Only DescribeSchedule omits an empty memo.
+time: 2026-12-19T14:37:43+00:00
+custom:
+    Slice: f7e329c3-9779-4767-b545-6c8a0996b7df

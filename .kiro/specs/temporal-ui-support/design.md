@@ -317,26 +317,25 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
 }
 ```
 
-`RuntimeAdapter` converts the edge's concrete `run_key` into an explicit execution
-reference before invoking `TokeiraRuntime::delete_workflow`; this prevents a current-run
-lookup from changing targets between edge resolution and runtime admission.
+`RuntimeAdapter` passes the edge's concrete `run_key` to the runtime. A request
+without a run ID also asks the runtime to check that a closed target is still current.
 
-`TokeiraRuntime::delete_workflow` owns the following state machine:
+`TokeiraRuntime::delete_workflow_target` handles both forms of the request.
 
-- load the exact run and return not-found if it is absent;
-- submit `Command::Terminate` through the existing lane when the state is open, with
-  reason `Delete workflow execution`, no details, and identity `history-service`
-  (`service/history/api/deleteworkflow/api.go @ v1.31.0`);
-- reload the post-termination state, derive the execution-home bundle and active commit
-  epoch exactly as the normal lane commit path does, and call the repository deletion
-  in a task the caller's cancellation doesn't stop;
-- once that deletion commits, hand the run to the purger in the same task, or, with
-  `purge_inline`, purge it before returning and hand it to the purger only if that
-  purge fails;
-- retry an OCC conflict from a fresh load, but never retarget a different run;
-- after a successful deletion, remove the run from workflow/activity broker queues,
-  workflow/WFT/activity/Nexus timeout trackers, completion-callback tracking,
-  close-attempt tracking, buffered queries, and the update registry.
+- Load the exact run and return `NOT_FOUND` if it is absent. The caller can cancel
+  while waiting for admission.
+- Once admitted, a tracked task owns termination, reload, removal, retries and purge
+  handoff even if the caller leaves. For an open run it submits `Command::Terminate`
+  through the lane with reason `Delete workflow execution`, no details and identity
+  `history-service` (`service/history/api/deleteworkflow/api.go:65-74 @ v1.32.0`).
+- The task reloads the run after termination and retries removal conflicts from a
+  fresh load. Each removal checks the execution home and epoch for that same run.
+  See [deletion and recovery](../bounded-bulk-writes/design.md) for interruptions
+  between the two commits.
+- After removal the task hands the run to the purger. With `purge_inline` it first
+  tries to purge the run itself unless shutdown has begun.
+- The task clears workflow and activity broker queues, timeout and callback tracking,
+  close attempts, buffered queries and the update registry for the run.
 
 The runtime cleanup is not authoritative. A stale task already handed to a worker may
 still arrive, but storage now returns an absent run and the OCC path cannot recreate the
@@ -483,14 +482,19 @@ Static struct returned by `GetSystemInfo`. Capabilities reflect what tokeirad ac
 |---|---|---|
 | `signal_and_query_header` | `true` | Headers are threaded through signals and queries |
 | `internal_error_differentiation` | `true` | EdgeError distinguishes error types |
-| `activity_failure_include_heartbeat` | `false` | Heartbeat details not threaded to failure |
-| `supports_schedules` | `false` | Schedules not implemented |
+| `activity_failure_include_heartbeat` | `true` | Heartbeat details sent with a failure reach the next attempt |
+| `supports_schedules` | `true` | Schedule calls are served |
 | `encoded_failure_attributes` | `true` | Failures encoded as proto payloads |
-| `build_id_based_versioning` | `false` | Versioning not fully implemented |
-| `upsert_memo` | `true` | UpsertMemo command supported |
-| `eager_workflow_start` | `false` | Eager dispatch not implemented |
-| `sdk_metadata` | `false` | SDK metadata not threaded |
+| `build_id_based_versioning` | `true` | Tasks are routed by worker version |
+| `upsert_memo` | `true` | A ModifyWorkflowProperties command changes the memo |
+| `eager_workflow_start` | `true` | A start can return its first workflow task |
+| `sdk_metadata` | `true` | SDK metadata is recorded on WorkflowTaskCompleted |
 | `count_group_by_execution_status` | `true` | Rollup-based counting implemented |
+| `nexus` | `true` | Nexus endpoints and operations are served |
+| `server_scaled_deployments` | `true` | A version's compute configuration is stored and returned, whether or not the controller is on |
+| `server_scaled_provider_cloud_run` | `false` | There is no Cloud Run provider, and v1.32.0 never sets the flag |
+
+[v132-gated-surfaces](../v132-gated-surfaces/requirements.md) Requirement 7 owns these values.
 
 ### `PollerInfo` and `PollerRegistry` (new)
 
@@ -666,7 +670,7 @@ All new endpoints follow the existing `EdgeError` pattern:
 | Delete target absent before admission | `WorkflowNotFound` | `NOT_FOUND` |
 | Delete target disappears after edge resolution | runtime `WorkflowDeletionNotFound`, mapped with the original request identity | `NOT_FOUND` |
 | Delete storage sequence conflict | `DeleteRunResult::Conflict`; runtime reloads and retries the same run, then `Internal` on exhaustion | `INTERNAL` only if retries exhaust |
-| Delete loses shard ownership | `NotShardOwner` | `ABORTED` |
+| Delete loses shard ownership | `NotShardOwner` | `UNAVAILABLE` |
 | Synchronous visibility tombstone apply fails | `Internal`; durable tombstone remains in the projection log for replay | `INTERNAL` |
 | Namespace already exists | New: `NamespaceAlreadyExists(String)` | `ALREADY_EXISTS` |
 | Invalid namespace name | `BadRequest` | `INVALID_ARGUMENT` |

@@ -1,0 +1,5 @@
+kind: fixed
+body: The server's system information now reports support for heartbeat details on failed activities, schedules, memo updates and server-scaled deployments, as Temporal 1.32.0 does.
+time: 2026-12-21T23:45:00+00:00
+custom:
+    Slice: d9e796b9-596f-4479-9c14-dbdda8d8ccd0

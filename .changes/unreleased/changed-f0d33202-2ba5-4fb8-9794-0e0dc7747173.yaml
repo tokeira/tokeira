@@ -1,0 +1,5 @@
+kind: changed
+body: A Nexus endpoint or callback address behind a redirect with status 307 or 308 must now name the final address. Starts and callbacks no longer follow such a redirect.
+time: 2026-12-27T13:26:25+00:00
+custom:
+    Slice: f0d33202-2ba5-4fb8-9794-0e0dc7747173

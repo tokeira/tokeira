@@ -1,13 +1,13 @@
 //! Translate admitted requests into runtime commands and queue keys.
 //!
 //! Namespace identity comes from admission's stored record, never its display
-//! name (`service/frontend/workflow_handler.go:546,715,915 @ v1.31.0`).
+//! name (`service/frontend/workflow_handler.go:556,765,969 @ v1.32.0`).
 
 use anyhow::Result;
 use time::OffsetDateTime;
 use tokeira_kernel::{
-    ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest,
-    WorkflowTaskCompletedRequest,
+    FieldChange, PriorityPatch, ResetRequest, SignalRequest, SignalWithStartRequest, StartRequest,
+    VersioningOverrideChange as KernelVersioningOverrideChange, WorkflowTaskCompletedRequest,
     state::{VersioningOverride as KernelVersioningOverride, WorkerDeploymentVersionRef},
 };
 use tokeira_types::{
@@ -21,9 +21,10 @@ use crate::{
     translate::{
         CompletionCallback as EdgeCompletionCallback, Link as EdgeLink, LinkWorkflowEventReference,
         OnConflictOptions as EdgeOnConflictOptions, PollWorkflowTaskQueueRequest,
-        Priority as EdgePriority, ResetWorkflowExecutionRequest,
+        Priority as EdgePriority, PriorityChange, ResetWorkflowExecutionRequest,
         RespondWorkflowTaskCompletedRequest, SignalWorkflowExecutionRequest,
         StartWorkflowExecutionRequest, UserMetadata as EdgeUserMetadata, VersioningOverride,
+        VersioningOverrideChange,
     },
 };
 
@@ -59,23 +60,6 @@ pub(crate) fn start_request_with_identities(
     let workflow_id = WorkflowId(req.workflow_id);
     let task_queue = TaskQueueName(req.task_queue);
     let (deployment, build_id) = start_versioning(req.versioning_override.as_ref());
-    // `eager_worker_deployment_options` is an eager-delivery hint, not a
-    // general start-routing override. Temporal only applies it when the client
-    // actually asks for eager execution (`StartWorkflowExecutionRequest` field
-    // 28 @ Temporal API v1.62.11).
-    let (deployment, build_id) = if req.request_eager_execution {
-        req.eager_worker_deployment_options
-            .as_ref()
-            .map(|version| {
-                (
-                    Some(DeploymentId(version.deployment_name.clone())),
-                    Some(BuildId(version.build_id.clone())),
-                )
-            })
-            .unwrap_or((deployment, build_id))
-    } else {
-        (deployment, build_id)
-    };
     let run_key = req
         .run_key
         .unwrap_or_else(|| RunKey::derive(namespace_id, &workflow_id, run_id));
@@ -101,7 +85,7 @@ pub(crate) fn start_request_with_identities(
         reuse_policy: req.reuse_policy,
         // A fresh client start is UNSPECIFIED unless it carries a cron schedule,
         // in which case its own WorkflowExecutionStarted.Initiator is
-        // CRON_SCHEDULE (v1.31.0 first cron run; TestCronWorkflowCompletionStates
+        // CRON_SCHEDULE (v1.32.0 first cron run; TestCronWorkflowCompletionStates
         // asserts `Initiator:3` on the initial run). Successors set their own.
         initiator: req
             .cron_schedule
@@ -136,8 +120,8 @@ pub(crate) fn start_request_with_identities(
         root_workflow_id: None,
         root_run_id: None,
         original_execution_run_id: Some(run_id),
-        continued_failure: None,
-        last_completion_result: None,
+        continued_failure: req.continued_failure,
+        last_completion_result: req.last_completion_result,
         first_run_started_at: None,
         request: RequestContext {
             request_id: CoreRequestId(
@@ -208,7 +192,7 @@ pub(crate) fn signal_with_start_request_with_identities(
         reuse_policy: req.reuse_policy,
         // A fresh client start is UNSPECIFIED unless it carries a cron schedule,
         // in which case its own WorkflowExecutionStarted.Initiator is
-        // CRON_SCHEDULE (v1.31.0 first cron run; TestCronWorkflowCompletionStates
+        // CRON_SCHEDULE (v1.32.0 first cron run; TestCronWorkflowCompletionStates
         // asserts `Initiator:3` on the initial run). Successors set their own.
         initiator: req
             .cron_schedule
@@ -269,7 +253,37 @@ pub(crate) fn versioning_override_to_kernel(
                 build_id: build_id.clone(),
             },
         },
+        VersioningOverride::OneTime { target } => KernelVersioningOverride::OneTime {
+            target: target.clone(),
+        },
+        VersioningOverride::PinnedUnrecognised { version, behavior } => {
+            KernelVersioningOverride::PinnedUnrecognised {
+                version: version.clone(),
+                behavior: *behavior,
+            }
+        }
         VersioningOverride::AutoUpgrade => KernelVersioningOverride::AutoUpgrade,
+    }
+}
+
+pub(crate) fn versioning_override_change_to_kernel(
+    change: &VersioningOverrideChange,
+) -> KernelVersioningOverrideChange {
+    match change {
+        VersioningOverrideChange::Unchanged => KernelVersioningOverrideChange::Unchanged,
+        VersioningOverrideChange::Set(value) => {
+            KernelVersioningOverrideChange::Set(versioning_override_to_kernel(value))
+        }
+        VersioningOverrideChange::SetImpliedPinned => {
+            KernelVersioningOverrideChange::SetImpliedPinned
+        }
+        VersioningOverrideChange::Clear => KernelVersioningOverrideChange::Clear,
+        VersioningOverrideChange::SetAndRecord(value) => {
+            KernelVersioningOverrideChange::SetAndRecord(versioning_override_to_kernel(value))
+        }
+        VersioningOverrideChange::SetImpliedPinnedAndRecord => {
+            KernelVersioningOverrideChange::SetImpliedPinnedAndRecord
+        }
     }
 }
 
@@ -364,6 +378,27 @@ fn priority_to_kernel(priority: EdgePriority) -> tokeira_kernel::state::Priority
     }
 }
 
+/// The part of an options update's Priority that its mask selects. The run merges
+/// it, because only the run knows what the other fields hold by then.
+pub(crate) fn priority_change_to_kernel(change: PriorityChange) -> FieldChange<PriorityPatch> {
+    match change {
+        PriorityChange::Unchanged => FieldChange::Unchanged,
+        PriorityChange::Replace(None) => FieldChange::Clear,
+        PriorityChange::Replace(Some(priority)) => {
+            FieldChange::Set(priority_to_kernel(priority).into())
+        }
+        PriorityChange::Patch {
+            priority_key,
+            fairness_key,
+            fairness_weight,
+        } => FieldChange::Set(PriorityPatch {
+            priority_key,
+            fairness_key,
+            fairness_weight,
+        }),
+    }
+}
+
 fn on_conflict_options_to_kernel(
     options: EdgeOnConflictOptions,
 ) -> tokeira_kernel::state::OnConflictOptions {
@@ -391,9 +426,15 @@ fn start_versioning(
             Some(DeploymentId(deployment_series.clone())),
             Some(BuildId(build_id.clone())),
         ),
-        // v0.2 assignment rules are gated off (never populated), so a start
-        // without a pinned override is unversioned.
-        Some(VersioningOverride::AutoUpgrade) | None => (None, None),
+        // Start coordinates survive completion and are copied to successors.
+        // Only the live override may route a one-time move
+        // (service/history/workflow/workflow_task_state_machine.go:1382-1390 @ v1.32.0).
+        Some(
+            VersioningOverride::OneTime { .. }
+            | VersioningOverride::AutoUpgrade
+            | VersioningOverride::PinnedUnrecognised { .. },
+        )
+        | None => (None, None),
     }
 }
 
@@ -449,12 +490,25 @@ pub fn poll_request(
     })
 }
 
+/// Translate a completion from a caller that still holds the wire token.
+/// Invalid token envelopes fail before any command reaches the runtime.
 pub fn workflow_task_completed_request(
     req: RespondWorkflowTaskCompletedRequest,
     context: &EdgeContext,
     now: OffsetDateTime,
 ) -> Result<WorkflowTaskCompletedRequest> {
     let (token, _) = crate::task_token::decode::<WorkflowTaskToken>(&req.task_token)?;
+    workflow_task_completed_with_token(req, token, context, now)
+}
+
+/// Admission owns the wire bytes for provenance and waiter lookup. The
+/// runtime must receive the same fencing token decoded from those bytes.
+pub(crate) fn workflow_task_completed_with_token(
+    req: RespondWorkflowTaskCompletedRequest,
+    token: WorkflowTaskToken,
+    context: &EdgeContext,
+    now: OffsetDateTime,
+) -> Result<WorkflowTaskCompletedRequest> {
     let caller_identity = (!req.identity.is_empty()).then(|| req.identity.clone());
     let scope = context
         .claims
@@ -522,6 +576,7 @@ pub fn workflow_task_completed_request(
             received_at: context.received_at,
         },
         now,
+        command_annotations: req.command_annotations,
         command_sizes: req.command_sizes,
     })
 }
@@ -556,6 +611,7 @@ pub fn terminate_request(
         details: req.details,
         identity: req.identity,
         links: req.links.into_iter().map(link_to_kernel).collect(),
+        first_execution_run_id: req.first_execution_run_id,
         request: RequestContext {
             request_id: CoreRequestId(context.request_id.as_str().to_string()),
             caller_identity: None,
@@ -623,11 +679,12 @@ pub fn cancel_request(
         external_initiator: None,
         external_initiated_event_id: 0,
         links: req.links.into_iter().map(link_to_kernel).collect(),
+        first_execution_run_id: req.first_execution_run_id,
         request: RequestContext {
             request_id: CoreRequestId(context.request_id.as_str().to_string()),
             // The request identity lands on the WorkflowExecutionCancelRequested
             // event verbatim (`Identity: request.CancelRequest.Identity`,
-            // event_factory.go:578-590 @ v1.31.0).
+            // event_factory.go:586-598 @ v1.32.0).
             caller_identity: Some(req.identity),
             principal: context.event_principal(),
             received_at: now,
@@ -654,25 +711,14 @@ pub(crate) fn reset_request_with_identities(
     ResetRequest {
         fork_event_id: req.workflow_task_finish_event_id,
         new_run_id: RunId(identities.next_uuid()),
-        reapply_exclude_signal: req.reapply_exclude_signal,
-        reapply_exclude_update: req.reapply_exclude_update,
-        post_reset_versioning_overrides: req
-            .post_reset_versioning_overrides
+        reapply_exclude_signal: req.reapply_exclusions.signal,
+        reapply_exclude_update: req.reapply_exclusions.update,
+        reapply_exclude_nexus: req.reapply_exclusions.nexus,
+        reapply_exclude_all: req.reapply_exclusions.all,
+        post_reset_options: req
+            .post_reset_updates
             .into_iter()
-            .filter_map(|change| match change {
-                crate::translate::VersioningOverrideChange::Unchanged => None,
-                crate::translate::VersioningOverrideChange::Set(override_) => {
-                    Some(tokeira_kernel::VersioningOverrideChange::Set(
-                        versioning_override_to_kernel(&override_),
-                    ))
-                }
-                crate::translate::VersioningOverrideChange::SetImpliedPinned => {
-                    Some(tokeira_kernel::VersioningOverrideChange::SetImpliedPinned)
-                }
-                crate::translate::VersioningOverrideChange::Clear => {
-                    Some(tokeira_kernel::VersioningOverrideChange::Clear)
-                }
-            })
+            .map(|update| update.options)
             .collect(),
         // The runtime reads the current pointer when it admits the reset.
         expected_current_run_key: None,
@@ -744,7 +790,6 @@ mod tests {
             completion_callback_limit: usize::MAX,
             user_metadata: None,
             links: Vec::new(),
-            eager_worker_deployment_options: None,
             workflow_execution_timeout: None,
             workflow_run_timeout: None,
             workflow_task_timeout: None,
@@ -756,6 +801,8 @@ mod tests {
             on_conflict_options: None,
             priority: None,
             cron_schedule: None,
+            continued_failure: None,
+            last_completion_result: None,
             own_refusal: None,
             run_key: None,
             run_id: None,
@@ -791,7 +838,6 @@ mod tests {
             signal_name: "signal".to_string(),
             signal_input: Payloads::default(),
             signal_refusal: None,
-            own_refusal: None,
         }
     }
 
@@ -1099,8 +1145,12 @@ mod tests {
             worker_control_task_queue: String::new(),
             client_discards_speculative_with_events: false,
             commands: Vec::new(),
+            command_annotations: Default::default(),
+            command_admission: Default::default(),
             command_sizes: Vec::new(),
             return_new_workflow_task: false,
+            paginated: false,
+            completion_deployment: Default::default(),
             wire_completion_empty: false,
             force_create_new_workflow_task: false,
             query_results: std::collections::HashMap::new(),
@@ -1150,31 +1200,17 @@ mod tests {
     }
 
     #[test]
-    fn start_request_applies_eager_deployment_options_only_for_eager_execution() {
+    fn eager_start_uses_only_the_workflow_override_for_routing() {
         let mut dto = start_dto();
-        dto.eager_worker_deployment_options = Some(WorkerDeploymentVersionRef {
-            deployment_name: "eager-deployment".to_string(),
-            build_id: "eager-build".to_string(),
-        });
-
-        let non_eager = start_request(
-            dto.clone(),
-            &edge_context("req"),
-            time::OffsetDateTime::now_utc(),
-        )
-        .unwrap();
-        assert_eq!(non_eager.deployment, None);
-        assert_eq!(non_eager.build_id, None);
-        assert!(!non_eager.eager_execution_accepted);
-
         dto.request_eager_execution = true;
+        dto.versioning_override = Some(VersioningOverride::Pinned {
+            deployment_series: "orders".into(),
+            build_id: "pinned".into(),
+        });
         let eager =
-            start_request(dto, &edge_context("req"), time::OffsetDateTime::now_utc()).unwrap();
-        assert_eq!(
-            eager.deployment,
-            Some(DeploymentId("eager-deployment".to_string()))
-        );
-        assert_eq!(eager.build_id, Some(BuildId("eager-build".to_string())));
+            start_request(dto, &edge_context("req"), time::OffsetDateTime::UNIX_EPOCH).unwrap();
+        assert_eq!(eager.deployment, Some(DeploymentId("orders".into())));
+        assert_eq!(eager.build_id, Some(BuildId("pinned".into())));
         assert!(eager.eager_execution_accepted);
     }
 

@@ -460,6 +460,7 @@ mod tests {
         };
         let fingerprint = ConfigurationFingerprint::from_canonical_bytes(b"current");
         let candidate = WorkerComputeControllerRecord {
+            provider_check: None,
             format_version: WORKER_COMPUTE_RECORD_FORMAT_VERSION,
             key: controller_key.clone(),
             namespace_name: "namespace".to_owned(),

@@ -69,7 +69,7 @@ pub(super) fn intent(key: IntentKey) -> Vec<ResourceKey> {
 }
 pub(super) fn guard(guard: DeliveryGuard) -> Vec<ResourceKey> {
     match guard {
-        DeliveryGuard::ChildStart {
+        DeliveryGuard::CurrentOperation {
             incarnation,
             expected_current,
         } => {

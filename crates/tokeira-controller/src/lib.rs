@@ -12,7 +12,10 @@ pub mod generation;
 pub mod membership;
 pub mod metrics;
 pub mod placement;
+mod places;
+mod plan;
 pub mod service;
+mod sightings;
 
 pub use config::*;
 pub use connect_service::ConnectPlacementController;

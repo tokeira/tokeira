@@ -1,0 +1,5 @@
+kind: changed
+body: A reset by run ID now succeeds when the current run was deleted, and its signal reapply stops at a deleted run of the continue-as-new chain, as in v1.32.0.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: f26acf9e-79ef-4e4e-bf2a-632c8869f9e3

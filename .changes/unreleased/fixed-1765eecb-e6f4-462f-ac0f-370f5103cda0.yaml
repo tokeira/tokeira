@@ -1,0 +1,5 @@
+kind: fixed
+body: CreateSchedule reports an invalid schedule spec before an invalid action search attribute. UpdateSchedule checks the action first, then the spec and payload size.
+time: 2026-12-18T17:38:27+00:00
+custom:
+    Slice: 1765eecb-e6f4-462f-ac0f-370f5103cda0

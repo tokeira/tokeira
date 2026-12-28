@@ -36,32 +36,40 @@ use tokeira_edge::{
 };
 use tokeira_kernel::{
     FieldChange, MemoPatch, SearchAttributesPatch, WorkflowCommand, WorkflowIdConflictPolicy,
-    WorkflowIdReusePolicy, state::ParentClosePolicy,
+    WorkflowIdReusePolicy, WorkflowTaskFailedCause, state::ParentClosePolicy,
+};
+use tokeira_projection::{
+    InMemoryVisibilityStore, VisibilityApi, VisibilityQueryService, VisibilitySnapshot,
+    VisibilityStore,
 };
 use tokeira_proto::{
     conversions::common::{
         failure_to_payload, headers_from_domain, memo_from_domain, payload_to_failure,
-        payloads_from_domain, search_attributes_from_domain,
+        payloads_from_domain, search_attributes_without_nil_from_domain,
     },
     enums::WorkflowExecutionStatus,
+    payload_size::GoSize,
     public::temporal::api::failure::v1 as failure_proto,
     workflowservice,
 };
 use tokeira_types::{
-    ExecutionStatus, Headers, Memo, Payload, Payloads, RunId, RunKey, SearchAttrValue,
-    SearchAttributes, WorkflowId,
+    ArchetypeId, DEFAULT_NAMESPACE_ID, ExecutionStatus, Headers, Memo, Payload, Payloads, RunId,
+    RunKey, SearchAttrValue, SearchAttributes, TransitionSeq, VisibilityLifecycleState, WorkflowId,
 };
 use tonic::{Code, metadata::MetadataMap};
 use uuid::Uuid;
 
 proptest! {
     #[test]
-    fn property_start_request_roundtrip_except_derived_callback_limit(
+    fn property_start_request_roundtrip_except_admission_normalization(
         mut edge in arb_start_request()
     ) {
         let proto = start_request_to_proto(&edge);
         let mut roundtrip = start_request_to_edge(proto).unwrap();
         edge.completion_callback_limit = roundtrip.completion_callback_limit;
+        // Start admission drops nil memo payloads regardless of encoding
+        // (common/payload/payload.go:84-126 @ v1.32.0).
+        edge.memo.0.retain(|_, payload| !matches!(payload.data.as_slice(), b"" | b"null" | b"[]"));
         // Translation carries the search attributes as sent: the edge checks
         // them against the namespace's registry and only then converts them.
         let admission = roundtrip
@@ -203,10 +211,13 @@ proptest! {
         prop_assert_eq!(info.history_length, edge.history_length);
         prop_assert_eq!(info.history_size_bytes, edge.history_size_bytes);
         prop_assert_eq!(info.state_transition_count, edge.state_transition_count);
-        prop_assert_eq!(
-            info.memo.expect("memo").fields.len(),
-            edge.memo.0.len()
-        );
+        // Describe always carries both messages and drops only nil entries
+        // (service/history/api/describeworkflow/api.go:254-259 @ v1.32.0).
+        let memo_count = edge.memo.0.values()
+            .filter(|payload| !matches!(payload.data.as_slice(), b"" | b"null" | b"[]"))
+            .count();
+        prop_assert_eq!(info.memo.expect("memo").fields.len(), memo_count);
+        // This generator emits non-nil search values, including non-empty lists.
         prop_assert_eq!(
             info.search_attributes.expect("search attributes").indexed_fields.len(),
             edge.search_attributes.0.len()
@@ -235,6 +246,8 @@ proptest! {
         }
     }
 
+    // Feature: v132-child-workflow-ids, Property 5
+    // Every initiation retains all five fields, including an empty run before Started.
     #[test]
     fn property_pending_children_count_and_fields(edge in arb_description()) {
         let proto = describe_response_to_proto(edge.clone());
@@ -242,6 +255,8 @@ proptest! {
         for (actual, expected) in proto.pending_children.iter().zip(edge.pending_children.iter()) {
             prop_assert_eq!(&actual.workflow_id, &expected.workflow_id);
             prop_assert_eq!(actual.initiated_id, expected.initiated_event_id);
+            prop_assert_eq!(&actual.workflow_type_name, &expected.workflow_type);
+            prop_assert_eq!(actual.run_id.as_str(), expected.run_id.as_deref().unwrap_or_default());
             prop_assert_eq!(
                 actual.parent_close_policy,
                 match expected.parent_close_policy {
@@ -295,13 +310,14 @@ proptest! {
         prop_assert_eq!(proto.groups.len(), edge.groups.len());
     }
 
+    // Only admitted commands round-trip. Empty upserts must preserve the field-specific task failure.
     #[test]
     fn property_workflow_command_roundtrip(cmd in arb_workflow_command()) {
         match &cmd {
             WorkflowCommand::ScheduleActivity { .. } => {
                 let proto = workflow_command_to_proto(&cmd).unwrap();
                 let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
-                // v1.31.0 ensure-defaults the activity retry policy on decode —
+                // v1.32.0 ensure-defaults the activity retry policy on decode —
                 // activities always carry one (`EnsureDefaults`; see
                 // `grpc/translate.rs` `activity_retry_policy_with_defaults`). The
                 // generator authors `retry_policy: None`, so the round-trip is
@@ -315,28 +331,61 @@ proptest! {
             WorkflowCommand::UpsertMemo(memo) => {
                 let proto = workflow_command_to_proto(&cmd).unwrap();
                 let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
-                let expected = WorkflowCommand::UpsertMemoPatch(MemoPatch(
-                    memo.0
-                        .iter()
-                        .map(|(key, value)| (key.clone(), FieldChange::Set(value.clone())))
-                        .collect(),
-                ));
+                // A present but empty map cannot encode an update
+                // (service/history/api/command_attr_validator.go:384-386 @ v1.32.0).
+                let expected = if memo.0.is_empty() {
+                    WorkflowCommand::MissingAttributes {
+                        cause: WorkflowTaskFailedCause::BadModifyWorkflowPropertiesAttributes,
+                        message: "UpsertedMemo.Fields is not set on ModifyWorkflowPropertiesCommand.".into(),
+                    }
+                } else {
+                    WorkflowCommand::UpsertMemoPatch(MemoPatch(
+                        memo.0
+                            .iter()
+                            .map(|(key, value)| {
+                                // Nil payloads represent deletion in a patch, not an
+                                // omitted key (common/payload/payload.go:84-94 @ v1.32.0).
+                                let change = if matches!(value.data.as_slice(), b"" | b"null" | b"[]") {
+                                    FieldChange::Clear
+                                } else {
+                                    FieldChange::Set(value.clone())
+                                };
+                                (key.clone(), change)
+                            })
+                            .collect(),
+                    ))
+                };
                 prop_assert_eq!(roundtrip, expected);
             }
             WorkflowCommand::UpsertSearchAttributes(search_attributes) => {
                 let proto = workflow_command_to_proto(&cmd).unwrap();
                 let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
-                let expected = WorkflowCommand::UpsertSearchAttributesPatch(
-                    SearchAttributesPatch(
+                // A present but empty map cannot encode an update
+                // (service/history/api/command_attr_validator.go:359-364 @ v1.32.0).
+                let expected = if search_attributes.0.is_empty() {
+                    WorkflowCommand::InvalidSearchAttributes {
+                        message: "IndexedFields is not set on UpsertWorkflowSearchAttributesCommand.".into(),
+                    }
+                } else {
+                    WorkflowCommand::UpsertSearchAttributesPatch(SearchAttributesPatch(
                         search_attributes
                             .0
                             .iter()
-                            .map(|(key, value)| {
-                                (key.clone(), FieldChange::Set(value.clone()))
-                            })
+                            .map(|(key, value)| (key.clone(), FieldChange::Set(value.clone())))
                             .collect(),
-                    ),
-                );
+                    ))
+                };
+                prop_assert_eq!(roundtrip, expected);
+            }
+            WorkflowCommand::StartChildWorkflow { .. } => {
+                let proto = workflow_command_to_proto(&cmd).unwrap();
+                let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
+                // Even an unlimited child gets a run duration at admission
+                // (service/history/api/command_attr_validator.go:551 @ v1.32.0).
+                let mut expected = cmd.clone();
+                if let WorkflowCommand::StartChildWorkflow { workflow_run_timeout, .. } = &mut expected {
+                    workflow_run_timeout.get_or_insert(time::Duration::ZERO);
+                }
                 prop_assert_eq!(roundtrip, expected);
             }
             WorkflowCommand::StartTimer { .. }
@@ -346,7 +395,6 @@ proptest! {
             | WorkflowCommand::FailWorkflow { .. }
             | WorkflowCommand::CancelWorkflow { .. }
             | WorkflowCommand::CancelTimer { .. }
-            | WorkflowCommand::StartChildWorkflow { .. }
             | WorkflowCommand::SignalExternalWorkflowExecution { .. }
             | WorkflowCommand::RequestCancelExternalWorkflowExecution { .. }
             | WorkflowCommand::CancelNexusOperation { .. } => {
@@ -383,8 +431,12 @@ proptest! {
             WorkflowCommand::UpdateCompleted { .. }
             | WorkflowCommand::UpdateRejected { .. }
             | WorkflowCommand::RequestNewWorkflowTask
+            | WorkflowCommand::InvalidNexusOperation { .. }
             | WorkflowCommand::InvalidSearchAttributes { .. }
-            | WorkflowCommand::InvalidDuration { .. } => {
+            | WorkflowCommand::InvalidDuration { .. }
+            | WorkflowCommand::UnresolvedTargetNamespace { .. }
+            | WorkflowCommand::MissingAttributes { .. }
+            | WorkflowCommand::RefusedOnReceipt { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());
             }
         }
@@ -403,6 +455,7 @@ proptest! {
             WorkflowCommand::UpdateCompleted { .. }
             | WorkflowCommand::UpdateRejected { .. }
             | WorkflowCommand::RequestNewWorkflowTask
+            | WorkflowCommand::InvalidNexusOperation { .. }
             | WorkflowCommand::InvalidSearchAttributes { .. }
             | WorkflowCommand::InvalidDuration { .. } => {
                 prop_assert!(workflow_command_to_proto(&cmd).is_err());
@@ -448,7 +501,7 @@ proptest! {
         let proto = workflow_command_to_proto(&cmd).unwrap();
         let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
         // The eager-execution flag must survive the round-trip. The retry policy
-        // is ensure-defaulted on decode (v1.31.0: activities always carry one),
+        // is ensure-defaulted on decode (v1.32.0: activities always carry one),
         // so compare against the authored command with that default filled in.
         let mut expected = cmd.clone();
         if let WorkflowCommand::ScheduleActivity { retry_policy, .. } = &mut expected {
@@ -456,6 +509,52 @@ proptest! {
         }
         prop_assert_eq!(roundtrip, expected);
     }
+}
+
+#[tokio::test]
+async fn workflow_list_without_page_size_returns_three_runs_and_no_token() {
+    let store = InMemoryVisibilityStore::default();
+    for id in 1..=3 {
+        let run_id = RunId(Uuid::from_u128(id));
+        store
+            .upsert_snapshot(&VisibilitySnapshot {
+                namespace_id: DEFAULT_NAMESPACE_ID,
+                archetype_id: ArchetypeId::WORKFLOW,
+                run_key: RunKey(run_id.0),
+                business_id: format!("wf-{id}"),
+                run_id,
+                authority_epoch: 0,
+                source_transition_seq: TransitionSeq(1),
+                status_keyword: "Running".into(),
+                lifecycle_state: VisibilityLifecycleState::Open,
+                start_time: OffsetDateTime::UNIX_EPOCH,
+                update_time: OffsetDateTime::UNIX_EPOCH,
+                close_time: None,
+                execution_type: Some("Workflow".into()),
+                task_queue: None,
+                transition_count: 1,
+                history_size_bytes: 0,
+                memo: Memo::default(),
+                search_attributes: SearchAttributes::default(),
+                search_attr_generation: 0,
+            })
+            .await
+            .unwrap();
+    }
+    let request = list_request_to_edge(workflowservice::ListWorkflowExecutionsRequest {
+        namespace: DEFAULT_NAMESPACE_ID.0.to_string(),
+        ..Default::default()
+    })
+    .unwrap();
+    let service = VisibilityQueryService::new(store);
+    let response = list_response_to_proto(service.list_workflows(request).await.unwrap());
+    let ids: Vec<_> = response
+        .executions
+        .iter()
+        .map(|info| info.execution.as_ref().unwrap().workflow_id.as_str())
+        .collect();
+    assert_eq!(ids, ["wf-1", "wf-2", "wf-3"]);
+    assert!(response.next_page_token.is_empty());
 }
 
 #[test]
@@ -506,7 +605,9 @@ fn start_request_to_proto(
         request_id: edge.request_id.clone().unwrap_or_default(),
         request_eager_execution: edge.request_eager_execution,
         memo: Some(memo_from_domain(&edge.memo)),
-        search_attributes: Some(search_attributes_from_domain(&edge.search_attributes)),
+        search_attributes: Some(search_attributes_without_nil_from_domain(
+            &edge.search_attributes,
+        )),
         ..Default::default()
     }
 }
@@ -604,15 +705,19 @@ fn expected_code(err: &EdgeError) -> Code {
         | EdgeError::WorkflowStartRejected { .. }
         | EdgeError::BatchOperationAlreadyExists { .. } => Code::AlreadyExists,
         EdgeError::ActivityExecutionAlreadyStarted { .. } => Code::AlreadyExists,
-        EdgeError::NamespaceInvalidState { .. } => Code::FailedPrecondition,
+        EdgeError::NamespaceInvalidState { .. }
+        | EdgeError::ClientVersionNotSupported { .. }
+        | EdgeError::ServerVersionNotSupported { .. } => Code::FailedPrecondition,
         EdgeError::NamespaceAlreadyExists(_) => Code::AlreadyExists,
         EdgeError::TooManyLongPolls => Code::ResourceExhausted,
         EdgeError::RemoteRouteUnsupported { .. } => Code::Unavailable,
         EdgeError::ServiceUnavailable(_) => Code::Unavailable,
-        EdgeError::NotShardOwner { .. } => Code::Aborted,
+        EdgeError::StoreUnavailable(_) => Code::Unavailable,
+        EdgeError::NotShardOwner { .. } => Code::Unavailable,
         EdgeError::FailedPrecondition(_) => Code::FailedPrecondition,
         EdgeError::ForwardedStatus(status) => status.code(),
         EdgeError::Internal(_) => Code::Internal,
+        EdgeError::Aborted(_) => Code::Aborted,
     }
 }
 
@@ -653,7 +758,11 @@ fn arb_header_value() -> impl Strategy<Value = String> {
 
 fn arb_payload() -> impl Strategy<Value = Payload> {
     (
-        prop::collection::btree_map(arb_small_string(), arb_small_string(), 0..3),
+        prop::collection::btree_map(
+            arb_small_string(),
+            prop::collection::vec(any::<u8>(), 0..8),
+            0..3,
+        ),
         prop::collection::vec(any::<u8>(), 0..8),
     )
         .prop_map(|(metadata, data)| Payload {
@@ -685,10 +794,7 @@ fn arb_memo() -> impl Strategy<Value = Memo> {
 fn arb_search_attr_value() -> impl Strategy<Value = SearchAttrValue> {
     prop_oneof![
         arb_small_string().prop_map(SearchAttrValue::Keyword),
-        // Non-empty only: an empty keyword list encodes as bare JSON `[]`,
-        // which the admission nil-filter drops as an unset marker
-        // (`common/payload/payload.go:94 @ v1.31.0`), so it cannot round-trip.
-        prop::collection::vec(arb_small_string(), 1..4).prop_map(SearchAttrValue::KeywordList),
+        prop::collection::vec(arb_small_string(), 0..4).prop_map(SearchAttrValue::KeywordList),
         any::<i64>().prop_map(SearchAttrValue::Int),
         any::<bool>().prop_map(SearchAttrValue::Bool),
         (-1_000_000i64..1_000_000i64).prop_map(|v| SearchAttrValue::Double(v as f64 / 10.0)),
@@ -744,7 +850,6 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 completion_callback_limit: usize::MAX,
                 user_metadata: None,
                 links: Vec::new(),
-                eager_worker_deployment_options: None,
                 workflow_execution_timeout: None,
                 workflow_run_timeout: None,
                 workflow_task_timeout: None,
@@ -756,6 +861,8 @@ fn arb_start_request() -> impl Strategy<Value = StartWorkflowExecutionRequest> {
                 on_conflict_options: None,
                 priority: None,
                 cron_schedule: None,
+                continued_failure: None,
+                last_completion_result: None,
                 own_refusal: None,
                 run_key: None,
                 run_id: None,
@@ -817,7 +924,7 @@ fn arb_poll_request() -> impl Strategy<Value = PollWorkflowTaskQueueRequest> {
             worker_instance_key: String::new(),
             worker_control_task_queue: String::new(),
             scoped_versioned: false,
-            versioning_metadata_present: false,
+            versioning: Default::default(),
             deployment: None,
             build_id: None,
             sticky_run: None,
@@ -848,7 +955,9 @@ fn arb_list_request() -> impl Strategy<Value = ListWorkflowExecutionsRequest> {
     (
         arb_small_string(),
         prop::option::of(arb_small_string()),
-        0usize..32usize,
+        // Only explicit, in-range sizes round-trip unchanged. Zero requests
+        // the frontend default (service/frontend/workflow_handler.go:2736-2739 @ v1.32.0).
+        1usize..32usize,
         prop::option::of(arb_small_string()),
     )
         .prop_map(|(namespace, query, page_size, next_page_token)| {
@@ -862,13 +971,8 @@ fn arb_list_request() -> impl Strategy<Value = ListWorkflowExecutionsRequest> {
 }
 
 fn arb_count_request() -> impl Strategy<Value = CountWorkflowExecutionsRequest> {
-    (arb_small_string(), prop::option::of(arb_small_string())).prop_map(|(namespace, query)| {
-        CountWorkflowExecutionsRequest {
-            namespace,
-            query,
-            group_by: None,
-        }
-    })
+    (arb_small_string(), prop::option::of(arb_small_string()))
+        .prop_map(|(namespace, query)| CountWorkflowExecutionsRequest { namespace, query })
 }
 
 fn arb_start_response() -> impl Strategy<Value = StartWorkflowExecutionResponse> {
@@ -885,6 +989,7 @@ fn arb_start_response() -> impl Strategy<Value = StartWorkflowExecutionResponse>
                 StartWorkflowExecutionResponse {
                     run_key: RunKey(Uuid::from_u128(run_key)),
                     run_id: RunId(Uuid::from_u128(run_id)),
+                    first_execution_run_id: RunId(Uuid::from_u128(run_id)),
                     transition_seq,
                     last_event_id,
                     started,
@@ -948,6 +1053,7 @@ fn arb_poll_response() -> impl Strategy<Value = PollWorkflowTaskQueueResponse> {
                     .transpose()
                     .expect("valid timestamp"),
                 payload: WorkflowTaskPayloadDto {
+                    query_workflow_type: None,
                     workflow_id,
                     run_key: RunKey(Uuid::from_u128(run_key)),
                     run_id: RunId(Uuid::from_u128(run_key)),
@@ -1051,8 +1157,11 @@ fn arb_description() -> impl Strategy<Value = WorkflowExecutionDescription> {
                 versioning_info: None,
                 worker_deployment_name: None,
                 priority: None,
+                assigned_build_id: None,
+                inherited_build_id: None,
                 most_recent_worker_version_stamp: None,
                 request_id_infos: std::collections::BTreeMap::new(),
+                reset_run_id: None,
                 external_payload_count: 0,
                 external_payload_size_bytes: 0,
             },
@@ -1079,6 +1188,9 @@ fn arb_pending_activity() -> impl Strategy<Value = PendingActivityDescription> {
                 scheduled_at,
                 started_at,
             )| PendingActivityDescription {
+                worker_versioning: Default::default(),
+                current_attempt_scheduled_at: None,
+                last_attempt_complete_time: None,
                 activity_id,
                 activity_type,
                 is_started,
@@ -1287,6 +1399,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             .prop_map(
                 |(workflow_type, task_queue, input, memo, search_attributes)| {
                     WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         new_run_id: tokeira_types::RunId::new(),
                         workflow_type: tokeira_types::WorkflowType(workflow_type),
                         task_queue: tokeira_types::TaskQueueName(task_queue),
@@ -1318,6 +1431,8 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
             .prop_map(|(child_workflow_id, workflow_type, task_queue, input)| {
                 let namespace_id = tokeira_types::NamespaceId::new();
                 WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
+                    versioning_override: None,
                     child_workflow_id: tokeira_types::WorkflowId(child_workflow_id),
                     namespace: Some(namespace_id.0.to_string()),
                     namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
@@ -1337,29 +1452,46 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
                     priority: None,
                 }
             }),
-        (arb_small_string(), arb_payloads(),).prop_map(|(target_workflow_id, input)| {
-            let target_namespace_id = tokeira_types::NamespaceId::new();
-            WorkflowCommand::SignalExternalWorkflowExecution {
-                target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
-                target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
-                target_run_id: Some(tokeira_types::RunId::new()),
-                signal_name: "sig".into(),
-                input,
-                header: None,
-                control: "ctl".into(),
-            }
-        }),
-        arb_small_string().prop_map(|target_workflow_id| {
-            let target_namespace_id = tokeira_types::NamespaceId::new();
-            WorkflowCommand::RequestCancelExternalWorkflowExecution {
-                target_namespace: Some(target_namespace_id.0.to_string()),
-                target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
-                target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
-                target_run_id: Some(tokeira_types::RunId::new()),
-                control: "ctl".into(),
-            }
-        }),
+        (
+            arb_small_string(),
+            arb_payloads(),
+            any::<bool>(),
+            any::<bool>()
+        )
+            .prop_map(|(target_workflow_id, input, child_workflow_only, pinned)| {
+                let target_namespace_id = tokeira_types::NamespaceId::new();
+                WorkflowCommand::SignalExternalWorkflowExecution {
+                    child_workflow_only,
+                    target_namespace: Some(target_namespace_id.0.to_string()),
+                    target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
+                    target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
+                    target_run_id: pinned.then(tokeira_types::RunId::new),
+                    signal_name: "sig".into(),
+                    input,
+                    header: None,
+                    control: "ctl".into(),
+                }
+            }),
+        (
+            arb_small_string(),
+            any::<bool>(),
+            any::<bool>(),
+            arb_small_string()
+        )
+            .prop_map(
+                |(target_workflow_id, child_workflow_only, pinned, reason)| {
+                    let target_namespace_id = tokeira_types::NamespaceId::new();
+                    WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                        reason,
+                        child_workflow_only,
+                        target_namespace: Some(target_namespace_id.0.to_string()),
+                        target_namespace_id: tokeira_types::NamespaceId(uuid::Uuid::nil()),
+                        target_workflow_id: tokeira_types::WorkflowId(target_workflow_id),
+                        target_run_id: pinned.then(tokeira_types::RunId::new),
+                        control: "ctl".into(),
+                    }
+                }
+            ),
         (
             arb_small_string(),
             arb_small_string(),
@@ -1393,17 +1525,20 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
         arb_payloads().prop_map(|input| WorkflowCommand::ProtocolMessage {
             message_id: "msg-1".into(),
             body: tokeira_kernel::UpdateProtocolBody::Accepted {
+                accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                    "update-1".to_string(),
+                    "handler".to_string(),
+                    input
+                )),
                 update_id: "update-1".into(),
-                update_name: "handler".into(),
-                input,
-                sequencing_event_id: 1,
+                sequencing_event_id: 1
             },
         }),
     ]
 }
 
 fn ensured_activity_retry_policy() -> tokeira_types::RetryPolicy {
-    // v1.31.0 `EnsureDefaults` for an omitted activity retry policy
+    // v1.32.0 `EnsureDefaults` for an omitted activity retry policy
     // (`common/retrypolicy/retry_policy.go`): InitialInterval 1s,
     // BackoffCoefficient 2.0, MaximumInterval 100×InitialInterval, MaximumAttempts
     // 0 (unlimited). Mirrors `grpc/translate.rs` `activity_retry_policy_with_defaults(None)`.
@@ -1466,6 +1601,14 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
             state: tokeira_edge::namespace_cache::NamespaceState::Deleted,
             allowed: tokeira_edge::errors::NAMESPACE_STATES_DEFAULT,
         }),
+        (arb_small_string(), arb_small_string()).prop_map(|(name, version)| {
+            EdgeError::ClientVersionNotSupported {
+                version,
+                name,
+                supported: "<2.0.0",
+            }
+        }),
+        arb_small_string().prop_map(|supported| EdgeError::ServerVersionNotSupported { supported }),
         (arb_small_string(), arb_small_string()).prop_map(|(namespace, workflow_id)| {
             EdgeError::WorkflowNotFound {
                 namespace,
@@ -1475,6 +1618,7 @@ fn arb_edge_error() -> impl Strategy<Value = EdgeError> {
         any::<bool>().prop_map(|_| EdgeError::TooManyLongPolls),
         arb_small_string().prop_map(EdgeError::StartRefusedForLoad),
         arb_small_string().prop_map(|target| EdgeError::RemoteRouteUnsupported { target }),
+        arb_small_string().prop_map(EdgeError::StoreUnavailable),
         arb_small_string().prop_map(EdgeError::Internal),
     ]
 }
@@ -1529,7 +1673,7 @@ fn arb_poll_activity_request() -> impl Strategy<Value = PollActivityTaskQueueReq
             worker_instance_key: String::new(),
             worker_control_task_queue: String::new(),
             scoped_versioned: false,
-            versioning_metadata_present: false,
+            versioning: Default::default(),
             deployment: None,
             build_id: None,
             worker_rate_limit: None,
@@ -1637,6 +1781,7 @@ proptest! {
         links in arb_signal_links(),
     ) {
         let edge = TerminateWorkflowExecutionRequest {
+            first_execution_run_id: None,
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,
@@ -1674,6 +1819,7 @@ proptest! {
         links in arb_signal_links(),
     ) {
         let edge = RequestCancelWorkflowExecutionRequest {
+            first_execution_run_id: None,
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,
@@ -1708,12 +1854,13 @@ proptest! {
         query_args in arb_payloads(),
     ) {
         let edge = QueryWorkflowRequest {
+            reject_condition: Default::default(),
             namespace: namespace.clone(),
             workflow_id: workflow_id.clone(),
             run_id: None,
             query_type: query_type.clone(),
             query_args: query_args.clone(),
-            timeout: Duration::from_secs(10),
+            timeout: Duration::from_secs(30),
         };
         let proto = workflowservice::QueryWorkflowRequest {
             namespace,
@@ -1789,11 +1936,17 @@ proptest! {
             run_id: None,
             first_execution_run_id: None,
             update_id: update_id.clone(),
+            request_id: String::new(),
+            completion_callbacks: Vec::new(),
+            links: Vec::new(),
             update_name: update_name.clone(),
-            input: input.clone(),
+            input: Some(input.clone()),
+            header: None,
+            identity: None,
             wait_policy,
             timeout: Duration::from_secs(30),
             request_bytes: 0,
+            callbacks_without_request_id: false,
         };
         let proto =
             workflowservice::UpdateWorkflowExecutionRequest {
@@ -1806,6 +1959,9 @@ proptest! {
                     },
                 ),
                 request: Some(tokeira_proto::public::temporal::api::update::v1::Request {
+                    request_id: String::new(),
+                    completion_callbacks: Vec::new(),
+                    links: Vec::new(),
                     meta: Some(tokeira_proto::public::temporal::api::update::v1::Meta {
                         update_id,
                         identity: String::new(),
@@ -1823,8 +1979,7 @@ proptest! {
                 ),
                 ..Default::default()
             };
-        let request_bytes =
-            prost::Message::encoded_len(proto.request.as_ref().unwrap()) as u64;
+        let request_bytes = proto.request.as_ref().unwrap().go_size() as u64;
         let roundtrip =
             update_request_to_edge(proto).unwrap();
         prop_assert_eq!(roundtrip, UpdateWorkflowExecutionRequest { request_bytes, ..edge });
@@ -1858,7 +2013,7 @@ proptest! {
             stage: UpdateLifecycleStageDto::Completed,
             outcome: Some(outcome),
         };
-        let _proto = update_response_to_proto(edge);
+        let _proto = update_response_to_proto(edge, "default", "request-id");
         // The upstream response type has different fields (update_ref, outcome, stage)
         // so we just verify the conversion doesn't panic.
     }

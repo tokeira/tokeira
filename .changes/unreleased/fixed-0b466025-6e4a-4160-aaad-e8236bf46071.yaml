@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflows started by a schedule record the scheduler's identity in their history, as Temporal's scheduler does.
+time: 2026-12-21T23:21:30+00:00
+custom:
+    Slice: 0b466025-6e4a-4160-aaad-e8236bf46071

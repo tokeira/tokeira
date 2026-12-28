@@ -60,7 +60,10 @@ impl Live {
             ..DsqlPoolConfig::default()
         };
         let store = DsqlStore::from_database_url_for_tests(url, config).await?;
-        store.migration_runner().apply(&pool).await?;
+        store
+            .migration_runner()
+            .apply(&pool, DsqlPoolConfig::default().shard_count)
+            .await?;
         let visibility = DsqlVisibilityStore::new(store.connection_director_arc());
         let namespace_id = NamespaceId(Uuid::new_v4());
         seed_predefined_search_attributes(&visibility, namespace_id).await?;

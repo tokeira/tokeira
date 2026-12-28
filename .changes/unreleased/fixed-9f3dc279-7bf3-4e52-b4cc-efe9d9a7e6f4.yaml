@@ -1,0 +1,5 @@
+kind: fixed
+body: A signal is delivered when its request ID equals the one that started the workflow or that another kind of request used; only a repeated signal is ignored.
+time: 2026-12-22T14:20:00+00:00
+custom:
+    Slice: 9f3dc279-7bf3-4e52-b4cc-efe9d9a7e6f4

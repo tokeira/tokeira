@@ -2,7 +2,7 @@
 
 ## Overview
 
-Implement the Schedule Transport layer — 7 gRPC handlers for Temporal's Schedule feature, plus the backing `ScheduleStore` and `ScheduleExecutionEngine` in `tokeira-runtime`. The schedule store is in-memory (`DashMap`) with conflict tokens for optimistic concurrency (same pattern as `VersioningRuleStore`). The execution engine is a background ticker that evaluates schedule specs and triggers workflow starts. Proto translation stays in `tokeira-edge`. The kernel stays pure.
+Implement the Schedule Transport layer — 7 gRPC handlers for Temporal's Schedule feature, plus the backing `ScheduleStore` and `ScheduleExecutionEngine` in `tokeira-runtime`. The schedule store keeps one durable row per schedule, with conflict tokens for optimistic concurrency. The execution engine looks for due schedules in the background, evaluates their specs and triggers workflow starts. Proto translation stays in `tokeira-edge`. The kernel stays pure.
 
 Depends on: nothing (no dependencies on other umbrella features).
 
@@ -200,8 +200,8 @@ Depends on: nothing (no dependencies on other umbrella features).
     - _Requirements: 15.1, 15.2, 15.3, 15.4_
 
   - [x] 8.2 Implement request/response translation functions
-    - Implement `create_schedule_request_to_edge(proto) -> Result<(NamespaceId, ScheduleId, ScheduleEntry, Option<SchedulePatch>), Status>` — parse `CreateScheduleRequest`, validate schedule_id non-empty, validate spec and action present; reject `versioning_override` on action with `INVALID_ARGUMENT`
-    - Implement `update_schedule_request_to_edge(proto) -> Result<(NamespaceId, ScheduleId, Vec<u8>, ScheduleEntry), Status>` — parse `UpdateScheduleRequest`; reject `versioning_override` on action with `INVALID_ARGUMENT`
+    - Implement `create_schedule_request_to_edge(proto) -> Result<(NamespaceId, ScheduleId, ScheduleEntry, Option<SchedulePatch>), Status>` — parse `CreateScheduleRequest`, validate schedule_id non-empty, take a missing schedule, spec or action as an empty one; keep the action's `versioning_override` and `retry_policy` unchecked
+    - Implement `update_schedule_request_to_edge(proto) -> Result<(NamespaceId, ScheduleId, Vec<u8>, ScheduleEntry), Status>` — parse `UpdateScheduleRequest`, validate action present, take a missing spec as an empty one; keep the action's `versioning_override` and `retry_policy` unchecked
     - Implement `patch_schedule_request_to_edge(proto) -> Result<(NamespaceId, ScheduleId, SchedulePatch), Status>` — parse `PatchScheduleRequest`
     - Implement `describe_schedule_response_to_proto(entry) -> DescribeScheduleResponse`
     - Implement `list_schedules_response_to_proto(entries, next_page_token) -> ListSchedulesResponse` — build `ScheduleListEntry` items, drop `timezone_data` from spec copy per proto docs
@@ -209,9 +209,14 @@ Depends on: nothing (no dependencies on other umbrella features).
     - _Requirements: 15.1, 15.2, 15.5_
 
   - [x] 8.3 Update UNSUPPORTED_FIELDS.md for schedule types
-    - Add schedule-specific lossy/unsupported fields: `ScheduleSpec.timezone_data` (dropped on describe/list), `CalendarSpec`/`cron_string` (compiled to StructuredCalendarSpec), `NewWorkflowExecutionInfo.header`, `NewWorkflowExecutionInfo.user_metadata`, `NewWorkflowExecutionInfo.versioning_override` (rejected — schedules use assignment rules)
+    - List no entry for calendars, cron strings, or the parts of the action that only describe shows (its `versioning_override`, its queue's kind and normal name, its reuse policy): they behave as in v1.32.0
     - Remove `StartWorkflowExecutionRequest.cron_schedule` from unsupported list (now populated by schedule-triggered starts)
     - _Requirements: 15.2_
+
+  - [x] 8.4 Keep empty memos on list entries and omit them on describe.
+    DONE. RPC tests cover absent, internal and mixed fields. Both reads omit
+    empty search attributes. Clearing the last attribute removes the message.
+    - _Requirements: 3.5, 11.7_
 
 - [ ] 9. Property tests for pagination and proto translation
   - [ ]* 9.1 Write property test for pagination completeness (Property 8)
@@ -239,7 +244,7 @@ Depends on: nothing (no dependencies on other umbrella features).
   - [x] 11.1 Implement create_schedule handler
     - Replace the `Err(Status::unimplemented(...))` stub in `workflow_service.rs`
     - Extract namespace, schedule_id from request via `create_schedule_request_to_edge()`
-    - Validate: empty schedule_id → `INVALID_ARGUMENT`; missing spec or action → `INVALID_ARGUMENT`
+    - Validate: empty schedule_id → `INVALID_ARGUMENT`; a missing schedule, spec or action is an empty one
     - Initialize `ScheduleInfo` with zero counters, empty recent_actions, `create_time = now`
     - Initialize `ScheduleState` from request (or defaults: not paused, no limited actions)
     - Call `ScheduleStore::create(entry)`
@@ -263,7 +268,7 @@ Depends on: nothing (no dependencies on other umbrella features).
     - Call `ScheduleStore::update(ns, id, token, updater)` — updater replaces spec, action, policies, state, search_attributes and sets `info.update_time = now`
     - Map `NotFound` → `NOT_FOUND`, `StaleConflictToken` → `FAILED_PRECONDITION`
     - Return empty `UpdateScheduleResponse` (upstream proto response is empty; callers use DescribeSchedule to fetch updated state)
-    - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.6_
+    - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7_
 
   - [x] 11.4 Implement delete_schedule handler
     - Replace the `Err(Status::unimplemented(...))` stub
@@ -338,7 +343,8 @@ Depends on: nothing (no dependencies on other umbrella features).
     - `test_create_initializes_info`: create schedule, verify zero counters and create_time set
     - `test_create_default_state`: create without explicit state, verify defaults (not paused, no limited actions)
     - `test_empty_schedule_id_rejected`: empty schedule_id returns INVALID_ARGUMENT
-    - `test_missing_spec_rejected`: missing spec returns INVALID_ARGUMENT
+    - `a_schedule_is_created_without_a_spec_or_an_action`: a missing schedule, spec or action is described as an empty one
+    - `only_a_create_may_leave_the_action_out`: an update without an action returns INVALID_ARGUMENT
     - `test_describe_includes_future_times`: describe returns computed future_action_times (10 entries)
     - `test_update_sets_update_time`: update sets ScheduleInfo.update_time to current timestamp
     - `test_delete_stops_engine_evaluation`: delete schedule, verify engine skips it on next tick
@@ -369,11 +375,10 @@ Depends on: nothing (no dependencies on other umbrella features).
 
 ## Notes
 
-- The `ScheduleStore` uses `DashMap` (same dependency as `VersioningRuleStore`) for lock-free concurrent reads
 - All property-based tests use `proptest` (already a project dependency) with minimum 100 iterations
 - Each property test is tagged with `// Feature: edge-schedule-transport, Property N: <title>`
 - The execution engine uses the `CancellationToken` + `tokio::select!` loop pattern (same as `run_timer_scanner`)
-- Durable persistence of schedule entries is deferred to the DSQL storage spec
+- `v132-lifecycle-fidelity` specifies the stored schedule and how nodes drive it (Requirement 31)
 - The kernel stays pure — schedule evaluation and execution are edge/runtime-layer concerns
 - Schedule-triggered workflow starts use the existing `StartWorkflowExecution` path
 - Tasks reference specific requirements for traceability

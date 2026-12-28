@@ -32,7 +32,7 @@ classified exactly once. Current states are:
 `tkr compat show --json` emits a document suitable for `tkr compat diff`.
 
 Tier 1 [behavioural conformance](../../.kiro/specs/conformance-harness/design.md)
-consumes this matrix directly. Its descriptor-derived manifest covers the 121 target
+consumes this matrix directly. Its descriptor-derived manifest covers the 135 target
 RPCs and classifies newer wire methods separately. An implemented RPC needs an
 executed, passing behavioural scenario. Model, corpus, and invariant evidence feed
 the planned behavioural ledger; Tier 2 keeps its existing suite classification.
@@ -106,7 +106,7 @@ Before bumping the server compatibility claim:
 
 1. Confirm the feature matrix supports the target Temporal server release.
 2. Confirm SDK matrix evidence covers the claimed behavior.
-3. Document known divergences and mitigations.
+3. Document known divergences and mitigations, as [`v1.32.0/differences.md`](v1.32.0/differences.md) does.
 4. Walk the target release's history task types against
    [`task-types.md`](task-types.md) and update it.
 5. Ensure `GetSystemInfo` capabilities remain conservative and SDK-safe.

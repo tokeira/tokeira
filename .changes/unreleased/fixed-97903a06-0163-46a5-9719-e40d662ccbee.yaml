@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow cron follows clock changes, matches either restricted day field and searches through the fifth following year before ending a run without a successor.
+time: 2026-12-18T01:05:25+00:00
+custom:
+    Slice: 97903a06-0163-46a5-9719-e40d662ccbee

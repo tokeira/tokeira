@@ -47,16 +47,19 @@ pub(super) fn fixture(queue: &QueueKey, priorities: &[i32], future: bool) -> Tra
             start_to_close_timeout: Some(Duration::minutes(5)),
             heartbeat_timeout: None,
             scheduled_at: at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(at),
             started_at: None,
             started_event_id: None,
             last_failure: None,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             heartbeat_details: None,
             cancel_requested: false,
             pause_info: None,
             stamp: 0,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             priority: Some(Priority {
@@ -68,9 +71,12 @@ pub(super) fn fixture(queue: &QueueKey, priorities: &[i32], future: bool) -> Tra
             last_heartbeat_at: None,
         };
         item.history_events.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: activity.schedule_event_id,
             happened_at: at,
             kind: HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: 2,
                 activity_id: activity.activity_id.clone(),
                 activity_type: activity.activity_type.clone(),

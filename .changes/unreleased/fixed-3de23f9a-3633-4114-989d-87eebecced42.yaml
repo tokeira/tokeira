@@ -1,0 +1,5 @@
+kind: fixed
+body: Unary NOT, IN, LIKE, IS TRUE and operators used on the wrong type exclude workers that reach them. Worker queries accept <> for inequality and integer times in Unix nanoseconds.
+time: 2026-12-12T19:35:24+00:00
+custom:
+    Slice: 3de23f9a-3633-4114-989d-87eebecced42

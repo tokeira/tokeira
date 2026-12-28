@@ -162,17 +162,17 @@ async fn timer_deadline(insert_asleep: bool, delayed: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn timer_tracked_before_sleep_fires_at_deadline() {
-    timer_deadline(false, false).await;
+    Box::pin(timer_deadline(false, false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn timer_committed_while_asleep_fires_at_deadline() {
-    timer_deadline(true, false).await;
+    Box::pin(timer_deadline(true, false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn start_delay_committed_while_asleep_fires_at_deadline() {
-    timer_deadline(true, true).await;
+    Box::pin(timer_deadline(true, true)).await;
 }
 
 async fn retry_delivery(pause: bool) {
@@ -373,12 +373,12 @@ async fn retry_delivery(pause: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn retry_delivery_closes_before_user_timer_without_discovery() {
-    retry_delivery(false).await;
+    Box::pin(retry_delivery(false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn retry_pause_rule_publishes_nothing() {
-    retry_delivery(true).await;
+    Box::pin(retry_delivery(true)).await;
 }
 
 async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
@@ -448,6 +448,7 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
         complete.request.received_at = complete.now;
         complete.commands = vec![match kind {
             0 => WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: RunId::new(),
                 workflow_type: request.workflow_type.clone(),
                 task_queue: request.task_queue.clone(),
@@ -494,20 +495,20 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
 #[tokio::test(start_paused = true)]
 async fn successor_backoffs_wake_from_atomic_commits() {
     for kind in 0..3 {
-        successor_deadline(kind, false, false).await;
+        Box::pin(successor_deadline(kind, false, false)).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn prepared_successor_backoffs_wake_after_visibility() {
     for kind in 0..3 {
-        successor_deadline(kind, true, false).await;
+        Box::pin(successor_deadline(kind, true, false)).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn reconciled_preparation_wakes_after_lost_publication_reply() {
-    successor_deadline(0, true, true).await;
+    Box::pin(successor_deadline(0, true, true)).await;
 }
 
 #[tokio::test(start_paused = true)]
@@ -576,7 +577,7 @@ async fn reset_publication_wakes_preserved_timer() {
         Poll::Ready(())
     })
     .await;
-    let check = async {
+    let check = Box::pin(async {
         let reset = runtime
             .reset_workflow(
                 tokeira_types::ExecutionRef {
@@ -589,7 +590,9 @@ async fn reset_publication_wakes_preserved_timer() {
                     new_run_id: RunId::new(),
                     reapply_exclude_signal: false,
                     reapply_exclude_update: false,
-                    post_reset_versioning_overrides: Vec::new(),
+                    reapply_exclude_nexus: false,
+                    reapply_exclude_all: false,
+                    post_reset_options: Vec::new(),
                     expected_current_run_key: None,
                     reason: "reset".into(),
                     request: RequestContext::unattributed(runtime.clock.now()),
@@ -631,7 +634,7 @@ async fn reset_publication_wakes_preserved_timer() {
                 .any(|event| matches!(event.kind, HistoryEventKind::TimerFired { .. }))
         );
         cancel.cancel();
-    };
+    });
     tokio::join!(scanner, check);
     discovery_tests::stop(&runtime).await;
 }

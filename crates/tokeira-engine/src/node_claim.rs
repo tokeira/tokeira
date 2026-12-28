@@ -18,6 +18,8 @@
 //! from [`AcquiredClaim::for_guard`] (`.kiro/specs/managed-embedded-dsql`).
 
 use std::{
+    collections::BTreeSet,
+    fmt,
     sync::{Arc, Mutex},
     time::{Duration as StdDuration, Instant},
 };
@@ -25,22 +27,22 @@ use std::{
 use anyhow::{Context, Result, anyhow};
 use time::OffsetDateTime;
 use tokeira_storage::dsql::{
-    ConnectionControlLeaseRepository, ControlLeaseAcquireRequest, ControlLeaseClusterIdentity,
-    ControlLeaseError, ControlLeaseGuard, DsqlConnectionDirector, DsqlPermit,
-    OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION, OWNER_RENEW_INTERVAL, OwnershipAdmissionGate,
-    OwnershipAdmissionState,
+    ClaimsLook, ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome,
+    ControlLeaseAcquireRequest, ControlLeaseClusterIdentity, ControlLeaseError, ControlLeaseGuard,
+    DsqlConnectionDirector, EMBEDDED_OWNER, OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION,
+    OWNER_RENEW_INTERVAL, OwnershipAdmissionGate, OwnershipClaim, TOKEIRAD_IDENTITY,
+    TOKEIRAD_OWNER,
 };
 use tokeira_types::IncarnationId;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
-/// The claim's row in `tokeira_control_lease`.
-pub(crate) const CLAIM_NAME: &str = "tokeirad-owner";
-/// What the claim stores as its cluster's ID and ARN. A node knows its
-/// endpoint, which can change, and not its cluster's ARN, and the row lives in
-/// the cluster's own database, so the identity is a constant.
-pub(crate) const CLAIM_CLUSTER_IDENTITY: &str = "tokeirad";
+use crate::{
+    alone::{AloneStart, Part, Stage, error_text},
+    successor,
+};
+
 /// An owner is this prefix and the process's incarnation.
 pub(crate) const OWNER_PREFIX: &str = "tokeirad-";
 /// How long a node waits before it tries a held claim again.
@@ -54,19 +56,23 @@ pub(crate) const RELEASE_DRAIN_TIMEOUT: StdDuration = StdDuration::from_secs(30)
 /// How soon a failed renewal is tried again. The admission deadline still
 /// decides when the claim counts as lost.
 pub(crate) const RENEW_RETRY_INTERVAL: StdDuration = StdDuration::from_secs(2);
+/// How soon a failed release is tried again. It is short because the next node
+/// waits for the claim, and a claim left to expire costs it six minutes.
+pub(crate) const RELEASE_RETRY_INTERVAL: StdDuration = StdDuration::from_millis(250);
 /// The longest one acquisition attempt may take, write-conflict retries
 /// included.
 const ATTEMPT_DEADLINE: StdDuration = StdDuration::from_secs(30);
-/// The longest one renewal or the release may take. A renewal never runs past
-/// the admission deadline either, so a hung connection can't keep the gate
-/// open after it.
+/// The longest one renewal or one attempt to release may take, and the further
+/// attempt to acquire that a stop can need ([`clear_up_at_stop`]). A renewal
+/// never runs past the admission deadline either, so a hung connection can't
+/// keep the gate open after it.
 const REQUEST_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 
 /// The identity every node without a controller stores in the claim.
 pub(crate) fn cluster_identity() -> ControlLeaseClusterIdentity {
     ControlLeaseClusterIdentity {
-        cluster_id: CLAIM_CLUSTER_IDENTITY.to_owned(),
-        cluster_arn: CLAIM_CLUSTER_IDENTITY.to_owned(),
+        cluster_id: TOKEIRAD_IDENTITY.to_owned(),
+        cluster_arn: TOKEIRAD_IDENTITY.to_owned(),
     }
 }
 
@@ -142,9 +148,10 @@ pub(crate) fn after_attempt(
 /// (2.2).
 pub(crate) fn refusal(owner_id: &str, expires_at: OffsetDateTime) -> anyhow::Error {
     anyhow!(
-        "tokeirad refuses to start: another tokeirad holds this DSQL cluster's single-node \
-         claim (owner {owner_id}, held until {expires_at}). A DSQL cluster serves one tokeirad \
-         without a placement controller: stop that node first, then start this one"
+        "tokeirad refuses to start: another process holds this DSQL cluster's single-node \
+         claim (owner {owner_id}, held until {expires_at}). A DSQL cluster serves one embedded engine or one tokeirad \
+         without a placement controller: stop that node first or shut down the embedded engine. \
+         With runtime.successor = true this process would wait for that"
     )
 }
 
@@ -167,14 +174,44 @@ pub(crate) enum Phase {
     Abandoned,
 }
 
-/// How a claim was lost.
+/// How a node came to be without its claim other than by a release. It is also
+/// the error with which the node ends (2.6), and by which a successor knows that
+/// it only has to take the claim again. An embedded engine's host logs it too, so
+/// its texts name no server.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Loss {
-    /// A renewal or the release found another owner.
+    /// Lost: a renewal or the release found another owner.
     Fenced,
-    /// No renewal was confirmed before the admission deadline.
+    /// Lost: no renewal was confirmed before the admission deadline.
     Unconfirmed,
+    /// Not lost, but left to expire. A node that served couldn't drain or
+    /// confirm the release before its deadline.
+    Unreleased,
 }
+
+impl fmt::Display for Loss {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreleased => f.write_str(
+                "this process couldn't give up its hold on the store in time: some of its work \
+                 didn't end, or the store didn't confirm the release; the next process waits \
+                 until the claim has expired, and five minutes more",
+            ),
+            Self::Fenced => f.write_str(
+                "this process lost its hold on the store: the DSQL cluster's claim has another \
+                 owner, so nothing more is admitted here",
+            ),
+            Self::Unconfirmed => write!(
+                f,
+                "this process lost its hold on the store: no renewal of the DSQL cluster's \
+                 claim was confirmed within {} s, so nothing more is admitted here",
+                (OWNER_LEASE_DURATION - OWNER_ADMISSION_MARGIN).whole_seconds()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for Loss {}
 
 /// What the node does to its admission gate.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -213,13 +250,28 @@ pub(crate) enum ReleaseStep {
     Nothing,
 }
 
+/// The attempts to release a claim whose gate is closed and empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Releasing {
+    /// When to make the next attempt.
+    next_attempt: Instant,
+    /// The stop allows one full admission window from the first try.
+    /// Renewals must never extend the stop itself.
+    give_up_at: Instant,
+    /// An attempt failed without saying whether it committed, so the claim may
+    /// be released already.
+    unanswered: bool,
+}
+
 /// A node's hold on the claim: when it stops admitting work unless a renewal
-/// is confirmed, when an expired takeover's quiescence ends, and its phase.
+/// is confirmed, when an expired takeover's quiescence ends, its phase, and its
+/// release once that has begun.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Hold {
     admission_deadline: Instant,
     quiescence_deadline: Option<Instant>,
     phase: Phase,
+    releasing: Option<Releasing>,
 }
 
 impl Hold {
@@ -237,6 +289,7 @@ impl Hold {
             } else {
                 Phase::Serving
             },
+            releasing: None,
         }
     }
 
@@ -256,6 +309,27 @@ impl Hold {
         }
     }
 
+    /// When the node next tries to release the claim, once its drain has ended
+    /// and until an attempt settles it.
+    pub(crate) fn next_release(&self) -> Option<Instant> {
+        self.unsettled_release()
+            .map(|releasing| releasing.next_attempt)
+    }
+
+    /// When the node stops trying to release the claim.
+    pub(crate) fn release_deadline(&self) -> Option<Instant> {
+        self.unsettled_release().map(|releasing| {
+            // The gate is closed and empty. The margin reserved for
+            // stopping admissions can now be spent on a fenced release.
+            let expiry = self.admission_deadline + OWNER_ADMISSION_MARGIN.unsigned_abs();
+            releasing.give_up_at.min(expiry)
+        })
+    }
+
+    fn unsettled_release(&self) -> Option<Releasing> {
+        self.releasing.filter(|_| self.phase == Phase::Draining)
+    }
+
     /// Whether the node renews the claim.
     pub(crate) const fn renewing(&self) -> bool {
         matches!(
@@ -272,12 +346,21 @@ impl Hold {
 
     /// Time has reached `now`. The gate closes for good when the admission
     /// deadline has passed without a confirmed renewal (2.6), and opens once
-    /// an expired takeover's quiescence has passed (2.4).
+    /// an expired takeover's quiescence has passed (2.4). A release that no
+    /// attempt has settled by its deadline is given up, which leaves the claim to
+    /// expire. That is no loss: nothing ran under the claim any more.
     pub(crate) fn tick(&mut self, now: Instant) -> GateEffect {
         if !self.renewing() {
             return GateEffect::None;
         }
-        if now >= self.admission_deadline {
+        if self
+            .release_deadline()
+            .is_some_and(|give_up_at| now >= give_up_at)
+        {
+            self.phase = Phase::Abandoned;
+            return GateEffect::None;
+        }
+        if self.releasing.is_none() && now >= self.admission_deadline {
             self.phase = Phase::Lost(Loss::Unconfirmed);
             return GateEffect::Close;
         }
@@ -307,8 +390,33 @@ impl Hold {
         effect
     }
 
-    /// A renewal or the release found another owner (2.6).
+    /// A renewal found no row that this node still holds (2.6).
+    ///
+    /// The store answers the same for a claim that has expired but is still this
+    /// node's. So while a release is due, a renewal can't tell whether one went
+    /// through. Only the next release can, because it leaves the expiry out.
+    pub(crate) fn renewal_fenced(&mut self) -> GateEffect {
+        if self.unsettled_release().is_some() {
+            return GateEffect::None;
+        }
+        self.fenced()
+    }
+
+    /// The row isn't this node's (2.6).
+    ///
+    /// After an attempt to release whose answer was lost, that is what a release
+    /// looks like: the attempt committed, and the row has no holder or already
+    /// the next one. The gate is closed and empty by then, so nothing of this
+    /// node can meet the next holder's work. Without such an attempt it is a
+    /// loss.
     pub(crate) fn fenced(&mut self) -> GateEffect {
+        if self
+            .unsettled_release()
+            .is_some_and(|releasing| releasing.unanswered)
+        {
+            self.phase = Phase::Released;
+            return GateEffect::None;
+        }
         match self.phase {
             Phase::Quiescing | Phase::Serving | Phase::Draining => {
                 self.phase = Phase::Lost(Loss::Fenced);
@@ -350,6 +458,11 @@ impl Hold {
             return ReleaseStep::Nothing;
         }
         if all_returned {
+            self.releasing.get_or_insert(Releasing {
+                next_attempt: now,
+                give_up_at: now + (OWNER_LEASE_DURATION - OWNER_ADMISSION_MARGIN).unsigned_abs(),
+                unanswered: false,
+            });
             ReleaseStep::Release
         } else {
             self.phase = Phase::Abandoned;
@@ -364,11 +477,21 @@ impl Hold {
         }
     }
 
-    /// The release failed for a reason other than another owner: the claim is
-    /// left to expire.
-    pub(crate) fn release_failed(&mut self) {
-        if self.phase == Phase::Draining {
-            self.phase = Phase::Abandoned;
+    /// An attempt to release lost to another transaction at `now`. It committed
+    /// nothing, so the next one follows at once.
+    pub(crate) fn release_conflicted(&mut self, now: Instant) {
+        if let Some(releasing) = self.releasing.as_mut() {
+            releasing.next_attempt = now;
+        }
+    }
+
+    /// An attempt to release failed at `now` in another way, perhaps after it had
+    /// committed. The next one follows after [`RELEASE_RETRY_INTERVAL`], and
+    /// [`Self::fenced`] reads its answer.
+    pub(crate) fn release_unanswered(&mut self, now: Instant) {
+        if let Some(releasing) = self.releasing.as_mut() {
+            releasing.next_attempt = now + RELEASE_RETRY_INTERVAL;
+            releasing.unanswered = true;
         }
     }
 }
@@ -391,72 +514,128 @@ impl std::fmt::Debug for AcquiredClaim {
     }
 }
 
+/// The repository for one whole wait for the claim. It remembers an attempt that
+/// got no answer, and takes what that one may have left again at once. A server
+/// that comes back after a handover may take only what nobody else has had.
+fn repository_of_a_wait(start: &AloneStart) -> ConnectionControlLeaseRepository {
+    if start.embedded_successor.is_some() {
+        ConnectionControlLeaseRepository::new()
+    } else {
+        ConnectionControlLeaseRepository::for_listener(
+            start.handover.clone(),
+            start.returning.is_some(),
+        )
+    }
+}
+
 /// Acquire the claim through one control connection at a time from
-/// `director`, before any gate is installed on it (2.1, 2.2). A busy claim is
-/// tried again every [`ACQUIRE_RETRY_INTERVAL`] for [`ACQUIRE_WINDOW`], then
-/// refused. The schema check has already found V067 applied, so this runs no
-/// bootstrap DDL.
-pub(crate) async fn acquire(director: &DsqlConnectionDirector) -> Result<AcquiredClaim> {
-    let repository = ConnectionControlLeaseRepository::new();
-    let owner_id = new_owner_id();
-    let first_attempt = Instant::now();
-    loop {
-        let attempted_at = Instant::now();
-        let result = tokio::time::timeout(ATTEMPT_DEADLINE, async {
-            let mut permit = director
-                .acquire_control((attempted_at + ATTEMPT_DEADLINE).into())
+/// `director` (2.1, 2.2). A busy claim is tried again every
+/// [`ACQUIRE_RETRY_INTERVAL`] for [`ACQUIRE_WINDOW`], then refused. A `successor`
+/// waits for it instead, without a limit ([`successor::until_free`]). The schema
+/// check has already found V067 applied, so this runs no bootstrap DDL.
+///
+/// `None` means that the process was told to stop first. What an attempt took all
+/// the same is then given back, as far as that can be done
+/// ([`clear_up_at_stop`]).
+///
+/// `start` is told whom the node waits for, and until when it has to wait out
+/// the last transactions of a holder that is gone.
+pub(crate) async fn acquire(
+    director: &Arc<DsqlConnectionDirector>,
+    successor: bool,
+    start: &AloneStart,
+) -> Result<Option<AcquiredClaim>> {
+    start.enter(Part::Claim);
+    let repository = &repository_of_a_wait(start);
+    // Both operations must check the same identity. In particular a look
+    // must reject a restored cluster before we ask its holder to stop.
+    let (name, identity) = match start.embedded_successor.as_deref() {
+        Some(cluster) => (EMBEDDED_OWNER, cluster),
+        None => (TOKEIRAD_OWNER, &cluster_identity()),
+    };
+    let attempt = |attempted_at| async move {
+        let attempted =
+            attempt_to_acquire(director, repository, start, name, identity, attempted_at).await;
+        start.attempted(repository.unanswered_claim());
+        attempted
+    };
+    let give_back = |claim: AcquiredClaim| async move {
+        // By the way every node gives up its claim. One taken over from an
+        // expired holder is left to expire instead, because its quiescence
+        // has only begun and the next node must wait it out as well.
+        if let Err(error) = claim.start(director.clone()).shut_down().await {
+            warn!(
+                error = %format!("{error:#}"),
+                "the single-node claim was lost while the stopped start gave it back"
+            );
+        }
+    };
+    let acquired = if successor {
+        let look = || look_at_claims(director, repository, name, identity);
+        let ask = |name, holder: String| async move {
+            // The next request is due by then, and it replaces this one.
+            let deadline = now() + successor::HANDOVER_REQUEST_INTERVAL;
+            let sent = repository
+                .request_handover_past_gate(director, name, &holder, start.owner(), deadline)
                 .await
-                .context("failed to check out a DSQL connection for the single-node claim")?;
-            Ok::<_, anyhow::Error>(
-                repository
-                    .acquire(
-                        permit.connection()?,
-                        &ControlLeaseAcquireRequest {
-                            claim_name: CLAIM_NAME.to_owned(),
-                            cluster: cluster_identity(),
-                            owner_id: owner_id.clone(),
-                            lease_duration: OWNER_LEASE_DURATION,
-                            admission_margin: OWNER_ADMISSION_MARGIN,
-                            acquire_deadline: attempted_at + ATTEMPT_DEADLINE,
-                        },
-                    )
-                    .await,
-            )
-        })
-        .await
-        .map_err(|_| anyhow!("an attempt to take the single-node claim timed out"))??;
-        let (attempt, guard) = match result {
-            Ok(guard) => (
-                Attempt::Acquired {
-                    quiescence_deadline: guard.quiescence_deadline(),
-                },
-                Some(guard),
-            ),
-            Err(ControlLeaseError::Busy {
-                owner_id,
-                expires_at,
-            }) => {
-                info!(
-                    holder = %owner_id,
-                    %expires_at,
-                    "the DSQL cluster's single-node claim is held"
-                );
-                (
-                    Attempt::Busy {
-                        owner_id,
-                        expires_at,
-                    },
-                    None,
-                )
-            }
-            Err(error) => {
-                return Err(anyhow::Error::new(error))
-                    .context("failed to take the DSQL cluster's single-node claim");
+                .context(NO_CONNECTION)?;
+            // The next scheduled request suffices if a renewal got there first.
+            match sent {
+                Err(error) if error.is_occ_conflict() => Ok(false),
+                result => result.context("failed to ask the holder to hand over"),
             }
         };
-        match (after_attempt(first_attempt, attempted_at, attempt), guard) {
+        successor::until_free(start, ask, look, attempt, give_back).await?
+    } else {
+        let attempt = |attempted_at| async move {
+            let attempted = attempt(attempted_at).await;
+            if let Ok((Attempt::Busy { owner_id, .. }, _)) = &attempted {
+                start.waits_for(name, owner_id);
+            }
+            attempted
+        };
+        until_acquired(start, attempt, give_back).await?
+    };
+    if let Some(acquired) = &acquired {
+        start.took(name, acquired.quiescence_ends());
+    }
+    Ok(acquired)
+}
+
+/// Try for the claim until `attempt` takes it, the window has passed, or the
+/// process is told to stop, which returns `None`. `attempt` gets the time it is
+/// made at.
+///
+/// An attempt under way is never dropped. Its statement may have committed
+/// without this process knowing, and the row would then keep every other node
+/// waiting until it expires. The attempt has a limit of its own, so a stop
+/// waits for it, and [`clear_up_at_stop`] releases what it took.
+async fn until_acquired<T, Attempted, GivenBack>(
+    start: &AloneStart,
+    mut attempt: impl FnMut(Instant) -> Attempted,
+    give_back: impl FnOnce(T) -> GivenBack,
+) -> Result<Option<T>>
+where
+    Attempted: Future<Output = Result<(Attempt, Option<T>)>>,
+    GivenBack: Future<Output = ()>,
+{
+    let stop = start.stop();
+    let first_attempt = now();
+    let mut last = None;
+    while !stop.is_cancelled() {
+        let attempted_at = now();
+        let attempted = attempt(attempted_at).await;
+        if stop.is_cancelled() {
+            last = Some(attempted);
+            break;
+        }
+        let (answer, claim) = attempted?;
+        match (after_attempt(first_attempt, attempted_at, answer), claim) {
             (AcquireStep::RetryAt(at), _) => {
-                tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                tokio::select! {
+                    () = stop.cancelled() => {}
+                    () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+                }
             }
             (
                 AcquireStep::Refuse {
@@ -465,30 +644,8 @@ pub(crate) async fn acquire(director: &DsqlConnectionDirector) -> Result<Acquire
                 },
                 _,
             ) => return Err(refusal(&owner_id, expires_at)),
-            (step @ (AcquireStep::Serve | AcquireStep::QuiesceUntil(_)), Some(guard)) => {
-                // The gate is closed while the quiescence runs, open otherwise.
-                let quiescence_deadline = match step {
-                    AcquireStep::QuiesceUntil(deadline) => Some(deadline),
-                    _ => None,
-                };
-                let gate = OwnershipAdmissionGate::new(if quiescence_deadline.is_some() {
-                    OwnershipAdmissionState::Closing
-                } else {
-                    OwnershipAdmissionState::Open
-                });
-                let hold = Hold::acquired(guard.local_admission_deadline(), quiescence_deadline);
-                info!(
-                    owner = %guard.owner_id(),
-                    outcome = ?guard.outcome(),
-                    fence_token = guard.fence_token(),
-                    "took the DSQL cluster's single-node claim"
-                );
-                return Ok(AcquiredClaim {
-                    repository,
-                    guard,
-                    gate,
-                    hold,
-                });
+            (AcquireStep::Serve | AcquireStep::QuiesceUntil(_), Some(claim)) => {
+                return Ok(Some(claim));
             }
             (step, None) => {
                 return Err(anyhow!(
@@ -496,6 +653,170 @@ pub(crate) async fn acquire(director: &DsqlConnectionDirector) -> Result<Acquire
                 ));
             }
         }
+    }
+    clear_up_at_stop(start, last, attempt, give_back).await;
+    Ok(None)
+}
+
+/// Leave no claim behind when a stop ends the wait for it, as far as that can
+/// be done. `last` is the attempt that was under way, if there was one, and
+/// `give_back` releases a claim.
+///
+/// The claim may be this process's although no attempt got it
+/// ([`AloneStart::unanswered`]). It would then keep every other process out
+/// until it expires, and the next one would wait five more minutes for writes
+/// that this one never made. One further attempt has it at once, and shuts out
+/// a commit that is still on its way.
+///
+/// That attempt gets only the time of a renewal or of one try to release, so a
+/// stop takes at most 80 seconds: 30 for the attempt under way, 10 for this one
+/// and 40 for the release. It may be dropped then, because no other follows.
+///
+/// Nothing can be given back if the last such attempt had found an expired hold.
+/// The five minutes after that hold would begin again with a further attempt,
+/// and a process that stops during them leaves its claim to expire
+/// ([`Hold::stop`]). The claim would only expire later. That still happens if
+/// another process took the store after that attempt and died: the further one
+/// then finds the expired hold, and what it takes is left to expire.
+pub(crate) async fn clear_up_at_stop<T, Attempted, GivenBack>(
+    start: &AloneStart,
+    last: Option<Result<(Attempt, Option<T>)>>,
+    attempt: impl FnOnce(Instant) -> Attempted,
+    give_back: impl FnOnce(T) -> GivenBack,
+) where
+    Attempted: Future<Output = Result<(Attempt, Option<T>)>>,
+    GivenBack: Future<Output = ()>,
+{
+    let embedded = start.embedded_successor.is_some();
+    let text = |error: &anyhow::Error| {
+        if embedded {
+            successor::claim_error_text(error)
+        } else {
+            error_text(error)
+        }
+    };
+    let unanswered = start.unanswered();
+    let busy = matches!(last, Some(Ok((_, None))));
+    match last {
+        Some(Ok((_, Some(claim)))) => return give_back(claim).await,
+        Some(Ok((_, None))) | None => {}
+        Some(Err(error)) if unanswered.is_some() => warn!(
+            error = text(&error),
+            "the stopped process's last attempt to take the owner claim failed"
+        ),
+        Some(Err(error)) if embedded => info!(
+            error = text(&error),
+            "the stopped process's last attempt to take the owner claim failed; it took nothing"
+        ),
+        Some(Err(error)) => warn!(
+            error = text(&error),
+            "the stopped process's last attempt to take the owner claim failed; it took nothing"
+        ),
+    }
+    let error = match unanswered {
+        // A further attempt could only take a claim that nobody wants.
+        None => return,
+        Some(ControlLeaseAcquireOutcome::ExpiredTakeover) => None,
+        // Another process has the store, so a further attempt wouldn't get the
+        // claim either. This process can have left it behind all the same: an
+        // embedded engine of 0.9.1 looks only at its own claim, and can have
+        // come in beside this one.
+        Some(ControlLeaseAcquireOutcome::Clean) if busy => None,
+        Some(ControlLeaseAcquireOutcome::Clean) => {
+            match tokio::time::timeout(REQUEST_TIMEOUT, attempt(now())).await {
+                Ok(Ok((_, Some(claim)))) => return give_back(claim).await,
+                Ok(Ok((_, None))) => None,
+                Ok(Err(error)) => Some(text(&error)),
+                Err(_) => Some(format!(
+                    "the store didn't answer within {REQUEST_TIMEOUT:?}"
+                )),
+            }
+        }
+    };
+    warn!(
+        error,
+        "an attempt to take the owner claim got no answer before this process stopped; if it took \
+         the claim, the claim has to expire, and the next process then waits five more minutes"
+    );
+}
+
+/// What it means that a look or an attempt had no connection to ask on.
+const NO_CONNECTION: &str = "failed to check out a DSQL connection for the single-node claim";
+
+/// Read once whether this node's claim is worth an attempt. The wait for a
+/// connection may take all the time that a look has.
+pub(crate) async fn look_at_claims(
+    director: &DsqlConnectionDirector,
+    repository: &ConnectionControlLeaseRepository,
+    name: &str,
+    identity: &ControlLeaseClusterIdentity,
+) -> Result<ClaimsLook> {
+    let deadline = now() + successor::LOOK_LIMIT;
+    repository
+        .look_past_gate(director, name, identity, deadline)
+        .await
+        .context(NO_CONNECTION)?
+        .context("failed to read the DSQL cluster's claims")
+}
+
+/// Try for the claim once, for at most [`ATTEMPT_DEADLINE`], the wait for the
+/// connection included.
+async fn attempt_to_acquire(
+    director: &DsqlConnectionDirector,
+    repository: &ConnectionControlLeaseRepository,
+    start: &AloneStart,
+    name: &str,
+    identity: &ControlLeaseClusterIdentity,
+    attempted_at: Instant,
+) -> Result<(Attempt, Option<AcquiredClaim>)> {
+    let claim = ControlLeaseAcquireRequest {
+        claim_name: name.to_owned(),
+        holder_release: Some(start.release),
+        cluster: identity.clone(),
+        owner_id: start.owner().to_owned(),
+        lease_duration: OWNER_LEASE_DURATION,
+        admission_margin: OWNER_ADMISSION_MARGIN,
+        acquire_deadline: attempted_at + ATTEMPT_DEADLINE,
+    };
+    let attempt = repository.acquire_past_gate(director, &claim);
+    let result = tokio::time::timeout(ATTEMPT_DEADLINE, attempt)
+        .await
+        .map_err(|_| anyhow!("an attempt to take the single-node claim timed out"))?
+        .context(NO_CONNECTION)?;
+    match result {
+        Ok(guard) => {
+            info!(
+                owner = %guard.owner_id(),
+                outcome = ?guard.outcome(),
+                fence_token = guard.fence_token(),
+                "took the DSQL cluster's single-node claim"
+            );
+            Ok((
+                Attempt::Acquired {
+                    quiescence_deadline: guard.quiescence_deadline(),
+                },
+                Some(AcquiredClaim::for_guard(repository.clone(), guard)),
+            ))
+        }
+        Err(ControlLeaseError::Busy {
+            owner_id,
+            expires_at,
+        }) => {
+            info!(
+                holder = %owner_id,
+                %expires_at,
+                "the DSQL cluster's single-node claim is held"
+            );
+            Ok((
+                Attempt::Busy {
+                    owner_id,
+                    expires_at,
+                },
+                None,
+            ))
+        }
+        Err(error) => Err(anyhow::Error::new(error))
+            .context("failed to take the DSQL cluster's single-node claim"),
     }
 }
 
@@ -519,32 +840,79 @@ impl AcquiredClaim {
         }
     }
 
-    /// The admission gate to install on the store's director: closed during
-    /// an expired takeover's quiescence, open otherwise.
+    /// Capture the evidence of this hold before the task takes its guard.
+    pub(crate) fn report(&self) -> crate::OwnershipStartupReport {
+        crate::OwnershipStartupReport {
+            outcome: self.guard.outcome(),
+            fence_token: self.guard.fence_token(),
+        }
+    }
+
+    /// Keep the fence for recording before moving the guard into its renewal task.
+    pub(crate) fn ownership(&self) -> OwnershipClaim {
+        OwnershipClaim::from(&self.guard)
+    }
+
+    /// Admission stays closed during an expired takeover's quiescence.
     pub(crate) fn gate(&self) -> OwnershipAdmissionGate {
         self.gate.clone()
+    }
+
+    /// When that quiescence ends, on this host's clock. `None` if the last
+    /// holder released the claim.
+    pub(crate) fn quiescence_ends(&self) -> Option<OffsetDateTime> {
+        let left = self
+            .hold
+            .pending_quiescence()?
+            .saturating_duration_since(tokio::time::Instant::now().into_std());
+        Some(OffsetDateTime::now_utc() + left)
     }
 
     /// Start renewing from acquisition onwards (2.5), returning the node's
     /// claim. The renewals and the release check out past the gate.
     pub(crate) fn start(self, director: Arc<DsqlConnectionDirector>) -> NodeClaim {
+        self.renew(director, None)
+    }
+
+    /// A listener may act on requests only after its own first recovery.
+    pub(crate) fn start_listener(
+        self,
+        director: Arc<DsqlConnectionDirector>,
+        start: &AloneStart,
+    ) -> NodeClaim {
+        self.renew(director, Some(start.watch()))
+    }
+
+    fn renew(
+        self,
+        director: Arc<DsqlConnectionDirector>,
+        recovery: Option<watch::Receiver<Stage>>,
+    ) -> NodeClaim {
         let (phase_tx, phase_rx) = watch::channel(self.hold.phase());
+        let (handover_tx, handover) = watch::channel(None);
         let stop = CancellationToken::new();
         let drain_on_loss = Arc::new(Mutex::new(None::<CancellationToken>));
         let gate = self.gate.clone();
-        let task = tokio::spawn(run_claim(ClaimTask {
-            director,
-            repository: self.repository,
-            guard: self.guard,
-            gate: self.gate,
-            hold: self.hold,
-            stop: stop.clone(),
-            phase: phase_tx,
-            drain_on_loss: drain_on_loss.clone(),
-        }));
+        let task = tokio::spawn(run_claim(
+            ClaimTask {
+                row: StoredClaim {
+                    director,
+                    repository: self.repository,
+                    guard: self.guard,
+                },
+                gate: self.gate,
+                hold: self.hold,
+                stop: stop.clone(),
+                phase: phase_tx,
+                handover: handover_tx,
+                drain_on_loss: drain_on_loss.clone(),
+            },
+            recovery,
+        ));
         NodeClaim {
             gate,
             phase: phase_rx,
+            handover,
             stop,
             drain_on_loss,
             task: Some(task),
@@ -561,6 +929,9 @@ impl AcquiredClaim {
 pub(crate) struct NodeClaim {
     gate: OwnershipAdmissionGate,
     phase: watch::Receiver<Phase>,
+    // A listener publishes only requests eligible at renewal. A request
+    // alone never closes the gate or stops the task.
+    handover: watch::Receiver<Option<String>>,
     stop: CancellationToken,
     drain_on_loss: Arc<Mutex<Option<CancellationToken>>>,
     task: Option<JoinHandle<Phase>>,
@@ -571,6 +942,7 @@ impl std::fmt::Debug for NodeClaim {
         formatter
             .debug_struct("NodeClaim")
             .field("phase", &*self.phase.borrow())
+            .field("handover_requested", &self.handover.borrow().is_some())
             .field("gate", &self.gate)
             .finish_non_exhaustive()
     }
@@ -593,13 +965,33 @@ impl NodeClaim {
             .map_err(|_| anyhow!("the single-node claim's task ended during its quiescence"))?;
         match phase {
             Phase::Serving => Ok(()),
-            Phase::Lost(loss) => Err(lost_error(loss)).context(
-                "tokeirad lost its single-node claim while it waited out the previous holder's \
-                 transactions",
+            Phase::Lost(loss) => Err(loss).context(
+                "this process lost its hold on the store while it waited out the previous \
+                 holder's transactions",
             ),
             other => Err(anyhow!(
                 "the single-node claim left its quiescence as {other:?}, not serving"
             )),
+        }
+    }
+
+    /// Wait for an eligible request. Loss and shutdown have their own signals
+    /// and take precedence over a request left in the watch.
+    pub(crate) async fn requested(&self) -> String {
+        // Each waiter has its own cursor. Dropping one cannot consume the
+        // request that a host may come back for.
+        let mut handover = self.handover.clone();
+        loop {
+            let request = handover.borrow_and_update().clone();
+            if let Some(owner) = request
+                && self.phase() == Phase::Serving
+                && !self.stop.is_cancelled()
+            {
+                return owner;
+            }
+            if handover.changed().await.is_err() {
+                std::future::pending::<()>().await;
+            }
         }
     }
 
@@ -633,12 +1025,13 @@ impl NodeClaim {
 
     /// Stop: close the gate, let admitted work drain for up to
     /// [`RELEASE_DRAIN_TIMEOUT`], renewing meanwhile, and release the claim,
-    /// or leave it to expire while an expired takeover's quiescence is
-    /// running or work is still out (2.7, 2.8). An error means the claim was
-    /// lost.
+    /// trying again while held within the stop limit. It is left to expire while an
+    /// expired takeover's quiescence is running, when work is still out, or when
+    /// no attempt gets an answer (2.7, 2.8). That is no error here, unlike a
+    /// claim that was lost.
     pub(crate) async fn shut_down(mut self) -> Result<()> {
         match self.stop_and_wait().await? {
-            Phase::Lost(loss) => Err(lost_error(loss)),
+            Phase::Lost(loss) => Err(loss.into()),
             _ => Ok(()),
         }
     }
@@ -671,6 +1064,26 @@ impl NodeClaim {
     pub(crate) fn crash(mut self) {
         self.abandon();
     }
+
+    /// A claim that `task` keeps in place of the renewals, for tests without a
+    /// database. The task ends once `stop` is cancelled, which is how the claim
+    /// asks for its release, and reports its phase through `phase`.
+    #[cfg(test)]
+    pub(crate) fn kept_by(
+        task: JoinHandle<Phase>,
+        gate: OwnershipAdmissionGate,
+        stop: CancellationToken,
+        phase: watch::Receiver<Phase>,
+    ) -> Self {
+        Self {
+            gate,
+            phase,
+            handover: watch::channel(None).1,
+            stop,
+            drain_on_loss: Arc::new(Mutex::new(None)),
+            task: Some(task),
+        }
+    }
 }
 
 impl Drop for NodeClaim {
@@ -679,52 +1092,13 @@ impl Drop for NodeClaim {
     }
 }
 
-/// The error a node exits with when it has lost the claim (2.6).
-fn lost_error(loss: Loss) -> anyhow::Error {
-    match loss {
-        Loss::Fenced => anyhow!(
-            "tokeirad lost its single-node claim: another node took the DSQL cluster's claim, \
-             so this node stopped admitting work and exited"
-        ),
-        Loss::Unconfirmed => anyhow!(
-            "tokeirad lost its single-node claim: no renewal was confirmed within {} s, so this \
-             node stopped admitting work and exited",
-            (OWNER_LEASE_DURATION - OWNER_ADMISSION_MARGIN).whole_seconds()
-        ),
-    }
-}
-
-/// The control connection of one renewal or release. It is discarded unless
-/// the request finishes: a request its timeout cancels may leave the
-/// connection in the middle of an exchange with DSQL.
-struct RequestConnection(Option<DsqlPermit>);
-
-impl RequestConnection {
-    fn permit(&mut self) -> Result<&mut DsqlPermit> {
-        self.0
-            .as_mut()
-            .ok_or_else(|| anyhow!("the claim request's connection was already returned"))
-    }
-
-    /// The request finished: return the connection to the reservoir.
-    fn finish(mut self) {
-        self.0 = None;
-    }
-}
-
-impl Drop for RequestConnection {
-    fn drop(&mut self) {
-        if let Some(permit) = self.0.as_mut() {
-            permit.mark_bad();
-        }
-    }
-}
-
 /// Why a renewal or the release failed.
 #[derive(Debug)]
 enum RequestFailure {
-    /// The claim has another owner.
+    /// The row isn't this node's any more.
     Fenced,
+    /// The request lost to another transaction on the row and committed nothing.
+    Conflict(anyhow::Error),
     /// Anything else: the claim's state is unknown.
     Other(anyhow::Error),
 }
@@ -733,6 +1107,7 @@ impl From<ControlLeaseError> for RequestFailure {
     fn from(error: ControlLeaseError) -> Self {
         match error {
             ControlLeaseError::Fenced => Self::Fenced,
+            conflict if conflict.is_occ_conflict() => Self::Conflict(conflict.into()),
             other => Self::Other(other.into()),
         }
     }
@@ -744,29 +1119,99 @@ impl From<anyhow::Error> for RequestFailure {
     }
 }
 
-/// What the renewal task owns.
-struct ClaimTask {
+/// What the claim's task asks of the claim's row. The task sets the limits, so
+/// a test can answer in the database's place on a clock of its own.
+trait ClaimRow: Send + 'static {
+    /// The claim's name, for the logs.
+    fn claim_name(&self) -> &str;
+
+    /// Open `gate` at the end of an expired takeover's quiescence. `false` means
+    /// that a request found another owner meanwhile.
+    fn open(&self, gate: &OwnershipAdmissionGate, now: Instant) -> bool;
+
+    /// Renew the claim, returning its new admission deadline and who asks for it.
+    /// Both must come from the same renewal. Waiting for a connection may take
+    /// until `limit`, when the task drops the request.
+    fn renew(
+        &mut self,
+        gate: &OwnershipAdmissionGate,
+        limit: Instant,
+    ) -> impl Future<Output = Result<(Instant, Option<String>), RequestFailure>> + Send;
+
+    /// Release the claim, with the same `limit`.
+    fn release(
+        &mut self,
+        gate: &OwnershipAdmissionGate,
+        limit: Instant,
+    ) -> impl Future<Output = Result<(), RequestFailure>> + Send;
+}
+
+/// The claim's row in the cluster. Each request takes a control connection past
+/// the gate.
+struct StoredClaim {
     director: Arc<DsqlConnectionDirector>,
     repository: ConnectionControlLeaseRepository,
     guard: ControlLeaseGuard,
+}
+
+impl ClaimRow for StoredClaim {
+    fn claim_name(&self) -> &str {
+        self.guard.claim_name()
+    }
+
+    fn open(&self, gate: &OwnershipAdmissionGate, now: Instant) -> bool {
+        gate.finish_quiescence(&self.guard, now).is_ok()
+    }
+
+    async fn renew(
+        &mut self,
+        gate: &OwnershipAdmissionGate,
+        limit: Instant,
+    ) -> Result<(Instant, Option<String>), RequestFailure> {
+        let requested_by = self
+            .repository
+            .renew_past_gate(
+                &self.director,
+                &mut self.guard,
+                OWNER_LEASE_DURATION,
+                OWNER_ADMISSION_MARGIN,
+                gate,
+                limit,
+            )
+            .await??;
+        Ok((self.guard.local_admission_deadline(), requested_by))
+    }
+
+    async fn release(
+        &mut self,
+        gate: &OwnershipAdmissionGate,
+        limit: Instant,
+    ) -> Result<(), RequestFailure> {
+        self.repository
+            .release_past_gate(&self.director, &self.guard, gate, limit)
+            .await??;
+        Ok(())
+    }
+}
+
+/// What the renewal task owns.
+struct ClaimTask<Row> {
+    row: Row,
     gate: OwnershipAdmissionGate,
     hold: Hold,
     stop: CancellationToken,
     phase: watch::Sender<Phase>,
+    handover: watch::Sender<Option<String>>,
     drain_on_loss: Arc<Mutex<Option<CancellationToken>>>,
 }
 
-impl ClaimTask {
+impl<Row: ClaimRow> ClaimTask<Row> {
     /// Apply a gate effect the hold decided.
     fn apply(&mut self, effect: GateEffect) {
         match effect {
             GateEffect::None => {}
             GateEffect::Open => {
-                if self
-                    .gate
-                    .finish_quiescence(&self.guard, Instant::now())
-                    .is_err()
-                {
+                if !self.row.open(&self.gate, now()) {
                     // The gate was fenced meanwhile: the repository found
                     // another owner.
                     let _ = self.hold.fenced();
@@ -783,66 +1228,51 @@ impl ClaimTask {
         self.phase.send_replace(self.hold.phase());
     }
 
-    /// Renew once, through a control connection past the gate, giving up at
-    /// the admission deadline or after [`REQUEST_TIMEOUT`]. Waiting for the
-    /// connection may take all of that time.
-    async fn renew(&mut self) -> Result<(), RequestFailure> {
-        let now = Instant::now();
+    /// A renewal during release must fit within the remaining stop time,
+    /// even if a connection never becomes available.
+    async fn renew(&mut self) -> Result<(Instant, Option<String>), RequestFailure> {
         let limit = self
             .hold
-            .admission_deadline()
-            .saturating_duration_since(now)
-            .min(REQUEST_TIMEOUT);
-        let Self {
-            director,
-            repository,
-            guard,
-            gate,
-            ..
-        } = self;
-        tokio::time::timeout(limit, async {
-            let permit = director
-                .acquire_shutdown_control((now + limit).into())
-                .await?;
-            let mut held = RequestConnection(Some(permit));
-            let result = repository
-                .renew(
-                    held.permit()?.connection()?,
-                    guard,
-                    OWNER_LEASE_DURATION,
-                    OWNER_ADMISSION_MARGIN,
-                    gate,
-                )
-                .await;
-            held.finish();
-            result.map_err(RequestFailure::from)
-        })
-        .await
-        .unwrap_or_else(|_| Err(RequestFailure::Other(anyhow!("the renewal timed out"))))
+            .release_deadline()
+            .unwrap_or(self.hold.admission_deadline())
+            .min(now() + REQUEST_TIMEOUT);
+        tokio::time::timeout_at(limit.into(), self.row.renew(&self.gate, limit))
+            .await
+            .unwrap_or_else(|_| Err(RequestFailure::Other(anyhow!("the renewal timed out"))))
     }
 
-    /// Release once, through a control connection past the gate, giving up
-    /// after [`REQUEST_TIMEOUT`], the wait for the connection included.
-    async fn release(&mut self) -> Result<(), RequestFailure> {
-        let deadline = Instant::now() + REQUEST_TIMEOUT;
-        let Self {
-            director,
-            repository,
-            guard,
-            gate,
-            ..
-        } = self;
-        tokio::time::timeout(REQUEST_TIMEOUT, async {
-            let permit = director.acquire_shutdown_control(deadline.into()).await?;
-            let mut held = RequestConnection(Some(permit));
-            let result = repository
-                .release(held.permit()?.connection()?, guard, gate)
-                .await;
-            held.finish();
-            result.map_err(RequestFailure::from)
-        })
-        .await
-        .unwrap_or_else(|_| Err(RequestFailure::Other(anyhow!("the release timed out"))))
+    /// Try once to release the claim, giving up at `give_up_at` or after
+    /// [`REQUEST_TIMEOUT`], the wait for the connection included, and let the
+    /// hold decide what follows.
+    async fn release(&mut self, give_up_at: Instant) {
+        let limit = give_up_at.min(now() + REQUEST_TIMEOUT);
+        let answer = tokio::time::timeout_at(limit.into(), self.row.release(&self.gate, limit))
+            .await
+            .unwrap_or_else(|_| Err(RequestFailure::Other(anyhow!("the release timed out"))));
+        match answer {
+            Ok(()) => {
+                self.hold.released();
+                self.publish();
+            }
+            Err(RequestFailure::Fenced) => {
+                let effect = self.hold.fenced();
+                self.apply(effect);
+            }
+            Err(RequestFailure::Conflict(error)) => {
+                debug!(
+                    error = %format!("{error:#}"),
+                    "the release of the owner claim met another transaction; trying again"
+                );
+                self.hold.release_conflicted(now());
+            }
+            Err(RequestFailure::Other(error)) => {
+                warn!(
+                    error = %format!("{error:#}"),
+                    "failed to release the owner claim; trying again"
+                );
+                self.hold.release_unanswered(now());
+            }
+        }
     }
 
     fn start_drain_on_loss(&self) {
@@ -857,35 +1287,69 @@ impl ClaimTask {
     }
 }
 
+/// The runtime's clock, by which the waits below sleep too.
+fn now() -> Instant {
+    tokio::time::Instant::now().into_std()
+}
+
+/// Wait until `at`, without a timer's rounding when it has come already. `None`
+/// never comes.
+async fn until(at: Option<Instant>) {
+    match at {
+        Some(at) if at <= now() => {}
+        Some(at) => tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Renew the claim every [`OWNER_RENEW_INTERVAL`] from acquisition onwards,
 /// open the gate after an expired takeover's quiescence, close it for good
 /// when the claim is lost, and release the claim when the node stops.
-async fn run_claim(mut task: ClaimTask) -> Phase {
+async fn run_claim(
+    mut task: ClaimTask<impl ClaimRow>,
+    recovery: Option<watch::Receiver<Stage>>,
+) -> Phase {
     let renew_interval =
         StdDuration::try_from(OWNER_RENEW_INTERVAL).expect("positive owner renewal interval");
-    let mut next_renewal = Instant::now() + renew_interval;
+    let mut next_renewal = now() + renew_interval;
     let mut drain_started = None::<Instant>;
+    let mut announced = BTreeSet::new();
     loop {
-        let effect = task.hold.tick(Instant::now());
+        let release_deadline = task.hold.release_deadline();
+        let effect = task.hold.tick(now());
         task.apply(effect);
         match task.hold.phase() {
             Phase::Lost(loss) => {
                 error!(
-                    claim = task.guard.claim_name(),
+                    claim = task.row.claim_name(),
                     ?loss,
                     "owner claim lost; draining"
                 );
                 task.start_drain_on_loss();
                 return task.hold.phase();
             }
-            Phase::Released | Phase::Abandoned => return task.hold.phase(),
+            Phase::Released => {
+                info!("released the DSQL owner claim");
+                return task.hold.phase();
+            }
+            Phase::Abandoned => {
+                if release_deadline.is_some() {
+                    warn!("no attempt to release the owner claim succeeded; leaving it to expire");
+                }
+                return task.hold.phase();
+            }
             Phase::Quiescing | Phase::Serving | Phase::Draining => {}
         }
+        let next_release = task.hold.next_release();
+        // Once the drain has ended, it can't run out of time any more.
+        let drain_ends = drain_started
+            .filter(|_| next_release.is_none())
+            .map(|started| started + RELEASE_DRAIN_TIMEOUT);
         let wake = [
             Some(next_renewal),
-            Some(task.hold.admission_deadline()),
+            Some(release_deadline.unwrap_or(task.hold.admission_deadline())),
             task.hold.pending_quiescence(),
-            drain_started.map(|started| started + RELEASE_DRAIN_TIMEOUT),
+            drain_ends,
         ]
         .into_iter()
         .flatten()
@@ -896,10 +1360,10 @@ async fn run_claim(mut task: ClaimTask) -> Phase {
         tokio::select! {
             biased;
             () = task.stop.cancelled(), if drain_started.is_none() => {
-                match task.hold.stop(Instant::now()) {
+                match task.hold.stop(now()) {
                     StopStep::Drain => {
                         task.apply(GateEffect::Close);
-                        drain_started = Some(Instant::now());
+                        drain_started = Some(now());
                     }
                     StopStep::Abandon => {
                         warn!(
@@ -910,32 +1374,25 @@ async fn run_claim(mut task: ClaimTask) -> Phase {
                     StopStep::Nothing => task.publish(),
                 }
             }
-            () = gate.wait_for_drain(), if draining => {
-                match task.hold.drained(Instant::now(), true) {
-                    ReleaseStep::Release => match task.release().await {
-                        Ok(()) => {
-                            task.hold.released();
-                            info!("released the DSQL owner claim");
-                        }
-                        Err(RequestFailure::Fenced) => {
-                            let effect = task.hold.fenced();
-                            task.apply(effect);
-                        }
-                        Err(RequestFailure::Other(error)) => {
-                            warn!(
-                                error = %format!("{error:#}"),
-                                "failed to release the owner claim; leaving it to expire"
-                            );
-                            task.hold.release_failed();
-                        }
-                    },
-                    ReleaseStep::Abandon | ReleaseStep::Nothing => {}
-                }
+            () = gate.wait_for_drain(), if draining && next_release.is_none() => {
+                // The release that this decides is due at once.
+                let _ = task.hold.drained(now(), true);
                 task.publish();
             }
-            () = tokio::time::sleep_until(tokio::time::Instant::from_std(wake)) => {
-                let now = Instant::now();
-                if draining && drain_started.is_some_and(|started| now >= started + RELEASE_DRAIN_TIMEOUT) {
+            // Before the renewals: once the claim is released, none is needed. The
+            // release's deadline counts from the last renewal's answer, so the store
+            // can let the claim expire a little earlier. A release goes through
+            // even then, as long as nobody else has taken the claim.
+            () = until(next_release) => {
+                // An attempt due at the deadline itself is too late, and the hold
+                // gives up next.
+                if let Some(give_up_at) = release_deadline.filter(|at| now() < *at) {
+                    task.release(give_up_at).await;
+                }
+            }
+            () = until(Some(wake)) => {
+                let now = now();
+                if drain_ends.is_some_and(|ends| now >= ends) {
                     if task.hold.drained(now, false) == ReleaseStep::Abandon {
                         warn!(
                             in_flight = task.gate.in_flight(),
@@ -945,23 +1402,40 @@ async fn run_claim(mut task: ClaimTask) -> Phase {
                     task.publish();
                 } else if now >= next_renewal && task.hold.renewing() {
                     match task.renew().await {
-                        Ok(()) => {
-                            let confirmed_at = Instant::now();
-                            let deadline = task.guard.local_admission_deadline();
+                        Ok((deadline, requested_by)) => {
+                            let confirmed_at = self::now();
                             let effect = task.hold.renewed(confirmed_at, deadline);
                             task.apply(effect);
+                            // Decide at renewal. A watch keeps its last value, so checking
+                            // recovery only when the server reads it could revive an early
+                            // request, even one whose writer has since died.
+                            let eligible = recovery.as_ref().is_none_or(|stage| {
+                                task.hold.phase() == Phase::Serving
+                                    && matches!(&*stage.borrow(), Stage::Taking(takes) if takes.each_tried())
+                            });
+                            let request = requested_by.filter(|_| eligible);
+                            // A host need not be listening. Log here, once per
+                            // asker even if a renewal misses a refresh.
+                            if task.row.claim_name() == EMBEDDED_OWNER
+                                && let Some(owner) = &request
+                                && announced.insert(owner.clone())
+                            {
+                                info!("{owner} asks this engine to hand over; call shutdown to let it");
+                            }
+                            task.handover.send_replace(request);
                             next_renewal = confirmed_at + renew_interval;
                         }
                         Err(RequestFailure::Fenced) => {
-                            let effect = task.hold.fenced();
+                            let effect = task.hold.renewal_fenced();
                             task.apply(effect);
+                            next_renewal = self::now() + RENEW_RETRY_INTERVAL;
                         }
-                        Err(RequestFailure::Other(error)) => {
+                        Err(RequestFailure::Conflict(error) | RequestFailure::Other(error)) => {
                             warn!(
                                 error = %format!("{error:#}"),
                                 "failed to renew the owner claim; trying again"
                             );
-                            next_renewal = Instant::now() + RENEW_RETRY_INTERVAL;
+                            next_renewal = self::now() + RENEW_RETRY_INTERVAL;
                         }
                     }
                 }
@@ -974,10 +1448,216 @@ async fn run_claim(mut task: ClaimTask) -> Phase {
 pub(crate) mod deadline_tests;
 
 #[cfg(test)]
-mod tests {
-    use proptest::prelude::*;
+mod one_at_a_time_tests;
+
+/// A claim that is kept as a real one is, on a row that a test answers for.
+#[cfg(test)]
+pub(crate) mod test_row {
+    use std::collections::VecDeque;
 
     use super::*;
+
+    /// How an attempt to release the claim fails.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Failure {
+        /// It lost to another transaction.
+        Conflict,
+        /// It committed, and the answer was lost.
+        AnswerLost,
+        /// It didn't reach the store.
+        Unreachable,
+    }
+
+    #[derive(Debug, Default)]
+    struct State {
+        failures: VecDeque<Failure>,
+        unreachable: bool,
+        /// The row belongs to nobody, or to the next owner.
+        gone: bool,
+        /// The row is still this node's, but the store counts it as expired.
+        expired: bool,
+        attempts: Vec<Instant>,
+        renewals: Vec<Instant>,
+        requested_by: Option<String>,
+        events: Vec<&'static str>,
+    }
+
+    #[derive(Clone, Debug, Default)]
+    pub(crate) struct TestRow(Arc<Mutex<State>>);
+
+    impl TestRow {
+        /// A row on which the first attempts to release it fail this way.
+        pub(crate) fn failing(failures: impl IntoIterator<Item = Failure>) -> Self {
+            let row = Self::default();
+            row.state().failures.extend(failures);
+            row
+        }
+
+        /// A row that no attempt to release it reaches.
+        pub(crate) fn unreachable() -> Self {
+            let row = Self::default();
+            row.state().unreachable = true;
+            row
+        }
+
+        /// The next renewal answers with this requester.
+        pub(crate) fn request(&self, requester: Option<&str>) {
+            self.state().requested_by = requester.map(str::to_owned);
+        }
+
+        /// Another owner takes the row.
+        pub(crate) fn give_away(&self) {
+            self.state().gone = true;
+        }
+
+        /// The store finds the claim expired, and nobody has taken it.
+        pub(crate) fn expire(&self) {
+            self.state().expired = true;
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, State> {
+            self.0.lock().expect("no test panics with the lock")
+        }
+
+        /// Claim the row now, and admit statements through `gate`.
+        pub(crate) fn claim(&self, gate: &OwnershipAdmissionGate) -> NodeClaim {
+            self.for_start(gate, None, None)
+        }
+
+        /// A renewing listener tied to this recovery and optional quiescence.
+        pub(crate) fn for_start(
+            &self,
+            gate: &OwnershipAdmissionGate,
+            start: Option<&AloneStart>,
+            quiescence: Option<Instant>,
+        ) -> NodeClaim {
+            let hold = Hold::acquired(now() + Self::admission(), quiescence);
+            let (phase_tx, phase) = watch::channel(hold.phase());
+            let (handover_tx, handover) = watch::channel(None);
+            let stop = CancellationToken::new();
+            let drain_on_loss = Arc::new(Mutex::new(None));
+            let task = tokio::spawn(run_claim(
+                ClaimTask {
+                    row: self.clone(),
+                    gate: gate.clone(),
+                    hold,
+                    stop: stop.clone(),
+                    phase: phase_tx,
+                    handover: handover_tx,
+                    drain_on_loss: Arc::clone(&drain_on_loss),
+                },
+                start.map(AloneStart::watch),
+            ));
+            NodeClaim {
+                gate: gate.clone(),
+                phase,
+                handover,
+                stop,
+                drain_on_loss,
+                task: Some(task),
+            }
+        }
+
+        fn admission() -> StdDuration {
+            StdDuration::try_from(OWNER_LEASE_DURATION - OWNER_ADMISSION_MARGIN)
+                .expect("a positive admission window")
+        }
+
+        /// Note something beside the release, to tell in which order they came.
+        pub(crate) fn note(&self, event: &'static str) {
+            self.state().events.push(event);
+        }
+
+        /// What was noted, with a `release` where the row was given back.
+        pub(crate) fn events(&self) -> Vec<&'static str> {
+            self.state().events.clone()
+        }
+
+        /// When the release was tried, seen from `began`.
+        pub(crate) fn attempts_since(&self, began: tokio::time::Instant) -> Vec<StdDuration> {
+            let attempts = self.state().attempts.clone();
+            attempts
+                .into_iter()
+                .map(|at| at.duration_since(began.into_std()))
+                .collect()
+        }
+
+        /// When the claim was renewed, seen from `began`.
+        pub(crate) fn renewals_since(&self, began: tokio::time::Instant) -> Vec<StdDuration> {
+            let renewals = self.state().renewals.clone();
+            renewals
+                .into_iter()
+                .map(|at| at.duration_since(began.into_std()))
+                .collect()
+        }
+    }
+
+    impl ClaimRow for TestRow {
+        fn claim_name(&self) -> &str {
+            EMBEDDED_OWNER
+        }
+
+        fn open(&self, _: &OwnershipAdmissionGate, _: Instant) -> bool {
+            true
+        }
+
+        async fn renew(
+            &mut self,
+            _: &OwnershipAdmissionGate,
+            _: Instant,
+        ) -> Result<(Instant, Option<String>), RequestFailure> {
+            let mut state = self.state();
+            state.renewals.push(now());
+            if state.gone || state.expired {
+                return Err(RequestFailure::Fenced);
+            }
+            Ok((now() + Self::admission(), state.requested_by.clone()))
+        }
+
+        async fn release(
+            &mut self,
+            _: &OwnershipAdmissionGate,
+            _: Instant,
+        ) -> Result<(), RequestFailure> {
+            let mut state = self.state();
+            state.attempts.push(now());
+            let failure = if state.unreachable {
+                Some(Failure::Unreachable)
+            } else {
+                state.failures.pop_front()
+            };
+            if failure == Some(Failure::Conflict) {
+                return Err(RequestFailure::Conflict(anyhow!("the change conflicts")));
+            }
+            if failure == Some(Failure::Unreachable) {
+                return Err(RequestFailure::Other(anyhow!("no connection")));
+            }
+            if state.gone {
+                return Err(RequestFailure::Fenced);
+            }
+            state.gone = true;
+            state.events.push("release");
+            if failure == Some(Failure::AnswerLost) {
+                return Err(RequestFailure::Other(anyhow!("the connection was reset")));
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use proptest::prelude::*;
+    use tokeira_storage::dsql::OwnershipAdmissionState;
+    use tokio::sync::oneshot;
+
+    use super::{
+        test_row::{Failure, TestRow},
+        *,
+    };
+    use crate::alone::tests::Log;
 
     const HOLD: StdDuration = StdDuration::from_secs(60);
     const ADMISSION: StdDuration = StdDuration::from_secs(40);
@@ -989,12 +1669,316 @@ mod tests {
 
     fn held_task(task: JoinHandle<Phase>, stop: CancellationToken, phase: Phase) -> NodeClaim {
         let (_, phase) = watch::channel(phase);
-        NodeClaim {
-            gate: OwnershipAdmissionGate::new(OwnershipAdmissionState::Open),
-            phase,
-            stop,
-            drain_on_loss: Arc::new(Mutex::new(None)),
-            task: Some(task),
+        let gate = OwnershipAdmissionGate::new(OwnershipAdmissionState::Open);
+        NodeClaim::kept_by(task, gate, stop, phase)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn renewals_publish_and_forget_a_request_without_stopping() {
+        let row = TestRow::default();
+        let gate = OwnershipAdmissionGate::new(OwnershipAdmissionState::Open);
+        let mut claim = row.claim(&gate);
+        for requester in [Some("successor"), None] {
+            row.request(requester);
+            claim.handover.changed().await.unwrap();
+            assert_eq!(claim.handover.borrow().as_deref(), requester);
+            assert_eq!(claim.phase(), Phase::Serving);
+            assert_eq!(gate.state(), OwnershipAdmissionState::Open);
+        }
+        claim.shut_down().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_is_ignored_until_each_shard_was_tried() {
+        let (row, start) = (TestRow::default(), AloneStart::default());
+        start.recorded(1);
+        let mut claim = row.for_start(&open_gate(), Some(&start), None);
+        tokio::task::yield_now().await;
+        tokio::time::advance(StdDuration::from_secs(1)).await;
+        row.request(Some("later"));
+        claim.handover.changed().await.unwrap();
+        let mut takes = crate::alone::ShardTakes::all_waiting(1);
+        takes.set(crate::ShardId(0), crate::alone::ShardTake::Recovered);
+        start.publish(takes);
+        assert!(claim.handover.borrow().is_none());
+        claim.handover.changed().await.unwrap();
+        assert_eq!(claim.handover.borrow().as_deref(), Some("later"));
+        claim.shut_down().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_shard_doesnt_block_a_handover() {
+        let (row, start) = (TestRow::default(), AloneStart::default());
+        let mut takes = crate::alone::ShardTakes::all_waiting(32);
+        for shard in 0..31 {
+            takes.set(crate::ShardId(shard), crate::alone::ShardTake::Recovered);
+        }
+        start.publish(takes.clone());
+        let mut claim = row.for_start(&open_gate(), Some(&start), None);
+        row.request(Some("later"));
+        claim.handover.changed().await.unwrap();
+        assert!(claim.handover.borrow().is_none());
+        takes.set(
+            crate::ShardId(31),
+            crate::alone::ShardTake::Failed {
+                since: tokio::time::Instant::now(),
+                error: "unrecoverable".into(),
+            },
+        );
+        start.publish(takes);
+        claim.handover.changed().await.unwrap();
+        assert_eq!(claim.handover.borrow().as_deref(), Some("later"));
+        claim.shut_down().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_in_the_five_minutes_is_ignored() {
+        let (row, start) = (TestRow::default(), AloneStart::default());
+        start.recorded(0);
+        let mut claim = row.for_start(&open_gate(), Some(&start), Some(now() + QUIESCENCE));
+        row.request(Some("later"));
+        claim.handover.changed().await.unwrap();
+        assert_eq!(claim.phase(), Phase::Quiescing);
+        assert!(claim.handover.borrow().is_none());
+        claim.shut_down().await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_ends_the_wait_for_a_held_claim() {
+        let start = AloneStart::default();
+        let attempts = AtomicUsize::new(0);
+        let began = tokio::time::Instant::now();
+        let acquiring = until_acquired(
+            &start,
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok((
+                    Attempt::Busy {
+                        owner_id: "tokeirad-holder".to_owned(),
+                        expires_at: OffsetDateTime::UNIX_EPOCH,
+                    },
+                    None::<()>,
+                )))
+            },
+            |()| async { unreachable!("nothing was taken") },
+        );
+        let stopping = async {
+            tokio::time::sleep(StdDuration::from_secs(7)).await;
+            start.stop().cancel();
+        };
+        let (acquired, ()) = tokio::join!(acquiring, stopping);
+        assert_eq!(acquired.expect("a stop is no error"), None);
+        assert_eq!(began.elapsed(), StdDuration::from_secs(7));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn without_the_setting_a_held_claim_refuses_after_80_seconds() {
+        let attempts = AtomicUsize::new(0);
+        let began = tokio::time::Instant::now();
+        let refused = until_acquired(
+            &AloneStart::default(),
+            |_| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Ok((
+                    Attempt::Busy {
+                        owner_id: "tokeirad-holder".to_owned(),
+                        expires_at: OffsetDateTime::UNIX_EPOCH,
+                    },
+                    None::<()>,
+                )))
+            },
+            |()| async { unreachable!("nothing was taken") },
+        )
+        .await
+        .expect_err("the claim stays held")
+        .to_string();
+        assert_eq!(began.elapsed(), StdDuration::from_secs(80));
+        assert_eq!(attempts.load(Ordering::SeqCst), 17);
+        assert!(refused.contains("tokeirad-holder"), "{refused}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_during_an_attempt_gives_the_claim_back() {
+        for taken in [true, false] {
+            let start = AloneStart::default();
+            let attempts = AtomicUsize::new(0);
+            let returned = Mutex::new(Vec::new());
+            let (asked_tx, asked) = oneshot::channel();
+            let (mut answer, answered) = oneshot::channel();
+            let mut asking = Some((asked_tx, answered));
+            let acquiring = until_acquired(
+                &start,
+                |_| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let (asked, answered) = asking.take().expect("one attempt");
+                    async move {
+                        asked.send(()).expect("the test waits");
+                        Ok(answered.await.expect("the test answers"))
+                    }
+                },
+                |claim| {
+                    returned.lock().expect("no panic").push(claim);
+                    std::future::ready(())
+                },
+            );
+            let stopping = async {
+                asked.await.expect("the claim is asked for");
+                start.stop().cancel();
+                let dropped =
+                    tokio::time::timeout(StdDuration::from_secs(20), answer.closed()).await;
+                assert!(dropped.is_err(), "the attempt was dropped");
+                assert!(returned.lock().expect("no panic").is_empty());
+                let result = if taken {
+                    (
+                        Attempt::Acquired {
+                            quiescence_deadline: None,
+                        },
+                        Some("the claim"),
+                    )
+                } else {
+                    let busy = Attempt::Busy {
+                        owner_id: "tokeirad-holder".to_owned(),
+                        expires_at: OffsetDateTime::UNIX_EPOCH,
+                    };
+                    (busy, None)
+                };
+                answer.send(result).expect("the attempt goes on");
+            };
+            let (acquired, ()) = tokio::join!(acquiring, stopping);
+            assert_eq!(acquired.expect("a stop is no error"), None);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+            let expected = if taken { vec!["the claim"] } else { Vec::new() };
+            assert_eq!(*returned.lock().expect("no panic"), expected);
+        }
+    }
+
+    /// How `start` ends if none of its attempts at a free claim gets it. As a
+    /// successor it `waits`.
+    async fn end_of<Attempted>(
+        start: &AloneStart,
+        waits: bool,
+        attempt: impl FnMut(Instant) -> Attempted,
+    ) -> Result<Option<()>>
+    where
+        Attempted: Future<Output = Result<(Attempt, Option<()>)>>,
+    {
+        async fn give_back((): ()) {
+            unreachable!("no attempt got it")
+        }
+
+        if waits {
+            let ask = |_, _| std::future::ready(Ok(false));
+            let look = || std::future::ready(Ok(ClaimsLook::Free));
+            let listen = || std::future::ready(Ok(()));
+            successor::wait_for_claim(start, ask, look, attempt, give_back, listen).await
+        } else {
+            until_acquired(start, attempt, give_back).await
+        }
+    }
+
+    /// The next process would wait six minutes for that claim. But the store may
+    /// go on not answering, and the stop has to end all the same.
+    #[tokio::test(start_paused = true)]
+    async fn a_claim_taken_without_an_answer_is_given_back_at_a_stop() {
+        for answers in [true, false] {
+            let start = AloneStart::default();
+            let attempts = AtomicUsize::new(0);
+            let returned = Mutex::new(None);
+            let began = tokio::time::Instant::now();
+            let acquired = until_acquired(
+                &start,
+                |_| async {
+                    if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        start.stop().cancel();
+                        tokio::time::sleep(ATTEMPT_DEADLINE).await;
+                        start.attempted(Some(ControlLeaseAcquireOutcome::Clean));
+                        return Err(anyhow!("no answer"));
+                    }
+                    if !answers {
+                        std::future::pending::<()>().await;
+                    }
+                    let acquired = Attempt::Acquired {
+                        quiescence_deadline: None,
+                    };
+                    Ok((acquired, Some("the claim")))
+                },
+                |claim| {
+                    *returned.lock().expect("no panic") = Some(claim);
+                    std::future::ready(())
+                },
+            )
+            .await;
+            assert_eq!(acquired.expect("a stop is no error"), None);
+            assert_eq!(attempts.load(Ordering::SeqCst), 2);
+            let given_back = *returned.lock().expect("no panic");
+            assert_eq!(given_back, answers.then_some("the claim"));
+            let tried_for = if answers {
+                StdDuration::ZERO
+            } else {
+                REQUEST_TIMEOUT
+            };
+            assert_eq!(began.elapsed(), ATTEMPT_DEADLINE + tried_for);
+        }
+    }
+
+    /// The next start of a server meets the same answer and fails with it. This
+    /// one was told to stop and ends as it was told, so the log has to say it,
+    /// with the cause.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_server_logs_why_its_last_attempt_failed() {
+        let newer = || ControlLeaseError::NewerDataVersion {
+            claim_name: TOKEIRAD_OWNER,
+            version: 9,
+        };
+        for waits in [false, true] {
+            for (cause, says) in [
+                (anyhow!("connection refused"), "connection refused"),
+                (anyhow!(newer()), "requires data version 9"),
+            ] {
+                let log = Log::start();
+                let start = AloneStart::default();
+                let mut answer = Some(cause.context("the last attempt"));
+                let attempt = |_| {
+                    start.stop().cancel();
+                    std::future::ready(Err(answer.take().expect("one attempt")))
+                };
+                let ended = end_of(&start, waits, attempt).await;
+                assert_eq!(ended.expect("a stop is no error"), None);
+                let warned = log.lines_with(" WARN ");
+                assert_eq!(warned.len(), 1, "{warned:?}");
+                assert!(warned[0].contains(says), "{}", warned[0]);
+                assert!(warned[0].contains("it took nothing"), "{}", warned[0]);
+            }
+        }
+    }
+
+    /// A further attempt would begin the five minutes after the expired hold
+    /// again. A process that stops during them can't give its claim back, so the
+    /// claim would only expire later.
+    #[tokio::test(start_paused = true)]
+    async fn a_stopped_process_doesnt_put_off_the_next_one() {
+        let embedded = AloneStart::embedded_successor(CancellationToken::new(), cluster_identity());
+        for (start, waits) in [
+            (AloneStart::default(), false),
+            (AloneStart::default(), true),
+            (embedded, true),
+        ] {
+            let began = tokio::time::Instant::now();
+            let expires_at = Mutex::new(None);
+            let attempt = |_| async {
+                start.stop().cancel();
+                // The commit arrives at once, and its answer never does.
+                let hold = tokio::time::Instant::now() + HOLD;
+                *expires_at.lock().expect("no panic") = Some(hold);
+                tokio::time::sleep(ATTEMPT_DEADLINE).await;
+                start.attempted(Some(ControlLeaseAcquireOutcome::ExpiredTakeover));
+                Err(anyhow!("no answer"))
+            };
+            let ended = end_of(&start, waits, attempt).await;
+            assert_eq!(ended.expect("a stop is no error"), None);
+            let expires_at = *expires_at.lock().expect("no panic");
+            assert_eq!(expires_at, Some(began + HOLD));
         }
     }
 
@@ -1058,6 +2042,141 @@ mod tests {
         }
     }
 
+    fn open_gate() -> OwnershipAdmissionGate {
+        OwnershipAdmissionGate::new(OwnershipAdmissionState::Open)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_in_flight_holds_the_claim() {
+        let (row, gate) = (TestRow::default(), open_gate());
+        let mut claim = row.claim(&gate);
+        let statement = gate.admit().expect("the node is serving");
+        let began = tokio::time::Instant::now();
+        let ending = async {
+            tokio::time::sleep(StdDuration::from_secs(20)).await;
+            assert!(gate.admit().is_err(), "a stopping node begins no statement");
+            assert!(row.attempts_since(began).is_empty());
+            drop(statement);
+        };
+        let (phase, ()) = tokio::join!(claim.stop_and_wait(), ending);
+
+        assert_eq!(phase.expect("the task ends"), Phase::Released);
+        assert_eq!(row.attempts_since(began), [StdDuration::from_secs(20)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_that_never_ends_leaves_the_claim() {
+        let (row, gate) = (TestRow::default(), open_gate());
+        let mut claim = row.claim(&gate);
+        let _statement = gate.admit().expect("the node is serving");
+        let began = tokio::time::Instant::now();
+
+        let phase = claim.stop_and_wait().await.expect("the task ends");
+        assert_eq!(phase, Phase::Abandoned);
+        assert_eq!(began.elapsed(), RELEASE_DRAIN_TIMEOUT);
+        assert!(row.attempts_since(began).is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_is_repeated_after_a_conflict() {
+        let row = TestRow::failing([Failure::Conflict; 3]);
+        let mut claim = row.claim(&open_gate());
+        let began = tokio::time::Instant::now();
+
+        let phase = claim.stop_and_wait().await.expect("the task ends");
+        assert_eq!(phase, Phase::Released);
+        assert_eq!(row.attempts_since(began), [StdDuration::ZERO; 4]);
+        assert_eq!(row.events(), ["release"]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_with_an_unknown_answer_counts() {
+        let row = TestRow::failing([Failure::AnswerLost]);
+        let mut claim = row.claim(&open_gate());
+        let lost = CancellationToken::new();
+        claim.drain_on_loss(lost.clone());
+        let began = tokio::time::Instant::now();
+
+        let phase = claim.stop_and_wait().await.expect("the task ends");
+        assert_eq!(phase, Phase::Released);
+        assert!(!lost.is_cancelled());
+        assert_eq!(
+            row.attempts_since(began),
+            [StdDuration::ZERO, RELEASE_RETRY_INTERVAL]
+        );
+    }
+
+    /// An attempt that lost to another transaction committed nothing, so it
+    /// doesn't explain why the row is gone.
+    #[tokio::test(start_paused = true)]
+    async fn a_release_after_a_conflict_still_finds_a_loss() {
+        let row = TestRow::failing([Failure::Conflict]);
+        let mut claim = row.claim(&open_gate());
+        row.give_away();
+
+        let phase = claim.stop_and_wait().await.expect("the task ends");
+        assert_eq!(phase, Phase::Lost(Loss::Fenced));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_during_release_allows_a_try_after_the_old_deadline() {
+        let row = TestRow::failing([Failure::Unreachable; 128]);
+        let mut claim = row.claim(&open_gate());
+        let began = tokio::time::Instant::now();
+        tokio::time::advance(StdDuration::from_secs(10)).await;
+        assert_eq!(claim.stop_and_wait().await.unwrap(), Phase::Released);
+        assert_eq!(began.elapsed(), StdDuration::from_secs(42));
+        assert!(row.renewals_since(began).iter().any(|at| *at < ADMISSION));
+        assert!(row.attempts_since(began).last().unwrap() > &ADMISSION);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_release_gives_up_at_the_deadline() {
+        let row = TestRow::unreachable();
+        let mut claim = row.claim(&open_gate());
+        let began = tokio::time::Instant::now();
+
+        let phase = claim.stop_and_wait().await.expect("the task ends");
+        assert_eq!(phase, Phase::Abandoned);
+        assert_eq!(began.elapsed(), ADMISSION);
+        let attempts = row.attempts_since(began);
+        assert_eq!(attempts.len(), 160, "{attempts:?}");
+        assert!(
+            attempts
+                .windows(2)
+                .all(|two| two[1] - two[0] == RELEASE_RETRY_INTERVAL)
+        );
+        // The claim is still held meanwhile, and the renewal doesn't add time.
+        assert_eq!(row.renewals_since(began), [StdDuration::from_secs(20)]);
+    }
+
+    /// A renewal finds no row once the claim has expired, also when no release
+    /// has reached the store.
+    #[tokio::test(start_paused = true)]
+    async fn a_renewal_doesnt_settle_a_release() {
+        let rows = [
+            (TestRow::unreachable(), Phase::Abandoned, &[][..]),
+            // The first release that gets through comes after the renewal.
+            (
+                TestRow::failing([Failure::Unreachable; 100]),
+                Phase::Released,
+                &["release"][..],
+            ),
+        ];
+        for (row, expected, events) in rows {
+            row.expire();
+            let mut claim = row.claim(&open_gate());
+            let began = tokio::time::Instant::now();
+            let phase = claim.stop_and_wait().await.expect("the task ends");
+            assert_eq!(phase, expected);
+            assert_eq!(row.events(), events);
+            assert_eq!(
+                row.renewals_since(began)[..2],
+                [20, 22].map(StdDuration::from_secs)
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn loss_before_stack_wiring_is_observed() {
         let task = tokio::spawn(std::future::pending());
@@ -1075,7 +2194,7 @@ mod tests {
 
     #[test]
     fn the_claim_is_named_and_owned_as_the_design_gives() {
-        assert_eq!(CLAIM_NAME, "tokeirad-owner");
+        assert_eq!(TOKEIRAD_OWNER, "tokeirad-owner");
         assert_eq!(
             cluster_identity(),
             ControlLeaseClusterIdentity {
@@ -1114,6 +2233,7 @@ mod tests {
         assert!(message.contains("tokeirad-holder"), "{message}");
         assert!(message.contains(&expires_at.to_string()), "{message}");
         assert!(message.contains("stop that node first"), "{message}");
+        assert!(message.contains("runtime.successor = true"), "{message}");
     }
 
     /// A claim's state when a node starts, on one clock shared with the
@@ -1307,7 +2427,7 @@ mod tests {
                         }
                     }
                     Some(Err(())) => {
-                        if hold.fenced() == GateEffect::Fence {
+                        if hold.renewal_fenced() == GateEffect::Fence {
                             gate_open = false;
                         }
                         lost_at.get_or_insert(now);
@@ -1750,10 +2870,12 @@ mod tests {
                             *next_renewal = local_ms + 20_000;
                             hold.renewed(local_now, local_now + ADMISSION)
                         }
-                        Some(Answer::Fenced) => hold.fenced(),
-                        _ => {
+                        answer => {
                             *next_renewal = local_ms + 2_000;
-                            GateEffect::None
+                            match answer {
+                                Some(Answer::Fenced) => hold.renewal_fenced(),
+                                _ => GateEffect::None,
+                            }
                         }
                     };
                     let takeover_at = *takeover_at;
@@ -1764,9 +2886,17 @@ mod tests {
                     Some(Answer::Fenced) => {
                         let _ = hold.fenced();
                     }
-                    _ => hold.release_failed(),
+                    _ => hold.release_unanswered(local_now),
                 },
                 _ => {}
+            }
+            // However a node learns it, by its release's answer or by finding its
+            // row gone after an answer that was lost, it says so only of a claim
+            // that isn't its own any more.
+            if let NodeState::Holding { hold, .. } = &state
+                && hold.phase() == Phase::Released
+            {
+                prop_assert_ne!(self.owner, Some((index, self.nodes[index].run)));
             }
             self.nodes[index].state = state;
             Ok(())
@@ -1857,11 +2987,12 @@ mod tests {
                             self.close_gate(index, now);
                         }
                     }
-                    if hold.phase() == Phase::Draining {
+                    if hold.phase() == Phase::Draining && idle && hold.next_release().is_none() {
                         // Admitted work drains at once; the release follows.
-                        if idle && hold.drained(local_now, true) == ReleaseStep::Release {
-                            request = Some(Request::Release);
-                        }
+                        let _ = hold.drained(local_now, true);
+                    }
+                    if idle && hold.next_release().is_some_and(|at| at <= local_now) {
+                        request = Some(Request::Release);
                     } else if hold.renewing() && idle && local_ms >= *next_renewal {
                         request = Some(Request::Renew);
                     }

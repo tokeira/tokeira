@@ -259,6 +259,67 @@ async fn lane_publish_then_reload(
 }
 
 #[tokio::test]
+async fn missed_outbound_hint_still_publishes_workflow_and_activity_tasks() {
+    let (mut state, registry) = versioned_run().await;
+    state.outbound = None;
+    let repo = MockRepo::new(LoadedRun::Existing(state.clone()), Vec::new());
+    let (publisher, brokers) = publisher(&repo, &registry);
+    let workflow = QueueKey {
+        namespace_id: state.namespace_id,
+        task_queue: state.task_queue.clone(),
+        task_kind: TaskKind::Workflow,
+        deployment: None,
+        build_id: None,
+    };
+    let activity = QueueKey {
+        task_queue: TaskQueueName(ACTIVITY_QUEUE.into()),
+        task_kind: TaskKind::Activity,
+        ..workflow.clone()
+    };
+    let ops = [
+        DispatchOp::CancelNexusOperation {
+            scheduled_event_id: 3,
+            requested_event_id: 4,
+            originator_run_key: state.run_key,
+            operation_id: "order".into(),
+            endpoint: "orders".into(),
+            service: "orders".into(),
+        },
+        DispatchOp::EnqueueWorkflowTask {
+            queue: workflow.clone(),
+            logical_seq: LogicalTaskSeq::ONE,
+            sticky_preferred: None,
+            normal_task_queue: None,
+            speculative: false,
+            priority: None,
+        },
+        DispatchOp::EnqueueActivityTask {
+            queue: activity.clone(),
+            activity_id: "activity-1".into(),
+            schedule_event_id: 5,
+            attempt: 1,
+            dispatch_revision: 0,
+            stamp: 0,
+            dispatch_at: OffsetDateTime::UNIX_EPOCH,
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: None,
+            heartbeat_timeout: None,
+            priority: None,
+        },
+    ];
+    publisher
+        .publish_committed(&state, ShardId(0), &ops)
+        .await
+        .unwrap();
+    assert!(runnable(&brokers, &routed(workflow)).await);
+    assert!(runnable(&brokers, &routed(activity)).await);
+    tokio::time::timeout(StdDuration::ZERO, publisher.outbound_wake.notified())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn lane_publish_routes_a_workflow_task_from_committed_state() {
     let (state, registry) = versioned_run().await;
     let queue = QueueKey {
@@ -351,6 +412,54 @@ async fn lane_publish_routes_an_activity_task_from_committed_state() {
     assert_eq!(committed_reads, vec![0]);
     assert_eq!(reload_reads, 1);
     assert_eq!((lane_runnable, reload_runnable), (true, true));
+}
+
+// An auto-upgrade task waits on the current version's queue and still belongs
+// to the default queue's statistics. A pinned one belongs to its version's.
+#[tokio::test(start_paused = true)]
+async fn a_published_workflow_task_keeps_whose_statistics_it_belongs_to() {
+    for behavior in [VersioningBehavior::AutoUpgrade, VersioningBehavior::Pinned] {
+        for speculative in [false, true] {
+            let (mut state, registry) = versioned_run().await;
+            state.versioning_info.as_mut().unwrap().behavior = behavior;
+            let run_key = state.run_key;
+            let queue = QueueKey {
+                namespace_id: state.namespace_id,
+                task_queue: state.task_queue.clone(),
+                task_kind: TaskKind::Workflow,
+                deployment: None,
+                build_id: None,
+            };
+            let repo = MockRepo::new(LoadedRun::Existing(state), Vec::new());
+            let (publisher, brokers) = publisher(&repo, &registry);
+            let op = DispatchOp::EnqueueWorkflowTask {
+                queue: queue.clone(),
+                logical_seq: LogicalTaskSeq::ONE,
+                sticky_preferred: None,
+                normal_task_queue: None,
+                speculative,
+                priority: None,
+            };
+            publisher.publish(run_key, ShardId(0), &[op]).await.unwrap();
+            let (polled, matched) = crate::scope_poll_match(
+                None,
+                brokers.workflow.poll_workflow_task(
+                    &routed(queue),
+                    &WorkerIdentity(STICKY_WORKER.to_string()),
+                    StdDuration::ZERO,
+                ),
+            )
+            .await;
+            assert!(polled.unwrap().is_some());
+            let backlog = matched.unwrap().backlog;
+            let pinned = usize::from(behavior == VersioningBehavior::Pinned);
+            assert_eq!(
+                (backlog.default.total().0, backlog.own.total().0),
+                (1 - pinned, pinned),
+                "{behavior:?} {speculative}"
+            );
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -520,9 +629,9 @@ proptest! {
                 activity_id: "activity".into(), activity_type: "activity".into(), schedule_event_id: 7, task_queue: queue.task_queue.clone(),
                 deployment: None, build_id: None, retired_input: Default::default(), retired_header: Default::default(),
                 attempt: 1, retry_policy: None, schedule_to_close_timeout: None, schedule_to_start_timeout: None,
-                start_to_close_timeout: None, heartbeat_timeout: None, scheduled_at: clock.now(), current_attempt_scheduled_at: Some(clock.now()),
-                started_at: None, started_event_id: None, last_failure: None, started_identity: None, retry_last_worker_identity: None,
-                heartbeat_details: None, cancel_requested: false, pause_info: None, stamp: 0, activity_reset: false,
+                start_to_close_timeout: None, heartbeat_timeout: None, scheduled_at: clock.now(), kept_retry_expiration: None, current_attempt_scheduled_at: Some(clock.now()),
+                started_at: None, started_event_id: None, last_failure: None, started_identity: None, retry_last_worker_identity: None, worker_versioning: Default::default(),
+                heartbeat_details: None, cancel_requested: false, pause_info: None, stamp: 0, pause_request_id: String::new(), activity_reset: false,
                 reset_heartbeats: false, priority: None, last_attempt_complete_time: None, last_heartbeat_at: None,
             });
             let repo = MockRepo::new(LoadedRun::Existing(state.clone()), Vec::new());

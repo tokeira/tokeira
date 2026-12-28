@@ -1,0 +1,5 @@
+kind: changed
+body: RespondWorkflowTaskFailed refuses a build ID containing NUL when a workflow reset could assign that build from a speculative task's start event.
+time: 2026-12-18T14:35:58+00:00
+custom:
+    Slice: 52d600a8-2e85-4be7-b4ec-2b42be629fb0

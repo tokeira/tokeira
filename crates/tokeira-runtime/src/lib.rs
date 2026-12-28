@@ -32,6 +32,8 @@ mod bug_condition_exploration_tests;
 pub mod chasm;
 #[cfg(test)]
 mod child_start;
+mod circuit_breaker;
+mod close_attempts;
 #[cfg(feature = "conformance")]
 pub mod conformance;
 mod deadline_wake;
@@ -41,6 +43,7 @@ pub mod dispatch_rate_limit;
 pub mod drain;
 pub mod errors;
 pub mod fairness;
+pub mod go_quote;
 pub mod heartbeat;
 pub mod lane;
 pub mod membership;
@@ -52,16 +55,18 @@ pub mod nexus_store_hooks;
 mod outbound;
 pub use outbound::delivery::{
     DeliveryPhase, OutboundDeliveryOutcome, OutboundDeliveryReference, OutboundDeliveryTransport,
-    OutboundTerminalCause,
+    OutboundTerminalCause, SystemNexusDelivery, SystemNexusFailure, UnmovedShards,
 };
 pub mod poller_scaling;
 pub mod publisher;
 mod purge;
 pub mod query;
 pub mod query_consistency_model;
+pub mod record_lease;
 pub mod recovery;
 pub mod retry;
 mod run_growth;
+pub use run_growth::retained_activity_failure;
 pub mod runtime;
 pub use runtime::continue_as_new_advice_policy;
 mod activity_delivery;
@@ -76,14 +81,17 @@ pub mod construction;
 #[cfg(feature = "test-support")]
 pub use tokeira_storage::test_hooks;
 pub mod deadline;
+mod denied_workers;
 pub mod scanner;
 pub mod schedule;
 mod scheduled_select;
 mod serving_gate;
 pub mod shard;
 pub mod shutdown;
+mod signal_backlinks;
 mod signal_limits;
 pub mod speculative_timer;
+mod task_event_window;
 pub mod task_ordering;
 pub mod task_queue_config;
 #[cfg(feature = "test-support")]
@@ -120,7 +128,7 @@ pub use membership::*;
 pub use metrics::*;
 pub use nexus::*;
 pub use nexus_http::*;
-pub use poller_scaling::{PollMatch, TaskRates, scope_poll_match};
+pub use poller_scaling::{MatchBacklog, PollMatch, ReadyBacklog, TaskSource, scope_poll_match};
 pub use publisher::*;
 pub use query::*;
 pub use recovery::*;
@@ -143,9 +151,12 @@ mod projection_accumulator_tests;
 
 mod legacy_workflow_backlog;
 
+mod worker_stamp;
+pub use worker_stamp::{scope_worker_stamp, worker_stamp};
+
 mod workflow_task_start;
 pub use workflow_task_start::{
-    RetryableWorkflowTaskStart, WorkflowOfferRejected, WorkflowTaskStarter,
+    RetryableWorkflowTaskStart, WorkflowOfferMoved, WorkflowOfferRejected, WorkflowTaskStarter,
 };
 
 mod activity_task_start;

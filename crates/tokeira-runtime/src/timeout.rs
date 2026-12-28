@@ -19,7 +19,7 @@
 //! client durations, but recovered history can still contain earlier uncapped
 //! values; those must never panic or wrap into a different deadline.
 
-use tokeira_kernel::deadline_after;
+use tokeira_kernel::{deadline_after, initial_execution_expiration};
 
 use std::sync::{Arc, RwLock};
 
@@ -33,8 +33,32 @@ use tokio_util::sync::CancellationToken;
 use crate::successor::{SuccessorCause, SuccessorPlan, SuccessorTiming, load_started_event_inputs};
 
 use crate::{
-    lane::LaneHandle, metrics as runtime_metrics, scanner::pick_lane_for_run_key, shard::ShardOwner,
+    lane::LaneHandle,
+    metrics as runtime_metrics,
+    runtime::workflow_task::{workflow_retry, workflow_run_timeout_failure},
+    scanner::pick_lane_for_run_key,
+    shard::ShardOwner,
 };
+
+/// Preserve each validated start field unless a positive execution limit
+/// supplies or shortens the run. A zero is observable in history, even though
+/// it creates no deadline (service/history/api/create_workflow_util.go:333-344,363-374
+/// and service/history/historybuilder/event_factory.go:55-57 @ v1.32.0).
+/// Both schedule drivers resolve the copied action at each firing
+/// (service/worker/scheduler/workflow.go:1513-1521 @ v1.32.0).
+pub fn resolve_workflow_start_timeouts(
+    execution: Option<Duration>,
+    run: Option<Duration>,
+) -> (Option<Duration>, Option<Duration>) {
+    let resolved = match (execution, run) {
+        (Some(limit), Some(value)) if limit.is_positive() && value.is_positive() => {
+            Some(limit.min(value))
+        }
+        (Some(limit), _) if limit.is_positive() => Some(limit),
+        _ => run,
+    };
+    (execution, resolved)
+}
 
 /// Runtime-local timeout tracking entry for one open run.
 ///
@@ -47,21 +71,24 @@ pub struct WorkflowTimeoutEntry {
     /// Shard that owns this run, so a handoff can evict exactly the entries this
     /// node no longer owns.
     pub shard_id: ShardId,
+    /// A committed start may inherit a reset clock with sub-millisecond
+    /// precision. Recovery from state alone has only the chain anchor.
+    pub recorded_execution_expiration: Option<OffsetDateTime>,
     pub workflow_execution_timeout: Option<Duration>,
     pub workflow_run_timeout: Option<Duration>,
     /// When the *current* run's `WorkflowExecutionStarted` event was written.
     pub started_at: OffsetDateTime,
     /// First-workflow-task backoff (cron/delayed/retry start). The run timeout is
     /// anchored on the run's EXECUTION time — `started_at + workflow_start_delay` —
-    /// because in v1.31.0 the run does not begin executing until the backoff elapses
+    /// because in v1.32.0 the run does not begin executing until the backoff elapses
     /// (there the started event is itself written at that later time).
     pub workflow_start_delay: Option<Duration>,
     /// Start of the *first* run in the execution chain (continue-as-new / retry),
     /// the anchor for the execution timeout. `None` for an original run, where the
     /// execution clock coincides with `started_at`.
     pub first_run_started_at: Option<OffsetDateTime>,
-    /// Whether the run has a retry policy, which selects the `RetryState` reported
-    /// on a timeout (see `workflow_timeout_retry_state`).
+    /// Whether the run has a retry policy. The timeout itself reads the policy from the
+    /// run, since what follows also depends on the attempt and the policy's settings.
     pub has_retry_policy: bool,
 }
 
@@ -156,47 +183,62 @@ pub enum WorkflowTimeoutViolation {
     RunTimeout,
 }
 
-/// Decide whether `entry` has breached either workflow deadline at `now`.
-///
-/// Execution timeout is checked before run timeout because it bounds the whole
-/// continue-as-new / retry chain and so takes precedence when both have elapsed.
-/// A zero timeout is treated as "expires the instant its anchor is reached"
-/// rather than "no timeout", matching how the durable layer encodes an
-/// immediately-due deadline.
+impl WorkflowTimeoutEntry {
+    fn execution_deadline(&self) -> Option<OffsetDateTime> {
+        let timeout = self
+            .workflow_execution_timeout
+            .filter(|t| t.is_positive())?;
+        self.recorded_execution_expiration
+            .or_else(|| match self.first_run_started_at {
+                None => initial_execution_expiration(self.started_at, Some(timeout)),
+                // On recovery a successor's anchor cannot distinguish a reset
+                // clock from an ordinary first start. Retain the exact anchor
+                // without reading history on each scan. Reset clocks must not
+                // be rounded (service/history/workflow/mutable_state_impl.go:9085-9097 @ v1.32.0).
+                Some(anchor) => Some(deadline_after(anchor, timeout)),
+            })
+    }
+
+    fn run_deadline(&self) -> Option<OffsetDateTime> {
+        let limit = self.workflow_run_timeout.filter(|t| t.is_positive())?;
+        let start = deadline_after(
+            self.started_at,
+            self.workflow_start_delay.unwrap_or_default(),
+        );
+        Some(deadline_after(start, limit))
+    }
+}
+
+/// Execution expiration bounds the entire chain and wins when both limits
+/// have elapsed. A stored zero means unlimited, including after takeover
+/// (common/util.go:585-588 and service/history/workflow/mutable_state_impl.go:3070-3084 @ v1.32.0).
 pub fn evaluate_workflow_timeout(
     entry: &WorkflowTimeoutEntry,
     now: OffsetDateTime,
 ) -> Option<WorkflowTimeoutViolation> {
-    let execution_started_at = entry.first_run_started_at.unwrap_or(entry.started_at);
-    if let Some(timeout) = entry.workflow_execution_timeout
-        && (now > deadline_after(execution_started_at, timeout)
-            || timeout.is_zero() && now >= execution_started_at)
+    if entry
+        .execution_deadline()
+        .is_some_and(|deadline| now > deadline)
     {
         return Some(WorkflowTimeoutViolation::ExecutionTimeout);
     }
-
-    let run_started_at = deadline_after(
-        entry.started_at,
-        entry.workflow_start_delay.unwrap_or(Duration::ZERO),
-    );
-    if let Some(timeout) = entry.workflow_run_timeout
-        && (now > deadline_after(run_started_at, timeout)
-            || timeout.is_zero() && now >= run_started_at)
-    {
+    if entry.run_deadline().is_some_and(|deadline| now > deadline) {
         return Some(WorkflowTimeoutViolation::RunTimeout);
     }
-
     None
 }
 
-/// Map a tracked run to the `RetryState` reported when it times out: a retrying
-/// workflow surfaces `Timeout`, one without a policy surfaces `RetryPolicyNotSet`.
-pub(crate) fn workflow_timeout_retry_state(entry: &WorkflowTimeoutEntry) -> RetryState {
-    if entry.has_retry_policy {
-        RetryState::Timeout
-    } else {
-        RetryState::RetryPolicyNotSet
-    }
+/// Whether the chain can still go on after a run timeout that is handled at `now`.
+///
+/// Temporal's timer for a run fires on the first whole millisecond after its deadline.
+/// The chain's deadline is rounded to a millisecond, so a run that has all of the chain's
+/// time always finds it reached, and closes as timed out without asking its retry policy.
+/// This scanner can wake within that millisecond, and must give the same answer then
+/// (service/history/shard/task_key_generator.go:76-78,
+/// service/history/timer_queue_active_task_executor.go:685-701 and common/util.go:585-588
+/// @ v1.32.0).
+fn chain_goes_on(deadline: Option<OffsetDateTime>, now: OffsetDateTime) -> bool {
+    deadline.is_none_or(|deadline| deadline - now > Duration::MILLISECOND)
 }
 
 /// Evaluate the tracked set once and submit a timeout command for each expired
@@ -267,7 +309,7 @@ pub(crate) async fn scan_workflow_timeouts_once<F, Fut>(
 // A periodic wake can cross the next cron boundary even when a run's timeout
 // precedes it. Wake for known deadlines instead of backdating the successor to
 // hide that lag. Temporal schedules WorkflowRunTimeoutTask at the expiration
-// time (service/history/workflow/task_generator.go @ v1.31.0).
+// time (service/history/workflow/task_generator.go @ v1.32.0).
 fn workflow_timeout_scan_delay(
     tracking: &WorkflowTimeoutTrackingState,
     now: OffsetDateTime,
@@ -278,33 +320,14 @@ fn workflow_timeout_scan_delay(
     tracking.wake.plan(now, revision, delay)
 }
 
-// Strict nonzero comparisons must not fire at a saturated date's last instant.
-// The zero case is inclusive, just as evaluate_workflow_timeout is.
+// Wake at the first instant the strict comparison can succeed. There
+// is no such instant after a deadline saturated at the maximum date.
 fn workflow_timeout_due_at(entry: &WorkflowTimeoutEntry) -> Option<OffsetDateTime> {
-    [
-        (
-            entry.workflow_execution_timeout,
-            entry.first_run_started_at.unwrap_or(entry.started_at),
-        ),
-        (
-            entry.workflow_run_timeout,
-            deadline_after(
-                entry.started_at,
-                entry.workflow_start_delay.unwrap_or(Duration::ZERO),
-            ),
-        ),
-    ]
-    .into_iter()
-    .filter_map(|(timeout, anchor)| {
-        let timeout = timeout?;
-        let deadline = deadline_after(anchor, timeout);
-        if timeout.is_zero() {
-            Some(deadline)
-        } else {
-            deadline.checked_add(Duration::NANOSECOND)
-        }
-    })
-    .min()
+    [entry.execution_deadline(), entry.run_deadline()]
+        .into_iter()
+        .flatten()
+        .min()?
+        .checked_add(Duration::NANOSECOND)
 }
 
 /// Background loop: evaluate timeouts at approaching tracked deadlines, with
@@ -419,7 +442,10 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
     now: OffsetDateTime,
 ) -> Result<()> {
     let lane = pick_lane_for_run_key(&lanes, lane_count, entry.run_key).clone();
-    let mut retry_selected = false;
+    // At the chain's deadline nothing follows, and the close says so whether or not the
+    // run has a retry policy (service/history/timer_queue_active_task_executor.go:687-701,834
+    // @ v1.32.0).
+    let mut retry_state = RetryState::Timeout;
     let mut new_execution_run_id = None;
     let mut successor_plan = None;
     // Execution expiration ends the entire chain. For a run timeout, every
@@ -429,48 +455,56 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
         && let tokeira_kernel::LoadedRun::Existing(state) = repo.load_run(entry.run_key).await?
     {
         let started = Box::new(load_started_event_inputs(&*repo, entry.run_key).await?);
-        let retry_backoff = state.retry_policy.as_ref().and_then(|policy| {
-            let attempts_ok =
-                policy.maximum_attempts == 0 || state.attempt < policy.maximum_attempts;
-            let backoff = crate::runtime::workflow_task::retry_backoff(policy, state.attempt);
-            let within_deadline = state.workflow_execution_timeout.is_none_or(|timeout| {
-                // The timeout caller uses the same inclusive retry window as
-                // workflow failure (service/history/timer_queue_active_task_executor.go:687,
-                // service/history/workflow/retry.go:109 @ v1.31.0). An overflowing
-                // next start is after every representable expiration.
-                now.checked_add(backoff).is_some_and(|next| {
-                    next <= deadline_after(
-                        state.first_run_started_at.unwrap_or(state.started_at),
-                        timeout,
-                    )
-                })
-            });
-            (attempts_ok && within_deadline).then_some(backoff)
-        });
-        if let Some(backoff) = retry_backoff {
-            retry_selected = true;
-            new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
-            successor_plan = Some(SuccessorPlan::Retry {
-                started,
-                timing: SuccessorTiming { now, backoff },
-                cause: SuccessorCause::RunTimeout,
-            });
-        } else if let Some(schedule) = started.cron_schedule.as_deref().filter(|s| !s.is_empty()) {
-            // The schedule anchor preserves phase; processing time controls the
-            // new start and minimum interval (timer_queue_active_task_executor.go:
-            // 743-754; mutable_state_impl.go:2675-2695 @ v1.31.0).
-            let scheduled_time = deadline_after(
-                state.started_at,
-                state.workflow_start_delay.unwrap_or(Duration::ZERO),
-            );
-            let backoff =
-                crate::schedule::cron_backoff_for_next_schedule(schedule, scheduled_time, now)?;
-            new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
-            successor_plan = Some(SuccessorPlan::Cron {
-                started,
-                timing: SuccessorTiming { now, backoff },
-                cause: SuccessorCause::RunTimeout,
-            });
+        if chain_goes_on(state.execution_expiration(started.recorded_expiration), now) {
+            match workflow_retry(
+                &state,
+                &workflow_run_timeout_failure(),
+                started.recorded_expiration,
+                now,
+            ) {
+                Ok(backoff) => {
+                    retry_state = RetryState::InProgress;
+                    new_execution_run_id = Some(tokeira_types::RunId(lane.identities.next_uuid()));
+                    successor_plan = Some(SuccessorPlan::Retry {
+                        started,
+                        timing: SuccessorTiming { now, backoff },
+                        cause: SuccessorCause::RunTimeout,
+                    });
+                }
+                Err(declined) => {
+                    // The event keeps why there is no retry, also when a cron run follows.
+                    retry_state = declined;
+                    // Execution time includes the first task's delay. Anchoring
+                    // there keeps @every in phase even when timeout processing is
+                    // late. Only a real next time gives the timeout a successor ID
+                    // (service/history/workflow/mutable_state_impl.go:1786-1794,3061-3063
+                    // and service/history/timer_queue_active_task_executor.go:690-719 @ v1.32.0).
+                    let scheduled_time = deadline_after(
+                        state.started_at,
+                        state.workflow_start_delay.unwrap_or(Duration::ZERO),
+                    );
+                    let next = started
+                        .cron_schedule
+                        .as_deref()
+                        .filter(|schedule| !schedule.is_empty())
+                        .and_then(|schedule| {
+                            crate::schedule::cron_backoff_for_next_schedule(
+                                schedule,
+                                scheduled_time,
+                                now,
+                            )
+                        });
+                    if let Some(backoff) = next {
+                        new_execution_run_id =
+                            Some(tokeira_types::RunId(lane.identities.next_uuid()));
+                        successor_plan = Some(SuccessorPlan::Cron {
+                            started,
+                            timing: SuccessorTiming { now, backoff },
+                            cause: SuccessorCause::RunTimeout,
+                        });
+                    }
+                }
+            }
         }
     }
     lane.submit_with_successor(
@@ -480,16 +514,7 @@ pub(crate) async fn submit_workflow_timeout<R: tokeira_storage::RunRepository + 
                 WorkflowTimeoutViolation::ExecutionTimeout => WorkflowTimeoutType::ExecutionTimeout,
                 WorkflowTimeoutViolation::RunTimeout => WorkflowTimeoutType::RunTimeout,
             },
-            // `RetryState` reflects the RETRY policy, not the
-            // cron continuation: a retry successor surfaces
-            // `InProgress`, while a cron successor (or terminal)
-            // reports the policy-derived state — `RetryPolicyNotSet`
-            // when the cron workflow has no retry policy.
-            retry_state: if retry_selected {
-                RetryState::InProgress
-            } else {
-                workflow_timeout_retry_state(&entry)
-            },
+            retry_state,
             new_execution_run_id,
             now,
         }),
@@ -505,6 +530,7 @@ mod successor_scan_tests {
 
     fn entry(started_at: OffsetDateTime) -> WorkflowTimeoutEntry {
         WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: None,
@@ -537,6 +563,45 @@ mod successor_scan_tests {
             let maximum = tokio::time::Duration::from_secs(1);
             proptest::prop_assert!(workflow_timeout_scan_delay(&tracking, now, maximum) <= maximum);
         }
+    }
+
+    #[test]
+    fn stored_zero_limits_never_wake_the_scanner() {
+        let start = OffsetDateTime::UNIX_EPOCH;
+        let mut entry = entry(start);
+        entry.workflow_execution_timeout = Some(Duration::ZERO);
+        entry.workflow_run_timeout = Some(Duration::ZERO);
+        assert_eq!(workflow_timeout_due_at(&entry), None);
+        assert_eq!(
+            evaluate_workflow_timeout(&entry, start + Duration::DAY),
+            None
+        );
+        entry.workflow_run_timeout = Some(Duration::SECOND);
+        assert_eq!(
+            workflow_timeout_due_at(&entry),
+            Some(start + Duration::seconds(4) + Duration::NANOSECOND)
+        );
+        assert_eq!(
+            evaluate_workflow_timeout(&entry, start + Duration::DAY),
+            Some(WorkflowTimeoutViolation::RunTimeout)
+        );
+    }
+
+    #[test]
+    fn scanner_uses_the_rounded_execution_deadline() {
+        let start = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(500);
+        let mut entry = entry(start);
+        entry.workflow_execution_timeout = Some(Duration::SECOND);
+        let deadline = OffsetDateTime::UNIX_EPOCH + Duration::milliseconds(1001);
+        assert_eq!(
+            workflow_timeout_due_at(&entry),
+            Some(deadline + Duration::NANOSECOND)
+        );
+        assert_eq!(evaluate_workflow_timeout(&entry, deadline), None);
+        assert_eq!(
+            evaluate_workflow_timeout(&entry, deadline + Duration::NANOSECOND),
+            Some(WorkflowTimeoutViolation::ExecutionTimeout)
+        );
     }
 
     #[test]
@@ -619,6 +684,7 @@ mod deadline_tests {
 
     fn entry(now: OffsetDateTime, seconds: i64) -> WorkflowTimeoutEntry {
         WorkflowTimeoutEntry {
+            recorded_execution_expiration: None,
             run_key: RunKey::new(),
             shard_id: ShardId(0),
             workflow_execution_timeout: None,

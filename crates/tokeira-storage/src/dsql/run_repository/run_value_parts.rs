@@ -6,13 +6,14 @@
 //! `history_batch.events_parts`, `history_batch.principals_parts`) that is NULL for
 //! a whole value; [`value_parts`] cuts and joins them.
 //!
-//! Each writer writes a value's row and all its parts in one transaction. A reader
-//! joins a split value's parts in the transaction that reads its row: a run's state
+//! A commit writes a value's row and all its parts in one transaction. A reset and a
+//! prepared run may write the parts in earlier ones, but never the row before them. A
+//! reader joins a split value's parts in the transaction that reads its row: a run's state
 //! changes with every commit, so a state read in two transactions could join the
 //! first part of one version to the parts of another. A history batch never changes,
 //! but a purge removes it: the purge removes a run's parts only after every one of
 //! its batch rows, so a batch read in one snapshot has its parts in that snapshot.
-//! A stopped-writer upgrade can instead store a TKUP pointer with a NULL count;
+//! An earlier release may have stored a TKUP pointer with a NULL count;
 //! that pointer and its immutable pages require the same snapshot discipline.
 
 use std::collections::BTreeMap;
@@ -20,7 +21,10 @@ use std::collections::BTreeMap;
 use sqlx::PgConnection;
 
 use super::*;
-use crate::dsql::value_parts::{self, Split};
+use crate::{
+    codec::RunDecodeError,
+    dsql::value_parts::{self, Split},
+};
 
 /// Which of a run's values a part belongs to, as `run_value_part.value_kind`
 /// stores it.
@@ -192,30 +196,50 @@ pub(super) async fn join_value(
     join(run_key, kind, value_key, first, count, rest)
 }
 
-/// Join a run's state, read on `connection` with its count, in the transaction
-/// that read it.
+/// Join a run's state, read on `connection` with its count. `connection` must be the
+/// transaction that read them, and its snapshot must hold for all of it: what doesn't
+/// fit together there counts as damage of the run, and a walk passes over it. A read
+/// that fails stays a plain error.
 pub(super) async fn join_state(
     connection: &mut PgConnection,
     run_key: RunKey,
     first: Vec<u8>,
     count: Option<i32>,
 ) -> Result<Vec<u8>> {
-    if let Some(bytes) = super::outbound_upgrade_parts::read(connection, run_key, &first).await? {
-        anyhow::ensure!(
-            count.is_none(),
-            "prepared-state pointer has canonical tail parts"
-        );
+    if let Some(bytes) =
+        super::outbound_upgrade_parts::read(connection, run_key, &first, count).await?
+    {
         return Ok(bytes);
     }
-    join_value(
-        connection,
+    let rest = if count.is_some() {
+        read_parts(connection, run_key, RunValueKind::State, STATE_VALUE_KEY).await?
+    } else {
+        Vec::new()
+    };
+    assemble_state(run_key, first, count, rest)
+}
+
+/// Put a run's state together from its first part and the others, read in the
+/// snapshot that read the first. Parts that don't fit there are damage of the run:
+/// every writer leaves a row with all its parts, and reading again gives the same.
+fn assemble_state(
+    run_key: RunKey,
+    first: Vec<u8>,
+    count: Option<i32>,
+    rest: NumberedParts,
+) -> Result<Vec<u8>> {
+    join(
         run_key,
         RunValueKind::State,
         STATE_VALUE_KEY,
         first,
         count,
+        rest,
     )
-    .await
+    .with_context(|| RunDecodeError {
+        run_key,
+        kind: RunValueKind::State.column(),
+    })
 }
 
 fn join(
@@ -227,18 +251,21 @@ fn join(
     rest: NumberedParts,
 ) -> Result<Vec<u8>> {
     Ok(value_parts::join(
-        || match kind {
-            RunValueKind::State => format!("{} of run {}", kind.column(), run_key.0),
-            RunValueKind::Events | RunValueKind::Principals => format!(
-                "{} of run {} at event {value_key}",
-                kind.column(),
-                run_key.0
-            ),
-        },
+        || value_name(run_key, kind, value_key),
         first,
         count,
         rest,
     )?)
+}
+
+fn value_name(run_key: RunKey, kind: RunValueKind, value_key: i64) -> String {
+    let column = kind.column();
+    match kind {
+        RunValueKind::State => format!("{column} of run {}", run_key.0),
+        RunValueKind::Events | RunValueKind::Principals => {
+            format!("{column} of run {} at event {value_key}", run_key.0)
+        }
+    }
 }
 
 /// Whether a hot-row value requires additional reads in the same snapshot.
@@ -268,25 +295,22 @@ pub(super) async fn read_state_in_snapshot(
     Ok(state)
 }
 
-/// States read outside a transaction, as `(run_key, state_data, state_parts)`,
-/// with each split state read again whole, in a snapshot of its own. A run whose
-/// state is gone by then reads as `None`, as if the read had come a moment later;
-/// the row stays in the result, so a caller that pages by rows read keeps its
-/// count.
-pub(super) async fn whole_states(
+/// The whole state of a run that was read outside a transaction, read again in a
+/// snapshot of its own if it is split. A run whose state is gone by then reads as
+/// `None`, as if the read had come a moment later. A state that can't be put together
+/// fails as one that can't be decoded does: recovery and republishing pass over the
+/// run, and a drainage check counts it as pinned.
+pub(super) async fn whole_state(
     permit: &mut DsqlPermit,
-    rows: Vec<(Uuid, Vec<u8>, Option<i32>)>,
-) -> Result<Vec<(Uuid, Option<Vec<u8>>)>> {
-    let mut states = Vec::with_capacity(rows.len());
-    for (run_key, first, count) in rows {
-        let state = if state_needs_snapshot(&first, count) {
-            read_state_in_snapshot(permit, RunKey(run_key)).await?
-        } else {
-            Some(first)
-        };
-        states.push((run_key, state));
+    run_key: RunKey,
+    first: Vec<u8>,
+    count: Option<i32>,
+) -> Result<Option<Vec<u8>>> {
+    if state_needs_snapshot(&first, count) {
+        read_state_in_snapshot(permit, run_key).await
+    } else {
+        Ok(Some(first))
     }
-    Ok(states)
 }
 
 /// A history batch row as a read selects it: `first_event_id, last_event_id,
@@ -359,48 +383,69 @@ pub(super) async fn join_batches(
         parts.remove(&(kind.to_db(), value_key)).unwrap_or_default()
     };
     rows.into_iter()
-        .map(
-            |(
-                first_event_id,
-                last_event_id,
-                transition_seq,
-                events_data,
-                events_parts,
-                principals_data,
-                principals_parts,
-            )| {
-                let events_data = join(
-                    run_key,
-                    RunValueKind::Events,
-                    first_event_id,
-                    events_data,
-                    events_parts,
-                    take(RunValueKind::Events, first_event_id),
-                )?;
-                let principals_rest = take(RunValueKind::Principals, first_event_id);
-                let principals_data = match principals_data {
-                    Some(first) => Some(join(
-                        run_key,
-                        RunValueKind::Principals,
-                        first_event_id,
-                        first,
-                        principals_parts,
-                        principals_rest,
-                    )?),
-                    None if principals_parts.is_none() && principals_rest.is_empty() => None,
-                    None => bail!(
-                        "{} of run {} at event {first_event_id} has parts but no first part",
-                        RunValueKind::Principals.column(),
-                        run_key.0
-                    ),
-                };
-                Ok(WholeBatch {
-                    last_event_id,
-                    transition_seq,
-                    events_data,
-                    principals_data,
-                })
-            },
-        )
+        .map(|row| {
+            let events = take(RunValueKind::Events, row.0);
+            let principals = take(RunValueKind::Principals, row.0);
+            whole_batch(run_key, row, events, principals)
+        })
         .collect()
+}
+
+/// Join one batch's values with their parts after the first.
+fn whole_batch(
+    run_key: RunKey,
+    row: StoredBatchRow,
+    events_rest: NumberedParts,
+    principals_rest: NumberedParts,
+) -> Result<WholeBatch> {
+    let (
+        first_event_id,
+        last_event_id,
+        transition_seq,
+        events_data,
+        events_parts,
+        principals_data,
+        principals_parts,
+    ) = row;
+    Ok(WholeBatch {
+        last_event_id,
+        transition_seq,
+        events_data: join(
+            run_key,
+            RunValueKind::Events,
+            first_event_id,
+            events_data,
+            events_parts,
+            events_rest,
+        )?,
+        principals_data: value_parts::join_optional(
+            || value_name(run_key, RunValueKind::Principals, first_event_id),
+            principals_data,
+            principals_parts,
+            principals_rest,
+        )?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::value_parts::ValuePartsError;
+
+    // The type is what the edge masks. A plain error's text goes to the client.
+    #[test]
+    fn principals_without_a_first_part_are_a_damaged_split_value() {
+        let run = RunKey::new();
+        let row = |parts| (7, 8, 3, vec![1], None, None, parts);
+        let whole = whole_batch(run, row(None), Vec::new(), Vec::new()).unwrap();
+        assert_eq!(whole.principals_data, None);
+        for (count, rest) in [(Some(2), vec![(1, vec![1])]), (None, vec![(1, vec![1])])] {
+            let error = whole_batch(run, row(count), Vec::new(), rest).unwrap_err();
+            let damaged = error.downcast_ref::<ValuePartsError>().expect("typed");
+            assert_eq!(
+                damaged.value,
+                format!("history_batch.principals_data of run {} at event 7", run.0)
+            );
+        }
+    }
 }

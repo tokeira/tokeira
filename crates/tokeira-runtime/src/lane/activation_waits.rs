@@ -94,7 +94,12 @@ impl WaitingRun {
     /// A run that became ready now.
     pub(crate) fn new(waits: &Arc<ActivationWaits>) -> Self {
         let owner = Arc::new(std::sync::RwLock::new(crate::shard::ShardOwner::new(1)));
-        let lane = LaneShared::new(&super::LaneConfig::default(), owner, Arc::clone(waits));
+        let lane = LaneShared::new(
+            &super::LaneConfig::default(),
+            owner,
+            Default::default(),
+            Arc::clone(waits),
+        );
         let run = tokeira_types::RunKey::new();
         let (reply, _) = tokio::sync::oneshot::channel();
         let command = tokeira_kernel::Command::Terminate(tokeira_kernel::TerminateRequest {
@@ -102,6 +107,7 @@ impl WaitingRun {
             details: None,
             identity: String::new(),
             links: Vec::new(),
+            first_execution_run_id: None,
             request: tokeira_types::RequestContext {
                 request_id: tokeira_types::RequestId(String::new()),
                 caller_identity: None,

@@ -1,4 +1,4 @@
-//! Temporal v1.31.0's payload limits on a worker's responses, through the
+//! Temporal v1.32.0's payload limits on a worker's responses, through the
 //! in-process gRPC endpoint on the in-memory store (`payload-admission-limits`,
 //! Property 3).
 //!
@@ -7,9 +7,9 @@
 //! while the call succeeds, by task token or by id; a failure is replaced by a
 //! server failure whose cause is the original truncated, for an activity or a
 //! workflow task; last heartbeat details are dropped
-//! (`service/frontend/workflow_handler.go:1231-1245, 1406-1435, 1510-1540,
-//! 1603-1640, 1705-1735, 1804-1838, 1927-1962, 2012-2040, 2112-2145 @
-//! v1.31.0`). Within the limit, nothing changes.
+//! (`service/frontend/workflow_handler.go:1285-1299, 1460-1489, 1567-1597,
+//! 1660-1697, 1765-1795, 1864-1898, 1990-2025, 2076-2104, 2179-2212 @
+//! v1.32.0`). Within the limit, nothing changes.
 
 use std::collections::BTreeMap;
 
@@ -147,6 +147,14 @@ fn failure_near(target: usize, over: bool) -> Failure {
     base(len)
 }
 
+fn assert_oversized_cause(cause: &Failure, original: &Failure) {
+    // "Oversized" uses 9 + 4 bytes and its application information uses 8
+    // of the 512 KiB warning limit (common/failure/failure.go:57-85 and
+    // service/frontend/workflow_handler.go:1299-1301,1895-1899,2021-2025 @ v1.32.0).
+    assert_eq!(cause.failure_info, original.failure_info);
+    assert_eq!(cause.message, "x".repeat(524_267));
+}
+
 fn small_failure() -> Failure {
     Failure {
         message: "ordinary".to_owned(),
@@ -219,6 +227,7 @@ async fn start_activity(endpoint: &TemporalEndpoint, name: &str) -> Result<Vec<u
             commands: vec![Command {
                 command_type: CommandType::ScheduleActivityTask as i32,
                 user_metadata: None,
+                event_group_markers: Vec::new(),
                 attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(
                     ScheduleActivityTaskCommandAttributes {
                         activity_id: ACTIVITY_ID.to_owned(),
@@ -533,9 +542,7 @@ async fn check_response(
                 assert!(is_server_failure(&recorded, "Failure exceeds size limit."));
                 assert_eq!(failures, vec![recorded.clone()]);
                 let cause = recorded.cause.context("the original is the cause")?;
-                assert_eq!(cause.message.len(), cause.message.chars().count());
-                assert!(cause.encoded_len() <= 512 * 1024);
-                assert!(original.message.starts_with(&cause.message));
+                assert_oversized_cause(&cause, &original);
             } else {
                 assert_eq!(recorded.message, original.message);
                 assert!(failures.is_empty());
@@ -662,8 +669,7 @@ async fn an_oversized_workflow_task_failure_is_replaced() -> Result<()> {
         if over {
             assert!(is_server_failure(&recorded, "Failure exceeds size limit."));
             let cause = recorded.cause.context("the original is the cause")?;
-            assert!(cause.encoded_len() <= 512 * 1024);
-            assert!(original.message.starts_with(&cause.message));
+            assert_oversized_cause(&cause, &original);
         } else {
             assert_eq!(recorded.message, original.message);
         }

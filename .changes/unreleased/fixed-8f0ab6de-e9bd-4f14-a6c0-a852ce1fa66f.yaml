@@ -1,0 +1,5 @@
+kind: fixed
+body: Paginated workflow task completions return FAILED_PRECONDITION without changing the run. FetchWorkerConfig and UpdateWorkerConfig name the disabled command.
+time: 2026-12-13T15:48:54+00:00
+custom:
+    Slice: 8f0ab6de-e9bd-4f14-a6c0-a852ce1fa66f

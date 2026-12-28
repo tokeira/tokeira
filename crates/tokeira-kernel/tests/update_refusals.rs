@@ -1,7 +1,7 @@
 //! `update-refusals` in the kernel. A run keeps the id of each update that has
 //! completed in it, as its history records, and its replay rebuilds the same
 //! ids. An acceptance, a rejection or a response for a completed update fails
-//! the workflow task with v1.31.0's invalid state transition, and writes
+//! the workflow task with v1.32.0's invalid state transition, and writes
 //! nothing. An update request to a run whose task keeps failing is refused.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
@@ -11,10 +11,11 @@ use std::collections::BTreeSet;
 use proptest::prelude::*;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    BasicKernel, Command, ContinueAsNewAdvicePolicy, HistoryEvent, LoadedRun, Reject,
-    ReplayContext, SignalRequest, StartRequest, StartWorkflowTaskRequest, Transition,
-    UpdateProtocolBody, UpdateRequest, WorkflowCommand, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits, completed_update_ids,
+    BasicKernel, Command, ContinueAsNewAdvicePolicy, EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+    HistoryEvent, LoadedRun, Reject, ReplayContext, RequestIdInfo, SignalRequest, StartRequest,
+    StartWorkflowTaskRequest, Transition, UpdateProtocolBody, UpdateRequest, WorkflowCommand,
+    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits,
+    completed_update_ids,
     event::{HistoryEventKind, UpdateEventOutcome},
     kernel::Kernel,
     limits::UpdateLimits,
@@ -25,7 +26,7 @@ use tokeira_types::{
     WorkflowType,
 };
 
-/// v1.31.0's default total update limit (`history.maxTotalUpdates`).
+/// v1.32.0's default total update limit (`history.maxTotalUpdates`).
 const TOTAL_UPDATES: usize = 2_000;
 
 fn now() -> OffsetDateTime {
@@ -151,6 +152,7 @@ impl Run {
             request_bytes: 0,
             in_flight_request_bytes: 0,
             readmit: false,
+            callbacks_without_request_id: false,
         }))
     }
 
@@ -173,6 +175,7 @@ impl Run {
         if pending.started_event_id.is_none() {
             let logical_seq = pending.logical_seq;
             self.apply(Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -181,6 +184,7 @@ impl Run {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -191,17 +195,14 @@ impl Run {
 
     /// Complete the run's workflow task with `bodies` as protocol messages.
     fn complete(&mut self, bodies: Vec<UpdateProtocolBody>) -> Result<(), Reject> {
+        self.complete_with(bodies.into_iter().map(message).collect())
+    }
+
+    /// Complete the run's workflow task with `commands`.
+    fn complete_with(&mut self, commands: Vec<WorkflowCommand>) -> Result<(), Reject> {
         self.started_task();
         let pending = self.state.pending_workflow_task.as_ref().unwrap();
         let delivered = self.state.admitted_updates.iter().cloned().collect();
-        let commands = bodies
-            .into_iter()
-            .enumerate()
-            .map(|(index, body)| WorkflowCommand::ProtocolMessage {
-                message_id: format!("message-{}-{index}", self.commands),
-                body,
-            })
-            .collect();
         self.apply(Command::WorkflowTaskCompleted(
             WorkflowTaskCompletedRequest {
                 token: WorkflowTaskToken {
@@ -221,6 +222,7 @@ impl Run {
                 worker_deployment_name: None,
                 sticky: None,
                 commands,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
@@ -280,11 +282,21 @@ impl Run {
     }
 }
 
+fn message(body: UpdateProtocolBody) -> WorkflowCommand {
+    WorkflowCommand::ProtocolMessage {
+        message_id: "message".into(),
+        body,
+    }
+}
+
 fn accepted(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
+        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+            update_id.to_string(),
+            "handler".to_string(),
+            payloads("update"),
+        )),
         update_id: update_id.into(),
-        update_name: "handler".into(),
-        input: payloads("update"),
         sequencing_event_id: 1,
     }
 }
@@ -294,6 +306,8 @@ fn responded(update_id: &str) -> UpdateProtocolBody {
         update_id: update_id.into(),
         result: payloads("result"),
         failure: None,
+        identity: String::new(),
+        meta_update_id: Some(update_id.into()),
     }
 }
 
@@ -301,17 +315,113 @@ fn rejected(update_id: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Rejected {
         update_id: update_id.into(),
         failure: Payload::new(b"rejected".to_vec()),
+        has_request: true,
     }
 }
 
-/// v1.31.0's answer to `message_type` for a completed update.
-fn completed_refusal(update_id: &str, message_type: &str) -> Reject {
+/// v1.32.0's answer to `message_type` for an update in `state`.
+fn refusal(update_id: &str, message_type: &str, state: &str) -> Reject {
     Reject::BadUpdateMessage {
         message: format!(
             "invalid state transition attempted for Update {update_id}: received \
-             *update.{message_type} message while in state Completed"
+             *update.{message_type} message while in state {state}"
         ),
         not_found: false,
+    }
+}
+
+/// An acceptance that echoes its update's request and names no request message.
+fn accepted_without_message_id(update_id: &str, sequencing_event_id: i64) -> UpdateProtocolBody {
+    UpdateProtocolBody::AcceptedWithoutMessageId {
+        update_id: update_id.into(),
+        has_request: true,
+        sequencing_event_id,
+    }
+}
+
+/// v1.32.0's answer to an acceptance without `field`.
+fn acceptance_without(field: &str) -> Reject {
+    Reject::BadUpdateMessage {
+        message: format!("invalid *update.Acceptance: {field} is not set"),
+        not_found: false,
+    }
+}
+
+/// Why v1.32.0 refuses a message.
+#[derive(Clone, Copy, Debug)]
+enum Refused {
+    NotFound,
+    In(&'static str),
+    NoMessageId,
+}
+
+/// The state that v1.32.0 leaves an update in when it takes a message of `kind`
+/// (`service/history/workflow/update/update.go:510-546, 607-824`,
+/// `service/history/workflow/update/abort_reason.go:52-68`,
+/// `service/history/workflow/update/validation.go:73-79 @ v1.32.0`), or its refusal.
+/// The run doesn't know an update in no state, and each acceptance and rejection here
+/// echoes the update's request.
+fn model_message(
+    state: Option<&'static str>,
+    kind: u8,
+    closed: bool,
+) -> Result<&'static str, Refused> {
+    let state = match (state, kind) {
+        (None, 2) => return Err(Refused::NotFound),
+        (None, _) => "Sent",
+        (Some(state), _) => state,
+    };
+    if closed && kind != 1 {
+        return Ok(if state == "Completed" {
+            state
+        } else {
+            "ProvisionallyAborted"
+        });
+    }
+    match (kind, state) {
+        (0, "Sent") => Ok("ProvisionallyAccepted"),
+        (1, "Sent") | (2, "Accepted" | "ProvisionallyAccepted") => Ok("ProvisionallyCompleted"),
+        (3, "Sent") => Err(Refused::NoMessageId),
+        _ => Err(Refused::In(state)),
+    }
+}
+
+/// v1.32.0 looks for the message ID last: after the update, its state and the event ID
+/// (`service/history/workflow/update/update.go:607-622`,
+/// `service/history/workflow/update/validation.go:73-79 @ v1.32.0`).
+#[test]
+fn an_acceptance_needs_its_message_id_after_everything_else() {
+    let refused = |known: bool, has_request: bool, sequencing_event_id: i64| {
+        let mut run = Run::start();
+        if known {
+            run.admit("update-0").unwrap();
+        }
+        run.started_task();
+        let before = run.state.clone();
+        let result = run.complete(vec![UpdateProtocolBody::AcceptedWithoutMessageId {
+            update_id: "update-0".into(),
+            has_request,
+            sequencing_event_id,
+        }]);
+        assert_eq!(run.state, before);
+        result.unwrap_err()
+    };
+    for known in [false, true] {
+        assert!(matches!(
+            refused(known, false, 0),
+            Reject::BadUpdateMessage {
+                not_found: true,
+                ..
+            }
+        ));
+        assert_eq!(
+            refused(known, true, 0),
+            acceptance_without("accepted_request_sequencing_event_id")
+        );
+        assert_eq!(
+            refused(known, true, 1),
+            acceptance_without("accepted_request_message_id")
+        );
     }
 }
 
@@ -334,8 +444,265 @@ fn a_response_after_a_response_in_the_same_task_is_provisionally_completed() {
     );
 }
 
+/// A rejection answers an update that waits for its worker. The caller of an accepted
+/// update already knows that it runs, so a rejection fails the task instead, and the
+/// update stays accepted (`service/history/workflow/update/update.go:711-718, 818-824
+/// @ v1.32.0`).
+#[test]
+fn a_rejection_of_an_accepted_update_fails_the_task() {
+    #[derive(Debug, PartialEq)]
+    enum Task {
+        /// The one that accepts the update.
+        Same,
+        Later,
+        /// One that only another update has asked for, which would leave no trace.
+        Speculative,
+    }
+    for task in [Task::Same, Task::Later, Task::Speculative] {
+        let mut run = Run::start();
+        run.admit("update-0").unwrap();
+        let mut messages = vec![rejected("update-0")];
+        let state = if task == Task::Same {
+            messages.insert(0, accepted("update-0"));
+            "ProvisionallyAccepted"
+        } else {
+            run.complete(vec![accepted("update-0")]).unwrap();
+            "Accepted"
+        };
+        if task == Task::Speculative {
+            run.admit("update-1").unwrap();
+        }
+        run.started_task();
+        let before = run.state.clone();
+        assert_eq!(
+            before
+                .pending_workflow_task
+                .as_ref()
+                .is_some_and(|task| task.task_type == tokeira_kernel::WorkflowTaskType::Speculative),
+            task == Task::Speculative
+        );
+        assert_eq!(
+            run.complete(messages),
+            Err(Reject::BadUpdateMessage {
+                message: format!(
+                    "invalid state transition attempted for Update update-0: received \
+                     *update.Rejection message while in state {state}"
+                ),
+                not_found: false,
+            }),
+            "{task:?}"
+        );
+        assert_eq!(run.state, before, "{task:?}");
+    }
+}
+
+fn check_attachments(outcome: u8, arrivals: Vec<(u8, u8, u8)>) -> Result<(), TestCaseError> {
+    let mut run = Run::start();
+    run.admit("u").unwrap();
+    let mut expected = Vec::new();
+    let mut buffered = BTreeSet::new();
+    let mut arrivals = arrivals;
+    arrivals.extend([(1, 9, 42), (3, 10, 43), (4, 10, 44)]);
+    arrivals.sort_by_key(|(when, _, _)| *when);
+    let mut arrivals = arrivals.into_iter().peekable();
+    for when in 0..6 {
+        match when {
+            1 => run.started_task(),
+            2 if outcome == 0 => run.complete(vec![rejected("u")]).unwrap(),
+            2 if outcome == 1 => run
+                .apply(Command::Terminate(tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
+                    reason: "closed".into(),
+                    details: None,
+                    identity: "operator".into(),
+                    links: vec![],
+                    request: request("close"),
+                    now: now(),
+                }))
+                .unwrap(),
+            2 => {
+                let mut acceptance = accepted("u");
+                if let UpdateProtocolBody::Accepted {
+                    accepted_request: Some(r),
+                    ..
+                } = &mut acceptance
+                {
+                    r.request_id = "original".into();
+                }
+                let mut messages = vec![acceptance];
+                if outcome == 2 {
+                    messages.push(responded("u"));
+                }
+                run.complete(messages).unwrap();
+            }
+            3 if outcome == 3 => run.started_task(),
+            4 if outcome == 3 => run.complete(vec![]).unwrap(),
+            5 if outcome == 3 => run.complete(vec![responded("u")]).unwrap(),
+            _ => {}
+        }
+        if when >= 2 {
+            prop_assert!(run.state.held_update_callbacks.is_empty());
+        }
+        while let Some((_, key, data)) = arrivals.next_if(|(stage, _, _)| *stage == when) {
+            let id = match key {
+                0 => "start".into(),
+                1 => "original".into(),
+                _ => key.to_string(),
+            };
+            let options = tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: id.clone(),
+                attached_completion_callbacks: vec![vec![data], vec![]],
+            };
+            let survives = (when == 1 && outcome >= 2) || ((2..=4).contains(&when) && outcome == 3);
+            if survives
+                && key > 1
+                && !expected
+                    .iter()
+                    .any(|r: &tokeira_kernel::WorkflowUpdateOptionsUpdate| {
+                        r.attached_request_id == id
+                    })
+            {
+                if when == 3 {
+                    buffered.insert(id.clone());
+                }
+                expected.push(options.clone());
+            }
+            let sent = run.state.admitted_updates.contains("u")
+                && run
+                    .state
+                    .pending_workflow_task
+                    .as_ref()
+                    .is_some_and(|task| task.started_event_id.is_some());
+            run.apply(Command::AttachUpdateCallbacks {
+                options,
+                sent,
+                now: now(),
+                principal: None,
+            })
+            .unwrap();
+            prop_assert!(run.state.completion_callbacks.is_empty());
+            if when < 2 || buffered.contains(&id) && when == 3 {
+                prop_assert!(!run.history.iter().any(|e| matches!(&e.kind, HistoryEventKind::WorkflowUpdateCallbacksAttached { workflow_update_options } if workflow_update_options[0].attached_request_id == id)), "premature attachment");
+            }
+        }
+        if when == 1 {
+            prop_assert!(run.state.held_update_callbacks.contains_key("u"));
+        }
+    }
+    let accepted_id = run
+        .history
+        .iter()
+        .find(|e| {
+            matches!(
+                e.kind,
+                HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. }
+            )
+        })
+        .map(|e| e.event_id);
+    let completed_id = run
+        .history
+        .iter()
+        .find(|e| {
+            matches!(
+                e.kind,
+                HistoryEventKind::WorkflowExecutionUpdateCompletedV3 { .. }
+            )
+        })
+        .map(|e| e.event_id);
+    prop_assert_eq!(accepted_id.is_some(), outcome >= 2);
+    prop_assert_eq!(completed_id.is_some(), outcome >= 2);
+    let mut actual = Vec::new();
+    let mut numbered = run.state.request_id_infos.clone();
+    for event in &run.history {
+        if let HistoryEventKind::WorkflowUpdateCallbacksAttached {
+            workflow_update_options,
+        } = &event.kind
+        {
+            prop_assert_eq!(workflow_update_options.len(), 1);
+            let options = &workflow_update_options[0];
+            prop_assert!(
+                accepted_id.unwrap() < event.event_id && event.event_id < completed_id.unwrap()
+            );
+            let info = numbered.get_mut(&options.attached_request_id).unwrap();
+            // The live flush patches only the outer id. Replay applies
+            // the nested id from the numbered event (service/history/historybuilder/event_store.go:441-445,
+            // service/history/workflow/mutable_state_impl.go:5912-5917,8632-8635 @ v1.32.0).
+            if buffered.contains(&options.attached_request_id) {
+                prop_assert!(info.buffered);
+                prop_assert_eq!(info.event_id, 0);
+                info.buffered = false;
+                info.event_id = event.event_id;
+            } else {
+                prop_assert_eq!(info.event_id, event.event_id);
+            }
+            actual.push(options.clone());
+        }
+    }
+    prop_assert_eq!(actual, expected);
+    prop_assert_eq!(run.replayed().request_id_infos, numbered);
+    Ok(())
+}
+
+/// A later caller's callbacks attach to an update although a signal used the
+/// caller's request ID, and its repeat attaches nothing
+/// (`service/history/workflow/update/update.go:484 @ v1.32.0`).
+#[test]
+fn a_signals_request_id_takes_no_callbacks_away() {
+    let mut run = Run::start();
+    run.admit("u").unwrap();
+    run.complete(vec![accepted("u")]).unwrap();
+    // As the runtime records it while signal backlinks are on.
+    run.state.request_id_infos.insert(
+        "shared".into(),
+        RequestIdInfo {
+            event_id: run.state.last_event_id,
+            event_type: EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+            buffered: false,
+        },
+    );
+    for _ in 0..2 {
+        run.apply(Command::AttachUpdateCallbacks {
+            options: tokeira_kernel::WorkflowUpdateOptionsUpdate {
+                update_id: "u".into(),
+                attached_request_id: "shared".into(),
+                attached_completion_callbacks: vec![vec![1]],
+            },
+            sent: false,
+            now: now(),
+            principal: None,
+        })
+        .unwrap();
+    }
+    let attached: Vec<_> = run
+        .history
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
+            )
+        })
+        .map(|event| event.event_id)
+        .collect();
+    assert_eq!(attached.len(), 1);
+    let entry = &run.state.request_id_infos["shared"];
+    assert_eq!(entry.event_id, attached[0]);
+    assert_ne!(entry.event_type, EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED);
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
+
+    // Feature: v132-nexus, Property 11: update-callback attachment events
+    // Holds survive only acceptance. Buffered repeats dedupe before and after the flush.
+    #[test]
+    fn update_callback_attachment_events(
+        outcome in 0u8..4,
+        arrivals in prop::collection::vec((0u8..6, 0u8..9, any::<u8>()), 0..32),
+    ) {
+        check_attachments(outcome, arrivals)?;
+    }
 
     // Feature: update-refusals, Property 3: The completed ids are the history's
     /// Whatever the run's admissions, acceptances, responses and rejections, its
@@ -381,7 +748,7 @@ proptest! {
 
     // Feature: update-refusals, Property 4: A message for a completed update fails the task
     /// An acceptance, a rejection or a response for any of a run's completed
-    /// updates fails the workflow task with v1.31.0's invalid state transition,
+    /// updates fails the workflow task with v1.32.0's invalid state transition,
     /// so the kernel returns no transition to persist.
     #[test]
     fn a_message_for_a_completed_update_fails_the_task(
@@ -403,7 +770,67 @@ proptest! {
             _ => (responded(&update_id), "Response"),
         };
         let refused = run.complete(vec![body]);
-        prop_assert_eq!(refused, Err(completed_refusal(&update_id, name)));
+        prop_assert_eq!(refused, Err(refusal(&update_id, name, "Completed")));
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 41: A message is taken only in a state that allows it
+    /// Whatever messages a completion holds for one update, and wherever the command that
+    /// closes the workflow stands among them, the first that the update's state doesn't
+    /// allow fails the task and names that state.
+    #[test]
+    fn a_message_is_taken_only_in_a_state_that_allows_it(
+        before in 0u8..4,
+        kinds in prop::collection::vec(0u8..4, 1..5),
+        close_at in 0usize..6,
+    ) {
+        let id = "update-0";
+        let mut run = Run::start();
+        if before > 0 {
+            run.admit(id).unwrap();
+        }
+        if before > 1 {
+            run.complete(vec![accepted(id)]).unwrap();
+        }
+        if before > 2 {
+            run.complete(vec![responded(id)]).unwrap();
+        }
+        let mut state = [None, Some("Sent"), Some("Accepted"), Some("Completed")]
+            [usize::from(before)];
+        let mut expected = Ok(());
+        let mut commands = Vec::new();
+        for (index, kind) in kinds.into_iter().enumerate() {
+            if index == close_at {
+                commands.push(WorkflowCommand::CompleteWorkflow { result: Payloads::default() });
+            }
+            let (body, name) = match kind {
+                0 => (accepted(id), "Acceptance"),
+                1 => (rejected(id), "Rejection"),
+                2 => (responded(id), "Response"),
+                _ => (accepted_without_message_id(id, 1), "Acceptance"),
+            };
+            commands.push(message(body));
+            if expected.is_ok() {
+                match model_message(state, kind, index >= close_at) {
+                    Ok(next) => state = Some(next),
+                    Err(refused) => expected = Err((name, refused)),
+                }
+            }
+        }
+        let result = run.complete_with(commands);
+        match expected {
+            Ok(()) => prop_assert_eq!(result, Ok(())),
+            Err((name, Refused::In(state))) => {
+                prop_assert_eq!(result, Err(refusal(id, name, state)));
+            }
+            Err((_, Refused::NoMessageId)) => prop_assert_eq!(
+                result,
+                Err(acceptance_without("accepted_request_message_id"))
+            ),
+            Err((_, Refused::NotFound)) => prop_assert!(
+                matches!(result, Err(Reject::BadUpdateMessage { not_found: true, .. })),
+                "{:?}", result
+            ),
+        }
     }
 }
 
@@ -427,7 +854,7 @@ fn completed_update_ids_reads_both_completion_forms() {
         event(
             2,
             HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
-                update_id: "current".into(),
+                update_id: "failure-capable".into(),
                 update_name: "handler".into(),
                 accepted_event_id: 1,
                 outcome: UpdateEventOutcome::Success(payloads("result")),
@@ -435,22 +862,36 @@ fn completed_update_ids_reads_both_completion_forms() {
         ),
         event(
             3,
-            HistoryEventKind::WorkflowExecutionUpdateAccepted {
+            HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
+                update_id: "current".into(),
+                identity: "worker".into(),
+                update_name: "handler".into(),
+                accepted_event_id: 1,
+                outcome: UpdateEventOutcome::Success(payloads("result")),
+            },
+        ),
+        event(
+            4,
+            HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
                 update_id: "accepted-only".into(),
                 update_name: "handler".into(),
-                input: payloads("update"),
                 accepted_request_sequencing_event_id: 1,
+                accepted_request: None,
             },
         ),
     ];
     assert_eq!(
         completed_update_ids(&history),
-        BTreeSet::from(["current".to_string(), "legacy".to_string()])
+        BTreeSet::from([
+            "current".to_string(),
+            "failure-capable".to_string(),
+            "legacy".to_string()
+        ])
     );
 }
 
 /// A run whose workflow task attempt has reached 3 refuses a new update, and
-/// one whose attempt is 2 takes it (`updateworkflow/api.go:132-143 @ v1.31.0`).
+/// one whose attempt is 2 takes it (`updateworkflow/api.go:132-143 @ v1.32.0`).
 #[test]
 fn an_update_is_refused_from_the_third_task_attempt() {
     for (attempt, refused) in [(1, false), (2, false), (3, true), (4, true)] {

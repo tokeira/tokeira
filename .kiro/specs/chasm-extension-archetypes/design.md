@@ -568,8 +568,8 @@ HTTP core is extracted:
 pub async fn invoke_nexus_callback(
     client: &dyn NexusCompletionClient,
     config: &NexusCompletionRuntimeConfig,
-    url: &str, header: &HashMap<String, String>,
-    completion: NexusCompletion, links: &[Link],
+    url: &str, completion: NexusCompletion,
+    context: &CompletionContext<'_>, // the callback's headers, links, start and close time
 ) -> Result<CompletionDeliveryOutcome>;
 ```
 
@@ -631,7 +631,7 @@ pub trait ChasmNodeRepository: Send + Sync {
     async fn persist_new_execution(&self, key: &ExecutionKey, archetype_id: u32, batch: Vec<NodeWrite>, current: CurrentRun, expected_current: Option<CurrentRun>)
         -> Result<NodePersistOutcome>;                     // archetype_id added
     async fn current_run(&self, namespace_id: &str, archetype_id: u32, business_id: &str)
-        -> Result<Option<CurrentRun>>;                     // archetype_id added; new table, fallback to old
+        -> Result<Option<CurrentRun>>;                     // archetype_id added; the new table alone
     async fn load_execution(&self, key: &ExecutionKey) -> Result<Vec<(Vec<u8>, ChasmNode)>>;
     async fn load_subtree(&self, key: &ExecutionKey, encoded_prefix: &[u8]) -> Result<Vec<(Vec<u8>, ChasmNode)>>;
     async fn delete_execution(&self, key: &ExecutionKey) -> Result<()>;
@@ -639,29 +639,25 @@ pub trait ChasmNodeRepository: Send + Sync {
     /// Running pointers in (namespace_id, archetype_id, business_id) order, paged.
     async fn scan_current_executions(&self, status: LifecycleState, after: Option<CurrentExecutionCursor>, limit: usize)
         -> Result<Vec<CurrentExecution>>;
-    /// Idempotent copy of `chasm_current_run` rows into the new table under `archetype_id`,
-    /// bounded rows per transaction; returns rows copied. Repeated until it returns 0.
-    async fn backfill_current_executions(&self, archetype_id: u32, batch: usize) -> Result<usize>;
     /// Distinct archetype ids present in the new table (fail-closed start check).
     async fn distinct_archetypes(&self) -> Result<Vec<(u32, u64)>>;
 }
 pub struct CurrentExecution { pub key: ExecutionKey, pub archetype_id: u32, pub current: CurrentRun }
 ```
 
-`current_run` reads the new table first and falls back to the old one only while the
-backfill marker is unset and only when the legacy run's root node carries the requested
-archetype id; the backfill runs at engine start with the activity archetype id
-until it copies zero rows, then writes a marker row in `chasm_backfill_marker` so the fallback
-is skipped thereafter (Requirements 4.3, 4.4). The in-memory repository mirrors the same
-pointer and marker checks.
+`current_run` reads the new table alone (Requirement 4.4). The releases up to 0.9.1 copy the
+rows of `chasm_current_run` there at their start, under the activity archetype id, and then
+write a marker row in `chasm_backfill_marker`. Later releases don't copy. They refuse a store
+that has been served and lacks the marker, before they write anything (Requirement 4.3;
+`online-upgrades`, component 14). `chasm_current_run` stays, unread and unwritten, until a
+later migration drops it.
 
 `persist_new_execution` receives the current pointer captured during start policy evaluation:
 absent or a specific superseded run and epoch. Its conditional pointer write shares the node
 transaction; any mismatch or DSQL optimistic-concurrency rejection rolls back all new nodes.
-The fence uses the same archetype-checked legacy fallback during backfill. DSQL inserts an
-absent pointer or updates only the expected run/epoch, and the in-memory store checks under
-the same locks as node writes. No schema changes are required. A conflict reloads both pointer
-and live root and re-evaluates the complete start policy within the engine's retry bound,
+DSQL inserts an absent pointer or updates only the expected run/epoch, and the in-memory
+store checks under the same locks as node writes. No schema changes are required. A conflict
+reloads both pointer and live root and re-evaluates the complete start policy within the engine's retry bound,
 returning the winner for the same request id and the policy's verdict for any other loser.
 This preserves the conflict/idempotency decision and previous-run fence in
 `service/history/chasm_engine.go:913-983,1101-1110 @ v1.31.0`.
@@ -745,7 +741,7 @@ the existing timeout/retry path.
 
 ```rust
 pub struct CompatibilityConfig {
-    #[serde(default)] pub enable_standalone_activities: bool,
+    #[serde(default = "default_true")] pub enable_standalone_activities: bool,
     /// v1.32.0 semantics (`activity.enableCallbacks`, default false there too). Requires
     /// `enable_standalone_activities`.
     #[serde(default)] pub enable_standalone_activity_callbacks: bool,
@@ -827,7 +823,7 @@ impl NodeBuilder {
 Within the shared bootstrap, register the activity library, `seal_built_ins`, register
 extensions and freeze. This pure registration precedes construction of the operator wrapper
 so it can retain the immutable declarations. The stateful CHASM block keeps this order:
-pointer backfill until zero, `distinct_archetypes` fail-closed check, empty multiplexer,
+`distinct_archetypes` fail-closed check, empty multiplexer,
 `ChasmEngine` with the optional clock, bridge and three built-in executors, extension
 executors, search-attribute seeding, `rebuild_once`, then the background spawns. Every
 executor is registered before rebuild and serving. Extension libraries enable the generic
@@ -1017,10 +1013,9 @@ and the same describe outcomes as the queue it replaces.
 ### Property 8: Archetype-scoped business ids
 *For any* interleaving of starts across two archetypes sharing business ids, each
 archetype's reuse and conflict outcomes equal the single-archetype model, no start observes
-the other archetype's run, and every row backfilled from the previous table resolves
-identically before and after the backfill marker is set.
+the other archetype's run, and rows in the previous table change no answer.
 
-**Validates: Requirements 4.1, 4.3, 4.4, 4.5, 4.6**
+**Validates: Requirements 4.1, 4.4, 4.5, 4.6**
 
 ### Property 9: Callback attachment model
 *For any* list of callbacks on a standalone start: with the gate off the persisted state
@@ -1170,7 +1165,8 @@ Criteria no property reaches, each with the check that closes it:
 |---|---|
 | 1.1, 1.2 | Compile-time: the acceptance library registers one pure and one side-effect handler through the two builder methods; a `trybuild` case rejects a handler whose component is not a root component |
 | 3.12 | Unit test in the runtime: `StartActivityExecutor` maps every `StartActivityTask` field onto the activity start request and attaches the internal callback and target |
-| 4.2, 4.7 | `DdlValidator` unit test over `V069` and `V070`; the retirement rule is recorded in `crates/tokeira-storage/AGENTS.md` and asserted by a test that `chasm_current_run` is still read only under the fallback path |
+| 4.2, 4.4, 4.7 | `DdlValidator` unit test over `V069` and `V070`; the retirement rule is recorded in `crates/tokeira-storage/AGENTS.md`, and a test asserts that no production SQL names `chasm_current_run` |
+| 4.3 | Property 16 of `online-upgrades`: a served store without the marker is refused without a write |
 | 4.8 | The existing visibility properties (`chasm-foundation` 12–14) run unchanged |
 | 5.11 | Config unit test: the two-key rule yields the named `ValidationError::Field` |
 | 7.1, 7.2 | Unit tests: the executor accepts a target; the edge translation of `StartActivityExecutionRequest` never populates one |

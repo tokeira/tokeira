@@ -9,7 +9,7 @@ use std::{collections::BTreeMap, num::NonZeroU32, sync::Mutex};
 
 use super::*;
 use crate::discovery::QueueHome;
-use tokeira_storage::WorkflowDispatchRow;
+use tokeira_storage::{WorkflowDispatchRow, codec::ReportedRuns};
 use tokeira_types::RunKey;
 use tokio::{
     sync::Semaphore,
@@ -29,6 +29,8 @@ mod tests;
 pub(super) struct Sweeps {
     started: Mutex<BTreeMap<ShardId, SweepHome>>,
     capacity: Semaphore,
+    /// The unreadable runs that a pass has logged. The next one meets them again.
+    reported: ReportedRuns,
 }
 
 #[derive(Debug)]
@@ -42,6 +44,7 @@ impl Default for Sweeps {
         Self {
             started: Mutex::new(BTreeMap::new()),
             capacity: Semaphore::new(CONCURRENCY),
+            reported: ReportedRuns::default(),
         }
     }
 }
@@ -209,17 +212,33 @@ async fn examine<R: RunRepository + 'static>(
         skipped("recent");
         return Ok(());
     }
-    let LoadedRun::Existing(state) = tokio::time::timeout(
+    let loaded = tokio::time::timeout(
         PERIOD,
         tokeira_storage::read_probe::scope(
             "sticky-recovery",
             delivery.repo.load_run(candidate.incarnation.run_key),
         ),
     )
-    .await??
-    else {
-        skipped("missing");
-        return Ok(());
+    .await?;
+    let state = match loaded {
+        Ok(LoadedRun::Existing(state)) => state,
+        Ok(LoadedRun::Absent) => {
+            skipped("missing");
+            return Ok(());
+        }
+        // A retry of the page starts at this row again, so an error here would hold
+        // back every later run until this row's deadline passes.
+        Err(error)
+            if delivery.sweeps.reported.skip(
+                candidate.incarnation.run_key,
+                "sticky recovery",
+                &error,
+            ) =>
+        {
+            skipped("unreadable");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
     };
     // Compare all durable intent, not just the task number: affinity or
     // routing can change while retaining the same logical incarnation.

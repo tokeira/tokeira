@@ -1,0 +1,5 @@
+kind: changed
+body: An options update that sends a versioning override in the older fields now always writes its history event and is answered as sent, as in v1.32.0.
+time: 2026-12-26T09:00:00+00:00
+custom:
+    Slice: 5c2881e0-48d1-4b69-b587-9c04d8737c63

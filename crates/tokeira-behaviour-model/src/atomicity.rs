@@ -1,8 +1,8 @@
-//! Public transactions derived from Temporal server v1.31.0.
+//! Public transactions derived from Temporal server v1.32.0.
 //!
 //! Roles describe public changes, not storage participants. A closed current run
 //! distinct from reset's base participates in persistence without a public change
-//! (`service/history/ndc/workflow_resetter.go:391-428 @ v1.31.0`). An implementation
+//! (`service/history/ndc/workflow_resetter.go:458-495 @ v1.32.0`). An implementation
 //! may split persistence only when the resulting history still admits one point
 //! for all these changes. Refusal before that point changes nothing; an unknown
 //! transaction outcome admits all or none, never a proper subset.
@@ -85,14 +85,15 @@ pub enum ActivityState {
 
 /// Select the by-ID fabrication contract independently of workflow-ID policies.
 ///
-/// The frontend supplies an empty scheduled event ID (`service/frontend/
-/// workflow_handler.go:1691-1707,1741-1754 @ v1.31.0`). The history update resolves
-/// the activity ID and fabricates a start only for an unstarted activity
-/// (`service/history/api/respondactivitytaskcompleted/api.go:64-128 @ v1.31.0`).
+/// The frontend supplies an empty scheduled event ID
+/// (`service/frontend/workflow_handler.go:1750-1767,1801-1814 @ v1.32.0`). The
+/// history update resolves the activity ID and fabricates a start only for an
+/// unstarted activity
+/// (`service/history/api/respondactivitytaskcompleted/api.go:64-130 @ v1.32.0`).
 /// Workflow-task creation is conditional on no pending task and no pause
-/// (`service/history/api/update_workflow_util.go:79-89 @ v1.31.0`). All changes
+/// (`service/history/api/update_workflow_util.go:79-89 @ v1.32.0`). All changes
 /// persist together; refusal before persistence changes nothing, and an unknown
-/// outcome admits all or none (`update_workflow_util.go:70-118 @ v1.31.0`).
+/// outcome admits all or none (`update_workflow_util.go:70-118 @ v1.32.0`).
 pub fn select_activity(method: Method, state: ActivityState) -> Option<Contract> {
     (method == Method::RespondActivityTaskCompletedById && state == ActivityState::Scheduled).then(
         || Contract {
@@ -108,9 +109,9 @@ pub fn select_activity(method: Method, state: ActivityState) -> Option<Contract>
 
 /// Select from upstream policies and the current execution's observed status.
 ///
-/// Policy validation precedes persistence (`service/frontend/workflow_handler.go:
-/// 6184-6197 @ v1.31.0`). The legacy policy migrates to terminate-existing
-/// (`service/history/api/workflow_id_dedup.go:251-263 @ v1.31.0`). Closed or absent
+/// Policy validation precedes persistence (`chasm/lib/workflow/validator.go:111-124
+/// @ v1.32.0`). The legacy policy migrates to terminate-existing
+/// (`service/history/api/workflow_id_dedup.go:260-272 @ v1.32.0`). Closed or absent
 /// executions do not select a replacement contract. Reset requires a current run;
 /// `base_is_current` collapses its base and current identities.
 #[allow(deprecated)] // The public contract includes the legacy upstream reuse policy.

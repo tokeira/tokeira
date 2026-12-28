@@ -5,9 +5,15 @@
 //! gives it to another owner as a node elsewhere would take it, and removes it
 //! so that a run starts from no claim. Nothing in a release calls these
 //! functions: the module compiles only for tests and with `dsql-integration`.
+//!
+//! [`claim`] and [`remove`] run beside a node that changes the schema. DSQL
+//! refuses the next statement of another connection once after such a change, so
+//! both try again.
 
 use sqlx::PgConnection;
 use time::OffsetDateTime;
+
+use super::{SchemaCompatibilityError, migration::retry_schema};
 
 /// One claim row: its owner, fence token and expiry on the database's clock.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -24,14 +30,16 @@ pub struct ControlClaim {
 pub async fn claim(
     connection: &mut PgConnection,
     claim_name: &str,
-) -> Result<Option<ControlClaim>, sqlx::Error> {
-    Ok(sqlx::query_as::<_, (Option<String>, i64, OffsetDateTime)>(
-        "SELECT owner_id, fence_token, expires_at FROM tokeira_control_lease WHERE claim_name = $1",
-    )
-    .bind(claim_name)
-    .fetch_optional(&mut *connection)
-    .await?
-    .map(|(owner_id, fence_token, expires_at)| ControlClaim {
+) -> Result<Option<ControlClaim>, SchemaCompatibilityError> {
+    let row = retry_schema!(
+        sqlx::query_as::<_, (Option<String>, i64, OffsetDateTime)>(
+            "SELECT CASE WHEN held_until = $2 THEN NULL ELSE owner_id END, fence_token, COALESCE(held_until, expires_at) FROM tokeira_control_lease WHERE claim_name = $1",
+        )
+        .bind(claim_name)
+        .bind(crate::lease::FREE_SINCE)
+        .fetch_optional(&mut *connection)
+    )?;
+    Ok(row.map(|(owner_id, fence_token, expires_at)| ControlClaim {
         owner_id,
         fence_token,
         expires_at,
@@ -48,7 +56,8 @@ pub async fn give_to(
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE tokeira_control_lease SET owner_id = $2, fence_token = fence_token + 1, \
-         expires_at = now() + ($3::BIGINT * INTERVAL '1 millisecond'), updated_at = now() \
+         expires_at = CASE WHEN data_version IS NULL THEN now() + ($3::BIGINT * INTERVAL '1 millisecond') ELSE expires_at END,
+         held_until = CASE WHEN data_version IS NULL THEN NULL ELSE now() + ($3::BIGINT * INTERVAL '1 millisecond') END, updated_at = now() \
          WHERE claim_name = $1",
     )
     .bind(claim_name)
@@ -60,11 +69,15 @@ pub async fn give_to(
 }
 
 /// Remove the claim's row, so that the next acquisition finds no claim.
-pub async fn remove(connection: &mut PgConnection, claim_name: &str) -> Result<(), sqlx::Error> {
-    sqlx::query("DELETE FROM tokeira_control_lease WHERE claim_name = $1")
-        .bind(claim_name)
-        .execute(&mut *connection)
-        .await?;
+pub async fn remove(
+    connection: &mut PgConnection,
+    claim_name: &str,
+) -> Result<(), SchemaCompatibilityError> {
+    retry_schema!(
+        sqlx::query("DELETE FROM tokeira_control_lease WHERE claim_name = $1")
+            .bind(claim_name)
+            .execute(&mut *connection)
+    )?;
     Ok(())
 }
 

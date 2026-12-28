@@ -378,16 +378,7 @@ pub fn derive_activity_dispatch(
                 stamp: activity.stamp,
             },
             execution_home: home,
-            queue: QueueKey {
-                namespace_id: state.namespace_id,
-                task_queue: activity.task_queue.clone(),
-                task_kind: TaskKind::Activity,
-                deployment: activity
-                    .deployment
-                    .clone()
-                    .or_else(|| state.deployment.clone()),
-                build_id: activity.build_id.clone().or_else(|| state.build_id.clone()),
-            },
+            queue: state.activity_dispatch_queue(activity),
             queue_key: lookup_digest(b"queue", Some(&activity.task_queue.0)),
             priority: merge_priority(state.priority.as_ref(), activity.priority.as_ref()),
             dispatch_revision: state

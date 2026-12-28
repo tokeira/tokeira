@@ -1,7 +1,7 @@
 //! The built-in visibility provider hook (Requirement 10).
 //!
 //! In CHASM, visibility is a **built-in component concern**, not a bolted-on index
-//! (`chasm/lib/visibility/visibility.go @ v1.31.0`): a component declares the search
+//! (`chasm/lib/visibility/visibility.go @ v1.32.0`): a component declares the search
 //! attributes it contributes, and the engine collects them on transition close and
 //! emits them as derived projection writes — off the correctness path (`AGENTS §3`).
 //!
@@ -86,6 +86,8 @@ pub struct VisibilitySnapshot {
     pub task_queue: Option<String>,
     /// When the execution started, in unix nanoseconds, if known.
     pub start_time_unix_nanos: Option<i64>,
+    /// Earliest execution time, which may follow creation when dispatch is delayed.
+    pub execution_time_unix_nanos: Option<i64>,
     /// When the execution closed, in unix nanoseconds; `None` while open.
     pub close_time_unix_nanos: Option<i64>,
     /// Typed **user** search attributes (range/order/parse correctness needs types,

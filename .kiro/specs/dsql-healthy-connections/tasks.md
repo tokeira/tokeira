@@ -375,9 +375,26 @@ the engine's `WallClock` and run on Tokio's paused time.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 4.5, 4.6, 4.7_
     - DONE — Use is the resident set read from `VmRSS` in `/proc/self/status`, which counts what the process
       touched as `statm` does, in kibibytes. A connection's cost is the largest slope over the last ten
-      connections opened, so one allocation spike does not halve the bound. Open files allow
-      `limit − 2 × other`, and memory `(limit − 2 × other) / cost`. `rustix` 1 takes its `process` feature
-      under `dsql`; the lockfile gains one line.
+      connections opened. Open files allow `limit − 2 × other`, and memory `(limit − 2 × other) / cost`.
+      `rustix` 1 takes its `process` feature under `dsql`; the lockfile gains one line.
+  - [x] 10.4 Keep a serving node's connections when everything else needs the room
+    - Allow the larger of the headroom rule and the first 50 connections that fit, and never fewer than five,
+      for opening as for closing. Hold only a start to the headroom rule alone.
+    - Keep the headroom of memory at an eighth or more, so that a cost that reads too high can't let the pool
+      fill the memory.
+    - Close connections for a limit only once every reading of ten seconds allowed fewer, as long as an eighth
+      of the limit is free. Once less is free, close at once what isn't allowed, until the eighth is free
+      again. Report the number kept to the ledger.
+    - Warn, at most once a minute, when a limit makes the node close connections.
+    - Go by the last reading when one fails, and take a file table that is full for full. Open nothing then,
+      and close none of the first 50. After a connect that fails for want of a file, wait for a second.
+    - Extend Property 21 with the lower bound, and generate other use up to the whole of each limit. Drive a
+      loaded pool through half, nine tenths and all of each limit. Let clients come to a full pool, and memory
+      grow beside one in small containers, also with a cost from a tenth to ten times the real one.
+    - _Requirements: 4.2, 4.4, 4.9, 4.10, 4.11, 4.12, 4.13, 4.14_
+    - DONE — `process_limits.rs` has the arithmetic and what is kept. `LiveCount` holds two numbers, one for
+      opening and one for closing. The tests in `reservoir/scenario_tests.rs` run on a described host with a
+      paused clock. No run has put a real process under such pressure.
 
 - [x] 11. One reservoir
   - [x] 11.1 Property test: Property 17 — replacement runs at an even pace, replacement first
@@ -752,6 +769,8 @@ the engine's `WallClock` and run on Tokio's paused time.
       `DsqlConnectionDirector::acquire_control` and `acquire_shutdown_control` take one.
     - `renew_bundle` takes the lease's deadline. The renewer passes it, and ends a renewal's wait when its shard
       is released or the node stops. When the deadline passes, it logs one warning that names the shard.
+    - Give DSQL 4 s to answer a renewal that has its connection. Without an answer, retire the connection and
+      renew again, without counting a failure. Add an example test for the limit and for the next renewal.
     - The owner claim's acquisition, renewal and release, and the embedded engine's schema step, state their
       deadlines. Every other `control` operation states none.
     - Add an example test for each of those four on a node that holds no connection: it waits until its
@@ -759,9 +778,12 @@ the engine's `WallClock` and run on Tokio's paused time.
     - _Requirements: 14.1, 14.2, 14.3, 14.4, 14.6, 14.7, 14.8_
     - DONE — The property and its cases are in `recovery/renewal_tests.rs`, over the production renewer and
       class admission. The four operations' examples, and one for the embedded engine's ownership step, are in
-      `node_claim/deadline_tests.rs`. Shutting a fleet node's director down closes admission first, so no wait
-      outlasts it. That is the last step of `tokeirad`'s stop, after the owner claim's release, and with it the
-      node leaves the ledger. The order is in `crates/tokeira-engine/src/node_stop.rs`, with its tests.
+      `node_claim/deadline_tests.rs`. The limit of a renewal's answer has its examples in
+      `run_repository/control_permit_tests.rs`, and `runtime/recovery_wait_tests.rs` shows that a renewer keeps
+      its shard through silences until the lease ends. Shutting a fleet node's director down closes admission
+      first, so no wait outlasts it. That is the last step of `tokeirad`'s stop, after the owner claim's
+      release, and with it the node leaves the ledger. The order is in `crates/tokeira-engine/src/node_stop.rs`,
+      with its tests.
   - [x] 22.8 One admission for each operation
     - `acquire` panics, in builds with debug assertions, when the operation that asks or one around it already
       holds an admission. Add an example test. If the bar finds an operation that takes two, make it run on

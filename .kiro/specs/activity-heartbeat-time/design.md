@@ -182,7 +182,7 @@ The in-memory `runs` map holds `WorkflowState` values, so committed times are re
 - `translate::RespondActivityTaskFailedRequest` (`crates/tokeira-edge/src/translate/mod.rs:795`) gains `last_heartbeat_details: Option<Payloads>`. `respond_activity_failed_to_edge` maps it from the proto.
 - `WorkflowRuntimeApi::fail_activity_task` (`crates/tokeira-edge/src/workflow_service.rs:810`) gains the parameter, as do its implementation in `grpc/runtime_adapter.rs` and the test doubles.
   - `respond_activity_task_failed` passes the request's details.
-  - `respond_activity_task_failed_by_id` passes `None`, as v1.31.0's frontend drops them (`frontend/workflow_handler.go:1965-1969`).
+  - `respond_activity_task_failed_by_id` passes the request's details to `fail_activity_task_by_id`, as v1.32.0's frontend forwards them (`frontend/workflow_handler.go:2028-2033 @ v1.32.0`).
 - `PendingActivityDescription` gains `last_heartbeat_at: Option<OffsetDateTime>`. `pending_activity_to_proto` sets `last_heartbeat_time: act.last_heartbeat_at.map(to_proto_timestamp)`.
 - The engine's Describe builder (`crates/tokeira-engine/src/lib.rs`, next to `heartbeat_details` at `:4721`) copies `activity.last_heartbeat_at`.
 
@@ -291,7 +291,7 @@ Unknown tags SHALL be ignored.
 | Snapshot with a malformed Snapshot_Extension | `SnapshotError::Extension`, or `SnapshotError::TrailingBytes` when the bytes do not open with the magic | Engine startup fails with the restore error, as for any undecodable snapshot |
 | Heartbeat_Section entry for an activity the state does not hold | None, skipped | None |
 | Unknown extension tag | None, ignored | None |
-| A 0.2.0–0.5.1 node reads a blob with a State_Extension | None; that node ignores the extension | The node does not see the times. When it rewrites the run, the times are lost |
+| A 0.2.0–0.5.1 node reads a blob with a State_Extension | `BlobFormatError` in that release: every blob that a release has written with an extension has a later envelope version | That node can't load the run, so it can't rewrite it without the times |
 | A 0.2.0–0.5.1 engine restores a snapshot with a Snapshot_Extension | `SnapshotError::TrailingBytes` in that release | That engine refuses to start |
 
 ## Testing Strategy
@@ -306,7 +306,7 @@ Unknown tags SHALL be ignored.
   - A frozen-layout fixture: a deterministic `WorkflowState` with every activity field set encodes to committed bytes (Requirement 1.11).
   - Each kernel Heartbeat_Reset clears the time.
   - The heartbeat commit's persisted time equals the tracking time (Requirement 4.2).
-  - A by-id failure with details changes neither details nor time (Requirement 4.4).
+  - A by-id failure with details records them in the retry (Requirement 4.4).
   - The proto translation of the failure's details.
   - `pending_activity_to_proto` with and without a time (Requirements 6.1–6.3).
 - **Integration:**

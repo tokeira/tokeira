@@ -1,10 +1,13 @@
 //! `signal-update-limits`: the kernel counts a run's signals once each and
 //! refuses one at the signal limit, checks an update's in-flight count, total
-//! and in-flight payload in Temporal v1.31.0's order, refuses a worker's
+//! and in-flight payload in Temporal v1.32.0's order, refuses a worker's
 //! message about an update the run doesn't hold at the total limit, and
 //! rebuilds both counts when it replays a copied history.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
+
+#[path = "support/signal_records.rs"]
+mod signal_records;
 
 use std::collections::{BTreeMap, HashSet};
 
@@ -49,6 +52,7 @@ fn open_state(signal_count: u64) -> WorkflowState {
     let now = now();
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count,
@@ -73,6 +77,8 @@ fn open_state(signal_count: u64) -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -100,11 +106,13 @@ fn open_state(signal_count: u64) -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -133,6 +141,7 @@ fn with_task(mut state: WorkflowState, started: bool) -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(30),
         scheduled_event_id: 13,
@@ -220,6 +229,7 @@ fn start_task(state: &WorkflowState, index: usize) -> Transition {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -228,6 +238,7 @@ fn start_task(state: &WorkflowState, index: usize) -> Transition {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -261,6 +272,7 @@ fn completion(
         worker_deployment_name: None,
         sticky: None,
         commands,
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
         eager_activities: Default::default(),
         inline_workflow_task: None,
@@ -292,6 +304,7 @@ fn update_command(
         request_bytes,
         in_flight_request_bytes,
         readmit: false,
+        callbacks_without_request_id: false,
     })
 }
 
@@ -304,9 +317,12 @@ fn message(index: usize, body: UpdateProtocolBody) -> WorkflowCommand {
 
 fn accepted(update_id: &str, update_name: &str) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
+        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+            update_id.to_string(),
+            update_name.to_string(),
+            payloads("update"),
+        )),
         update_id: update_id.into(),
-        update_name: update_name.into(),
-        input: payloads("update"),
         sequencing_event_id: 1,
     }
 }
@@ -403,7 +419,7 @@ proptest! {
         );
     }
 
-    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.31.0 answers it
+    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.32.0 answers it
     #[test]
     fn a_signal_is_refused_exactly_at_the_limit(
         offset in -3i64..=3,
@@ -426,7 +442,7 @@ proptest! {
         }
     }
 
-    // Feature: signal-update-limits, Property 4: Update admission matches v1.31.0's
+    // Feature: signal-update-limits, Property 4: Update admission matches v1.32.0's
     #[test]
     fn update_admission_matches_v1_31_0(
         accepted_updates in 0usize..14,
@@ -501,7 +517,7 @@ proptest! {
         }
     }
 
-    // Feature: signal-update-limits, Property 5: Updates are counted as v1.31.0 counts them
+    // Feature: signal-update-limits, Property 5: Updates are counted as v1.32.0 counts them
     #[test]
     fn updates_are_counted_as_v1_31_0_counts_them(
         rounds in prop::collection::vec(0u8..3, 1..8),
@@ -537,16 +553,13 @@ proptest! {
                 // both count as completed.
                 0 | 1 => vec![
                     message(2 * index, accepted(&update_id, "handler")),
-                    message(2 * index + 1, UpdateProtocolBody::Completed {
-                        update_id: update_id.clone(),
-                        result: payloads("result"),
-                        failure: (outcome == 1).then(|| Payload::new(b"failed".to_vec())),
-                    }),
+                    message(2 * index + 1, UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: (outcome == 1).then(|| Payload::new(b"failed".to_vec())), identity: String::new(), meta_update_id: Some(update_id.clone()) }),
                 ],
                 // Rejected: never counts.
                 _ => vec![message(2 * index, UpdateProtocolBody::Rejected {
                     update_id: update_id.clone(),
                     failure: Payload::new(b"rejected".to_vec()),
+                    has_request: true,
                 })],
             };
             let finished = BasicKernel
@@ -571,7 +584,7 @@ proptest! {
         admitted_updates in 0usize..6,
         completed in 0u32..8,
         total_limit in prop_oneof![Just(0usize), 1usize..20],
-        kind in 0u8..4,
+        kind in 0u8..5,
     ) {
         let mut state = with_task(open_state(0), true);
         state.completed_update_count = completed;
@@ -584,16 +597,17 @@ proptest! {
         }
         let body = match kind {
             0 => accepted("ghost", "handler"),
-            1 => accepted("ghost", ""),
-            2 => UpdateProtocolBody::Rejected {
+            1 => UpdateProtocolBody::Accepted {
+                update_id: "ghost".into(),
+                accepted_request: None,
+                sequencing_event_id: 1,
+            },
+            2 | 3 => UpdateProtocolBody::Rejected {
                 update_id: "ghost".into(),
                 failure: Payload::new(b"rejected".to_vec()),
+                has_request: kind == 2,
             },
-            _ => UpdateProtocolBody::Completed {
-                update_id: "ghost".into(),
-                result: payloads("result"),
-                failure: None,
-            },
+            _ => UpdateProtocolBody::Completed { update_id: "ghost".into(), result: payloads("result"), failure: None, identity: String::new(), meta_update_id: Some("ghost".into()) },
         };
         for index in 0..admitted_updates {
             state.admitted_updates.insert(format!("admitted-{index}"));
@@ -617,7 +631,7 @@ proptest! {
     }
 }
 
-/// Two re-admissions in one completion each count in flight, as v1.31.0's
+/// Two re-admissions in one completion each count in flight, as v1.32.0's
 /// registry holds the first while it handles the second.
 #[test]
 fn each_resurrection_counts_toward_the_next() {
@@ -718,6 +732,7 @@ fn reset_reapplied_signals_count_and_are_never_refused() {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: pending.logical_seq,
                 started_event_id: pending.started_event_id.unwrap(),
                 failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
@@ -769,4 +784,52 @@ fn replay_counts_copied_signals_past_the_limit() {
         history.push(event);
     }
     assert_eq!(replay(&state, &history).signal_count, copied);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Feature: v132-lifecycle-fidelity, Property 11: callback precondition
+    // A new update carrying callbacks without a request id meets every update
+    // limit first, in flight, total, then payload, and is then refused with
+    // nothing admitted (service/history/workflow/update/registry.go:226-236,
+    // 391-453, update.go:320-334, validation.go:56-69 @ v1.32.0).
+    #[test]
+    fn callbacks_without_a_request_id_follow_the_update_limits(
+        admitted_updates in 0usize..14,
+        completed in 0u32..30,
+        in_flight_offset in limit_offset(-1..4),
+        total_offset in limit_offset(-1..4),
+        request_bytes in 0u64..(5 << 20),
+        payload_offset in limit_offset(-1..2),
+    ) {
+        let mut state = open_state(0);
+        state.completed_update_count = completed;
+        for index in 0..admitted_updates {
+            state.admitted_updates.insert(format!("admitted-{index}"));
+        }
+        let distinct = admitted_updates as u64 + u64::from(completed);
+        let limits = UpdateLimits {
+            in_flight: limit_near(admitted_updates as u64, in_flight_offset),
+            in_flight_payloads: limit_near(request_bytes, payload_offset),
+            total: limit_near(distinct, total_offset),
+        };
+        let Command::Update(mut request) = update_command("new", limits, 0, request_bytes) else {
+            panic!("an update command");
+        };
+        request.callbacks_without_request_id = true;
+        let result = BasicKernel.apply(LoadedRun::Existing(state), Command::Update(request));
+        let expected = if limits.in_flight > 0 && admitted_updates >= limits.in_flight {
+            Reject::UpdateLimitExceeded(UpdateLimitExceeded::in_flight(limits.in_flight))
+        } else if limits.total > 0 && distinct >= limits.total as u64 {
+            Reject::UpdateLimitExceeded(UpdateLimitExceeded::total(limits.total))
+        } else if limits.in_flight_payloads > 0 && request_bytes >= limits.in_flight_payloads as u64 {
+            Reject::UpdateLimitExceeded(UpdateLimitExceeded::in_flight_payloads(
+                limits.in_flight_payloads,
+            ))
+        } else {
+            Reject::UpdateCallbacksWithoutRequestId
+        };
+        prop_assert_eq!(result.err(), Some(expected));
+    }
 }

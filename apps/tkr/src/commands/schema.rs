@@ -7,7 +7,10 @@
 use anyhow::{Context, Result, bail};
 use sqlx::PgConnection;
 use tokeira_config::ConfigStorageKind;
-use tokeira_storage::dsql::{ConnectionFactory, DsqlAuthConfig, MigrationRunner};
+use tokeira_storage::dsql::{
+    ConnectionFactory, ControlLeaseError, DsqlAuthConfig, MigrationReport, MigrationRunner,
+    SchemaCompatibilityError, SchemaDecision, SchemaIncompatibilityCategory, SchemaMigrationPolicy,
+};
 
 use crate::{
     cli::SchemaAction,
@@ -34,8 +37,46 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
             super::require_confirmation(yes, "schema setup")?;
             let auth = dsql_auth_config(&server_config_path, &server_config)?;
             let mut connection = connect_admin(&auth).await?;
-            let report = migration_runner().apply_connection(&mut connection).await?;
-            println!("Applied {} DSQL schema migration(s)", report.applied);
+            let runner = migration_runner();
+            let decision = runner
+                .assess_connection(
+                    &mut connection,
+                    &MigrationRunner::compatibility_contract(),
+                    SchemaMigrationPolicy::Automatic,
+                )
+                .await?;
+            let message = match decision {
+                SchemaDecision::Initialize { .. } | SchemaDecision::Migrate { .. } => {
+                    let report = runner
+                        .apply_connection(&mut connection, served_shard_count(&server_config)?)
+                        .await?;
+                    creation_message(&report)
+                }
+                SchemaDecision::Prepare { .. } => {
+                    let prepared = runner
+                        .prepare(&mut connection)
+                        .await
+                        .map_err(preparation_error)?;
+                    setup_message(
+                        prepared.added.len(),
+                        (prepared.current
+                            < MigrationRunner::compatibility_contract().target_version)
+                            .then_some(prepared.current),
+                    )
+                }
+                SchemaDecision::Prepared { current } => setup_message(0, Some(current)),
+                SchemaDecision::Compatible { .. } => setup_message(0, None),
+                SchemaDecision::Reject(reason)
+                    if reason.category == SchemaIncompatibilityCategory::BelowMinimum =>
+                {
+                    bail!("Serve the store once with Tokeira 0.9.1 first")
+                }
+                SchemaDecision::Reject(reason) => {
+                    return Err(SchemaCompatibilityError::Incompatible(reason).into());
+                }
+                SchemaDecision::MigrationRequired { .. } => unreachable!("automatic assessment"),
+            };
+            println!("{message}");
         }
         SchemaAction::Status => {
             let auth = dsql_auth_config(&server_config_path, &server_config)?;
@@ -49,6 +90,9 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
                         "Schema version: V{version:03} (checked at {})",
                         status.checked_at
                     );
+                    if let Some(line) = prepared_status(status.prepared) {
+                        println!("{line}");
+                    }
                 }
                 None => {
                     println!("Schema not initialized (no schema_version table)");
@@ -71,6 +115,54 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
         }
     }
     Ok(())
+}
+
+/// The shard count that this deployment's servers route by. A new store keeps it, so it
+/// must come from the file the way tokeirad reads it, with the defaults DSQL gets.
+fn served_shard_count(server_config: &tokeira_config::TokeiraConfig) -> Result<u32> {
+    let mut served = server_config.clone();
+    served.apply_storage_defaults();
+    served
+        .validate()
+        .context("tokeirad would refuse this configuration, so no store was created for it")?;
+    Ok(served.infrastructure.placement.shard_count)
+}
+
+fn creation_message(report: &MigrationReport) -> String {
+    let applied = setup_message(report.applied, None);
+    match report.prepared_at {
+        Some(current) => {
+            let left = MigrationRunner::compatibility_contract().target_version - current;
+            let prepared = setup_message(left as usize, Some(current));
+            format!("{applied}. A node began to serve the store meanwhile. {prepared}")
+        }
+        None => applied,
+    }
+}
+
+fn setup_message(added: usize, prepared_at: Option<u32>) -> String {
+    match prepared_at {
+        Some(current) => format!(
+            "Prepared {added} DSQL schema migration(s). The ledger stays at V{current:03}. A new node records the prepared migrations before the first shard moves."
+        ),
+        None => format!("Applied {added} DSQL schema migration(s)"),
+    }
+}
+
+fn prepared_status(count: usize) -> Option<String> {
+    (count != 0)
+        .then(|| format!("{count} prepared migration(s) waiting for a new node to record them."))
+}
+
+fn preparation_error(error: SchemaCompatibilityError) -> anyhow::Error {
+    match error {
+        SchemaCompatibilityError::ControlLease(ControlLeaseError::Busy { owner_id, .. }) => {
+            anyhow::anyhow!(
+                "Schema preparation is held by {owner_id}. Retry after the holder finishes or its lease expires."
+            )
+        }
+        error => error.into(),
+    }
 }
 
 fn dsql_auth_config(
@@ -118,7 +210,78 @@ mod tests {
     use tokeira_orchestrator::{PlatformId, StorageKind};
 
     use super::*;
-    use crate::deployment_dir::{DeploymentResolver, load_record_context};
+    use crate::{
+        commands::infra::read_tokeirad_config,
+        deployment_dir::{DeploymentResolver, load_record_context},
+    };
+
+    #[test]
+    fn setup_distinguishes_creation_and_preparation_even_on_repeat() {
+        assert_eq!(setup_message(3, None), "Applied 3 DSQL schema migration(s)");
+        for added in [0, 2] {
+            let message = setup_message(added, Some(9));
+            assert!(message.contains(&format!("Prepared {added}")));
+            assert!(message.contains("ledger stays at V009"));
+            assert!(
+                message.contains("A new node records the prepared migrations before the first")
+            );
+        }
+        let target = MigrationRunner::compatibility_contract().target_version;
+        let mut report = MigrationReport {
+            applied: 3,
+            prepared_at: None,
+        };
+        assert_eq!(creation_message(&report), setup_message(3, None));
+        report.prepared_at = Some(target - 1);
+        let message = creation_message(&report);
+        assert!(message.contains("Applied 3 "));
+        assert!(message.contains("Prepared 1 "));
+        assert!(message.contains(&format!("ledger stays at V{:03}", target - 1)));
+        assert_eq!(prepared_status(0), None);
+        assert_eq!(
+            prepared_status(2).unwrap(),
+            "2 prepared migration(s) waiting for a new node to record them."
+        );
+        let busy = preparation_error(SchemaCompatibilityError::ControlLease(
+            ControlLeaseError::Busy {
+                owner_id: "setup-owner".into(),
+                expires_at: std::time::SystemTime::UNIX_EPOCH.into(),
+            },
+        ));
+        assert!(busy.to_string().contains("setup-owner"));
+    }
+
+    #[test]
+    fn a_new_store_gets_the_shard_count_its_servers_will_route_by() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(TOKEIRAD_TOML);
+        let counts = |placement: &str| {
+            fs::write(
+                &path,
+                format!(
+                    "[infrastructure]\nstorage = \"dsql\"\n\
+                     [infrastructure.dsql]\nendpoint = \"cluster.dsql.eu-west-1.on.aws\"\n\
+                     [infrastructure.placement]\n{placement}\n"
+                ),
+            )
+            .unwrap();
+            let created = served_shard_count(&read_tokeirad_config(&path).unwrap());
+            let served = tokeira_config::TokeiraConfig::load(&path)
+                .map(|config| config.infrastructure.placement.shard_count);
+            (created, served)
+        };
+        for (placement, count) in [
+            ("", 32),
+            ("shard_count = 8\nbundle_count = 8", 8),
+            ("shard_count = 256\nbundle_count = 256", 256),
+        ] {
+            let (created, served) = counts(placement);
+            assert_eq!((created.unwrap(), served.unwrap()), (count, count));
+        }
+        let (created, served) = counts("shard_count = 8");
+        assert!(format!("{:#}", created.unwrap_err()).contains("must equal bundle_count"));
+        assert!(served.is_err());
+    }
 
     /// A deployment whose metadata records `metadata_storage` and whose
     /// `tokeirad.toml` selects `server_storage`, with no DSQL endpoint.

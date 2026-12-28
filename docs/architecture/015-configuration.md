@@ -98,6 +98,12 @@ Examples:
 
 This class exists because the system cannot infer environment identity on its own.
 
+On outbound TLS 1.3 connections, `tokeirad` and `tkr` offer hybrid post-quantum
+key exchange (`X25519MLKEM768`) first. This includes DSQL, AWS service calls,
+Nexus HTTPS requests and HTTPS trace exports. A peer can select a classical
+exchange such as X25519. Certificate and hostname checks still apply. No
+configuration is needed.
+
 ### 2. Security and policy
 
 This captures **rules**, not mechanics.
@@ -249,6 +255,8 @@ target_p99_wft_latency_ms = 25
 
 `start_admission` decides whether the engine refuses new-run starts while it is overloaded. In `on`, the default, it does. In `shadow` it works out the same limit and only reports what it would refuse. In `off` it reads no load signals and refuses nothing. It takes no rate or threshold: the limit follows the engine's own measurements ([055-admission-control](055-admission-control.md), *Start admission*). Any value other than `on` is logged as an emergency override at startup.
 
+`[runtime]` has one field. With `successor = true`, a process without a placement controller waits for the one that holds the store instead of refusing to start beside it, and takes over when that one has stopped ([deployment configuration](../provisioning/deployment-configuration.md)). It describes the start of one process and not the cluster, so it belongs to none of the four classes.
+
 There is no `[capacity.dsql]` table: the engine manages its DSQL connections itself. Its keys, `max_connections`, `connection_rate_per_second` and `burst_capacity`, are still accepted, so a file written for an earlier release loads. They are ignored, no value of one is refused, and `tokeirad` logs one warning at startup for each one set. The same holds for the embedded engine's `storage.limits` fields (`max_connections`, `concurrent_connection_creations`, `connection_rate_per_second`, `connection_burst`) and for the placement controller's `dsql_connection_rate_budget`, `dsql_connection_capacity_budget`, `budget_interval_secs` and `membership.budget_directive_validity_secs`. The controller no longer budgets connections among nodes.
 
 What is intentionally **absent**:
@@ -266,7 +274,7 @@ What is intentionally **absent**:
 
 ### Implementation
 
-The config is implemented in `tokeira-config` as a `TokeiraConfig` struct with four top-level sections matching the four configuration classes. TOML is the file format. Every field has a sensible default so that zero-config startup works for local development.
+The config is implemented in `tokeira-config` as a `TokeiraConfig` struct with four top-level sections matching the four configuration classes, and `[runtime]`, which says how one process starts. TOML is the file format. Every field has a sensible default so that zero-config startup works for local development.
 
 Key implementation details:
 

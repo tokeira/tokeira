@@ -1,5 +1,5 @@
 //! `workflow-task-command-limits`: the kernel checks what the edge measured on
-//! each command of a workflow task completion where Temporal v1.31.0 checks
+//! each command of a workflow task completion where Temporal v1.32.0 checks
 //! it, measures the run's merged search attributes and memo, and terminates
 //! the workflow for a command over a size limit.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
@@ -11,13 +11,14 @@ use proptest::prelude::*;
 use prost::Message;
 use time::{Duration, OffsetDateTime};
 use tokeira_kernel::{
-    BasicKernel, Command, CommandPayloadSizes, ContinueAsNewVersioningBehavior, FieldChange,
-    LoadedRun, MemoPatch, ParentClosePolicy, PayloadSize, PendingNexusOperation,
+    BasicKernel, Command, CommandPayloadSizes, ContinueAsNewVersioningBehavior, DispatchOp,
+    FieldChange, LoadedRun, MemoPatch, ParentClosePolicy, PayloadSize, PendingNexusOperation,
     PendingWorkflowTask, ProtocolMessageSize, Reject, SearchAttributeSizes, SearchAttributesPatch,
     SignalRequest, Transition, UpdateProtocolBody, UpsertedFieldSizes, WorkflowCommand,
     WorkflowIdReusePolicy, WorkflowState, WorkflowTaskCompletedRequest,
     WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
     event::HistoryEventKind,
+    is_internal_per_ns_task_queue,
     kernel::Kernel,
     payload_size::{
         memo_encoded_len, merged_memo_encoded_len, merged_search_attribute_sizes,
@@ -48,6 +49,7 @@ fn open_state() -> WorkflowState {
     let now = now();
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -72,6 +74,8 @@ fn open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -99,11 +103,13 @@ fn open_state() -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -131,6 +137,7 @@ fn started(mut state: WorkflowState) -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(30),
         scheduled_event_id: 13,
@@ -167,6 +174,7 @@ fn completion(
         worker_deployment_name: None,
         sticky: None,
         commands,
+        command_annotations: Default::default(),
         command_sizes,
         eager_activities: Default::default(),
         inline_workflow_task: None,
@@ -221,6 +229,7 @@ fn record_marker() -> WorkflowCommand {
 
 fn signal_external(index: usize) -> WorkflowCommand {
     WorkflowCommand::SignalExternalWorkflowExecution {
+        child_workflow_only: false,
         target_namespace_id: NamespaceId::new(),
         target_namespace: Some("default".into()),
         target_workflow_id: WorkflowId(format!("target-{index}")),
@@ -234,6 +243,8 @@ fn signal_external(index: usize) -> WorkflowCommand {
 
 fn start_child(index: usize) -> WorkflowCommand {
     WorkflowCommand::StartChildWorkflow {
+        inherit_build_id: false,
+        versioning_override: None,
         child_workflow_id: WorkflowId(format!("child-{index}")),
         namespace_id: NamespaceId::new(),
         namespace: Some("default".into()),
@@ -281,8 +292,156 @@ fn schedule_nexus(index: usize, endpoint: &str) -> WorkflowCommand {
     }
 }
 
+fn scheduled_timeouts(
+    run: Option<Duration>,
+    timeouts: [Option<Duration>; 3],
+) -> [Option<Duration>; 3] {
+    scheduled_with_execution(run, None, timeouts)
+}
+
+fn scheduled_with_execution(
+    run: Option<Duration>,
+    execution: Option<Duration>,
+    timeouts: [Option<Duration>; 3],
+) -> [Option<Duration>; 3] {
+    let mut state = started(open_state());
+    state.workflow_run_timeout = run;
+    state.workflow_execution_timeout = execution;
+    let mut command = schedule_nexus(0, "endpoint");
+    let WorkflowCommand::ScheduleNexusOperation {
+        schedule_to_close_timeout,
+        schedule_to_start_timeout,
+        start_to_close_timeout,
+        ..
+    } = &mut command
+    else {
+        unreachable!()
+    };
+    [
+        *schedule_to_close_timeout,
+        *schedule_to_start_timeout,
+        *start_to_close_timeout,
+    ] = timeouts;
+    let transition = apply(&state, vec![command], vec![]).unwrap();
+    let pending = &transition.next_state.pending_nexus_operations["operation-0"];
+    let expected = [
+        pending.schedule_to_close_timeout,
+        pending.schedule_to_start_timeout,
+        pending.start_to_close_timeout,
+    ];
+    let event = transition
+        .history_events
+        .iter()
+        .find(|event| event.event_id == pending.scheduled_event_id)
+        .unwrap();
+    let HistoryEventKind::NexusOperationScheduled {
+        schedule_to_close_timeout,
+        schedule_to_start_timeout,
+        start_to_close_timeout,
+        ..
+    } = event.kind
+    else {
+        panic!("missing scheduled event")
+    };
+    assert_eq!(
+        [
+            schedule_to_close_timeout,
+            schedule_to_start_timeout,
+            start_to_close_timeout
+        ],
+        expected
+    );
+    assert_eq!(pending.scheduled_at, event.happened_at);
+    let [
+        DispatchOp::ScheduleNexusOperation {
+            schedule_to_close_timeout,
+            schedule_to_start_timeout,
+            start_to_close_timeout,
+            scheduled_at,
+            ..
+        },
+    ] = transition.dispatch_ops.as_slice()
+    else {
+        panic!("missing schedule dispatch")
+    };
+    assert_eq!(
+        [
+            *schedule_to_close_timeout,
+            *schedule_to_start_timeout,
+            *start_to_close_timeout
+        ],
+        expected
+    );
+    assert_eq!(*scheduled_at, event.happened_at);
+    expected
+}
+
+#[test]
+fn nexus_timeout_uses_execution_timeout_when_run_is_absent_zero_or_longer() {
+    let execution = Some(Duration::seconds(4));
+    let long = Some(Duration::seconds(9));
+    for run in [None, Some(Duration::ZERO), long] {
+        assert_eq!(
+            scheduled_with_execution(run, execution, [None, long, long]),
+            [execution; 3]
+        );
+    }
+    assert_eq!(
+        scheduled_with_execution(execution, long, [long; 3]),
+        [execution; 3]
+    );
+}
+
+#[test]
+fn nexus_timeout_defaults_and_caps_preserve_absence_and_zero() {
+    let zero = Some(Duration::ZERO);
+    let short = Some(Duration::seconds(3));
+    let long = Some(Duration::seconds(8));
+    assert_eq!(
+        scheduled_timeouts(zero, [None, short, long]),
+        [None, short, long]
+    );
+    assert_eq!(
+        scheduled_timeouts(None, [zero, long, short]),
+        [zero, long, short]
+    );
+    assert_eq!(
+        scheduled_timeouts(short, [None, zero, None]),
+        [short, zero, None]
+    );
+    assert_eq!(scheduled_timeouts(short, [zero, long, long]), [short; 3]);
+    assert_eq!(scheduled_timeouts(short, [long; 3]), [short; 3]);
+    assert_eq!(
+        scheduled_timeouts(long, [short, long, zero]),
+        [short, short, zero]
+    );
+    assert_eq!(scheduled_timeouts(zero, [short, short, long]), [short; 3]);
+}
+
+proptest! {
+    // Feature: v132-nexus, Property 16
+    // The run bounds close and close bounds both secondary durations on every output.
+    #[test]
+    fn nexus_timeout_bounds(values in prop::array::uniform4(prop::option::of(0i64..100))) {
+        let [run, close, schedule, start] = values.map(|v| v.map(Duration::milliseconds));
+        let [bounded, before, after] = scheduled_timeouts(run, [close, schedule, start]);
+        if let Some(limit) = run.filter(|d| d.is_positive()) {
+            prop_assert!(bounded.is_some_and(|d| d.is_positive() && d <= limit));
+        } else {
+            prop_assert_eq!(bounded, close);
+        }
+        if let Some(limit) = bounded.filter(|d| d.is_positive()) {
+            prop_assert_eq!(before, schedule.map(|d| d.min(limit)));
+            prop_assert_eq!(after, start.map(|d| d.min(limit)));
+        } else {
+            prop_assert_eq!([before, after], [schedule, start]);
+        }
+    }
+}
+
 fn continue_as_new() -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType(String::new()),
         task_queue: TaskQueueName(String::new()),
@@ -352,7 +511,7 @@ enum Close {
     ContinueAsNew,
 }
 
-/// The first failure v1.31.0 reports for a command, or none.
+/// The first failure v1.32.0 reports for a command, or none.
 #[derive(Clone, Debug, PartialEq)]
 enum Expected {
     Fail(WorkflowTaskFailedCause, String),
@@ -508,7 +667,7 @@ fn build_close(
                 ..Default::default()
             },
             if over[0] {
-                // v1.31.0's own choice of cause.
+                // v1.32.0's own choice of cause.
                 terminate(
                     C::BadScheduleActivityAttributes,
                     "CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.",
@@ -592,7 +751,7 @@ fn arb_over() -> impl Strategy<Value = [bool; 4]> {
     prop::array::uniform4(prop::bool::weighted(0.15))
 }
 
-// Feature: workflow-task-command-limits, Property 1: Command limits match v1.31.0's
+// Feature: workflow-task-command-limits, Property 1: Command limits match v1.32.0's
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -761,6 +920,7 @@ fn an_oversized_protocol_message_terminates_before_it_is_processed() {
         body: UpdateProtocolBody::Rejected {
             update_id: "unknown".into(),
             failure: Payload::new(b"failure".to_vec()),
+            has_request: true,
         },
     };
     let sizes = CommandPayloadSizes {
@@ -781,6 +941,7 @@ fn an_oversized_protocol_message_terminates_before_it_is_processed() {
 
 fn pending_nexus_operation(index: usize) -> PendingNexusOperation {
     PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: format!("pending-{index}"),
         scheduled_event_id: 12,
         endpoint: "endpoint".into(),
@@ -793,11 +954,210 @@ fn pending_nexus_operation(index: usize) -> PendingNexusOperation {
         started: false,
         started_at: None,
         attempt: 0,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: None,
         operation_token: String::new(),
         input: Default::default(),
         cancellation: None,
+    }
+}
+
+#[test]
+fn child_override_fault_follows_attribute_count_and_precedes_payload_size() {
+    let state = started(open_state());
+    let mut child = start_child(1);
+    let WorkflowCommand::StartChildWorkflow {
+        versioning_override,
+        ..
+    } = &mut child
+    else {
+        unreachable!()
+    };
+    *versioning_override = Some(Err("missing target".into()));
+    let rejected = |too_many| {
+        apply(
+            &state,
+            vec![child.clone()],
+            vec![start_sizes([true, true, too_many, true])],
+        )
+        .unwrap_err()
+    };
+    assert!(matches!(
+        rejected(true),
+        Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadSearchAttributes,
+            ..
+        }
+    ));
+    assert_eq!(
+        rejected(false),
+        Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+            message: Some("missing target".into()),
+        }
+    );
+}
+
+// A child workflow or continue-as-new from a run on an ordinary queue that
+// names a queue reserved for a per-namespace system worker fails the task: any
+// name beginning `temporal-sys-per-ns-`, and
+// `temporal-sys-worker-controller-per-ns-tq`
+// (common/primitives/task_queues.go:45-49, 57-72;
+// service/history/api/command_attr_validator.go:418-421, 543-546 @ v1.32.0).
+#[test]
+fn a_child_or_continue_as_new_on_a_reserved_per_namespace_queue_fails_the_task() {
+    let state = started(open_state());
+    let child_on = |queue: &str| {
+        let mut command = start_child(1);
+        if let WorkflowCommand::StartChildWorkflow { task_queue, .. } = &mut command {
+            *task_queue = TaskQueueName(queue.into());
+        }
+        command
+    };
+    let continue_on = |queue: &str| {
+        let mut command = continue_as_new();
+        if let WorkflowCommand::ContinueAsNew { task_queue, .. } = &mut command {
+            *task_queue = TaskQueueName(queue.into());
+        }
+        command
+    };
+    for queue in [
+        "temporal-sys-per-ns-tq",
+        "temporal-sys-per-ns-",
+        "temporal-sys-per-ns-anything",
+        "temporal-sys-worker-controller-per-ns-tq",
+    ] {
+        assert!(is_internal_per_ns_task_queue(queue), "{queue}");
+        assert_eq!(
+            apply(&state, vec![child_on(queue)], Vec::new()).unwrap_err(),
+            Reject::InvalidCommandAttributes {
+                cause: WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+                message: Some(format!(
+                    "invalid TaskQueue on StartChildWorkflowExecutionCommand: cannot use \
+                     internal per-namespace task queue:{queue} (in parent component task \
+                     queue: queue). WorkflowId=child-1 WorkflowType=child-type \
+                     Namespace=default TaskQueue=name:\"{queue}\" kind:TASK_QUEUE_KIND_NORMAL"
+                )),
+            },
+            "{queue}"
+        );
+        assert_eq!(
+            apply(&state, vec![continue_on(queue)], Vec::new()).unwrap_err(),
+            Reject::InvalidCommandAttributes {
+                cause: WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+                message: Some(format!(
+                    "error validating ContinueAsNewWorkflowExecutionCommand TaskQueue: cannot \
+                     use internal per-namespace task queue:{queue} (in parent component task \
+                     queue: queue). WorkflowType=wf TaskQueue=name:\"{queue}\" \
+                     kind:TASK_QUEUE_KIND_NORMAL"
+                )),
+            },
+            "{queue}"
+        );
+    }
+    // Names that only resemble the reserved ones are ordinary queues.
+    for queue in [
+        "temporal-sys-per-ns",
+        "Temporal-Sys-Per-Ns-tq",
+        "x-temporal-sys-per-ns-tq",
+        "temporal-sys-worker-controller-per-ns-tq-2",
+        "temporal-sys-worker-controller",
+    ] {
+        assert!(!is_internal_per_ns_task_queue(queue), "{queue}");
+        assert!(
+            apply(&state, vec![child_on(queue)], Vec::new()).is_ok(),
+            "{queue}"
+        );
+        assert!(
+            apply(&state, vec![continue_on(queue)], Vec::new()).is_ok(),
+            "{queue}"
+        );
+    }
+}
+
+// An activity scheduled on a queue reserved for a per-namespace system worker
+// fails the task with `BAD_SCHEDULE_ACTIVITY_ATTRIBUTES` and the refusal alone,
+// ahead of the duplicate id and of a timeout the edge found invalid, unless the
+// run's own queue is reserved (chasm/lib/activity/validator.go:54-67;
+// service/history/api/command_attr_validator.go:117-127 @ v1.32.0;
+// TestActivityAPIBatchSecurityTestSuite/TestScheduleActivityOnPerNSTQ_Blocked).
+#[test]
+fn an_activity_on_a_reserved_per_namespace_queue_fails_the_task() {
+    let on = |queue: &str| {
+        let mut command = schedule_activity(1);
+        if let WorkflowCommand::ScheduleActivity { task_queue, .. } = &mut command {
+            *task_queue = TaskQueueName(queue.into());
+        }
+        command
+    };
+    let refused = |queue: &str| Reject::InvalidCommandAttributes {
+        cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+        message: Some(format!(
+            "cannot use internal per-namespace task queue:{queue} (in parent component task \
+             queue: queue)"
+        )),
+    };
+    let state = started(open_state());
+    for queue in [
+        "temporal-sys-per-ns-tq",
+        "temporal-sys-worker-controller-per-ns-tq",
+    ] {
+        assert_eq!(
+            apply(&state, vec![on(queue)], Vec::new()).unwrap_err(),
+            refused(queue),
+            "{queue}"
+        );
+        let invalid_duration = WorkflowCommand::InvalidDuration {
+            cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
+            message: "invalid ScheduleToCloseTimeout".into(),
+            workflow_type: String::new(),
+            task_queue: queue.into(),
+        };
+        assert_eq!(
+            apply(&state, vec![invalid_duration], Vec::new()).unwrap_err(),
+            refused(queue),
+            "{queue}"
+        );
+    }
+    let mut own = open_state();
+    own.task_queue = TaskQueueName("temporal-sys-per-ns-own".into());
+    let own = started(own);
+    assert!(apply(&own, vec![on("temporal-sys-per-ns-tq")], Vec::new()).is_ok());
+    assert!(apply(&state, vec![on("temporal-sys-per-ns")], Vec::new()).is_ok());
+}
+
+// A run whose own queue is reserved may continue, and start a child, on a
+// reserved queue: the one it inherits when the command names none, or another
+// reserved name (common/primitives/task_queues.go:57-72 @ v1.32.0).
+#[test]
+fn a_run_on_a_reserved_queue_may_continue_and_start_a_child_on_one() {
+    for own in [
+        "temporal-sys-per-ns-tq",
+        "temporal-sys-per-ns-anything",
+        "temporal-sys-worker-controller-per-ns-tq",
+    ] {
+        let mut state = open_state();
+        state.task_queue = TaskQueueName(own.into());
+        let state = started(state);
+        for target in ["", own, "temporal-sys-per-ns-other"] {
+            let mut child = start_child(1);
+            if let WorkflowCommand::StartChildWorkflow { task_queue, .. } = &mut child {
+                *task_queue = TaskQueueName(target.into());
+            }
+            assert!(
+                apply(&state, vec![child], Vec::new()).is_ok(),
+                "child from {own} onto {target:?}"
+            );
+            let mut successor = continue_as_new();
+            if let WorkflowCommand::ContinueAsNew { task_queue, .. } = &mut successor {
+                *task_queue = TaskQueueName(target.into());
+            }
+            assert!(
+                apply(&state, vec![successor], Vec::new()).is_ok(),
+                "continue-as-new from {own} onto {target:?}"
+            );
+        }
     }
 }
 
@@ -855,6 +1215,7 @@ fn a_terminating_failure_records_the_failure_the_buffer_and_the_termination() {
         .apply(
             LoadedRun::Existing(buffered),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: LogicalTaskSeq(30),
                 started_event_id: 14,
                 failure_cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
@@ -900,7 +1261,7 @@ fn arb_text() -> impl Strategy<Value = String> {
 
 fn arb_domain_payload() -> impl Strategy<Value = Payload> {
     (
-        prop::collection::btree_map(arb_text(), arb_text(), 0..4),
+        prop::collection::btree_map(arb_text(), prop::collection::vec(any::<u8>(), 0..40), 0..4),
         prop::collection::vec(any::<u8>(), 0..300),
         prop::collection::vec(any::<i64>(), 0..3),
     )
@@ -938,7 +1299,7 @@ fn wire_payload(value: &SearchAttrValue) -> tokeira_proto::common::Payload {
     payload
 }
 
-// Feature: workflow-task-command-limits, Property 3: Sizes match v1.31.0's measurements
+// Feature: workflow-task-command-limits, Property 3: Sizes match v1.32.0's measurements
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

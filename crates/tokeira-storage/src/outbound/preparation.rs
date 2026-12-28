@@ -109,11 +109,17 @@ impl RunPreparation {
     }
 
     pub(crate) fn decode(bytes: &[u8]) -> Result<Self> {
+        // The version comes before anything that a later layout could move.
+        let (version, _) = postcard::take_from_bytes::<u32>(bytes)?;
+        if version != MANIFEST_VERSION {
+            return Err(codec::unsupported_version(
+                "publication manifest",
+                version,
+                MANIFEST_VERSION,
+            ));
+        }
         let (stored, rest): (StoredPreparation, _) = postcard::take_from_bytes(bytes)?;
-        ensure!(
-            stored.version == MANIFEST_VERSION && rest.is_empty(),
-            "unsupported or trailing publication manifest data"
-        );
+        ensure!(rest.is_empty(), "trailing publication manifest data");
         let value = Self {
             request_key: stored.request_key,
             expected_current: stored.expected_current,
@@ -310,6 +316,9 @@ impl StoredTransition {
             dispatch_ops: self.dispatches.into(),
             events_numbered_at_close: self.numbered_at_close,
             workflow_task_heartbeat_timed_out: false,
+            // A successor follows the run that reserved it, so no caller's view of
+            // the current run is stored with it.
+            current_run_seen: None,
             growth_limits: self
                 .growth_limits
                 .map(|v| tokeira_kernel::limits::RunGrowthLimits {

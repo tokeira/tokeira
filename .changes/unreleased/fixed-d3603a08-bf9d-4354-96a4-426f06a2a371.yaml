@@ -1,0 +1,5 @@
+kind: fixed
+body: Describe, list, count, other reads and changes of search attributes retry an Aurora DSQL conflict, such as one after a schema change, and no longer answer with INTERNAL.
+time: 2026-12-24T10:40:25+00:00
+custom:
+    Slice: d3603a08-bf9d-4354-96a4-426f06a2a371

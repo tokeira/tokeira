@@ -434,7 +434,7 @@
             "occurrence": 1
           },
           "equivalent": false,
-          "reason": "The named policy comparisons call defaulting and policy validation directly. They do not pin rejection of invalid ScheduleToClose, ScheduleToStart, StartToClose or Heartbeat durations through activity command admission (chasm/lib/activity/validator.go:149-159 @ v1.31.0)."
+          "reason": "The named policy comparisons call defaulting and policy validation directly. They do not pin rejection of invalid ScheduleToClose, ScheduleToStart, StartToClose or Heartbeat durations through activity command admission (chasm/lib/activity/validator.go:158-168 @ v1.32.0)."
         },
         {
           "mutant": {
@@ -444,7 +444,7 @@
             "occurrence": 2
           },
           "equivalent": false,
-          "reason": "Negative whole-second durations with zero nanos are not pinned by an explicit comparison. This edit changes their error from negative duration to mismatched signs; the generated domains can reach them but did not distinguish the edit in this run. The original order matches common/primitives/timestamp/duration.go:73-80 @ v1.31.0."
+          "reason": "Negative whole-second durations with zero nanos are not pinned by an explicit comparison. This edit changes their error from negative duration to mismatched signs; the generated domains can reach them but did not distinguish the edit in this run. The original order matches common/primitives/timestamp/duration.go:73-80 @ v1.32.0."
         },
         {
           "mutant": {
@@ -504,7 +504,7 @@
             "occurrence": 1
           },
           "equivalent": false,
-          "reason": "A heartbeat after the current start is discarded and a preceding heartbeat is admitted. The latter is clamped to start by the evaluator; the comparisons do not pin the lost extension from a heartbeat later than start (service/history/workflow/timer_sequence.go:341-351 @ v1.31.0)."
+          "reason": "A heartbeat after the current start is discarded and a preceding heartbeat is admitted. The latter is clamped to start by the evaluator; the comparisons do not pin the lost extension from a heartbeat later than start (service/history/workflow/timer_sequence.go:428-438 @ v1.32.0)."
         },
         {
           "mutant": {
@@ -624,7 +624,7 @@
             "occurrence": 1
           },
           "equivalent": false,
-          "reason": "The direct evaluator accepts Some(ZERO) as an active timer. Named comparisons represent unset timeouts as None and positive timeouts as Some; they do not pin explicit zero-duration state, which creates no timer in service/history/workflow/timer_sequence.go:243-245,268-270,305-307,335-338 @ v1.31.0."
+          "reason": "The direct evaluator accepts Some(ZERO) as an active timer. Named comparisons represent unset timeouts as None and positive timeouts as Some; they do not pin explicit zero-duration state, which creates no timer in service/history/workflow/timer_sequence.go:312-314,343-345,386-388,422-425 @ v1.32.0."
         },
         {
           "mutant": {
@@ -714,7 +714,7 @@
             "occurrence": 1
           },
           "equivalent": false,
-          "reason": "Both evaluator operands undergo the same increasing transformation, preserving their ordering. The comparisons do not pin the cached wake-up timestamp against the untransformed scanner clock, including dates before the Unix epoch; timeout_tick must return a timestamp floored to milliseconds (service/history/queues/queue_scheduled.go:286-300 @ v1.31.0)."
+          "reason": "Both evaluator operands undergo the same increasing transformation, preserving their ordering. The comparisons do not pin the cached wake-up timestamp against the untransformed scanner clock, including dates before the Unix epoch; timeout_tick must return a timestamp floored to milliseconds (service/history/queues/queue_scheduled.go:286-300 @ v1.32.0)."
         },
         {
           "mutant": {
@@ -744,7 +744,7 @@
             "occurrence": 1
           },
           "equivalent": false,
-          "reason": "Named heartbeat comparisons pass no worker identity. They do not pin updating RetryLastWorkerIdentity for a nonempty identity or preserving it for an empty identity (service/history/api/recordactivitytaskheartbeat/api.go:77-80 @ v1.31.0)."
+          "reason": "Named heartbeat comparisons pass no worker identity. They do not pin updating RetryLastWorkerIdentity for a nonempty identity or preserving it for an empty identity (service/history/api/recordactivitytaskheartbeat/api.go:77-80 @ v1.32.0)."
         },
         {
           "mutant": {
@@ -864,7 +864,7 @@
             "occurrence": 1
           },
           "equivalent": false,
-          "reason": "A constant zero makes the first-attempt value present and loses later measured intervals. The comparisons do not pin first-attempt absence or later values through a BackoffInterval pause rule (service/history/workflow/matcher/activity_evaluator.go:245-252 @ v1.31.0)."
+          "reason": "A constant zero makes the first-attempt value present and loses later measured intervals. The comparisons do not pin first-attempt absence or later values through a BackoffInterval pause rule (service/history/workflow/matcher/activity_evaluator.go:245-252 @ v1.32.0)."
         },
         {
           "mutant": {
@@ -934,7 +934,7 @@
             "occurrence": 1
           },
           "equivalent": false,
-          "reason": "The comparisons do not submit an activity heartbeat, retry or cancellation response against a closed run that still retains pending activity state. The original rejection matches service/history/api/recordactivitytaskheartbeat/api.go:51-53 @ v1.31.0."
+          "reason": "The comparisons do not submit an activity heartbeat, retry or cancellation response against a closed run that still retains pending activity state. The original rejection matches service/history/api/recordactivitytaskheartbeat/api.go:51-53 @ v1.32.0."
         },
         {
           "mutant": {

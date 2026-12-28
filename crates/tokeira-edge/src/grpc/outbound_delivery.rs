@@ -10,7 +10,7 @@ use tokeira_kernel::{OperationIncarnation, OperationKey, OperationKind};
 use tokeira_proto::internal::runtime::{self as wire, outbound_delivery_request::Reference};
 use tokeira_runtime::{
     DeliveryPhase, OutboundDeliveryOutcome, OutboundDeliveryReference, OutboundDeliveryTransport,
-    OutboundTerminalCause, TokeiraRuntime,
+    OutboundTerminalCause, SystemNexusFailure, TokeiraRuntime,
 };
 use tokeira_storage::{
     DeliveryGuard, ExecutionHomeFence, IntentKey, IntentKind, RunRepository, WriteFence,
@@ -21,7 +21,9 @@ use uuid::Uuid;
 
 use super::{
     peer_transport::PeerChannels,
-    workflow_offer::{OUTBOUND_TIMEOUT, OfferGate, OfferResponseLimit, PeerOfferEndpoint},
+    workflow_offer::{
+        OUTBOUND_TIMEOUT, OfferGate, OfferResponseLimit, OutboundBudget, PeerOfferEndpoint,
+    },
 };
 use crate::RoutingCache;
 
@@ -29,7 +31,7 @@ const MAX_REFERENCE_BYTES: usize = 4096;
 
 #[cfg(test)]
 #[path = "outbound_delivery_tests.rs"]
-mod tests;
+pub(crate) mod tests;
 
 /// Installed only on network stacks; the outer gate removes its route when peer
 /// bootstrap material is absent, before authentication or protobuf decoding.
@@ -77,10 +79,23 @@ impl<R: RunRepository + 'static> wire::outbound_delivery_server::OutboundDeliver
         if self.peer.is_none() {
             return Err(Status::unimplemented("unknown method"));
         }
-        let reference = decode_reference(request.into_inner())?;
-        Ok(Response::new(encode_outcome(
-            self.runtime.deliver_outbound_reference(reference).await,
-        )))
+        let (_, extensions, request) = request.into_parts();
+        let system = request.phase == wire::OutboundDeliveryPhase::SystemNexus as i32;
+        let outcome = match decode_reference(request) {
+            Ok(reference) => {
+                OutboundBudget::admit(&extensions, reference.phase);
+                self.runtime.deliver_outbound_reference(reference).await
+            }
+            // Only a receiver that understands the phase can reject its
+            // contents definitively. A bare status could come from a proxy.
+            Err(status) if system => OutboundDeliveryOutcome::SystemFailure(SystemNexusFailure {
+                system_resource_exhausted: false,
+                code: status.code(),
+                message: format!("{:?}: {}", status.code(), status.message()),
+            }),
+            Err(status) => return Err(status),
+        };
+        Ok(Response::new(encode_outcome(outcome)))
     }
 }
 
@@ -115,6 +130,7 @@ impl OutboundDeliveryTransport for RemoteOutboundDelivery {
     async fn deliver(
         &self,
         reference: OutboundDeliveryReference,
+        remaining: Option<std::time::Duration>,
     ) -> Result<OutboundDeliveryOutcome> {
         let snapshot = self.routing.snapshot();
         let owner = snapshot
@@ -128,7 +144,16 @@ impl OutboundDeliveryTransport for RemoteOutboundDelivery {
         let token = self.peer.signer().outbound_token_at(now)?;
         let wire = encode_reference(&reference)?;
         let mut request = Request::new(wire);
-        request.set_timeout(OUTBOUND_TIMEOUT);
+        // Propagate the same bound to the peer and the local wait. The
+        // receiver's wall clock can differ from the caller's
+        // (components/nexusoperations/executors.go:220-230 @ v1.32.0).
+        let timeout = if reference.phase.system_call_id().is_some() {
+            let max = tokeira_runtime::nexus::NEXUS_REQUEST_TIMEOUT.unsigned_abs();
+            remaining.unwrap_or(max).min(max)
+        } else {
+            remaining.map_or(OUTBOUND_TIMEOUT, |left| left.min(OUTBOUND_TIMEOUT))
+        };
+        request.set_timeout(timeout);
         request
             .metadata_mut()
             .insert("authorization", token.authorization().parse()?);
@@ -137,11 +162,40 @@ impl OutboundDeliveryTransport for RemoteOutboundDelivery {
         )
         .max_decoding_message_size(MAX_REFERENCE_BYTES)
         .max_encoding_message_size(MAX_REFERENCE_BYTES);
-        let response = tokio::time::timeout(OUTBOUND_TIMEOUT, client.deliver(request))
-            .await??
-            .into_inner();
-        decode_outcome(response, &reference)
+        match tokio::time::timeout(timeout, client.deliver(request)).await? {
+            Ok(response) => decode_outcome(response.into_inner(), &reference),
+            Err(status) => peer_refusal(status, &reference),
+        }
     }
+}
+
+fn peer_refusal(
+    status: Status,
+    reference: &OutboundDeliveryReference,
+) -> Result<OutboundDeliveryOutcome> {
+    let system = reference.phase.system_call_id().is_some();
+    // Freeze the old decoder's exact refusal independently of our own
+    // diagnostics. Other transport statuses carry no service answer either,
+    // but remain transport errors for the caller's normal unavailable path.
+    if (system || reference.exact)
+        && status.code() == tonic::Code::InvalidArgument
+        && status.message() == "malformed outbound reference"
+    {
+        // 0.9.1 answers each phase number that it doesn't know like this,
+        // before it reads or writes anything (decode_reference in
+        // crates/tokeira-edge/src/grpc/outbound_delivery.rs @ v0.9.1). An
+        // owner of this release would give a damaged exact reference the same
+        // answer. That is tried again too, so nothing is lost by the mix-up.
+        return Ok(if reference.exact {
+            OutboundDeliveryOutcome::OlderReceiver
+        } else {
+            OutboundDeliveryOutcome::Retryable
+        });
+    }
+    if system && let Some(message) = super::status_limit::limited_message(status.message()) {
+        return Err(Status::new(status.code(), message).into());
+    }
+    Err(status.into())
 }
 
 fn invalid() -> Status {
@@ -159,6 +213,19 @@ fn uuid(bytes: &[u8]) -> Result<Uuid, Status> {
 fn decode_reference(
     value: wire::OutboundDeliveryRequest,
 ) -> Result<OutboundDeliveryReference, Status> {
+    let system = value.phase == wire::OutboundDeliveryPhase::SystemNexus as i32;
+    decode_fields(value).map_err(|status| {
+        if system {
+            Status::invalid_argument("invalid system Nexus delivery reference")
+        } else {
+            status
+        }
+    })
+}
+
+fn decode_fields(
+    value: wire::OutboundDeliveryRequest,
+) -> Result<OutboundDeliveryReference, Status> {
     let source = RunKey(uuid(&value.source_run_key)?);
     let destination = RunKey(uuid(&value.destination_run_key)?);
     if value.source_owner.is_empty()
@@ -168,15 +235,35 @@ fn decode_reference(
     {
         return Err(invalid());
     }
-    let phase = match wire::OutboundDeliveryPhase::try_from(value.phase).map_err(|_| invalid())? {
-        wire::OutboundDeliveryPhase::ChildStart => DeliveryPhase::ChildStart,
-        wire::OutboundDeliveryPhase::ChildReplace => DeliveryPhase::ChildReplace,
+    let wire_phase = wire::OutboundDeliveryPhase::try_from(value.phase).map_err(|_| invalid())?;
+    let exact = matches!(
+        wire_phase,
+        wire::OutboundDeliveryPhase::ChildStartExact
+            | wire::OutboundDeliveryPhase::ChildReplaceExact
+            | wire::OutboundDeliveryPhase::ExternalExact
+            | wire::OutboundDeliveryPhase::ChildResultExact
+    );
+    let phase = match wire_phase {
+        wire::OutboundDeliveryPhase::ChildStart | wire::OutboundDeliveryPhase::ChildStartExact => {
+            DeliveryPhase::ChildStart
+        }
+        wire::OutboundDeliveryPhase::ChildReplace
+        | wire::OutboundDeliveryPhase::ChildReplaceExact => DeliveryPhase::ChildReplace,
         wire::OutboundDeliveryPhase::ChildRelease => DeliveryPhase::ChildRelease,
-        wire::OutboundDeliveryPhase::External => DeliveryPhase::External,
+        wire::OutboundDeliveryPhase::External | wire::OutboundDeliveryPhase::ExternalExact => {
+            DeliveryPhase::External
+        }
         wire::OutboundDeliveryPhase::ParentClose => DeliveryPhase::ParentClose,
-        wire::OutboundDeliveryPhase::ChildResult => DeliveryPhase::ChildResult,
-        _ => return Err(invalid()),
+        wire::OutboundDeliveryPhase::ChildResult
+        | wire::OutboundDeliveryPhase::ChildResultExact => DeliveryPhase::ChildResult,
+        wire::OutboundDeliveryPhase::SystemNexus => DeliveryPhase::SystemNexus {
+            call_id: uuid(value.system_call_id.as_deref().ok_or_else(invalid)?)?,
+        },
+        wire::OutboundDeliveryPhase::Unspecified => return Err(invalid()),
     };
+    if phase.system_call_id().is_none() && value.system_call_id.is_some() {
+        return Err(invalid());
+    }
     let current = value
         .expected_current_run_key
         .as_deref()
@@ -195,6 +282,9 @@ fn decode_reference(
                 (2, DeliveryPhase::ChildRelease) => OperationKind::ChildRelease,
                 (3, DeliveryPhase::External) => OperationKind::ExternalSignal,
                 (4, DeliveryPhase::External) => OperationKind::ExternalCancel,
+                (5, DeliveryPhase::SystemNexus { .. }) if operation.requested_event_id == 0 => {
+                    OperationKind::NexusStart
+                }
                 _ => return Err(invalid()),
             };
             let incarnation = OperationIncarnation {
@@ -207,7 +297,7 @@ fn decode_reference(
                 attempt: operation.attempt,
             };
             if phase == DeliveryPhase::ChildStart {
-                DeliveryGuard::ChildStart {
+                DeliveryGuard::CurrentOperation {
                     incarnation,
                     expected_current: current,
                 }
@@ -259,6 +349,7 @@ fn decode_reference(
             owner: value.source_owner,
             epoch: ShardEpoch(value.source_epoch),
         }),
+        exact,
     })
 }
 
@@ -270,9 +361,9 @@ fn encode_reference(
     };
     let (source, wire_reference, current) = match reference.authority {
         DeliveryGuard::Operation { incarnation }
-        | DeliveryGuard::ChildStart { incarnation, .. } => {
+        | DeliveryGuard::CurrentOperation { incarnation, .. } => {
             let current = match reference.authority {
-                DeliveryGuard::ChildStart {
+                DeliveryGuard::CurrentOperation {
                     expected_current, ..
                 } => expected_current,
                 _ => None,
@@ -306,13 +397,26 @@ fn encode_reference(
             )
         }
     };
-    let phase = match reference.phase {
-        DeliveryPhase::ChildStart => wire::OutboundDeliveryPhase::ChildStart,
-        DeliveryPhase::ChildReplace => wire::OutboundDeliveryPhase::ChildReplace,
-        DeliveryPhase::ChildRelease => wire::OutboundDeliveryPhase::ChildRelease,
-        DeliveryPhase::External => wire::OutboundDeliveryPhase::External,
-        DeliveryPhase::ParentClose => wire::OutboundDeliveryPhase::ParentClose,
-        DeliveryPhase::ChildResult => wire::OutboundDeliveryPhase::ChildResult,
+    let phase = match (reference.phase, reference.exact) {
+        (DeliveryPhase::ChildStart, false) => wire::OutboundDeliveryPhase::ChildStart,
+        (DeliveryPhase::ChildStart, true) => wire::OutboundDeliveryPhase::ChildStartExact,
+        (DeliveryPhase::ChildReplace, false) => wire::OutboundDeliveryPhase::ChildReplace,
+        (DeliveryPhase::ChildReplace, true) => wire::OutboundDeliveryPhase::ChildReplaceExact,
+        (DeliveryPhase::ChildRelease, false) => wire::OutboundDeliveryPhase::ChildRelease,
+        (DeliveryPhase::External, false) => wire::OutboundDeliveryPhase::External,
+        (DeliveryPhase::External, true) => wire::OutboundDeliveryPhase::ExternalExact,
+        (DeliveryPhase::ParentClose, false) => wire::OutboundDeliveryPhase::ParentClose,
+        (DeliveryPhase::ChildResult, false) => wire::OutboundDeliveryPhase::ChildResult,
+        (DeliveryPhase::ChildResult, true) => wire::OutboundDeliveryPhase::ChildResultExact,
+        (DeliveryPhase::SystemNexus { .. }, false) => wire::OutboundDeliveryPhase::SystemNexus,
+        // Sending the plain number instead would drop the sender's condition
+        // without a word.
+        (
+            DeliveryPhase::ChildRelease
+            | DeliveryPhase::ParentClose
+            | DeliveryPhase::SystemNexus { .. },
+            true,
+        ) => anyhow::bail!("{:?} has no exact phase", reference.phase),
     };
     Ok(wire::OutboundDeliveryRequest {
         source_run_key: source.0.as_bytes().to_vec(),
@@ -324,6 +428,10 @@ fn encode_reference(
         source_home: fence.home.0,
         source_owner: fence.owner.clone(),
         source_epoch: fence.epoch.0,
+        system_call_id: reference
+            .phase
+            .system_call_id()
+            .map(|id| id.as_bytes().to_vec()),
     })
 }
 
@@ -334,6 +442,24 @@ fn encode_outcome(outcome: OutboundDeliveryOutcome) -> wire::OutboundDeliveryRes
             response.target_run_id = Some(run_id.0.as_bytes().to_vec());
             response.target_transition_seq = Some(seq.0);
             wire::OutboundDeliveryOutcome::Applied
+        }
+        OutboundDeliveryOutcome::DuplicateVerified { run_id, seq } => {
+            response.target_run_id = Some(run_id.0.as_bytes().to_vec());
+            response.target_transition_seq = Some(seq.0);
+            wire::OutboundDeliveryOutcome::DuplicateVerified
+        }
+        OutboundDeliveryOutcome::SystemFailure(error) => {
+            let retryable = error.retryable();
+            response.system_failure = Some(wire::SystemNexusFailure {
+                code: error.code as i32,
+                system_resource_exhausted: error.system_resource_exhausted,
+                message: error.message,
+            });
+            if retryable {
+                wire::OutboundDeliveryOutcome::Retryable
+            } else {
+                wire::OutboundDeliveryOutcome::Terminal
+            }
         }
         OutboundDeliveryOutcome::Terminal(cause) => {
             response.terminal_cause = Some(match cause {
@@ -349,7 +475,12 @@ fn encode_outcome(outcome: OutboundDeliveryOutcome) -> wire::OutboundDeliveryRes
         }
         OutboundDeliveryOutcome::Obsolete => wire::OutboundDeliveryOutcome::Obsolete,
         OutboundDeliveryOutcome::NotOwner => wire::OutboundDeliveryOutcome::NotOwner,
-        OutboundDeliveryOutcome::Retryable => wire::OutboundDeliveryOutcome::Retryable,
+        // Only a sender's transport concludes that a receiver is older, so no
+        // receiver holds that outcome. It has no number, and a peer that got
+        // it would have to try again as well.
+        OutboundDeliveryOutcome::Retryable | OutboundDeliveryOutcome::OlderReceiver => {
+            wire::OutboundDeliveryOutcome::Retryable
+        }
     } as i32;
     response
 }
@@ -363,7 +494,36 @@ fn decode_outcome(
         "unexpected outbound redirect"
     );
     let outcome = wire::OutboundDeliveryOutcome::try_from(value.outcome)?;
-    if outcome == wire::OutboundDeliveryOutcome::Applied {
+    if let Some(error) = value.system_failure {
+        let code = tonic::Code::from_i32(error.code);
+        anyhow::ensure!(
+            reference.phase.system_call_id().is_some()
+                && value.terminal_cause.is_none()
+                && value.target_run_id.is_none()
+                && value.target_transition_seq.is_none()
+                && !error.message.is_empty()
+                && (!error.system_resource_exhausted || code == tonic::Code::ResourceExhausted)
+                && code != tonic::Code::Ok
+                && code as i32 == error.code,
+            "invalid system failure"
+        );
+        let failure = SystemNexusFailure {
+            code,
+            message: error.message,
+            system_resource_exhausted: error.system_resource_exhausted,
+        };
+        let expected = if failure.retryable() {
+            wire::OutboundDeliveryOutcome::Retryable
+        } else {
+            wire::OutboundDeliveryOutcome::Terminal
+        };
+        anyhow::ensure!(outcome == expected, "inconsistent system failure");
+        return Ok(OutboundDeliveryOutcome::SystemFailure(failure));
+    }
+    if matches!(
+        outcome,
+        wire::OutboundDeliveryOutcome::Applied | wire::OutboundDeliveryOutcome::DuplicateVerified
+    ) {
         anyhow::ensure!(value.terminal_cause.is_none(), "ambiguous outbound outcome");
         let run_id = RunId(uuid(
             value
@@ -375,10 +535,15 @@ fn decode_outcome(
             .target_transition_seq
             .filter(|seq| *seq > 0)
             .ok_or_else(|| anyhow!("missing target sequence"))?;
-        return Ok(OutboundDeliveryOutcome::Applied {
-            run_id,
-            seq: TransitionSeq(seq),
-        });
+        let seq = TransitionSeq(seq);
+        if outcome == wire::OutboundDeliveryOutcome::DuplicateVerified {
+            anyhow::ensure!(
+                reference.phase.system_call_id().is_some(),
+                "unexpected duplicate proof"
+            );
+            return Ok(OutboundDeliveryOutcome::DuplicateVerified { run_id, seq });
+        }
+        return Ok(OutboundDeliveryOutcome::Applied { run_id, seq });
     }
     anyhow::ensure!(
         value.target_run_id.is_none() && value.target_transition_seq.is_none(),

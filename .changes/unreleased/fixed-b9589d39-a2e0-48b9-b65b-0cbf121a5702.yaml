@@ -1,0 +1,5 @@
+kind: fixed
+body: GetClusterInfo names the store in use, and gives v1.32.0's supported clients and failover numbers, as ListClusters does for the initial failover version.
+time: 2026-12-22T01:24:35+00:00
+custom:
+    Slice: b9589d39-a2e0-48b9-b65b-0cbf121a5702

@@ -1,0 +1,5 @@
+kind: fixed
+body: Stopping a batch operation ends it at once and reports it as failed. Stopping one that has already ended returns NOT_FOUND, as v1.32.0 does.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: 2a8647ee-efa4-47b1-a7c3-324604e03264

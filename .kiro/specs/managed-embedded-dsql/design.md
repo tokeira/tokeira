@@ -156,8 +156,9 @@ stateDiagram-v2
 
 ### Shutdown and ownership-loss sequence
 
-Explicit `Engine::shutdown` closes in-process admission first, cancels background work,
-drains tracked handlers/tasks, releases the embedded-owner claim, shuts down the
+Explicit `Engine::shutdown` closes in-process admission first, answers the calls that only
+wait and gives the others 5 seconds. Only then does it cancel background work and join the
+tracked handlers and tasks. It releases the embedded-owner claim, shuts down the
 connection director, and returns to the host. The host may then flush and shut down its
 own providers. A plain `Drop` performs only synchronous cancellation and local handle
 drop; it never invokes AWS mutation. If the owner renewer loses its claim, it closes the
@@ -258,10 +259,10 @@ point requires `Engine::start_with_embedded_config` and therefore cannot create 
 resources from an old call site.
 
 For listener-backed distributed DSQL, `DsqlInfraConfig` gains
-`migration_policy: Option<DsqlMigrationPolicy>`. An absent or `ValidateOnly` policy
-selects the validate-only schema check that runs before the node builds its stack, and
-`Automatic` is refused before the node connects: a distributed node never migrates the
-schema it shares
+`migration_policy: Option<DsqlMigrationPolicy>`. Every value leads to a schema check that
+runs before the node builds its stack. With an absent or `Automatic` policy the node
+prepares what a served store lacks, while the older release goes on serving. With
+`ValidateOnly` it only looks. No value lets a distributed node create a store
 ([distributed-schema-startup-check](../distributed-schema-startup-check/design.md)).
 Managed embedded defaulting to `Automatic` happens only after the explicit `ManagedDsql`
 mode and `CreateOrRecover` intent have been validated.
@@ -388,9 +389,10 @@ post-wake AWS observation names another endpoint.
 The production startup connection phase accepts the existing `DsqlControlPlane` and
 `LifecycleEnvironment` seams plus a private connector function. Production passes
 `DsqlStore::connect_embedded`; offline tests capture its auth/pool arguments. The
-current pinned connector, `aurora-dsql-sqlx-connector` 0.2.2, preserves full hostnames in
+connector, `aurora-dsql-sqlx-connector` 0.2.3, preserves full hostnames in
 `src/config.rs::resolve_host`, signs that host in `authenticated_pg_options`, and
-enforces `VerifyFull` in `build_connect_options`. No connector change is required.
+enforces `VerifyFull` in `build_connect_options`. The [outbound TLS policy](../dsql-connector-sqlx-09/design.md#outbound-tls)
+also applies to private endpoints.
 The [AWS PrivateLink guide](https://docs.aws.amazon.com/aurora-dsql/latest/userguide/privatelink-managing-clusters.html)
 defines the separate database hostname; the host supplies the API-returned
 `clusterVpcEndpoint` and provisions connectivity. Source/offline evidence does not
@@ -572,6 +574,12 @@ cluster is not usable until it has the complete target schema. An uninitialized
 operator-supplied cluster under `ValidateOnly` is left unchanged and returns
 `MigrationRequired`.
 
+All of this section is about a store that is being created. A store that a release has
+served from already gets a third decision, `Prepare`, or `Prepared` when nothing is
+missing any more. The missing migrations are then prepared under the claim
+`schema-prepare`, and the ledger and compatibility rows follow in one transaction
+([online-upgrades](../online-upgrades/design.md), components 2 and 3).
+
 Aurora DSQL permits only one DDL statement per transaction and forbids mixing DDL and DML
 in that transaction. The runner therefore uses this crash-safe sequence per migration:
 
@@ -663,23 +671,29 @@ attempts conditional release.
 
 The embedded-owner claim complements rather than replaces the existing per-shard DSQL
 leases and epochs. After owner acquisition, the existing self-assignment path acquires all
-configured shards for the same process incarnation, and runs the recovery sweep for each,
-before admission opens (runtime-sweeper-recovery Requirement 11.6). A shard whose lease
-or sweep fails rolls back the shards already taken and fails startup. Clean shutdown
-relinquishes those shard leases before releasing the singleton owner claim; crash recovery
-waits for their existing expiry/fencing rules. No shard epoch or transition shape changes.
+configured shards for the same process incarnation, and runs the recovery sweep for each.
+`Engine::start` returns when each has been tried once, or at its deadline. A shard whose
+lease or sweep fails is tried again every 5 seconds. Until it is recovered, its calls get
+`UNAVAILABLE`, and the other shards answer (`online-upgrades`, Requirement 15.5). Clean
+shutdown relinquishes those shard leases before releasing the singleton owner claim; crash
+recovery waits for their existing expiry/fencing rules. No shard epoch or transition shape
+changes.
 
 `Engine::shutdown` ordering is:
 
-1. Close endpoint and in-process service admission.
-2. Cancel runtime and engine background work.
-3. Drain in-flight RPC handlers and join tracked runtime tasks within the shutdown
-   deadline.
-4. Finish Tokeira-owned shutdown spans and emit final bounded metrics.
+1. Close endpoint and in-process service admission. Attached listeners take no more
+   connections.
+2. Answer the calls that only wait, such as a worker's poll, and give the others 5
+   seconds. The background work goes on meanwhile, so a call that is committing gets its
+   answer.
+3. Drop the calls that are left, and cancel runtime and engine background work.
+4. Await the end of the dropped handlers and join tracked runtime tasks within the
+   shutdown deadline.
 5. Relinquish self-assigned shard leases.
 6. Conditionally release the embedded-owner claim.
 7. Shut down the DSQL director and close physical connections.
-8. Return to the host without touching any global provider.
+8. Finish Tokeira-owned shutdown spans and emit final bounded metrics.
+9. Return to the host without touching any global provider.
 
 `Drop` closes admission and cancels tokens synchronously. It intentionally leaves an
 unreleased claim to expire and never calls the AWS control plane.

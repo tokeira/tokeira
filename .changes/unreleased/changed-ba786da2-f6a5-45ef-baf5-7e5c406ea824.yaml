@@ -1,0 +1,5 @@
+kind: changed
+body: Restart workflow listings from the first page across an upgrade. A token issued for the previous sort order cannot resume the new order.
+time: 2026-12-12T18:36:01+00:00
+custom:
+    Slice: ba786da2-f6a5-45ef-baf5-7e5c406ea824

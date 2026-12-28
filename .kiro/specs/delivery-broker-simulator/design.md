@@ -423,9 +423,9 @@ delivered only on the commit event, and a non-committing commit returns the rese
 
 A separate, tiny, `Hash+Eq` model for `run_bounded_exhaustive`: 1 run, 1 queue, 2 workers, ≤1
 WFT + ≤1 activity, the reservation/commit/complete/crash/expire actions, and the sticky
-promotion. It enumerates every interleaving of publish / reserve / commit / complete / crash /
-lease-expire / sticky-expire and checks the safety invariants (S1–S7) at each state. This is where
-the injected bug (below) is caught at shallow depth.
+promotion. It enumerates every interleaving of publish / reserve / give-back / commit / late commit /
+complete / crash / lease-expire / sticky-expire and checks the safety invariants (S1–S7) at each
+state. This is where the injected bug (below) is caught at shallow depth.
 
 ```rust
 #[derive(Clone, PartialEq, Eq, Hash)]

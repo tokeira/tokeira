@@ -1,0 +1,5 @@
+kind: fixed
+body: Visibility queries accept trailing lock clauses, recognize more subquery and expression forms, and show the full SQL operand in unary operator errors.
+time: 2026-12-16T14:24:18+00:00
+custom:
+    Slice: b146be96-d8d7-4966-bb60-39f75a126d7d

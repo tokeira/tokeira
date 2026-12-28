@@ -39,7 +39,7 @@ Complete the pause/unpause workflow feature across the Tokeira stack. The kernel
 1. WHEN a `PauseWorkflow` command is applied to a workflow that is already paused and the request ID matches the stored pause request ID, THE Kernel SHALL return a no-op transition (no new events, no state change) with success status.
 2. WHEN a `PauseWorkflow` command is applied to a workflow that is already paused and the request ID differs from the stored pause request ID, THE Kernel SHALL return `Reject::AlreadyPaused`.
 3. WHEN an `UnpauseWorkflow` command is applied to a workflow that is not paused, THE Kernel SHALL return `Reject::NotPaused`.
-4. THE Edge SHALL map `Reject::AlreadyPaused` and `Reject::NotPaused` to gRPC `FAILED_PRECONDITION`.
+4. THE Edge SHALL map `Reject::AlreadyPaused` and `Reject::NotPaused` to gRPC `FAILED_PRECONDITION`, with the texts `workflow is already paused.` and `workflow is not paused.` (`service/history/api/pauseworkflow/api.go:69`, `service/history/api/unpauseworkflow/api.go:61 @ v1.32.0`).
 5. THE internal `PauseInfo` SHALL retain the pause request ID for idempotency checks even though the proto pause info response does not expose request ID.
 
 ### Requirement 3: Edge gRPC Handlers
@@ -52,7 +52,7 @@ Complete the pause/unpause workflow feature across the Tokeira stack. The kernel
 2. WHEN the Edge receives an `UnpauseWorkflowExecutionRequest`, THE Edge SHALL translate the request into a `Command::UnpauseWorkflow` with the caller identity, reason, and request context, route it to the Runtime, and return an `UnpauseWorkflowExecutionResponse` on success.
 3. WHEN the Edge translates a `PauseWorkflowExecutionRequest` that omits the namespace or workflow execution fields, THE Edge SHALL return an `INVALID_ARGUMENT` gRPC status.
 4. THE Edge SHALL replace the current placeholder unary handlers for `pause_workflow_execution` and `unpause_workflow_execution` with real handler implementations.
-5. THE Edge SHALL report `workflow_pause: true` in namespace capabilities where Temporal exposes workflow-pause support.
+5. THE Edge SHALL report the value of the gate that admits `PauseWorkflowExecution` as `workflow_pause` in namespace capabilities. The gate is off in production and only the conformance harness turns it on (`.kiro/specs/v132-lifecycle-fidelity/requirements.md`, Requirements 10 and 11), so a production server reports `false`.
 
 ### Requirement 4: Runtime Adapter Methods
 

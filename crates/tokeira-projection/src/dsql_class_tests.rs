@@ -202,6 +202,28 @@ fn reads(store: &DsqlVisibilityStore) -> Vec<(&'static str, Work<'_>)> {
                 RollupDimension::ExecutionStatus,
             )),
         ),
+        (
+            "whether a query may match Text in order",
+            work(async move {
+                let filter = CompiledFilter {
+                    expr: Some(FilterExpr::Compare {
+                        field: FieldRef::Custom {
+                            name: "Notes".to_owned(),
+                            attr_id: AttrId(2),
+                            attr_type: SearchAttrType::Text,
+                        },
+                        op: CompareOp::Eq,
+                        value: FilterValue::String("word".to_owned()),
+                    }),
+                    ..CompiledFilter::default()
+                };
+                store.count_executions(namespace(), &filter, None).await
+            }),
+        ),
+        (
+            "a namespace's registrations",
+            work(store.registered_attrs(namespace())),
+        ),
         ("a row", work(store.get_row(RunKey(Uuid::from_u128(1))))),
         (
             "the look-up of a query that lists workflows",
@@ -227,11 +249,7 @@ fn reads(store: &DsqlVisibilityStore) -> Vec<(&'static str, Work<'_>)> {
                     (service.clone(), namespace_text.clone(), query.clone());
                 async move {
                     service
-                        .count_workflows(CountWorkflowExecutionsRequest {
-                            namespace,
-                            query,
-                            group_by: None,
-                        })
+                        .count_workflows(CountWorkflowExecutionsRequest { namespace, query })
                         .await
                 }
             }),
@@ -257,11 +275,7 @@ fn reads(store: &DsqlVisibilityStore) -> Vec<(&'static str, Work<'_>)> {
             work({
                 let (service, namespace) = (service.clone(), namespace_text);
                 async move {
-                    let request = CountActivityExecutionsRequest {
-                        namespace,
-                        query,
-                        group_by: None,
-                    };
+                    let request = CountActivityExecutionsRequest { namespace, query };
                     service.count_activities(activities, request).await
                 }
             }),
@@ -339,6 +353,14 @@ fn writes(store: &DsqlVisibilityStore) -> Vec<(&'static str, Work<'_>)> {
         (
             "a registration",
             work(store.register_attr(namespace(), CUSTOMER.to_owned(), SearchAttrType::Keyword)),
+        ),
+        (
+            "the removal of a registration",
+            work(async move {
+                store
+                    .unregister_attrs(namespace(), &[CUSTOMER.to_owned()])
+                    .await
+            }),
         ),
         (
             "a row by itself",

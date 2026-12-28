@@ -1,0 +1,5 @@
+kind: fixed
+body: A repeated CreateSchedule, PatchSchedule or UpdateSchedule with the same request ID succeeds and changes nothing.
+time: 2026-12-21T23:21:30+00:00
+custom:
+    Slice: b9bbcdcb-6995-49fa-85c9-d9cd24293f0f

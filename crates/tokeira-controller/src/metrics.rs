@@ -6,6 +6,7 @@
 
 use metrics::{counter, gauge, histogram};
 use tokeira_observability::ControllerCasOutcomeLabel;
+use tokeira_storage::metrics::METRIC_NAMES as STORE_METRICS;
 use tokeira_types::MetricType;
 #[cfg(test)]
 use tokeira_types::validate_metric_name;
@@ -29,6 +30,11 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (BUNDLE_OWNERSHIP_CHURN_TOTAL, MetricType::Counter),
     (DRAIN_ACTIVE_NODES, MetricType::Gauge),
     (MEMBERSHIP_NODES_TOTAL, MetricType::Gauge),
+    // Storage owns the names and kinds. Its manifest opens with the
+    // three upgrade gauges, checked against the recorder in service tests.
+    STORE_METRICS[0],
+    STORE_METRICS[1],
+    STORE_METRICS[2],
 ];
 
 pub fn record_placement_loop_duration(duration: std::time::Duration) {

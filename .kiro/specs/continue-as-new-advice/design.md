@@ -384,7 +384,7 @@ derived by the rule rather than copied.
 ### Property 6: Policy accessors equal the pinned constants off-feature
 
 *For any* runtime build without the `conformance` feature, `continue_as_new_advice_policy`
-SHALL return exactly the v1.31.0 defaults; *for any* build with the feature and any
+SHALL return exactly the v1.32.0 defaults; *for any* build with the feature and any
 installed override set, it SHALL return the override for each overridden key and the
 default for every other key, with the update threshold derived as ceil(max_total × ratio)
 and `0` when either operand is `0`.

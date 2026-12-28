@@ -161,7 +161,7 @@ let failure = req.failure.as_ref()
 Ok(RespondActivityTaskFailedRequest { token, failure, identity })
 ```
 
-**Update rejection translation** (`resolve_protocol_message_body`):
+**Update rejection translation** (`update_message_body`):
 
 ```rust
 // Before (Rejection):
@@ -207,7 +207,7 @@ WorkflowCommand::FailWorkflow { failure } => {
 ```
 
 **Files changed:**
-- `crates/tokeira-edge/src/grpc/translate.rs` — update `proto_command_to_workflow_command`, `workflow_command_to_proto`, `respond_activity_failed_to_edge`, `resolve_protocol_message_body`
+- `crates/tokeira-edge/src/grpc/translate.rs` — update `proto_command_to_workflow_command`, `workflow_command_to_proto`, `respond_activity_failed_to_edge`, `update_message_body`
 
 ### Component 5: Edge DTO — Replace bare strings with opaque Payload
 

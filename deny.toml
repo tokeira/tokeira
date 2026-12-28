@@ -41,13 +41,12 @@ ignore = [
     # lockfile still take `aws-smithy-http` 0.63, whose last release, 0.63.6, does.
     # Drop this entry when an SDK update takes the smithy crates off it.
     "RUSTSEC-2026-0441", # `pin-utils` unmaintained (transitive, via the AWS SDK)
-    # `chrono` and `chrono-tz` are unmaintained, and no release of either is safe
-    # to move to. Eleven workspace crates use chrono directly and tokeira-runtime
-    # uses chrono-tz; chrono also reaches the graph through the AWS SDK, the Monty
-    # fork, prost-wkt and Temporal's temporalio-common-wasm. Drop these entries
-    # when nothing in the graph uses them.
+    # Eleven workspace crates use `chrono` directly. The lockfile also lists it
+    # under the AWS SDK via `cbor-diag`, Bollard via `serde_with`, the Monty fork
+    # via `monty` and `monty-types`, and the Temporal SDK via `prost-wkt`,
+    # `prost-wkt-types` and `temporalio-common-wasm`. Drop this entry when
+    # nothing in the graph uses `chrono`.
     "RUSTSEC-2026-0543", # `chrono` unmaintained
-    "RUSTSEC-2026-0555", # `chrono-tz` unmaintained
 ]
 
 [licenses]

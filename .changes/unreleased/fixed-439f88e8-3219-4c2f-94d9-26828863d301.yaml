@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow task upserts report an unmapped search attribute before the key count error when both checks would fail.
+time: 2026-12-18T16:32:33+00:00
+custom:
+    Slice: 439f88e8-3219-4c2f-94d9-26828863d301

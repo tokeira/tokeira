@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeTaskQueue refuses statistics on non-root partitions. Polls and describes reject invalid worker-commands queues, and namespaces advertise poller autoscaling.
+time: 2026-12-13T13:54:21+00:00
+custom:
+    Slice: 693a0914-3a08-44b5-b140-df05da217a61

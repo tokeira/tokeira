@@ -1,0 +1,5 @@
+kind: removed
+body: Removed the engine's public types BootstrapNexusEndpointConfig and BootstrapNexusEndpointTarget, which nothing used. Create Nexus endpoints with CreateNexusEndpoint.
+time: 2026-12-25T22:30:01+00:00
+custom:
+    Slice: 07391831-6f95-4663-90fd-9d26e2400903

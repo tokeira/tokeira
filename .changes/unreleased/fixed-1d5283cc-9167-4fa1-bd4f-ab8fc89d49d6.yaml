@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule catching up on a long gap no longer delays other schedules and holds at most 1,000 starts in memory.
+time: 2026-12-21T23:21:30+00:00
+custom:
+    Slice: 1d5283cc-9167-4fa1-bd4f-ab8fc89d49d6

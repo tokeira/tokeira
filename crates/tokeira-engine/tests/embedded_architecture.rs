@@ -202,7 +202,7 @@ fn workspace_resolves_one_grpc_and_http_stack() {
     }
     assert_eq!(
         versions_of(&packages, "aurora-dsql-sqlx-connector"),
-        ["0.2.2"]
+        ["0.2.3"]
     );
 }
 
@@ -269,8 +269,11 @@ fn dynamic_sql_attestations_are_counted_and_explained() {
             );
         }
     }
+    // The two additional visibility sites are the default status count in
+    // dsql_store.rs and the shared EXPLAIN helper in dsql_division_tests.rs. Two more
+    // compare the two ways to match Text in dsql_text_match_tests.rs.
     assert_eq!(
-        attestations, 10,
+        attestations, 14,
         "new dynamic SQL requires an explicit audit"
     );
 }

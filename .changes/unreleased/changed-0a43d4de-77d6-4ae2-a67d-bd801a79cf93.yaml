@@ -1,0 +1,5 @@
+kind: changed
+body: An idle task poll ends between 50 and 60 seconds after it began, its wait cut by a random amount for each poll, as in v1.32.0.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: 0a43d4de-77d6-4ae2-a67d-bd801a79cf93

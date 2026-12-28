@@ -1,0 +1,5 @@
+kind: changed
+body: A batch reset now resets each workflow with a request ID derived from the job, workflow and run, so a repeated reset of one execution deduplicates, as in v1.32.0.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: fff065e5-9ee8-4a29-b2b9-ebd5bcdb86c2

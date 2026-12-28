@@ -56,7 +56,7 @@ runtime's multiplexer at bootstrap.
 |---|---|---|
 | `StartActivityExecutor` | Start and schedule atomically, using the staging task's deterministic request id | The same request id returns the existing run rather than reinitializing it |
 | `ActivityDispatchExecutor` | Enqueue on the bridge queue under task queue and version target | The queue dedupes on key and stamp; a served or superseded stamp does nothing |
-| `DeliverCallbackExecutor` | Two arms: a Nexus HTTP post, or an in-process apply to an internal target | The attempt is recorded through the activity's held delivery task; the target's own held-task fence makes an internal replay inert after its first commit |
+| `DeliverCallbackExecutor` | Hands the callback to the runtime's `CallbackSender` and returns. The attempt runs in the background and has two arms: a Nexus HTTP post, or an in-process apply to an internal target | The attempt is recorded through the activity's held delivery task; the target's own held-task fence makes an internal replay inert after its first commit |
 
 `StartActivityExecutor` is generic. Its payload, `StartActivityTask`, is defined
 in the substrate, so any registered library can stage one and receive the

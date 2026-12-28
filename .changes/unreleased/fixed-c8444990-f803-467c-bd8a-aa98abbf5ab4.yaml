@@ -1,0 +1,5 @@
+kind: fixed
+body: Describing a Worker Deployment Version shows the task rates and rate limits of all its task queues, also of those that another node serves.
+time: 2026-12-22T12:50:00+00:00
+custom:
+    Slice: c8444990-f803-467c-bd8a-aa98abbf5ab4

@@ -15,10 +15,10 @@ use uuid::Uuid;
 use super::{NamespaceCache, ResolvedNamespace};
 
 /// Registry refresh cadence (`system.namespaceCacheRefreshInterval`,
-/// `common/dynamicconfig/constants.go:219-223 @ v1.31.0`).
+/// `common/dynamicconfig/constants.go:234-238 @ v1.32.0`).
 pub const NAMESPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-/// Negative read-through lifetime (`common/namespace/nsregistry/registry.go:56,
-/// 734-800,832-862 @ v1.31.0`).
+/// Negative read-through lifetime (`common/namespace/nsregistry/registry.go:55,
+/// 750-816,848-878 @ v1.32.0`).
 pub const NAMESPACE_MISS_TTL: time::Duration = time::Duration::seconds(1);
 
 #[derive(Default)]
@@ -61,7 +61,7 @@ impl Snapshot {
 /// Per-node namespace cache backed by durable metadata.
 ///
 /// Call [`Self::hydrate`] before serving; failure is a startup failure
-/// (`common/namespace/nsregistry/registry.go:223-227,542-553 @ v1.31.0`).
+/// (`common/namespace/nsregistry/registry.go:236-240,558-569 @ v1.32.0`).
 /// Management methods bypass this view, while name/ID misses read persistence
 /// and cache success or a one-second miss. Local writes publish immediately.
 pub struct RepositoryBackedNamespaceCache {
@@ -168,6 +168,32 @@ impl RepositoryBackedNamespaceCache {
 
 #[async_trait]
 impl NamespaceCache for RepositoryBackedNamespaceCache {
+    async fn cached(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        // A rename publishes both indexes together. Hold the same read
+        // guard through both lookups so the returned name is the one checked.
+        let snapshot = self.snapshot.read().await;
+        Ok(snapshot
+            .by_name
+            .get(name)
+            .and_then(|id| snapshot.by_id.get(id))
+            .cloned()
+            .map(Into::into))
+    }
+
+    async fn cached_by_id(&self, namespace_id: &str) -> Result<Option<ResolvedNamespace>> {
+        let Ok(id) = Uuid::parse_str(namespace_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .snapshot
+            .read()
+            .await
+            .by_id
+            .get(&NamespaceId(id))
+            .cloned()
+            .map(Into::into))
+    }
+
     async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
         let generation = {
             let snapshot = self.snapshot.read().await;
@@ -291,8 +317,11 @@ impl NamespaceCache for RepositoryBackedNamespaceCache {
         self.create(namespace).await
     }
 
-    async fn remove_by_id(&self, namespace_id: NamespaceId) -> Result<()> {
-        self.repository.delete_namespace(namespace_id).await?;
+    async fn remove_unchanged(&self, namespace: &ResolvedNamespace) -> Result<()> {
+        let namespace_id = namespace.namespace_id;
+        self.repository
+            .delete_namespace(&namespace.to_stored()?)
+            .await?;
         let mut snapshot = self.snapshot.write().await;
         if let Some(record) = snapshot.by_id.remove(&namespace_id)
             && snapshot.by_name.get(&record.name) == Some(&namespace_id)
@@ -307,9 +336,7 @@ impl NamespaceCache for RepositoryBackedNamespaceCache {
         let Some(record) = self.repository.load_namespace(name).await? else {
             return Ok(None);
         };
-        self.repository
-            .delete_namespace(record.namespace_id)
-            .await?;
+        self.repository.delete_namespace(&record).await?;
         let mut snapshot = self.snapshot.write().await;
         snapshot.by_id.remove(&record.namespace_id);
         snapshot.by_name.remove(name);

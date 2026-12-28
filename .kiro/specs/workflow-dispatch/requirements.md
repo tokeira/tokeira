@@ -246,6 +246,10 @@ so that polling does not contend with run commits on mutable dispatch rows.
 4. WHEN a start commits but its reply is lost, THE runtime SHALL recover through the task's start-to-close timeout rather than recreating the consumed incarnation.
 5. THE queue consumer SHALL perform no durable claim, acknowledgement, retry-counter, or delivery-ownership update.
 6. THE design SHALL map ready, in-flight, expiry, cancellation, and start-outcome handling to the hand-off model's actions.
+7. WHEN a poll goes away before the start of the task it took has an answer, THE broker SHALL at once offer the task to the next poll that may take it. A poll is gone when its client goes, and also when its time runs out.
+8. WHEN the owner of a run comes to the start of a workflow task and nobody waits for its answer any more, THE owner SHALL NOT commit that start, and SHALL go on with the run's next command. THE owner SHALL NOT break off a commit that it has begun.
+9. IF the run has started the task for a poll that went away, THEN THE run SHALL refuse the next start, THE broker SHALL end the offer, the next poll SHALL wait on for other work, and the started task SHALL come back only through its own timeouts.
+10. WHEN a start fails for a passing reason while its poll is still there, THE broker SHALL keep the task until its lease ends.
 
 ### Requirement 7: Recoverable sticky dispatch
 
@@ -307,6 +311,9 @@ rebuilt from committed state without retaining a second workflow delivery lifecy
 6. THE implementation SHALL retain activity dispatch, activity backlog handling, and the per-shard activity reconciliation pass.
 7. THE upgrade note SHALL contain the line "Upgrade with every node stopped."
 
+The stopped upgrade of this requirement is the one to 0.6.0, the first release with
+`workflow_dispatch`. The step from 0.9.1 needs no stop (`online-upgrades`).
+
 ### Requirement 10: Storage and scope preservation
 
 **User Story:** As a maintainer, I want this dispatch change to compose with existing
@@ -351,6 +358,29 @@ both storage backends and the actual protocol, so that model assumptions stay vi
 7. THE task plan SHALL assign every design correctness property a required property-test task with requirement references.
 8. THE live DSQL validation plan SHALL cover chosen statement shapes, ordered index scans, aggregate repair limits, and conflicting ownership/repair transactions on an ephemeral cluster.
 9. THE spec SHALL distinguish prior reported DSQL evidence from experiments actually performed for this feature.
+
+### Requirement 13: A pile drains at the pace of its workers
+
+**User Story:** As an operator, I want the tasks that wait after a restart, or after a
+spell without workers, to reach my workers as fast as they take them, so that no timer
+decides how long the pile lasts.
+
+#### Acceptance Criteria
+
+1. WHILE a poll waits without an offer and the last pass of its range has left tasks behind, THE queue home SHALL start the next pass without waiting for the pass period.
+2. THE next pass SHALL start at the durable head, so that the most urgent waiting task is offered first. A pass that has passed over rows which no poll there can have SHALL keep its place until it ends. A row whose task is offered already is not one of those.
+3. WHILE no worker polls a range, or every poll of it has an offer and each of its queues that has offers ready has one from storage among them, THE queue home SHALL read no page of it.
+4. WHEN a pass has read its range to the end, or has failed, THE queue home SHALL wait for the pass period before the next one.
+5. THE runtime SHALL bound the runs that it loads side by side to find their tasks' queues, for each page and for the whole node, and SHALL hold no connection between two reads.
+6. WHILE any number of queues drain, THE queue home SHALL find a missed publication on another queue as early as without them, but for the time of the reads that are in progress.
+7. WHEN several queues drain, THE queue home SHALL give each a page in turn.
+8. WHEN the routing of a namespace changes while tasks are offered, THE next pass SHALL place those tasks anew without waiting for their offers to expire.
+9. WHEN 64 starts of one range have failed within a pass period, THE queue home SHALL wait for the pass period before the next pass. Failures that lie further apart SHALL NOT add up, however long the drain lasts.
+10. THE drain SHALL delay no call and no poll. Its length may grow with the number of waiting tasks; the readiness of a starting node, a takeover and an upgrade SHALL NOT depend on it.
+11. WHERE fairness is off, THE ready offers of one priority SHALL go to the workers by the time they were scheduled, and not by the time they were offered, as Temporal v1.32.0 sorts them (`taskBTreeLess`, `service/matching/matcher_data.go:137-153 @ v1.32.0`).
+12. WHILE new tasks keep every poll of a queue supplied, THE queue home SHALL go on to offer the older ones from storage, and SHALL keep room for a page of them, so that new tasks that arrive faster than they are done don't hold the pile back. This SHALL hold for each version of a task queue by itself, with one limit: a page stops at the first task whose version has none of its 256 places left, and the older tasks behind it, also those of other versions, wait until that pile shrinks. A poll whose client has gone SHALL NOT count as one that waits.
+13. WHEN a new task is more urgent than one that lies ready on its queue, THE queue home SHALL offer it at once, within the 64 MiB that the offers of a node may take. IF the queue or its home has no place left, THEN the less urgent offer that would go last SHALL give way, unless no pass would find its task again. IF no offer may give way, THEN the new task SHALL wait in storage. IF the offer is lost on its way to the queue home, THEN the next pass from the head SHALL find the task. On a busy queue that pass starts once the offers from storage are taken or have expired, which they do after 5 seconds.
+14. WITHIN the limit of a queue, THE queue home SHALL leave a new task to storage only WHILE every waiting poll of the queue has an offer, and SHALL never leave one there that no pass finds, such as a sticky task that has fallen back to its normal queue.
 
 ## Design Decisions and Related Specifications
 

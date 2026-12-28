@@ -1,0 +1,5 @@
+kind: fixed
+body: Only polls for a task type that is registered for a version keep it from deletion, and a deletion asks another node at most twice about its pollers.
+time: 2026-12-22T02:22:06+00:00
+custom:
+    Slice: 6fdde826-511a-421d-974b-7ae167c86d14

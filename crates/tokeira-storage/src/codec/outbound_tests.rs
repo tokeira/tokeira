@@ -34,13 +34,15 @@ fn legacy_child_initiation_has_its_frozen_positional_layout() {
     assert_eq!(postcard::to_allocvec(&kind).unwrap(), frozen);
     assert_eq!(kind.child_reuse_policy(), None);
     let event = HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: 7,
         happened_at: OffsetDateTime::UNIX_EPOCH,
         kind,
     };
     let bytes = encode_enveloped(
         PREVIOUS_HISTORY_BATCH_ENVELOPE_VERSION,
-        &vec![event.clone()],
+        &history_v2::Batch(std::slice::from_ref(&event)),
     )
     .unwrap();
     assert_eq!(
@@ -113,7 +115,7 @@ proptest! {
                 initiated_event_id: 4, started_event_id: 6,
             }
         };
-        let events = vec![HistoryEvent { event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
+        let events = vec![HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
         prop_assert_eq!(decode_history_events(tests::layout_state().run_key, &encode_history_events(&events).unwrap()).unwrap(), events);
     }
 
@@ -121,7 +123,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 15: Large recovery data round-trips within bounded writes.
     #[test]
     fn external_resolution_metadata_round_trips(control in "[a-z0-9]{0,1024}", completed in 1i64..1000) {
-        let event = HistoryEvent { event_id: 9, happened_at: OffsetDateTime::UNIX_EPOCH,
+        let event = HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 9, happened_at: OffsetDateTime::UNIX_EPOCH,
             kind: tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 {
                 initiated_event_id: 7, namespace_id: tests::layout_state().namespace_id,
                 namespace: None, target_workflow_id: WorkflowId("target".into()), target_run_id: None,
@@ -139,13 +141,14 @@ proptest! {
     fn new_child_policy_round_trips_behind_the_required_history_envelope(choice in 0usize..4) {
         let policy = [WorkflowIdReusePolicy::AllowDuplicate, WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
             WorkflowIdReusePolicy::RejectDuplicate, WorkflowIdReusePolicy::TerminateIfRunning][choice];
-        let kind = child_initiation!(StartChildWorkflowExecutionInitiatedV2, reuse_policy: policy,);
+        let kind = child_initiation!(StartChildWorkflowExecutionInitiatedV2, inherit_build_id: false, reuse_policy: policy, versioning_override: None,);
         prop_assert_eq!(kind.child_reuse_policy(), Some(policy));
         let legacy = postcard::to_allocvec(&child_initiation!(StartChildWorkflowExecutionInitiated,)).unwrap();
         let current = postcard::to_allocvec(&kind).unwrap();
-        prop_assert_eq!(&current[1..current.len()-1], &legacy[1..]);
+        prop_assert_eq!(current[1], 0);
+        prop_assert_eq!(&current[2..current.len()-2], &legacy[1..]);
         prop_assert_eq!(current[0], 59);
-        let events = vec![HistoryEvent { event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
+        let events = vec![HistoryEvent { event_group_markers: Vec::new(), user_metadata: None, event_id: 7, happened_at: OffsetDateTime::UNIX_EPOCH, kind }];
         let encoded = encode_history_events(&events).unwrap();
         let run = tests::layout_state().run_key;
         prop_assert_eq!(decode_history_events(run, &encoded).unwrap(), events);
@@ -162,8 +165,8 @@ proptest! {
         prop_assert_eq!(decode_workflow_state(state.run_key, &bytes).unwrap(), state.clone());
         for supported in [PREVIOUS_WORKFLOW_STATE_ENVELOPE_VERSION, PRE_OUTBOUND_WORKFLOW_STATE_ENVELOPE_VERSION] {
             let error = envelope_payload(WORKFLOW_STATE_KIND, &[supported], state.run_key, &bytes)
-                .unwrap_err().downcast::<BlobFormatError>().unwrap();
-            prop_assert_eq!(error.observed, WORKFLOW_STATE_ENVELOPE_VERSION);
+                .unwrap_err();
+            prop_assert_eq!(tests::unknown_form(&error), WORKFLOW_STATE_ENVELOPE_VERSION);
         }
     }
 
@@ -180,8 +183,8 @@ proptest! {
             tag: OUTBOUND_STATE_SECTION,
             payload: postcard::to_allocvec(&outbound).unwrap(),
         }]).unwrap());
-        prop_assert!(decode_workflow_state(state.run_key, &bytes)
-            .unwrap_err().downcast::<StateExtensionError>().is_ok());
+        let error = decode_workflow_state(state.run_key, &bytes).unwrap_err();
+        prop_assert_eq!(tests::unknown_form(&error), version);
     }
 }
 

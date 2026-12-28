@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeTaskQueue and DescribeWorkerDeploymentVersion now report how fast Nexus tasks arrive and leave, and whether a rate limit holds them back.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: ca53e739-296b-4cf4-81f1-de4a6bec7f42

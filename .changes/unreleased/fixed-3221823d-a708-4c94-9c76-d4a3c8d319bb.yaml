@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeTaskQueue now reports each poller's rate per second, which is the limit an activity worker sent or 100000, where it was always 0.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: 3221823d-a708-4c94-9c76-d4a3c8d319bb

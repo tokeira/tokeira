@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker whose credential names one build can take Nexus operations without a timeout and attempts to start compute. Its poll failed with an internal error before.
+time: 2026-12-23T19:14:39+00:00
+custom:
+    Slice: 825701b4-9bba-4ceb-9843-ce0adec430e8

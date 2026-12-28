@@ -138,14 +138,15 @@ payload fields exactly as v1.31.0, so that decoding succeeds and field values ma
 
 ### Requirement 6: Describe long-poll honours the caller deadline
 
-**User Story:** As a client issuing a long-poll describe, I want the call to return on my own gRPC
-deadline, so that deadline-sensitive behaviour matches v1.31.0 rather than a server-fixed budget.
+**User Story:** As a client issuing a long-poll describe, I want an answer before my own gRPC
+deadline, so that I poll again instead of handling an error.
 
 #### Acceptance Criteria
 
-1. WHEN `DescribeActivityExecution` is a long-poll, THE Edge SHALL return on the caller's gRPC
-   deadline (not its own fixed budget) so a caller deadline that expires first yields the
-   correct deadline behaviour (`TestDescribeActivityExecution_DeadlineExceeded`).
+1. WHEN `DescribeActivityExecution` is a long-poll and the caller's gRPC deadline comes before the end
+   of the longest wait, THE Edge SHALL answer empty one second before that deadline
+   (`TestDescribeActivityExecution_DeadlineExceeded`;
+   [the whole rule](../v132-standalone-activities/requirements.md#requirement-15-describe-and-outcome-fidelity)).
 
 ### Requirement 7: List/Count by activity id
 

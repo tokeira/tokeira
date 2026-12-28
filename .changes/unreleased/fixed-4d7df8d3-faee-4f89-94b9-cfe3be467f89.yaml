@@ -1,0 +1,5 @@
+kind: fixed
+body: The HTTP API returns a payload whose encoding has no shorthand, such as binary/protobuf, in canonical form as Temporal does, instead of failing the response.
+time: 2026-12-11T04:00:00+00:00
+custom:
+    Slice: 4d7df8d3-faee-4f89-94b9-cfe3be467f89

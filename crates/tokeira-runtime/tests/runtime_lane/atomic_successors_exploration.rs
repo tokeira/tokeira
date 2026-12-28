@@ -1,11 +1,19 @@
 //! Exploration of committed closes whose successors can be lost.
 //!
 //! These assert the fixed contract on the real kernel and in-memory store:
-//! a committed close already has its successor. Temporal v1.31.0 passes both
-//! runs to persistence (service/history/api/respondworkflowtaskcompleted/api.go:608-626)
+//! a committed close already has its successor. Temporal v1.32.0 passes both
+//! runs to persistence (service/history/api/respondworkflowtaskcompleted/api.go:643-662)
 //! and writes them in one transaction (common/persistence/sql/execution.go:401-439).
 
-use std::sync::{Arc, Mutex};
+use std::{
+    collections::VecDeque,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
@@ -22,8 +30,8 @@ use tokeira_runtime::{
 use tokeira_storage::{
     ActivityDispatchIdentity, BacklogEntry, BacklogPersistError, CommitResult, DeleteRunRequest,
     DeleteRunResult, DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch,
-    DueTimer, InMemoryStore, PairCommitResult, PlacementPage, RecoveryCursor, RecoveryPage,
-    RequestRecord, RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, TransitionAuditRecord,
+    DueTimer, InMemoryStore, PairCommitResult, RecoveryCursor, RecoveryPage, RequestRecord,
+    RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, TransitionAuditRecord,
     WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition, WriteFence,
 };
 use tokeira_types::{
@@ -35,8 +43,16 @@ use tracing::instrument::WithSubscriber;
 
 use super::{applied_state, queue, retryable_app_failure, start_request};
 
+#[path = "deleted_runs.rs"]
+mod deleted_runs;
+#[path = "lost_creates.rs"]
+mod lost_creates;
 #[path = "replacements.rs"]
 mod replacements;
+#[path = "reused_ids.rs"]
+mod reused_ids;
+#[path = "signal_ids.rs"]
+mod signal_ids;
 
 // Feature: atomic-successors, exploration 1: Continue-as-new survives a separate start failure.
 #[tokio::test(start_paused = true)]
@@ -49,6 +65,7 @@ async fn continue_as_new_has_successor_when_separate_start_fails() -> Result<()>
     let successor_key = RunKey::derive(request.namespace_id, &request.workflow_id, successor_id);
     let failed_start = repo.fail_start(successor_key);
     completion.commands = vec![WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: successor_id,
         workflow_type: request.workflow_type.clone(),
         task_queue: request.task_queue.clone(),
@@ -195,7 +212,7 @@ async fn cron_successor_is_current_before_racing_client_start() -> Result<()> {
     client_request.now = request.now;
     client_request.request.received_at = request.now;
     // UseExisting returns the running successor instead of creating a client
-    // run (service/history/api/workflow_id_dedup.go:98-99 @ v1.31.0).
+    // run (service/history/api/workflow_id_dedup.go:102-103 @ v1.32.0).
     client_request.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
     let client_key = client_request.run_key;
     let client_result = client_runtime
@@ -214,7 +231,7 @@ async fn cron_successor_is_current_before_racing_client_start() -> Result<()> {
         repo.inner.load_run(successor_key).await?,
         LoadedRun::Existing(_)
     );
-    let client_used_successor = matches!(client_result, StartWorkflowResult::UsedExisting { run_key, run_id }
+    let client_used_successor = matches!(client_result, StartWorkflowResult::UsedExisting { run_key, run_id, .. }
         if run_key == successor_key && run_id == successor_id);
     let client_started = matches!(client_result, StartWorkflowResult::Started { run_key, .. } if run_key == client_key);
     let current = repo
@@ -298,6 +315,7 @@ async fn start_and_poll(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(request.now),
             now: request.now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         },
     ))
@@ -347,6 +365,40 @@ struct ClosePause {
     resume: oneshot::Receiver<()>,
 }
 
+type Step = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+/// Another caller's writes around one create, so that the create loses.
+struct CreateRace {
+    /// Commits the winner just before the create reaches the store.
+    winner: Step,
+    /// Runs after the store refuses the create and before the caller hears.
+    then: Step,
+}
+
+impl std::fmt::Debug for CreateRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateRace").finish_non_exhaustive()
+    }
+}
+
+/// Another caller's writes just before the store answers one read.
+struct ReadRace {
+    /// The method that reads, or `None` for all of them.
+    before: Option<&'static str>,
+    /// How many such reads go by first.
+    after: usize,
+    then: Step,
+}
+
+impl std::fmt::Debug for ReadRace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReadRace")
+            .field("before", &self.before)
+            .field("after", &self.after)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Default)]
 struct ExplorationRepo {
     inner: InMemoryStore,
@@ -358,9 +410,84 @@ struct ExplorationRepo {
     pair_keys: Mutex<Vec<RunKey>>,
     started: Mutex<Option<oneshot::Sender<()>>>,
     start_conflicts: Mutex<Vec<(RunKey, RunKey)>>,
+    create_races: Mutex<VecDeque<CreateRace>>,
+    /// The reads of runs, histories and request records, and the commits, in order.
+    calls: Mutex<Vec<&'static str>>,
+    read_race: Mutex<Option<ReadRace>>,
+    /// Held while the writes of [`Self::race_any_read`] run. The runtime reads in the
+    /// background too, so such a read can start them; the call's own reads then wait
+    /// and never see them half done.
+    reads: tokio::sync::Mutex<()>,
+    /// The next commit is applied and its answer lost.
+    lose_answer: AtomicBool,
 }
 
 impl ExplorationRepo {
+    /// Run `then` just before the store answers the next read called `before`.
+    fn race_read(
+        &self,
+        before: &'static str,
+        then: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        *self.read_race.lock().expect("read-race lock poisoned") = Some(ReadRace {
+            before: Some(before),
+            after: 0,
+            then: Box::pin(then),
+        });
+    }
+
+    /// Run `then` just before the store answers the read that follows `after`
+    /// others, whatever it reads.
+    fn race_any_read(&self, after: usize, then: impl Future<Output = Result<()>> + Send + 'static) {
+        *self.read_race.lock().expect("read-race lock poisoned") = Some(ReadRace {
+            before: None,
+            after,
+            then: Box::pin(then),
+        });
+    }
+
+    async fn reading(&self, method: &'static str) -> Result<()> {
+        let alone = self.reads.lock().await;
+        self.calls
+            .lock()
+            .expect("call log lock poisoned")
+            .push(method);
+        let race = {
+            let mut race = self.read_race.lock().expect("read-race lock poisoned");
+            match race.as_mut() {
+                Some(next) if next.before.is_some_and(|before| before != method) => None,
+                Some(next) if next.after > 0 => {
+                    next.after -= 1;
+                    None
+                }
+                _ => race.take(),
+            }
+        };
+        // The writes of a race before one named read may read this store themselves.
+        if race.as_ref().is_none_or(|race| race.before.is_some()) {
+            drop(alone);
+        }
+        match race {
+            Some(race) => race.then.await,
+            None => Ok(()),
+        }
+    }
+
+    /// Queue a loss: the next create not yet spoken for loses to `winner`.
+    fn lose_next_create(
+        &self,
+        winner: impl Future<Output = Result<()>> + Send + 'static,
+        then: impl Future<Output = Result<()>> + Send + 'static,
+    ) {
+        self.create_races
+            .lock()
+            .expect("create-race lock poisoned")
+            .push_back(CreateRace {
+                winner: Box::pin(winner),
+                then: Box::pin(then),
+            });
+    }
+
     fn fail_start(&self, key: RunKey) -> oneshot::Receiver<()> {
         let (failed, observed) = oneshot::channel();
         *self
@@ -606,6 +733,7 @@ impl RunRepository for ExplorationRepo {
                 event.kind,
                 HistoryEventKind::WorkflowExecutionStarted { .. }
                     | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                    | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
             )
         });
         if is_start && *self.fail_any_start.lock().expect("test hook lock poisoned") {
@@ -629,10 +757,42 @@ impl RunRepository for ExplorationRepo {
             failed.send(()).expect("failure observer must be alive");
             bail!("injected separate successor start failure");
         }
-        let result = self
+        let race = if is_start {
+            self.create_races
+                .lock()
+                .expect("create-race lock poisoned")
+                .pop_front()
+        } else {
+            None
+        };
+        let then = match race {
+            Some(race) => {
+                race.winner.await?;
+                Some(race.then)
+            }
+            None => None,
+        };
+        let mut result = self
             .inner
             .commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
             .await?;
+        self.calls
+            .lock()
+            .expect("call log lock poisoned")
+            .push("commit");
+        if self.lose_answer.swap(false, Ordering::SeqCst) {
+            assert!(matches!(result, CommitResult::Applied { .. }));
+            bail!("injected loss of a commit's answer");
+        }
+        if let Some(then) = then {
+            let CommitResult::CurrentExecutionConflict { request_ids, .. } = &mut result else {
+                panic!("the create must lose: {result:?}")
+            };
+            // The DSQL store never fills this in
+            // (tokeira-storage/src/dsql/run_repository/commit.rs).
+            request_ids.clear();
+            then.await?;
+        }
         if is_start
             && let CommitResult::CurrentExecutionConflict {
                 existing_run_key, ..
@@ -672,47 +832,12 @@ impl RunRepository for ExplorationRepo {
         Ok(result)
     }
 
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> anyhow::Result<()> {
-        self.inner.ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> anyhow::Result<tokeira_storage::outbound_upgrade::OutboundUpgradeStatus> {
-        self.inner.outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<tokeira_types::RunKey>,
-    ) -> anyhow::Result<Option<tokeira_kernel::WorkflowState>> {
-        self.inner.read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeProgress>,
-        next: tokeira_storage::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
-    }
-
     fn recovery_is_empty(&self) -> bool {
         self.inner.recovery_is_empty()
     }
 
-    async fn prepare_placement_page(&self) -> Result<PlacementPage> {
-        self.inner.prepare_placement_page().await
-    }
-
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
+        self.reading("resolve_execution").await?;
         self.inner.resolve_execution(execution).await
     }
 
@@ -724,12 +849,31 @@ impl RunRepository for ExplorationRepo {
         self.inner.find_latest_run(namespace_id, workflow_id).await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<tokeira_storage::RunLookup>> {
+        self.inner
+            .lookup_run(namespace_id, workflow_id, run_id)
+            .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         self.inner.list_runs_for_namespace(namespace_id).await
     }
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
+        self.reading("load_run").await?;
         self.inner.load_run(run_key).await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
     }
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
@@ -742,9 +886,28 @@ impl RunRepository for ExplorationRepo {
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
+        self.reading("read_history").await?;
         self.inner
             .read_history(run_key, after_event_id, limit)
             .await
+    }
+
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.reading("history_event_sequence").await?;
+        self.inner.history_event_sequence(run_key, event_id).await
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.reading("read_history_batch").await?;
+        self.inner.read_history_batch(run_key, event_id).await
     }
 
     async fn read_history_event(
@@ -752,6 +915,7 @@ impl RunRepository for ExplorationRepo {
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
+        self.reading("read_history_event").await?;
         self.inner.read_history_event(run_key, event_id).await
     }
 
@@ -760,6 +924,7 @@ impl RunRepository for ExplorationRepo {
         execution: &ExecutionRef,
         request_id: &RequestId,
     ) -> Result<Option<RequestRecord>> {
+        self.reading("lookup_request_dedupe").await?;
         self.inner
             .lookup_request_dedupe(execution, request_id)
             .await
@@ -1021,6 +1186,12 @@ proptest! {
             let repo = Arc::new(ExplorationRepo::default());
             let runtime = runtime(repo.clone());
             let mut request = request("size-fallback");
+            request.now += Duration::microseconds(600);
+            request.request.received_at = request.now;
+            // The fixture uses the Unix epoch, so keep the scanner out of
+            // the publication race even with a system-clock runtime.
+            let limit = Duration::days(36500);
+            request.workflow_execution_timeout = Some(limit);
             request.retry_policy = Some(RetryPolicy { initial_interval: Duration::seconds(1), backoff_coefficient: 1.0, maximum_interval: None, maximum_attempts: attempts, non_retryable_error_types: Vec::new() });
             let (_, mut completion) = start_and_poll(&runtime, &request).await.unwrap();
             completion.commands = vec![WorkflowCommand::FailWorkflow { failure: retryable_app_failure("retry") }];
@@ -1038,6 +1209,10 @@ proptest! {
             assert_eq!(matches!(repo.inner.load_run(successor).await.unwrap(), LoadedRun::Existing(_)), !fail_start,
                 "size fallback recovery must proceed past external drain admission");
             assert!(!existing(&repo.inner, request.run_key).await.unwrap().status.is_open(), "fallback failure must keep the close");
+            if !fail_start {
+                let history = repo.inner.read_history(successor,0,1).await.unwrap();
+                assert_eq!(history[0].kind.recorded_execution_expiration(),Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(20) + limit + Duration::milliseconds(1)));
+            }
             if fail_start {
                 let pending = repo.read_intent_page(ShardId(0), tokeira_storage::ScanBound::Capture, None, 100).await.unwrap();
                 assert!(pending.rows.iter().any(|row| row.key.kind == tokeira_storage::IntentKind::Successor), "failed publication retains the durable successor recipe");

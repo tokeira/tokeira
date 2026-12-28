@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus HTTP requests preserve the first value of each content header in payload metadata, including bytes outside UTF-8.
+time: 2026-12-16T11:18:58+00:00
+custom:
+    Slice: 9ef4bf38-53e5-49a7-a9f1-4e32d124747b

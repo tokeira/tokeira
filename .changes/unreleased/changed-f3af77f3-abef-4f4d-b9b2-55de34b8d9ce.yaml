@@ -1,0 +1,5 @@
+kind: changed
+body: An over-long workflow ID on a start, an update-with-start or a signal-with-start is refused with its length and the limit, as in v1.32.0.
+time: 2026-12-10T12:00:00+00:00
+custom:
+    Slice: f3af77f3-abef-4f4d-b9b2-55de34b8d9ce

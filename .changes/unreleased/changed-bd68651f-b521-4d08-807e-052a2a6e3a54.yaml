@@ -1,0 +1,5 @@
+kind: changed
+body: ListSchedules returns schedules in the order of their IDs and ends a page early before it passes 4 MiB.
+time: 2026-12-22T15:03:00+00:00
+custom:
+    Slice: bd68651f-b521-4d08-807e-052a2a6e3a54

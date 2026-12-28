@@ -18,7 +18,7 @@ pub fn duration_ns(value: Option<&Duration>) -> i64 {
         // AsDuration retains seconds-product overflow even when opposite-sign
         // nanos would bring the exact sum back into range. The server pins this
         // dependency: types/known/durationpb/duration.pb.go:171-187
-        // @ google.golang.org/protobuf v1.36.10 (outside the source index).
+        // @ google.golang.org/protobuf v1.36.11 (outside the source index).
         d.seconds
             .checked_mul(1_000_000_000)
             .and_then(|seconds| seconds.checked_add(i64::from(d.nanos)))
@@ -36,7 +36,7 @@ pub fn duration(value: i64) -> Duration {
 
 /// Apply default activity settings, preserving explicitly nonzero fields.
 ///
-/// `common/retrypolicy/retry_policy.go:32-56 @ v1.31.0`.
+/// `common/retrypolicy/retry_policy.go:76-100 @ v1.32.0`.
 pub fn default_policy(mut policy: RetryPolicy) -> RetryPolicy {
     if duration_ns(policy.initial_interval.as_ref()) == 0 {
         policy.initial_interval = Some(duration(1_000_000_000));
@@ -56,7 +56,7 @@ pub fn default_policy(mut policy: RetryPolicy) -> RetryPolicy {
 ///
 /// Returns the InvalidArgument message at the first failed check. One attempt
 /// bypasses every check and cap; otherwise intervals above 100 years are capped.
-/// `common/retrypolicy/retry_policy.go:65-97 @ v1.31.0`.
+/// `common/retrypolicy/retry_policy.go:109-141 @ v1.32.0`.
 pub fn validate_policy(mut policy: RetryPolicy) -> Result<RetryPolicy, String> {
     if policy.maximum_attempts == 1 {
         return Ok(policy);
@@ -77,9 +77,9 @@ pub fn validate_policy(mut policy: RetryPolicy) -> Result<RetryPolicy, String> {
     }
     for excluded in &policy.non_retryable_error_types {
         if let Some(name) = excluded.strip_prefix("TemporalTimeout:") {
-            // The API module pinned by v1.31.0 accepts canonical and shorthand
+            // The API module pinned by v1.32.0 accepts canonical and shorthand
             // names, not numeric strings: enums/v1/workflow.go-helpers.pb.go:199-217
-            // @ go.temporal.io/api v1.62.8. This dependency is outside the source index.
+            // @ go.temporal.io/api v1.63.5. This dependency is outside the source index.
             if !matches!(
                 name,
                 "StartToClose"
@@ -101,7 +101,7 @@ pub fn validate_policy(mut policy: RetryPolicy) -> Result<RetryPolicy, String> {
 // Wire signs must be checked before conversion loses their representation. The
 // upstream validator deliberately permits oversized durations and caps them;
 // protobuf validity alone is stricter (common/primitives/timestamp/duration.go:57-88
-// @ v1.31.0).
+// @ v1.32.0).
 fn validate_interval(value: &mut Option<Duration>) -> Result<(), &'static str> {
     let Some(value) = value else {
         return Ok(());
@@ -121,7 +121,7 @@ fn validate_interval(value: &mut Option<Duration>) -> Result<(), &'static str> {
 
 /// Whether a failure permits retry, before policy, cancellation, and budget checks.
 ///
-/// `service/history/workflow/retry.go:115-151 @ v1.31.0`.
+/// `common/retrypolicy/retry_policy.go:27-64 @ v1.32.0`.
 pub fn retryable(failure: Option<&Failure>, excluded: &[String]) -> bool {
     match failure.and_then(|f| f.failure_info.as_ref()) {
         Some(FailureInfo::CanceledFailureInfo(_) | FailureInfo::TerminatedFailureInfo(_)) => false,
@@ -144,10 +144,10 @@ pub fn retryable(failure: Option<&Failure>, excluded: &[String]) -> bool {
 /// Exponential interval for the supplied attempt, with nanosecond precision.
 ///
 /// The whole power follows Go's `math.Pow` multiplication order to preserve its
-/// rounding (`common/backoff/retry.go:184 @ v1.31.0`;
-/// `src/math/pow.go:131-165 @ go1.26.2`).
+/// rounding (`common/backoff/retry.go:179 @ v1.32.0`;
+/// `src/math/pow.go:131-165 @ go1.26.8`).
 ///
-/// `common/backoff/retry.go:180-185 @ v1.31.0`. Positive overflow follows
+/// `common/backoff/retry.go:176-183 @ v1.32.0`. Positive overflow follows
 /// the saturating conversion on arm64; Go's out-of-range float conversion is
 /// architecture dependent, so that part of the domain is not portable evidence.
 pub fn exponential_interval(initial: i64, coefficient: f64, attempt: i32) -> i64 {
@@ -185,7 +185,7 @@ pub enum RetryPrecedence {
 
 /// Ordered retry guards, including cancellation before failure classification.
 ///
-/// `service/history/workflow/mutable_state_impl.go:6243-6297 @ v1.31.0`.
+/// `service/history/workflow/mutable_state_impl.go:6770-6821 @ v1.32.0`.
 /// The paused input includes any workflow-rule match; infrastructure failures and
 /// workflow mutability checks are outside this decision's domain.
 pub fn retry_precedence(
@@ -227,7 +227,7 @@ pub enum RetryDecision {
 
 /// Budget, cap, and strict expiration decision for an already calculated interval.
 ///
-/// `service/history/workflow/retry.go:81-112 @ v1.31.0`.
+/// `service/history/workflow/retry.go:80-111 @ v1.32.0`.
 /// A missing expiration includes the upstream zero-time sentinel.
 pub fn next_backoff(
     now: i128,
@@ -272,8 +272,8 @@ pub struct RetryInput {
 
 /// Full activity retry decision, retaining worker-requested delay precedence.
 ///
-/// `service/history/workflow/mutable_state_impl.go:6243-6325 @ v1.31.0` and
-/// `service/history/workflow/retry.go:56-112 @ v1.31.0`.
+/// `service/history/workflow/mutable_state_impl.go:6770-6849 @ v1.32.0` and
+/// `service/history/workflow/retry.go:55-111 @ v1.32.0`.
 pub fn retry(input: &RetryInput, failure: Option<&Failure>, now: i128) -> RetryDecision {
     match retry_precedence(
         input.policy.as_ref(),
@@ -317,7 +317,7 @@ pub fn retry(input: &RetryInput, failure: Option<&Failure>, now: i128) -> RetryD
 
 /// Options-update rescheduling uses the current attempt and last worker completion.
 ///
-/// `service/history/workflow/activity.go:231-251 @ v1.31.0`. An absent completion
+/// `service/history/workflow/activity.go:222-242 @ v1.32.0`. An absent completion
 /// timestamp has protobuf's Unix-epoch value, not the previous scheduled time.
 pub fn next_scheduled_time(
     policy: &RetryPolicy,
@@ -357,8 +357,8 @@ pub enum CompletionOrigin {
 
 /// Completion-time provenance survives retries and options changes.
 ///
-/// `service/history/api/respondactivitytaskfailed/api.go:97-105 @ v1.31.0`;
-/// `service/history/timer_queue_active_task_executor.go:292-361 @ v1.31.0`.
+/// `service/history/api/respondactivitytaskfailed/api.go:97-105 @ v1.32.0`;
+/// `service/history/timer_queue_active_task_executor.go:297-366 @ v1.32.0`.
 pub fn completion_time(
     previous: Option<i128>,
     now: i128,
@@ -397,7 +397,7 @@ pub struct ActivityTiming {
 
 /// Ordered deadlines for one activity, with timeout enum order breaking ties.
 ///
-/// `service/history/workflow/timer_sequence.go:174-210,229-359,393-425 @ v1.31.0`.
+/// `service/history/workflow/timer_sequence.go:185-221,292-446,480-512 @ v1.32.0`.
 pub fn deadlines(activity: &ActivityTiming) -> Vec<(i128, TimeoutType)> {
     if !activity.scheduled || activity.paused {
         return Vec::new();
@@ -440,7 +440,7 @@ pub fn deadlines(activity: &ActivityTiming) -> Vec<(i128, TimeoutType)> {
 
 /// Whether a scheduled timer is due at the executor's millisecond precision.
 ///
-/// `service/history/queues/queue_scheduled.go:280-300 @ v1.31.0`.
+/// `service/history/queues/queue_scheduled.go:280-300 @ v1.32.0`.
 pub fn timer_due(deadline: i128, now: i128, task_fire_time: i128) -> bool {
     deadline.div_euclid(1_000_000) <= now.max(task_fire_time).div_euclid(1_000_000)
 }
@@ -458,7 +458,7 @@ pub enum TimeoutDecision {
 
 /// Interpret a timeout through the same retry precedence as a worker failure.
 ///
-/// `service/history/timer_queue_active_task_executor.go:292-361 @ v1.31.0`.
+/// `service/history/timer_queue_active_task_executor.go:297-366 @ v1.32.0`.
 pub fn timeout_disposition(
     task_attempt: i32,
     current_attempt: i32,
@@ -496,8 +496,8 @@ pub enum TimeoutFailureOutcome {
 /// truncation; this function does not decide retries or truncate failures.
 /// Retention discards heartbeat details and causes; terminal events preserve both.
 /// `common/failure/failure.go:11,36-46`,
-/// `service/history/timer_queue_active_task_executor.go:300-316,334-355` and
-/// `service/history/workflow/mutable_state_impl.go:4327 @ v1.31.0`.
+/// `service/history/timer_queue_active_task_executor.go:305-321,339-360` and
+/// `service/history/workflow/mutable_state_impl.go:4596 @ v1.32.0`.
 pub fn timeout_failure(
     fired: TimeoutType,
     outcome: TimeoutFailureOutcome,
@@ -505,8 +505,8 @@ pub fn timeout_failure(
     last_failure: Option<&Failure>,
 ) -> Failure {
     // These are the public message spellings, not the protobuf enum names:
-    // enums/v1/workflow.pb.go:726-740 @ go.temporal.io/api v1.62.8, pinned by
-    // v1.31.0's go.mod. The dependency citation is outside the source index.
+    // enums/v1/workflow.pb.go:726-740 @ go.temporal.io/api v1.63.5, pinned by
+    // v1.32.0's go.mod. The dependency citation is outside the source index.
     let name = match fired {
         TimeoutType::Unspecified => "Unspecified",
         TimeoutType::StartToClose => "StartToClose",
@@ -560,8 +560,8 @@ pub enum CancelDecision {
 
 /// Cancel command ordering, including a scheduled retry between attempts.
 ///
-/// `service/history/workflow/mutable_state_impl.go:4364-4396 @ v1.31.0`;
-/// `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:638-667 @ v1.31.0`.
+/// `service/history/workflow/mutable_state_impl.go:4633-4665 @ v1.32.0`;
+/// `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:690-715 @ v1.32.0`.
 pub fn request_cancel(
     pending: bool,
     started: bool,
@@ -587,14 +587,14 @@ pub fn request_cancel(
 
 /// Heartbeat cancellation flag for a valid held activity token.
 ///
-/// `service/history/api/recordactivitytaskheartbeat/api.go:73-105 @ v1.31.0`.
+/// `service/history/api/recordactivitytaskheartbeat/api.go:73-105 @ v1.32.0`.
 pub fn heartbeat_cancel_requested(cancel_requested: bool) -> bool {
     cancel_requested
 }
 
 /// Whether a valid held activity token may acknowledge cancellation.
 ///
-/// `service/history/api/respondactivitytaskcanceled/api.go:81-107 @ v1.31.0`.
+/// `service/history/api/respondactivitytaskcanceled/api.go:81-107 @ v1.32.0`.
 /// False means ActivityTaskNotCancelRequested; true emits cancellation and wakes the workflow.
 pub fn accept_cancellation(cancel_requested: bool) -> bool {
     cancel_requested

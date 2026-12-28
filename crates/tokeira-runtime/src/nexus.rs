@@ -1,8 +1,8 @@
 //! Nexus operation types, endpoint registry, and timeout scanning.
 //!
-//! Contains the HTTP client trait for Nexus operations, endpoint configuration
-//! and registry, timeout tracking state, and the background scanner that
-//! detects timed-out Nexus operations.
+//! Contains the HTTP client trait for Nexus operations, the targets of calls,
+//! a node's view of the stored endpoints (`endpoints`), timeout tracking state,
+//! and the background scanner that detects timed-out Nexus operations.
 
 #[cfg(any(test, feature = "test-support"))]
 use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
@@ -11,6 +11,7 @@ use tokeira_kernel::deadline_after;
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    fmt::{self, Write as _},
     sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
@@ -25,22 +26,46 @@ use tokeira_kernel::{
     Command, Link, LoadedRun, NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType,
     PendingNexusOperation, WorkerDeploymentVersionRef,
 };
-use tokeira_storage::RunRepository;
+use tokeira_proto::{conversions::common::failure_to_payload, failure as failure_proto};
+use tokeira_storage::{DeploymentTaskQueueType, RunRepository, StoredRoutingConfig};
+pub use tokeira_storage::{
+    NexusEndpointPage, NexusEndpointRecord, NexusEndpointSpec, NexusEndpointSpecTarget,
+    NexusEndpointStore, NexusEndpointStoreError,
+};
 use tokeira_types::{
-    BuildId, DeploymentId, NamespaceId, Payload, Payloads, RunKey, ShardId, TaskQueueName,
-    WorkerComputeTaskType, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin,
+    BuildId, DeploymentId, ExternalPayloadDetail, NamespaceId, Payload, Payloads, RunKey, ShardId,
+    TaskQueueName, WorkerComputeTaskType, WorkerIdentity, WorkerTaskClass, WorkerTaskOrigin,
+    execution_home_bundle,
 };
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
     DispatchEligibility, DispatchRateLimits, EffectivePriority, InMemoryTaskQueueConfigStore,
-    TaskQueueConfigKey, TaskQueueConfigKind, TaskQueueConfigStore, lane::LaneHandle,
-    metrics as runtime_metrics, scanner::pick_lane_for_run_key, shard::ShardOwner,
+    ROUTING_CACHE_TTL, RoutingSnapshot, TaskQueueConfigKey, TaskQueueConfigKind,
+    TaskQueueConfigStore, UnmovedShards,
+    denied_workers::DeniedWorkers,
+    lane::LaneHandle,
+    metrics as runtime_metrics,
+    outbound::delivery::UpgradeWait,
+    runtime::queue_stats::{PolledVersion, Versions},
+    scanner::pick_lane_for_run_key,
+    shard::ShardOwner,
 };
 
+mod dispatch;
+pub(crate) use dispatch::{Fleet, NexusDeliveryState, SEND_AGAIN};
+pub use dispatch::{
+    NexusCallEnd, NexusHomeRefusal, NexusQueueHold, NexusTaskHome, NexusTaskPeers, NexusWindowEnd,
+    NexusWorkerAnswer, RelayedNexusLease, RelayedNexusTask,
+};
+mod endpoints;
+pub use endpoints::{NexusEndpointLookupError, NexusEndpointRegistry};
+mod places;
+pub(crate) use places::{NoPlace, WorkerCallPlace, WorkerCallPlaces};
+
 /// Currently-supported completion-callback token envelope version. Mirrors
-/// `TokenVersion = 1` (`common/nexus/callback_token.go:15 @ v1.31.0`); `decode`
+/// `TokenVersion = 1` (`common/nexus/callback_token.go:17 @ v1.32.0`); `decode`
 /// rejects any other value (the version check is the token's only validation —
 /// it is opaque + version-checked, not signed).
 pub const COMPLETION_TOKEN_VERSION: u8 = 1;
@@ -48,39 +73,46 @@ pub const COMPLETION_TOKEN_VERSION: u8 = 1;
 /// HTTP header carrying the completion-callback token on the outbound
 /// `StartOperation` request and on the inbound completion `POST`. Verbatim from
 /// `CallbackTokenHeader = "Temporal-Callback-Token"`
-/// (`common/nexus/callback_token.go:17 @ v1.31.0`).
+/// (`common/nexus/callback_token.go:19 @ v1.32.0`).
 pub const TEMPORAL_CALLBACK_TOKEN_HEADER: &str = "Temporal-Callback-Token";
+
+/// A returned token must fit the same byte bound as an asynchronous
+/// completion (components/nexusoperations/config.go:61-67 @ v1.32.0).
+pub const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
 
 /// HTTP header carrying the handler-issued operation token on a completion callback.
 /// The receiver uses it to record a missing started event when completion beats the
 /// async-start response (`nexus.HeaderOperationToken`,
-/// `common/nexus/nexusrpc/completion.go @ v1.31.0`).
+/// `common/nexus/nexusrpc/completion.go @ v1.32.0`).
 pub const NEXUS_OPERATION_TOKEN_HEADER: &str = "Nexus-Operation-Token";
 
 /// HTTP header carrying the terminal operation state (`succeeded`/`failed`/`canceled`)
 /// on a completion `POST`. Verbatim from `headerOperationState = "nexus-operation-state"`
-/// (`common/nexus/nexusrpc/api.go:23 @ v1.31.0`). The firing client sets it; the inbound
+/// (`common/nexus/nexusrpc/api.go:23 @ v1.32.0`). The firing client sets it; the inbound
 /// `/nexus/callback` server reads it to select the resolution shape.
 pub const NEXUS_OPERATION_STATE_HEADER: &str = "nexus-operation-state";
 
-/// In-cluster callback URL sentinel attached to a Worker-target `StartOperation`.
-/// Verbatim from `SystemCallbackURL = "temporal://system"`
-/// (`common/nexus/constants.go @ v1.31.0`). The runtime resolves it to the
-/// configured local HTTP listener (`NexusCompletionConfig.system_callback_url`)
-/// when firing — the loopback v1.31.0 performs via `routeSystemCallbackRequest`.
+/// Worker handlers receive this exact URL so a backing workflow can register
+/// the callback without knowing the listener address (common/nexus/constants.go:5
+/// and components/nexusoperations/executors.go:124-141 @ v1.32.0).
 pub const SYSTEM_CALLBACK_URL: &str = "temporal://system";
 
-/// Path of the inbound completion endpoint, appended to the resolved loopback base URL
-/// (`NexusCompletionConfig.system_callback_url`) when firing a `temporal://system`
-/// callback, and served by the `tokeirad` listener. A tokeira-local convention: v1.31.0
-/// routes the system callback to its frontend's per-namespace Nexus completion route
-/// (`routeSystemCallbackRequest @ v1.31.0`); the single-cluster loopback uses one fixed
-/// path. External callback URLs already encode their own path and are POSTed verbatim.
+/// Local completion path for [`SYSTEM_CALLBACK_URL`]. A single listener
+/// resolves the originator from the token, so the path needs no namespace
+/// (chasm/lib/callback/request.go:98-102 @ v1.32.0).
 pub const NEXUS_CALLBACK_PATH: &str = "/nexus/callback";
 
-/// Default Nexus-operation invocation retry policy (config-as-constant), mirroring
-/// v1.31.0's component default `RetryPolicy`
-/// (`components/nexusoperations/config.go:134-210 @ v1.31.0`):
+/// A single invocation can spend at most the destination request timeout,
+/// even on an operation with no deadline (components/nexusoperations/config.go:15-19
+/// and chasm/lib/nexusoperation/config.go:68-72 @ v1.32.0).
+pub const NEXUS_REQUEST_TIMEOUT: Duration = Duration::seconds(10);
+/// The namespace minimum applies before selecting HTTP or history
+/// (components/nexusoperations/config.go:21-26 and
+/// chasm/lib/nexusoperation/task_handler_base.go:116-122 @ v1.32.0).
+pub(crate) const NEXUS_MIN_REQUEST_TIMEOUT: Duration = Duration::milliseconds(1500);
+
+/// Default Nexus invocation retry policy
+/// (`components/nexusoperations/config.go:122-132,189-196 @ v1.32.0`).
 /// `NewExponentialRetryPolicy(initialInterval=1s).WithMaximumInterval(1h)
 /// .WithExpirationInterval(NoInterval)`. The standard exponential coefficient is 2.0.
 /// Retries are bounded only by schedule-to-close (the timeout scanner owns that cap),
@@ -91,44 +123,59 @@ pub const NEXUS_RETRY_MAXIMUM_INTERVAL: Duration = Duration::hours(1);
 /// Exponential backoff coefficient for Nexus operation retries.
 pub const NEXUS_RETRY_BACKOFF_COEFFICIENT: f64 = 2.0;
 
-/// Next-attempt time for a retryable Nexus `StartOperation` failure, or `None` when the
-/// retry would fall at/after schedule-to-close — in which case the operation must resolve
-/// terminally rather than back off (Invariant 3: the schedule-to-close timeout scanner is
-/// the terminal authority). The kernel performs no backoff math; this is the runtime's
-/// computation, fed into `NexusResolution::AttemptFailed`.
-///
-/// `failed_attempts` is the count of attempts that have already failed *before* this one
-/// (0 for the first failure), matching v1.31.0's `recordAttempt`-then-`ComputeNextDelay`
-/// order (`statemachine.go:91-94,280-285`): the next delay for the first retry is the
-/// initial interval (`coefficient^0`).
-pub fn nexus_operation_next_attempt_at(
+/// Schedule the next attempt from the failure time. The operation timer
+/// remains authoritative even when it will fire before the retry. The first
+/// failure has zero prior attempts (components/nexusoperations/statemachine.go:276-288,626-638
+/// and components/nexusoperations/config.go:189-196 @ v1.32.0).
+pub fn nexus_backoff_at(
+    identities: &dyn tokeira_types::IdentitySource,
     failed_attempts: u32,
-    scheduled_at: OffsetDateTime,
-    schedule_to_close_timeout: Option<Duration>,
     now: OffsetDateTime,
-) -> Option<OffsetDateTime> {
+) -> OffsetDateTime {
     let factor =
         NEXUS_RETRY_BACKOFF_COEFFICIENT.powi(i32::try_from(failed_attempts).unwrap_or(i32::MAX));
-    let delay_secs = (NEXUS_RETRY_INITIAL_INTERVAL.as_seconds_f64() * factor)
+    let interval = (NEXUS_RETRY_INITIAL_INTERVAL.as_seconds_f64() * factor)
         .min(NEXUS_RETRY_MAXIMUM_INTERVAL.as_seconds_f64());
-    let next = deadline_after(now, Duration::saturating_seconds_f64(delay_secs));
-    // Only cap when schedule-to-close is set and positive (zero/absent = unbounded,
-    // matching the request-timeout treatment); a retry at/after the deadline is terminal.
-    if let Some(stc) = schedule_to_close_timeout
-        && stc.is_positive()
-        && next >= deadline_after(scheduled_at, stc)
-    {
-        return None;
-    }
-    Some(next)
+    // The configured bounds are whole seconds. Sample a whole nanosecond
+    // in [80%, 100%) after capping (common/backoff/retrypolicy.go:153-184 @ v1.32.0).
+    let window = interval as u64 * 200_000_000;
+    deadline_after(
+        now,
+        Duration::nanoseconds((4 * window + jitter(identities, window)) as i64),
+    )
 }
 
-/// The HTTP URL an async Nexus completion is `POST`ed to: the configured listener base
-/// (`NexusCompletionConfig.system_callback_url`) joined with [`NEXUS_CALLBACK_PATH`]. Used
-/// both when minting the callback URL handed to a Worker handler (which POSTs its eventual
-/// async outcome here) and when the firing client resolves a `temporal://system` callback
-/// to a concrete address. A trailing slash on the base is trimmed so the join never
-/// doubles `/`.
+fn jitter(identities: &dyn tokeira_types::IdentitySource, window: u64) -> u64 {
+    // A v4 UUID has 62 random low bits. Drop the incomplete final window
+    // so all offsets are equally likely, including at the one-hour cap.
+    const RANGE: u64 = 1 << 62;
+    loop {
+        let value = identities.next_uuid().as_u64_pair().1 & (RANGE - 1);
+        if value < RANGE - RANGE % window {
+            return value % window;
+        }
+    }
+}
+
+// The queue starts at one and increments before Nack. The scheduler
+// accepts immediate submissions through attempt ten. Later attempts use
+// the incremented count, including those early submissions, in the exponent
+// (service/history/queues/executable.go:94-98,244,574,723-739,795-840,
+// common/util.go:69-71,250-256 and common/backoff/retrypolicy.go:153-184 @ v1.32.0).
+pub(crate) fn conversion_retry_delay(
+    identities: &dyn tokeira_types::IdentitySource,
+    failures: u32,
+) -> std::time::Duration {
+    if failures < 10 {
+        return std::time::Duration::ZERO;
+    }
+    let interval = (1e9 * 1.1_f64.powf(f64::from(failures))).min(180e9);
+    let draw = jitter(identities, (interval * 0.2) as u64);
+    std::time::Duration::from_nanos((interval * 0.8) as u64 + draw)
+}
+
+/// Resolve [`SYSTEM_CALLBACK_URL`] at delivery time. The listener base may
+/// include a trailing slash and is never exposed to a worker handler.
 pub fn system_callback_post_url(base: &str) -> String {
     format!("{}{}", base.trim_end_matches('/'), NEXUS_CALLBACK_PATH)
 }
@@ -140,8 +187,18 @@ pub enum NexusStartResult {
         /// Links the handler returned on the sync-success response.
         links: Vec<Link>,
     },
+    /// An unsuccessful operation retains the original failure because a
+    /// compatibility wrapper can designate its cause as the actual failure
+    /// (components/nexusoperations/completion.go:55-82 @ v1.32.0).
     SyncFailed {
-        message: String,
+        /// The typed operation failure or its unwrapped legacy cause.
+        failure: NexusHttpFailureBody,
+    },
+    /// A cancellation reported synchronously is a terminal operation
+    /// outcome (components/nexusoperations/completion.go:90-105 @ v1.32.0).
+    SyncCanceled {
+        /// The original failure supplies the cancellation message, stack and cause.
+        failure: NexusHttpFailureBody,
     },
     AsyncAccepted {
         /// Handler-issued token identifying the running operation.
@@ -149,12 +206,9 @@ pub enum NexusStartResult {
         /// Links the handler returned on the async-start response.
         links: Vec<Link>,
     },
-    /// A Nexus *handler* error response (a non-2xx HTTP status the handler returned, e.g.
-    /// `400 BAD_REQUEST`), as opposed to [`SyncFailed`](NexusStartResult::SyncFailed) (an
-    /// unsuccessful *operation*, HTTP 424). Both resolve the caller's operation as failed;
-    /// the distinction drives the `nexus_outbound_requests` outcome tag
-    /// (`handler-error:<TYPE>` vs `operation-unsuccessful:<state>`,
-    /// `startCallOutcomeTag @ v1.31.0`).
+    /// A handler can reject a request without resolving the operation.
+    /// Retryable errors retain the direct handler failure in attempt state
+    /// (components/nexusoperations/executors.go:543-576 @ v1.32.0).
     HandlerError {
         /// The Nexus `HandlerErrorType` (e.g. `BAD_REQUEST`, `INTERNAL`), mapped from the
         /// HTTP status.
@@ -163,8 +217,7 @@ pub enum NexusStartResult {
         /// rehydrate the caller's `NexusOperationError -> HandlerError -> ApplicationError`
         /// chain; `None` when the body was absent or not a JSON Nexus failure.
         failure: Option<NexusHttpFailureBody>,
-        /// Status/header-derived retry classification. Existing workflow callers
-        /// remain single-attempt; worker-compute outbox delivery consumes this bit.
+        /// Explicit retry behavior takes precedence over the handler type.
         retryable: bool,
     },
 }
@@ -188,7 +241,7 @@ pub enum NexusCancelResult {
         /// Status/header-derived retry decision.
         retryable: bool,
     },
-    /// An HTTP status outside the Nexus handler-error mapping. v1.31.0 treats
+    /// An HTTP status outside the Nexus handler-error mapping. v1.32.0 treats
     /// this as a retryable unexpected-response call error.
     UnexpectedResponse {
         /// Diagnostic error text retained in attempt state.
@@ -196,21 +249,43 @@ pub enum NexusCancelResult {
     },
 }
 
-/// A Nexus failure decoded from an External handler's HTTP error response body (the JSON
-/// `nexus.Failure` shape: message + metadata + raw JSON details). Carries enough to rebuild
-/// the caller's `NexusOperationError -> HandlerError -> ApplicationError` chain faithfully,
-/// mirroring `NexusFailureToTemporalFailure` (`common/nexus/failure.go @ v1.31.0`): the
-/// non-typed body becomes an `ApplicationFailureInfo{type:"NexusFailure"}` whose details
-/// payload is the JSON `{metadata, details}` (message cleared), so the SDK's
-/// `appErr.Details(&nexus.Failure)` recovers the original metadata and details.
+/// A handler can send a typed failure or an older, untyped cause. Preserve
+/// the nested message and retry override through classification so a retry
+/// and a terminal resolution report the same cause
+/// (common/nexus/nexusrpc/client.go:98-134 @ v1.32.0).
 #[derive(Clone, Debug, PartialEq, Default, Deserialize)]
 pub struct NexusHttpFailureBody {
+    /// Empty for a synthesized status wrapper, whose cause owns the message.
     #[serde(default)]
     pub message: String,
-    #[serde(default)]
-    pub metadata: std::collections::BTreeMap<String, String>,
-    #[serde(default)]
-    pub details: serde_json::Value,
+    /// Preserved separately from the handler message on typed failures.
+    #[serde(default, rename = "stackTrace")]
+    pub stack_trace: String,
+    /// Even an empty map selects the generic failure conversion
+    /// (common/nexus/failure.go:198,261-278 @ v1.32.0).
+    pub metadata: Option<std::collections::BTreeMap<String, String>>,
+    /// The SDK's json.RawMessage distinguishes explicit null from omission
+    /// (nexus/api.go:22-23 in Nexus SDK Go v0.6.0).
+    #[serde(default, deserialize_with = "present_details")]
+    pub details: Option<serde_json::Value>,
+    /// Keep an opaque HTTP value's spelling when a typed interpretation
+    /// would reorder its keys or change a number.
+    #[serde(skip)]
+    pub(crate) raw_details: Option<String>,
+    /// A typed handler may wrap another Nexus failure.
+    pub cause: Option<Box<NexusHttpFailureBody>>,
+}
+
+fn present_details<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error> {
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+impl NexusHttpFailureBody {
+    pub(crate) fn metadata_value(&self, key: &str) -> Option<&str> {
+        self.metadata.as_ref()?.get(key).map(String::as_str)
+    }
 }
 
 /// Resolves a namespace id to its human-readable name for the runtime publisher.
@@ -231,6 +306,52 @@ pub trait NexusNamespaceResolver: Send + Sync {
     async fn name_for_id(&self, namespace_id: NamespaceId) -> Result<Option<String>>;
 }
 
+/// External handlers need both the address and the opaque token. The
+/// scheduled-event link identifies the caller independently of that token.
+#[derive(Debug)]
+pub struct NexusStartCallback {
+    /// Fully expanded URL on the caller's frontend.
+    pub url: String,
+    /// Forwarded verbatim when the handler completes asynchronously.
+    pub token: String,
+    /// Link back to the scheduled event on the originating run.
+    pub link: Link,
+}
+
+/// The cancellation failure and timeout counter both use TimeoutType.String()
+/// (components/nexusoperations/executors.go:45-47,502-510 @ v1.32.0 and
+/// enums/v1/workflow.pb.go:726-735 in API v1.63.5).
+pub(crate) fn nexus_timeout_name(kind: NexusTimeoutType) -> &'static str {
+    match kind {
+        NexusTimeoutType::ScheduleToClose => "ScheduleToClose",
+        NexusTimeoutType::ScheduleToStart => "ScheduleToStart",
+        NexusTimeoutType::StartToClose => "StartToClose",
+    }
+}
+
+/// Each attempt gets a fresh copy of the scheduled headers so computed
+/// deadlines never become caller overrides on retry or cancellation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NexusRequestOptions {
+    /// Remaining request budget, already checked against the minimum.
+    pub request: std::time::Duration,
+    /// Lowercase keys, including any Operation-Timeout for this attempt.
+    pub headers: BTreeMap<String, String>,
+}
+
+/// Transport errors are retryable. Keep them distinct from terminal
+/// operation errors such as an oversized response body
+/// (components/nexusoperations/executors.go:545-576 @ v1.32.0).
+#[derive(Debug, thiserror::Error)]
+pub enum NexusTransportError {
+    /// The HTTP request expired before the response was complete.
+    #[error("{0}")]
+    Deadline(String),
+    /// A request could not be sent or its response could not be read.
+    #[error("{0}")]
+    Request(String),
+}
+
 #[async_trait]
 pub trait NexusHttpClient: Send + Sync {
     /// Start a Nexus operation on an External endpoint over HTTP.
@@ -249,18 +370,32 @@ pub trait NexusHttpClient: Send + Sync {
         trace_headers: &[KeyValue],
     ) -> Result<NexusStartResult>;
 
+    /// Send a workflow start with its callback. Clients without callback
+    /// transport must fail explicitly to avoid stranding an asynchronous start.
+    async fn start_with_callback(
+        &self,
+        _address: &str,
+        _pending: &PendingNexusOperation,
+        _callback: &NexusStartCallback,
+        _timeouts: NexusRequestOptions,
+        _trace_headers: &[KeyValue],
+    ) -> Result<NexusStartResult> {
+        bail!("Nexus client does not support asynchronous external operations")
+    }
+
     /// Cancel a started Nexus operation on an External endpoint.
     ///
     /// The cancel URL is `{address}/{service}/{operation}/cancel`, so the
     /// operation **name** (not tokeira's operation id) is required — the caller
     /// resolves it from the pending operation. `operation_token` is sent as the
-    /// `Nexus-Operation-Token` header (`handle.go @ v1.31.0`).
+    /// `Nexus-Operation-Token` header (`common/nexus/nexusrpc/handle.go:25-34 @ v1.32.0`).
     async fn cancel_operation(
         &self,
         address: &str,
         service: &str,
         operation: &str,
         operation_token: &str,
+        timeouts: NexusRequestOptions,
         trace_headers: &[KeyValue],
     ) -> Result<NexusCancelResult>;
 }
@@ -278,398 +413,57 @@ pub enum EndpointTarget {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct NexusEndpointConfig {
+    /// The store's ID of the endpoint. It stays when an operator renames it.
+    pub id: String,
+    /// Its name now, which a worker hears with each call.
+    pub name: String,
     pub target: EndpointTarget,
 }
 
-/// The mutable, client-supplied fields of a Nexus endpoint (mirrors v1.31.0's
-/// `persistencespb.NexusEndpointSpec`, `apiSpecToPersistenceSpec @ v1.31.0`). The
-/// `description` is the opaque encoded `temporal.api.common.v1.Payload` bytes —
-/// stored verbatim and echoed back on read, never interpreted here.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NexusEndpointSpec {
-    pub name: String,
-    pub description: Vec<u8>,
-    pub target: NexusEndpointSpecTarget,
-}
-
-/// The stored endpoint target. Unlike the dispatch-only [`EndpointTarget`], the
-/// Worker variant carries **both** the namespace `name` and the resolved `id`: the
-/// name is echoed verbatim on read (`endpointPersistedEntryToExternalAPI` returns the
-/// namespace *name*, `@ v1.31.0`) while the id is what runtime dispatch routes on.
-/// Tokeira namespace ids are a non-invertible function of the name, so the name must
-/// be persisted rather than recovered from the id.
-#[derive(Clone, Debug, PartialEq)]
-pub enum NexusEndpointSpecTarget {
-    External {
-        url: String,
-    },
-    Worker {
-        namespace_name: String,
-        namespace_id: String,
-        task_queue: String,
-    },
-}
-
-/// A persisted Nexus endpoint entry: the server-authored id/version/timestamps plus
-/// the client `spec` (mirrors `persistencespb.NexusEndpointEntry` collapsed with its
-/// `NexusEndpoint`, `service/matching/nexus_endpoint_client.go @ v1.31.0`).
-///
-/// `version` is the per-endpoint optimistic-concurrency token: `1` after create, and
-/// `previous + 1` after each update (`CreateOrUpdateNexusEndpoint` returns
-/// `Entry.Version + 1`, `common/persistence/nexus_endpoint_manager.go:130 @ v1.31.0`).
-/// `last_modified_time_unix_nanos` is `0` until the endpoint has actually been
-/// modified — the external API only sets `last_modified_time` when `version > 1`
-/// (`endpointPersistedEntryToExternalAPI @ v1.31.0`).
-#[derive(Clone, Debug, PartialEq)]
-pub struct NexusEndpointRecord {
-    pub id: String,
-    pub version: i64,
-    pub spec: NexusEndpointSpec,
-    pub created_time_unix_nanos: i64,
-    pub last_modified_time_unix_nanos: i64,
-}
-
-/// Storage-layer errors from the [`NexusEndpointStore`]. These are the
-/// table-owner outcomes v1.31.0's matching side produces; the edge maps each to the
-/// gRPC status + verbatim message for the specific operation (the create/update/
-/// delete "not found" messages differ, so the message is formatted at the edge, not
-/// here — keeping the store neutral).
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-pub enum NexusEndpointStoreError {
-    /// A create collided with an existing endpoint name (→ `ALREADY_EXISTS`,
-    /// `service/matching/nexus_endpoint_client.go:100 @ v1.31.0`).
-    #[error("nexus endpoint name already registered: {0}")]
-    DuplicateName(String),
-    /// An update/delete/get targeted an id with no entry (→ `NOT_FOUND`,
-    /// `:152`/`:218`/Get path @ v1.31.0).
-    #[error("nexus endpoint not found: {0}")]
-    NotFound(String),
-    /// An update supplied a version `!=` the stored version (→ `FAILED_PRECONDITION`,
-    /// **never `ABORTED`**, `:155-156 @ v1.31.0`).
-    #[error("nexus endpoint version mismatch. received: {received} expected {expected}")]
-    VersionMismatch { received: i64, expected: i64 },
-    /// A list `next_page_token` referenced an id no longer present (→
-    /// `FAILED_PRECONDITION`, `ListNexusEndpoints @ v1.31.0`).
-    #[error("could not find endpoint indicated by nexus list endpoints next page token")]
-    PageTokenNotFound,
-}
-
-/// One page of a `ListNexusEndpoints` scan: the entries (id-ordered) and the next
-/// page token (the id to resume after), `None` when the page is the last.
-#[derive(Clone, Debug, PartialEq)]
-pub struct NexusEndpointPage {
-    pub entries: Vec<NexusEndpointRecord>,
-    pub next_page_token: Option<String>,
-}
-
-/// The Nexus endpoint table owner — the single source of truth for endpoint admin
-/// CRUD and the runtime dispatch lookup. Collapses v1.31.0's matching-owned
-/// `nexus_endpoints` table into one neutral trait reached by both the OperatorService
-/// edge (CRUD) and runtime Nexus dispatch (`resolve_by_name`), with no edge↔runtime
-/// cycle (it lives below the edge). Methods are synchronous because the in-memory
-/// implementation is lock-backed and the runtime dispatch path resolves
-/// synchronously; the edge calls them from async handlers without blocking on I/O.
-///
-/// Server-authored fields (id, version, timestamps) are assigned by the store, never
-/// the caller — matching the table owner's authorship (`service/matching/
-/// nexus_endpoint_client.go @ v1.31.0`).
-pub trait NexusEndpointStore: Send + Sync {
-    /// Create a new endpoint with a server-authored UUID id and version `1`. Returns
-    /// [`NexusEndpointStoreError::DuplicateName`] if the name is already registered.
-    fn create(
+/// The system endpoint shares the workflow service's request conversion and
+/// signal-with-start path. Only a committed caller operation can invoke it.
+#[async_trait]
+pub trait SystemNexusHandler: Send + Sync {
+    /// Decode the admitted operation to derive its placement without taking
+    /// a workflow id from a peer.
+    fn target(
         &self,
-        spec: NexusEndpointSpec,
-        now_unix_nanos: i64,
-    ) -> Result<NexusEndpointRecord, NexusEndpointStoreError>;
+        namespace: &str,
+        pending: &PendingNexusOperation,
+    ) -> Result<tokeira_types::WorkflowId, crate::SystemNexusFailure>;
 
-    /// Read an endpoint by id, or [`NexusEndpointStoreError::NotFound`].
-    fn get(&self, id: &str) -> Result<NexusEndpointRecord, NexusEndpointStoreError>;
-
-    /// Apply a mutation iff `expected_version` equals the stored version (optimistic
-    /// CAS), bumping the version and `last_modified_time`. Returns
-    /// [`NexusEndpointStoreError::NotFound`] for a missing id or
-    /// [`NexusEndpointStoreError::VersionMismatch`] on a stale version.
-    fn update(
+    /// Apply only at the target home, carrying the source guard to the lane.
+    /// Return the effective run and whether this call created it.
+    async fn execute(
         &self,
-        id: &str,
-        expected_version: i64,
-        spec: NexusEndpointSpec,
-        now_unix_nanos: i64,
-    ) -> Result<NexusEndpointRecord, NexusEndpointStoreError>;
+        namespace_id: NamespaceId,
+        caller: Link,
+        pending: &PendingNexusOperation,
+        delivery: crate::SystemNexusDelivery,
+    ) -> Result<(tokeira_types::RunId, bool), crate::OutboundDeliveryOutcome>;
 
-    /// Remove an endpoint by id, or [`NexusEndpointStoreError::NotFound`]. The
-    /// version is **not** CAS-checked here: v1.31.0's frontend validates `version >
-    /// 0` and forwards only the id to matching, which deletes by id without
-    /// comparing the version (`service/matching/nexus_endpoint_client.go:200-220 @
-    /// v1.31.0`). The `> 0` guard is enforced at the edge.
-    fn delete(&self, id: &str) -> Result<(), NexusEndpointStoreError>;
-
-    /// One id-ordered page starting after `start_after_id` (the page token).
-    /// `start_after_id` referencing a missing id is
-    /// [`NexusEndpointStoreError::PageTokenNotFound`]. Ordering is by id byte order,
-    /// matching the table owner's `slices.BinarySearchFunc` on id and the page token
-    /// being the next entry's id (`service/matching/nexus_endpoint_client.go:242-296
-    /// @ v1.31.0`).
-    fn list(
+    /// Build the linked result or classify the service answer at the source.
+    fn resolve(
         &self,
-        start_after_id: Option<&str>,
-        page_size: usize,
-    ) -> Result<NexusEndpointPage, NexusEndpointStoreError>;
-
-    /// Find an endpoint by exact name (the list-and-filter-by-name read path,
-    /// `listAndFilterByName @ v1.31.0`), or `None`.
-    fn find_by_name(&self, name: &str) -> Option<NexusEndpointRecord>;
-
-    /// Resolve an endpoint name to its dispatch target for runtime Nexus dispatch.
-    /// Owned (not a borrow) because a lock-backed store cannot hand out a reference.
-    fn resolve_by_name(&self, name: &str) -> Option<NexusEndpointConfig>;
-}
-
-#[derive(Default)]
-struct NexusEndpointStoreState {
-    by_id: HashMap<String, NexusEndpointRecord>,
-    /// name → id, the unique-name index (`endpointsByName @ v1.31.0`).
-    by_name: HashMap<String, String>,
-}
-
-/// In-memory [`NexusEndpointStore`] — the default-suite implementation (no live
-/// AWS/DSQL). Lock-protected like the matching table owner's `sync.RWMutex`, which
-/// serializes mutations to keep version authoring conflict-free.
-pub struct InMemoryNexusEndpointStore {
-    identities: Arc<dyn tokeira_types::IdentitySource>,
-    state: Mutex<NexusEndpointStoreState>,
-}
-
-// Manual impl: summarizes without taking the interior lock — a `Debug` that
-// must lock the state invites deadlock from inside failure paths.
-impl std::fmt::Debug for InMemoryNexusEndpointStore {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("InMemoryNexusEndpointStore")
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for InMemoryNexusEndpointStore {
-    fn default() -> Self {
-        Self {
-            state: Mutex::default(),
-            identities: Arc::new(tokeira_types::RandomIdentities),
-        }
-    }
-}
-
-impl InMemoryNexusEndpointStore {
-    /// Use the stack's source for operator-created endpoint identities.
-    pub fn with_identity_source(
-        mut self,
-        identities: Arc<dyn tokeira_types::IdentitySource>,
-    ) -> Self {
-        self.identities = identities;
-        self
-    }
-
-    pub fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl NexusEndpointStore for InMemoryNexusEndpointStore {
-    fn create(
-        &self,
-        spec: NexusEndpointSpec,
-        now_unix_nanos: i64,
-    ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
-        let mut state = self.state.lock().expect("state lock poisoned");
-        if state.by_name.contains_key(&spec.name) {
-            return Err(NexusEndpointStoreError::DuplicateName(spec.name));
-        }
-        let record = NexusEndpointRecord {
-            id: self.identities.next_uuid().to_string(),
-            // version 1 = the table owner's create result (`entry.Version + 1` with a
-            // 0 seed, `nexus_endpoint_manager.go:130 @ v1.31.0`).
-            version: 1,
-            spec,
-            created_time_unix_nanos: now_unix_nanos,
-            last_modified_time_unix_nanos: 0,
-        };
-        state
-            .by_name
-            .insert(record.spec.name.clone(), record.id.clone());
-        state.by_id.insert(record.id.clone(), record.clone());
-        Ok(record)
-    }
-
-    fn get(&self, id: &str) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
-        self.state
-            .lock()
-            .expect("state lock poisoned")
-            .by_id
-            .get(id)
-            .cloned()
-            .ok_or_else(|| NexusEndpointStoreError::NotFound(id.to_owned()))
-    }
-
-    fn update(
-        &self,
-        id: &str,
-        expected_version: i64,
-        spec: NexusEndpointSpec,
-        now_unix_nanos: i64,
-    ) -> Result<NexusEndpointRecord, NexusEndpointStoreError> {
-        let mut state = self.state.lock().expect("state lock poisoned");
-        let previous = state
-            .by_id
-            .get(id)
-            .cloned()
-            .ok_or_else(|| NexusEndpointStoreError::NotFound(id.to_owned()))?;
-        // Optimistic CAS: the supplied version must equal the stored one
-        // (`request.version != previous.Version` → FailedPrecondition, `:155 @ v1.31.0`).
-        if expected_version != previous.version {
-            return Err(NexusEndpointStoreError::VersionMismatch {
-                received: expected_version,
-                expected: previous.version,
-            });
-        }
-        // A rename moves the unique-name index; reject a collision with a *different*
-        // endpoint's name (the name index is keyed by name, so a clash means another
-        // id already holds it).
-        if spec.name != previous.spec.name && state.by_name.contains_key(&spec.name) {
-            return Err(NexusEndpointStoreError::DuplicateName(spec.name));
-        }
-        let updated = NexusEndpointRecord {
-            id: previous.id.clone(),
-            version: previous.version + 1,
-            spec,
-            created_time_unix_nanos: previous.created_time_unix_nanos,
-            last_modified_time_unix_nanos: now_unix_nanos,
-        };
-        if updated.spec.name != previous.spec.name {
-            state.by_name.remove(&previous.spec.name);
-            state
-                .by_name
-                .insert(updated.spec.name.clone(), updated.id.clone());
-        }
-        state.by_id.insert(updated.id.clone(), updated.clone());
-        Ok(updated)
-    }
-
-    fn delete(&self, id: &str) -> Result<(), NexusEndpointStoreError> {
-        let mut state = self.state.lock().expect("state lock poisoned");
-        let record = state
-            .by_id
-            .remove(id)
-            .ok_or_else(|| NexusEndpointStoreError::NotFound(id.to_owned()))?;
-        state.by_name.remove(&record.spec.name);
-        Ok(())
-    }
-
-    fn list(
-        &self,
-        start_after_id: Option<&str>,
-        page_size: usize,
-    ) -> Result<NexusEndpointPage, NexusEndpointStoreError> {
-        let state = self.state.lock().expect("state lock poisoned");
-        // Id byte-order, mirroring the table owner's `endpointEntries` sorted by id.
-        let mut ids: Vec<&String> = state.by_id.keys().collect();
-        ids.sort();
-        let start_idx = match start_after_id {
-            None => 0,
-            Some(token) => {
-                let pos = ids
-                    .iter()
-                    .position(|id| id.as_str() == token)
-                    .ok_or(NexusEndpointStoreError::PageTokenNotFound)?;
-                // The token is the last id returned, so the next page starts after it.
-                pos + 1
-            }
-        };
-        let end_idx = (start_idx + page_size).min(ids.len());
-        let entries: Vec<NexusEndpointRecord> = ids[start_idx..end_idx]
-            .iter()
-            .map(|id| state.by_id[id.as_str()].clone())
-            .collect();
-        // A next token is the last returned id iff more entries remain after this page.
-        let next_page_token = (end_idx < ids.len()).then(|| ids[end_idx - 1].clone());
-        Ok(NexusEndpointPage {
-            entries,
-            next_page_token,
-        })
-    }
-
-    fn find_by_name(&self, name: &str) -> Option<NexusEndpointRecord> {
-        let state = self.state.lock().expect("state lock poisoned");
-        state
-            .by_name
-            .get(name)
-            .and_then(|id| state.by_id.get(id))
-            .cloned()
-    }
-
-    fn resolve_by_name(&self, name: &str) -> Option<NexusEndpointConfig> {
-        let record = self.find_by_name(name)?;
-        let target = match record.spec.target {
-            NexusEndpointSpecTarget::External { url } => EndpointTarget::External { address: url },
-            NexusEndpointSpecTarget::Worker {
-                namespace_id,
-                task_queue,
-                ..
-            } => EndpointTarget::Worker {
-                // The stored id is a namespace UUID; a malformed one means the
-                // endpoint cannot be dispatched, so it resolves to nothing.
-                namespace_id: NamespaceId(uuid::Uuid::parse_str(&namespace_id).ok()?),
-                task_queue: TaskQueueName(task_queue),
-            },
-        };
-        Some(NexusEndpointConfig { target })
-    }
-}
-
-/// The runtime Nexus dispatch lookup, backed by the live [`NexusEndpointStore`]
-/// (Req 3). Replaces the former static `Arc<HashMap>` so dispatch reflects current
-/// committed endpoint admin state. `resolve` returns an **owned** config because the
-/// store is lock-backed and cannot lend a borrow.
-#[derive(Clone)]
-pub struct NexusEndpointRegistry {
-    store: Arc<dyn NexusEndpointStore>,
-}
-
-// Manual impl: composed of trait objects with no `Debug` bound.
-impl std::fmt::Debug for NexusEndpointRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("NexusEndpointRegistry")
-            .finish_non_exhaustive()
-    }
-}
-
-impl Default for NexusEndpointRegistry {
-    fn default() -> Self {
-        Self {
-            store: Arc::new(InMemoryNexusEndpointStore::new()),
-        }
-    }
-}
-
-impl NexusEndpointRegistry {
-    /// Build a registry backed by `store` (the same store the OperatorService admin
-    /// mutates, so created endpoints resolve and deleted ones stop resolving).
-    pub fn new(store: Arc<dyn NexusEndpointStore>) -> Self {
-        Self { store }
-    }
-
-    /// Resolve an endpoint name to its dispatch config, or `None` if unregistered.
-    pub fn resolve(&self, endpoint_name: &str) -> Option<NexusEndpointConfig> {
-        self.store.resolve_by_name(endpoint_name)
-    }
+        namespace: &str,
+        pending: &PendingNexusOperation,
+        answer: Result<
+            (tokeira_types::WorkflowId, tokeira_types::RunId, bool),
+            crate::SystemNexusFailure,
+        >,
+    ) -> Result<NexusResolution>;
 }
 
 /// Worker-visible Nexus task token.
 ///
-/// The field numbers are the exact `temporal.server.api.token.v1.NexusTask`
-/// wire contract from `proto/internal/temporal/server/api/token/v1/message.proto
-/// @ v1.31.0`. That server-internal proto is not part of Tokeira's vendored public
-/// API tree, so the compatible prost message lives beside the broker that authors it.
-/// Private workflow routing is deliberately absent and retained in
-/// [`NexusTaskCorrelation`] instead.
+/// The field numbers are those of `temporal.server.api.token.v1.NexusTask`
+/// in `proto/internal/temporal/server/api/token/v1/message.proto
+/// @ v1.32.0`. Its field 4, the queue's kind, is left out: Temporal needs it to route
+/// the answer to the queue's partition, and the broker finds a task by its ID alone.
+/// That server-internal proto is not part of Tokeira's vendored public API tree, so
+/// the compatible prost message lives beside the broker that authors it. Private
+/// workflow routing is deliberately absent and retained in [`NexusTaskCorrelation`]
+/// instead.
 #[derive(Clone, PartialEq, Message)]
 pub struct NexusTaskToken {
     /// Stable namespace UUID of the worker target.
@@ -689,7 +483,8 @@ impl NexusTaskToken {
         Ok(self.encode_to_vec())
     }
 
-    /// Decode the Temporal v1.31.0 protobuf token shape.
+    /// Decode the protobuf token. A field that it does not know, such as the
+    /// queue's kind, is skipped.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         <Self as Message>::decode(bytes)
             .map_err(|error| anyhow!("Error deserializing task token.: {error}"))
@@ -732,7 +527,7 @@ pub enum NexusTaskCorrelation {
     Http {
         /// Opaque ID understood only by the edge-owned waiter registry.
         waiter_id: String,
-        /// Unversioned origin retained for uniform response validation.
+        /// The origin used for response authorization must follow any redirection.
         origin: WorkerTaskOrigin,
     },
     /// Deliver one worker response to the current worker-compute outbox attempt.
@@ -741,7 +536,7 @@ pub enum NexusTaskCorrelation {
         action_id: uuid::Uuid,
         /// Current delivery-claim fence.
         claim_epoch: u64,
-        /// Unversioned origin retained for uniform response validation.
+        /// The origin used for response authorization must follow any redirection.
         origin: WorkerTaskOrigin,
     },
 }
@@ -769,21 +564,132 @@ pub struct NexusWorkflowAttempt {
 /// fence. The private fields prevent the edge from constructing authority.
 #[derive(Clone, Debug)]
 pub struct NexusDeliveryAuthority {
+    // Poll, rediscovery and close hooks can hold copies of one authority.
+    // Taking this permit once fences duplicate observations even if the
+    // source commit needs to be retried.
+    breaker: Option<Arc<Mutex<Option<crate::circuit_breaker::Permit>>>>,
     pub(crate) row: tokeira_storage::OperationRow,
     pub(crate) attempt: crate::outbound::driver::Attempt,
+    sent_at: OffsetDateTime,
+    dispatched_at: tokio::time::Instant,
     expires_at: tokio::time::Instant,
+    operation_deadline: Option<OffsetDateTime>,
+    /// The version under which this node's queue sampler counts the operation.
+    counted_as: Option<WorkerDeploymentVersionRef>,
 }
 
 impl NexusDeliveryAuthority {
     pub(crate) fn new(
         row: tokeira_storage::OperationRow,
         attempt: crate::outbound::driver::Attempt,
+        sent_at: OffsetDateTime,
+        request: std::time::Duration,
     ) -> Self {
+        // Matching reserves a second to return a timeout to the caller. The
+        // ten-second request cap already fits inside matching's minute limit
+        // (service/matching/matching_engine.go:2663-2665, common/contextutil/deadline.go:32-38,
+        // components/nexusoperations/config.go:15-33 @ v1.32.0).
+        let dispatched_at = tokio::time::Instant::now();
         Self {
             row,
             attempt,
-            expires_at: tokio::time::Instant::now() + std::time::Duration::from_secs(60),
+            sent_at,
+            dispatched_at,
+            breaker: None,
+            operation_deadline: None,
+            counted_as: None,
+            expires_at: dispatched_at + request.saturating_sub(std::time::Duration::from_secs(1)),
         }
+    }
+
+    pub(crate) fn with_breaker(mut self, permit: crate::circuit_breaker::Permit) -> Self {
+        permit.bind_worker(&self.attempt.acquisition.cancel);
+        self.breaker = Some(Arc::new(Mutex::new(Some(permit))));
+        self
+    }
+
+    fn take_permit(&self) -> Option<crate::circuit_breaker::Permit> {
+        self.breaker
+            .as_ref()?
+            .lock()
+            .expect("worker breaker permit")
+            .take()
+    }
+
+    /// Record one worker call even if history cannot convert its body. The
+    /// first observation wins across replies, timeout and ownership loss.
+    /// A retryable handler error counts before history conversion
+    /// (components/nexusoperations/executors.go:339-343,797-801,1023-1047 @ v1.32.0).
+    pub fn report_destination(&self, down: bool, now: OffsetDateTime) {
+        if let Some(permit) = self.take_permit()
+            && self.attempt.acquisition.valid()
+        {
+            permit.finish(down, now);
+        }
+    }
+
+    /// End the breaker's part in a call that no home of the queue has accepted. That
+    /// says nothing about the endpoint. Six such ends in a row would pause its operations
+    /// for a minute, and the queue has a home again long before that.
+    pub(crate) fn release_destination(&self) {
+        drop(self.take_permit());
+    }
+
+    /// Name the version of the run that sends the task. The queue sampler reports the
+    /// run's waiting operations under it, whatever version their workers have.
+    pub(crate) fn counted_as(mut self, version: Option<&WorkerDeploymentVersionRef>) -> Self {
+        self.counted_as = version.cloned();
+        self
+    }
+
+    /// When the worker's time to answer ends. An answer after that is dropped.
+    // Poll and reply race on the monotonic clock. Project that same interval
+    // onto the dispatch wall clock so rediscovery lag never shifts backoff
+    // (components/nexusoperations/statemachine.go:276-288,626-638 @ v1.32.0).
+    pub fn deadline(&self) -> OffsetDateTime {
+        deadline_after(
+            self.sent_at,
+            Duration::try_from(self.latency()).expect("bounded request"),
+        )
+    }
+
+    // An unanswered delivery stays until its failure is written, also when storage is
+    // away for long. Without it the driver would send the same attempt again. It is of
+    // no use once the driver no longer finds the row, because the operation has ended
+    // and the notice of that got lost. One more maximum request budget (ten seconds)
+    // covers a row that the driver hasn't come across yet.
+    fn disposable(&self, now: tokio::time::Instant) -> bool {
+        !self.attempt.acquisition.valid()
+            || now >= self.expires_at + NEXUS_REQUEST_TIMEOUT.unsigned_abs()
+                && !self.attempt.row_is_known()
+    }
+
+    pub(crate) fn latency(&self) -> std::time::Duration {
+        self.expires_at - self.dispatched_at
+    }
+
+    /// The operation can expire before the delivery lease. Keep the same
+    /// schedule or start anchor through every queue change. History still
+    /// owns timeout resolution, including when the broker loses this hint.
+    /// components/nexusoperations/executors.go:220-229,253,716-726 @ v1.32.0
+    pub(crate) fn for_operation(
+        row: tokeira_storage::OperationRow,
+        attempt: crate::outbound::driver::Attempt,
+        sent_at: OffsetDateTime,
+        request: std::time::Duration,
+        pending: &PendingNexusOperation,
+    ) -> Self {
+        Self {
+            operation_deadline: nexus_deadline(pending.scheduled_at, NexusTimeouts::from(pending)),
+            ..Self::new(row, attempt, sent_at, request)
+        }
+    }
+
+    fn waiting_at(&self, now: OffsetDateTime) -> bool {
+        self.active()
+            && self
+                .operation_deadline
+                .is_none_or(|deadline| now < deadline)
     }
 
     pub(crate) fn active(&self) -> bool {
@@ -797,7 +703,10 @@ impl PartialEq for NexusDeliveryAuthority {
             && self.attempt.acquisition.shard_id == other.attempt.acquisition.shard_id
             && self.attempt.acquisition.epoch == other.attempt.acquisition.epoch
             && self.attempt.acquisition.generation == other.attempt.acquisition.generation
+            && self.sent_at == other.sent_at
+            && self.dispatched_at == other.dispatched_at
             && self.expires_at == other.expires_at
+            && self.operation_deadline == other.operation_deadline
     }
 }
 
@@ -807,36 +716,80 @@ impl Eq for NexusDeliveryAuthority {}
 /// the edge translates only the response payload.
 #[derive(Clone, Debug)]
 pub enum NexusWorkerResult {
+    /// Matching accepted the reply but history could not convert it.
+    /// The error is for the stop log only. No call or failure goes into history.
+    ConversionFailed(String),
     /// Outcome of a StartOperation invocation.
     Start(NexusResolution),
     /// Outcome of cancellation delivery, independent of operation completion.
     Cancel(tokeira_kernel::NexusCancellationAttemptOutcome),
 }
 
-/// Routes an async Nexus completion back to the originator's pending operation.
-///
-/// Mirrors the role of v1.31.0's `tokenspb.NexusOperationCompletion`
-/// (`proto/internal/temporal/server/api/token/v1/message.proto @ v1.31.0`), wrapped
-/// in the versioned `{v,d}` envelope of `CallbackToken`
-/// (`common/nexus/callback_token.go @ v1.31.0`): versioned + opaque, verified only by
-/// version on decode. It is **not** signed — v1.31.0's `CallbackTokenGenerator` is a
-/// zero-field struct and the source notes signing/encryption "will come later"; token
-/// integrity rests on op-fencing at resolution (`StaleNexusResolution`/
-/// `UnknownNexusOperation`), tokeira's analogue of v1.31.0's `StateMachineRef`
-/// staleness check (design.md "Requirement refinements", Req 1.5).
-///
-/// `originator_run_key` (a tokeira global handle) subsumes v1.31.0's deprecated
-/// `namespace_id`/`workflow_id`/`run_id` identity tuple and enables cross-namespace
-/// routing. `request_id` keeps wire-parity with `NexusOperationCompletion.request_id`.
-/// v1.31.0's `ref` (StateMachineRef) is intentionally not modelled: tokeira addresses
-/// the pending op directly via `(operation_id, scheduled_event_id)` and fences
-/// staleness in `apply_nexus_operation_resolved`.
-///
-/// The token version lives on the outer envelope only (matching `CallbackToken.Version`
-/// @ v1.31.0; the inner `NexusOperationCompletion` proto has no version field), so this
-/// struct carries no `version` of its own — one source of truth that cannot diverge.
+/// Reserve the rest of the service message for the namespace, workflow ID
+/// and operation ID. A handler can otherwise supply a whole failure's worth
+/// of text for each pending stop.
+pub(crate) const STOP_ERROR_BYTES: usize = crate::MAX_SERVICE_ERROR_MESSAGE_BYTES / 4;
+
+/// The marker counts toward [`STOP_ERROR_BYTES`] so the marked text fits on retry.
+pub(crate) const STOP_ERROR_MARKER: &str = "... <truncated>";
+
+/// Format the error chain for a Nexus delivery stop. Both worker and HTTP
+/// replies use this bound so a retry retains only the marked UTF-8 prefix.
+/// Applying this function to its own output leaves it unchanged. The edge
+/// formats worker errors before the runtime bounds them again for retries.
+/// Temporal logs the full error (service/history/queues/executable.go:614-620 @ v1.32.0).
+pub fn nexus_conversion_diagnostic(error: &dyn fmt::Display) -> String {
+    #[derive(Default)]
+    struct Diagnostic {
+        text: String,
+        truncated: bool,
+    }
+
+    impl fmt::Write for Diagnostic {
+        fn write_str(&mut self, text: &str) -> fmt::Result {
+            if self.truncated {
+                return Err(fmt::Error);
+            }
+            let remaining = STOP_ERROR_BYTES - self.text.len();
+            if text.len() > remaining {
+                self.truncated = true;
+                self.text
+                    .push_str(&text[..text.floor_char_boundary(remaining)]);
+                return Err(fmt::Error);
+            }
+            self.text.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut diagnostic = Diagnostic::default();
+    // A Display implementation can swallow the writer's error or return
+    // its own. Only the writer knows whether any text exceeded the bound.
+    let _ = write!(diagnostic, "{error:#}");
+    if diagnostic.truncated {
+        let end = diagnostic
+            .text
+            .floor_char_boundary(STOP_ERROR_BYTES - STOP_ERROR_MARKER.len());
+        diagnostic.text.truncate(end);
+        diagnostic.text.push_str(STOP_ERROR_MARKER);
+    }
+    diagnostic.text
+}
+
+/// An opaque, versioned JSON token for an asynchronous completion. The
+/// identity lets the frontend authorize before reading a run and lets
+/// history find a reset successor after deletion. Tokens are unsigned, so
+/// the lane checks that identity again on each fenced attempt
+/// (service/frontend/nexus_completion_http_handler.go:125-212 and
+/// components/nexusoperations/completion.go:199-247 @ v1.32.0).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NexusCompletionToken {
+    /// Absent on tokens issued before namespace-based admission.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub namespace_id: Option<NamespaceId>,
+    /// Always paired with the namespace on newly issued tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow_id: Option<tokeira_types::WorkflowId>,
     /// Global handle of the originator (caller) run that owns the pending operation.
     pub originator_run_key: RunKey,
     /// tokeira's per-operation identifier (the pending op key).
@@ -845,12 +798,7 @@ pub struct NexusCompletionToken {
     pub scheduled_event_id: i64,
     /// Originating request ID (wire-parity with `NexusOperationCompletion.request_id`).
     pub request_id: String,
-    /// Caller-side operation target, carried so the inbound `/nexus/callback` handler can
-    /// wrap a failed completion in a `NexusOperationFailureInfo` (so the caller decodes a
-    /// `NexusOperationError`) without loading the run — it works off `runtime` only. Opaque
-    /// and integrity-bound: read like the rest of the token (decode + version check), never
-    /// an operator-forgeable input. `#[serde(default)]` keeps decode tolerant of tokens
-    /// minted before this field existed.
+    /// Retained for receivers that build the failure from the token.
     #[serde(default)]
     pub endpoint: String,
     #[serde(default)]
@@ -860,7 +808,7 @@ pub struct NexusCompletionToken {
 }
 
 /// Outer `{v,d}` envelope. Mirrors `CallbackToken { Version int json:"v"; Data string
-/// json:"d" }` (`common/nexus/callback_token.go @ v1.31.0`): `d` is base64url of the
+/// json:"d" }` (`common/nexus/callback_token.go @ v1.32.0`): `d` is base64url of the
 /// serialized inner token.
 #[derive(Serialize, Deserialize)]
 struct CompletionTokenEnvelope {
@@ -875,7 +823,7 @@ impl NexusCompletionToken {
     /// `Temporal-Callback-Token` header.
     ///
     /// `d = base64url(serde_json(inner))`; outer = `serde_json(envelope)`. Mirrors
-    /// `Tokenize` (`common/nexus/callback_token.go @ v1.31.0`) which is
+    /// `Tokenize` (`common/nexus/callback_token.go @ v1.32.0`) which is
     /// `base64.URLEncoding(proto.Marshal(..))` then `json.Marshal({v,d})`. The inner
     /// codec is `serde_json` rather than `proto.Marshal` (the inner type carries a
     /// tokeira `RunKey`, not the proto identity tuple; matches the existing
@@ -898,7 +846,7 @@ impl NexusCompletionToken {
     ///
     /// Validates the envelope version before decoding the inner payload, matching
     /// `DecodeCallbackToken`'s `status.Errorf(codes.InvalidArgument, "unsupported token
-    /// version: %d")` (`common/nexus/callback_token.go @ v1.31.0`). The
+    /// version: %d")` (`common/nexus/callback_token.go @ v1.32.0`). The
     /// `InvalidArgument`→`BadRequest` mapping for the wire response lives at the inbound
     /// `/nexus/callback` handler (Wave 5); here a wrong version is simply a decode
     /// failure whose message contains `"unsupported nexus completion token version"`.
@@ -915,14 +863,122 @@ impl NexusCompletionToken {
         let inner = base64::engine::general_purpose::URL_SAFE
             .decode(envelope.data.as_bytes())
             .map_err(|error| anyhow!("invalid nexus completion token data: {error}"))?;
-        serde_json::from_slice(&inner)
-            .map_err(|error| anyhow!("invalid nexus completion token payload: {error}"))
+        let token: Self = serde_json::from_slice(&inner)
+            .map_err(|error| anyhow!("invalid nexus completion token payload: {error}"))?;
+        if token.namespace_id.is_some() != token.workflow_id.is_some() {
+            bail!("incomplete Nexus callback identity");
+        }
+        Ok(token)
     }
+
+    /// The token among a callback's headers, whose names have no case. `None`
+    /// if there is none that this release could have issued.
+    pub(crate) fn of_callback(header: &BTreeMap<String, String>) -> Option<Self> {
+        let (_, token) = header
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case(TEMPORAL_CALLBACK_TOKEN_HEADER))?;
+        Self::decode(token).ok()
+    }
+}
+
+/// Older handlers may send an application error on cancellation. A
+/// cancellation already carrying details keeps the full message unchanged
+/// (components/nexusoperations/completion.go:90-109 @ v1.32.0).
+pub fn normalize_nexus_cancellation(cause: failure_proto::Failure) -> failure_proto::Failure {
+    if matches!(
+        cause.failure_info,
+        Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
+    ) {
+        return cause;
+    }
+    failure_proto::Failure {
+        message: cause.message,
+        stack_trace: cause.stack_trace,
+        cause: cause.cause,
+        failure_info: Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(
+            Default::default(),
+        )),
+        ..Default::default()
+    }
+}
+
+// Repeat on every OCC attempt. A start committed since admission supplies its
+// own token, and an unsigned callback must never select another workflow by
+// swapping a run key, even when a closed run would trigger reset fallback
+// (components/nexusoperations/completion.go:199-222 and
+// components/nexusoperations/executors.go:944-960 @ v1.32.0).
+pub(crate) fn prepare_callback(
+    state: &tokeira_kernel::WorkflowState,
+    request: &mut NexusOperationResolvedRequest,
+) -> Result<()> {
+    let NexusResolution::CompletionReceived {
+        namespace_id,
+        workflow_id,
+        operation_token,
+        outcome,
+        ..
+    } = &mut request.resolution
+    else {
+        return Ok(());
+    };
+    if namespace_id.is_some_and(|ns| ns != state.namespace_id)
+        || workflow_id
+            .as_ref()
+            .is_some_and(|wf| wf != &state.workflow_id)
+    {
+        return Err(
+            crate::lane::KernelRejected(tokeira_kernel::Reject::UnknownNexusOperation(
+                request.operation_id.clone(),
+            ))
+            .into(),
+        );
+    }
+    // Leave stale commands untouched so the kernel returns the original
+    // rejection, including RunClosed for reset fallback. Only a matching
+    // open run may reject the failure as malformed
+    // (components/nexusoperations/completion.go:199-222 @ v1.32.0).
+    let canceled = matches!(
+        outcome,
+        tokeira_kernel::NexusCompletionOutcome::Canceled { .. }
+    );
+    if state.is_open()
+        && let Some(op) = state.pending_nexus_operations.get(&request.operation_id)
+        && op.scheduled_event_id == request.scheduled_event_id
+        && let tokeira_kernel::NexusCompletionOutcome::Failed { failure }
+        | tokeira_kernel::NexusCompletionOutcome::Canceled { failure } = outcome
+    {
+        let cause = crate::nexus_completion_cause(failure, canceled)?;
+        let token = if op.started {
+            &op.operation_token
+        } else {
+            &*operation_token
+        };
+        *failure = failure_to_payload(&failure_proto::Failure {
+            message: "nexus operation completed unsuccessfully".into(),
+            failure_info: Some(
+                failure_proto::failure::FailureInfo::NexusOperationExecutionFailureInfo(
+                    failure_proto::NexusOperationFailureInfo {
+                        endpoint: op.endpoint.clone(),
+                        service: op.service.clone(),
+                        operation: op.operation.clone(),
+                        scheduled_event_id: op.scheduled_event_id,
+                        // Older SDKs still decode the deprecated operation ID.
+                        #[allow(deprecated)]
+                        operation_id: token.clone(),
+                        operation_token: token.clone(),
+                    },
+                ),
+            ),
+            cause: Some(Box::new(cause)),
+            ..Default::default()
+        });
+    }
+    Ok(())
 }
 
 /// A terminal Nexus operation completion to deliver. The `Nexus-Operation-State` header
 /// value and the body are a **single discriminator** — mirroring `applyToHTTPRequest`'s
-/// `Error != nil` branch (`common/nexus/nexusrpc/completion.go @ v1.31.0`) — so an
+/// `Error != nil` branch (`common/nexus/nexusrpc/completion.go @ v1.32.0`) — so an
 /// inconsistent state/body pair (e.g. `succeeded` carrying a failure body) is
 /// unrepresentable. There is no terminal `running` completion, so it is excluded.
 #[derive(Clone, Debug, PartialEq)]
@@ -934,13 +990,13 @@ pub enum NexusCompletion {
     /// (built by the Wave 4 firing handler), sent with `Content-Type: application/json`.
     Failed(Vec<u8>),
     /// `Nexus-Operation-State: canceled` — the JSON-marshaled Nexus failure body, sent as
-    /// state `canceled` (NOT `failed`), per `GetNexusCompletion`'s canceled arm @ v1.31.0.
+    /// state `canceled` (NOT `failed`), per `GetNexusCompletion`'s canceled arm @ v1.32.0.
     Canceled(Vec<u8>),
 }
 
 impl NexusCompletion {
     /// The exact `Nexus-Operation-State` header value (lowercase, American spelling),
-    /// matching the nexus-rpc SDK `OperationState` consts used by `completion.go @ v1.31.0`.
+    /// matching the nexus-rpc SDK `OperationState` consts used by `completion.go @ v1.32.0`.
     pub fn operation_state(&self) -> &'static str {
         match self {
             NexusCompletion::Succeeded(_) => "succeeded",
@@ -950,37 +1006,114 @@ impl NexusCompletion {
     }
 }
 
-/// The JSON body of a `failed`/`canceled` completion `POST`. Carries the human-readable
-/// message and the originating failure as a kernel [`Payload`] (a serialized
-/// `temporal.api.failure.v1.Failure`), so the inbound `/nexus/callback` handler (Wave 5)
-/// reconstructs the exact failure to record on the originator's terminal
-/// `NexusOperationFailed`/`Canceled` event.
+/// The JSON body of a `failed`/`canceled` completion `POST` as 0.9.1 writes and reads it:
+/// a message, and the originating failure as a kernel [`Payload`] (a serialized
+/// `temporal.api.failure.v1.Failure`).
 ///
-/// This is tokeira's **single-cluster loopback** failure shape — it is encoded here
-/// (firing) and decoded by tokeira's own inbound endpoint. It deliberately differs from
-/// v1.31.0's external `nexus.Failure` JSON (`{message, metadata, details}` with `details`
-/// carrying an encoded payload); full external wire-parity is a `nexus-multi-cluster`
-/// concern (design "Out of Scope"). The `Content-Type` is still `application/json`, so a
-/// v1.31.0 peer's content-type check (Wave 5) is satisfied.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// This release posts v1.32.0's `nexus.Failure` instead, and this form only while a node
+/// of 0.9.1 can still get the callback
+/// ([`completion_failure_body`](crate::completion_failure_body)). It reads both for good
+/// ([`admit_nexus_completion_failure`](crate::admit_nexus_completion_failure)).
+///
+/// A metadata value of the failure payload is written as a JSON string when it is UTF-8,
+/// as releases that held metadata as text wrote every value, and as an array of byte
+/// values otherwise; [`decode`](Self::decode) reads either. Every failure payload
+/// Tokeira builds has UTF-8 metadata (`failure_to_payload`), so the body it writes is
+/// byte-identical to an earlier release's and nodes on either release read each other's
+/// bodies.
+#[derive(Clone, Debug, PartialEq)]
 pub struct NexusCompletionFailureBody {
+    /// What became of the operation, in words. No release reads it.
     pub message: String,
+    /// The failure that the caller's workflow gets as the cause.
     pub failure: Payload,
 }
 
 impl NexusCompletionFailureBody {
     /// Serialize to the JSON body bytes carried in a `NexusCompletion::Failed`/`Canceled`.
     pub fn encode(&self) -> Vec<u8> {
-        // A plain struct of (String, Payload) cannot fail to serialize; fall back to an
-        // empty body rather than panicking on the off chance it does.
-        serde_json::to_vec(self).unwrap_or_default()
+        let wire = FailureBodyWire {
+            message: self.message.clone(),
+            failure: self.failure_wire(),
+        };
+        // Strings, byte lists and integers cannot fail to serialize; fall back to an
+        // empty body rather than panicking on the off chance they do.
+        serde_json::to_vec(&wire).unwrap_or_default()
     }
 
-    /// Decode the JSON body bytes (used by the inbound `/nexus/callback` handler, Wave 5).
-    pub fn decode(bytes: &[u8]) -> Result<Self> {
-        serde_json::from_slice(bytes)
-            .map_err(|error| anyhow!("invalid nexus completion failure body: {error}"))
+    /// The value of the member `failure`, for a body that has other members too.
+    pub(crate) fn failure_member(&self) -> impl Serialize {
+        self.failure_wire()
     }
+
+    fn failure_wire(&self) -> FailurePayloadWire {
+        FailurePayloadWire {
+            data: self.failure.data.clone(),
+            metadata: self
+                .failure
+                .metadata
+                .iter()
+                .map(|(key, value)| {
+                    let value = match String::from_utf8(value.clone()) {
+                        Ok(text) => MetadataValueWire::Text(text),
+                        Err(error) => MetadataValueWire::Bytes(error.into_bytes()),
+                    };
+                    (key.clone(), value)
+                })
+                .collect(),
+            external_payloads: self.failure.external_payloads.clone(),
+        }
+    }
+
+    /// Decode the JSON body bytes (used by the inbound `/nexus/callback` handler).
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let wire: FailureBodyWire = serde_json::from_slice(bytes)
+            .map_err(|error| anyhow!("invalid nexus completion failure body: {error}"))?;
+        Ok(Self {
+            message: wire.message,
+            failure: Payload {
+                data: wire.failure.data,
+                metadata: wire
+                    .failure
+                    .metadata
+                    .into_iter()
+                    .map(|(key, value)| {
+                        let value = match value {
+                            MetadataValueWire::Text(text) => text.into_bytes(),
+                            MetadataValueWire::Bytes(bytes) => bytes,
+                        };
+                        (key, value)
+                    })
+                    .collect(),
+                external_payloads: wire.failure.external_payloads,
+            },
+        })
+    }
+}
+
+/// [`NexusCompletionFailureBody`] as it is written: the same fields, in the same order,
+/// as the derived form of the body and its [`Payload`] when metadata was text.
+#[derive(Serialize, Deserialize)]
+struct FailureBodyWire {
+    message: String,
+    failure: FailurePayloadWire,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FailurePayloadWire {
+    data: Vec<u8>,
+    metadata: BTreeMap<String, MetadataValueWire>,
+    // An absent list read as empty, as `Payload` reads it.
+    #[serde(default)]
+    external_payloads: Vec<ExternalPayloadDetail>,
+}
+
+/// A metadata value: a JSON string when it is UTF-8, else an array of byte values.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum MetadataValueWire {
+    Text(String),
+    Bytes(Vec<u8>),
 }
 
 /// Outcome of a single completion-callback `POST`. The Wave 4 firing handler maps this
@@ -998,7 +1131,7 @@ pub enum CompletionDeliveryOutcome {
 
 /// Delivers an async Nexus operation completion to a callback URL over the Nexus
 /// completion HTTP protocol. Mirrors `nexusrpc.CompletionHTTPClient.CompleteOperation`
-/// (`common/nexus/nexusrpc/completion.go @ v1.31.0`).
+/// (`common/nexus/nexusrpc/completion.go @ v1.32.0`).
 #[async_trait]
 pub trait NexusCompletionClient: Send + Sync {
     /// `POST {url}` a Nexus operation `completion`.
@@ -1012,9 +1145,7 @@ pub trait NexusCompletionClient: Send + Sync {
     /// application/json`. The `url` is always a resolved `http(s)://` address — the runtime
     /// resolves `SYSTEM_CALLBACK_URL` to the configured local listener before calling.
     ///
-    /// `links` carry best-effort completion metadata and are **not essential to
-    /// resolution** (design.md §5). The publisher passes stored callback links here,
-    /// but the HTTP implementation ignores them and emits no `Nexus-Link` headers.
+    /// The receiver uses `links` only if completion precedes the start reply.
     ///
     /// Returns the delivery outcome (never an `Err` for an HTTP/transport result — those
     /// are folded into `RetryableError`/`NonRetryableError`); the outer `Err` is
@@ -1027,11 +1158,44 @@ pub trait NexusCompletionClient: Send + Sync {
         completion: NexusCompletion,
         links: &[Link],
     ) -> Result<CompletionDeliveryOutcome>;
+
+    /// `POST {url}` a completion with everything that accompanies it.
+    /// Transports without headers can still deliver the outcome and links.
+    async fn complete_with_context(
+        &self,
+        url: &str,
+        token: &str,
+        operation_token: &str,
+        completion: NexusCompletion,
+        context: &CompletionContext<'_>,
+    ) -> Result<CompletionDeliveryOutcome> {
+        self.complete_operation(url, token, operation_token, completion, context.links)
+            .await
+    }
+}
+
+/// What accompanies the outcome in a completion `POST`.
+#[derive(Clone, Copy, Debug)]
+pub struct CompletionContext<'a> {
+    /// The headers that the caller attached to its callback. They go out as they are, over
+    /// those that the server sets (`common/nexus/nexusrpc/completion.go:160-179 @ v1.32.0`).
+    pub header: &'a BTreeMap<String, String>,
+    /// Name the workflow or activity behind the operation. The receiver uses them only if
+    /// the completion comes before the start reply.
+    pub links: &'a [Link],
+    /// When the workflow started or the activity was scheduled. The receiver dates a
+    /// fabricated start event with it.
+    pub start_time: Option<OffsetDateTime>,
+    /// When the workflow or activity closed, which can be long before the delivery.
+    pub close_time: Option<OffsetDateTime>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NexusTaskRequest {
     StartOperation {
+        /// The name that the endpoint has when the call is made, for the worker's
+        /// `Request.endpoint`. The operation keeps the name that it was scheduled with.
+        endpoint: String,
         service: String,
         operation: String,
         request_id: String,
@@ -1049,6 +1213,8 @@ pub enum NexusTaskRequest {
         callback_token: Option<String>,
     },
     CancelOperation {
+        /// As for a start. It can have another name by now.
+        endpoint: String,
         service: String,
         operation: String,
         operation_id: String,
@@ -1061,6 +1227,14 @@ pub enum NexusTaskRequest {
     /// edge. Every field is transport-neutral; public protobuf construction
     /// remains in `tokeira-edge`.
     Http(NexusHttpTaskRequest),
+    /// A task that another node gave to this one, the home of its queue. It is the
+    /// request that the worker gets, kept as it came.
+    Relayed {
+        /// The worker's request.
+        request: Box<tokeira_proto::public::temporal::api::nexus::v1::Request>,
+        /// When the time to answer ends by this node's clock.
+        deadline: OffsetDateTime,
+    },
 }
 
 /// Neutral caller-facing Nexus request envelope carried by the disposable
@@ -1127,15 +1301,158 @@ pub struct NexusTaskLink {
 pub struct NexusTask {
     pub token: NexusTaskToken,
     pub request: NexusTaskRequest,
+    /// Workflow caller headers with deadlines measured at worker handout.
+    /// Inbound HTTP requests carry their own headers in the request envelope.
+    pub header: BTreeMap<String, String>,
     /// Exact final server-authored delivery origin.
     pub origin: WorkerTaskOrigin,
+}
+
+// A worker endpoint goes through the frontend in Temporal. Start consumes
+// content and callback headers separately. Both paths remove internal
+// headers before matching (common/nexus/nexusrpc/server.go:206-211,247-250,
+// service/frontend/nexus_handler.go:254-265,418-429,642-658 and
+// common/dynamicconfig/constants.go:1061-1071 @ v1.32.0).
+fn worker_headers(
+    header: &mut BTreeMap<String, String>,
+    request: &NexusTaskRequest,
+    elapsed: std::time::Duration,
+    remaining: std::time::Duration,
+) {
+    let start = matches!(request, NexusTaskRequest::StartOperation { .. });
+    header.retain(|name, _| {
+        let internal = matches!(
+            name.as_str(),
+            "accept-encoding"
+                | "x-forwarded-for"
+                | "xdc-redirection"
+                | "xdc-redirection-api"
+                | "temporal-nexus-failure-support"
+        );
+        let reserved =
+            start && (name.starts_with("content-") || name.starts_with("nexus-callback-"));
+        !(internal || reserved)
+    });
+    // Cancel sends an empty POST and keeps content headers, including
+    // the length supplied by the transport (common/nexus/nexusrpc/handle.go:25-34,
+    // server.go:247-250 @ v1.32.0 and net/http/transfer.go:254-269,716-729 in Go 1.26.8).
+    if !start {
+        header.insert("content-length".into(), "0".into());
+    }
+    timeout_headers(header, elapsed, remaining);
+}
+
+// Matching rewrites a parseable operation timeout in whole milliseconds
+// and duplicates the remaining request timeout for older Java workers. It does
+// so for every Nexus task, whoever sent it
+// (service/matching/task_queue_partition_manager.go:1099-1113,
+// service/matching/matching_engine.go:2781-2790 @ v1.32.0).
+fn timeout_headers(
+    header: &mut BTreeMap<String, String>,
+    elapsed: std::time::Duration,
+    remaining: std::time::Duration,
+) {
+    if let Some(value) = header.get_mut(crate::nexus_http::HEADER_OPERATION_TIMEOUT)
+        && let Some(limit) = operation_header_duration(value)
+    {
+        *value = format!("{}ms", (limit - elapsed).whole_milliseconds());
+    }
+    let timeout = go_duration(remaining);
+    header.insert("request-timeout".into(), timeout.clone());
+    header.insert("Request-Timeout".into(), timeout);
+}
+
+// `Duration.String` of Go. Below one minute Rust's debug units and precision match it
+// except at zero. From there on Go writes hours and minutes before the seconds
+// (time/time.go:947-1006 in Go 1.26.8).
+fn go_duration(value: std::time::Duration) -> String {
+    let minutes = value.as_secs() / 60;
+    if value.is_zero() {
+        return "0s".into();
+    }
+    if minutes == 0 {
+        return format!("{value:?}");
+    }
+    let rest = value - std::time::Duration::from_secs(minutes * 60);
+    // The seconds keep their unit here, where a short duration alone would be "500ms".
+    let fraction = format!("{:09}", rest.subsec_nanos());
+    let fraction = fraction.trim_end_matches('0');
+    let point = if fraction.is_empty() { "" } else { "." };
+    let seconds = format!("{}{point}{fraction}s", rest.as_secs());
+    match minutes / 60 {
+        0 => format!("{minutes}m{seconds}"),
+        hours => format!("{hours}h{}m{seconds}", minutes % 60),
+    }
+}
+
+// Matching uses time.ParseDuration, including compound and fractional
+// units. Preserve unparseable caller values instead of rejecting the task
+// (service/matching/task_queue_partition_manager.go:1101-1109 @ v1.32.0,
+// time/format.go:1631-1728 in Go 1.26.8).
+fn operation_header_duration(value: &str) -> Option<Duration> {
+    let negative = value.starts_with('-');
+    let mut rest = value.strip_prefix(['-', '+']).unwrap_or(value);
+    if rest == "0" {
+        return Some(Duration::ZERO);
+    }
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total = 0i128;
+    while !rest.is_empty() {
+        let digits = |s: &str| s.bytes().take_while(u8::is_ascii_digit).count();
+        let (whole, suffix) = rest.split_at(digits(rest));
+        let (fraction, suffix) = match suffix.strip_prefix('.') {
+            Some(s) => s.split_at(digits(s)),
+            None => ("", suffix),
+        };
+        if whole.is_empty() && fraction.is_empty() {
+            return None;
+        }
+        rest = suffix;
+        let (unit, nanos) = [
+            ("ns", 1),
+            ("us", 1_000),
+            ("µs", 1_000),
+            ("μs", 1_000),
+            ("ms", 1_000_000),
+            ("s", 1_000_000_000),
+            ("m", 60_000_000_000),
+            ("h", 3_600_000_000_000i128),
+        ]
+        .into_iter()
+        .find(|(unit, _)| rest.starts_with(unit))?;
+        rest = &rest[unit.len()..];
+        if !whole.is_empty() {
+            total = total.checked_add(whole.parse::<i128>().ok()?.checked_mul(nanos)?)?;
+        }
+        if !fraction.is_empty() {
+            // Go accumulates decimal digits up to 2^63 and ignores the
+            // remaining digits. Only the final scaling uses floating point,
+            // with division before multiplication (time/format.go:1578-1601,
+            // 1704-1714 in Go 1.26.8). Parsing 0.fraction first can lose a ns.
+            let mut digits = 0i128;
+            let mut scale = 1.0;
+            for digit in fraction.bytes() {
+                let next = digits * 10 + i128::from(digit - b'0');
+                if next > 1i128 << 63 {
+                    break;
+                }
+                digits = next;
+                scale *= 10.0;
+            }
+            total = total.checked_add((digits as f64 * (nanos as f64 / scale)) as i128)?;
+        }
+    }
+    let signed = if negative { -total } else { total };
+    Some(Duration::nanoseconds(i64::try_from(signed).ok()?))
 }
 
 /// Exact disposable delivery identity for one Nexus task-queue partition.
 ///
 /// Deployment coordinates are absent together for unversioned work. They are
 /// deliberately excluded from [`NexusTaskToken`], whose public bytes remain the
-/// v1.31.0 namespace/queue/task-ID contract.
+/// v1.32.0 namespace/queue/task-ID contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NexusQueueKey {
     /// Namespace containing the task queue.
@@ -1175,6 +1492,16 @@ impl NexusQueueKey {
         }
     }
 
+    /// What puts any two different queues in the same order on every run.
+    fn in_order(&self) -> (NamespaceId, &TaskQueueName, Option<&str>, Option<&str>) {
+        (
+            self.namespace_id,
+            &self.task_queue,
+            self.deployment.as_ref().map(|name| name.0.as_str()),
+            self.build_id.as_ref().map(|id| id.0.as_str()),
+        )
+    }
+
     /// Convert the final broker key into Worker authorization evidence.
     #[must_use]
     pub fn worker_task_origin(&self) -> WorkerTaskOrigin {
@@ -1196,10 +1523,17 @@ impl NexusQueueKey {
 
 #[derive(Clone)]
 pub struct NexusTaskBroker {
+    pub(crate) breakers: crate::circuit_breaker::Breakers,
     #[cfg(any(test, feature = "test-support"))]
     hint_gate: Option<Arc<dyn HintGate>>,
     identities: Arc<dyn tokeira_types::IdentitySource>,
     shutdown: Option<crate::RuntimeShutdownHandle>,
+    registry: Arc<RwLock<Option<crate::DeploymentRegistry>>>,
+    // Set once, before the node serves, when its queues can have homes elsewhere.
+    fleet: Arc<OnceLock<Fleet>>,
+    relayed: Arc<dispatch::RelayedLimits>,
+    relayed_queries: Arc<dispatch::RelayedLimits>,
+    pub(crate) places: WorkerCallPlaces,
     inner: Arc<AsyncMutex<NexusBrokerState>>,
     config_store: Arc<RwLock<Arc<dyn TaskQueueConfigStore>>>,
     observation_sink: Arc<RwLock<Arc<dyn crate::DemandObservationSink>>>,
@@ -1224,10 +1558,16 @@ impl std::fmt::Debug for NexusTaskBroker {
 impl Default for NexusTaskBroker {
     fn default() -> Self {
         Self {
+            breakers: Default::default(),
             #[cfg(any(test, feature = "test-support"))]
             hint_gate: None,
             identities: Arc::new(tokeira_types::RandomIdentities),
             shutdown: None,
+            registry: Arc::default(),
+            fleet: Arc::default(),
+            relayed: Arc::default(),
+            relayed_queries: Arc::default(),
+            places: WorkerCallPlaces::default(),
             inner: Arc::new(AsyncMutex::new(NexusBrokerState::default())),
             config_store: Arc::new(RwLock::new(Arc::new(
                 InMemoryTaskQueueConfigStore::default(),
@@ -1240,29 +1580,99 @@ impl Default for NexusTaskBroker {
     }
 }
 
+type QueuedOffers = HashMap<i64, HashMap<String, NexusQueueKey>>;
+
+/// Only registry-selected work can move. Explicit version handouts keep
+/// their requested destination even if they share the same physical queue.
+#[derive(Debug)]
+pub(crate) struct NexusDispatch {
+    pub(crate) key: NexusQueueKey,
+    snapshot: Option<Arc<RoutingSnapshot>>,
+    /// The task goes to its queue's home, on whichever node, which picks the version.
+    carried: bool,
+}
+
+impl NexusDispatch {
+    pub(crate) fn fixed(key: NexusQueueKey) -> Self {
+        Self {
+            key,
+            snapshot: None,
+            carried: false,
+        }
+    }
+
+    fn carried(namespace_id: NamespaceId, task_queue: TaskQueueName) -> Self {
+        Self {
+            carried: true,
+            ..Self::fixed(NexusQueueKey::unversioned(namespace_id, task_queue))
+        }
+    }
+}
+
+#[derive(Debug)]
+struct WaitingNexusTask {
+    task: NexusTask,
+    snapshot: Option<Arc<RoutingSnapshot>>,
+    /// For the timeouts in the worker's headers. A fixture may have none.
+    window: Option<dispatch::Window>,
+    /// What this node keeps about a task that another node gave to it.
+    relayed: Option<dispatch::Relayed>,
+}
+
+impl WaitingNexusTask {
+    fn new(task: NexusTask, snapshot: Option<Arc<RoutingSnapshot>>) -> Self {
+        Self {
+            task,
+            snapshot,
+            window: None,
+            relayed: None,
+        }
+    }
+
+    fn within(self, window: Option<dispatch::Window>) -> Self {
+        Self { window, ..self }
+    }
+}
+
+#[derive(Debug, Default)]
+struct NexusQueueWake {
+    notify: Arc<Notify>,
+    last_poll: Option<tokio::time::Instant>,
+}
+
 #[derive(Debug)]
 struct NexusBrokerState {
-    ready: HashMap<NexusQueueKey, VecDeque<NexusTask>>,
+    ready: HashMap<NexusQueueKey, VecDeque<WaitingNexusTask>>,
+    // One refresh loop per namespace with waiting registry-selected work.
+    watching: HashMap<NamespaceId, Arc<RoutingSnapshot>>,
     /// Private result routes keyed by the UUID carried in the protobuf token.
     /// A response atomically removes its entry so duplicate and late responses
     /// cannot resolve a different delivery.
     outstanding: HashMap<String, NexusTaskCorrelation>,
+    /// The carriers of the routes whose tasks can go to other nodes.
+    carried: HashMap<String, dispatch::Carried>,
+    // Both indexes change under the same mutex as the route. Only queued
+    // offers belong to a close hook, and those at another node count as queued. The
+    // driver also needs polled routes.
+    queued: HashMap<RunKey, QueuedOffers>,
+    deliveries: BTreeMap<tokeira_kernel::OperationIncarnation, String>,
     /// Per-queue wake handles (see `tokeira-runtime::broker`'s per-queue wake
     /// pattern): a publish wakes only pollers on that namespace+task-queue.
-    wakes: HashMap<NexusQueueKey, Arc<Notify>>,
-    /// Worker identities whose current and subsequent long polls must return
-    /// empty after an enabled `ShutdownWorker` cancellation.
-    denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
+    wakes: HashMap<NexusQueueKey, NexusQueueWake>,
+    /// Worker identities whose current and next long polls must return empty
+    /// after an enabled `ShutdownWorker` cancellation.
+    denied_workers: DeniedWorkers,
+    /// The node is stopping: every poll is denied, one without a worker's name
+    /// too, and there is no way back.
+    polls_stopped: bool,
     rate_origin: tokio::time::Instant,
     rate_limits: DispatchRateLimits,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: crate::poller_scaling::ScalingBook<NexusQueueKey>,
 }
 
-/// Count a Nexus task as added to queue `key`, as v1.31.0 counts every task
-/// matching dispatches (`DispatchNexusTask`,
-/// `physical_task_queue_manager.go:591` @ v1.31.0). Nexus tasks carry no
-/// priority, so they count under the default key.
+// Nexus offers carry no priority, including those for a named deployment
+// (service/matching/physical_task_queue_manager.go:617-624,974-976 @ v1.32.0).
 fn count_nexus_added(inner: &mut NexusBrokerState, key: &NexusQueueKey) {
     let now = tokio::time::Instant::now();
     inner
@@ -1271,17 +1681,116 @@ fn count_nexus_added(inner: &mut NexusBrokerState, key: &NexusQueueKey) {
         .added(crate::task_ordering::DEFAULT_PRIORITY_KEY, now);
 }
 
+impl NexusBrokerState {
+    fn mark_poll(&mut self, key: &NexusQueueKey) {
+        self.wakes.entry(key.clone()).or_default().last_poll = Some(tokio::time::Instant::now());
+    }
+
+    fn has_recent_poll(&self, key: &NexusQueueKey) -> bool {
+        // A named poll suppresses the no-poller hook for five seconds
+        // after it ends, even if no worker is currently waiting.
+        // common/dynamicconfig/constants.go:1461-1465, service/matching/physical_task_queue_manager.go:646-654,
+        // service/matching/poller_history.go:49-60 @ v1.32.0
+        self.wakes
+            .get(key)
+            .and_then(|queue| queue.last_poll)
+            .is_some_and(|last| last.elapsed() < tokio::time::Duration::from_secs(5))
+    }
+}
+
 impl Default for NexusBrokerState {
     fn default() -> Self {
         Self {
             ready: HashMap::new(),
+            watching: HashMap::new(),
             outstanding: HashMap::new(),
+            carried: HashMap::new(),
+            queued: HashMap::new(),
+            deliveries: BTreeMap::new(),
             wakes: HashMap::new(),
-            denied_workers: HashSet::new(),
+            denied_workers: DeniedWorkers::default(),
+            polls_stopped: false,
             rate_origin: tokio::time::Instant::now(),
             rate_limits: DispatchRateLimits::default(),
             scaling: crate::poller_scaling::ScalingBook::default(),
         }
+    }
+}
+
+impl NexusBrokerState {
+    // Index the actual destination, including a redirect that beat enqueue
+    // to the lock. Otherwise a run close can leave a pollable orphan behind.
+    fn queue_offer(&mut self, key: &NexusQueueKey, waiting: WaitingNexusTask) {
+        self.index_offer(key, &waiting.task.token.task_id);
+        count_nexus_added(self, key);
+        self.ready
+            .entry(key.clone())
+            .or_default()
+            .push_back(waiting);
+    }
+
+    fn index_offer(&mut self, key: &NexusQueueKey, id: &String) {
+        if let Some(NexusTaskCorrelation::Workflow {
+            run_key,
+            scheduled_event_id,
+            ..
+        }) = self.outstanding.get(id)
+        {
+            self.queued
+                .entry(*run_key)
+                .or_default()
+                .entry(*scheduled_event_id)
+                .or_default()
+                .insert(id.clone(), key.clone());
+        }
+    }
+
+    fn delivery(
+        &self,
+        incarnation: &tokeira_kernel::OperationIncarnation,
+    ) -> Option<(&String, &NexusDeliveryAuthority)> {
+        let id = self.deliveries.get(incarnation)?;
+        match self.outstanding.get(id)? {
+            NexusTaskCorrelation::Workflow {
+                authority: Some(authority),
+                ..
+            } => Some((id, authority)),
+            _ => None,
+        }
+    }
+
+    fn unqueue(&mut self, id: &str) -> Option<NexusQueueKey> {
+        let NexusTaskCorrelation::Workflow {
+            run_key,
+            scheduled_event_id,
+            ..
+        } = self.outstanding.get(id)?
+        else {
+            return None;
+        };
+        let events = self.queued.get_mut(run_key)?;
+        let offers = events.get_mut(scheduled_event_id)?;
+        let key = offers.remove(id)?;
+        if offers.is_empty() {
+            events.remove(scheduled_event_id);
+        }
+        if events.is_empty() {
+            self.queued.remove(run_key);
+        }
+        Some(key)
+    }
+
+    fn take_route(&mut self, id: &str) -> Option<NexusTaskCorrelation> {
+        let route = self.outstanding.remove(id)?;
+        self.carried.remove(id);
+        if let NexusTaskCorrelation::Workflow {
+            authority: Some(authority),
+            ..
+        } = &route
+        {
+            self.deliveries.remove(&authority.row.incarnation);
+        }
+        Some(route)
     }
 }
 
@@ -1298,6 +1807,23 @@ fn nexus_hint_queue(key: &NexusQueueKey) -> ResourceKey {
         domain: "nexus-queue".into(),
         key: format!("{key:?}"),
     }
+}
+
+fn nexus_metric_key(key: &NexusQueueKey) -> Option<tokeira_types::WorkerComputeQueueKey> {
+    let (Some(deployment_name), Some(build_id)) = (&key.deployment, &key.build_id) else {
+        return None;
+    };
+    Some(
+        crate::DemandObservation {
+            namespace_id: key.namespace_id,
+            task_queue: key.task_queue.clone(),
+            task_type: WorkerComputeTaskType::Nexus,
+            deployment_name: deployment_name.clone(),
+            build_id: build_id.clone(),
+            match_kind: crate::DemandMatchKind::NoSync,
+        }
+        .queue_key(),
+    )
 }
 
 fn nexus_config_key(key: &NexusQueueKey) -> TaskQueueConfigKey {
@@ -1353,12 +1879,424 @@ impl NexusTaskBroker {
         mut self,
         identities: Arc<dyn tokeira_types::IdentitySource>,
         shutdown: crate::RuntimeShutdownHandle,
+        registry: Arc<RwLock<Option<crate::DeploymentRegistry>>>,
     ) -> Self {
+        self.registry = registry;
         self.identities = identities;
-        if shutdown.is_manual() {
-            self.shutdown = Some(shutdown);
-        }
+        self.shutdown = Some(shutdown);
         self
+    }
+
+    /// Nexus dispatch uses the endpoint's queue with no workflow directive,
+    /// even for a pinned caller. Resolve before publishing the response route
+    /// so a failed read cannot leave an outstanding task.
+    /// service/matching/task_queue_partition_manager.go:1118-1128,2144-2166 @ v1.32.0
+    ///
+    /// In a fleet the queue's home resolves it, since only that node knows which
+    /// version's workers wait.
+    pub(crate) async fn dispatch_queue(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: TaskQueueName,
+    ) -> Result<NexusDispatch> {
+        if self.fleet.get().is_some() {
+            return Ok(NexusDispatch::carried(namespace_id, task_queue));
+        }
+        self.own_queue(namespace_id, task_queue).await
+    }
+
+    /// [`Self::dispatch_queue`] for a task that this node's own workers get.
+    async fn own_queue(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: TaskQueueName,
+    ) -> Result<NexusDispatch> {
+        let registry = self
+            .registry
+            .read()
+            .expect("deployment registry lock poisoned")
+            .clone();
+        let Some(registry) = registry else {
+            return Ok(NexusDispatch::fixed(NexusQueueKey::unversioned(
+                namespace_id,
+                task_queue,
+            )));
+        };
+        let snapshot = registry.routing_snapshot(namespace_id).await?;
+        Ok(self.dispatch_from_snapshot(namespace_id, task_queue, snapshot))
+    }
+
+    fn dispatch_from_snapshot(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: TaskQueueName,
+        snapshot: Arc<RoutingSnapshot>,
+    ) -> NexusDispatch {
+        let config = snapshot.nexus_routing(&task_queue.0);
+        NexusDispatch {
+            key: self.select_queue(namespace_id, task_queue, config),
+            snapshot: Some(snapshot),
+            carried: false,
+        }
+    }
+
+    fn select_queue(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: TaskQueueName,
+        routing: StoredRoutingConfig,
+    ) -> NexusQueueKey {
+        // For an empty workflow ID the threshold is a random fraction in
+        // [0, 1), compared directly to the percentage. The low 53 bits of
+        // a random UUID avoid its fixed version and variant bits and fit f64.
+        // common/worker_versioning/worker_versioning.go:857-869,949-956 @ v1.32.0
+        let percentage = routing.ramping_version_percentage;
+        let ramp = percentage >= 1.0
+            || (percentage > 0.0 && {
+                let bits = self.identities.next_uuid().as_u128() & ((1 << 53) - 1);
+                (bits as f64) / ((1u64 << 53) as f64) <= f64::from(percentage)
+            });
+        let target = if ramp {
+            routing.ramping_version
+        } else {
+            routing.current_version
+        };
+        NexusQueueKey {
+            namespace_id,
+            task_queue,
+            deployment: target
+                .as_ref()
+                .map(|v| DeploymentId(v.deployment_name.0.clone())),
+            build_id: target.map(|v| BuildId(v.build_id.0)),
+        }
+    }
+
+    fn has_waiter(&self, key: &NexusQueueKey) -> bool {
+        self.waiting_polls(key) > 0
+    }
+
+    fn waiting_polls(&self, key: &NexusQueueKey) -> usize {
+        self.waiters
+            .lock()
+            .expect("Nexus waiter-count lock poisoned")
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    // Each physical placement counts once. A recent poll can suppress
+    // demand without suppressing that add, and a new selection of the
+    // same queue can repeat the hook without adding a second offer.
+    // service/matching/task_queue_partition_manager.go:1133-1141,1152-1163 @ v1.32.0
+    fn record_publication(&self, key: &NexusQueueKey, recent_poll: bool) {
+        if let Some(metric_key) = nexus_metric_key(key) {
+            self.queue_metrics
+                .read()
+                .expect("Nexus queue-metrics lock poisoned")
+                .record_add(metric_key);
+        }
+        if self.has_waiter(key) {
+            self.observe_demand(key, crate::DemandMatchKind::Sync);
+        } else if !recent_poll {
+            self.observe_demand(key, crate::DemandMatchKind::NoSync);
+        }
+    }
+
+    fn observe_demand(&self, key: &NexusQueueKey, match_kind: crate::DemandMatchKind) {
+        if let (Some(deployment_name), Some(build_id)) =
+            (key.deployment.clone(), key.build_id.clone())
+        {
+            let observation = crate::DemandObservation {
+                namespace_id: key.namespace_id,
+                task_queue: key.task_queue.clone(),
+                task_type: WorkerComputeTaskType::Nexus,
+                deployment_name,
+                build_id,
+                match_kind,
+            };
+            let sink = self
+                .observation_sink
+                .read()
+                .expect("Nexus observation-sink lock poisoned")
+                .clone();
+            let _ = sink.try_observe(observation);
+        }
+    }
+
+    fn enqueue(
+        &self,
+        inner: &mut NexusBrokerState,
+        mut key: NexusQueueKey,
+        mut waiting: WaitingNexusTask,
+    ) -> (NexusQueueKey, Arc<Notify>, bool) {
+        if let Some(selected) = &waiting.snapshot {
+            let ns = key.namespace_id;
+            if let Some(current) = inner.watching.get(&ns) {
+                // A refreshed subscription can win the broker lock between
+                // selection and publication. Do not strand a late enqueue
+                // on a snapshot for which the watcher has already fired.
+                self.redirect(&mut key, &mut waiting, &mut inner.outstanding, current);
+            } else {
+                inner.watching.insert(ns, selected.clone());
+                let shutdown = self
+                    .shutdown
+                    .as_ref()
+                    .expect("registry belongs to a runtime stack");
+                let cancel = shutdown.cancellation_token();
+                let broker = self.clone();
+                let _watcher = shutdown.spawn(async move {
+                    tokio::select! {
+                        _ = cancel.cancelled() => {}
+                        _ = broker.watch_routing(ns) => {}
+                    }
+                });
+            }
+        }
+        inner.queue_offer(&key, waiting);
+        let wake = inner.wakes.entry(key.clone()).or_default().notify.clone();
+        // A concurrent refresh can change the destination before enqueue.
+        // Check the final queue under the same lock as publication.
+        let recent_poll = inner.has_recent_poll(&key);
+        (key, wake, recent_poll)
+    }
+
+    async fn watch_routing(&self, ns: NamespaceId) {
+        let mut retry_at = None;
+        loop {
+            let Some(snapshot) = self.inner.lock().await.watching.get(&ns).cloned() else {
+                return;
+            };
+            snapshot.changed().await;
+            // A failed refresh leaves an expired or invalidated snapshot.
+            // Pace this watcher from completion even if a local write
+            // immediately invalidates each new answer.
+            if let Some(deadline) = retry_at {
+                tokio::time::sleep_until(deadline).await;
+            }
+            let registry = self
+                .registry
+                .read()
+                .expect("deployment registry lock poisoned")
+                .clone()
+                .expect("registry attached before dispatch");
+            {
+                let mut inner = self.inner.lock().await;
+                // Expiry must be able to stop the watcher even if storage
+                // never recovers. Leave explicitly targeted tasks alone.
+                let now = registry.now();
+                let NexusBrokerState {
+                    ready, outstanding, ..
+                } = &mut *inner;
+                let mut watching = false;
+                let mut expired = Vec::new();
+                ready.retain(|key, tasks| {
+                    if key.namespace_id != ns {
+                        return true;
+                    }
+                    tasks.retain(|waiting| {
+                        if waiting.snapshot.is_none() {
+                            return true;
+                        }
+                        if Self::live(&waiting.task, outstanding, now) {
+                            watching = true;
+                            return true;
+                        }
+                        expired.push((key.clone(), waiting.task.token.task_id.clone()));
+                        false
+                    });
+                    !tasks.is_empty()
+                });
+                // Finish cleanup under the same lock, keeping the workflow
+                // delivery for settlement even when there is no next read.
+                for (key, id) in expired {
+                    self.expire_waiting(&mut inner, &key, &id);
+                }
+                if !watching {
+                    inner.watching.remove(&ns);
+                    return;
+                }
+            }
+            // A refresh must never hold the broker lock over storage I/O.
+            // A cancelled lease or completed handout disappears from ready
+            // during the await and cannot be resurrected by this pass.
+            let refreshed = registry.routing_after_local_writes(ns).await;
+            retry_at = Some(tokio::time::Instant::now() + ROUTING_CACHE_TTL);
+            let Ok(next) = refreshed else {
+                continue;
+            };
+            // An overlapping write can let a foreground caller finish on
+            // its old read, but never redirect the backlog on that read.
+            if next.invalidated() || !next.newer_than(&snapshot) {
+                continue;
+            }
+            let mut inner = self.inner.lock().await;
+            inner.watching.insert(ns, next.clone());
+            // Stable iteration keeps ramp draws and FIFO insertion independent
+            // of the hash seed when several old builds move to the same queue.
+            let mut keys: Vec<_> = inner
+                .ready
+                .keys()
+                .filter(|k| k.namespace_id == ns)
+                .cloned()
+                .collect();
+            keys.sort_by(|a, b| {
+                a.task_queue
+                    .cmp(&b.task_queue)
+                    .then_with(|| {
+                        a.deployment
+                            .as_ref()
+                            .map(|v| &v.0)
+                            .cmp(&b.deployment.as_ref().map(|v| &v.0))
+                    })
+                    .then_with(|| {
+                        a.build_id
+                            .as_ref()
+                            .map(|v| &v.0)
+                            .cmp(&b.build_id.as_ref().map(|v| &v.0))
+                    })
+            });
+            let mut moved = Vec::new();
+            let mut repeated = Vec::new();
+            for key in keys {
+                let Some(mut tasks) = inner.ready.remove(&key) else {
+                    continue;
+                };
+                while let Some(mut waiting) = tasks.pop_front() {
+                    let mut destination = key.clone();
+                    if waiting.snapshot.is_some()
+                        && !Self::live(&waiting.task, &inner.outstanding, registry.now())
+                    {
+                        self.expire_waiting(&mut inner, &key, &waiting.task.token.task_id);
+                        continue;
+                    }
+                    let reprocessed = self.redirect(
+                        &mut destination,
+                        &mut waiting,
+                        &mut inner.outstanding,
+                        &next,
+                    );
+                    if destination == key {
+                        // There is no new handout to count as a sync match.
+                        // Repeat only the no-poller hook on this queue.
+                        if reprocessed && !inner.has_recent_poll(&key) {
+                            repeated.push(key.clone());
+                        }
+                        inner
+                            .ready
+                            .entry(key.clone())
+                            .or_default()
+                            .push_back(waiting);
+                    } else {
+                        self.record_removal(&key);
+                        moved.push((destination, waiting));
+                    }
+                }
+            }
+            let mut destinations = Vec::with_capacity(moved.len());
+            for (key, task) in moved {
+                inner.queue_offer(&key, task);
+                let wake = inner.wakes.get(&key).map(|queue| queue.notify.clone());
+                let recent_poll = inner.has_recent_poll(&key);
+                destinations.push((key, wake, recent_poll));
+            }
+            drop(inner);
+            for key in repeated {
+                if !self.has_waiter(&key) {
+                    self.observe_demand(&key, crate::DemandMatchKind::NoSync);
+                }
+            }
+            for (key, wake, recent_poll) in destinations {
+                self.record_publication(&key, recent_poll);
+                if let Some(wake) = wake {
+                    wake.notify_waiters();
+                }
+            }
+        }
+    }
+
+    // Poll and refresh both retire the offer. A workflow still needs its
+    // original route and deadline for the publisher's fenced timeout write.
+    fn expire_waiting(&self, inner: &mut NexusBrokerState, key: &NexusQueueKey, id: &str) {
+        if inner.unqueue(id).is_none() {
+            inner.take_route(id);
+        }
+        self.record_removal(key);
+    }
+
+    fn live(
+        task: &NexusTask,
+        outstanding: &HashMap<String, NexusTaskCorrelation>,
+        now: OffsetDateTime,
+    ) -> bool {
+        match outstanding.get(&task.token.task_id) {
+            Some(NexusTaskCorrelation::Workflow {
+                authority: Some(owner),
+                ..
+            }) => owner.waiting_at(now),
+            Some(_) => {
+                !matches!(&task.request, NexusTaskRequest::Http(http) if http.dispatch_deadline <= now)
+            }
+            None => false,
+        }
+    }
+
+    // Matching reprocesses a blocked task on changed queue data. Compare
+    // that queue's effective delivery, including its revision, so unrelated
+    // writes and unchanged refreshes never redraw a random partial ramp.
+    // service/matching/task_queue_partition_manager.go:1116-1128,1152-1156 @ v1.32.0
+    fn redirect(
+        &self,
+        key: &mut NexusQueueKey,
+        waiting: &mut WaitingNexusTask,
+        outstanding: &mut HashMap<String, NexusTaskCorrelation>,
+        next: &Arc<RoutingSnapshot>,
+    ) -> bool {
+        let Some(previous) = &waiting.snapshot else {
+            return false;
+        };
+        // A foreground read may already have routed a new arrival with a
+        // later listing while the watcher was waiting for the broker lock.
+        if !next.newer_than(previous) {
+            return false;
+        }
+        let config = next.nexus_routing(&key.task_queue.0);
+        let changed = previous.nexus_routing(&key.task_queue.0) != config;
+        waiting.snapshot = Some(next.clone());
+        if !changed {
+            return false;
+        }
+        *key = self.select_queue(key.namespace_id, key.task_queue.clone(), config);
+        // The private authorization evidence and the handout move together
+        // under the same lock. The token and single-use response route stay put.
+        waiting.task.origin = key.worker_task_origin();
+        if let Some(
+            NexusTaskCorrelation::Workflow { origin, .. }
+            | NexusTaskCorrelation::Http { origin, .. }
+            | NexusTaskCorrelation::WorkerCompute { origin, .. },
+        ) = outstanding.get_mut(&waiting.task.token.task_id)
+        {
+            origin.clone_from(&waiting.task.origin);
+        }
+        true
+    }
+
+    /// Read this host's breaker without creating it. Describe treats the
+    /// single recovery probe as blocked until its result arrives.
+    pub fn nexus_blocked(&self, namespace: NamespaceId, endpoint: &str, cancel: bool) -> bool {
+        self.breakers
+            .blocked(&crate::circuit_breaker::Destination::nexus(
+                namespace, endpoint, cancel,
+            ))
+    }
+
+    /// Whether this host has looked for the endpoint without finding it and holds
+    /// the operations that wait for it. Which ones do is for
+    /// [`NexusEndpointRegistry::known_to_wait`] to say.
+    pub fn is_endpoint_missing(&self, endpoint: &str) -> bool {
+        self.breakers
+            .blocked(&crate::circuit_breaker::Destination::missing_endpoint(
+                endpoint,
+            ))
     }
 
     /// Share the live volatile task-queue configuration store.
@@ -1387,9 +2325,9 @@ impl NexusTaskBroker {
 
     /// Publish an already-authored task without a completion route.
     ///
-    /// This remains for poll-only tests and one-way fixtures. Production
-    /// workflow dispatch uses [`Self::publish_workflow`] so a response route is
-    /// registered before the task becomes visible.
+    /// Poll-only fixtures need no delivery deadline. Production workflow
+    /// dispatch registers the route and its deadline together before the
+    /// task becomes visible.
     pub async fn publish(
         &self,
         namespace_id: NamespaceId,
@@ -1400,16 +2338,19 @@ impl NexusTaskBroker {
         task.origin = key.worker_task_origin();
         let mut inner = self.inner.lock().await;
         count_nexus_added(&mut inner, &key);
-        inner.ready.entry(key.clone()).or_default().push_back(task);
-        let wake = inner.wakes.entry(key.clone()).or_default().clone();
+        inner
+            .ready
+            .entry(key.clone())
+            .or_default()
+            .push_back(WaitingNexusTask::new(task, None));
+        let wake = inner.wakes.entry(key.clone()).or_default().notify.clone();
         drop(inner);
         wake.notify_waiters();
     }
 
-    /// Publish a workflow-originated task and retain its private response route.
-    ///
-    /// Correlation insertion and queue visibility happen under the same lock;
-    /// therefore even an immediately responding worker cannot beat registration.
+    /// Publish a workflow fixture with a response route and no deadline.
+    /// The fixture must consume the route itself. Only recoverable workflow
+    /// dispatch supplies the authority needed for an expiry sweep.
     pub async fn publish_workflow(
         &self,
         namespace_id: NamespaceId,
@@ -1431,7 +2372,7 @@ impl NexusTaskBroker {
         .await;
     }
 
-    /// Publish workflow-originated work to one exact Deployment Version.
+    /// Publish a deadline-free workflow fixture to one exact Deployment Version.
     ///
     /// The version affects disposable handout identity only. Worker-visible token
     /// bytes and private response correlation remain identical to unversioned work.
@@ -1445,26 +2386,130 @@ impl NexusTaskBroker {
         request: NexusTaskRequest,
     ) {
         self.publish_workflow_with_authority(
-            key,
+            NexusDispatch::fixed(key),
             run_key,
             operation_id,
             scheduled_event_id,
             attempt,
             request,
             None,
+            BTreeMap::new(),
         )
         .await;
     }
 
+    // A handout removes the queue entry, but the incarnation continues
+    // to suppress duplicate dispatch until reply, expiry or ownership loss.
+    #[cfg(test)]
+    pub(crate) async fn workflow_delivery(
+        &self,
+        row: &tokeira_storage::OperationRow,
+    ) -> Option<NexusDeliveryAuthority> {
+        let inner = self.inner.lock().await;
+        let (_, authority) = inner.delivery(&row.incarnation)?;
+        authority
+            .attempt
+            .acquisition
+            .valid()
+            .then(|| authority.clone())
+    }
+
+    pub(crate) async fn retire_delivery(&self, delivery: &NexusDeliveryAuthority) {
+        let mut inner = self.inner.lock().await;
+        if let Some((id, current)) = inner.delivery(&delivery.row.incarnation)
+            && current == delivery
+        {
+            let ids = HashSet::from([id.clone()]);
+            self.remove_routes(&mut inner, &ids);
+        }
+    }
+
+    // A commit can race publication or its notification can be lost. Only
+    // the periodic sweep visits unrelated incarnations under the broker lock.
+    async fn sweep_deliveries(&self) {
+        let mut inner = self.inner.lock().await;
+        let now = tokio::time::Instant::now();
+        let ids: HashSet<String> = inner
+            .deliveries
+            .values()
+            .filter(|id| {
+                matches!(inner.outstanding.get(*id), Some(NexusTaskCorrelation::Workflow {
+                authority: Some(delivery), ..
+            }) if delivery.disposable(now))
+            })
+            .cloned()
+            .collect();
+        for id in &ids {
+            if let Some(NexusTaskCorrelation::Workflow {
+                authority: Some(delivery),
+                ..
+            }) = inner.outstanding.get(id)
+                && inner.window_end(id).counts_against_endpoint()
+            {
+                // The broker can outlive a lost timeout notification. Only
+                // a still-owned request expiry is a destination failure.
+                delivery.report_destination(true, delivery.deadline());
+            }
+        }
+        self.remove_routes(&mut inner, &ids);
+    }
+
+    /// Tasks that this node knows, and those of them that no worker has taken yet.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn route_counts(&self) -> (usize, usize) {
+        let inner = self.inner.lock().await;
+        (
+            inner.outstanding.len(),
+            inner.ready.values().map(VecDeque::len).sum(),
+        )
+    }
+
+    // Only queued tasks contribute to removal. A polled task has already
+    // been counted as dispatched, even when the worker never replies.
+    fn remove_routes(&self, inner: &mut NexusBrokerState, ids: &HashSet<String>) {
+        let mut queues = HashSet::new();
+        for id in ids {
+            if let Some(queue) = inner.unqueue(id) {
+                queues.insert(queue);
+            }
+            inner.take_route(id);
+        }
+        for key in queues {
+            if let Some(ready) = inner.ready.get_mut(&key) {
+                ready.retain(|waiting| {
+                    if ids.contains(&waiting.task.token.task_id) {
+                        self.record_removal(&key);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if ready.is_empty() {
+                    inner.ready.remove(&key);
+                }
+            }
+        }
+    }
+
+    fn record_removal(&self, key: &NexusQueueKey) {
+        if let Some(metric_key) = nexus_metric_key(key) {
+            self.queue_metrics
+                .read()
+                .expect("Nexus queue-metrics lock poisoned")
+                .record_removal(metric_key);
+        }
+    }
+
     pub(crate) async fn publish_recoverable_workflow(
         &self,
-        key: NexusQueueKey,
+        key: NexusDispatch,
         run_key: RunKey,
         operation_id: String,
         scheduled_event_id: i64,
         attempt: NexusWorkflowAttempt,
         request: NexusTaskRequest,
         authority: NexusDeliveryAuthority,
+        header: BTreeMap<String, String>,
     ) {
         self.publish_workflow_with_authority(
             key,
@@ -1474,23 +2519,33 @@ impl NexusTaskBroker {
             attempt,
             request,
             Some(authority),
+            header,
         )
         .await;
     }
 
     async fn publish_workflow_with_authority(
         &self,
-        key: NexusQueueKey,
+        dispatch: NexusDispatch,
         run_key: RunKey,
         operation_id: String,
         scheduled_event_id: i64,
         attempt: NexusWorkflowAttempt,
         request: NexusTaskRequest,
         authority: Option<NexusDeliveryAuthority>,
+        header: BTreeMap<String, String>,
     ) {
+        let NexusDispatch {
+            key,
+            snapshot,
+            carried,
+        } = dispatch;
         let task_kind = match &request {
             NexusTaskRequest::StartOperation { .. } => NexusWorkflowTaskKind::StartOperation,
             NexusTaskRequest::CancelOperation { .. } => NexusWorkflowTaskKind::CancelOperation,
+            NexusTaskRequest::Relayed { .. } => {
+                unreachable!("the answer to a relayed task goes to the node that sent it")
+            }
             NexusTaskRequest::Http(request) => match request.variant {
                 NexusHttpTaskRequestVariant::StartOperation { .. } => {
                     NexusWorkflowTaskKind::StartOperation
@@ -1500,38 +2555,23 @@ impl NexusTaskBroker {
                 }
             },
         };
-        let has_waiter = self
-            .waiters
-            .lock()
-            .expect("Nexus waiter-count lock poisoned")
-            .get(&key)
-            .copied()
-            .unwrap_or(0)
-            > 0;
-        #[cfg(any(test, feature = "test-support"))]
-        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         let mut inner = self.inner.lock().await;
-        if let Some(authority) = &authority {
-            // Local suppression lasts only for a bounded worker attempt. Losing
-            // the broker or its reply route leaves the durable operation intact.
-            let mut expired = HashSet::new();
-            for (id, correlation) in &inner.outstanding {
-                if let NexusTaskCorrelation::Workflow {
-                    authority: Some(existing),
-                    ..
-                } = correlation
-                {
-                    if !existing.active() {
-                        expired.insert(id.clone());
-                    } else if existing.row.incarnation == authority.row.incarnation {
-                        return;
-                    }
-                }
+        // A reply may have consumed the route since discovery began.
+        // Check its hold under the same lock as consume.
+        if authority
+            .as_ref()
+            .is_some_and(|a| a.attempt.nexus_reply_pending())
+        {
+            return;
+        }
+        if let Some(authority) = &authority
+            && let Some((id, existing)) = inner.delivery(&authority.row.incarnation)
+        {
+            if !existing.disposable(tokio::time::Instant::now()) {
+                return;
             }
-            inner.outstanding.retain(|id, _| !expired.contains(id));
-            for queue in inner.ready.values_mut() {
-                queue.retain(|task| !expired.contains(&task.token.task_id));
-            }
+            let ids = HashSet::from([id.clone()]);
+            self.remove_routes(&mut inner, &ids);
         }
         let task_id = loop {
             let candidate = self.identities.next_uuid().to_string();
@@ -1544,6 +2584,13 @@ impl NexusTaskBroker {
             task_queue: key.task_queue.0.clone(),
             task_id: task_id.clone(),
         };
+        if let Some(authority) = &authority {
+            inner
+                .deliveries
+                .insert(authority.row.incarnation, task_id.clone());
+        }
+        let window = authority.as_ref().map(dispatch::Window::of_delivery);
+        let caller = authority.clone();
         inner.outstanding.insert(
             task_id,
             NexusTaskCorrelation::Workflow {
@@ -1556,44 +2603,34 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
-        count_nexus_added(&mut inner, &key);
-        inner
-            .ready
-            .entry(key.clone())
-            .or_default()
-            .push_back(NexusTask {
-                token,
-                request,
-                origin: key.worker_task_origin(),
-            });
-        let wake = inner.wakes.entry(key.clone()).or_default().clone();
-        drop(inner);
-        if let (Some(deployment_name), Some(build_id)) =
-            (key.deployment.clone(), key.build_id.clone())
-        {
-            let observation = crate::DemandObservation {
-                namespace_id: key.namespace_id,
-                task_queue: key.task_queue,
-                task_type: WorkerComputeTaskType::Nexus,
-                deployment_name,
-                build_id,
-                match_kind: if has_waiter {
-                    crate::DemandMatchKind::Sync
-                } else {
-                    crate::DemandMatchKind::NoSync
-                },
-            };
-            self.queue_metrics
-                .read()
-                .expect("Nexus queue-metrics lock poisoned")
-                .record_add(observation.queue_key());
-            let sink = self
-                .observation_sink
-                .read()
-                .expect("Nexus observation-sink lock poisoned")
-                .clone();
-            let _ = sink.try_observe(observation);
+        if let (Some(window), Some(caller)) = (window, &caller) {
+            // The driver writes the failure of the attempt. It comes back for that when
+            // the window ends, however many other rows wait.
+            caller.attempt.wake_at(window.ends);
+            if let Some(place) = &caller.attempt.place {
+                place.until(window.ends);
+            }
         }
+        let task = NexusTask {
+            header,
+            token,
+            request,
+            origin: key.worker_task_origin(),
+        };
+        if carried {
+            let window = window.expect("a delivery to another node has a deadline");
+            self.carry(&mut inner, key, task, window, caller);
+            return;
+        }
+        let (key, wake, recent_poll) = self.enqueue(
+            &mut inner,
+            key,
+            WaitingNexusTask::new(task, snapshot).within(window),
+        );
+        drop(inner);
+        self.record_publication(&key, recent_poll);
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         tokeira_storage::notify_hint!(
             self.hint_gate.as_ref(),
             wake,
@@ -1608,26 +2645,55 @@ impl NexusTaskBroker {
         );
     }
 
+    // A Nexus partition waits on its parent's initialization. Each HTTP
+    // deadline bounds only that caller's wait on the shared read.
+    // service/matching/user_data_manager.go:265-267,320-341,357-367,
+    // service/matching/matching_engine.go:462-475,2645-2653 @ v1.32.0
+    async fn http_dispatch_queue(
+        &self,
+        namespace_id: NamespaceId,
+        task_queue: TaskQueueName,
+        budget: std::time::Duration,
+    ) -> Result<NexusDispatch, tokio::time::error::Elapsed> {
+        if self.fleet.get().is_some() {
+            return Ok(NexusDispatch::carried(namespace_id, task_queue));
+        }
+        self.own_queue_within(namespace_id, task_queue, budget)
+            .await
+    }
+
     /// Publish a caller-facing HTTP task and return its delivery lease.
     ///
     /// The opaque waiter route is inserted under the same lock that makes the
     /// task pollable. This Tokeira-native atomic publication ensures an
     /// immediately responding worker can always find the caller correlation,
-    /// preserving the v1.31.0 observable dispatch contract.
+    /// preserving the observable dispatch contract. An HTTP request waits
+    /// for initial routing until the earlier of its dispatch deadline and
+    /// matching's one-minute timeout. The latter also bounds requests with
+    /// no HTTP deadline. A timed-out lookup leaves no task or correlation.
+    /// client/matching/client.go:29-33,366-368,457-459 @ v1.32.0
     pub async fn publish_http(
         &self,
         namespace_id: NamespaceId,
         task_queue: TaskQueueName,
         waiter_id: String,
         request: NexusTaskRequest,
-    ) -> NexusHttpDispatchLease {
+    ) -> Result<NexusHttpDispatchLease, tokio::time::error::Elapsed> {
         let task_id = self.identities.next_uuid().to_string();
         let token = NexusTaskToken {
             namespace_id: namespace_id.0.to_string(),
             task_queue: task_queue.0.clone(),
             task_id: task_id.clone(),
         };
-        let key = NexusQueueKey::unversioned(namespace_id, task_queue);
+        // The wait for the routing is a part of the caller's time.
+        let window = self.http_window(&request);
+        let NexusDispatch {
+            key,
+            snapshot,
+            carried,
+        } = self
+            .http_dispatch_queue(namespace_id, task_queue, window.ends - window.began)
+            .await?;
         let mut inner = self.inner.lock().await;
         inner.outstanding.insert(
             task_id.clone(),
@@ -1636,23 +2702,29 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
-        count_nexus_added(&mut inner, &key);
-        inner
-            .ready
-            .entry(key.clone())
-            .or_default()
-            .push_back(NexusTask {
-                token,
-                request,
-                origin: key.worker_task_origin(),
-            });
-        let wake = inner.wakes.entry(key).or_default().clone();
-        drop(inner);
-        wake.notify_waiters();
-        NexusHttpDispatchLease {
+        let task = NexusTask {
+            header: BTreeMap::new(),
+            token,
+            request,
+            origin: key.worker_task_origin(),
+        };
+        let lease = NexusHttpDispatchLease {
             task_id: Some(task_id),
             broker: self.clone(),
+        };
+        if carried {
+            self.carry(&mut inner, key, task, window, None);
+            return Ok(lease);
         }
+        let (key, wake, recent_poll) = self.enqueue(
+            &mut inner,
+            key,
+            WaitingNexusTask::new(task, snapshot).within(Some(window)),
+        );
+        drop(inner);
+        self.record_publication(&key, recent_poll);
+        wake.notify_waiters();
+        Ok(lease)
     }
 
     /// Register one attempt-scoped worker-compute completion receiver.
@@ -1678,23 +2750,25 @@ impl NexusTaskBroker {
     }
 
     /// Publish one synchronous Worker-target provider attempt.
-    pub async fn publish_worker_compute(
+    pub(crate) async fn publish_worker_compute(
         &self,
-        namespace_id: NamespaceId,
-        task_queue: TaskQueueName,
+        dispatch: NexusDispatch,
         action_id: uuid::Uuid,
         claim_epoch: u64,
         request: NexusTaskRequest,
     ) -> NexusWorkerComputeDispatchLease {
+        let NexusDispatch {
+            key,
+            snapshot,
+            carried,
+        } = dispatch;
+        let window = self.http_window(&request);
         let task_id = self.identities.next_uuid().to_string();
         let token = NexusTaskToken {
-            namespace_id: namespace_id.0.to_string(),
-            task_queue: task_queue.0.clone(),
+            namespace_id: key.namespace_id.0.to_string(),
+            task_queue: key.task_queue.0.clone(),
             task_id: task_id.clone(),
         };
-        let key = NexusQueueKey::unversioned(namespace_id, task_queue);
-        #[cfg(any(test, feature = "test-support"))]
-        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         let mut inner = self.inner.lock().await;
         inner.outstanding.insert(
             task_id.clone(),
@@ -1704,18 +2778,31 @@ impl NexusTaskBroker {
                 origin: key.worker_task_origin(),
             },
         );
-        count_nexus_added(&mut inner, &key);
-        inner
-            .ready
-            .entry(key.clone())
-            .or_default()
-            .push_back(NexusTask {
-                token,
-                request,
-                origin: key.worker_task_origin(),
-            });
-        let wake = inner.wakes.entry(key).or_default().clone();
+        let task = NexusTask {
+            header: BTreeMap::new(),
+            token,
+            request,
+            origin: key.worker_task_origin(),
+        };
+        let lease = NexusWorkerComputeDispatchLease {
+            task_id: Some(task_id),
+            action_id,
+            claim_epoch,
+            broker: self.clone(),
+        };
+        if carried {
+            self.carry(&mut inner, key, task, window, None);
+            return lease;
+        }
+        let (key, wake, recent_poll) = self.enqueue(
+            &mut inner,
+            key,
+            WaitingNexusTask::new(task, snapshot).within(Some(window)),
+        );
         drop(inner);
+        self.record_publication(&key, recent_poll);
+        #[cfg(any(test, feature = "test-support"))]
+        let hint_queue = self.hint_gate.as_ref().map(|_| nexus_hint_queue(&key));
         tokeira_storage::notify_hint!(
             self.hint_gate.as_ref(),
             wake,
@@ -1731,12 +2818,7 @@ impl NexusTaskBroker {
             ],
             Rediscovery::Recheck("NexusTaskBroker::poll_versioned_for_worker (next poll)".into()),
         );
-        NexusWorkerComputeDispatchLease {
-            task_id: Some(task_id),
-            action_id,
-            claim_epoch,
-            broker: self.clone(),
-        }
+        lease
     }
 
     /// Resolve the current worker-compute waiter after edge translation.
@@ -1767,7 +2849,24 @@ impl NexusTaskBroker {
     /// Unknown, expired, and repeated responses return `None` without touching
     /// any other outstanding task.
     pub async fn consume(&self, task_id: &str) -> Option<NexusTaskCorrelation> {
-        self.inner.lock().await.outstanding.remove(task_id)
+        let mut inner = self.inner.lock().await;
+        // Poll, reply and expiry share this lock. A late reply may not
+        // erase the publisher's evidence of the elapsed deadline.
+        if matches!(inner.outstanding.get(task_id), Some(NexusTaskCorrelation::Workflow {
+            authority: Some(authority), ..
+        }) if !authority.active())
+        {
+            return None;
+        }
+        if let Some(NexusTaskCorrelation::Workflow {
+            authority: Some(delivery),
+            ..
+        }) = inner.outstanding.get(task_id)
+        {
+            delivery.attempt.hold_nexus_reply(delivery.expires_at);
+        }
+        inner.unqueue(task_id);
+        inner.take_route(task_id)
     }
 
     /// Read one response route without consuming its single-use fence.
@@ -1778,22 +2877,37 @@ impl NexusTaskBroker {
         self.inner.lock().await.outstanding.get(task_id).cloned()
     }
 
-    async fn expire_http(&self, task_id: &str) {
+    fn remove_transient_route(&self, inner: &mut NexusBrokerState, task_id: &str) {
+        inner.take_route(task_id);
+        inner.ready.retain(|key, ready| {
+            let before = ready.len();
+            ready.retain(|waiting| waiting.task.token.task_id != task_id);
+            if ready.len() != before {
+                self.record_removal(key);
+            }
+            !ready.is_empty()
+        });
+    }
+
+    async fn expire_http(&self, task_id: &str) -> NexusWindowEnd {
         let mut inner = self.inner.lock().await;
         if !matches!(
             inner.outstanding.get(task_id),
             Some(NexusTaskCorrelation::Http { .. })
         ) {
-            return;
+            return NexusWindowEnd::default();
         }
-        inner.outstanding.remove(task_id);
-        for ready in inner.ready.values_mut() {
-            ready.retain(|task| task.token.task_id != task_id);
-        }
-        inner.ready.retain(|_, ready| !ready.is_empty());
+        let end = inner.window_end(task_id);
+        self.remove_transient_route(&mut inner, task_id);
+        end
     }
 
-    async fn expire_worker_compute(&self, task_id: &str, action_id: uuid::Uuid, claim_epoch: u64) {
+    async fn expire_worker_compute(
+        &self,
+        task_id: &str,
+        action_id: uuid::Uuid,
+        claim_epoch: u64,
+    ) -> NexusWindowEnd {
         let mut inner = self.inner.lock().await;
         if !matches!(
             inner.outstanding.get(task_id),
@@ -1803,13 +2917,11 @@ impl NexusTaskBroker {
                 ..
             }) if *current_action == action_id && *current_epoch == claim_epoch
         ) {
-            return;
+            return NexusWindowEnd::default();
         }
-        inner.outstanding.remove(task_id);
-        for ready in inner.ready.values_mut() {
-            ready.retain(|task| task.token.task_id != task_id);
-        }
-        inner.ready.retain(|_, ready| !ready.is_empty());
+        let end = inner.window_end(task_id);
+        self.remove_transient_route(&mut inner, task_id);
+        end
     }
 
     pub async fn poll(
@@ -1837,26 +2949,49 @@ impl NexusTaskBroker {
 
     /// Poll one exact Deployment-Version Nexus queue for a Worker identity.
     ///
-    /// The identity remains disposable broker evidence. It exists only so an
-    /// enabled `ShutdownWorker` request can wake the SDK's parked Nexus long
-    /// poll and prevent a zombie re-poll from taking new work, matching
-    /// `cancelOutstandingWorkerPolls` in
-    /// `service/frontend/workflow_handler.go @ v1.31.0`.
+    /// An enabled `ShutdownWorker` request can wake a parked poll and
+    /// prevent a re-poll from taking work. Only named polls leave a
+    /// timestamp for the demand hook after the waiter goes away.
+    /// service/frontend/workflow_handler.go:3021-3029,
+    /// service/matching/task_queue_partition_manager.go:832-856 @ v1.32.0
     pub async fn poll_versioned_for_worker(
         &self,
         key: NexusQueueKey,
         worker: &WorkerIdentity,
         wait_for: tokio::time::Duration,
     ) -> Option<NexusTask> {
-        // This poll began here. A Nexus task is never backlog in v1.31.0's
-        // matching, so a match records no taken backlog age.
+        self.poll_versioned_until_moved(key, worker, wait_for, std::future::pending())
+            .await
+    }
+
+    /// [`Self::poll_versioned_for_worker`] for a node that can lose the queue:
+    /// `moved` ends the wait early once another node has taken the queue over. It
+    /// never drops a task that the poll has taken.
+    pub async fn poll_versioned_until_moved(
+        &self,
+        key: NexusQueueKey,
+        worker: &WorkerIdentity,
+        wait_for: tokio::time::Duration,
+        moved: impl std::future::Future<Output = ()> + Send,
+    ) -> Option<NexusTask> {
+        tokio::pin!(moved);
         let began = tokio::time::Instant::now();
         if self.is_denied(&key, worker).await {
             return None;
         }
-        match self.try_take(&key).await {
+        // Cancellation leaves the admission time intact. Intermediate
+        // wakes are not new polls and must not extend the window.
+        let named = !worker.0.is_empty() && key.build_id.is_some();
+        if named {
+            self.inner.lock().await.mark_poll(&key);
+        }
+        match self.try_take(&key, named).await {
             NexusTakeOutcome::Ready(task) => {
-                crate::poller_scaling::record_poll_match(began, tokio::time::Instant::now(), None);
+                crate::poller_scaling::record_poll_match(
+                    began,
+                    tokio::time::Instant::now(),
+                    crate::MatchBacklog::default,
+                );
                 return Some(task);
             }
             NexusTakeOutcome::WaitUntil(_)
@@ -1893,14 +3028,17 @@ impl NexusTaskBroker {
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
+                if named {
+                    self.inner.lock().await.mark_poll(&key);
+                }
                 return None;
             }
-            let rate_wait = match self.try_take(&key).await {
+            let rate_wait = match self.try_take(&key, named).await {
                 NexusTakeOutcome::Ready(task) => {
                     crate::poller_scaling::record_poll_match(
                         began,
                         tokio::time::Instant::now(),
-                        None,
+                        crate::MatchBacklog::default,
                     );
                     return Some(task);
                 }
@@ -1912,6 +3050,13 @@ impl NexusTaskBroker {
             tokio::select! {
                 _ = notified.as_mut() => {}
                 _ = changed.as_mut() => {}
+                // The poll ends as at its deadline, and counts as one until now.
+                _ = moved.as_mut() => {
+                    if named {
+                        self.inner.lock().await.mark_poll(&key);
+                    }
+                    return None;
+                }
                 _ = tokio::time::sleep(rate_wait.min(remaining)) => {}
             }
         }
@@ -1928,34 +3073,59 @@ impl NexusTaskBroker {
         let mut inner = self.inner.lock().await;
         inner
             .denied_workers
-            .insert((namespace_id, task_queue, worker));
+            .insert(namespace_id, task_queue, worker);
         // Shutdown identifies a queue family rather than an exact versioned
         // broker key. Wake all Nexus waiters; only the denied identity exits
         // after each poll re-checks the deny set.
-        let wakes = inner.wakes.values().cloned().collect::<Vec<_>>();
+        Self::wake_every_poll(inner);
+    }
+
+    /// End every open Nexus poll with an empty answer, and give no later one a
+    /// task. For a node that stops; there is no way back. A poll that has taken
+    /// a task delivers it.
+    pub async fn stop_polls(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.polls_stopped = true;
+        Self::wake_every_poll(inner);
+    }
+
+    /// Have every parked poll look again whether it is denied. A poll enables
+    /// its wake before it asks, and the denial was written under this lock, so
+    /// it either sees the denial or gets this wake.
+    fn wake_every_poll(inner: tokio::sync::MutexGuard<'_, NexusBrokerState>) {
+        let mut wakes: Vec<_> = inner.wakes.iter().collect();
+        // In one order at a stop, for the reason that `InMemoryBroker` has.
+        if inner.polls_stopped {
+            wakes.sort_by(|(a, _), (b, _)| a.in_order().cmp(&b.in_order()));
+        }
+        let wakes: Vec<_> = wakes
+            .into_iter()
+            .map(|(_, queue)| queue.notify.clone())
+            .collect();
         drop(inner);
         for wake in wakes {
             wake.notify_waiters();
         }
     }
 
-    async fn is_denied(&self, key: &NexusQueueKey, worker: &WorkerIdentity) -> bool {
-        !worker.0.is_empty()
-            && self.inner.lock().await.denied_workers.contains(&(
-                key.namespace_id,
-                key.task_queue.clone(),
-                worker.clone(),
-            ))
+    /// An empty poll caused by worker shutdown must not refresh the
+    /// identity's history (service/matching/task_queue_partition_manager.go:853-857 @ v1.32.0).
+    pub async fn is_denied(&self, key: &NexusQueueKey, worker: &WorkerIdentity) -> bool {
+        let inner = self.inner.lock().await;
+        inner.polls_stopped
+            || !worker.0.is_empty()
+                && inner
+                    .denied_workers
+                    .contains(key.namespace_id, &key.task_queue, worker)
     }
 
-    /// The poller-scaling decision for a Nexus poll on `key` that matched as
-    /// `matched` says, made now; see
-    /// [`crate::InMemoryBroker::poller_scaling_decision`]. A Nexus task is
-    /// never backlog in v1.31.0's matching, which only ever sync-matches one
-    /// (`DispatchNexusTask`, `physical_task_queue_manager.go:586-592` @
-    /// v1.31.0), so a Nexus queue scales up on its add and dispatch rates
-    /// alone (`physical_task_queue_manager.go:882-885` @ v1.31.0). A Nexus
-    /// queue is always normal, so it takes the root's rate rule.
+    /// The scaling decision for a Nexus poll that got a task, or `None` for no
+    /// decision. It reads and waits for no storage.
+    ///
+    /// Nexus offers are sync matches, so only rates can justify scaling up.
+    /// They are divided among versions as other queues' are
+    /// (service/matching/physical_task_queue_manager.go:617-624,928-932 and
+    /// service/matching/task_queue_partition_manager.go:864-886 @ v1.32.0).
     pub async fn poller_scaling_decision(
         &self,
         key: &NexusQueueKey,
@@ -1967,43 +3137,53 @@ impl NexusTaskBroker {
         {
             return Some(decision);
         }
-        let now = tokio::time::Instant::now();
-        self.inner
-            .lock()
-            .await
-            .scaling
-            .queue(key, now)
-            .decide(now, recent_pollers, true, || false)
+        let default = NexusQueueKey::unversioned(key.namespace_id, key.task_queue.clone());
+        let rates = self.inner.lock().await.scaling.admit_decision(
+            &default,
+            key,
+            tokio::time::Instant::now(),
+            recent_pollers,
+        )?;
+        let registry = self
+            .registry
+            .read()
+            .expect("deployment registry lock poisoned")
+            .clone();
+        let versions = Versions::held(
+            registry.as_ref(),
+            key.namespace_id,
+            &key.task_queue,
+            DeploymentTaskQueueType::Nexus,
+        );
+        crate::poller_scaling::decide_by_share(
+            matched,
+            rates,
+            &versions,
+            &PolledVersion::new(key.deployment.as_ref(), key.build_id.as_ref()),
+        )
     }
 
-    /// Whether a Nexus queue holds tasks no poll has taken yet.
-    pub async fn has_runnable_backlog(
+    /// Read each queue's add and dispatch rates, in the order given and at one
+    /// moment, so that a task counts on the same side for every version. A task
+    /// waiting for a poller isn't a backlog, so the counts stay zero
+    /// (service/matching/physical_task_queue_manager.go:617-624,663-705 @ v1.32.0).
+    pub(crate) async fn rates_by_priority(
         &self,
-        namespace_id: NamespaceId,
-        task_queue: &TaskQueueName,
-    ) -> bool {
-        self.has_runnable_backlog_versioned(&NexusQueueKey::unversioned(
-            namespace_id,
-            task_queue.clone(),
-        ))
-        .await
-    }
-
-    /// Whether one exact-version Nexus queue has remaining runnable work.
-    pub async fn has_runnable_backlog_versioned(&self, key: &NexusQueueKey) -> bool {
-        self.inner
-            .lock()
-            .await
-            .ready
-            .get(key)
-            .is_some_and(|ready| !ready.is_empty())
+        queues: impl Iterator<Item = NexusQueueKey>,
+    ) -> Vec<crate::PriorityBacklogStats> {
+        let mut inner = self.inner.lock().await;
+        let now = tokio::time::Instant::now();
+        queues
+            .map(|queue| inner.scaling.snapshot(&queue, now))
+            .collect()
     }
 
     /// Snapshot live exact-version Nexus backlog in deterministic queue order.
     ///
     /// This is advisory matching state. The queue sampler combines it with
     /// authoritative pending-operation reconstruction so broker loss cannot hide
-    /// persistent demand from capacity policy.
+    /// persistent demand from capacity policy. A task of another node that reports
+    /// it itself is left out, so that no task counts twice.
     pub async fn versioned_backlog_counts(
         &self,
     ) -> BTreeMap<tokeira_types::WorkerComputeQueueKey, u64> {
@@ -2012,7 +3192,17 @@ impl NexusTaskBroker {
             .await
             .ready
             .iter()
-            .filter_map(|(key, ready)| {
+            .map(|(key, ready)| {
+                let own = |waiting: &&WaitingNexusTask| {
+                    !waiting
+                        .relayed
+                        .as_ref()
+                        .is_some_and(|relayed| relayed.is_counted_elsewhere(key))
+                };
+                (key, ready.iter().filter(own).count())
+            })
+            .filter(|(_, count)| *count != 0)
+            .filter_map(|(key, count)| {
                 let (Some(deployment_name), Some(build_id)) =
                     (key.deployment.clone(), key.build_id.clone())
                 else {
@@ -2026,7 +3216,7 @@ impl NexusTaskBroker {
                         task_type: WorkerComputeTaskType::Nexus,
                         task_queue: key.task_queue.clone(),
                     },
-                    u64::try_from(ready.len()).unwrap_or(u64::MAX),
+                    u64::try_from(count).unwrap_or(u64::MAX),
                 ))
             })
             .collect()
@@ -2039,10 +3229,11 @@ impl NexusTaskBroker {
             .wakes
             .entry(key.clone())
             .or_default()
+            .notify
             .clone()
     }
 
-    async fn try_take(&self, key: &NexusQueueKey) -> NexusTakeOutcome {
+    async fn try_take(&self, key: &NexusQueueKey, named: bool) -> NexusTakeOutcome {
         let config_key = nexus_config_key(key);
         let config_store = self
             .config_store
@@ -2054,83 +3245,161 @@ impl NexusTaskBroker {
             .await
             .expect("hydrated task-queue cache reads are infallible");
         let mut inner = self.inner.lock().await;
-        if inner.ready.get(key).is_none_or(VecDeque::is_empty) {
-            return NexusTakeOutcome::Empty;
-        }
         let effective = EffectivePriority {
             priority_key: 3,
             fairness_key: String::new(),
             fairness_weight: 1.0,
         };
         let now = inner.rate_origin.elapsed();
-        match inner
-            .rate_limits
-            .inspect(&config_key, &effective, config.as_ref(), now)
-        {
-            DispatchEligibility::Blocked => return NexusTakeOutcome::Blocked,
-            DispatchEligibility::At(offset) => {
-                return NexusTakeOutcome::WaitUntil(inner.rate_origin + offset);
-            }
-            DispatchEligibility::Ready => {}
-        }
-        let task = inner.ready.get_mut(key).and_then(VecDeque::pop_front);
-        let metric_key = task.as_ref().and_then(|_| {
-            let (Some(deployment_name), Some(build_id)) = (&key.deployment, &key.build_id) else {
-                return None;
+        let task = loop {
+            let Some(waiting) = inner.ready.get(key).and_then(VecDeque::front) else {
+                return NexusTakeOutcome::Empty;
             };
-            Some(
-                crate::DemandObservation {
-                    namespace_id: key.namespace_id,
-                    task_queue: key.task_queue.clone(),
-                    task_type: WorkerComputeTaskType::Nexus,
-                    deployment_name: deployment_name.clone(),
-                    build_id: build_id.clone(),
-                    match_kind: crate::DemandMatchKind::NoSync,
+            // A refresh can move the offer only under this same lock. Until
+            // then, poll against the last selection and the original deadline
+            // (service/matching/task_queue_partition_manager.go:1116-1156 @ v1.32.0).
+            if waiting.snapshot.is_some() {
+                let wall_time = self
+                    .registry
+                    .read()
+                    .expect("deployment registry lock poisoned")
+                    .as_ref()
+                    .expect("registry attached before dispatch")
+                    .now();
+                if !Self::live(&waiting.task, &inner.outstanding, wall_time) {
+                    let id = waiting.task.token.task_id.clone();
+                    inner
+                        .ready
+                        .get_mut(key)
+                        .expect("queue has a front")
+                        .pop_front();
+                    self.expire_waiting(&mut inner, key, &id);
+                    continue;
                 }
-                .queue_key(),
-            )
-        });
-        if task.is_some() {
-            inner
-                .rate_limits
-                .consume(&config_key, &effective, config.as_ref(), now);
-            let taken_at = tokio::time::Instant::now();
-            inner
-                .scaling
-                .queue(key, taken_at)
-                .dispatched(crate::task_ordering::DEFAULT_PRIORITY_KEY, taken_at);
+            }
+            let delayed =
+                match inner
+                    .rate_limits
+                    .inspect(&config_key, &effective, config.as_ref(), now)
+                {
+                    DispatchEligibility::Blocked => Some(NexusTakeOutcome::Blocked),
+                    DispatchEligibility::At(offset) => {
+                        Some(NexusTakeOutcome::WaitUntil(inner.rate_origin + offset))
+                    }
+                    DispatchEligibility::Ready => None,
+                };
+            if let Some(delayed) = delayed {
+                // A poll and a task are both here, and only the limit keeps them
+                // apart (service/matching/matcher_data.go:530-548 @ v1.32.0).
+                let at = tokio::time::Instant::now();
+                inner.scaling.queue(key, at).limited(at);
+                return delayed;
+            }
+            // Dropping the rest gives back the place that a relayed request held.
+            let WaitingNexusTask {
+                mut task, window, ..
+            } = inner
+                .ready
+                .get_mut(key)
+                .and_then(VecDeque::pop_front)
+                .expect("front held under the broker lock");
+            // Once the poll wins, close and resolution can only obsolete
+            // the result. They cannot revoke its single-use response route.
+            inner.unqueue(&task.token.task_id);
+            if let Some(NexusTaskCorrelation::Workflow {
+                authority: Some(authority),
+                ..
+            }) = inner.outstanding.get(&task.token.task_id)
+            {
+                let poll = tokio::time::Instant::now();
+                if !authority.attempt.acquisition.valid() || poll >= authority.expires_at {
+                    // Skip the handout without erasing the deadline the
+                    // publisher needs for the fenced attempt failure.
+                    self.record_removal(key);
+                    continue;
+                }
+            }
+            if let Some(window) = window {
+                window.write_headers(&mut task);
+            }
+            break task;
+        };
+        // An await after handout would let cancellation lose the task
+        // before the worker receives it.
+        if named {
+            inner.mark_poll(key);
         }
-        let outcome = task.map_or(NexusTakeOutcome::Empty, NexusTakeOutcome::Ready);
+        inner
+            .rate_limits
+            .consume(&config_key, &effective, config.as_ref(), now);
+        let taken_at = tokio::time::Instant::now();
+        inner
+            .scaling
+            .queue(key, taken_at)
+            .dispatched(crate::task_ordering::DEFAULT_PRIORITY_KEY, taken_at);
         drop(inner);
-        if let Some(metric_key) = metric_key {
+        if let Some(metric_key) = nexus_metric_key(key) {
             self.queue_metrics
                 .read()
                 .expect("Nexus queue-metrics lock poisoned")
                 .record_dispatch(metric_key);
         }
-        outcome
+        NexusTakeOutcome::Ready(task)
     }
 
-    /// Remove all not-yet-delivered Nexus tasks owned by a deleted run.
+    // A polled reply still owns its matching route after close. Release
+    // only its breaker reservation, so a lost reply cannot pin a probe.
+    fn release_breakers(&self, inner: &NexusBrokerState, run: RunKey, event: Option<i64>) {
+        self.breakers.forget(run, event);
+        for (id, route) in inner
+            .deliveries
+            .range(crate::circuit_breaker::run_deliveries(run))
+        {
+            if event.is_none_or(|e| e == id.key.initiating_event)
+                && let Some(NexusTaskCorrelation::Workflow {
+                    authority: Some(delivery),
+                    ..
+                }) = inner.outstanding.get(route)
+            {
+                drop(delivery.take_permit());
+            }
+        }
+    }
+
+    /// Retire offers still in the queue. Matching accepts a polled reply
+    /// until dispatch ends, even if the caller has already closed
+    /// (service/matching/matching_engine.go:2669-2671,2693-2718,2804-2813 @ v1.32.0).
     pub async fn remove_run(&self, run_key: RunKey) {
         let mut inner = self.inner.lock().await;
-        let removed_task_ids: HashSet<_> = inner
-            .outstanding
-            .iter()
-            .filter_map(|(task_id, correlation)| match correlation {
-                NexusTaskCorrelation::Workflow { run_key: owner, .. } if *owner == run_key => {
-                    Some(task_id.clone())
-                }
-                _ => None,
-            })
-            .collect();
-        inner
-            .outstanding
-            .retain(|task_id, _| !removed_task_ids.contains(task_id));
-        for ready in inner.ready.values_mut() {
-            ready.retain(|task| !removed_task_ids.contains(&task.token.task_id));
+        self.release_breakers(&inner, run_key, None);
+        if let Some(events) = inner.queued.get(&run_key) {
+            let ids = events
+                .values()
+                .flat_map(|offers| offers.keys())
+                .filter(|id| !inner.outlives_operation(id))
+                .cloned()
+                .collect();
+            self.remove_routes(&mut inner, &ids);
         }
-        inner.ready.retain(|_, ready| !ready.is_empty());
+    }
+
+    // Operation IDs can be reused. A delayed cleanup must only reach the
+    // scheduled event whose terminal transition actually committed.
+    pub(crate) async fn remove_operation(&self, run_key: RunKey, event: i64) {
+        let mut inner = self.inner.lock().await;
+        self.release_breakers(&inner, run_key, Some(event));
+        if let Some(offers) = inner
+            .queued
+            .get(&run_key)
+            .and_then(|events| events.get(&event))
+        {
+            let ids = offers
+                .keys()
+                .filter(|id| !inner.outlives_operation(id))
+                .cloned()
+                .collect();
+            self.remove_routes(&mut inner, &ids);
+        }
     }
 }
 
@@ -2156,13 +3425,18 @@ pub struct NexusWorkerComputeDispatchLease {
 
 impl NexusWorkerComputeDispatchLease {
     /// Deterministically remove an unfinished route and waiter.
-    pub async fn cancel(mut self) {
+    ///
+    /// The result tells why no worker answered, for an attempt whose time is over.
+    pub async fn cancel(mut self) -> NexusWindowEnd {
         self.broker
             .cancel_worker_compute_waiter(self.action_id, self.claim_epoch);
-        if let Some(task_id) = self.task_id.take() {
-            self.broker
-                .expire_worker_compute(&task_id, self.action_id, self.claim_epoch)
-                .await;
+        match self.task_id.take() {
+            Some(task_id) => {
+                self.broker
+                    .expire_worker_compute(&task_id, self.action_id, self.claim_epoch)
+                    .await
+            }
+            None => NexusWindowEnd::default(),
         }
     }
 }
@@ -2185,7 +3459,8 @@ impl Drop for NexusWorkerComputeDispatchLease {
                     .await;
             };
             if let Some(shutdown) = shutdown {
-                let _cleanup = shutdown.spawn(future);
+                // The routes are the broker's own and end with it.
+                shutdown.spawn_until_shutdown(future);
             } else {
                 runtime.spawn(future);
             }
@@ -2199,9 +3474,12 @@ impl NexusHttpDispatchLease {
     /// HTTP handlers use this on every normal return, including timeout. The
     /// `Drop` fallback remains necessary when client cancellation drops the
     /// handler future before it can run this finalizer.
-    pub async fn cancel(mut self) {
-        if let Some(task_id) = self.task_id.take() {
-            self.broker.expire_http(&task_id).await;
+    ///
+    /// The result tells why no worker answered, for a caller whose time is over.
+    pub async fn cancel(mut self) -> NexusWindowEnd {
+        match self.task_id.take() {
+            Some(task_id) => self.broker.expire_http(&task_id).await,
+            None => NexusWindowEnd::default(),
         }
     }
 }
@@ -2218,7 +3496,8 @@ impl Drop for NexusHttpDispatchLease {
                 broker.expire_http(&task_id).await;
             };
             if let Some(shutdown) = shutdown {
-                let _cleanup = shutdown.spawn(future);
+                // The routes are the broker's own and end with it.
+                shutdown.spawn_until_shutdown(future);
             } else {
                 runtime.spawn(future);
             }
@@ -2250,6 +3529,7 @@ impl NexusHttpClient for NoopNexusHttpClient {
         _service: &str,
         _operation: &str,
         _operation_token: &str,
+        _timeouts: NexusRequestOptions,
         _trace_headers: &[KeyValue],
     ) -> Result<NexusCancelResult> {
         Err(anyhow!("nexus http client not configured"))
@@ -2313,17 +3593,21 @@ pub(crate) fn nexus_timeout_due_at(entry: &NexusTimeoutEntry) -> Option<OffsetDa
     let Some(cache) = entry.timeouts else {
         return Some(time::PrimitiveDateTime::MIN.assume_utc());
     };
+    nexus_deadline(entry.scheduled_at, cache)
+}
+
+fn nexus_deadline(scheduled_at: OffsetDateTime, cache: NexusTimeouts) -> Option<OffsetDateTime> {
     // Nexus timers are inclusive, unlike activity timeouts. Zero disables a timer
-    // (components/nexusoperations/statemachine.go:144-167 @ v1.31.0).
+    // (components/nexusoperations/statemachine.go:144-167 @ v1.32.0).
     let due = |anchor, timeout: Option<Duration>| {
         timeout
             .filter(|t| !t.is_zero())
             .map(|t| deadline_after(anchor, t))
     };
     [
-        due(entry.scheduled_at, cache.schedule_to_close),
+        due(scheduled_at, cache.schedule_to_close),
         (!cache.started)
-            .then(|| due(entry.scheduled_at, cache.schedule_to_start))
+            .then(|| due(scheduled_at, cache.schedule_to_start))
             .flatten(),
         cache
             .started_at
@@ -2341,12 +3625,16 @@ pub struct CompletionCallbackTiming {
     pub state: tokeira_kernel::CallbackState,
     /// Backoff deadline; Scheduled callbacks need no explicit timestamp.
     pub next_attempt_at: Option<OffsetDateTime>,
+    /// The part of an upgrade that this callback waits for. A callback of the
+    /// store never has one, so whoever reads it anew asks again.
+    pub(crate) waits: Option<UpgradeWait>,
 }
 impl From<&tokeira_kernel::CompletionCallback> for CompletionCallbackTiming {
     fn from(callback: &tokeira_kernel::CompletionCallback) -> Self {
         Self {
             state: callback.state.clone(),
             next_attempt_at: callback.next_attempt_at,
+            waits: None,
         }
     }
 }
@@ -2356,6 +3644,8 @@ pub(crate) fn callback_due_at(entry: &CompletionCallbackTrackingEntry) -> Option
     // otherwise the full pass is the backstop for a lost first delivery.
     match entry.timing.as_ref() {
         None => Some(time::PrimitiveDateTime::MIN.assume_utc()),
+        // No time ends the wait. A full pass takes the entry up again.
+        Some(timing) if timing.waits.is_some() => None,
         Some(timing) => match timing.state {
             tokeira_kernel::CallbackState::BackingOff => timing.next_attempt_at,
             _ => None,
@@ -2384,6 +3674,9 @@ pub struct NexusTimeoutEntry {
 
 #[derive(Clone, Debug)]
 pub struct NexusTimeoutTrackingState {
+    // The lane and scanner share the runtime's disposable routes. Standalone
+    // tracking (e.g. recovery without delivery) has no broker to maintain.
+    pub(crate) broker: Option<NexusTaskBroker>,
     pub(crate) wake: crate::deadline_wake::DeadlineWake,
     pub(crate) inner:
         crate::acquisition_tracking::AcquisitionEntries<(RunKey, String), NexusTimeoutEntry>,
@@ -2397,6 +3690,7 @@ impl Default for NexusTimeoutTrackingState {
                 wake.clone(),
                 nexus_timeout_due_at,
             ),
+            broker: None,
             wake,
         }
     }
@@ -2468,8 +3762,50 @@ pub struct CompletionCallbackTrackingEntry {
     pub callback_index: usize,
 }
 
+/// How long one attempt to deliver a completion callback may take. A receiver
+/// that hasn't answered by then has cost the callback a failed attempt.
+pub const CALLBACK_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// How many completion callbacks of closed runs a node delivers at once. While
+/// that many are on their way, no other is sent.
+pub const CALLBACK_ATTEMPTS_AT_ONCE: usize = 32;
+
+// The close publisher and retry scanner are distinct publishers sharing this
+// tracker. A closed run's registration positions are immutable across attempts.
+// Each cell holds at most one reference per admitted callback. Bound the number
+// of retained runs by the same budget as one lane's loaded-run cache. Eviction
+// or a failed read only costs another reconstruction from committed events.
+type AttachmentIndex = Arc<tokio::sync::OnceCell<Vec<Option<Arc<str>>>>>;
+
+#[derive(Debug)]
+struct CallbackAttachments {
+    capacity: usize,
+    order: VecDeque<RunKey>,
+    runs: HashMap<RunKey, AttachmentIndex>,
+}
+
+impl CallbackAttachments {
+    fn index(&mut self, key: RunKey) -> AttachmentIndex {
+        if let Some(index) = self.runs.get(&key) {
+            return index.clone();
+        }
+        if self.capacity == 0 {
+            return AttachmentIndex::default();
+        }
+        if self.runs.len() == self.capacity
+            && let Some(oldest) = self.order.pop_front()
+        {
+            self.runs.remove(&oldest);
+        }
+        self.order.push_back(key);
+        self.runs.entry(key).or_default().clone()
+    }
+}
+
+/// Disposable callback deadlines and attachment references shared by all publishers.
 #[derive(Clone, Debug)]
 pub struct CompletionCallbackTrackingState {
+    attachments: Arc<Mutex<CallbackAttachments>>,
     pub(crate) wake: crate::deadline_wake::DeadlineWake,
     pub(crate) inner: crate::acquisition_tracking::AcquisitionEntries<
         (RunKey, usize),
@@ -2477,6 +3813,9 @@ pub struct CompletionCallbackTrackingState {
     >,
     in_flight: Arc<Mutex<HashSet<(RunKey, usize, u64)>>>,
     shutdown: Arc<OnceLock<crate::RuntimeShutdownHandle>>,
+    each_shard_tried: Arc<OnceLock<CancellationToken>>,
+    /// The runtime's one set. All its publishers take it from here.
+    pub(crate) unmoved: UnmovedShards,
 }
 
 /// One callback HTTP attempt per acquisition. Cancellation drops the permit;
@@ -2498,8 +3837,26 @@ impl Drop for CallbackAttemptPermit {
 
 impl Default for CompletionCallbackTrackingState {
     fn default() -> Self {
+        Self::with_run_capacity(crate::LaneConfig::default().cache_max_entries)
+    }
+}
+
+impl CompletionCallbackTrackingState {
+    pub(crate) fn attachment_index(&self, key: RunKey) -> AttachmentIndex {
+        self.attachments
+            .lock()
+            .expect("callback attachment lock poisoned")
+            .index(key)
+    }
+
+    pub(crate) fn with_run_capacity(capacity: usize) -> Self {
         let wake = crate::deadline_wake::DeadlineWake::default();
         Self {
+            attachments: Arc::new(Mutex::new(CallbackAttachments {
+                capacity,
+                order: VecDeque::new(),
+                runs: HashMap::new(),
+            })),
             inner: crate::acquisition_tracking::AcquisitionEntries::with_deadlines(
                 wake.clone(),
                 callback_due_at,
@@ -2507,11 +3864,99 @@ impl Default for CompletionCallbackTrackingState {
             wake,
             in_flight: Default::default(),
             shutdown: Default::default(),
+            each_shard_tried: Default::default(),
+            unmoved: Default::default(),
         }
     }
 }
 
 impl CompletionCallbackTrackingState {
+    /// Until `each_shard_tried` fires, hold back the callbacks to
+    /// [`SYSTEM_CALLBACK_URL`] whose run is on a shard that this node doesn't serve.
+    ///
+    /// They complete operations of the node's own runs. A starting node takes its
+    /// shards one by one, and the refusal for one that is still to come would count as
+    /// a failed attempt. A callback held back counts none and uses no place among those
+    /// under way. It waits for its own shard and not for all: it stays tracked, so the
+    /// scanner's next full pass after that shard's recovery sends it. A shard that can't
+    /// be recovered holds it no longer than until each has been tried.
+    ///
+    /// Only the first call counts. Without one nothing is held back.
+    pub fn hold_own_until(&self, each_shard_tried: CancellationToken) {
+        let _ = self.each_shard_tried.set(each_shard_tried);
+    }
+    /// Whether a callback to `url` with `header` is held back now.
+    ///
+    /// Tokens of early releases name no workflow, so nothing says which shard they
+    /// need. They wait until each has been tried.
+    pub fn holds(&self, url: &str, header: &BTreeMap<String, String>) -> bool {
+        let tried = self.each_shard_tried.get();
+        if url != SYSTEM_CALLBACK_URL || tried.is_none_or(CancellationToken::is_cancelled) {
+            return false;
+        }
+        let caller = NexusCompletionToken::of_callback(header)
+            .and_then(|token| token.namespace_id.zip(token.workflow_id));
+        caller.is_none_or(|(namespace, workflow)| {
+            !self.inner.serves(|shards| {
+                execution_home_bundle(namespace.0.as_bytes(), workflow.0.as_bytes(), shards)
+            })
+        })
+    }
+    /// Keep a callback back until `wait` is over.
+    ///
+    /// Its entry stays, and from then on costs a look at the set of unmoved
+    /// shards in each full pass, but no read. The first pass after the wait
+    /// takes it up like any other.
+    pub(crate) fn wait_for_upgrade(
+        &self,
+        run: RunKey,
+        index: usize,
+        callback: &tokeira_kernel::CompletionCallback,
+        wait: UpgradeWait,
+    ) {
+        self.inner.update(&(run, index), |entry| {
+            entry.timing = Some(CompletionCallbackTiming {
+                waits: Some(wait),
+                ..CompletionCallbackTiming::from(callback)
+            });
+        });
+    }
+    /// Whether this node keeps a run's callback back until an upgrade has got
+    /// further, because an older node would alter or refuse it for good. The store
+    /// holds nothing of it, so only the node that serves the run knows.
+    pub fn waits_for_upgrade(&self, run: RunKey, index: usize) -> bool {
+        self.inner
+            .get(&(run, index))
+            .is_some_and(|entry| self.still_waits(&entry))
+    }
+    fn still_waits(&self, entry: &CompletionCallbackTrackingEntry) -> bool {
+        let waits = entry.timing.as_ref().and_then(|timing| timing.waits);
+        waits.is_some_and(|wait| self.unmoved.awaits(wait))
+    }
+    /// Whether a node of 0.9.1 may still serve beside this one. `false` where no upgrade
+    /// is known.
+    pub fn upgrade_unfinished(&self) -> bool {
+        self.unmoved.awaits(UpgradeWait::Finish)
+    }
+    /// Take up every callback again but those that still wait for the upgrade.
+    pub(crate) fn begin_full_pass(&self) {
+        self.inner
+            .begin_full_pass_where(true, |entry| !self.still_waits(entry));
+    }
+    /// The shard of a workflow. `None` in a tracker without an owner, which
+    /// stands outside a runtime.
+    pub(crate) fn home_of(
+        &self,
+        namespace: NamespaceId,
+        workflow: &tokeira_types::WorkflowId,
+    ) -> Option<ShardId> {
+        let shards = self.inner.shard_count()?;
+        Some(execution_home_bundle(
+            namespace.0.as_bytes(),
+            workflow.0.as_bytes(),
+            shards,
+        ))
+    }
     pub(crate) fn set_owner(&self, owner: Arc<RwLock<ShardOwner>>) {
         self.inner.set_owner(owner);
     }
@@ -2545,7 +3990,7 @@ impl CompletionCallbackTrackingState {
             .in_flight
             .lock()
             .expect("callback admission lock poisoned");
-        if pending.len() >= 32 || !pending.insert(key) {
+        if pending.len() >= CALLBACK_ATTEMPTS_AT_ONCE || !pending.insert(key) {
             return None;
         }
         Some((
@@ -2632,13 +4077,16 @@ pub struct NexusCompletionRuntimeConfig {
     /// The address `temporal://system` resolves to when a callback fires (the local
     /// `/nexus/callback` listener).
     pub system_callback_url: String,
+    /// Public frontend template for external starts. The system listener is
+    /// local to this node and cannot serve as a fallback for remote handlers.
+    pub callback_url_template: Option<String>,
     /// First retry backoff interval.
     pub retry_initial_interval: Duration,
     /// Cap on the backoff interval.
     pub retry_max_interval: Duration,
     /// Per-attempt backoff multiplier.
     pub retry_backoff_coefficient: f64,
-    /// Max delivery attempts; `0` = unbounded (v1.31.0 `NoInterval` semantics).
+    /// Max delivery attempts; `0` = unbounded (v1.32.0 `NoInterval` semantics).
     pub retry_max_attempts: u32,
 }
 
@@ -2648,6 +4096,7 @@ impl Default for NexusCompletionRuntimeConfig {
         // 1s initial / 1h max / 2.0 coefficient, unbounded attempts.
         Self {
             system_callback_url: "http://127.0.0.1:7253".to_string(),
+            callback_url_template: None,
             retry_initial_interval: Duration::seconds(1),
             retry_max_interval: Duration::hours(1),
             retry_backoff_coefficient: 2.0,
@@ -2695,17 +4144,17 @@ impl Default for NexusCompletionDeps {
 /// `CallbackAttemptOutcome` doc); the runtime computes this and passes `next_attempt_at`
 /// into `CompletionCallbackAttempted`.
 ///
-/// Jitter: the interval is scaled by a factor in `[0.8, 1.0)`, mirroring v1.31.0's
+/// Jitter: the interval is scaled by a factor in `[0.8, 1.0)`, mirroring v1.32.0's
 /// `addJitter` (`nextInterval*0.8 + rand(0..0.2*nextInterval)`,
-/// `common/backoff/retrypolicy.go:178-187 @ v1.31.0`) — same anti-synchronized-retry-storm
+/// `common/backoff/retrypolicy.go:178-185 @ v1.32.0`) — same anti-synchronized-retry-storm
 /// goal. The factor is **deterministic** (a hash of `(jitter_seed, attempt)`), not random:
 /// tokeira has no `rand` dependency and a deterministic, sleep-free-testable scanner is
 /// preferred; different callbacks still de-correlate via distinct seeds. Mechanism
 /// deviation only (no randomness), not a goal or wire-contract deviation.
 ///
 /// The result is floored at a strictly positive minimum so the scanner can never hot-loop
-/// on a zero/negative deadline (v1.31.0 stops retrying on a non-positive interval,
-/// `retrypolicy.go:154-170 @ v1.31.0`; tokeira returns a plain `Duration`, so a
+/// on a zero/negative deadline (v1.32.0 stops retrying on a non-positive interval,
+/// `retrypolicy.go:154-170 @ v1.32.0`; tokeira returns a plain `Duration`, so a
 /// misconfigured non-positive `initial` degrades to retrying at the floor). Under the
 /// validated config (`tokeira_config::NexusCompletionConfig`: `initial > 0`,
 /// `coefficient >= 1.0`, `max >= initial`) the floor is a no-op.
@@ -2735,18 +4184,13 @@ pub fn nexus_completion_backoff(
 
 /// Decide which Nexus timeout, if any, the live operation has breached at `now`.
 ///
-/// Mirrors v1.31.0's three independent timeout tasks
-/// (`components/nexusoperations/statemachine.go:144-167 @ v1.31.0`):
-/// schedule-to-close is anchored at the scheduled time and applies in any state;
-/// schedule-to-start is anchored at the scheduled time but only while the
-/// operation has not started; start-to-close is anchored at the started time and
-/// only once started. A zero/unset timeout means "no deadline" (v1.31.0 only
-/// emits the task when `AsDuration() != 0`), which is the opposite of the
-/// workflow-task scanner's zero-means-immediate convention — Nexus has no schedule
-/// command default, so an unset timeout must not fire. When more than one
-/// deadline has passed, the earliest-anchored applicable one is reported; since
-/// the conformance suite sets exactly one timeout per operation, precedence only
-/// affects the rare multi-timeout case and never suppresses a real firing.
+/// The three timers use the committed event times
+/// (`components/nexusoperations/statemachine.go:144-167 @ v1.32.0`).
+/// Schedule-to-close runs from scheduling in every state. Schedule-to-start
+/// shares that anchor and applies until start. Start-to-close runs from the
+/// started event. Any run timeout default is already in history, so zero
+/// or absence disables the timer here. When several deadlines have passed,
+/// report the earliest, with schedule-to-close first on a tie.
 pub fn evaluate_nexus_timeout(
     op: &PendingNexusOperation,
     now: OffsetDateTime,
@@ -2948,7 +4392,19 @@ pub(crate) async fn run_nexus_timeout_scanner<R>(
         let delay = tracking.inner.deadline_delay(now, full.remaining(now));
         let delay = tracking.wake.plan(now, revision, delay);
         tokio::select! {
-            _ = cancel.cancelled() => break,
+            _ = cancel.cancelled() => {
+                if let Some(broker) = &tracking.broker {
+                    let inner = broker.inner.lock().await;
+                    for route in inner.outstanding.values() {
+                        if let NexusTaskCorrelation::Workflow {
+                            authority: Some(delivery), ..
+                        } = route {
+                            drop(delivery.take_permit());
+                        }
+                    }
+                }
+                break;
+            },
             _ = tokio::time::sleep(delay) => {},
             _ = tracking.wake.notify.notified() => {}
         }
@@ -2956,6 +4412,9 @@ pub(crate) async fn run_nexus_timeout_scanner<R>(
         tracking.wake.start_scan(now);
         if full.start(now) {
             tracking.inner.begin_full_pass(true);
+            if let Some(broker) = &tracking.broker {
+                broker.sweep_deliveries().await;
+            }
         }
 
         let active_shards: Vec<_> = shard_owner
@@ -2989,12 +4448,177 @@ mod hint_tests;
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
     use proptest::prelude::*;
     use time::OffsetDateTime;
     use tokio::{runtime::Runtime, sync::mpsc};
     use uuid::Uuid;
 
     use super::*;
+
+    #[test]
+    fn nexus_conversion_diagnostic_preserves_whole_characters_and_marks_only_overflow() {
+        let exact = "é".repeat(STOP_ERROR_BYTES / 2);
+        assert_eq!(nexus_conversion_diagnostic(&exact), exact);
+        let long = anyhow!("{exact}界").context("invalid");
+        let text = nexus_conversion_diagnostic(&long);
+        assert!(text.len() <= STOP_ERROR_BYTES);
+        let prefix = text.strip_suffix(STOP_ERROR_MARKER).unwrap();
+        assert!(prefix.starts_with("invalid: é"));
+        assert!(format!("{long:#}").starts_with(prefix));
+        assert!(text.len() >= STOP_ERROR_BYTES - 1);
+        assert_eq!(nexus_conversion_diagnostic(&text), text);
+    }
+
+    #[test]
+    fn nexus_conversion_diagnostic_marks_overflow_even_if_display_ignores_it() {
+        let long = "x".repeat(STOP_ERROR_BYTES + 1);
+        let error = fmt::from_fn(|f| {
+            let _ = f.write_str(&long);
+            Ok(())
+        });
+        let prefix = &long[..STOP_ERROR_BYTES - STOP_ERROR_MARKER.len()];
+        assert_eq!(
+            nexus_conversion_diagnostic(&error),
+            format!("{prefix}{STOP_ERROR_MARKER}")
+        );
+    }
+
+    #[test]
+    fn nexus_conversion_diagnostic_leaves_a_display_error_unmarked() {
+        let error = fmt::from_fn(|f| {
+            f.write_str("invalid reply")?;
+            Err(fmt::Error)
+        });
+        assert_eq!(nexus_conversion_diagnostic(&error), "invalid reply");
+    }
+
+    #[derive(Debug, Serialize, Deserialize, PartialEq)]
+    struct LegacyCompletion {
+        originator_run_key: RunKey,
+        operation_id: String,
+        scheduled_event_id: i64,
+        request_id: String,
+        #[serde(default)]
+        endpoint: String,
+        #[serde(default)]
+        service: String,
+        #[serde(default)]
+        operation: String,
+    }
+
+    #[test]
+    fn callback_token_identity_is_compatible_in_both_directions() {
+        let old = LegacyCompletion {
+            originator_run_key: RunKey::new(),
+            operation_id: "id".into(),
+            scheduled_event_id: 4,
+            request_id: "id".into(),
+            endpoint: "external".into(),
+            service: "service".into(),
+            operation: "op".into(),
+        };
+        let codec = base64::engine::general_purpose::URL_SAFE;
+        let encoded = serde_json::to_string(
+            &serde_json::json!({"v":1,"d":codec.encode(serde_json::to_vec(&old).unwrap())}),
+        )
+        .unwrap();
+        let mut token = NexusCompletionToken::decode(&encoded).unwrap();
+        assert_eq!((token.namespace_id, &token.workflow_id), (None, &None));
+        token.namespace_id = Some(NamespaceId::new());
+        token.workflow_id = Some(tokeira_types::WorkflowId("caller".into()));
+        let new = token.encode().unwrap();
+        assert_eq!(NexusCompletionToken::decode(&new).unwrap(), token);
+        let envelope: serde_json::Value = serde_json::from_str(&new).unwrap();
+        assert_eq!(envelope["v"], 1);
+        let bytes = codec.decode(envelope["d"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<LegacyCompletion>(&bytes).unwrap(),
+            old
+        );
+    }
+
+    #[test]
+    fn an_own_callback_is_held_until_its_shard_is_served_or_each_was_tried() {
+        const SHARDS: u32 = 4;
+        let (namespace, workflow) = (NamespaceId::new(), "caller");
+        let mut token = NexusCompletionToken {
+            namespace_id: Some(namespace),
+            workflow_id: Some(tokeira_types::WorkflowId(workflow.into())),
+            originator_run_key: RunKey::new(),
+            operation_id: "id".into(),
+            scheduled_event_id: 4,
+            request_id: "id".into(),
+            endpoint: "endpoint".into(),
+            service: "service".into(),
+            operation: "op".into(),
+        };
+        // A header's name has no case.
+        let header = |token: String| {
+            let name = TEMPORAL_CALLBACK_TOKEN_HEADER.to_ascii_lowercase();
+            BTreeMap::from([(name, token)])
+        };
+        let of_caller = header(token.encode().unwrap());
+        token.workflow_id = None;
+        let homeless = [
+            header(token.encode().unwrap()),
+            header("?".into()),
+            BTreeMap::new(),
+        ];
+        let home = execution_home_bundle(namespace.0.as_bytes(), workflow.as_bytes(), SHARDS);
+
+        let tracking = CompletionCallbackTrackingState::with_run_capacity(1);
+        let owner = Arc::new(RwLock::new(ShardOwner::new(SHARDS)));
+        tracking.set_owner(Arc::clone(&owner));
+        assert!(!tracking.holds(SYSTEM_CALLBACK_URL, &of_caller));
+        let each_shard_tried = CancellationToken::new();
+        tracking.hold_own_until(each_shard_tried.clone());
+
+        let recover = |shard| {
+            let mut owner = owner.write().unwrap();
+            owner.record_acquired(shard, tokeira_types::ShardEpoch::ZERO);
+            owner.mark_active(shard);
+        };
+        assert!(!tracking.holds("http://elsewhere", &of_caller));
+        for shard in (0..SHARDS).map(ShardId).filter(|shard| *shard != home) {
+            recover(shard);
+            assert!(tracking.holds(SYSTEM_CALLBACK_URL, &of_caller));
+        }
+        recover(home);
+        assert!(!tracking.holds(SYSTEM_CALLBACK_URL, &of_caller));
+        for header in &homeless {
+            assert!(tracking.holds(SYSTEM_CALLBACK_URL, header), "{header:?}");
+        }
+
+        owner.write().unwrap().remove(home);
+        assert!(tracking.holds(SYSTEM_CALLBACK_URL, &of_caller));
+        each_shard_tried.cancel();
+        for header in homeless.iter().chain([&of_caller]) {
+            assert!(!tracking.holds(SYSTEM_CALLBACK_URL, header), "{header:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn callback_index_shares_a_recovery_pass_and_bounds_retained_runs() {
+        let tracking = CompletionCallbackTrackingState::with_run_capacity(1);
+        let key = RunKey::new();
+        let first = tracking.attachment_index(key);
+        let second = tracking.clone().attachment_index(key);
+        assert!(Arc::ptr_eq(&first, &second));
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        for _ in 0..4 {
+            tracking
+                .attachment_index(key)
+                .get_or_init(|| async {
+                    reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    vec![None]
+                })
+                .await;
+            assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+        }
+        tracking.attachment_index(RunKey::new());
+        assert!(tracking.attachment_index(key).get().is_none());
+    }
 
     fn versioned_key(
         namespace_id: NamespaceId,
@@ -3012,10 +4636,111 @@ mod tests {
 
     fn cancel_request(operation_id: &str) -> NexusTaskRequest {
         NexusTaskRequest::CancelOperation {
+            endpoint: "endpoint".to_owned(),
             service: "service".to_owned(),
             operation: "cancel".to_owned(),
             operation_id: operation_id.to_owned(),
             operation_token: "operation-token".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn queued_route_cleanup_selects_the_run_and_schedule_even_with_a_reused_id() {
+        let broker = NexusTaskBroker::default();
+        let ns = NamespaceId::new();
+        let queue = TaskQueueName("q".into());
+        let run = RunKey::new();
+        let other = RunKey::new();
+        for (owner, event) in [(run, 1), (run, 2), (other, 1)] {
+            broker
+                .publish_workflow(
+                    ns,
+                    queue.clone(),
+                    owner,
+                    "reused".into(),
+                    event,
+                    Default::default(),
+                    cancel_request("reused"),
+                )
+                .await;
+        }
+        broker.remove_operation(run, 1).await;
+        assert_eq!(broker.route_counts().await, (2, 2));
+        let polled = broker
+            .poll(ns, queue.clone(), std::time::Duration::ZERO)
+            .await
+            .unwrap();
+        broker.remove_run(run).await;
+        assert_eq!(broker.route_counts().await, (2, 1));
+        broker.remove_run(other).await;
+        assert_eq!(broker.route_counts().await, (1, 0));
+        assert!(
+            matches!(broker.consume(&polled.token.task_id).await,Some(NexusTaskCorrelation::Workflow {run_key,scheduled_event_id:2,..}) if run_key == run)
+        );
+        assert!(broker.inner.lock().await.queued.is_empty());
+        assert_eq!(broker.route_counts().await, (0, 0));
+    }
+
+    #[test]
+    fn worker_duration_precision_and_units_match_go() {
+        for (value, nanos) in [
+            ("1.001ms", 1_001_000),
+            ("0.29s", 290_000_000),
+            ("0.00000000001h", 36),
+            ("-9223372036854775808ns", i64::MIN),
+            ("+1m.5s1µs1ns", 60_500_001_001),
+        ] {
+            assert_eq!(
+                operation_header_duration(value),
+                Some(Duration::nanoseconds(nanos))
+            );
+        }
+        assert!(operation_header_duration("9223372036854775808ns").is_none());
+        for (nanos, expected) in [
+            (0, "0s"),
+            (17, "17ns"),
+            (1_234, "1.234µs"),
+            (1_000_010, "1.00001ms"),
+            (1_000_000_009, "1.000000009s"),
+            (9_000_000_000, "9s"),
+        ] {
+            let mut headers = BTreeMap::new();
+            worker_headers(
+                &mut headers,
+                &cancel_request("op"),
+                std::time::Duration::ZERO,
+                std::time::Duration::from_nanos(nanos),
+            );
+            assert_eq!(headers["request-timeout"], expected);
+            assert_eq!(headers["Request-Timeout"], expected);
+        }
+    }
+
+    #[test]
+    fn worker_headers_subtract_queue_time_and_keep_unparseable_overrides() {
+        for (caller, expected) in [
+            ("1m2.5s", "62000ms"),
+            ("9000ms", "8500ms"),
+            ("", ""),
+            ("other", "other"),
+            ("999999999999999h", "999999999999999h"),
+        ] {
+            let mut headers = BTreeMap::from([
+                ("x-tenant".into(), "acme".into()),
+                ("operation-timeout".into(), caller.to_owned()),
+                ("x-forwarded-for".into(), "internal".into()),
+            ]);
+            worker_headers(
+                &mut headers,
+                &cancel_request("op"),
+                std::time::Duration::from_millis(500),
+                std::time::Duration::from_millis(1250),
+            );
+            assert_eq!(headers["operation-timeout"], expected);
+            assert_eq!(headers["request-timeout"], "1.25s");
+            assert_eq!(headers["Request-Timeout"], "1.25s");
+            assert_eq!(headers["x-tenant"], "acme");
+            assert!(!headers.contains_key("x-forwarded-for"));
         }
     }
 
@@ -3050,6 +4775,7 @@ mod tests {
                     namespace_id,
                     task_queue.clone(),
                     NexusTask {
+                        header: Default::default(),
                         token: NexusTaskToken {
                             namespace_id: namespace_id.0.to_string(),
                             task_queue: task_queue.0.clone(),
@@ -3074,7 +4800,7 @@ mod tests {
         .await;
         assert!(task.is_some());
         let matched = matched.expect("the take records its match");
-        assert_eq!(matched.taken_age, None);
+        assert_eq!(matched.backlog, crate::MatchBacklog::default());
         assert_eq!(
             broker
                 .poller_scaling_decision(&key, &matched, poll_started, 1)
@@ -3210,7 +4936,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn nexus_zero_rate_blocks_and_live_unset_releases_ready_work() {
         let broker = NexusTaskBroker::default();
         let repository = Arc::new(tokeira_storage::InMemoryStore::default());
@@ -3247,12 +4973,14 @@ mod tests {
                 namespace_id,
                 task_queue.clone(),
                 NexusTask {
+                    header: Default::default(),
                     token: NexusTaskToken {
                         namespace_id: namespace_id.0.to_string(),
                         task_queue: task_queue.0.clone(),
                         task_id: "task".to_string(),
                     },
                     request: NexusTaskRequest::CancelOperation {
+                        endpoint: "endpoint".to_string(),
                         service: "service".to_string(),
                         operation: "operation".to_string(),
                         operation_id: "operation-id".to_string(),
@@ -3274,6 +5002,10 @@ mod tests {
                 .await
                 .is_none()
         );
+        tokio::time::advance(tokio::time::Duration::from_secs(1)).await;
+        let queue = NexusQueueKey::unversioned(namespace_id, task_queue.clone());
+        let rates = broker.rates_by_priority(std::iter::once(queue)).await;
+        assert!(rates[0][&3].rate_limiting_active);
         store
             .apply(
                 key,
@@ -3410,6 +5142,7 @@ mod tests {
                         first_operation.clone(),
                         1,Default::default(),
                         NexusTaskRequest::CancelOperation {
+                            endpoint: "endpoint".to_owned(),
                             service: "svc".to_owned(),
                             operation: "cancel".to_owned(),
                             operation_id: first_operation.clone(),
@@ -3425,6 +5158,7 @@ mod tests {
                         second_operation.clone(),
                         2,Default::default(),
                         NexusTaskRequest::CancelOperation {
+                            endpoint: "endpoint".to_owned(),
                             service: "svc".to_owned(),
                             operation: "cancel".to_owned(),
                             operation_id: second_operation.clone(),
@@ -3499,6 +5233,7 @@ mod tests {
                         operation_id.clone(),
                         7,Default::default(),
                         NexusTaskRequest::CancelOperation {
+                            endpoint: "endpoint".to_owned(),
                             service: "svc".to_owned(),
                             operation: "cancel".to_owned(),
                             operation_id: operation_id.clone(),
@@ -3512,13 +5247,14 @@ mod tests {
                         task_queue.clone(),
                         waiter_id.clone(),
                         NexusTaskRequest::CancelOperation {
+                            endpoint: "endpoint".to_owned(),
                             service: "svc".to_owned(),
                             operation: "cancel".to_owned(),
                             operation_id: "http-op".to_owned(),
                             operation_token: "http-token".to_owned(),
                         },
                     )
-                    .await;
+                    .await.unwrap();
 
                 let workflow = broker
                     .poll(namespace_id, task_queue.clone(), tokio::time::Duration::ZERO)
@@ -3552,6 +5288,43 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn dropped_request_leases_do_not_hold_production_shutdown_open() {
+        let shutdown = crate::RuntimeShutdownHandle::new();
+        let broker = NexusTaskBroker::default().with_stack(
+            Arc::new(tokeira_types::RandomIdentities),
+            shutdown.clone(),
+            Arc::default(),
+        );
+        let ns = NamespaceId::new();
+        let queue = TaskQueueName("q".into());
+        for stopping in [false, true] {
+            let http = broker
+                .publish_http(ns, queue.clone(), "waiter".into(), cancel_request("http"))
+                .await
+                .unwrap();
+            let dispatch = broker.dispatch_queue(ns, queue.clone()).await.unwrap();
+            let compute = broker
+                .publish_worker_compute(dispatch, Uuid::nil(), 1, cancel_request("compute"))
+                .await;
+            let locked = broker.inner.lock().await;
+            drop((http, compute));
+            assert_eq!(shutdown.remaining_tasks(), 2);
+            if stopping {
+                // Nothing frees the lock, and the end doesn't wait for it.
+                shutdown.begin_shutdown();
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+                shutdown.wait(deadline).await.unwrap();
+            } else {
+                drop(locked);
+                while shutdown.remaining_tasks() != 0 {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(broker.route_counts().await, (0, 0));
+            }
+        }
+    }
+
     #[test]
     fn canceling_http_delivery_lease_removes_undelivered_task_and_route() {
         let rt = Runtime::new().expect("runtime");
@@ -3565,13 +5338,15 @@ mod tests {
                     task_queue.clone(),
                     "waiter".to_owned(),
                     NexusTaskRequest::CancelOperation {
+                        endpoint: "endpoint".to_owned(),
                         service: "svc".to_owned(),
                         operation: "cancel".to_owned(),
                         operation_id: "op".to_owned(),
                         operation_token: "token".to_owned(),
                     },
                 )
-                .await;
+                .await
+                .unwrap();
             let task_id = lease.task_id.clone().expect("task ID");
             lease.cancel().await;
 
@@ -3583,6 +5358,32 @@ mod tests {
             );
             assert_eq!(broker.consume(&task_id).await, None);
         });
+    }
+
+    #[derive(Debug)]
+    struct Draw(u64);
+
+    impl tokeira_types::IdentitySource for Draw {
+        fn next_uuid(&self) -> uuid::Uuid {
+            uuid::Uuid::from_u128(self.0.into())
+        }
+    }
+
+    #[test]
+    fn nexus_attempt_jitter_has_inclusive_floor_and_exclusive_cap() {
+        let now = OffsetDateTime::UNIX_EPOCH;
+        for (attempt, seconds) in [(0, 1), (1, 2), (11, 2048), (12, 3600), (u32::MAX, 3600)] {
+            let interval = Duration::seconds(seconds);
+            assert_eq!(
+                nexus_backoff_at(&Draw(0), attempt, now),
+                now + interval * 4 / 5
+            );
+            let end = (interval.whole_nanoseconds() / 5 - 1) as u64;
+            assert_eq!(
+                nexus_backoff_at(&Draw(end), attempt, now),
+                now + interval - Duration::NANOSECOND
+            );
+        }
     }
 
     #[test]
@@ -3617,7 +5418,7 @@ mod tests {
             retry_max_interval: Duration::ZERO,
             retry_backoff_coefficient: 2.0,
             retry_max_attempts: 0,
-            system_callback_url: "http://127.0.0.1:7253".to_string(),
+            ..Default::default()
         };
         let delay = nexus_completion_backoff(&config, 1, 7);
         assert!(
@@ -3645,12 +5446,14 @@ mod tests {
                 let queue_b = TaskQueueName(format!("queue-b-{queue_suffix}"));
 
                 let first = NexusTask {
+                    header: Default::default(),
                     token: NexusTaskToken {
                         namespace_id: namespace_a.0.to_string(),
                         task_queue: queue_a.0.clone(),
                         task_id: first_operation.clone(),
                     },
                     request: NexusTaskRequest::CancelOperation {
+                        endpoint: "endpoint".to_string(),
                         service: "svc".to_string(),
                         operation: "cancel".to_string(),
                         operation_id: first_operation.clone(),
@@ -3660,12 +5463,14 @@ mod tests {
                         .worker_task_origin(),
                 };
                 let second = NexusTask {
+                    header: Default::default(),
                     token: NexusTaskToken {
                         namespace_id: namespace_b.0.to_string(),
                         task_queue: queue_b.0.clone(),
                         task_id: second_operation.clone(),
                     },
                     request: NexusTaskRequest::CancelOperation {
+                        endpoint: "endpoint".to_string(),
                         service: "svc".to_string(),
                         operation: "cancel".to_string(),
                         operation_id: second_operation.clone(),
@@ -3675,12 +5480,14 @@ mod tests {
                         .worker_task_origin(),
                 };
                 let third = NexusTask {
+                    header: Default::default(),
                     token: NexusTaskToken {
                         namespace_id: namespace_a.0.to_string(),
                         task_queue: queue_a.0.clone(),
                         task_id: third_operation.clone(),
                     },
                     request: NexusTaskRequest::CancelOperation {
+                        endpoint: "endpoint".to_string(),
                         service: "svc".to_string(),
                         operation: "cancel".to_string(),
                         operation_id: third_operation.clone(),
@@ -3724,174 +5531,103 @@ mod tests {
             })?;
         }
     }
-}
 
-#[cfg(test)]
-mod endpoint_store_tests {
-    use proptest::prelude::*;
+    /// The failure body as releases that held metadata as text wrote it: the
+    /// derived form of the same fields, with each metadata value a string.
+    #[derive(Serialize)]
+    struct TextMetadataFailureBody {
+        message: String,
+        failure: TextMetadataPayload,
+    }
 
-    use super::{
-        InMemoryNexusEndpointStore, NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore,
-        NexusEndpointStoreError,
-    };
+    #[derive(Serialize)]
+    struct TextMetadataPayload {
+        data: Vec<u8>,
+        metadata: BTreeMap<String, String>,
+        external_payloads: Vec<ExternalPayloadDetail>,
+    }
 
-    fn external_spec(name: &str) -> NexusEndpointSpec {
-        NexusEndpointSpec {
-            name: name.to_owned(),
-            description: Vec::new(),
-            target: NexusEndpointSpecTarget::External {
-                url: "https://example.test".to_owned(),
+    #[test]
+    fn a_failure_body_is_written_as_earlier_releases_wrote_it() {
+        let body = NexusCompletionFailureBody {
+            message: "operation failed".to_owned(),
+            failure: Payload {
+                data: vec![10, 2, 104, 105],
+                metadata: BTreeMap::from([(
+                    "encoding".to_owned(),
+                    b"temporal/failure+proto".to_vec(),
+                )]),
+                external_payloads: vec![ExternalPayloadDetail { size_bytes: 7 }],
             },
-        }
+        };
+        let written = r#"{"message":"operation failed","failure":{"data":[10,2,104,105],"metadata":{"encoding":"temporal/failure+proto"},"external_payloads":[{"size_bytes":7}]}}"#;
+        assert_eq!(String::from_utf8(body.encode()).expect("JSON"), written);
+        assert_eq!(
+            NexusCompletionFailureBody::decode(written.as_bytes()).expect("decode"),
+            body
+        );
     }
 
-    // Feature: api-conformance-nexus-admin, Property 1: CRUD round trip.
-    // Create authors id + version 1; get/find return the same fields.
     #[test]
-    fn create_then_get_round_trips_with_server_authored_id_and_version() {
-        let store = InMemoryNexusEndpointStore::new();
-        let created = store.create(external_spec("ep-one"), 100).expect("create");
-        assert_eq!(created.version, 1, "create authors version 1");
-        assert!(!created.id.is_empty(), "create authors a non-empty id");
-        assert_eq!(created.created_time_unix_nanos, 100);
+    fn a_failure_body_keeps_metadata_that_is_not_utf8() {
+        let body = NexusCompletionFailureBody {
+            message: "operation canceled".to_owned(),
+            failure: Payload {
+                data: Vec::new(),
+                metadata: BTreeMap::from([
+                    ("encoding".to_owned(), b"temporal/failure+proto".to_vec()),
+                    ("key-id".to_owned(), vec![0xff, 0x00]),
+                ]),
+                external_payloads: Vec::new(),
+            },
+        };
+        let written = body.encode();
         assert_eq!(
-            created.last_modified_time_unix_nanos, 0,
-            "unset until modified"
+            String::from_utf8(written.clone()).expect("JSON"),
+            r#"{"message":"operation canceled","failure":{"data":[],"metadata":{"encoding":"temporal/failure+proto","key-id":[255,0]},"external_payloads":[]}}"#
         );
-
-        let fetched = store.get(&created.id).expect("get");
-        assert_eq!(fetched, created);
-        assert_eq!(store.find_by_name("ep-one"), Some(created));
-    }
-
-    // Feature: api-conformance-nexus-admin, Property 1: duplicate name rejected.
-    #[test]
-    fn duplicate_name_is_rejected() {
-        let store = InMemoryNexusEndpointStore::new();
-        store.create(external_spec("dup"), 0).expect("first create");
         assert_eq!(
-            store.create(external_spec("dup"), 0),
-            Err(NexusEndpointStoreError::DuplicateName("dup".to_owned()))
+            NexusCompletionFailureBody::decode(&written).expect("decode"),
+            body
         );
     }
 
-    // Feature: api-conformance-nexus-admin, Property 2: optimistic update safety.
-    // A matching version mutates and bumps; a stale version is a FAILED_PRECONDITION
-    // mismatch that does not mutate.
-    #[test]
-    fn update_is_version_fenced() {
-        let store = InMemoryNexusEndpointStore::new();
-        let created = store.create(external_spec("ep"), 0).expect("create");
-
-        // Stale version → mismatch, no mutation.
-        assert_eq!(
-            store.update(&created.id, created.version + 9, external_spec("ep"), 1),
-            Err(NexusEndpointStoreError::VersionMismatch {
-                received: created.version + 9,
-                expected: created.version,
-            })
-        );
-        assert_eq!(
-            store.get(&created.id).unwrap().version,
-            1,
-            "no mutation on mismatch"
-        );
-
-        // Matching version → mutate, bump to 2, set last-modified.
-        let updated = store
-            .update(&created.id, created.version, external_spec("ep"), 50)
-            .expect("update");
-        assert_eq!(updated.version, 2);
-        assert_eq!(updated.last_modified_time_unix_nanos, 50);
-        assert_eq!(
-            updated.created_time_unix_nanos,
-            created.created_time_unix_nanos
-        );
-    }
-
-    // Feature: api-conformance-nexus-admin, Property 2: missing id outcomes.
-    #[test]
-    fn update_and_delete_missing_id_not_found() {
-        let store = InMemoryNexusEndpointStore::new();
-        assert_eq!(
-            store.update(
-                "00000000-0000-0000-0000-000000000000",
-                1,
-                external_spec("x"),
-                0
-            ),
-            Err(NexusEndpointStoreError::NotFound(
-                "00000000-0000-0000-0000-000000000000".to_owned()
-            ))
-        );
-        assert!(matches!(
-            store.delete("nope"),
-            Err(NexusEndpointStoreError::NotFound(_))
-        ));
-    }
-
-    // Delete removes by id (no version CAS — v1.31.0 matching deletes by id), and a
-    // deleted name can be re-created.
-    #[test]
-    fn delete_removes_and_frees_name() {
-        let store = InMemoryNexusEndpointStore::new();
-        let created = store.create(external_spec("gone"), 0).expect("create");
-        store.delete(&created.id).expect("delete");
-        assert!(matches!(
-            store.get(&created.id),
-            Err(NexusEndpointStoreError::NotFound(_))
-        ));
-        // Name is free again.
-        store.create(external_spec("gone"), 0).expect("recreate");
-    }
-
-    // A page token that no longer names an entry is FAILED_PRECONDITION (not a panic
-    // or silent empty), matching the table owner's behaviour.
-    #[test]
-    fn list_unknown_page_token_is_page_token_not_found() {
-        let store = InMemoryNexusEndpointStore::new();
-        store.create(external_spec("a"), 0).expect("create");
-        assert_eq!(
-            store.list(Some("not-an-id"), 10).err(),
-            Some(NexusEndpointStoreError::PageTokenNotFound)
-        );
-    }
-
-    // Feature: api-conformance-nexus-admin, Property 1: pagination stability.
-    // Paging by id with page_size covers every endpoint exactly once, in id order,
-    // regardless of insertion order or page size.
     proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
+        // A body whose metadata is all UTF-8 is written byte for byte as
+        // releases that held metadata as text wrote it, and reads back as it was.
         #[test]
-        fn prop_pagination_covers_all_in_id_order(
-            count in 1usize..20,
-            page_size in 1usize..8,
+        fn a_failure_body_with_text_metadata_is_written_as_before(
+            message in ".{0,12}",
+            data in proptest::collection::vec(any::<u8>(), 0..8),
+            metadata in proptest::collection::btree_map(".{0,6}", ".{0,6}", 0..4),
+            sizes in proptest::collection::vec(any::<i64>(), 0..3),
         ) {
-            let store = InMemoryNexusEndpointStore::new();
-            for i in 0..count {
-                store.create(external_spec(&format!("ep-{i}")), 0).expect("create");
-            }
-
-            let mut seen_ids: Vec<String> = Vec::new();
-            let mut token: Option<String> = None;
-            loop {
-                let page = store.list(token.as_deref(), page_size).expect("list page");
-                prop_assert!(page.entries.len() <= page_size);
-                for entry in &page.entries {
-                    seen_ids.push(entry.id.clone());
-                }
-                match page.next_page_token {
-                    Some(next) => token = Some(next),
-                    None => break,
-                }
-            }
-
-            prop_assert_eq!(seen_ids.len(), count, "every endpoint paged exactly once");
-            let mut sorted = seen_ids.clone();
-            sorted.sort();
-            prop_assert_eq!(&seen_ids, &sorted, "pages are in id order");
-            sorted.dedup();
-            prop_assert_eq!(sorted.len(), count, "no duplicates across pages");
+            let external_payloads: Vec<_> = sizes
+                .into_iter()
+                .map(|size_bytes| ExternalPayloadDetail { size_bytes })
+                .collect();
+            let earlier = TextMetadataFailureBody {
+                message: message.clone(),
+                failure: TextMetadataPayload {
+                    data: data.clone(),
+                    metadata: metadata.clone(),
+                    external_payloads: external_payloads.clone(),
+                },
+            };
+            let body = NexusCompletionFailureBody {
+                message,
+                failure: Payload {
+                    data,
+                    metadata: metadata
+                        .into_iter()
+                        .map(|(key, value)| (key, value.into_bytes()))
+                        .collect(),
+                    external_payloads,
+                },
+            };
+            let written = body.encode();
+            prop_assert_eq!(&written, &serde_json::to_vec(&earlier).expect("JSON"));
+            prop_assert_eq!(NexusCompletionFailureBody::decode(&written).expect("decode"), body);
         }
     }
 }

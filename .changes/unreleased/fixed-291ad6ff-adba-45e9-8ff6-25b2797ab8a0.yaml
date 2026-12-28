@@ -1,0 +1,5 @@
+kind: fixed
+body: In a cluster, schedules start, cancel and terminate every workflow. Before, such a request failed if another node owned the workflow.
+time: 2026-12-23T19:51:00+00:00
+custom:
+    Slice: 291ad6ff-adba-45e9-8ff6-25b2797ab8a0

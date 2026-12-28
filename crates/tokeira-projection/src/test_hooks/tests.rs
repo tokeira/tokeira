@@ -1,6 +1,6 @@
 //! Fault boundaries are tested against real memory state and counted delegation.
 use super::*;
-use crate::{InMemoryVisibilityStore, VisibilitySink};
+use crate::{InMemoryVisibilityStore, QuerySurface, VisibilitySink, compile_query};
 use std::{
     future::Future,
     io::ErrorKind,
@@ -148,6 +148,9 @@ impl VisibilityStore for Probe {
             .count_from_rollup(namespace_id, archetype_id, dimension)
             .await
     }
+    fn division_attr_id(&self, namespace_id: NamespaceId) -> AttrId {
+        self.inner.division_attr_id(namespace_id)
+    }
     async fn resolve_attr(
         &self,
         namespace_id: tokeira_types::NamespaceId,
@@ -167,11 +170,61 @@ impl VisibilityStore for Probe {
             .register_attr(namespace_id, name, attr_type)
             .await
     }
+    async fn registered_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.registered_attrs(namespace_id).await
+    }
+    async fn unregister_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.inner.unregister_attrs(namespace_id, names).await
+    }
     async fn get_row(&self, run_key: tokeira_types::RunKey) -> Option<ExecutionRow> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         self.inner.get_row(run_key).await
     }
 }
+#[tokio::test]
+async fn workflow_defaults_compile_without_registry_reads() {
+    let ns = NamespaceId(Uuid::from_u128(1));
+    let store = Probe::default();
+    let id = store.division_attr_id(ns);
+    for registered in [false, true] {
+        if registered {
+            let assigned = store
+                .inner
+                .register_attr(ns, NAMESPACE_DIVISION.into(), SearchAttrType::Keyword)
+                .await
+                .unwrap();
+            assert_eq!(assigned, id);
+        }
+        for query in [None, Some(""), Some("GROUP BY ExecutionStatus")] {
+            let mut compiled = compile_query(query, ns, &store, QuerySurface::Workflow)
+                .await
+                .unwrap();
+            compiled.filter.archetype = Some(ArchetypeId::WORKFLOW);
+            assert_eq!(compiled.filter.default_division_id(), Some(id));
+            assert_eq!(store.calls.load(Ordering::SeqCst), 0);
+        }
+    }
+    // An explicitly named attribute still goes through the registry.
+    compile_query(
+        Some("TemporalNamespaceDivision = 'd'"),
+        ns,
+        &store,
+        QuerySurface::Workflow,
+    )
+    .await
+    .unwrap();
+    assert_eq!(store.calls.load(Ordering::SeqCst), 1);
+}
+
 fn context(namespace_id: NamespaceId) -> ProjectionContext {
     ProjectionContext {
         archetype_id: ArchetypeId::WORKFLOW,
@@ -272,6 +325,8 @@ async fn invoke(store: &impl VisibilityStore, method: &str) -> Result<()> {
             .await
             .map(|_| ()),
         "resolve_attr" => store.resolve_attr(ns, "Custom").await.map(|_| ()),
+        "registered_attrs" => store.registered_attrs(ns).await.map(|_| ()),
+        "unregister_attrs" => store.unregister_attrs(ns, &["Custom".into()]).await,
         "register_attr" => store
             .register_attr(ns, "Custom".into(), SearchAttrType::Keyword)
             .await
@@ -311,6 +366,8 @@ async fn every_visibility_fault_preserves_backend_shape_and_delegation_count() {
         "count_from_rollup",
         "resolve_attr",
         "register_attr",
+        "registered_attrs",
+        "unregister_attrs",
     ] {
         for fault in FAULTS {
             let hook = Arc::new(Hook::default());

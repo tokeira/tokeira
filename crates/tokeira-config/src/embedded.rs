@@ -25,7 +25,11 @@ pub struct EmbeddedEngineConfig {
     /// Explicit embedded storage selection.
     #[serde(default)]
     pub storage: EmbeddedStorageConfig,
-    /// End-to-end budget shared by every embedded startup phase.
+    /// End-to-end budget shared by every embedded startup phase. On DSQL it also
+    /// bounds how long the start waits for the shards. One that doesn't answer
+    /// by then doesn't fail the start, and is recovered while the engine serves.
+    /// Keep it well above five minutes there: a start can have to wait that long
+    /// after an engine that ended without giving its claim back.
     #[serde(default = "default_embedded_startup_timeout_ms")]
     pub startup_timeout_ms: u64,
 }
@@ -46,6 +50,16 @@ impl EmbeddedEngineConfig {
     /// Validation reports the selected mode's defect and never rewrites the mode or
     /// substitutes in-memory storage.
     pub fn validate(&self) -> Result<(), EmbeddedConfigError> {
+        // Before the server's own check, whose reason would be another section
+        // that means nothing for an embedded engine.
+        if self.server.runtime.successor {
+            let error = EmbeddedValidationError::new(
+                "server.runtime.successor",
+                "is a setting for tokeirad; to have an embedded engine wait for another one to \
+                 stop, its host calls Engine::prepare_successor and then take_over",
+            );
+            return Err(EmbeddedConfigError::Validation(vec![error]));
+        }
         self.server
             .validate()
             .map_err(EmbeddedConfigError::Server)?;
@@ -371,6 +385,21 @@ mod tests {
         assert_eq!(decoded.startup_timeout_ms, DEFAULT_STARTUP_TIMEOUT_MS);
         assert_eq!(decoded.effective_migration_policy(), None);
         decoded.validate().expect("default embedded configuration");
+    }
+
+    #[test]
+    fn an_embedded_engine_is_no_successor() {
+        let mut config = managed_config();
+        config.server.runtime.successor = true;
+        let error = config.validate().expect_err("nobody would obey it");
+        let EmbeddedConfigError::Validation(errors) = &error else {
+            panic!("{error}");
+        };
+        let fields: Vec<_> = errors.iter().map(|error| error.field.as_str()).collect();
+        assert_eq!(fields, ["server.runtime.successor"]);
+        // The way to the same thing for an embedded engine.
+        let told = error.to_string();
+        assert!(told.contains("Engine::prepare_successor"), "{told}");
     }
 
     #[test]

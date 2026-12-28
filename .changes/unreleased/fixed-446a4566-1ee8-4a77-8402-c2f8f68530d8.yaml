@@ -1,0 +1,5 @@
+kind: fixed
+body: An update message that can't be decoded fails the workflow task as in v1.32.0, and no longer hides the refusal of a command before it.
+time: 2026-12-22T01:31:17+00:00
+custom:
+    Slice: 446a4566-1ee8-4a77-8402-c2f8f68530d8

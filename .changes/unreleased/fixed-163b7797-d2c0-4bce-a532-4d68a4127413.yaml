@@ -1,0 +1,5 @@
+kind: fixed
+body: Creating a schedule with limited actions and a negative remaining count returns an invalid argument error and creates no schedule.
+time: 2026-12-18T00:33:23+00:00
+custom:
+    Slice: 163b7797-d2c0-4bce-a532-4d68a4127413

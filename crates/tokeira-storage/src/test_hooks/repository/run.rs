@@ -464,16 +464,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             self.inner
                 .commit_outbound_transition(run, transition, guard, source_fence, fence),
             |result| outcomes::commit(result, noop),
-            |fault| {
-                faults::commit(
-                    fault,
-                    if noop {
-                        "DSQL serialization conflict validating outbound observation"
-                    } else {
-                        "DSQL serialization conflict"
-                    },
-                )
-            },
+            |fault| faults::commit(fault, "DSQL serialization conflict"),
         )
         .await
     }
@@ -565,18 +556,6 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
-    fn placement_ready(&self) -> bool {
-        let call = self
-            .call(
-                "RunRepository",
-                "placement_ready",
-                StoreAccess::Read,
-                vec![named("repository", "runs")],
-            )
-            .expect("synchronous store hook requires a task scope");
-        self.synchronous(call, || self.inner.placement_ready())
-    }
-
     fn recovery_is_empty(&self) -> bool {
         let call = self
             .call(
@@ -587,133 +566,6 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             )
             .expect("synchronous store hook requires a task scope");
         self.synchronous(call, || self.inner.recovery_is_empty())
-    }
-
-    fn outbound_ready(&self) -> bool {
-        let call = self
-            .call(
-                "RunRepository",
-                "outbound_ready",
-                StoreAccess::Read,
-                vec![named("repository", "runs")],
-            )
-            .expect("synchronous store hook requires a task scope");
-        self.synchronous(call, || self.inner.outbound_ready())
-    }
-
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        let call = self.call(
-            "RunRepository",
-            "ensure_outbound_prepared",
-            StoreAccess::Write(vec![WriteDomain::RunState]),
-            vec![named("repository", "runs")],
-        )?;
-        self.invoke(
-            call,
-            self.inner.ensure_outbound_prepared(),
-            outcomes::applied,
-            faults::raw,
-        )
-        .await
-    }
-
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<crate::outbound_upgrade::OutboundUpgradeStatus> {
-        let call = self.call(
-            "RunRepository",
-            "outbound_upgrade_status",
-            StoreAccess::Read,
-            vec![named("repository", "runs")],
-        )?;
-        self.invoke(
-            call,
-            self.inner.outbound_upgrade_status(),
-            outcomes::applied,
-            faults::raw,
-        )
-        .await
-    }
-
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        let call = self.call(
-            "RunRepository",
-            "read_outbound_upgrade_run",
-            StoreAccess::Read,
-            vec![named("repository", "runs")],
-        )?;
-        self.invoke(
-            call,
-            self.inner.read_outbound_upgrade_run(after),
-            outcomes::applied,
-            faults::raw,
-        )
-        .await
-    }
-
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<crate::outbound_upgrade::OutboundUpgradeProgress>,
-        next: crate::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<crate::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        // validate_write (outbound_upgrade.rs:257–284) permits a changed
-        // state only for the legacy-to-current sequence advance. Derive that
-        // receipt from the submitted image; a follow-up load could see a later
-        // page. Encoding errors still belong to the actual backend call.
-        let applied_run = write.as_ref().and_then(|write| {
-            crate::outbound_upgrade::outbound_source_digest(&write.state)
-                .ok()
-                .filter(|digest| digest != &write.expected_digest)
-                .map(|_| super::super::AppliedRun {
-                    run: write.state.run_key,
-                    transition_seq: write.state.transition_seq,
-                })
-        });
-        let call = self.call(
-            "RunRepository",
-            "commit_outbound_upgrade_page",
-            StoreAccess::Write(vec![WriteDomain::RunState]),
-            {
-                let mut keys = vec![named("repository", "runs")];
-                if let Some(write) = &write {
-                    keys.extend(resources::state(&write.state));
-                }
-                keys
-            },
-        )?;
-        let call = call.writing(applied_run.as_ref().map(|run| run.run));
-        self.invoke(
-            call,
-            self.inner
-                .commit_outbound_upgrade_page(expected, next, write),
-            |result| {
-                let mut completion = outcomes::applied(result);
-                completion.applied_runs.extend(applied_run);
-                completion
-            },
-            faults::raw,
-        )
-        .await
-    }
-
-    async fn prepare_placement_page(&self) -> Result<crate::PlacementPage> {
-        let call = self.call(
-            "RunRepository",
-            "prepare_placement_page",
-            StoreAccess::Write(vec![WriteDomain::RunState]),
-            vec![named("repository", "runs")],
-        )?;
-        self.invoke(
-            call,
-            self.inner.prepare_placement_page(),
-            outcomes::placement,
-            faults::placement,
-        )
-        .await
     }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
@@ -752,6 +604,31 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        let call = self.call(
+            "RunRepository",
+            "lookup_run",
+            StoreAccess::Read,
+            resources::execution(&ExecutionRef {
+                namespace_id,
+                workflow_id: workflow_id.clone(),
+                run_id,
+            }),
+        )?;
+        self.invoke(
+            call,
+            self.inner.lookup_run(namespace_id, workflow_id, run_id),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         let call = self.call(
             "RunRepository",
@@ -779,6 +656,25 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             call,
             self.inner.load_run(run_key),
             |loaded| outcomes::loaded(loaded, run_key),
+            faults::raw,
+        )
+        .await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        let call = self.call(
+            "RunRepository",
+            "load_run_identity",
+            StoreAccess::Read,
+            vec![ResourceKey::Run(run_key)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.load_run_identity(run_key),
+            outcomes::applied,
             faults::raw,
         )
         .await
@@ -851,6 +747,26 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         .await
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        let call = self.call(
+            "RunRepository",
+            "history_event_sequence",
+            StoreAccess::Read,
+            vec![ResourceKey::Run(run_key)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.history_event_sequence(run_key, event_id),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
     async fn read_history_event(
         &self,
         run_key: RunKey,
@@ -865,6 +781,26 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
         self.invoke(
             call,
             self.inner.read_history_event(run_key, event_id),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        let call = self.call(
+            "RunRepository",
+            "read_history_batch",
+            StoreAccess::Read,
+            vec![ResourceKey::Run(run_key)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.read_history_batch(run_key, event_id),
             outcomes::applied,
             faults::raw,
         )
@@ -1082,16 +1018,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
             call,
             self.inner.commit_transition(run_key, transition, fence),
             |result| outcomes::commit(result, noop),
-            |fault| {
-                faults::commit(
-                    fault,
-                    if noop {
-                        "DSQL serialization conflict validating outbound observation"
-                    } else {
-                        "DSQL serialization conflict"
-                    },
-                )
-            },
+            |fault| faults::commit(fault, "DSQL serialization conflict"),
             held,
         )
         .await
@@ -1149,16 +1076,7 @@ impl<R: RunRepository + 'static> RunRepository for HookedRepository<R> {
                 fence,
             ),
             |result| outcomes::commit(result, noop),
-            |fault| {
-                faults::commit(
-                    fault,
-                    if noop {
-                        "DSQL serialization conflict validating outbound observation"
-                    } else {
-                        "DSQL serialization conflict"
-                    },
-                )
-            },
+            |fault| faults::commit(fault, "DSQL serialization conflict"),
             held,
         )
         .await

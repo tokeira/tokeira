@@ -1,0 +1,1 @@
+ALTER TABLE shard_lease ADD COLUMN IF NOT EXISTS data_version INTEGER;

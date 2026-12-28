@@ -22,6 +22,18 @@ use tokeira_types::{
 };
 use uuid::Uuid;
 
+/// The predefined keyword used for workflow visibility partitions.
+pub(crate) const NAMESPACE_DIVISION: &str = "TemporalNamespaceDivision";
+
+/// FNV-1a/32 of `activity.activity` in the CHASM registry. This stays the
+/// scope key even when a query explicitly names a public division.
+pub(crate) const STORED_ACTIVITY_ARCHETYPE: ArchetypeId = ArchetypeId(356_119_067);
+
+/// Decimal FarmHash fingerprint of the same name. Visibility compares the
+/// keyword as text, including for ranges and prefixes (chasm/lib/activity/library.go:27-35,
+/// chasm/registrable_component.go:205-207 and service/history/visibility_queue_task_executor.go:482-486 @ v1.32.0).
+pub(crate) const ACTIVITY_DIVISION: &str = "3332429922";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct AttrId(pub u64);
 
@@ -73,14 +85,11 @@ impl TryFrom<i16> for SearchAttrType {
     }
 }
 
-/// Decode an untyped SDK search-attribute value using its registered schema.
-///
-/// Temporal's SDK payloads commonly omit the optional `type` metadata. String
-/// payloads therefore arrive at the compatibility boundary as `Keyword`, while
-/// v1.31.0 resolves `Text` and `Datetime` from the namespace registry before
-/// indexing (`searchattribute.DecodeValue`, `common/searchattribute @
-/// v1.31.0`). Only those ambiguous string forms are coerced; an explicit or
-/// structurally incompatible value remains a type error.
+/// Decode the stored JSON shape against the active definition. A producer
+/// without type metadata can only infer Keyword for a string or Int for an
+/// integral number. A later registration can also change which type reads
+/// the same JSON. Callers can isolate incompatible values per attribute
+/// (common/searchattribute/sadefs/encode_value.go:40-69,110-130 @ v1.32.0).
 pub fn normalize_search_attr_value(
     expected: SearchAttrType,
     value: &SearchAttrValue,
@@ -89,10 +98,39 @@ pub fn normalize_search_attr_value(
         (SearchAttrType::Text, SearchAttrValue::Keyword(text)) => {
             Ok(SearchAttrValue::Text(text.clone()))
         }
-        (SearchAttrType::Datetime, SearchAttrValue::Keyword(text)) => {
-            OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
-                .map(SearchAttrValue::Datetime)
-                .map_err(|_| anyhow!("invalid Datetime search attribute value"))
+        (SearchAttrType::Keyword, SearchAttrValue::Text(text)) => {
+            Ok(SearchAttrValue::Keyword(text.clone()))
+        }
+        (SearchAttrType::Double, SearchAttrValue::Int(number)) => {
+            Ok(SearchAttrValue::Double(*number as f64))
+        }
+        // A JSON integer such as 3 can survive a Double registration only
+        // as 3.0. The upper bound is exclusive because i64::MAX rounds up
+        // to 2^63 as f64 and Rust would saturate the cast at that boundary.
+        (SearchAttrType::Int, SearchAttrValue::Double(number))
+            if number.fract() == 0.0
+                && *number >= i64::MIN as f64
+                && *number < -(i64::MIN as f64) =>
+        {
+            Ok(SearchAttrValue::Int(*number as i64))
+        }
+        (SearchAttrType::Keyword, SearchAttrValue::Datetime(time)) => Ok(SearchAttrValue::Keyword(
+            tokeira_types::datetime_rfc3339(time),
+        )),
+        (SearchAttrType::Text, SearchAttrValue::Datetime(time)) => {
+            Ok(SearchAttrValue::Text(tokeira_types::datetime_rfc3339(time)))
+        }
+        (
+            SearchAttrType::Datetime,
+            SearchAttrValue::Keyword(text) | SearchAttrValue::Text(text),
+        ) => OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339)
+            .map(SearchAttrValue::Datetime)
+            .map_err(|_| anyhow!("invalid Datetime search attribute value")),
+        (
+            SearchAttrType::Keyword | SearchAttrType::Text | SearchAttrType::Datetime,
+            SearchAttrValue::KeywordList(items),
+        ) if items.len() == 1 => {
+            normalize_search_attr_value(expected, &SearchAttrValue::Keyword(items[0].clone()))
         }
         _ if expected == search_attr_type_of(value) => Ok(value.clone()),
         _ => Err(anyhow!(
@@ -101,6 +139,23 @@ pub fn normalize_search_attr_value(
             search_attr_type_of(value)
         )),
     }
+}
+
+/// A type change can leave a run with an incompatible value on every
+/// later transition. Temporal SQL returns a
+/// decode error before filtering nils (common/searchattribute/encode.go:91-100
+/// and common/persistence/visibility/store/sql/visibility_store.go:800-826
+/// @ v1.32.0). Omit just that field here so the close can still be published.
+pub(crate) fn projected_value(
+    name: &str,
+    expected: SearchAttrType,
+    value: &SearchAttrValue,
+) -> Option<SearchAttrValue> {
+    normalize_search_attr_value(expected, value)
+        .inspect_err(|error| {
+            tracing::warn!(attribute = name, %error, "Omitting incompatible visibility value");
+        })
+        .ok()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -446,9 +501,7 @@ pub enum FieldRef {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SystemField {
-    /// The execution archetype (the `archetype_id` column). The visibility query
-    /// surfaces it via the `TemporalNamespaceDivision`/`archetype` virtual SA
-    /// (Req 13.2); it is compared as the integer archetype id.
+    /// Component queries compare the archetype as an integer.
     Archetype,
     WorkflowId,
     RunId,
@@ -466,6 +519,9 @@ pub enum SystemField {
     ParentRunId,
     RootWorkflowId,
     RootRunId,
+    /// Activities expose the archetype id as a decimal keyword, so even range
+    /// and prefix comparisons use its string form.
+    ActivityDivision,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -500,6 +556,26 @@ pub struct CompiledFilter {
     pub archetype: Option<ArchetypeId>,
 }
 
+impl CompiledFilter {
+    /// Only a lone division absence test can be answered by subtracting divided
+    /// runs from the workflow status rollup. Any other predicate needs the rows.
+    pub(crate) fn default_division_id(&self) -> Option<AttrId> {
+        match &self.expr {
+            Some(FilterExpr::IsNull {
+                field:
+                    FieldRef::Custom {
+                        name,
+                        attr_id,
+                        attr_type: SearchAttrType::Keyword,
+                    },
+            }) if self.archetype == Some(ArchetypeId::WORKFLOW) && name == NAMESPACE_DIVISION => {
+                Some(*attr_id)
+            }
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SortOrder {
     Default,
@@ -507,7 +583,16 @@ pub enum SortOrder {
     StartTimeDesc,
     CloseTimeAsc,
     CloseTimeDesc,
+    /// Public workflow lists put open runs first and break ties by ascending
+    /// run id. Component cursors retain the store's default run-key order.
+    Workflow,
 }
+
+/// An unreadable cursor or one issued for a different list order. The client
+/// cannot safely infer a position in the new order from the old cursor.
+#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
+#[error("Invalid visibility page token. The listing must restart from its first page.")]
+pub struct InvalidVisibilityPageToken;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageToken {
@@ -534,6 +619,37 @@ struct PageTokenWire {
 }
 
 impl PageToken {
+    /// A full page always has a continuation, even when the next read will
+    /// return zero rows (common/persistence/visibility/store/sql/visibility_store.go:424-447 @ v1.32.0).
+    pub(crate) fn for_page(rows: &[ExecutionRow], limit: usize, sort: SortOrder) -> Option<Self> {
+        rows.last()
+            .filter(|_| rows.len() == limit)
+            .map(|row| Self::after(row, sort))
+    }
+
+    /// A run key cannot resume a run-id order, even though both are UUIDs.
+    pub(crate) fn check_order(&self, sort: SortOrder) -> Result<(), InvalidVisibilityPageToken> {
+        if self.sort_order != sort {
+            return Err(InvalidVisibilityPageToken);
+        }
+        Ok(())
+    }
+
+    /// The sort tag determines which UUID the cursor carries. The public workflow
+    /// order uses the wire run id, which can differ from the internal run key.
+    fn after(row: &ExecutionRow, sort_order: SortOrder) -> Self {
+        Self {
+            close_time: row.close_time,
+            start_time: row.start_time,
+            run_key: if sort_order == SortOrder::Workflow {
+                RunKey(row.run_id.0)
+            } else {
+                row.run_key
+            },
+            sort_order,
+        }
+    }
+
     pub fn encode(&self) -> Result<String> {
         let wire = PageTokenWire {
             ct: self.close_time.map(|v| v.unix_timestamp_nanos() as i64),
@@ -545,21 +661,20 @@ impl PageToken {
         Ok(STANDARD.encode(json))
     }
 
-    pub fn decode(s: &str) -> Result<Self> {
-        let decoded = STANDARD
-            .decode(s)
-            .map_err(|e| anyhow!("malformed page token: {e}"))?;
+    /// Reject malformed client input uniformly, without exposing decoder details.
+    pub fn decode(s: &str) -> Result<Self, InvalidVisibilityPageToken> {
+        let decoded = STANDARD.decode(s).map_err(|_| InvalidVisibilityPageToken)?;
         let wire: PageTokenWire =
-            serde_json::from_slice(&decoded).map_err(|e| anyhow!("malformed page token: {e}"))?;
-        let run_key = RunKey(
-            Uuid::parse_str(&wire.rk).map_err(|e| anyhow!("malformed page token run key: {e}"))?,
-        );
+            serde_json::from_slice(&decoded).map_err(|_| InvalidVisibilityPageToken)?;
+        let run_key = RunKey(Uuid::parse_str(&wire.rk).map_err(|_| InvalidVisibilityPageToken)?);
         Ok(Self {
             close_time: wire
                 .ct
                 .map(|v| OffsetDateTime::from_unix_timestamp_nanos(v as i128))
-                .transpose()?,
-            start_time: OffsetDateTime::from_unix_timestamp_nanos(wire.st as i128)?,
+                .transpose()
+                .map_err(|_| InvalidVisibilityPageToken)?,
+            start_time: OffsetDateTime::from_unix_timestamp_nanos(wire.st as i128)
+                .map_err(|_| InvalidVisibilityPageToken)?,
             run_key,
             sort_order: wire.so,
         })
@@ -648,6 +763,87 @@ pub struct CountResult {
     pub groups: Vec<RollupCounter>,
 }
 
+/// The workflow status names, by enum number (`enums/v1/workflow.pb.go:338-360`,
+/// `go.temporal.io/api@v1.63.5`).
+pub(crate) const STATUS_NAMES: [(&str, &str); 9] = [
+    ("Unspecified", "WORKFLOW_EXECUTION_STATUS_UNSPECIFIED"),
+    ("Running", "WORKFLOW_EXECUTION_STATUS_RUNNING"),
+    ("Completed", "WORKFLOW_EXECUTION_STATUS_COMPLETED"),
+    ("Failed", "WORKFLOW_EXECUTION_STATUS_FAILED"),
+    ("Canceled", "WORKFLOW_EXECUTION_STATUS_CANCELED"),
+    ("Terminated", "WORKFLOW_EXECUTION_STATUS_TERMINATED"),
+    (
+        "ContinuedAsNew",
+        "WORKFLOW_EXECUTION_STATUS_CONTINUED_AS_NEW",
+    ),
+    ("TimedOut", "WORKFLOW_EXECUTION_STATUS_TIMED_OUT"),
+    ("Paused", "WORKFLOW_EXECUTION_STATUS_PAUSED"),
+];
+
+impl CountResult {
+    /// SQL groups on the stored column. Render NULL only after ordering so a
+    /// missing division follows every keyword, including a stored empty string
+    /// (common/persistence/sql/sqlplugin/postgresql/query_converter.go:194-209
+    /// and common/persistence/sql/sqlplugin/visibility.go:217-223 @ v1.32.0).
+    pub(crate) fn grouped_attributes(
+        name: &str,
+        buckets: impl IntoIterator<Item = (Option<String>, i64)>,
+    ) -> Self {
+        let mut buckets: Vec<_> = buckets.into_iter().collect();
+        buckets.sort_unstable_by(|(a, _), (b, _)| {
+            if name == NAMESPACE_DIVISION {
+                a.is_none().cmp(&b.is_none()).then_with(|| a.cmp(b))
+            } else {
+                a.cmp(b)
+            }
+        });
+        let groups = buckets
+            .into_iter()
+            .map(|(value, count)| RollupCounter {
+                value: value.unwrap_or_default(),
+                count,
+            })
+            .collect();
+        Self::from_ordered_groups(groups)
+    }
+
+    /// SQL does not specify bucket order. Use the enum numbers for statuses and
+    /// byte order for other keywords so both stores return the same sequence
+    /// (common/persistence/sql/sqlplugin/postgresql/query_converter.go:183-209 @ v1.32.0).
+    pub(crate) fn grouped(mut groups: Vec<RollupCounter>, status: bool) -> Self {
+        if status {
+            for bucket in &mut groups {
+                // The projection stores Rust's variant name. The SQL plugin
+                // returns the API short name (common/persistence/sql/sqlplugin/visibility.go:193-202 @ v1.32.0).
+                if bucket.value == "Cancelled" {
+                    bucket.value = "Canceled".into();
+                }
+            }
+            let rank = |value: &str| {
+                STATUS_NAMES
+                    .iter()
+                    .position(|(name, _)| *name == value)
+                    .unwrap_or(usize::MAX)
+            };
+            groups.sort_unstable_by(|a, b| {
+                rank(&a.value)
+                    .cmp(&rank(&b.value))
+                    .then_with(|| a.value.cmp(&b.value))
+            });
+        } else {
+            groups.sort_unstable_by(|a, b| a.value.cmp(&b.value));
+        }
+        Self::from_ordered_groups(groups)
+    }
+
+    fn from_ordered_groups(groups: Vec<RollupCounter>) -> Self {
+        Self {
+            total_count: groups.iter().map(|bucket| bucket.count).sum(),
+            groups,
+        }
+    }
+}
+
 pub fn search_attr_type_of(value: &SearchAttrValue) -> SearchAttrType {
     match value {
         SearchAttrValue::Keyword(_) => SearchAttrType::Keyword,
@@ -698,8 +894,13 @@ mod tests {
 
     #[test]
     fn page_token_decode_rejects_invalid_input() {
-        let error = PageToken::decode("not-base64").unwrap_err();
-        assert!(error.to_string().contains("malformed page token"));
+        for token in [
+            "not-base64".to_owned(),
+            STANDARD.encode("not JSON"),
+            STANDARD.encode(r#"{"ct":null,"st":0,"rk":"bad","so":"Default"}"#),
+        ] {
+            assert_eq!(PageToken::decode(&token), Err(InvalidVisibilityPageToken));
+        }
     }
 
     #[test]
@@ -752,6 +953,40 @@ mod tests {
                     .unwrap()
             )
         );
+    }
+
+    #[test]
+    fn registration_decodes_compatible_json_shapes() {
+        let time = OffsetDateTime::UNIX_EPOCH;
+        let timestamp = "1970-01-01T00:00:00Z";
+        for (stored, expected) in [
+            (SearchAttrValue::Int(3), SearchAttrValue::Double(3.0)),
+            (
+                SearchAttrValue::Text("note".into()),
+                SearchAttrValue::Keyword("note".into()),
+            ),
+            (
+                SearchAttrValue::Datetime(time),
+                SearchAttrValue::Keyword(timestamp.into()),
+            ),
+            (
+                SearchAttrValue::Datetime(time),
+                SearchAttrValue::Text(timestamp.into()),
+            ),
+            (
+                SearchAttrValue::Text(timestamp.into()),
+                SearchAttrValue::Datetime(time),
+            ),
+            (
+                SearchAttrValue::KeywordList(vec!["note".into()]),
+                SearchAttrValue::Text("note".into()),
+            ),
+        ] {
+            assert_eq!(
+                normalize_search_attr_value(search_attr_type_of(&expected), &stored).unwrap(),
+                expected
+            );
+        }
     }
 
     #[test]

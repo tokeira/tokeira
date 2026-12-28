@@ -31,13 +31,16 @@ async fn call_replacement(
         },
         1 => Ok(Box::pin(caller.execute_multi_operation(
             next.clone(),
-            "update".into(),
-            "name".into(),
-            Payloads::default(),
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update".to_string(),
+                "name".to_string(),
+                Payloads::default(),
+            ),
             RequestContext::unattributed(next.now),
             Duration::seconds(1),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         ))
         .await?
         .run_id),
@@ -92,8 +95,8 @@ async fn assert_replaced(repo: &ExplorationRepo, old: &StartRequest, next: RunId
     let details = details.as_ref().expect("new run details");
     assert_eq!(details.0.len(), 1);
     assert_eq!(
-        details.0[0].metadata.get("encoding").map(String::as_str),
-        Some("json/plain")
+        details.0[0].metadata.get("encoding").map(Vec::as_slice),
+        Some(b"json/plain".as_slice())
     );
     assert_eq!(
         details.0[0].data,
@@ -152,7 +155,17 @@ async fn replacement_pair_refusal_and_failure_leave_both_runs_unchanged() -> Res
             .await
             .unwrap_err();
         if mode == 3 {
-            assert_eq!(repo.pair_keys.lock().unwrap().len(), 5);
+            let attempts = repo.pair_keys.lock().unwrap().len();
+            if kind == 2 {
+                // A signal-with-start goes on until its deadline
+                // (`service/history/handler.go:1014-1042 @ v1.32.0`).
+                assert!(attempts > 8, "{attempts}");
+            } else {
+                // v1.32.0 makes a start eight times
+                // (`common/util.go:45-56 @ v1.32.0`); an update-with-start
+                // gets as many here by choice.
+                assert_eq!(attempts, 8);
+            }
             assert!(!error.to_string().contains(&old.run_key.0.to_string()));
             assert!(!error.to_string().contains("injected pair refusal"));
         }
@@ -198,6 +211,36 @@ async fn replacement_re_resolves_when_contender_moves_current_before_pair() -> R
     assert!(
         matches!(task.await??, StartWorkflowResult::Started { run_id, .. } if run_id == next.run_id)
     );
+    assert_replaced(&repo, &competing, next.run_id).await?;
+    assert_eq!(repo.pair_keys.lock().unwrap().len(), 3);
+    Ok(())
+}
+
+/// A lost replacement applies the policies again even when the run that won
+/// records this call's request ID: v1.32.0 replaces a running workflow by
+/// updating it, and compares request IDs only when a create loses
+/// (`service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:117-151, 291-305
+/// @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn lost_signal_with_start_replacement_ignores_the_winners_request_id() -> Result<()> {
+    let repo = Arc::new(ExplorationRepo::default());
+    let caller = runtime(repo.clone());
+    let contender = runtime(repo.clone());
+    let old = current_request("replace-same-id");
+    caller.start_workflow(old.clone()).await?;
+    let next = replacement(&old, "same-id");
+    let (entered, at_pair) = oneshot::channel();
+    let (resume, resumed) = oneshot::channel();
+    *repo.pair_before_pause.lock().unwrap() = Some((entered, resumed));
+    let submitted = next.clone();
+    let task = tokio::spawn(async move { call_replacement(&caller, submitted, 2).await });
+    at_pair.await?;
+    let competing = replacement(&old, "same-id");
+    contender
+        .start_workflow_with_policy(competing.clone())
+        .await?;
+    resume.send(()).unwrap();
+    assert_eq!(task.await??, next.run_id);
     assert_replaced(&repo, &competing, next.run_id).await?;
     assert_eq!(repo.pair_keys.lock().unwrap().len(), 3);
     Ok(())
@@ -327,13 +370,16 @@ async fn replacement_update_is_admitted_in_the_pair() -> Result<()> {
     let result = caller
         .execute_multi_operation(
             next.clone(),
-            "update".into(),
-            "name".into(),
-            Payloads::default(),
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                "update".to_string(),
+                "name".to_string(),
+                Payloads::default(),
+            ),
             RequestContext::unattributed(next.now),
             Duration::seconds(1),
             UpdateWaitPolicy::Admitted,
             0,
+            false,
         )
         .await?;
     assert!(result.started);
@@ -373,7 +419,10 @@ async fn replacement_signal_same_attempt_resubmission_does_not_repeat_it() -> Re
     assert!(
         matches!(&history[1].kind, HistoryEventKind::WorkflowExecutionSignaled { signal_name, .. } if signal_name == "sig")
     );
-    caller.signal_with_start_workflow(next.clone()).await?;
+    assert!(matches!(
+        caller.signal_with_start_workflow(next.clone()).await?,
+        SignalWithStartResult::Signaled { run_id, .. } if run_id == next.run_id
+    ));
     assert_eq!(
         repo.inner.read_history(next.run_key, 0, 100).await?,
         history

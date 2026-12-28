@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone activities report state size, links, heartbeat totals and retry policies, accept replies by ID after a retry and emit activity metrics.
+time: 2026-12-13T15:22:42+00:00
+custom:
+    Slice: df6f40c9-3e48-4eb5-b946-8b3df0f37792

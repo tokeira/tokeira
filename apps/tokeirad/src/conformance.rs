@@ -40,6 +40,7 @@ fn install_harness() {
         read_i64: |key| tokeira_conformance::overrides().get_i64(key),
         read_f64: |key| tokeira_conformance::overrides().get_f64(key),
         read_duration: |key| tokeira_conformance::overrides().get_duration(key),
+        read_text: |key| tokeira_conformance::overrides().get_str(key),
         read_scope_generation: || tokeira_conformance::overrides().scope_generation(),
     });
     harness::install(HarnessHooks {

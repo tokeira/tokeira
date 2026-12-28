@@ -25,23 +25,24 @@ use tokeira_kernel::{
     ActivityResolution, ActivityResolvedRequest, ActivityState, BasicKernel,
     CallbackAttemptOutcome, CallbackCompletionOutcome, CallbackSpec, CallbackState,
     CallbackTrigger, CancelRequest, ChildResolution, ChildResolvedRequest,
-    ChildStartConfirmedRequest, ChildStartResult, ChildWorkflowState, Command, CompletionCallback,
-    CompletionCallbackAttemptedRequest, ContinueAsNewVersioningBehavior, DispatchOp,
-    ExternalCancelResolvedRequest, ExternalCancelResult, ExternalSignalResolvedRequest,
-    ExternalSignalResult, ExternalWorkflowExecution, FieldChange, Link, LoadedRun,
-    NexusCompletionOutcome, NexusOperationCancellationState, NexusOperationResolvedRequest,
-    NexusResolution, NexusTimeoutType, ParentClosePolicy, PauseActivityRequest, PauseInfo,
-    PauseWorkflowRequest, PendingExternalCancel, PendingExternalSignal, PendingNexusOperation,
-    PendingUpdate, PendingWorkflowTask, Priority, Reject, ReplayContext, RequestDedupeOp,
-    ResetActivityRequest, ResetRequest, RetryContinuation, RetryState, SignalRequest, StartRequest,
-    StartWorkflowTaskRequest, TerminateRequest, TimerDueRequest, TimerOp, TimerState, Transition,
-    UnpauseActivityRequest, UnpauseWorkflowRequest, UpdateActivityOptionsRequest,
-    UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest, UserMetadata, VersionTarget,
-    VersioningBehavior, VersioningOverride, VersioningOverrideChange, WorkerDeploymentVersionRef,
-    WorkerVersionStamp, WorkflowCommand, WorkflowExecutionTimedOutRequest, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskCompletionLimits, WorkflowTaskFailedCause,
-    WorkflowTaskFailedRequest, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
-    WorkflowTimeoutType, WorkflowVersioningInfo,
+    ChildStartConfirmedRequest, ChildStartResult, ChildWorkflowState, Command, CommandAnnotations,
+    CompletionCallback, CompletionCallbackAttemptedRequest, ContinueAsNewVersioningBehavior,
+    DispatchOp, EventGroupMarker, ExternalCancelResolvedRequest, ExternalCancelResult,
+    ExternalSignalResolvedRequest, ExternalSignalResult, ExternalWorkflowExecution, FieldChange,
+    Link, LoadedRun, NexusCompletionOutcome, NexusOperationCancellationState,
+    NexusOperationResolvedRequest, NexusResolution, NexusTimeoutType, ParentClosePolicy,
+    PauseActivityRequest, PauseInfo, PauseWorkflowRequest, PendingExternalCancel,
+    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Priority,
+    PriorityPatch, Reject, ReplayContext, RequestDedupeOp, ResetActivityRequest, ResetRequest,
+    RetryContinuation, RetryState, SignalRequest, StartRequest, StartWorkflowTaskRequest,
+    TerminateRequest, TimerDueRequest, TimerOp, TimerState, Transition, UnpauseActivityRequest,
+    UnpauseWorkflowRequest, UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest,
+    UpdateProtocolBody, UpdateRequest, UserMetadata, VersionTarget, VersioningBehavior,
+    VersioningOverride, VersioningOverrideChange, WorkerDeploymentVersionRef, WorkerVersionStamp,
+    WorkflowCommand, WorkflowExecutionTimedOutRequest, WorkflowState, WorkflowTaskCompletedRequest,
+    WorkflowTaskCompletionLimits, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
+    WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType, WorkflowTimeoutType,
+    WorkflowVersioningInfo,
     event::{HistoryEvent, HistoryEventKind},
     kernel::Kernel,
     merge_priority,
@@ -145,6 +146,7 @@ fn stamp_callback_field_change(
 fn make_open_state(now: OffsetDateTime) -> WorkflowState {
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -169,6 +171,8 @@ fn make_open_state(now: OffsetDateTime) -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -196,11 +200,13 @@ fn make_open_state(now: OffsetDateTime) -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: std::collections::HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -232,6 +238,7 @@ fn with_pending_wft(
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(logical_seq),
         scheduled_event_id: state.last_event_id - 1,
@@ -285,7 +292,83 @@ fn completion_request(
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         now,
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
+    }
+}
+
+// History finds a duplicate activity ID only where it adds the event, after
+// the input size and the pending limit, and records a duplicate child start
+// like any other (workflow_task_completed_handler.go:513-558,1243-1262 @
+// v1.32.0).
+#[test]
+fn a_duplicate_id_answers_after_the_pending_limit() {
+    let now = fixed_now();
+    for resource in [0u8, 1] {
+        let state = with_pending_wft(make_open_state(now), 30, Some(13), 1);
+        let repeated = vec![
+            bounded_workflow_command(resource, 0, state.namespace_id),
+            bounded_workflow_command(resource, 0, state.namespace_id),
+        ];
+        let limited = |limit| {
+            let mut limits = WorkflowTaskCompletionLimits {
+                pending_child_workflows: None,
+                pending_activities: None,
+                pending_signals: None,
+                pending_cancel_requests: None,
+                ..WorkflowTaskCompletionLimits::default()
+            };
+            if resource == 0 {
+                limits.pending_child_workflows = limit;
+            } else {
+                limits.pending_activities = limit;
+            }
+            kernel().apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(completion_request(
+                    &state,
+                    repeated.clone(),
+                    limits,
+                    None,
+                    None,
+                    false,
+                    now,
+                )),
+            )
+        };
+        let (cause, resource_name, duplicate) = if resource == 0 {
+            (
+                WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
+                "child workflow executions",
+                None,
+            )
+        } else {
+            (
+                WorkflowTaskFailedCause::PendingActivitiesLimitExceeded,
+                "activities",
+                Some(Reject::InvalidCommandAttributes {
+                    cause: WorkflowTaskFailedCause::Reported(22),
+                    message: Some(
+                        "invalid history builder state for action: \
+                         add-activitytask-scheduled-event, ActivityID: activity-0"
+                            .into(),
+                    ),
+                }),
+            )
+        };
+        assert_eq!(
+            limited(Some(1)),
+            Err(Reject::InvalidCommandAttributes {
+                cause,
+                message: Some(format!(
+                    "the number of pending {resource_name}, 1, has reached the per-workflow limit of 1"
+                )),
+            })
+        );
+        match duplicate {
+            Some(duplicate) => assert_eq!(limited(None), Err(duplicate)),
+            None => assert!(limited(None).is_ok()),
+        }
     }
 }
 
@@ -296,6 +379,8 @@ fn bounded_workflow_command(
 ) -> WorkflowCommand {
     match resource {
         0 => WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
+            versioning_override: None,
             child_workflow_id: WorkflowId(format!("child-{index}")),
             namespace_id,
             namespace: None,
@@ -332,6 +417,7 @@ fn bounded_workflow_command(
             priority: None,
         },
         2 => WorkflowCommand::SignalExternalWorkflowExecution {
+            child_workflow_only: false,
             target_namespace_id: namespace_id,
             target_namespace: None,
             target_workflow_id: WorkflowId(format!("signal-target-{index}")),
@@ -342,12 +428,144 @@ fn bounded_workflow_command(
             control: format!("signal-{index}"),
         },
         _ => WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            reason: String::new(),
+            child_workflow_only: false,
             target_namespace_id: namespace_id,
             target_namespace: None,
             target_workflow_id: WorkflowId(format!("cancel-target-{index}")),
             target_run_id: None,
             control: format!("cancel-{index}"),
         },
+    }
+}
+
+fn arb_annotations() -> impl Strategy<Value = CommandAnnotations> {
+    let marker = prop_oneof![
+        Just(EventGroupMarker::Unset),
+        ("[ab]{0,3}", prop::option::of(any::<Vec<u8>>())).prop_map(|(id, label)| {
+            EventGroupMarker::Label {
+                id,
+                label: label.map(Payload::new),
+            }
+        }),
+        any::<i64>()
+            .prop_map(|inbound_event_id| EventGroupMarker::InboundEvent { inbound_event_id }),
+        "[ab]{0,3}"
+            .prop_map(|inbound_update_id| EventGroupMarker::InboundUpdate { inbound_update_id }),
+    ];
+    let metadata = (prop::option::of(any::<u8>()), prop::option::of(any::<u8>())).prop_map(
+        |(summary, details)| UserMetadata {
+            summary: summary.map(|byte| Payload::new(vec![byte])),
+            details: details.map(|byte| Payload::new(vec![byte])),
+        },
+    );
+    (
+        prop::collection::vec(marker, 0..5),
+        prop::option::of(metadata),
+    )
+        .prop_map(|(event_group_markers, user_metadata)| CommandAnnotations {
+            event_group_markers,
+            user_metadata,
+            ..Default::default()
+        })
+}
+
+proptest! {
+    // Feature: v132-gated-surfaces, Property 5: markers land on the recording event, unchanged
+    // A second cancellation event and protocol updates cannot claim another event's annotations.
+    #[test]
+    fn command_annotations_follow_the_recording_event(
+        choices in prop::collection::vec((0u8..8, arb_annotations()), 0..9),
+        pairs in prop::collection::vec(arb_annotations(), 5),
+        close in 0u8..5,
+        last in arb_annotations(),
+    ) {
+        let now = fixed_now();
+        let state = with_pending_update(with_pending_wft(make_open_state(now), 3, Some(14), 1), "update");
+        let mut commands = Vec::new();
+        let mut expected = vec![CommandAnnotations::default()];
+        let mut annotations = BTreeMap::new();
+        for (index, (choice, annotation)) in choices.into_iter().enumerate() {
+            let command = match choice {
+                0..=3 => bounded_workflow_command(choice, index, state.namespace_id),
+                4 => WorkflowCommand::RecordMarker {
+                    marker_name: format!("marker-{index}"), details: Default::default(),
+                    failure: None, header: None,
+                },
+                5 => WorkflowCommand::UpsertMemoPatch(Default::default()),
+                6 => WorkflowCommand::UpsertSearchAttributesPatch(Default::default()),
+                _ => WorkflowCommand::StartTimer {timer_id: format!("t-{index}"), fire_at: now + Duration::minutes(1)},
+            };
+            commands.push(command);
+            expected.push(annotation.clone());
+            if annotation != CommandAnnotations::default() {
+                annotations.insert(index, annotation);
+            }
+        }
+
+        let scheduled = state.last_event_id + expected.len() as i64 + 1;
+        let more = [
+            bounded_workflow_command(1, commands.len(), state.namespace_id),
+            WorkflowCommand::RequestCancelActivity { scheduled_event_id: scheduled },
+            WorkflowCommand::ScheduleNexusOperation {
+                operation_id: "op".into(), endpoint: "endpoint".into(), service: "service".into(),
+                operation: "operation".into(), input: Default::default(), schedule_to_close_timeout: Some(Duration::minutes(1)),
+                schedule_to_start_timeout: None, start_to_close_timeout: None,
+            },
+            WorkflowCommand::CancelNexusOperation { scheduled_event_id: scheduled + 4 },
+            WorkflowCommand::ProtocolMessage {
+                message_id: "response".into(),
+                body: UpdateProtocolBody::Completed {
+                    update_id: "update".into(), meta_update_id: Some("update".into()), identity: "worker".into(),
+                    failure: None, result: Default::default(),
+                },
+            },
+        ];
+        for (command, annotation) in more.into_iter().zip(pairs) {
+            annotations.insert(commands.len(), annotation.clone());
+            if matches!(command, WorkflowCommand::ProtocolMessage { .. }) {
+                expected.push(Default::default());
+            } else {
+                expected.push(annotation);
+            }
+            if matches!(command, WorkflowCommand::RequestCancelActivity { .. }) {
+                expected.push(Default::default());
+                expected.push(Default::default());
+            }
+            commands.push(command);
+        }
+        commands.push(WorkflowCommand::StartTimerWithTimeout {timer_id: "cancel".into(), timeout: Duration::minutes(1)});
+        expected.push(Default::default());
+        annotations.insert(commands.len(), last.clone());
+        commands.push(WorkflowCommand::CancelTimer {timer_id: "cancel".into()});
+        expected.push(last.clone());
+        if close != 0 {
+            annotations.insert(commands.len(), last.clone());
+            expected.push(last);
+            commands.push(match close {
+                1 => WorkflowCommand::CompleteWorkflow {result: Default::default()},
+                2 => WorkflowCommand::FailWorkflow {failure: payload("failure")},
+                3 => WorkflowCommand::CancelWorkflow {details: None},
+                _ => WorkflowCommand::ContinueAsNew {
+                    inherit_build_id: false,
+                    new_run_id: RunId::new(), workflow_type: state.workflow_type.clone(), task_queue: state.task_queue.clone(),
+                    input: Default::default(), memo: Default::default(), search_attributes: Default::default(),
+                    workflow_execution_timeout: None, workflow_run_timeout: None, workflow_task_timeout: Duration::seconds(10),
+                    retry_policy: None, header: None, initial_versioning_behavior: Default::default(), successor_versioning_info: None,
+                },
+            });
+        }
+        let mut request = completion_request(&state, commands, Default::default(), None, None, false, now);
+        request.command_annotations = annotations;
+        let transition = BasicKernel.apply(LoadedRun::Existing(state), Command::WorkflowTaskCompleted(request)).unwrap();
+        prop_assert!(transition.history_events.len() >= expected.len());
+        for (index, event) in transition.history_events.iter().enumerate() {
+            let annotation = expected.get(index).cloned().unwrap_or_default();
+            prop_assert_eq!(&event.event_group_markers, &annotation.event_group_markers);
+            prop_assert_eq!(&event.user_metadata, &annotation.user_metadata);
+            let bytes = postcard::to_allocvec(event).unwrap();
+            prop_assert_eq!(&postcard::from_bytes::<HistoryEvent>(&bytes).unwrap(), event);
+        }
     }
 }
 
@@ -400,9 +618,11 @@ fn with_activity(mut state: WorkflowState, activity_id: &str) -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: activity_id.into(),
             activity_type: "activity-type".into(),
@@ -421,6 +641,7 @@ fn with_activity(mut state: WorkflowState, activity_id: &str) -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -453,7 +674,7 @@ fn with_child(
     started: bool,
 ) -> WorkflowState {
     state.children.insert(
-        WorkflowId(child_workflow_id.into()),
+        initiated_event_id,
         ChildWorkflowState {
             child_workflow_id: WorkflowId(child_workflow_id.into()),
             namespace_id: state.namespace_id,
@@ -526,6 +747,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
     state.pending_nexus_operations.insert(
         operation_id.into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: operation_id.into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),
@@ -538,6 +760,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),
@@ -633,7 +856,9 @@ fn arb_reset_request(
             new_run_id: RunId::new(),
             reapply_exclude_signal: false,
             reapply_exclude_update: false,
-            post_reset_versioning_overrides: Vec::new(),
+            reapply_exclude_nexus: false,
+            reapply_exclude_all: false,
+            post_reset_options: Vec::new(),
             expected_current_run_key: None,
             reason,
             request: request_context(&request_id, now),
@@ -702,6 +927,7 @@ fn arb_pause_activity_request(
 ) -> impl Strategy<Value = PauseActivityRequest> {
     (arb_small_string(), arb_small_string(), arb_small_string()).prop_map(
         move |(identity, reason, request_id)| PauseActivityRequest {
+            pause_request_id: String::new(),
             target: ActivityControlTarget::Id(activity_id.clone()),
             identity,
             reason,
@@ -771,7 +997,7 @@ fn arb_failure_payload() -> impl Strategy<Value = Payload> {
         let mut data = Vec::new();
         failure.encode(&mut data).unwrap();
         let mut metadata = BTreeMap::new();
-        metadata.insert("encoding".to_string(), "temporal/failure+proto".to_string());
+        metadata.insert("encoding".to_string(), b"temporal/failure+proto".to_vec());
         Payload {
             data,
             metadata,
@@ -861,13 +1087,23 @@ fn arb_update_execution_options_request(
                 VersioningOverride::AutoUpgrade
             )),
             Just(VersioningOverrideChange::Clear),
+            Just(VersioningOverrideChange::SetAndRecord(
+                VersioningOverride::AutoUpgrade
+            )),
         ],
         arb_field_change(prop::collection::vec(Just(completion_callback()), 0..3)),
         arb_small_string().prop_map(Some),
         arb_small_string(),
+        arb_field_change(arb_priority_patch()),
     )
         .prop_map(
-            move |(versioning_override, completion_callbacks, attached_request_id, request_id)| {
+            move |(
+                versioning_override,
+                completion_callbacks,
+                attached_request_id,
+                request_id,
+                priority,
+            )| {
                 UpdateExecutionOptionsRequest {
                     versioning_override,
                     completion_callbacks,
@@ -876,11 +1112,106 @@ fn arb_update_execution_options_request(
                     attached_request_id,
                     request: request_context(&request_id, now),
                     now,
-                    priority: FieldChange::Unchanged,
+                    priority,
                     completion_callback_limit: None,
                 }
             },
         )
+}
+
+fn arb_priority_patch() -> impl Strategy<Value = PriorityPatch> {
+    (
+        prop::option::of(0i32..3),
+        prop::option::of(arb_small_string()),
+        prop::option::of(0.1f32..10.0),
+    )
+        .prop_map(
+            |(priority_key, fairness_key, fairness_weight)| PriorityPatch {
+                priority_key,
+                fairness_key,
+                fairness_weight,
+            },
+        )
+}
+
+/// The options that an update meets: an override, or none, and a priority, or none.
+fn arb_options() -> impl Strategy<Value = Options> {
+    (
+        prop::option::of(Just(VersioningOverride::AutoUpgrade)),
+        arb_priority(),
+    )
+}
+
+type Options = (Option<VersioningOverride>, Option<Priority>);
+
+fn with_options(mut state: WorkflowState, (override_, priority): Options) -> WorkflowState {
+    state.set_versioning_override(override_);
+    state.priority = priority;
+    state
+}
+
+/// The options that an update leaves, and what its event names: both options once one of
+/// them changes or came in the older fields, and neither for an update that only attaches
+/// (`MergeAndApply`, service/history/api/updateworkflowoptions/api.go:142-167 @ v1.32.0).
+fn model_options_update(
+    before: &Options,
+    req: &UpdateExecutionOptionsRequest,
+) -> (
+    Options,
+    FieldChange<VersioningOverride>,
+    FieldChange<Priority>,
+) {
+    let mut recorded = false;
+    let override_ = match &req.versioning_override {
+        VersioningOverrideChange::Unchanged => before.0.clone(),
+        VersioningOverrideChange::Set(value) => Some(value.clone()),
+        VersioningOverrideChange::SetAndRecord(value) => {
+            recorded = true;
+            Some(value.clone())
+        }
+        VersioningOverrideChange::Clear => None,
+        VersioningOverrideChange::SetImpliedPinned
+        | VersioningOverrideChange::SetImpliedPinnedAndRecord => {
+            unreachable!("generator excludes state-dependent implied pins")
+        }
+    };
+    let priority = match &req.priority {
+        FieldChange::Unchanged => before.1.clone(),
+        FieldChange::Set(patch) => {
+            let mut merged = before.1.clone().unwrap_or(Priority {
+                priority_key: 0,
+                fairness_key: String::new(),
+                fairness_weight: 0.0,
+            });
+            if let Some(value) = patch.priority_key {
+                merged.priority_key = value;
+            }
+            if let Some(value) = &patch.fairness_key {
+                merged.fairness_key.clone_from(value);
+            }
+            if let Some(value) = patch.fairness_weight {
+                merged.fairness_weight = value;
+            }
+            Some(merged)
+        }
+        FieldChange::Clear => None,
+    };
+    let after = (override_, priority);
+    if after == *before && !recorded {
+        return (after, FieldChange::Unchanged, FieldChange::Unchanged);
+    }
+    let named_override = match &after.0 {
+        Some(value) => FieldChange::Set(value.clone()),
+        None => FieldChange::Clear,
+    };
+    let named_priority = match &after.1 {
+        Some(value) => FieldChange::Set(value.clone()),
+        // Only a client that removes the priority has it cleared. The wire event has no
+        // field for that.
+        None if before.1.is_some() => FieldChange::Clear,
+        None => FieldChange::Unchanged,
+    };
+    (after, named_override, named_priority)
 }
 
 fn arb_retry_policy() -> impl Strategy<Value = RetryPolicy> {
@@ -1087,7 +1418,7 @@ fn arb_workflow_versioning_info() -> impl Strategy<Value = WorkflowVersioningInf
                 behavior,
                 deployment_version,
                 versioning_override,
-                version_transition,
+                version_transition: version_transition.map(VersionTarget::Deployment),
                 revision_number,
                 continue_as_new_initial_versioning_behavior,
                 ..WorkflowVersioningInfo::default()
@@ -1203,6 +1534,7 @@ fn arb_wft_failed_request(
     )
         .prop_map(move |(failure_cause, failure_details, worker_identity)| {
             WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
@@ -1250,6 +1582,7 @@ fn arb_cancel_request(now: OffsetDateTime) -> impl Strategy<Value = CancelReques
     )
         .prop_map(
             move |(reason, external_initiator, request_id, links)| CancelRequest {
+                first_execution_run_id: None,
                 reason,
                 external_initiator,
                 external_initiated_event_id: 0,
@@ -1270,6 +1603,7 @@ fn arb_terminate_request(now: OffsetDateTime) -> impl Strategy<Value = Terminate
     )
         .prop_map(
             move |(reason, details, identity, request_id, links)| TerminateRequest {
+                first_execution_run_id: None,
                 reason,
                 details,
                 identity,
@@ -1321,6 +1655,7 @@ fn arb_continue_as_new_command() -> impl Strategy<Value = WorkflowCommand> {
                 workflow_run_timeout,
                 workflow_task_timeout,
             )| WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType(workflow_type),
@@ -1398,6 +1733,7 @@ fn arb_update_request(now: OffsetDateTime) -> impl Strategy<Value = UpdateReques
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             },
         )
 }
@@ -1569,6 +1905,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
             let logical_seq = 20 + offset;
             let state = with_pending_wft(make_open_state(now), logical_seq, None, 0);
             let req = StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(logical_seq),
                 worker_identity: WorkerIdentity("worker".into()),
@@ -1577,6 +1914,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now,
@@ -1605,6 +1943,8 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 .prop_map(
                     |(child_workflow_id, workflow_type, task_queue, input, parent_close_policy)| {
                         vec![WorkflowCommand::StartChildWorkflow {
+                            inherit_build_id: false,
+                            versioning_override: None,
                             child_workflow_id: WorkflowId(child_workflow_id),
                             namespace_id: NamespaceId::new(),
                             namespace: None,
@@ -1633,6 +1973,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
             )
                 .prop_map(|(target_workflow_id, with_run_id, signal_name, input)| {
                     vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                        child_workflow_only: false,
                         target_namespace_id: NamespaceId::new(),
                         target_namespace: None,
                         target_workflow_id: WorkflowId(target_workflow_id),
@@ -1645,6 +1986,8 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                 }),
             (arb_small_string(), any::<bool>()).prop_map(|(target_workflow_id, with_run_id)| {
                 vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: String::new(),
+                    child_workflow_only: false,
                     target_namespace_id: NamespaceId::new(),
                     target_namespace: None,
                     target_workflow_id: WorkflowId(target_workflow_id),
@@ -1683,6 +2026,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1692,13 +2036,14 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
         }),
         arb_activity_resolution().prop_map(move |resolution| {
             let mut state = with_started_activity(make_open_state(now), "activity-1");
-            // Valid cancellation requires a request (service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0).
+            // Valid cancellation requires a request (service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.32.0).
             state
                 .activities
                 .get_mut("activity-1")
                 .unwrap()
                 .cancel_requested = matches!(resolution, ActivityResolution::Canceled { .. });
             let req = ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution,
                 worker_identity: Some(WorkerIdentity("worker".into())),
@@ -1785,6 +2130,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1828,6 +2174,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1871,6 +2218,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -1913,6 +2261,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             };
             (
@@ -2019,11 +2368,128 @@ fn kernel() -> BasicKernel {
 }
 
 proptest! {
+    #![proptest_config(ProptestConfig::with_cases(128))]
+
+    // Feature: v132-lifecycle-fidelity, Property 2: continue-as-new backoff arithmetic
+    // Preserve command backoff in history, independently applying the minimum to
+    // successor dispatch (service/history/historybuilder/event_factory.go:476-499;
+    // service/history/workflow/mutable_state_impl.go:2868-2894 @ v1.32.0).
+    #[test]
+    fn continue_as_new_backoff_preserves_event_and_minimum(
+        mut command in arb_continue_as_new_command(), requested_ms in prop::option::of(0i64..3000), lifetime_ms in 0i64..3000,
+    ) {
+        let requested = requested_ms.map(Duration::milliseconds);
+        if let Some(backoff) = requested {
+            command = WorkflowCommand::ContinueAsNewWithBackoff { command: Box::new(command), backoff };
+        }
+        let now = fixed_now();
+        let mut state = with_pending_wft(make_open_state(now), 95, Some(13), 1);
+        state.started_at = now - Duration::milliseconds(lifetime_ms);
+        let request = completion_request(&state, vec![command.clone()], Default::default(), None, None, false, now);
+        let result = kernel().apply(LoadedRun::Existing(state), Command::WorkflowTaskCompleted(request)).unwrap();
+        let event_backoff = result.history_events.iter().find_map(|event| match event.kind {
+            HistoryEventKind::WorkflowExecutionContinuedAsNew { backoff_start_interval, .. } => Some(backoff_start_interval),
+            _ => None,
+        }).unwrap();
+        prop_assert_eq!(event_backoff, requested);
+        let effective = tokeira_kernel::continue_as_new_min_backoff(event_backoff, Duration::milliseconds(lifetime_ms));
+        let expected_ms = requested_ms.unwrap_or(0).max(1000 - lifetime_ms).max(0);
+        prop_assert_eq!(effective.unwrap_or(Duration::ZERO), Duration::milliseconds(expected_ms));
+        let encoded = postcard::to_allocvec(&command).unwrap();
+        prop_assert_eq!(postcard::from_bytes::<WorkflowCommand>(&encoded).unwrap(), command);
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 2: continue-as-new backoff arithmetic
+    // The lifetime runs from the execution time once it has passed and from the
+    // run's start before that, never negative
+    // (service/history/workflow/mutable_state_impl.go:2868-2894 @ v1.32.0).
+    #[test]
+    fn continue_as_new_lifetime_falls_back_to_start_before_execution_time(
+        since_start_ms in -2000i64..5000, delay_ms in prop::option::of(0i64..5000), requested_ms in prop::option::of(0i64..3000),
+    ) {
+        let now = fixed_now();
+        let mut state = make_open_state(now);
+        state.started_at = now - Duration::milliseconds(since_start_ms);
+        state.workflow_start_delay = delay_ms.map(Duration::milliseconds);
+        let execution_time = state.started_at + Duration::milliseconds(delay_ms.unwrap_or(0));
+        let execution_lifetime_ms = since_start_ms - delay_ms.unwrap_or(0);
+        let lifetime_ms = if execution_lifetime_ms >= 0 { execution_lifetime_ms } else { since_start_ms.max(0) };
+        prop_assert_eq!(
+            tokeira_kernel::continue_as_new_lifetime(now, state.started_at, execution_time),
+            Duration::milliseconds(lifetime_ms)
+        );
+        let requested = requested_ms.map(Duration::milliseconds);
+        let expected = if lifetime_ms + requested_ms.unwrap_or(0) < 1000 {
+            Some(Duration::milliseconds(1000 - lifetime_ms))
+        } else {
+            requested
+        };
+        prop_assert_eq!(tokeira_kernel::continue_as_new_successor_backoff(&state, now, requested), expected);
+    }
+
+    // Feature: v132-lifecycle-fidelity, Property 8: request links land on the produced event
+    // Links remain opaque and ordered through the authoritative transition
+    // (service/history/historybuilder/event_factory.go @ v1.32.0).
+    #[test]
+    fn request_links_reach_start_signal_cancel_and_terminate(mut start in arb_start_request(), links in arb_links()) {
+        start.links = links.clone();
+        let started = kernel().apply(LoadedRun::Absent, Command::Start(start.clone())).unwrap();
+        let (HistoryEventKind::WorkflowExecutionStartedV2 { links: actual, .. }
+            | HistoryEventKind::WorkflowExecutionStartedV3 { links: actual, .. }) =
+            &started.history_events[0].kind else { panic!("start event") };
+        prop_assert_eq!(actual, &links);
+        let now = fixed_now();
+        let mut signal = signal_request("linked-signal", now);
+        signal.links = links.clone();
+        let commands = [
+            Command::Signal(signal),
+            Command::Cancel(CancelRequest { first_execution_run_id: None, reason: "cancel".into(), external_initiator: None, external_initiated_event_id: 0, links: links.clone(), request: request_context("linked-cancel", now), now }),
+            Command::Terminate(TerminateRequest { first_execution_run_id: None, reason: "terminate".into(), details: None, identity: "client".into(), links: links.clone(), request: request_context("linked-terminate", now), now }),
+        ];
+        for command in commands {
+            let transition = kernel().apply(LoadedRun::Existing(make_open_state(now)), command).unwrap();
+            let actual = transition.history_events.iter().find_map(|event| match &event.kind {
+                HistoryEventKind::WorkflowExecutionSignaled { links, .. }
+                | HistoryEventKind::WorkflowExecutionCancelRequested { links, .. }
+                | HistoryEventKind::WorkflowExecutionTerminated { links, .. } => Some(links),
+                _ => None,
+            }).unwrap();
+            prop_assert_eq!(actual, &links);
+        }
+    }
+}
+
+proptest! {
+    // Feature: v132-lifecycle-fidelity, Property 33
+    // Only a positive limit sets a deadline, rounded after addition regardless of delay.
+    #[test]
+    fn execution_deadline_rounds_the_sum(mut req in arb_start_request(), nanos in 0..1_000_000_000i64, extra in 0..1_000_000i64, limited in any::<bool>()) {
+        req.first_run_started_at = None;
+        req.now = OffsetDateTime::UNIX_EPOCH + Duration::nanoseconds(nanos);
+        req.workflow_execution_timeout = limited.then(|| Duration::seconds(1) + Duration::nanoseconds(extra));
+        req.workflow_start_delay = Some(Duration::seconds(3));
+        let transition = kernel().apply(LoadedRun::Absent, Command::Start(req)).unwrap();
+        let expected = limited.then(|| OffsetDateTime::UNIX_EPOCH + Duration::milliseconds(1000 + (nanos + extra + 500_000) / 1_000_000));
+        prop_assert_eq!(transition.history_events[0].kind.recorded_execution_expiration(), expected);
+    }
+
+    // Feature: kernel-child-workflows, Property 13: A fresh run has no pending children.
     #[test]
     fn property_1_start_field_pass_through(req in arb_start_request()) {
         let transition = kernel().apply(LoadedRun::Absent, Command::Start(req.clone())).unwrap();
+        prop_assert!(transition.next_state.children.is_empty());
         let started = match &transition.history_events[0].kind {
             HistoryEventKind::WorkflowExecutionStartedV2 {
+                continued_execution_run_id,
+                first_execution_run_id,
+                retry_policy,
+                attempt,
+                workflow_execution_timeout,
+                workflow_run_timeout,
+                workflow_task_timeout,
+                ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
                 continued_execution_run_id,
                 first_execution_run_id,
                 retry_policy,
@@ -2109,6 +2575,16 @@ proptest! {
                 cron_schedule,
                 versioning_info,
                 ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_start_delay,
+                completion_callbacks,
+                user_metadata,
+                links,
+                priority,
+                cron_schedule,
+                versioning_info,
+                ..
             } => (
                 *workflow_start_delay,
                 completion_callbacks.clone(),
@@ -2157,7 +2633,7 @@ proptest! {
 
     #[test]
     fn reserved_start_combines_schedule_and_started_events(mut req in arb_start_request(), worker in "\\PC{1,64}") {
-        req.reserved_poller_identity = Some(WorkerIdentity(worker.clone()));
+        req.reserved_poller_identity = Some(WorkerIdentity(worker.clone()).into());
 
         let transition = kernel().apply(LoadedRun::Absent, Command::Start(req)).unwrap();
         let event_kinds = transition
@@ -2166,7 +2642,11 @@ proptest! {
             .map(|event| &event.kind)
             .collect::<Vec<_>>();
 
-        prop_assert_eq!(matches!(event_kinds[0], HistoryEventKind::WorkflowExecutionStartedV2 { .. }), true);
+        prop_assert!(matches!(
+            event_kinds[0],
+            HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
+        ), "expected a start event");
         prop_assert_eq!(matches!(event_kinds[1], HistoryEventKind::WorkflowTaskScheduled { .. }), true);
         prop_assert_eq!(
             matches!(
@@ -2203,7 +2683,7 @@ proptest! {
         req.eager_execution_accepted = candidate;
         req.workflow_start_delay = delay_seconds.map(Duration::seconds);
         req.reserved_poller_identity = inline_worker
-            .then(|| WorkerIdentity("inline-worker".to_string()));
+            .then(|| WorkerIdentity("inline-worker".to_string()).into());
 
         let transition = kernel()
             .apply(LoadedRun::Absent, Command::Start(req))
@@ -2247,11 +2727,12 @@ proptest! {
     fn property_2_activity_resolution_event_matches_variant(resolution in arb_activity_resolution()) {
         let now = fixed_now();
         let mut state = with_started_activity(make_open_state(now), "activity-1");
-        // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0.
+        // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.32.0.
         state.activities.get_mut("activity-1").unwrap().cancel_requested = matches!(resolution, ActivityResolution::Canceled { .. });
         let transition = kernel().apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: resolution.clone(),
                 worker_identity: Some(WorkerIdentity("worker".into())),
@@ -2404,6 +2885,7 @@ proptest! {
             .apply(
                 LoadedRun::Existing(state),
                 Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                    worker_version: None,
                     advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                     logical_seq: LogicalTaskSeq(30),
                     worker_identity: WorkerIdentity("worker".into()),
@@ -2414,6 +2896,7 @@ proptest! {
                     polled_task_queue,
                     now: start_time,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 }),
             )
@@ -2485,6 +2968,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         );
@@ -2495,8 +2979,7 @@ proptest! {
                 Err(Reject::InvalidCommandAttributes {
                     cause: WorkflowTaskFailedCause::BadScheduleActivityAttributes,
                     message: Some(format!(
-                        "a valid StartToClose or ScheduleToCloseTimeout is not set on \
-                         ScheduleActivityTaskCommand. ActivityId={activity_id} \
+                        "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId={activity_id} \
                          ActivityType=activity-type"
                     )),
                 })
@@ -2708,7 +3191,7 @@ proptest! {
         // Feature: api-conformance-client-misc, Property 8: reset-point replay equivalence
         let kernel = kernel();
         start.workflow_start_delay = None;
-        start.reserved_poller_identity = Some(WorkerIdentity("worker".into()));
+        start.reserved_poller_identity = Some(WorkerIdentity("worker".into()).into());
         let replay_context = ReplayContext {
             run_key: start.run_key,
             namespace_id: start.namespace_id,
@@ -2793,6 +3276,7 @@ proptest! {
                     .apply(
                         LoadedRun::Existing(hot_state.clone()),
                         Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                            worker_version: None,
                             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                             logical_seq: pending.logical_seq,
                             worker_identity: WorkerIdentity("worker".into()),
@@ -2803,6 +3287,7 @@ proptest! {
                             polled_task_queue: hot_state.task_queue.clone(),
                             now: fixed_now() + Duration::seconds(index as i64 + 1),
                             target_version_changed_enabled: false,
+                            target_revision_number: 0,
                             target_deployment_version: None,
                         }),
                     )
@@ -2825,7 +3310,7 @@ proptest! {
     ) {
         // Feature: api-conformance-wft-completion, Property: completion metadata and sticky routing.
         // Temporal records completion metering metadata on the completed event and applies sticky
-        // attrs during the same transition; see event_factory.go:150-180 and api.go:200-345 @ v1.31.0.
+        // attrs during the same transition; see event_factory.go:152-182 and api.go:205-368 @ v1.32.0.
         // **Validates: Requirements 1.2, 2.1**
         let now = fixed_now();
         let state = with_pending_wft(make_open_state(now), 30, Some(13), 1);
@@ -2849,6 +3334,7 @@ proptest! {
                 deployment_version: None,
                 worker_deployment_name: None,
                 sticky: Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: tokeira_types::TaskQueueName("sticky-q".into()),
                     schedule_to_start_timeout: sticky_ttl,
                 }),
@@ -2863,6 +3349,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -2965,11 +3452,12 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
         let expected_deployment = activity_deployment.clone().or_else(|| workflow_deployment.clone());
-        let expected_build_id = activity_build_id.clone().or_else(|| workflow_build_id.clone());
+        let expected_build_id = activity_build_id.or_else(|| workflow_build_id.filter(|_| expected_deployment.is_some()));
         prop_assert_eq!(
             activity_transition.dispatch_ops.iter().any(|op| matches!(
                 op,
@@ -3028,6 +3516,7 @@ proptest! {
         let activity_transition = kernel().apply(
             LoadedRun::Existing(with_started_activity(base.clone(), "activity-1")),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: ActivityResolution::Completed { result: payloads("done") },
                 worker_identity: None,
@@ -3134,9 +3623,12 @@ proptest! {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
+            // Only another run's delivery needs a record: it proves that this run took it.
             Command::Cancel(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
+                let delivered = req.external_initiator.map(|_| RequestDedupeOp {
+                    request_id: req.request.request_id,
+                });
+                prop_assert_eq!(transition.request_dedupe_ops.to_vec(), Vec::from_iter(delivered));
             }
             Command::Terminate(req) => {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
@@ -3146,34 +3638,8 @@ proptest! {
                 prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
                 prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
             }
-            Command::PauseWorkflow(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::UnpauseWorkflow(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::UpdateActivityOptions(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::PauseActivity(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::UnpauseActivity(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::ResetActivity(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
-            Command::UpdateExecutionOptions(req) => {
-                prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-                prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id });
-            }
+            // The run's own state answers the repeat of a pause, an unpause and an
+            // attached start. Every other activity command is carried out again.
             _ => prop_assert!(transition.request_dedupe_ops.is_empty()),
         }
     }
@@ -3257,6 +3723,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             ).unwrap();
@@ -3281,7 +3748,7 @@ proptest! {
         // The retry is TRANSIENT (spec transient-wft Req B.1/B.3): its scheduled
         // id is the virtual next-event id (WorkflowTaskFailed landed as event 15
         // -> virtual 16), not the original real Scheduled id
-        // (workflow_task_state_machine.go:376-379 @ v1.31.0).
+        // (workflow_task_state_machine.go:373-376 @ v1.32.0).
         prop_assert_eq!(failed_pending.scheduled_event_id, 16);
         prop_assert_eq!(failed_pending.started_event_id, None);
         prop_assert_eq!(failed_pending.attempt, 2);
@@ -3345,7 +3812,7 @@ proptest! {
         ).unwrap();
         // Transient model (spec transient-wft Req B.1/B.3): the attempt-1 timeout
         // persists WorkflowTaskTimedOut only; the retry's Scheduled event is
-        // virtual (workflow_task_state_machine.go:376-379 @ v1.31.0).
+        // virtual (workflow_task_state_machine.go:373-376 @ v1.32.0).
         prop_assert_eq!(timed_out_transition.history_events.len(), 1);
         prop_assert_eq!(timed_out_transition.dispatch_ops.len(), 1);
         prop_assert_eq!(matches!(timed_out_transition.history_events[0].kind, HistoryEventKind::WorkflowTaskTimedOut { .. }), true);
@@ -3459,6 +3926,8 @@ proptest! {
             first_run_started_at: Some(now),
         };
         let start_event = HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 1,
             happened_at: now,
             kind: HistoryEventKind::WorkflowExecutionStarted {
@@ -3508,6 +3977,8 @@ proptest! {
             let logical_seq = LogicalTaskSeq(index as u64 + 1);
             let scheduled_event_id = next_event_id;
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: scheduled_event_id,
                 happened_at: now,
                 kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -3521,9 +3992,12 @@ proptest! {
 
             let started_event_id = next_event_id;
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: started_event_id,
                 happened_at: now,
                 kind: HistoryEventKind::WorkflowTaskStarted {
+                    worker_version: None, build_id_redirect_counter: 0,
                     suggest_continue_as_new_reasons: Vec::new(),
                     logical_seq,
                     scheduled_event_id,
@@ -3534,12 +4008,15 @@ proptest! {
                     suggest_continue_as_new: false,
                     target_worker_deployment_version_changed: false,
                     target_version_changed_enabled: false,
+                    target_revision_number: 0,
                     target_deployment_version: None,
                 },
             });
             next_event_id += 1;
 
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: next_event_id,
                 happened_at: now,
                 kind: HistoryEventKind::WorkflowTaskCompleted {
@@ -3615,6 +4092,11 @@ proptest! {
 
         match &transition.history_events[0].kind {
             HistoryEventKind::WorkflowExecutionStartedV2 {
+                root_workflow_id,
+                root_run_id,
+                ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
                 root_workflow_id,
                 root_run_id,
                 ..
@@ -3714,9 +4196,11 @@ proptest! {
             ActivityState {
                 last_attempt_complete_time: None,
                 cancel_requested: false,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
+                worker_versioning: Default::default(),
                 retry_last_worker_identity: None,
                 activity_id: "activity-2".into(),
                 activity_type: "activity-type".into(),
@@ -3735,6 +4219,7 @@ proptest! {
                 start_to_close_timeout: Some(Duration::minutes(1)),
                 heartbeat_timeout: Some(Duration::seconds(20)),
                 scheduled_at: OffsetDateTime::UNIX_EPOCH,
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: None,
                 started_at: None,
                 started_event_id: None,
@@ -3794,6 +4279,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -3838,6 +4324,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -3921,6 +4408,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             ),
@@ -3957,9 +4445,11 @@ proptest! {
             ActivityState {
                 last_attempt_complete_time: None,
                 cancel_requested: false,
+                pause_request_id: String::new(),
                 activity_reset: false,
                 reset_heartbeats: false,
                 started_identity: None,
+                worker_versioning: Default::default(),
                 retry_last_worker_identity: None,
                 activity_id: "activity-2".into(),
                 activity_type: "activity-type".into(),
@@ -3978,6 +4468,7 @@ proptest! {
                 start_to_close_timeout: Some(Duration::minutes(1)),
                 heartbeat_timeout: Some(Duration::seconds(20)),
                 scheduled_at: OffsetDateTime::UNIX_EPOCH,
+                kept_retry_expiration: None,
                 current_attempt_scheduled_at: None,
                 started_at: None,
                 started_event_id: None,
@@ -4101,6 +4592,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -4148,7 +4640,7 @@ proptest! {
         prop_assert_eq!(pause_info.request_id, req.request.request_id.0);
         prop_assert_eq!(transition.history_events.len(), 1);
         prop_assert_eq!(matches!(transition.history_events[0].kind, HistoryEventKind::WorkflowExecutionPaused { .. }), true);
-        prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
+        prop_assert!(transition.request_dedupe_ops.is_empty());
         prop_assert_eq!(transition.activity_ops.len(), state.activities.len());
         prop_assert_eq!(transition.dispatch_ops.iter().all(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })), true);
     }
@@ -4266,6 +4758,7 @@ proptest! {
         let cancel_transition = kernel().apply(
             LoadedRun::Existing(paused.clone()),
             Command::Cancel(CancelRequest {
+                first_execution_run_id: None,
                 reason: "cancel".into(),
                 external_initiator: None,
                 external_initiated_event_id: 0,
@@ -4279,6 +4772,7 @@ proptest! {
         let activity_transition = kernel().apply(
             LoadedRun::Existing(with_started_activity(paused.clone(), "activity-1")),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: ActivityResolution::Completed { result: completed },
                 worker_identity: None,
@@ -4379,9 +4873,9 @@ proptest! {
         ).unwrap();
 
         for transition in [update_transition, pause_transition, reset_transition] {
+            prop_assert!(transition.request_dedupe_ops.is_empty());
             prop_assert!(transition.history_events.is_empty());
             prop_assert_eq!(transition.dispatch_ops.iter().all(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })), true);
-            prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
             prop_assert_eq!(transition.activity_ops.len(), 1);
         }
     }
@@ -4583,6 +5077,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -4607,7 +5102,7 @@ proptest! {
     }
 }
 
-fn workflow_priority_update(priority: Priority, now: OffsetDateTime) -> Command {
+fn workflow_priority_update(priority: impl Into<PriorityPatch>, now: OffsetDateTime) -> Command {
     Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
         versioning_override: VersioningOverrideChange::Unchanged,
         completion_callbacks: FieldChange::Unchanged,
@@ -4616,7 +5111,7 @@ fn workflow_priority_update(priority: Priority, now: OffsetDateTime) -> Command 
         attached_request_id: None,
         request: request_context("priority-update", now),
         now,
-        priority: FieldChange::Set(priority),
+        priority: FieldChange::Set(priority.into()),
         completion_callback_limit: None,
     })
 }
@@ -4715,6 +5210,8 @@ proptest! {
         let child_request = completion_request(
             &initial,
             vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
+                versioning_override: None,
                 child_workflow_id: WorkflowId("priority-child".into()),
                 namespace_id: initial.namespace_id,
                 namespace: None,
@@ -4821,6 +5318,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(transition.next_state.clone()),
                     Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                        worker_version: None,
                         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                         logical_seq: old_seq,
                         worker_identity: WorkerIdentity("stale-worker".into()),
@@ -4831,6 +5329,7 @@ proptest! {
                         polled_task_queue: TaskQueueName("queue".into()),
                         now,
                         target_version_changed_enabled: false,
+                        target_revision_number: 0,
                         target_deployment_version: None,
                     }),
                 )
@@ -4840,6 +5339,41 @@ proptest! {
                 "old logical sequence must be stale"
             );
         }
+    }
+
+    // A workflow Priority patch changes the fields that it names and no other,
+    // whatever the run held when the client sent it.
+    #[test]
+    fn property_workflow_priority_patch_keeps_the_other_fields(
+        current in arb_priority(),
+        other in arb_priority_value(),
+        named in any::<(bool, bool, bool)>(),
+    ) {
+        let now = fixed_now();
+        let mut state = make_open_state(now);
+        state.priority = current.clone();
+        let patch = PriorityPatch {
+            priority_key: named.0.then_some(other.priority_key),
+            fairness_key: named.1.then(|| other.fairness_key.clone()),
+            fairness_weight: named.2.then_some(other.fairness_weight),
+        };
+        let before = current.clone().unwrap_or(Priority {
+            priority_key: 0,
+            fairness_key: String::new(),
+            fairness_weight: 0.0,
+        });
+        let expected = Priority {
+            priority_key: if named.0 { other.priority_key } else { before.priority_key },
+            fairness_key: if named.1 { other.fairness_key } else { before.fairness_key },
+            fairness_weight: if named.2 { other.fairness_weight } else { before.fairness_weight },
+        };
+
+        let transition = kernel()
+            .apply(LoadedRun::Existing(state), workflow_priority_update(patch, now))
+            .unwrap();
+
+        prop_assert_eq!(transition.is_noop(), current.as_ref() == Some(&expected));
+        prop_assert_eq!(transition.next_state.priority, Some(expected));
     }
 
     // Feature: task-queue-priority-fairness, Property 12
@@ -5130,7 +5664,7 @@ fn property_23_request_cancel_activity_preserves_activity() {
     );
     // K4: only a STARTED activity survives a cancel request (with the durable
     // cancel bit set); an unstarted one is cancelled immediately and removed
-    // (workflow_task_completed_handler.go:651-665 @ v1.31.0).
+    // (workflow_task_completed_handler.go:701-715 @ v1.32.0).
     let scheduled_event_id = {
         let activity = state.activities.get_mut("activity-1").expect("fixture");
         activity.started_event_id = Some(activity.schedule_event_id + 1);
@@ -5168,6 +5702,7 @@ fn property_23_request_cancel_activity_preserves_activity() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5227,6 +5762,7 @@ fn property_24_cancel_timer_removes_timer() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5240,7 +5776,35 @@ fn property_24_cancel_timer_removes_timer() {
     );
 }
 
+fn assert_child_task_coalescing(before: &WorkflowState, transition: &Transition) {
+    let pending = transition
+        .next_state
+        .pending_workflow_task
+        .as_ref()
+        .unwrap();
+    let enqueues = transition
+        .dispatch_ops
+        .iter()
+        .filter(|op| matches!(op, DispatchOp::EnqueueWorkflowTask { .. }))
+        .count();
+    if let Some(existing) = &before.pending_workflow_task {
+        assert_eq!(pending, existing);
+        assert_eq!(enqueues, 0);
+        assert_eq!(transition.history_events.len(), 1);
+    } else {
+        assert_eq!(enqueues, 1);
+        assert_eq!(transition.history_events.len(), 2);
+        let scheduled = &transition.history_events[1];
+        assert!(matches!(
+            scheduled.kind,
+            HistoryEventKind::WorkflowTaskScheduled { .. }
+        ));
+        assert_eq!(pending.scheduled_event_id, scheduled.event_id);
+    }
+}
+
 proptest! {
+    // Feature: kernel-child-workflows, Property 1: The pending child and dispatch name the same initiation.
     #[test]
     fn property_33_start_child_workflow_happy_path(
         child_workflow_id in arb_small_string(),
@@ -5271,6 +5835,8 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
+                    versioning_override: None,
                     child_workflow_id: WorkflowId(child_workflow_id.clone()),
                     namespace_id: NamespaceId::new(),
                     namespace: None,
@@ -5299,43 +5865,134 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
 
-        let child = transition.next_state.children.get(&WorkflowId(child_workflow_id)).unwrap();
+        let id = WorkflowId(child_workflow_id);
+        let initiated = &transition.history_events[1];
+        let child = &transition.next_state.children[&initiated.event_id];
+        prop_assert_eq!(child.initiated_event_id, initiated.event_id);
         prop_assert_eq!(child.child_run_id, None);
         prop_assert_eq!(child.started_event_id, None);
         prop_assert_eq!(child.parent_close_policy, parent_close_policy);
-        prop_assert_eq!(transition.history_events.iter().any(|event| matches!(
-            event.kind,
-            HistoryEventKind::StartChildWorkflowExecutionInitiated { .. }
-        | HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
-        )), true);
-        prop_assert_eq!(transition.dispatch_ops.iter().any(|op| matches!(
-            op,
-            DispatchOp::StartChildWorkflow { .. }
-        )), true);
+        prop_assert!(matches!(&initiated.kind,
+            HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { child_workflow_id, .. }
+                if child_workflow_id == &id
+        ), "wrong child initiation");
+        let starts: Vec<_> = transition.dispatch_ops.iter().filter_map(|op| match op {
+            DispatchOp::StartChildWorkflow { child_workflow_id, initiated_event_id, .. } =>
+                Some((child_workflow_id, *initiated_event_id)),
+            _ => None,
+        }).collect();
+        prop_assert_eq!(starts, vec![(&id, initiated.event_id)]);
     }
 
+    // Feature: kernel-child-workflows, Property 3: A successful start binds the run to its Started event.
+    // Feature: kernel-child-workflows, Property 4: A failed start removes the child and records the cause.
+    // Feature: kernel-child-workflows, Property 5: Either outcome wakes the parent exactly once.
+    #[test]
+    fn child_confirmation_records_the_outcome_and_coalesces_tasks(
+        id in arb_small_string(),
+        result in arb_child_start_result(),
+        pending in any::<bool>(),
+    ) {
+        let now = fixed_now();
+        let mut state = with_child(make_open_state(now), &id, 10, ParentClosePolicy::Terminate, false);
+        if pending {
+            state = with_pending_wft(state, 30, None, 1);
+        }
+        let id = WorkflowId(id);
+        let transition = kernel().apply(LoadedRun::Existing(state.clone()),
+            Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                child_workflow_id: id.clone(), initiated_event_id: 10, result: result.clone(), now,
+            }),
+        ).unwrap();
+        let event = &transition.history_events[0];
+        match (result, &event.kind) {
+            (ChildStartResult::Started { child_run_id, .. }, HistoryEventKind::ChildWorkflowExecutionStarted {
+                child_workflow_id, child_run_id: recorded, initiated_event_id, workflow_type, ..
+            }) => {
+                prop_assert_eq!(child_workflow_id, &id);
+                prop_assert_eq!(*initiated_event_id, 10);
+                prop_assert_eq!(workflow_type, &state.children[&10].workflow_type);
+                prop_assert_eq!(*recorded, child_run_id);
+                let child = &transition.next_state.children[&10];
+                prop_assert_eq!(child.child_run_id, Some(child_run_id));
+                prop_assert_eq!(child.started_event_id, Some(event.event_id));
+            }
+            (ChildStartResult::Failed { cause }, HistoryEventKind::StartChildWorkflowExecutionFailed {
+                child_workflow_id, initiated_event_id, cause: recorded, ..
+            }) => {
+                prop_assert_eq!(child_workflow_id, &id);
+                prop_assert_eq!(*initiated_event_id, 10);
+                prop_assert_eq!(recorded, &cause);
+                prop_assert!(!transition.next_state.children.contains_key(&10));
+            }
+            (outcome, kind) => prop_assert!(false, "unexpected event {kind:?} for {outcome:?}"),
+        }
+        assert_child_task_coalescing(&state, &transition);
+    }
+
+    // Feature: kernel-child-workflows, Property 6: An earlier initiation cannot confirm a reused ID.
+    #[test]
+    fn child_start_confirmed_stale_fencing(
+        id in arb_small_string(),
+        initiation in 3i64..13,
+        result in arb_child_start_result(),
+        confirmed in any::<bool>(),
+    ) {
+        let now = fixed_now();
+        let state = with_child(make_open_state(now), &id, initiation, ParentClosePolicy::Terminate, confirmed);
+        let id = WorkflowId(id);
+        let command = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+            child_workflow_id: id.clone(), initiated_event_id: initiation - 1, result, now,
+        });
+        prop_assert_eq!(kernel().apply(LoadedRun::Existing(state), command),
+            Err(Reject::StaleChildConfirmation {
+                child_workflow_id: id, expected_initiated_event_id: initiation,
+            }));
+    }
+
+    // Feature: kernel-child-workflows, Property 7: The event matches the terminal outcome.
+    // Feature: kernel-child-workflows, Property 8: A resolved child leaves the pending set.
+    // Feature: kernel-child-workflows, Property 9: A result preserves any scheduled task.
     #[test]
     fn property_40_child_resolved_removes_child(
         child_workflow_id in arb_small_string(),
         resolution in arb_child_resolution(),
+        pending in any::<bool>(),
     ) {
         let now = fixed_now();
-        let state = with_child(make_open_state(now), &child_workflow_id, 22, ParentClosePolicy::Terminate, true);
+        let mut state = with_child(make_open_state(now), &child_workflow_id, 10, ParentClosePolicy::Terminate, true);
+        if pending {
+            state = with_pending_wft(state, 30, None, 1);
+        }
         let transition = kernel().apply(
-            LoadedRun::Existing(state),
+            LoadedRun::Existing(state.clone()),
             Command::ChildResolved(ChildResolvedRequest {
                 resolved_run_id: None,
                 child_workflow_id: WorkflowId(child_workflow_id.clone()),
-                resolution,
+                resolution: resolution.clone(),
                 now,
             }),
         ).unwrap();
 
-        prop_assert!(!transition.next_state.children.contains_key(&WorkflowId(child_workflow_id)));
+        match (resolution, &transition.history_events[0].kind) {
+            (ChildResolution::Completed { result },
+                HistoryEventKind::ChildWorkflowExecutionCompleted { result: recorded, .. }) =>
+                prop_assert_eq!(&result, recorded),
+            (ChildResolution::Failed { failure },
+                HistoryEventKind::ChildWorkflowExecutionFailed { failure: recorded, .. }) =>
+                prop_assert_eq!(&failure, recorded),
+            (ChildResolution::Canceled, HistoryEventKind::ChildWorkflowExecutionCanceled { .. })
+            | (ChildResolution::Terminated, HistoryEventKind::ChildWorkflowExecutionTerminated { .. })
+            | (ChildResolution::TimedOut, HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }) => {}
+            (outcome, kind) => prop_assert!(false, "unexpected event {kind:?} for {outcome:?}"),
+        }
+        prop_assert!(!transition.next_state.children.contains_key(&10));
+        assert_child_task_coalescing(&state, &transition);
     }
 
     #[test]
@@ -5366,6 +6023,7 @@ proptest! {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: state.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId(target_workflow_id.clone()),
@@ -5385,6 +6043,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5413,6 +6072,8 @@ proptest! {
         let expected = if named.is_some() { target_namespace_id } else { state.namespace_id };
         let command = if cancel {
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
+                child_workflow_only: false,
                 target_namespace_id,
                 target_namespace: target_namespace.clone(),
                 target_workflow_id: WorkflowId(target_workflow_id),
@@ -5421,6 +6082,7 @@ proptest! {
             }
         } else {
             WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id,
                 target_namespace: target_namespace.clone(),
                 target_workflow_id: WorkflowId(target_workflow_id),
@@ -5461,6 +6123,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5626,6 +6289,7 @@ proptest! {
     }
 }
 
+// Feature: kernel-child-workflows, Property 10: Only a confirmed child has a run to cancel or terminate.
 #[test]
 fn property_42_parent_close_policy_all_paths() {
     let now = fixed_now();
@@ -5634,28 +6298,21 @@ fn property_42_parent_close_policy_all_paths() {
         ParentClosePolicy::RequestCancel,
         ParentClosePolicy::Abandon,
     ] {
+        let state = with_child(
+            with_child(make_open_state(now), "child-1", 10, policy, true),
+            "unstarted",
+            12,
+            policy,
+            false,
+        );
         let direct_close = |command| {
             kernel()
-                .apply(
-                    LoadedRun::Existing(with_child(
-                        make_open_state(now),
-                        "child-1",
-                        10,
-                        policy,
-                        true,
-                    )),
-                    command,
-                )
+                .apply(LoadedRun::Existing(state.clone()), command)
                 .unwrap()
         };
 
         let wf_close = |command| {
-            let started = with_pending_wft(
-                with_child(make_open_state(now), "child-1", 10, policy, true),
-                31,
-                Some(14),
-                1,
-            );
+            let started = with_pending_wft(state.clone(), 31, Some(14), 1);
             kernel()
                 .apply(
                     LoadedRun::Existing(started.clone()),
@@ -5687,6 +6344,7 @@ fn property_42_parent_close_policy_all_paths() {
                             time::OffsetDateTime::UNIX_EPOCH,
                         ),
                         now,
+                        command_annotations: Default::default(),
                         command_sizes: Vec::new(),
                     }),
                 )
@@ -5695,6 +6353,7 @@ fn property_42_parent_close_policy_all_paths() {
 
         let transitions = vec![
             direct_close(Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "reason".into(),
                 details: None,
                 identity: "tester".into(),
@@ -5718,6 +6377,7 @@ fn property_42_parent_close_policy_all_paths() {
             }),
             wf_close(WorkflowCommand::CancelWorkflow { details: None }),
             wf_close(WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("next".into()),
@@ -5734,31 +6394,50 @@ fn property_42_parent_close_policy_all_paths() {
             }),
         ];
 
+        let id = WorkflowId("child-1".into());
+        let run = state.children[&10].child_run_id.unwrap();
         for transition in transitions {
             assert!(transition.next_state.children.is_empty());
-            let terminate_count = transition
+            let rows = transition
+                .next_state
+                .closed_children_for_describe
+                .as_ref()
+                .unwrap();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(
+                (rows[0].initiated_event_id, rows[0].run_id),
+                (10, Some(run))
+            );
+            assert_eq!((rows[1].initiated_event_id, rows[1].run_id), (12, None));
+            assert!(rows.iter().all(|row| row.parent_close_policy == policy));
+            let actions: Vec<_> = transition
                 .dispatch_ops
                 .iter()
-                .filter(|op| matches!(op, DispatchOp::TerminateChild { .. }))
-                .count();
-            let cancel_count = transition
-                .dispatch_ops
-                .iter()
-                .filter(|op| matches!(op, DispatchOp::CancelChild { .. }))
-                .count();
+                .filter_map(|op| match op {
+                    DispatchOp::TerminateChild {
+                        child_workflow_id,
+                        child_run_id,
+                        ..
+                    } => Some((
+                        ParentClosePolicy::Terminate,
+                        child_workflow_id,
+                        *child_run_id,
+                    )),
+                    DispatchOp::CancelChild {
+                        child_workflow_id,
+                        child_run_id,
+                        ..
+                    } => Some((
+                        ParentClosePolicy::RequestCancel,
+                        child_workflow_id,
+                        *child_run_id,
+                    )),
+                    _ => None,
+                })
+                .collect();
             match policy {
-                ParentClosePolicy::Terminate => {
-                    assert_eq!(terminate_count, 1);
-                    assert_eq!(cancel_count, 0);
-                }
-                ParentClosePolicy::RequestCancel => {
-                    assert_eq!(terminate_count, 0);
-                    assert_eq!(cancel_count, 1);
-                }
-                ParentClosePolicy::Abandon => {
-                    assert_eq!(terminate_count, 0);
-                    assert_eq!(cancel_count, 0);
-                }
+                ParentClosePolicy::Abandon => assert!(actions.is_empty()),
+                _ => assert_eq!(actions, [(policy, &id, run)]),
             }
         }
     }
@@ -5779,7 +6458,7 @@ proptest! {
         prop_assert!(!transition.next_state.pending_updates.contains_key(&req.update_id));
         // Feature: speculative-wft, Property P1 — with no pending WFT the
         // delivery task is SPECULATIVE: no events persist and the ids are
-        // virtual (updateworkflow/api.go:171-186 @ v1.31.0).
+        // virtual (updateworkflow/api.go:182-197 @ v1.32.0).
         prop_assert!(transition.history_events.is_empty());
         let pending = transition.next_state.pending_workflow_task.as_ref().unwrap();
         prop_assert_eq!(pending.task_type, tokeira_kernel::WorkflowTaskType::Speculative);
@@ -5846,6 +6525,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5880,6 +6560,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5915,12 +6596,7 @@ proptest! {
                 sticky: None,
                 commands: vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-1".into(),
-                    body: UpdateProtocolBody::Accepted {
-                        update_id: "update-1".into(),
-                        update_name: "handler".into(),
-                        input,
-                        sequencing_event_id: 1,
-                    },
+                    body: UpdateProtocolBody::Accepted { accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new("update-1".to_string(), "handler".to_string(), input)), update_id: "update-1".into(), sequencing_event_id: 1 },
                 }],
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
@@ -5932,6 +6608,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -5959,11 +6636,7 @@ proptest! {
                 sticky: None,
                 commands: vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-2".into(),
-                    body: UpdateProtocolBody::Completed {
-                        update_id: "update-1".into(),
-                        result,
-                        failure: None,
-                    },
+                    body: UpdateProtocolBody::Completed { update_id: "update-1".into(), result, failure: None, identity: String::new(), meta_update_id: Some("update-1".into()) },
                 }],
                 eager_activities: Default::default(),
                 inline_workflow_task: None,
@@ -5975,12 +6648,14 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
         prop_assert!(!completed.next_state.pending_updates.contains_key("update-1"));
 
-        let started = with_pending_wft(with_pending_update(make_open_state(now), "update-1"), 63, Some(23), 1);
+        let mut started = with_pending_wft(make_open_state(now), 63, Some(23), 1);
+        started.admitted_updates.insert("update-1".into());
         let rejected = kernel().apply(
             LoadedRun::Existing(started.clone()),
             Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
@@ -6005,6 +6680,7 @@ proptest! {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure,
+                        has_request: true,
                     },
                 }],
                 eager_activities: Default::default(),
@@ -6017,10 +6693,11 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
-        prop_assert!(!rejected.next_state.pending_updates.contains_key("update-1"));
+        prop_assert!(!rejected.next_state.admitted_updates.contains("update-1"));
     }
 }
 
@@ -6074,6 +6751,7 @@ fn property_57_close_clears_pending_updates() {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -6082,6 +6760,7 @@ fn property_57_close_clears_pending_updates() {
 
     let transitions = vec![
         direct_close(Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "reason".into(),
             details: None,
             identity: "tester".into(),
@@ -6105,6 +6784,7 @@ fn property_57_close_clears_pending_updates() {
         }),
         wf_close(WorkflowCommand::CancelWorkflow { details: None }),
         wf_close(WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
             header: None,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("next".into()),
@@ -6161,6 +6841,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6217,6 +6898,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -6249,15 +6931,18 @@ proptest! {
     }
 
     #[test]
-    fn property_60_update_execution_options_event_and_dedup(req in arb_update_execution_options_request(fixed_now())) {
+    fn property_60_update_execution_options_event_and_dedup(
+        before in arb_options(),
+        req in arb_update_execution_options_request(fixed_now()),
+    ) {
         let now = fixed_now();
+        let (_, named_override, named_priority) = model_options_update(&before, &req);
         let transition = kernel().apply(
-            LoadedRun::Existing(make_open_state(now)),
+            LoadedRun::Existing(with_options(make_open_state(now), before)),
             Command::UpdateExecutionOptions(req.clone()),
         ).unwrap();
 
-        prop_assert_eq!(transition.request_dedupe_ops.len(), 1);
-        prop_assert_eq!(transition.request_dedupe_ops[0].clone(), RequestDedupeOp { request_id: req.request.request_id.clone() });
+        prop_assert!(transition.request_dedupe_ops.is_empty());
 
         match &transition.history_events[0].kind {
             HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -6270,13 +6955,7 @@ proptest! {
                 priority,
             } => {
                 prop_assert_eq!(identity, req.request.caller_identity.as_deref().unwrap_or_default());
-                let expected_versioning_override = match &req.versioning_override {
-                    VersioningOverrideChange::Unchanged => FieldChange::Unchanged,
-                    VersioningOverrideChange::Set(value) => FieldChange::Set(value.clone()),
-                    VersioningOverrideChange::Clear => FieldChange::Unchanged,
-                    VersioningOverrideChange::SetImpliedPinned => unreachable!("generator excludes state-dependent implied pins"),
-                };
-                prop_assert_eq!(versioning_override, &expected_versioning_override);
+                prop_assert_eq!(versioning_override, &named_override);
                 prop_assert_eq!(
                     completion_callbacks,
                     &stamp_callback_field_change(&req.completion_callbacks, req.now)
@@ -6287,27 +6966,88 @@ proptest! {
                 );
                 prop_assert_eq!(attached_links, &req.attached_links);
                 prop_assert_eq!(attached_request_id, &req.attached_request_id);
-                prop_assert_eq!(priority, &FieldChange::Unchanged);
+                prop_assert_eq!(priority, &named_priority);
             }
             other => panic!("unexpected event: {other:?}"),
         }
     }
 
+    // Feature: v132-lifecycle-fidelity, Property 40: a start attaches unless a start or an
+    // update has given the run its ID
     #[test]
-    fn property_61_update_execution_options_state_mutation(req in arb_update_execution_options_request(fixed_now()), callback_count in 0usize..3usize) {
+    fn attachment_is_a_repeat_only_of_a_start_or_an_update(
+        mut req in arb_update_execution_options_request(fixed_now()),
+        holder in prop::option::of(prop::sample::select(vec![
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_STARTED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ACCEPTED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_UPDATE_ADMITTED,
+            tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED,
+        ])),
+        buffered in any::<bool>(),
+        full in any::<bool>(),
+    ) {
+        let mut state = make_open_state(fixed_now());
+        let id = req.attached_request_id.clone().expect("the generator attaches an ID");
+        if let Some(event_type) = holder {
+            state.request_id_infos.insert(id.clone(), tokeira_kernel::RequestIdInfo {
+                event_id: if buffered { 0 } else { state.last_event_id },
+                event_type,
+                buffered,
+            });
+        }
+        // The first attachment can have used the last place for a callback.
+        if full {
+            state.completion_callbacks = vec![completion_callback()];
+        }
+        req.completion_callbacks = FieldChange::Unchanged;
+        req.attached_completion_callbacks = vec![completion_callback()];
+        req.completion_callback_limit = Some(1);
+        let repeat = holder.is_some_and(|event_type| {
+            event_type != tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_SIGNALED
+        });
+
+        let result = kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::UpdateExecutionOptions(req),
+        );
+        if repeat {
+            let transition = result.unwrap();
+            prop_assert!(transition.is_noop());
+            prop_assert_eq!(transition.next_state, state);
+        } else if full {
+            prop_assert_eq!(
+                result.unwrap_err(),
+                Reject::CompletionCallbackLimitExceeded { limit: 1, existing: 1 }
+            );
+        } else {
+            let transition = result.unwrap();
+            prop_assert_eq!(transition.history_events.len(), 1);
+            prop_assert_eq!(transition.next_state.completion_callbacks.len(), 1);
+            prop_assert_eq!(
+                transition.next_state.request_id_infos[&id].event_type,
+                tokeira_kernel::EVENT_TYPE_WORKFLOW_EXECUTION_OPTIONS_UPDATED
+            );
+        }
+    }
+
+    #[test]
+    fn property_61_update_execution_options_state_mutation(
+        before in arb_options(),
+        req in arb_update_execution_options_request(fixed_now()),
+        callback_count in 0usize..3usize,
+    ) {
         let now = fixed_now();
-        let base = with_execution_options(make_open_state(now), callback_count);
+        let base = with_options(
+            with_execution_options(make_open_state(now), callback_count),
+            before.clone(),
+        );
         let transition = kernel().apply(
             LoadedRun::Existing(base.clone()),
             Command::UpdateExecutionOptions(req.clone()),
         ).unwrap();
 
-        let expected_versioning_override = match req.versioning_override {
-            VersioningOverrideChange::Unchanged => base.versioning_override().cloned(),
-            VersioningOverrideChange::Set(versioning_override) => Some(versioning_override),
-            VersioningOverrideChange::Clear => None,
-            VersioningOverrideChange::SetImpliedPinned => unreachable!("generator excludes state-dependent implied pins"),
-        };
+        let ((expected_override, expected_priority), ..) = model_options_update(&before, &req);
         let expected_completion_callbacks = match req.completion_callbacks {
             FieldChange::Unchanged => base.completion_callbacks,
             FieldChange::Set(completion_callbacks) => stamp_callbacks(completion_callbacks, req.now),
@@ -6318,20 +7058,27 @@ proptest! {
             .chain(stamp_callbacks(req.attached_completion_callbacks, req.now))
             .collect::<Vec<_>>();
 
-        prop_assert_eq!(transition.next_state.versioning_override().cloned(), expected_versioning_override);
+        prop_assert_eq!(transition.next_state.versioning_override().cloned(), expected_override);
+        prop_assert_eq!(&transition.next_state.priority, &expected_priority);
         prop_assert_eq!(transition.next_state.completion_callbacks, expected_completion_callbacks);
     }
 
     #[test]
     fn property_62_update_execution_options_does_not_schedule_wft_or_close(
+        before in arb_options(),
         req in arb_update_execution_options_request(fixed_now()),
         with_pending in any::<bool>(),
     ) {
         let now = fixed_now();
+        // Naming both options in the event moves the waiting task only when one of them
+        // changes: v1.32.0 leaves the task of an equal override in place
+        // (service/history/workflow/mutable_state_impl.go:6038-6075 @ v1.32.0).
+        let options_changed = model_options_update(&before, &req).0 != before;
+        let state = with_options(make_open_state(now), before);
         let state = if with_pending {
-            with_pending_wft(make_open_state(now), 82, None, 0)
+            with_pending_wft(state, 82, None, 0)
         } else {
-            make_open_state(now)
+            state
         };
         let pending = state.pending_workflow_task.clone();
         let transition = kernel().apply(
@@ -6339,14 +7086,19 @@ proptest! {
             Command::UpdateExecutionOptions(req),
         ).unwrap();
 
-        prop_assert_eq!(
-            transition
-                .dispatch_ops
-                .iter()
-                .all(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { .. })),
-            true
-        );
-        prop_assert_eq!(transition.next_state.pending_workflow_task, pending);
+        let deliveries = transition.dispatch_ops.iter().filter_map(|op| match op {
+            DispatchOp::EnqueueWorkflowTask { logical_seq, .. } => Some(*logical_seq),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let mut expected = pending;
+        if let Some(task) = &mut expected && options_changed {
+            prop_assert_eq!(deliveries.len(), 1);
+            prop_assert_ne!(task.logical_seq, deliveries[0]);
+            task.logical_seq = deliveries[0];
+        } else {
+            prop_assert!(deliveries.is_empty());
+        }
+        prop_assert_eq!(transition.next_state.pending_workflow_task, expected);
         prop_assert_eq!(transition.next_state.status, ExecutionStatus::Running);
     }
 
@@ -6396,6 +7148,8 @@ proptest! {
         deployment_name in arb_small_string(),
         build_id in arb_small_string(),
         pinned_before_update in any::<bool>(),
+        older_fields in any::<bool>(),
+        already_overridden in any::<bool>(),
     ) {
         let now = fixed_now();
         let version = WorkerDeploymentVersionRef { deployment_name, build_id };
@@ -6409,8 +7163,20 @@ proptest! {
             deployment_version: Some(version.clone()),
             ..WorkflowVersioningInfo::default()
         });
+        // The pin that the update asks for is already in place, so only the older
+        // fields write an event for it.
+        let equal = pinned_before_update && already_overridden;
+        if equal {
+            state.set_versioning_override(Some(VersioningOverride::Pinned {
+                version: version.clone(),
+            }));
+        }
         let command = Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
-            versioning_override: VersioningOverrideChange::SetImpliedPinned,
+            versioning_override: if older_fields {
+                VersioningOverrideChange::SetImpliedPinnedAndRecord
+            } else {
+                VersioningOverrideChange::SetImpliedPinned
+            },
             completion_callbacks: FieldChange::Unchanged,
             attached_completion_callbacks: Vec::new(),
             attached_links: Vec::new(),
@@ -6427,6 +7193,10 @@ proptest! {
                 .unwrap();
             let expected = VersioningOverride::Pinned { version };
             prop_assert_eq!(transition.next_state.versioning_override(), Some(&expected));
+            if equal && !older_fields {
+                prop_assert!(transition.is_noop());
+                return Ok(());
+            }
             let event_records_concrete_pin = matches!(
                 &transition.history_events[0].kind,
                 HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -6447,21 +7217,30 @@ proptest! {
 
     // Feature: api-conformance-workflow-options, Property 5
     #[test]
-    fn property_64_equal_execution_options_produce_no_write_set(
-        existing in prop::option::of(Just(VersioningOverride::AutoUpgrade)),
-        use_unchanged in any::<bool>(),
+    fn property_64_equal_execution_options_write_only_for_the_older_fields(
+        options in arb_options(),
+        names_override in any::<bool>(),
+        names_priority in any::<bool>(),
+        older_fields in any::<bool>(),
     ) {
         let now = fixed_now();
-        let mut state = make_open_state(now);
-        state.set_versioning_override(existing.clone());
-        let change = if use_unchanged {
-            VersioningOverrideChange::Unchanged
-        } else {
-            match existing {
-                Some(value) => VersioningOverrideChange::Set(value),
-                None => VersioningOverrideChange::Clear,
-            }
+        let recorded = names_override && older_fields && options.0.is_some();
+        let change = match &options.0 {
+            _ if !names_override => VersioningOverrideChange::Unchanged,
+            Some(value) if older_fields => VersioningOverrideChange::SetAndRecord(value.clone()),
+            Some(value) => VersioningOverrideChange::Set(value.clone()),
+            None => VersioningOverrideChange::Clear,
         };
+        let priority = match &options.1 {
+            _ if !names_priority => FieldChange::Unchanged,
+            Some(value) => FieldChange::Set(PriorityPatch {
+                priority_key: Some(value.priority_key),
+                fairness_key: Some(value.fairness_key.clone()),
+                fairness_weight: Some(value.fairness_weight),
+            }),
+            None => FieldChange::Clear,
+        };
+        let state = with_options(make_open_state(now), options);
         let before = state.clone();
         let transition = kernel()
             .apply(
@@ -6474,14 +7253,22 @@ proptest! {
                     attached_request_id: None,
                     request: request_context("noop", now),
                     now,
-                    priority: FieldChange::Unchanged,
+                    priority,
                     completion_callback_limit: None,
                 }),
             )
             .unwrap();
 
-        prop_assert!(transition.is_noop());
-        prop_assert_eq!(transition.next_state, before);
+        prop_assert_eq!(transition.is_noop(), !recorded);
+        prop_assert_eq!(transition.history_events.len(), usize::from(recorded));
+        prop_assert_eq!(
+            transition.next_state.versioning_override(),
+            before.versioning_override()
+        );
+        prop_assert_eq!(&transition.next_state.priority, &before.priority);
+        if !recorded {
+            prop_assert_eq!(transition.next_state, before);
+        }
     }
 }
 
@@ -6539,6 +7326,7 @@ fn property_63_close_preserves_execution_options() {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -6548,6 +7336,7 @@ fn property_63_close_preserves_execution_options() {
     let transitions = vec![
         (
             direct_close(Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "reason".into(),
                 details: None,
                 identity: "tester".into(),
@@ -6586,6 +7375,7 @@ fn property_63_close_preserves_execution_options() {
         ),
         (
             wf_close(WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 header: None,
                 new_run_id: RunId::new(),
                 workflow_type: WorkflowType("next".into()),
@@ -6631,7 +7421,7 @@ fn property_63_close_preserves_execution_options() {
 // ---- nexus-async-completion Wave 1 property helpers (P2, P4) ----
 
 /// One terminal close mechanism, paired with the `CallbackCompletionOutcome`
-/// variant the kernel must derive for it (mirrors `GetNexusCompletion @ v1.31.0`).
+/// variant the kernel must derive for it (mirrors `GetNexusCompletion @ v1.32.0`).
 #[derive(Clone, Debug)]
 enum CloseKind {
     Completed(Vec<u8>),
@@ -6708,6 +7498,7 @@ fn drive_close(kind: &CloseKind, now: OffsetDateTime) -> Transition {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
     };
@@ -6720,6 +7511,7 @@ fn drive_close(kind: &CloseKind, now: OffsetDateTime) -> Transition {
         }]),
         CloseKind::Canceled => wft(vec![WorkflowCommand::CancelWorkflow { details: None }]),
         CloseKind::Terminated => Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "terminated".into(),
             details: None,
             identity: "operator".into(),
@@ -6826,6 +7618,7 @@ proptest! {
                     worker_deployment_name: None,
                     sticky: None,
                     commands: vec![WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         header: None,
                         new_run_id: RunId::new(),
                         workflow_type: WorkflowType("wf".into()),
@@ -6851,6 +7644,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             ),
@@ -6935,6 +7729,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -7086,7 +7881,9 @@ proptest! {
     #[test]
     fn property_64_schedule_nexus_operation_event_and_state_pass_through(cmd in arb_schedule_nexus_operation_command()) {
         let now = fixed_now();
-        let state = with_pending_wft(make_open_state(now), 84, Some(33), 1);
+        let mut state = with_pending_wft(make_open_state(now), 84, Some(33), 1);
+        state.workflow_run_timeout = None;
+        state.workflow_execution_timeout = None;
         let transition = kernel().apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
@@ -7117,6 +7914,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -7180,6 +7978,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         );
@@ -7228,6 +8027,7 @@ proptest! {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now,
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ).unwrap();
@@ -7273,7 +8073,7 @@ proptest! {
         // Started is non-terminal (the operation stays pending) but IS a
         // workflow-task trigger, so it schedules a WFT to deliver the started
         // event to the worker (`StartedEventDefinition.IsWorkflowTaskTrigger()
-        // -> true`, components/nexusoperations/events.go @ v1.31.0).
+        // -> true`, components/nexusoperations/events.go @ v1.32.0).
         prop_assert!(transition.next_state.pending_workflow_task.is_some());
         prop_assert_eq!(
             transition.dispatch_ops.iter().any(|op| matches!(op, DispatchOp::EnqueueWorkflowTask { .. })),
@@ -7308,12 +8108,20 @@ proptest! {
     }
 
     // Feature: nexus-async-completion, completion-before-start ordering invariant.
+    // Feature: v132-nexus, Property 13: only the fabricated start carries callback metadata
+    // The terminal event retains the commit clock even for a backdated start.
     #[test]
     fn completion_before_start_always_publishes_the_handler_token_first(
         operation_id in arb_small_string(),
         operation_token in arb_small_string(),
+        seconds in proptest::option::of(0i64..86400),
+        activities in proptest::collection::vec(arb_small_string(), 0..5),
     ) {
         let now = fixed_now();
+        let started = seconds.map(|delta| now - time::Duration::seconds(delta));
+        let links: Vec<_> = activities.into_iter().map(|activity_id| tokeira_kernel::Link::Activity {
+            namespace: "handler".into(), activity_id, run_id: "run".into(),
+        }).collect();
         let transition = kernel().apply(
             LoadedRun::Existing(with_pending_nexus_operation(make_open_state(now), &operation_id)),
             Command::NexusOperationResolved(NexusOperationResolvedRequest {
@@ -7321,10 +8129,12 @@ proptest! {
                 operation_id: operation_id.clone(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
+namespace_id: None, workflow_id: None,
+                    start_links: links.clone(),
+                    start_time: started,
                     operation_token: operation_token.clone(),
                     outcome: NexusCompletionOutcome::Succeeded {
                         result: Payloads::default(),
-                        links: Vec::new(),
                     },
                 },
                 now,
@@ -7332,18 +8142,20 @@ proptest! {
         ).unwrap();
 
         prop_assert_eq!(transition.history_events.len(), 3);
+        prop_assert_eq!(transition.history_events[0].happened_at, started.unwrap_or(now));
+        prop_assert_eq!(transition.history_events[1].happened_at, now);
         prop_assert_eq!(
             matches!(
                 &transition.history_events[0].kind,
-                HistoryEventKind::NexusOperationStarted { operation_token: recorded, .. }
-                    if recorded == &operation_token
+                HistoryEventKind::NexusOperationStarted { operation_token: recorded, links: actual, .. }
+                    if recorded == &operation_token && actual == &links
             ),
             true
         );
         prop_assert_eq!(
             matches!(
                 &transition.history_events[1].kind,
-                HistoryEventKind::NexusOperationCompleted { result, .. } if result.0.is_empty()
+                HistoryEventKind::NexusOperationCompleted { result, links, .. } if result.0.is_empty() && links.is_empty()
             ),
             true
         );
@@ -7432,6 +8244,7 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -7440,6 +8253,7 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
 
     let transitions = vec![
         direct_close(Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
             reason: "reason".into(),
             details: None,
             identity: "tester".into(),
@@ -7463,6 +8277,7 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
         }),
         wf_close(WorkflowCommand::CancelWorkflow { details: None }),
         wf_close(WorkflowCommand::ContinueAsNew {
+            inherit_build_id: false,
             header: None,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("next".into()),
@@ -7499,8 +8314,8 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
 // ─── Feature: kernel-event-buffering (Phase 1) ───
 //
 // Buffered-event model + terminate force-close ordering, ground-truthed to
-// v1.31.0 (`bufferEvent` event_store.go:263; `failWorkflowTask` util.go:26;
-// `TerminateWorkflow` util.go:115). Spec: .kiro/specs/kernel-event-buffering.
+// v1.32.0 (`bufferEvent` event_store.go:297; `failWorkflowTask` util.go:27;
+// `TerminateWorkflow` util.go:107). Spec: .kiro/specs/kernel-event-buffering.
 
 fn signal_request(name: &str, now: OffsetDateTime) -> SignalRequest {
     SignalRequest {
@@ -7628,6 +8443,7 @@ proptest! {
                 time::OffsetDateTime::UNIX_EPOCH,
             ),
             now,
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         };
         let transition = kernel
@@ -7732,6 +8548,7 @@ proptest! {
                         received_at: now,
                     },
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             )
@@ -7795,9 +8612,9 @@ proptest! {
     // Feature: kernel-event-buffering, Property 5
     // Terminal cleanliness: closing transitions leave no buffered events —
     // terminate flushes before the terminal event; a worker close command
-    // overtaking a buffered signal drops it, matching v1.31.0
+    // overtaking a buffered signal drops it, matching v1.32.0
     // (`FlushBufferToCurrentBatch` workflowFinished branch,
-    // event_store.go:139). (Req 6.3)
+    // event_store.go:169). (Req 6.3)
     #[test]
     fn property_buffering_5_closed_runs_carry_no_buffered_events(close_via_terminate in any::<bool>()) {
         let now = fixed_now();
@@ -7817,6 +8634,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(buffered),
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "p5".into(),
                         details: None,
                         identity: "tester".into(),
@@ -7829,7 +8647,7 @@ proptest! {
         } else {
             // A worker CANNOT close past buffered events — the close command
             // is an UnhandledCommand (Tier 1.6; `hasBufferedEventsOrMessages`
-            // close guards @ v1.31.0). The run stays open with its buffer;
+            // close guards @ v1.32.0). The run stays open with its buffer;
             // only force-closes (terminate branch above) drop it.
             let rejected = kernel.apply(
                 LoadedRun::Existing(buffered.clone()),
@@ -7863,6 +8681,7 @@ proptest! {
                         time::OffsetDateTime::UNIX_EPOCH,
                     ),
                     now,
+                    command_annotations: Default::default(),
                     command_sizes: Vec::new(),
                 }),
             );
@@ -7880,6 +8699,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(buffered),
                     Command::WorkflowTaskFailed(tokeira_kernel::WorkflowTaskFailedRequest {
+                        worker_version: None,
                         history_size_bytes: 0,
                         advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                         logical_seq: LogicalTaskSeq(30),
@@ -7901,6 +8721,7 @@ proptest! {
                 .apply(
                     LoadedRun::Existing(failed.next_state),
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "p5-after-fail".into(),
                         details: None,
                         identity: "tester".into(),
@@ -7983,6 +8804,7 @@ fn fail_workflow_completion_request(state: &WorkflowState) -> WorkflowTaskComple
         delivered_update_ids: Vec::new(),
         request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
         now: fixed_now(),
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }
@@ -8127,7 +8949,7 @@ fn wft_failed_with_buffered_events_schedules_fresh_normal_task() {
     // Feature: transient-wft, Property 1: a WFT that fails after events buffered
     // during it flushes them and schedules a fresh NORMAL (attempt-1) task with a
     // real WorkflowTaskScheduled — not a re-dispatch of the failed task
-    // (workflow_task_state_machine.go:329-334 @ v1.31.0).
+    // (workflow_task_state_machine.go:326-331 @ v1.32.0).
     let now = fixed_now();
     let state = with_pending_wft(make_open_state(now), 30, Some(13), 1);
     let kernel = kernel();
@@ -8147,6 +8969,7 @@ fn wft_failed_with_buffered_events_schedules_fresh_normal_task() {
         .apply(
             LoadedRun::Existing(buffered),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(30),
@@ -8190,13 +9013,18 @@ fn wft_failed_with_buffered_events_schedules_fresh_normal_task() {
 fn reference_target_version_observation(
     info: &mut WorkflowVersioningInfo,
     enabled: bool,
+    revision: i64,
     target_deployment_version: Option<WorkerDeploymentVersionRef>,
 ) -> bool {
     let effective_behavior = if info.version_transition.is_some() {
         VersioningBehavior::AutoUpgrade
     } else {
         match &info.versioning_override {
-            Some(VersioningOverride::Pinned { .. }) => VersioningBehavior::Pinned,
+            Some(
+                VersioningOverride::Pinned { .. }
+                | VersioningOverride::OneTime { .. }
+                | VersioningOverride::PinnedUnrecognised { .. },
+            ) => VersioningBehavior::Pinned,
             Some(VersioningOverride::AutoUpgrade) => VersioningBehavior::AutoUpgrade,
             None => info.behavior,
         }
@@ -8205,86 +9033,139 @@ fn reference_target_version_observation(
         return false;
     }
 
-    let effective_deployment =
-        info.version_transition
-            .clone()
-            .or_else(|| match &info.versioning_override {
-                Some(VersioningOverride::Pinned { version }) => Some(version.clone()),
-                Some(VersioningOverride::AutoUpgrade) | None => (effective_behavior
-                    != VersioningBehavior::Unspecified)
-                    .then(|| info.deployment_version.clone())
-                    .flatten(),
-            });
-    let effective_target = VersionTarget::from_deployment(effective_deployment);
+    let effective_target = info.version_transition.clone().unwrap_or_else(|| {
+        VersionTarget::from_deployment(match &info.versioning_override {
+            Some(
+                VersioningOverride::Pinned { version }
+                | VersioningOverride::OneTime { target: version },
+            ) => Some(version.clone()),
+            Some(
+                VersioningOverride::AutoUpgrade | VersioningOverride::PinnedUnrecognised { .. },
+            )
+            | None => (effective_behavior != VersioningBehavior::Unspecified)
+                .then(|| info.deployment_version.clone())
+                .flatten(),
+        })
+    });
     let routing_target = VersionTarget::from_deployment(target_deployment_version);
 
-    match (
-        info.versioning_override.is_some(),
-        effective_behavior,
-        effective_target == routing_target,
-        info.declined_target_version_upgrade.as_ref() == Some(&routing_target),
-    ) {
-        (true, _, _, _) => {
-            info.last_notified_target_version = None;
-            info.declined_target_version_upgrade = None;
-            false
-        }
-        (false, VersioningBehavior::AutoUpgrade, _, _) => false,
-        (false, _, true, _) => {
-            info.last_notified_target_version = None;
-            info.declined_target_version_upgrade = None;
-            false
-        }
-        (false, VersioningBehavior::Pinned, false, true) => false,
-        (false, VersioningBehavior::Pinned, false, false) => {
+    // Ordered cases from service/history/workflow/workflow_task_state_machine.go:492-541,883-887 @ v1.32.0.
+    let seen = info.last_notified_revision.max(info.declined_revision);
+    let clear = |info: &mut WorkflowVersioningInfo| {
+        info.last_notified_target_version = None;
+        info.last_notified_revision = 0;
+        info.declined_target_version_upgrade = None;
+        info.declined_revision = 0;
+    };
+    match () {
+        _ if info.versioning_override.is_some() => clear(info),
+        _ if effective_behavior == VersioningBehavior::AutoUpgrade => {}
+        _ if effective_target == routing_target && revision >= seen => clear(info),
+        _ if info.declined_target_version_upgrade.is_some()
+            && revision <= info.declined_revision => {}
+        _ if revision < seen => {}
+        _ => {
             info.last_notified_target_version = Some(routing_target);
+            info.last_notified_revision = revision;
             info.declined_target_version_upgrade = None;
-            true
+            info.declined_revision = 0;
         }
-        (false, VersioningBehavior::Unspecified, _, _) => false,
     }
+    effective_behavior == VersioningBehavior::Pinned && info.last_notified_target_version.is_some()
 }
 
 proptest! {
-    // Feature: worker-deployments, Property 22: target-change notification state machine
+    // Feature: v132-worker-deployments, Property 14
+    // Only a completion on the latest target releases activities after a reversal.
     #[test]
-    fn property_75_target_change_notification_matches_v1_31_reference(
+    fn replacing_an_unversioned_transition_only_completes_on_the_latest_target(
+        version in arb_worker_deployment_version_ref(),
+        unversioned_first in any::<bool>(),
+        revision in 1i64..i64::MAX,
+    ) {
+        let mut state = make_open_state(fixed_now());
+        let named = VersionTarget::Deployment(version.clone());
+        let (first, last) = if unversioned_first {
+            state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(version), None);
+            (VersionTarget::Unversioned, named)
+        } else {
+            (named, VersionTarget::Unversioned)
+        };
+        state.start_version_transition(first.clone(), revision).unwrap();
+        state.start_version_transition(last.clone(), revision + 1).unwrap();
+        let before = state.clone();
+        prop_assert_eq!(
+            state.start_version_transition(last.clone(), revision),
+            Err(tokeira_kernel::state::VersionTransitionError::AlreadyEffective)
+        );
+        prop_assert_eq!(&state, &before);
+        let complete = |state: &mut WorkflowState, target: &VersionTarget| {
+            let behavior = if target.deployment().is_none() {
+                VersioningBehavior::Unspecified
+            } else {
+                VersioningBehavior::AutoUpgrade
+            };
+            state.apply_wft_versioning(behavior, target.deployment().cloned(), None)
+        };
+        prop_assert!(!complete(&mut state, &first));
+        prop_assert_eq!(state.effective_deployment(), last.deployment());
+        prop_assert_eq!(state.effective_behavior(), VersioningBehavior::AutoUpgrade);
+        let info = state.versioning_info.as_ref().unwrap();
+        prop_assert_eq!(info.version_transition.as_ref(), Some(&last));
+        prop_assert_eq!(info.revision_number, revision + 1);
+        prop_assert!(complete(&mut state, &last));
+        prop_assert!(state.versioning_info.as_ref().unwrap().version_transition.is_none());
+        prop_assert_eq!(state.effective_deployment(), last.deployment());
+        prop_assert!(!complete(&mut state, &last));
+    }
+
+    // Feature: v132-worker-deployments, Property 6: notification revision order
+    // Both lineage entries and the started flag agree with the ordered model for every observation.
+    #[test]
+    fn notification_revision_order_matches_v1_32_reference(
         enabled in any::<bool>(),
         behavior in arb_versioning_behavior(),
         deployment_version in prop::option::of(arb_worker_deployment_version_ref()),
-        versioning_override in prop::option::of(arb_versioning_override()),
-        version_transition in prop::option::of(arb_worker_deployment_version_ref()),
-        routing_target in prop::option::of(arb_worker_deployment_version_ref()),
+        versioning_override in prop_oneof![
+            4 => Just(None),
+            1 => arb_versioning_override().prop_map(Some),
+            1 => arb_worker_deployment_version_ref().prop_map(|target| Some(VersioningOverride::OneTime { target })),
+            1 => arb_worker_deployment_version_ref().prop_map(|version| Some(VersioningOverride::PinnedUnrecognised { version, behavior: 42 })),
+        ],
+        version_transition in arb_version_target_lineage(),
+        mut routing_target in prop::option::of(arb_worker_deployment_version_ref()),
+        on_target in any::<bool>(),
         last_notified in arb_version_target_lineage(),
         declined in arb_version_target_lineage(),
+        notified_revision in 0i64..5,
+        declined_revision in 0i64..5,
+        revision in prop_oneof![5 => -1i64..6, 1 => Just(i64::MAX)],
     ) {
         let now = fixed_now();
+        if on_target {
+            routing_target = deployment_version.clone();
+        }
         let mut info = WorkflowVersioningInfo {
             behavior,
             deployment_version,
             versioning_override,
             version_transition,
-            last_notified_target_version: last_notified.clone(),
-            declined_target_version_upgrade: declined.clone(),
-            ..WorkflowVersioningInfo::default()
-        };
-        let expected_notification = reference_target_version_observation(
-            &mut info,
-            enabled,
-            routing_target.clone(),
-        );
-
-        let mut state = with_pending_wft(make_open_state(now), 30, None, 1);
-        state.versioning_info = Some(WorkflowVersioningInfo {
-            behavior,
-            deployment_version: info.deployment_version.clone(),
-            versioning_override: info.versioning_override.clone(),
-            version_transition: info.version_transition.clone(),
+            last_notified_revision: if last_notified.is_some() { notified_revision } else { 0 },
+            declined_revision: if declined.is_some() { declined_revision } else { 0 },
             last_notified_target_version: last_notified,
             declined_target_version_upgrade: declined,
             ..WorkflowVersioningInfo::default()
-        });
+        };
+        let mut state = with_pending_wft(make_open_state(now), 30, None, 1);
+        state.versioning_info = Some(info.clone());
+        let expected_notification = reference_target_version_observation(
+            &mut info,
+            enabled,
+            revision,
+            routing_target.clone(),
+        );
         let command = Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+            worker_version: None,
             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq: LogicalTaskSeq(30),
             worker_identity: WorkerIdentity("worker".into()),
@@ -8293,6 +9174,7 @@ proptest! {
             deployment_transition: None,
             deployment_transition_revision_number: None,
             target_version_changed_enabled: enabled,
+            target_revision_number: revision,
             target_deployment_version: routing_target.clone(),
             polled_task_queue: TaskQueueName("queue".into()),
             now,
@@ -8323,15 +9205,123 @@ proptest! {
         prop_assert_eq!(first.next_state.versioning_info.as_ref(), Some(&info));
         prop_assert_eq!(first, second);
     }
+
+    // Feature: v132-worker-deployments, Property 6: notification revision order
+    // Replaying the emitted start must recover both lineage entries and the SDK flag.
+    #[test]
+    fn target_notification_live_start_matches_replay(
+        enabled in any::<bool>(),
+        last in arb_version_target_lineage(),
+        decline in arb_version_target_lineage(),
+        notified_revision in 0i64..5,
+        declined_revision in 0i64..5,
+        revision in -1i64..7,
+        target in 0u8..3,
+        behavior in arb_versioning_behavior(),
+        override_ in prop::option::weighted(0.2, arb_versioning_override()),
+    ) {
+        let now = fixed_now();
+        let pin = WorkerDeploymentVersionRef { deployment_name: "d".into(), build_id: "pin".into() };
+        let mut start = advice_start_request(now, None);
+        start.continued_execution_run_id = Some(RunId::new());
+        start.inherited_versioning_info = Some(WorkflowVersioningInfo {
+            behavior, deployment_version: Some(pin.clone()), versioning_override: override_,
+            last_notified_revision: if last.is_some() { notified_revision } else { 0 },
+            declined_revision: if decline.is_some() { declined_revision } else { 0 },
+            last_notified_target_version: last,
+            declined_target_version_upgrade: decline,
+            ..Default::default()
+        });
+        let ctx = ReplayContext {
+            run_key: start.run_key, namespace_id: start.namespace_id, workflow_id: start.workflow_id.clone(),
+            run_id: start.run_id, deployment: None, build_id: None, parent_run_key: None,
+            parent_workflow_id: None, first_run_started_at: start.first_run_started_at,
+        };
+        let initial = kernel().apply(LoadedRun::Absent, Command::Start(start)).unwrap();
+        let mut req = advice_start_wft_request(&initial.next_state, 0, advice_policy(10,10,10), now);
+        req.target_deployment_version = match target {
+            0 => None,
+            1 => Some(pin),
+            _ => Some(WorkerDeploymentVersionRef { deployment_name: "d".into(), build_id: "other".into() }),
+        };
+        req.target_version_changed_enabled = enabled;
+        req.target_revision_number = revision;
+        let mut zero = initial.next_state.clone();
+        let zero_flag = zero.apply_target_version_observation(enabled, req.target_deployment_version.clone(), 0);
+        let live = kernel().apply(LoadedRun::Existing(initial.next_state), Command::WorkflowTaskStarted(req)).unwrap();
+        let mut events = initial.history_events;
+        events.extend(live.history_events);
+        let replay = kernel().replay_history_prefix(ctx, &events).unwrap();
+        let task = live.next_state.pending_workflow_task.unwrap();
+        let equivalent = zero.versioning_info == live.next_state.versioning_info && zero_flag == task.target_worker_deployment_version_changed;
+        prop_assert_eq!(task.target_revision_number, if equivalent { 0 } else { revision });
+        prop_assert_eq!(replay.versioning_info, live.next_state.versioning_info);
+        prop_assert_eq!(replay.pending_workflow_task.unwrap().target_worker_deployment_version_changed,
+            task.target_worker_deployment_version_changed);
+    }
 }
 
 // ── Continue-as-new advice ──────────────────────────────────────────────
+
+#[test]
+fn eager_and_reset_starts_without_matching_preserve_the_pin_notification() {
+    let now = fixed_now();
+    let info = WorkflowVersioningInfo {
+        behavior: VersioningBehavior::Pinned,
+        deployment_version: Some(WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        }),
+        last_notified_target_version: Some(VersionTarget::Unversioned),
+        last_notified_revision: 6,
+        ..Default::default()
+    };
+    for enabled in [true, false] {
+        let policy = tokeira_kernel::ContinueAsNewAdvicePolicy {
+            target_version_changed_enabled: enabled,
+            ..tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0
+        };
+        let mut request = advice_start_request(now, Some(WorkerIdentity("worker".into())));
+        request.eager_execution_accepted = true;
+        request.inherited_versioning_info = Some(info.clone());
+        request.advice_policy = policy;
+        let eager = kernel()
+            .apply(LoadedRun::Absent, Command::Start(request.clone()))
+            .unwrap();
+        request.eager_execution_accepted = false;
+        request.reserved_poller_identity = None;
+        let state = kernel()
+            .apply(LoadedRun::Absent, Command::Start(request))
+            .unwrap()
+            .next_state;
+        let failure = advice_wft_failed_request(
+            &state,
+            WorkflowTaskFailedCause::ResetWorkflow,
+            0,
+            policy,
+            now,
+        );
+        let reset = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskFailed(failure),
+            )
+            .unwrap();
+        for transition in [eager, reset] {
+            assert_eq!(transition.next_state.versioning_info.as_ref(), Some(&info));
+            assert!(transition.history_events.iter().any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+                target_worker_deployment_version_changed, target_version_changed_enabled, ..
+            } if target_worker_deployment_version_changed == enabled && target_version_changed_enabled == enabled)));
+        }
+    }
+}
 
 fn advice_policy(size: i64, count: i64, updates: u32) -> tokeira_kernel::ContinueAsNewAdvicePolicy {
     tokeira_kernel::ContinueAsNewAdvicePolicy {
         history_size_threshold_bytes: size,
         history_count_threshold: count,
         total_updates_suggest_threshold: updates,
+        target_version_changed_enabled: true,
     }
 }
 
@@ -8397,7 +9387,7 @@ fn advice_start_request(
         client_cron_schedule: None,
         cron_schedule: None,
         eager_execution_accepted: false,
-        reserved_poller_identity,
+        reserved_poller_identity: reserved_poller_identity.map(Into::into),
         inherited_versioning_info: None,
     }
 }
@@ -8413,6 +9403,7 @@ fn advice_start_wft_request(
         .as_ref()
         .expect("a pending workflow task to start");
     StartWorkflowTaskRequest {
+        worker_version: None,
         advice_policy: policy,
         logical_seq: pending.logical_seq,
         worker_identity: WorkerIdentity("worker".into()),
@@ -8421,6 +9412,7 @@ fn advice_start_wft_request(
         deployment_transition: None,
         deployment_transition_revision_number: None,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         polled_task_queue: TaskQueueName("queue".into()),
         now,
@@ -8439,6 +9431,7 @@ fn advice_wft_failed_request(
         .as_ref()
         .expect("a pending workflow task to fail");
     WorkflowTaskFailedRequest {
+        worker_version: None,
         history_size_bytes,
         advice_policy: policy,
         logical_seq: pending.logical_seq,
@@ -8776,6 +9769,7 @@ proptest! {
                                 request_bytes: 0,
                                 in_flight_request_bytes: 0,
                                 readmit: false,
+                                callbacks_without_request_id: false,
                             }),
                         )
                         .unwrap();
@@ -8787,37 +9781,31 @@ proptest! {
                 // the kernel does, while a second acceptance of an accepted id
                 // is an invalid transition the kernel refuses. An acceptance or
                 // a rejection for a completed update that isn't in flight again
-                // fails the task, as v1.31.0's registry finds it completed
-                // (`update-refusals` criterion 2.7).
+                // fails the task, as v1.32.0's registry finds it completed
+                // (`update-refusals` criterion 2.7). So does a rejection of an
+                // accepted one (`v132-lifecycle-fidelity` criterion 20.14).
                 _ => {
                     let started = with_pending_wft(state.clone(), seq, Some(22), 1);
                     let in_flight = admitted.contains(&update_id) || accepted.contains(&update_id);
-                    let refused = kind != 2 && !in_flight && completed_ids.contains(&update_id);
+                    let refused = kind != 2 && !in_flight && completed_ids.contains(&update_id)
+                        || kind == 3 && accepted.contains(&update_id);
                     let body = match kind {
                         1 => {
                             if accepted.contains(&update_id) {
                                 continue;
                             }
-                            UpdateProtocolBody::Accepted {
-                                update_id: update_id.clone(),
-                                update_name: "handler".into(),
-                                input: payloads("update"),
-                                sequencing_event_id: 1,
-                            }
+                            UpdateProtocolBody::Accepted { accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(update_id.clone(), "handler".to_string(), payloads("update"))), update_id: update_id.clone(), sequencing_event_id: 1 }
                         }
                         2 => {
                             if !accepted.contains(&update_id) {
                                 continue;
                             }
-                            UpdateProtocolBody::Completed {
-                                update_id: update_id.clone(),
-                                result: payloads("result"),
-                                failure: None,
-                            }
+                            UpdateProtocolBody::Completed { update_id: update_id.clone(), result: payloads("result"), failure: None, identity: String::new(), meta_update_id: Some(update_id.clone()) }
                         }
                         _ => UpdateProtocolBody::Rejected {
                             update_id: update_id.clone(),
                             failure: payload("rejected"),
+                            has_request: true,
                         },
                     };
                     let result = kernel.apply(
@@ -8841,7 +9829,7 @@ proptest! {
                                 result,
                                 Err(Reject::BadUpdateMessage { not_found: false, .. })
                             ),
-                            "a message for completed {} answered {:?}",
+                            "a message for {} answered {:?}",
                             update_id,
                             result
                         );
@@ -8860,7 +9848,6 @@ proptest! {
                         }
                         _ => {
                             admitted.remove(&update_id);
-                            accepted.remove(&update_id);
                         }
                     }
                 }
@@ -8903,6 +9890,7 @@ proptest! {
                         request_bytes: 0,
                         in_flight_request_bytes: 0,
                         readmit: false,
+                        callbacks_without_request_id: false,
                     }),
                 )
                 .unwrap();
@@ -9069,6 +10057,7 @@ fn run_with_task(mode: TaskMode, started: bool, now: OffsetDateTime) -> Workflow
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(4),
         scheduled_event_id: 15,
@@ -9098,7 +10087,7 @@ fn arb_initial_run() -> impl Strategy<Value = WorkflowState> {
 /// consumed once, so the indirection costs nothing the test can observe.
 enum StepInput {
     Command(Box<Command>),
-    ActivityStart(tokeira_kernel::ActivityStartRequest),
+    ActivityStart(Box<tokeira_kernel::ActivityStartRequest>),
 }
 
 /// The kernel input `step` stands for in `state`, or `None` when it does not
@@ -9138,10 +10127,12 @@ fn step_input(
             request_bytes: 0,
             in_flight_request_bytes: 0,
             readmit: false,
+            callbacks_without_request_id: false,
         }),
         RunStep::StartTask => {
             let task = pending.filter(|task| task.started_event_id.is_none())?;
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: task.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -9150,6 +10141,7 @@ fn step_input(
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: at,
@@ -9167,6 +10159,7 @@ fn step_input(
                     body: UpdateProtocolBody::Rejected {
                         update_id,
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
                 _ => Vec::new(),
@@ -9181,6 +10174,7 @@ fn step_input(
             Command::WorkflowTaskCompleted(request)
         }
         RunStep::FailTask => Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             history_size_bytes: 0,
             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq: pending?.logical_seq,
@@ -9239,18 +10233,21 @@ fn step_input(
             now: at,
         }),
         RunStep::ActivityStarted => {
-            return Some(StepInput::ActivityStart(
+            return Some(StepInput::ActivityStart(Box::new(
                 tokeira_kernel::ActivityStartRequest {
                     request_id: None,
                     activity_id: activity(false)?.activity_id,
                     identity: WorkerIdentity("activity-worker".into()),
                     principal: None,
+                    deployment: None,
+                    worker_version: None,
                     mode: tokeira_kernel::ActivityStartMode::Poll,
                     now: at,
                 },
-            ));
+            )));
         }
         RunStep::ActivityCompleted => Command::ActivityResolved(ActivityResolvedRequest {
+            worker_version: None,
             activity_id: activity(true)?.activity_id,
             resolution: ActivityResolution::Completed {
                 result: payloads("activity-result"),
@@ -9369,7 +10366,7 @@ fn drive(
                 BasicKernel.apply(LoadedRun::Existing(state.clone()), *command)
             }
             StepInput::ActivityStart(request) => {
-                BasicKernel.apply_activity_started(LoadedRun::Existing(state.clone()), request)
+                BasicKernel.apply_activity_started(LoadedRun::Existing(state.clone()), *request)
             }
         };
         match result {
@@ -9425,6 +10422,7 @@ fn wakes_the_workflow(kind: &HistoryEventKind) -> bool {
             | HistoryEventKind::NexusOperationStarted { .. }
             | HistoryEventKind::NexusOperationCompleted { .. }
             | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
             | HistoryEventKind::NexusOperationCanceled { .. }
             | HistoryEventKind::NexusOperationTimedOut { .. }
             | HistoryEventKind::NexusOperationCancelRequestCompleted { .. }
@@ -9446,6 +10444,7 @@ fn is_completion(kind: &HistoryEventKind) -> bool {
             | HistoryEventKind::ChildWorkflowExecutionTimedOut { .. }
             | HistoryEventKind::NexusOperationCompleted { .. }
             | HistoryEventKind::NexusOperationFailed { .. }
+            | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
             | HistoryEventKind::NexusOperationCanceled { .. }
             | HistoryEventKind::NexusOperationTimedOut { .. }
     )
@@ -9569,7 +10568,7 @@ proptest! {
         let mut started_by_origin = std::collections::HashMap::new();
         for event in &completed.history_events {
             match &event.kind {
-                HistoryEventKind::ActivityTaskStarted { scheduled_event_id, .. } => {
+                HistoryEventKind::ActivityTaskStarted { scheduled_event_id, .. } | HistoryEventKind::ActivityTaskStartedWithVersion { scheduled_event_id, .. } => {
                     started_by_origin.insert(*scheduled_event_id, event.event_id);
                 }
                 HistoryEventKind::ChildWorkflowExecutionStarted { initiated_event_id, .. } => {
@@ -9767,4 +10766,145 @@ proptest! {
         prop_assert_eq!(renumbered.scheduled_event_id, first_new);
         prop_assert_eq!(renumbered.started_event_id, Some(first_new + 1));
     }
+}
+
+#[test]
+fn earlier_override_bytes_still_decode() {
+    let version = WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "b".into(),
+    };
+    for (bytes, expected) in [
+        (
+            &[0, 1, b'd', 1, b'b'][..],
+            VersioningOverride::Pinned {
+                version: version.clone(),
+            },
+        ),
+        (&[1][..], VersioningOverride::AutoUpgrade),
+        (
+            &[2, 1, b'd', 1, b'b'][..],
+            VersioningOverride::OneTime {
+                target: version.clone(),
+            },
+        ),
+        (
+            &[3, 1, b'd', 1, b'b', 84][..],
+            VersioningOverride::PinnedUnrecognised {
+                version,
+                behavior: 42,
+            },
+        ),
+    ] {
+        assert_eq!(
+            postcard::from_bytes::<VersioningOverride>(bytes).unwrap(),
+            expected
+        );
+        assert_eq!(postcard::to_allocvec(&expected).unwrap(), bytes);
+    }
+    assert_eq!(
+        postcard::from_bytes::<VersioningOverrideChange>(&[2]).unwrap(),
+        VersioningOverrideChange::SetImpliedPinned
+    );
+}
+
+proptest! {
+    // Feature: v132-worker-deployments, Property 1: one-time override lifecycle
+    // The first exact deployment and build match consumes the move in live state and replay.
+    #[test]
+    fn one_time_override_lifecycle(
+        target in arb_worker_deployment_version_ref(),
+        reports in prop::collection::vec((0..4u8, arb_versioning_behavior()), 1..9),
+    ) {
+        let now = fixed_now();
+        let kernel = kernel();
+        let mut start = advice_start_request(now, None);
+        let movement = VersioningOverride::OneTime { target: target.clone() };
+        start.versioning_override = Some(movement.clone());
+        let started = kernel.apply(LoadedRun::Absent, Command::Start(start)).unwrap();
+        let mut history = started.history_events.to_vec();
+        let mut state = started.next_state;
+        prop_assert_eq!(state.worker_deployment_name.as_ref(), Some(&target.deployment_name));
+        let mut pending = true;
+        for (case, behavior) in reports {
+            let request = advice_start_wft_request(&state, 0, tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0, now);
+            let started = kernel.apply(LoadedRun::Existing(state), Command::WorkflowTaskStarted(request)).unwrap();
+            history.extend(started.history_events.iter().cloned());
+            let mut reported = target.clone();
+            match case {
+                1 => reported.deployment_name.push('x'),
+                2 => reported.build_id.push('x'),
+                _ => {}
+            }
+            let version = (case != 3).then_some(reported);
+            pending &= version.as_ref() != Some(&target);
+            let mut completion = completion_request(&started.next_state, vec![], Default::default(), None, version.clone(), true, now);
+            completion.versioning_behavior = behavior;
+            completion.worker_deployment_name = version.as_ref().map(|v| v.deployment_name.clone());
+            let completed = kernel.apply(LoadedRun::Existing(started.next_state), Command::WorkflowTaskCompleted(completion)).unwrap();
+            prop_assert_eq!(completed.history_events.len(), 2);
+            history.extend(completed.history_events.iter().cloned());
+            state = completed.next_state;
+            prop_assert_eq!(state.versioning_override(), pending.then_some(&movement));
+            prop_assert_eq!(state.effective_behavior(), if pending {VersioningBehavior::Pinned} else {behavior});
+            let expected = if pending {Some(&target)} else if behavior == VersioningBehavior::Unspecified {None} else {version.as_ref()};
+            prop_assert_eq!(state.effective_deployment(), expected);
+            let replay = kernel.replay_history_prefix(ReplayContext {
+                run_key: state.run_key, namespace_id: state.namespace_id,
+                workflow_id: state.workflow_id.clone(), run_id: state.run_id,
+                deployment: None, build_id: None, parent_run_key: None,
+                parent_workflow_id: None, first_run_started_at: None,
+            }, &history).unwrap();
+            prop_assert_eq!(&state.versioning_info, &replay.versioning_info);
+            prop_assert_eq!(&state.worker_deployment_name, &replay.worker_deployment_name);
+        }
+    }
+}
+
+#[test]
+fn reset_reapplies_the_pending_one_time_override() {
+    let now = fixed_now();
+    let state = with_pending_wft(make_open_state(now), 5, Some(19), 1);
+    let movement = VersioningOverride::OneTime {
+        target: WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        },
+    };
+    let options = HistoryEventKind::WorkflowExecutionOptionsUpdated {
+        identity: "operator".into(),
+        versioning_override: FieldChange::Set(movement.clone()),
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: vec![],
+        attached_links: vec![],
+        attached_request_id: None,
+        priority: FieldChange::Unchanged,
+    };
+    let fork = tokeira_kernel::ResetFork {
+        base_run_id: RunId::new(),
+        request: ResetRequest {
+            fork_event_id: state.last_event_id + 1,
+            new_run_id: state.run_id,
+            reapply_exclude_signal: false,
+            reapply_exclude_update: false,
+            reapply_exclude_nexus: false,
+            reapply_exclude_all: false,
+            post_reset_options: vec![],
+            expected_current_run_key: None,
+            reason: "reset".into(),
+            request: request_context("reset", now),
+            now,
+        },
+        reapply: vec![tokeira_kernel::ReappliedEvent {
+            kind: options,
+            happened_at: now,
+        }],
+        workflow_task_failure: Payload::new("fork"),
+        activity_failures: Default::default(),
+        history_size_bytes: 0,
+        advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+    };
+    let reset = BasicKernel.prepare_reset_fork(state, fork).unwrap();
+    assert_eq!(reset.next_state.versioning_override(), Some(&movement));
+    assert_eq!(reset.next_state.effective_deployment(), movement.target());
 }

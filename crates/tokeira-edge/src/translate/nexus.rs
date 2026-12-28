@@ -1,12 +1,11 @@
 // Nexus translation mirrors upstream's deprecated-but-still-on-wire `operation_id`
-// fields, required for v1.31.0 wire compatibility.
+// fields, required for v1.32.0 wire compatibility.
 #![allow(deprecated)]
 
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use time::OffsetDateTime;
 use tokeira_kernel::{NexusResolution, WorkerDeploymentVersionRef};
 use tokeira_proto::{
     conversions::common::{
@@ -17,13 +16,14 @@ use tokeira_proto::{
     },
     workflowservice,
 };
-use tokeira_runtime::{NexusHttpTaskRequestVariant, NexusTaskRequest};
+use tokeira_runtime::{NexusHttpTaskRequestVariant, NexusTaskRequest, NexusWorkerFailureError};
 use tokeira_types::{Payload, Payloads, TaskQueueName};
 
 #[derive(Debug, Error)]
 pub enum NexusTranslateError {
-    #[error("missing required field: {0}")]
-    MissingField(&'static str),
+    /// Matching returns the partition error verbatim to the poller.
+    #[error("{0}")]
+    Partition(String),
     #[error("invalid nexus transport request: {0}")]
     InvalidArgument(String),
 }
@@ -34,19 +34,21 @@ pub struct PollNexusTaskQueueRequest {
     pub worker_identity: String,
     pub task_queue: String,
     /// Whether the request carried a task queue at all. The edge refuses a poll without
-    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// one after its deadline check, where v1.32.0's handler refuses it, so translation
     /// carries the absence rather than refusing the request itself.
     pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
     pub normal_task_queue: Option<String>,
     /// Whether `task_queue` is an SDK-generated sticky queue.
     pub is_sticky: bool,
+    /// Whether `task_queue` is one worker process's own queue for the server's commands.
+    pub is_worker_commands: bool,
     /// Stable SDK worker-process key.
     pub worker_instance_key: String,
     /// True only for explicit `WorkerDeploymentOptions` in VERSIONED mode.
     pub scoped_versioned: bool,
-    /// Whether modern or enabled deprecated versioning metadata was present.
-    pub versioning_metadata_present: bool,
+    /// Retained until the poll target has been authorized.
+    pub versioning: super::PollVersioning,
     /// Exact Worker Deployment Version selected by a VERSIONED poll.
     pub deployment: Option<WorkerDeploymentVersionRef>,
     /// Worker observations piggybacked by the SDK on this long poll.
@@ -63,7 +65,11 @@ pub struct PollNexusTaskQueueRequest {
 pub struct PollNexusTaskQueueResponse {
     pub task_token: Vec<u8>,
     pub request: NexusTaskRequest,
-    /// SDK poller-count hint derived from remaining Nexus queue pressure.
+    /// Caller headers and remaining deadlines set by workflow dispatch.
+    pub header: BTreeMap<String, String>,
+    /// A long wait can signal fewer pollers. Since Nexus tasks match
+    /// synchronously, the ratio of arrivals to dispatches can signal more
+    /// (service/matching/physical_task_queue_manager.go:617-624,892-932 @ v1.32.0).
     pub poller_scaling_decision: Option<i32>,
 }
 
@@ -85,7 +91,7 @@ pub struct RespondNexusTaskFailedRequest {
     pub error: Option<nexus_v1::HandlerError>,
     /// v1.62 structured handler failure (`RespondNexusTaskFailedRequest.failure`,
     /// field 5). A `temporal.api.failure.v1.Failure` that MUST contain a
-    /// `NexusHandlerFailureInfo` (`workflow_handler.go:6096 @ v1.31.0`). This is
+    /// `NexusHandlerFailureInfo` (`workflow_handler.go:6476-6478 @ v1.32.0`). This is
     /// what modern SDKs send; preferred over `error` when present.
     pub failure: Option<failure_proto::Failure>,
 }
@@ -101,25 +107,22 @@ struct NexusFailureEnvelope {
 pub fn poll_request_to_edge(
     req: workflowservice::PollNexusTaskQueueRequest,
 ) -> Result<PollNexusTaskQueueRequest, NexusTranslateError> {
-    if req.namespace.trim().is_empty() {
-        return Err(NexusTranslateError::MissingField("namespace"));
-    }
     let task_queue_present = req.task_queue.is_some();
     let task_queue = req.task_queue.unwrap_or_default();
-    // Retain partial modern options until after authentication. Ordinary
-    // callers still receive v1.31.0's InvalidArgument, while a scoped caller
-    // must receive the generic authorization denial before any poll effect.
+    crate::grpc::translate::validate_queue_partition(
+        &task_queue,
+        enums::TaskQueueType::Nexus as i32,
+        false,
+    )
+    .map_err(NexusTranslateError::Partition)?;
+    // Keep the raw capabilities and VERSIONED pair for the sticky queue,
+    // legacy build and deployment checks (service/frontend/workflow_handler.go:6329,6600-6635
+    // @ v1.32.0). Authorization must precede any InvalidArgument from those checks.
     let versioned_options = req.deployment_options.as_ref().filter(|options| {
         enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()
             == Some(enums::WorkerVersioningMode::Versioned)
     });
     let scoped_versioned = versioned_options.is_some();
-    #[allow(deprecated)]
-    let versioning_metadata_present = req.deployment_options.is_some()
-        || req
-            .worker_version_capabilities
-            .as_ref()
-            .is_some_and(|capabilities| capabilities.use_versioning);
     #[allow(deprecated)]
     let deployment = versioned_options
         .map(|options| WorkerDeploymentVersionRef {
@@ -146,24 +149,32 @@ pub fn poll_request_to_edge(
             .then_some(task_queue.normal_name)
             .filter(|name| !name.is_empty()),
         is_sticky,
+        is_worker_commands: task_queue.kind == enums::TaskQueueKind::WorkerCommands as i32,
         worker_instance_key: req.worker_instance_key,
         scoped_versioned,
-        versioning_metadata_present,
+        versioning: super::PollVersioning {
+            deployment_options: req.deployment_options,
+            worker_version_capabilities: req.worker_version_capabilities,
+        },
         deployment,
         worker_heartbeats: req.worker_heartbeat,
         caller_deadline: None,
     })
 }
 
-/// `now` is when the poll answers: an HTTP task's `request-timeout` header
-/// carries what is left of its dispatch deadline from then.
+/// The broker has written what is left of the time to answer into the task's headers.
+// Both poller group fields stay at their wire defaults, including the deprecated list
+// (service/matching/matching_engine.go:2794-2799 @ v1.32.0).
+#[allow(deprecated)]
 pub fn poll_response_to_proto(
     resp: PollNexusTaskQueueResponse,
-    now: OffsetDateTime,
 ) -> Result<workflowservice::PollNexusTaskQueueResponse, NexusTranslateError> {
+    let mut request = nexus_task_to_proto_request(&resp.request)?;
+    request.header.extend(resp.header);
     Ok(workflowservice::PollNexusTaskQueueResponse {
+        poller_groups_info: None,
         task_token: resp.task_token,
-        request: Some(nexus_task_to_proto_request(&resp.request, now)?),
+        request: Some(request),
         poller_group_id: String::new(),
         poller_group_infos: Vec::new(),
         poller_scaling_decision: resp.poller_scaling_decision.map(|delta| {
@@ -186,9 +197,9 @@ pub fn completed_request_to_edge(
 }
 
 // v1.62-sync: prefers the structured `failure` field (5) that modern SDKs send;
-// falls back to the deprecated `error` field (4) for v0.4-era handlers. v1.31.0's
+// falls back to the deprecated `error` field (4) for v0.4-era handlers. v1.32.0's
 // frontend requires one of them and that `failure`, if set, carries a
-// `NexusHandlerFailureInfo` (`workflow_handler.go:6096 @ v1.31.0`); that check is
+// `NexusHandlerFailureInfo` (`workflow_handler.go:6476-6478 @ v1.32.0`); that check is
 // enforced in `respond_nexus_task_failed`, not here, so the DTO stays neutral.
 #[allow(deprecated)]
 pub fn failed_request_to_edge(
@@ -209,10 +220,10 @@ pub fn failed_request_to_edge(
 #[allow(deprecated)]
 pub fn nexus_task_to_proto_request(
     task_request: &NexusTaskRequest,
-    now: OffsetDateTime,
 ) -> Result<nexus_v1::Request, NexusTranslateError> {
     match task_request {
         NexusTaskRequest::StartOperation {
+            endpoint,
             service,
             operation,
             request_id,
@@ -226,7 +237,10 @@ pub fn nexus_task_to_proto_request(
             capabilities: Some(nexus_v1::request::Capabilities {
                 temporal_failure_responses: true,
             }),
-            endpoint: String::new(),
+            // As for a call over HTTP: v1.32.0 sends both through its frontend, which
+            // fills it in (service/frontend/nexus_handler.go:122-123 and
+            // service/frontend/nexus_operation_http_handler.go:258 @ v1.32.0).
+            endpoint: endpoint.clone(),
             variant: Some(nexus_v1::request::Variant::StartOperation(
                 nexus_v1::StartOperationRequest {
                     service: service.clone(),
@@ -253,39 +267,33 @@ pub fn nexus_task_to_proto_request(
             )),
         }),
         NexusTaskRequest::CancelOperation {
+            endpoint,
             service,
             operation,
-            operation_id,
             operation_token,
+            ..
         } => Ok(nexus_v1::Request {
             header: BTreeMap::new(),
             scheduled_time: None,
             capabilities: Some(nexus_v1::request::Capabilities {
                 temporal_failure_responses: true,
             }),
-            endpoint: String::new(),
+            endpoint: endpoint.clone(),
             variant: Some(nexus_v1::request::Variant::CancelOperation(
                 nexus_v1::CancelOperationRequest {
                     service: service.clone(),
                     operation: operation.clone(),
-                    // Deprecated wire field keeps tokeira's operation id; the modern
-                    // operation_token carries the handler-issued async token so a
-                    // WorkflowRunOperation handler can unmarshal it.
-                    operation_id: operation_id.clone(),
+                    // The handler's token, under its former name too for a handler that
+                    // reads only that one (service/frontend/nexus_handler.go:646-652 @
+                    // v1.32.0).
+                    operation_id: operation_token.clone(),
                     operation_token: operation_token.clone(),
                 },
             )),
         }),
+        // Another node has made it with this function.
+        NexusTaskRequest::Relayed { request, .. } => Ok(request.as_ref().clone()),
         NexusTaskRequest::Http(request) => {
-            let mut header = request.header.clone();
-            let remaining = (request.dispatch_deadline - now)
-                .max(time::Duration::ZERO)
-                .whole_milliseconds();
-            let timeout = format!("{remaining}ms");
-            header.insert("request-timeout".to_owned(), timeout.clone());
-            // v1.31.0 duplicates this spelling for the Java SDK while retaining
-            // the canonical lower-case Nexus header.
-            header.insert("Request-Timeout".to_owned(), timeout);
             let variant = match &request.variant {
                 NexusHttpTaskRequestVariant::StartOperation {
                     service,
@@ -325,7 +333,7 @@ pub fn nexus_task_to_proto_request(
                 }
             };
             Ok(nexus_v1::Request {
-                header,
+                header: request.header.clone(),
                 scheduled_time: Some(to_proto_timestamp(request.scheduled_time)),
                 capabilities: Some(nexus_v1::request::Capabilities {
                     temporal_failure_responses: request.temporal_failure_responses,
@@ -340,8 +348,8 @@ pub fn nexus_task_to_proto_request(
 /// Translate a worker's `RespondNexusTaskCompleted` response into a caller-op resolution.
 ///
 /// Returns `None` for a `CancelOperation` response: a cancel-ack does NOT resolve the
-/// operation. v1.31.0 decouples the two — `EventCancelationSucceeded`
-/// (`components/nexusoperations/statemachine.go:671 @ v1.31.0`) only advances the cancelation
+/// operation. v1.32.0 decouples the two — `EventCancelationSucceeded`
+/// (`components/nexusoperations/statemachine.go:671 @ v1.32.0`) only advances the cancelation
 /// sub-machine; the operation resolves solely via its completion when the backing workflow
 /// closes (`GetNexusCompletion`), and a completion that already resolved the op wins over a
 /// later cancel (`statemachine.go:424`). Resolving on cancel-ack would race the completion
@@ -349,13 +357,13 @@ pub fn nexus_task_to_proto_request(
 pub fn proto_response_to_resolution(
     response: nexus_v1::Response,
     op: &NexusOperationContext,
-) -> Result<Option<NexusResolution>, NexusTranslateError> {
+) -> Result<Option<NexusResolution>, NexusWorkerFailureError> {
     match response.variant {
         Some(nexus_v1::response::Variant::StartOperation(start)) => {
             proto_start_response_to_resolution(start, op).map(Some)
         }
         Some(nexus_v1::response::Variant::CancelOperation(_)) => Ok(None),
-        None => Err(NexusTranslateError::MissingField("response.variant")),
+        None => Err(NexusWorkerFailureError::EmptyOutcome),
     }
 }
 
@@ -402,56 +410,53 @@ pub struct NexusOperationContext {
     pub scheduled_event_id: i64,
 }
 
-/// Build a terminal `NexusResolution::Failed` for a worker operation-unsuccessful response,
-/// wrapping the operation failure in `NexusOperationFailureInfo` exactly as
-/// `wrap_handler_failure_as_resolution` does for handler errors, so the caller decodes a
-/// `NexusOperationError`. Mirrors v1.31.0's `createNexusOperationFailure` +
-/// `NexusFailureToTemporalFailure` `nexus.OperationError` case (`common/nexus/failure.go @
-/// v1.31.0`): a failed operation becomes a non-retryable `ApplicationFailureInfo{Type:
-/// "OperationError"}` carrying the failure message; a canceled one becomes a
-/// `CanceledFailureInfo`.
+// Matching exposes the handler's original cause through the wrapper
+// (service/frontend/nexus_handler.go:510-557 and
+// components/nexusoperations/completion.go:55-109 @ v1.32.0).
 fn operation_error_to_resolution(
-    operation_state: &str,
-    failure: Option<&nexus_v1::Failure>,
+    canceled: bool,
+    cause: failure_proto::Failure,
     op: &NexusOperationContext,
 ) -> NexusResolution {
-    let cause_info = if operation_state == "canceled" {
-        failure_proto::failure::FailureInfo::CanceledFailureInfo(
-            failure_proto::CanceledFailureInfo::default(),
-        )
+    let cause = if canceled {
+        tokeira_runtime::normalize_nexus_cancellation(cause)
     } else {
-        failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-            failure_proto::ApplicationFailureInfo {
-                r#type: "OperationError".to_string(),
-                non_retryable: true,
-                ..Default::default()
-            },
-        )
+        cause
     };
-    let cause = failure_proto::Failure {
-        message: failure.map(|f| f.message.clone()).unwrap_or_default(),
-        failure_info: Some(cause_info),
-        ..Default::default()
-    };
-    wrap_handler_failure_as_resolution(
+    let failure = wrap_handler_failure(
         cause,
         op.endpoint.clone(),
         op.service.clone(),
         op.operation.clone(),
         op.scheduled_event_id,
-    )
+        String::new(),
+    );
+    if canceled {
+        NexusResolution::CanceledWithFailure { failure }
+    } else {
+        NexusResolution::Failed { failure }
+    }
+}
+
+// Worker dispatch skips the HTTP hop but the cause still has Nexus SDK
+// semantics (service/frontend/nexus_handler.go:510-526 @ v1.32.0).
+fn worker_failure(
+    failure: &nexus_v1::Failure,
+) -> Result<failure_proto::Failure, NexusWorkerFailureError> {
+    let body = tokeira_runtime::NexusHttpFailureBody::from_worker(failure)?;
+    Ok(tokeira_runtime::nexus_failure_to_temporal(&body)?)
 }
 
 // v1.62-sync: reads deprecated `start_operation_response::Async::operation_id`
 // for wire-compat with v0.4-era Nexus clients. v1.62 renames to
 // `operation_token`. The handler-authored token is intentionally independent
-// of Tokeira's private scheduled-operation key: v1.31.0 accepts and persists
+// of Tokeira's private scheduled-operation key: v1.32.0 accepts and persists
 // the handler value without comparing the two.
 #[allow(deprecated)]
 pub fn proto_start_response_to_resolution(
     response: nexus_v1::StartOperationResponse,
     op: &NexusOperationContext,
-) -> Result<NexusResolution, NexusTranslateError> {
+) -> Result<NexusResolution, NexusWorkerFailureError> {
     match response.variant {
         Some(nexus_v1::start_operation_response::Variant::SyncSuccess(sync)) => {
             // Worker-handler (gRPC) path: the SDK's `Sync.links` are Nexus links
@@ -483,33 +488,27 @@ pub fn proto_start_response_to_resolution(
             })
         }
         Some(nexus_v1::start_operation_response::Variant::OperationError(error)) => {
-            // Operation-unsuccessful: wrap in NexusOperationFailureInfo so the caller
-            // decodes a NexusOperationError (v1.31.0 handleOperationError /
-            // createNexusOperationFailure), rather than the bare json envelope.
+            let cause = error
+                .failure
+                .as_ref()
+                .map(worker_failure)
+                .transpose()?
+                .unwrap_or_default();
             Ok(operation_error_to_resolution(
-                &error.operation_state,
-                error.failure.as_ref(),
+                error.operation_state == "canceled",
+                cause,
                 op,
             ))
         }
         Some(nexus_v1::start_operation_response::Variant::Failure(failure)) => {
-            // A bare `Failure` start response is an operation-unsuccessful outcome carrying
-            // the handler's already-built temporal failure as the cause (e.g. an SDK that
-            // sends `nexus.NewOperationFailedError` as an ApplicationFailure here rather than
-            // via the OperationError variant). Wrap it in NexusOperationFailureInfo so the
-            // caller decodes a NexusOperationError, exactly like the OperationError arm and
-            // the worker handler-error path; storing it raw would surface only the cause.
-            Ok(wrap_handler_failure_as_resolution(
-                failure,
-                op.endpoint.clone(),
-                op.service.clone(),
-                op.operation.clone(),
-                op.scheduled_event_id,
-            ))
+            tokeira_runtime::validate_nexus_failure(&failure)?;
+            let canceled = matches!(
+                failure.failure_info,
+                Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
+            );
+            Ok(operation_error_to_resolution(canceled, failure, op))
         }
-        None => Err(NexusTranslateError::MissingField(
-            "start_operation_response.variant",
-        )),
+        None => Err(NexusWorkerFailureError::EmptyOutcome),
     }
 }
 
@@ -521,26 +520,18 @@ pub fn proto_handler_error_to_resolution(
     })
 }
 
-/// Convert the deprecated Nexus `HandlerError` response into the modern public
-/// Temporal failure shape used by cancellation attempt state. v1.31.0 accepts
-/// both the deprecated error and structured failure fields; retaining the
-/// `NexusHandlerFailureInfo` makes retry classification identical for either wire
-/// form (`workflow_handler.go:6081-6104 @ v1.31.0`).
-pub fn legacy_handler_error_to_failure(error: nexus_v1::HandlerError) -> failure_proto::Failure {
-    let cause = error.failure.map(|failure| {
-        Box::new(failure_proto::Failure {
-            message: failure.message,
-            stack_trace: failure.stack_trace,
-            failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
-                failure_proto::ApplicationFailureInfo {
-                    r#type: "NexusFailure".to_string(),
-                    ..Default::default()
-                },
-            )),
-            ..Default::default()
-        })
-    });
-    failure_proto::Failure {
+/// Restore a deprecated worker reply with the same nested failure as
+/// HTTP dispatch (service/frontend/nexus_handler.go:476-481,695-700 @ v1.32.0).
+pub fn legacy_handler_error_to_failure(
+    error: nexus_v1::HandlerError,
+) -> Result<failure_proto::Failure, NexusWorkerFailureError> {
+    let cause = error
+        .failure
+        .as_ref()
+        .map(worker_failure)
+        .transpose()?
+        .map(Box::new);
+    let handler = failure_proto::Failure {
         message: cause
             .as_ref()
             .map(|failure| failure.message.clone())
@@ -555,19 +546,21 @@ pub fn legacy_handler_error_to_failure(error: nexus_v1::HandlerError) -> failure
         ),
         cause,
         ..Default::default()
-    }
+    };
+    tokeira_runtime::validate_nexus_failure(&handler)?;
+    Ok(handler)
 }
 
 /// `failure_source` metric-tag values for an outbound Nexus request. `worker` marks a
 /// failure the handler/worker reported; otherwise the tag defaults to `_unknown_`
-/// (`common/nexus/failure.go:25-26`, `common/metrics/tags.go:66,264-268 @ v1.31.0`).
+/// (`common/nexus/failure.go:26-27`, `common/metrics/tags.go:67,261-265 @ v1.32.0`).
 pub const FAILURE_SOURCE_WORKER: &str = "worker";
 pub const FAILURE_SOURCE_UNKNOWN: &str = "_unknown_";
 
 /// The `nexus_outbound_requests` / `nexus_outbound_latency` tag triple for one caller-side
-/// Nexus request, mirroring v1.31.0's `metrics.NexusMethodTag` + `startCallOutcomeTag` +
-/// `metrics.FailureSourceTag` (`components/nexusoperations/executors.go:320-331,899-933 @
-/// v1.31.0`).
+/// Nexus request, mirroring v1.32.0's `metrics.NexusMethodTag` + `startCallOutcomeTag` +
+/// `metrics.FailureSourceTag` (`components/nexusoperations/executors.go:318-329,962-996 @
+/// v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NexusOutboundTags {
     /// `StartOperation` or `CancelOperation`.
@@ -584,8 +577,8 @@ pub struct NexusOutboundTags {
 /// the terminal outcome of a dispatched StartOperation/CancelOperation. `None` when the
 /// response variant is absent (the handler rejects that as `BadRequest` before resolving,
 /// so no outbound outcome is recorded). Mirrors `startCallOutcomeTag`'s non-error arms plus
-/// the `OperationError` → `operation-unsuccessful:<state>` mapping (`executors.go:920-922,
-/// 930-933 @ v1.31.0`).
+/// the `OperationError` → `operation-unsuccessful:<state>` mapping (`executors.go:983-985,
+/// 993-996 @ v1.32.0`).
 pub fn nexus_completed_outbound_tags(response: &nexus_v1::Response) -> Option<NexusOutboundTags> {
     match response.variant.as_ref()? {
         nexus_v1::response::Variant::CancelOperation(_) => Some(NexusOutboundTags {
@@ -615,14 +608,21 @@ pub fn nexus_completed_outbound_tags(response: &nexus_v1::Response) -> Option<Ne
                         failure_source: FAILURE_SOURCE_WORKER,
                     }
                 }
-                // A bare `Failure` start response (no Nexus operation state) is still an
-                // unsuccessful operation; v1.31.0's `nexus.OperationError` carries a state,
-                // so default to `failed` when none is present.
-                nexus_v1::start_operation_response::Variant::Failure(_) => NexusOutboundTags {
-                    method: "StartOperation",
-                    outcome: "operation-unsuccessful:failed".to_string(),
-                    failure_source: FAILURE_SOURCE_WORKER,
-                },
+                nexus_v1::start_operation_response::Variant::Failure(failure) => {
+                    NexusOutboundTags {
+                        method: "StartOperation",
+                        outcome: if matches!(
+                            failure.failure_info,
+                            Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
+                        ) {
+                            "operation-unsuccessful:canceled"
+                        } else {
+                            "operation-unsuccessful:failed"
+                        }
+                        .to_string(),
+                        failure_source: FAILURE_SOURCE_WORKER,
+                    }
+                }
             };
             Some(tags)
         }
@@ -630,7 +630,7 @@ pub fn nexus_completed_outbound_tags(response: &nexus_v1::Response) -> Option<Ne
 }
 
 /// Derive the outbound-metric tags for a worker's `RespondNexusTaskFailed` — always a
-/// handler error (`handler-error:<TYPE>`, `executors.go:925-927 @ v1.31.0`), with the
+/// handler error (`handler-error:<TYPE>`, `executors.go:988-990 @ v1.32.0`), with the
 /// failure attributed to the `worker`. The type comes from the modern `failure`'s
 /// `NexusHandlerFailureInfo` or the deprecated `error.error_type`.
 ///
@@ -658,7 +658,7 @@ fn outbound_operation_state(state: &str) -> &str {
 
 /// The handler-error type string for an outbound `handler-error:<TYPE>` outcome, read from
 /// the modern `failure`'s `NexusHandlerFailureInfo.type` first, then the deprecated
-/// `HandlerError.error_type`, defaulting to `INTERNAL` (v1.31.0 treats an unclassified
+/// `HandlerError.error_type`, defaulting to `INTERNAL` (v1.32.0 treats an unclassified
 /// handler failure as internal).
 fn handler_error_type(
     failure: Option<&failure_proto::Failure>,
@@ -680,8 +680,8 @@ fn handler_error_type(
 
 /// True when a `temporal.api.failure.v1.Failure` carries a `NexusHandlerFailureInfo`.
 ///
-/// v1.31.0's frontend rejects a `RespondNexusTaskFailedRequest.failure` that does
-/// not contain one (`workflow_handler.go:6096 @ v1.31.0`).
+/// v1.32.0's frontend rejects a `RespondNexusTaskFailedRequest.failure` that does
+/// not contain one (`workflow_handler.go:6476-6478 @ v1.32.0`).
 pub fn failure_has_nexus_handler_info(failure: &failure_proto::Failure) -> bool {
     matches!(
         failure.failure_info,
@@ -689,13 +689,13 @@ pub fn failure_has_nexus_handler_info(failure: &failure_proto::Failure) -> bool 
     )
 }
 
-/// Whether a worker-reported handler failure is retryable, mirroring v1.31.0
+/// Whether a worker-reported handler failure is retryable, mirroring v1.32.0
 /// `HandlerError.Retryable()` (`github.com/nexus-rpc/sdk-go@v0.6.0/nexus/errors.go:255-279`,
-/// pinned at `v1.31.0:go.mod:40`): an explicit `retry_behavior` overrides, else the per-type
+/// pinned at `v1.32.0:go.mod:42`): an explicit `retry_behavior` overrides, else the per-type
 /// default — `BAD_REQUEST / UNAUTHENTICATED / UNAUTHORIZED / NOT_FOUND / NOT_IMPLEMENTED /
 /// CONFLICT` are terminal, everything else retryable. This drives `BACKING_OFF` vs terminal on
-/// `StartOperation` (`components/nexusoperations/executors.go:499-532 @ v1.31.0`). A failure
-/// without a `NexusHandlerFailureInfo` is treated as retryable (v1.31.0's non-`HandlerError`
+/// `StartOperation` (`components/nexusoperations/executors.go:543-576 @ v1.32.0`). A failure
+/// without a `NexusHandlerFailureInfo` is treated as retryable (v1.32.0's non-`HandlerError`
 /// default).
 pub fn nexus_handler_failure_retryable(failure: &failure_proto::Failure) -> bool {
     use tokeira_proto::public::temporal::api::enums::v1::NexusHandlerErrorRetryBehavior;
@@ -740,9 +740,9 @@ pub fn legacy_nexus_handler_error_retryable(error: &nexus_v1::HandlerError) -> b
 
 /// Build the caller-facing `NexusResolution::Failed` for a worker handler failure,
 /// wrapping the handler's `failure` (the cause) in a `NexusOperationFailureInfo`,
-/// exactly as v1.31.0 records it on the `NexusOperationFailed` event
+/// exactly as v1.32.0 records it on the `NexusOperationFailed` event
 /// (`createNexusOperationFailure`, `components/nexusoperations/executors.go @
-/// v1.31.0`: outer message "nexus operation completed unsuccessfully", a
+/// v1.32.0`: outer message "nexus operation completed unsuccessfully", a
 /// `NexusOperationFailureInfo{endpoint, service, operation, scheduled_event_id}`,
 /// and `cause` = the handler failure). The result is stored as the opaque
 /// `temporal/failure+proto` payload the history serializer round-trips verbatim,
@@ -766,31 +766,6 @@ pub fn wrap_handler_failure_as_resolution(
             String::new(),
         ),
     }
-}
-
-/// Wrap a handler failure for an asynchronous completion callback.
-///
-/// The completion's operation token is part of the outer
-/// `NexusOperationFailureInfo`, including when the completion arrives before the
-/// async-start response (`createNexusOperationFailure` after
-/// `fabricateStartedEventIfMissing`, `components/nexusoperations/completion.go @
-/// v1.31.0`).
-pub(crate) fn wrap_completion_failure(
-    cause: failure_proto::Failure,
-    endpoint: String,
-    service: String,
-    operation: String,
-    scheduled_event_id: i64,
-    operation_token: String,
-) -> Payload {
-    wrap_handler_failure(
-        cause,
-        endpoint,
-        service,
-        operation,
-        scheduled_event_id,
-        operation_token,
-    )
 }
 
 fn wrap_handler_failure(
@@ -843,7 +818,7 @@ pub fn nexus_failure_to_kernel_payload(
         ))
     })?;
     let mut metadata = BTreeMap::new();
-    metadata.insert("encoding".to_string(), "json/plain".to_string());
+    metadata.insert("encoding".to_string(), b"json/plain".to_vec());
     Ok(Payload {
         data,
         metadata,
@@ -966,7 +941,7 @@ mod tests {
         };
         assert!(failure_has_nexus_handler_info(&with));
         // A bare failure (no NexusHandlerFailureInfo) must be rejected, matching
-        // v1.31.0's frontend validation.
+        // v1.32.0's frontend validation.
         let without = failure_proto::Failure {
             message: "boom".to_string(),
             ..Default::default()
@@ -1062,10 +1037,14 @@ mod tests {
     }
 
     #[test]
-    fn http_task_translation_adds_the_remaining_dispatch_timeout_at_poll() {
+    fn http_task_translation_keeps_the_headers_of_the_task() {
         let now = OffsetDateTime::now_utc();
+        let header = BTreeMap::from([
+            ("x-caller".to_owned(), "value".to_owned()),
+            ("request-timeout".to_owned(), "29.5s".to_owned()),
+        ]);
         let request = NexusTaskRequest::Http(tokeira_runtime::NexusHttpTaskRequest {
-            header: BTreeMap::from([("x-caller".to_owned(), "value".to_owned())]),
+            header: header.clone(),
             scheduled_time: now,
             temporal_failure_responses: true,
             endpoint: "endpoint".to_owned(),
@@ -1078,20 +1057,8 @@ mod tests {
             },
         });
 
-        let translated = nexus_task_to_proto_request(&request, time::OffsetDateTime::now_utc())
-            .expect("translation");
-        assert_eq!(translated.header.get("x-caller"), Some(&"value".to_owned()));
-        let canonical = translated
-            .header
-            .get("request-timeout")
-            .expect("canonical timeout");
-        assert_eq!(translated.header.get("Request-Timeout"), Some(canonical));
-        let milliseconds = canonical
-            .strip_suffix("ms")
-            .expect("millisecond unit")
-            .parse::<i64>()
-            .expect("numeric timeout");
-        assert!(milliseconds > 0 && milliseconds <= 30_000);
+        let translated = nexus_task_to_proto_request(&request).expect("translation");
+        assert_eq!(translated.header, header);
     }
 
     #[test]
@@ -1177,12 +1144,66 @@ mod tests {
             "handler-error:NOT_FOUND"
         );
 
-        // Neither present → defaults to INTERNAL (v1.31.0 treats an unclassified handler
+        // Neither present → defaults to INTERNAL (v1.32.0 treats an unclassified handler
         // failure as internal).
         assert_eq!(
             nexus_failed_outbound_tags(None, None).outcome,
             "handler-error:INTERNAL"
         );
+    }
+
+    #[test]
+    fn worker_temporal_failure_keeps_nested_causes_for_failed_and_canceled_starts_and_handler_errors()
+     {
+        let original = nexus_v1::Failure {
+            message: "declined".into(), stack_trace:"frame".into(),
+            metadata: [("type".into(),"temporal.api.failure.v1.Failure".into())].into(),
+            details: br#"{"applicationFailureInfo":{"type":"MyError"},"encodedAttributes":{"data":"YQ=="}}"#.to_vec(),
+            cause: Some(Box::new(nexus_v1::Failure{message:"reason".into(),..Default::default()})),
+        };
+        let handler = legacy_handler_error_to_failure(nexus_v1::HandlerError {
+            error_type: "UNAVAILABLE".into(),
+            failure: Some(original.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        let cause = handler.cause.unwrap();
+        assert!(
+            matches!(&cause.failure_info, Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(info)) if info.r#type=="MyError")
+        );
+        assert_eq!(cause.encoded_attributes.as_ref().unwrap().data, b"a");
+        for state in ["failed", "canceled"] {
+            let resolution = proto_start_response_to_resolution(
+                nexus_v1::StartOperationResponse {
+                    variant: Some(nexus_v1::start_operation_response::Variant::OperationError(
+                        nexus_v1::UnsuccessfulOperationError {
+                            operation_state: state.into(),
+                            failure: Some(original.clone()),
+                        },
+                    )),
+                },
+                &NexusOperationContext::default(),
+            )
+            .unwrap();
+            let failure = match resolution {
+                NexusResolution::Failed { failure } if state == "failed" => failure,
+                NexusResolution::CanceledWithFailure { failure } if state == "canceled" => failure,
+                _ => panic!(),
+            };
+            let inner = tokeira_proto::conversions::common::payload_to_failure(&failure)
+                .cause
+                .unwrap();
+            assert_eq!(inner.stack_trace, "frame");
+            assert_eq!(inner.cause.as_ref().unwrap().message, "reason");
+            if state == "failed" {
+                assert_eq!(inner, cause)
+            } else {
+                assert!(matches!(
+                    inner.failure_info,
+                    Some(failure_proto::failure::FailureInfo::CanceledFailureInfo(_))
+                ));
+            }
+        }
     }
 
     #[test]
@@ -1256,6 +1277,7 @@ mod tests {
     proptest! {
         #[test]
         fn property_request_translation_preserves_start_fields(
+            endpoint in "[a-z]{1,12}",
             service in "[a-z]{1,12}",
             operation in "[a-z]{1,12}",
             request_id in "[a-z0-9_-]{1,16}",
@@ -1263,6 +1285,7 @@ mod tests {
             seconds in 0i64..10_000,
         ) {
             let request = NexusTaskRequest::StartOperation {
+                endpoint: endpoint.clone(),
                 service: service.clone(),
                 operation: operation.clone(),
                 request_id: request_id.clone(),
@@ -1272,7 +1295,7 @@ mod tests {
                 callback_token: None,
             };
 
-            let proto = nexus_task_to_proto_request(&request, time::OffsetDateTime::now_utc()).expect("translation should succeed");
+            let proto = nexus_task_to_proto_request(&request).expect("translation should succeed");
             let start = match proto.variant.expect("variant") {
                 nexus_v1::request::Variant::StartOperation(start) => start,
                 other => panic!("unexpected variant: {other:?}"),
@@ -1280,6 +1303,7 @@ mod tests {
 
             prop_assert_eq!(proto.header, BTreeMap::new());
             prop_assert!(proto.scheduled_time.is_some());
+            prop_assert_eq!(proto.endpoint, endpoint);
             prop_assert_eq!(start.service, service);
             prop_assert_eq!(start.operation, operation);
             prop_assert_eq!(start.request_id, request_id);
@@ -1291,18 +1315,21 @@ mod tests {
 
         #[test]
         fn property_request_translation_preserves_cancel_fields(
+            endpoint in "[a-z]{1,12}",
             service in "[a-z]{1,12}",
             operation in "[a-z]{1,12}",
             operation_id in "[a-z0-9_-]{1,16}",
+            token in "[A-Z]{1,16}",
         ) {
             let request = NexusTaskRequest::CancelOperation {
+                endpoint: endpoint.clone(),
                 service: service.clone(),
                 operation: operation.clone(),
-                operation_id: operation_id.clone(),
-                operation_token: operation_id.clone(),
+                operation_id,
+                operation_token: token.clone(),
             };
 
-            let proto = nexus_task_to_proto_request(&request, time::OffsetDateTime::now_utc()).expect("translation should succeed");
+            let proto = nexus_task_to_proto_request(&request).expect("translation should succeed");
             let cancel = match proto.variant.expect("variant") {
                 nexus_v1::request::Variant::CancelOperation(cancel) => cancel,
                 other => panic!("unexpected variant: {other:?}"),
@@ -1310,10 +1337,11 @@ mod tests {
 
             prop_assert!(proto.header.is_empty());
             prop_assert!(proto.scheduled_time.is_none());
+            prop_assert_eq!(proto.endpoint, endpoint);
             prop_assert_eq!(cancel.service, service);
             prop_assert_eq!(cancel.operation, operation);
-            prop_assert_eq!(cancel.operation_id, operation_id.clone());
-            prop_assert_eq!(cancel.operation_token, operation_id);
+            prop_assert_eq!(cancel.operation_id, token.clone());
+            prop_assert_eq!(cancel.operation_token, token);
         }
     }
 
@@ -1379,7 +1407,7 @@ mod tests {
                     nexus_v1::CancelOperationResponse {},
                 )),
             };
-            // A cancel-ack does not resolve the operation (v1.31.0 decouples cancel-ack from
+            // A cancel-ack does not resolve the operation (v1.32.0 decouples cancel-ack from
             // resolution; the op resolves via its completion).
             prop_assert_eq!(
                 proto_response_to_resolution(cancel, &NexusOperationContext::default()).expect("cancel"),

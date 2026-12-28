@@ -1,0 +1,5 @@
+kind: fixed
+body: A closed run that a reset made refuses a signal that the reset only copied into it. It used to answer such a signal as a repeat.
+time: 2026-12-23T12:02:00+00:00
+custom:
+    Slice: ea603b53-10ab-494c-a952-2b651d98de4e

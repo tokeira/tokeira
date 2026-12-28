@@ -394,7 +394,8 @@ impl Fixture {
             },
         )
         .await?;
-        store.migration_runner().apply(&pool).await?;
+        store.migration_runner().apply(&pool, shard_count).await?;
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         let jobs = sqlx::query_as::<_, (String, String)>(
             "SELECT job_id, status FROM sys.jobs WHERE job_type = 'INDEX_BUILD'",
         )
@@ -599,6 +600,8 @@ async fn reset_uses_execution_home(fixture: &Fixture) -> Result<()> {
             attempt: 1,
         },
         HistoryEventKind::WorkflowTaskStarted {
+            worker_version: None,
+            build_id_redirect_counter: 0,
             logical_seq: LogicalTaskSeq(2),
             scheduled_event_id: 6,
             attempt: 1,
@@ -609,10 +612,13 @@ async fn reset_uses_execution_home(fixture: &Fixture) -> Result<()> {
             suggest_continue_as_new_reasons: Vec::new(),
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
     ] {
         history.push(HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: history.len() as i64 + 1,
             happened_at: template.started_at,
             kind,
@@ -656,11 +662,10 @@ async fn reset_uses_execution_home(fixture: &Fixture) -> Result<()> {
         )
         .await?;
     // Observe materialization before another commit can mask wrong placement.
-    let hot_shard =
-        sqlx::query_scalar::<_, Uuid>("SELECT shard_id FROM workflow_hot WHERE run_key=$1")
-            .bind(successor_key.0)
-            .fetch_one(&fixture.pool)
-            .await?;
+    let hot_shard: Uuid = sqlx::query_scalar(load::READ_HOT_SHARD)
+        .bind(successor_key.0)
+        .fetch_one(&fixture.pool)
+        .await?;
     let timer_shards = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT shard_id, timer_id FROM timer_bucket WHERE run_key=$1",
     )

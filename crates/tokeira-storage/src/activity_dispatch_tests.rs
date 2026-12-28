@@ -498,6 +498,7 @@ pub(crate) fn scheduled_activity_events(count: usize) -> Vec<tokeira_kernel::His
     (0..count)
         .map(
             |index| tokeira_kernel::HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: 4,
                 activity_id: format!("staged-{index}"),
                 activity_type: "activity".into(),
@@ -529,7 +530,7 @@ pub(crate) fn staged_cases(
     let case = std::sync::atomic::AtomicU32::new(0);
     runner
         .run(&(1usize..35), |count| {
-            runtime.block_on(async {
+            runtime.block_on(crate::pin_case(|| async {
                 let count = if case.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0 {
                     1005
                 } else {
@@ -570,7 +571,7 @@ pub(crate) fn staged_cases(
                     prop_assert_eq!(row.dispatch_at, base.started_at);
                 }
                 Ok(())
-            })
+            }))
         })
         .unwrap();
 }
@@ -956,6 +957,35 @@ pub(crate) fn atomic_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::R
         .unwrap();
 }
 
+pub(crate) async fn retry_expiration_round_trip(repo: &dyn RunRepository) -> WorkflowState {
+    let run = RunKey::new();
+    let mut initial = fresh_transition(run);
+    for (id, event, expiration) in [
+        (
+            "a",
+            3,
+            Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(1_700_000_030)),
+        ),
+        ("b", 4, None),
+    ] {
+        let mut activity = pending_activity(id, event);
+        activity.kept_retry_expiration = Some(expiration);
+        initial.next_state.activities.insert(id.into(), activity);
+    }
+    let CommitResult::Applied { new_state } = repo
+        .commit_transition(run, initial, WriteFence::Unfenced)
+        .await
+        .unwrap()
+    else {
+        panic!("activity commit")
+    };
+    assert_eq!(
+        repo.load_run(run).await.unwrap(),
+        LoadedRun::Existing(new_state.clone())
+    );
+    new_state
+}
+
 #[test]
 fn memory_atomic_activity_rows() {
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1088,7 +1118,7 @@ pub(crate) fn pair_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::Run
     });
     runner
         .run(&(1usize..16, 0u8..4), |(count, kind)| {
-            runtime.block_on(async {
+            runtime.block_on(crate::pin_case(|| async {
                 let mut start = crate::atomic_successors_test_support::start();
                 for index in 0..count {
                     let activity = pending_activity(&format!("prior-{index}"), index as i64 + 3);
@@ -1172,7 +1202,7 @@ pub(crate) fn pair_cases(repo: &dyn RunRepository, runtime: &tokio::runtime::Run
                     prop_assert!(row.incarnation.activity_id.starts_with("next-"));
                 }
                 Ok(())
-            })
+            }))
         })
         .unwrap();
 }
@@ -1303,7 +1333,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
         .run(
             &(1usize..8, any::<bool>(), any::<bool>()),
             |(count, enabled, paused)| {
-                runtime.block_on(async {
+                runtime.block_on(crate::pin_case(|| async {
                     let repo = backend.activity_repo();
                     let key = RunKey::new();
                     let mut initial = fresh_transition(key);
@@ -1322,6 +1352,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
                         LoadedRun::Existing(state.clone()),
                         tokeira_kernel::Command::WorkflowTaskStarted(
                             tokeira_kernel::StartWorkflowTaskRequest {
+                                worker_version: None,
                                 logical_seq: state
                                     .pending_workflow_task
                                     .as_ref()
@@ -1336,6 +1367,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
                                 polled_task_queue: state.task_queue.clone(),
                                 now: OffsetDateTime::UNIX_EPOCH,
                                 target_version_changed_enabled: false,
+                                target_revision_number: 0,
                                 target_deployment_version: None,
                             },
                         ),
@@ -1399,6 +1431,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
                                 priority: None,
                             })
                             .collect(),
+                        command_annotations: Default::default(),
                         command_sizes: Vec::new(),
                         heartbeat: Default::default(),
                         force_new_workflow_task: false,
@@ -1479,7 +1512,7 @@ pub(crate) fn eager_completion_cases(backend: &impl Backend, runtime: &tokio::ru
                         if enabled && !paused { count } else { 0 }
                     );
                     Ok(())
-                })
+                }))
             },
         )
         .unwrap();

@@ -7,6 +7,11 @@
 
 use crate::schema_contract::{MigrationIdentity, migration_set_digest};
 
+/// Only 0.9.x and newer stores can be upgraded while serving. Earlier
+/// migrations can remove objects or require a stopped conversion. An
+/// interrupted creation still needs to resume from any valid prefix.
+pub const MINIMUM_SERVED_VERSION: u32 = 136;
+
 /// Release-pinned schema compatibility limits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaCompatibilityContract {
@@ -31,7 +36,7 @@ pub enum SchemaMigrationPolicy {
     ValidateOnly,
 }
 
-/// One applied row from the `schema_version` ledger.
+/// The same identity is stored in both `schema_version` and `prepared_migration`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AppliedMigration {
     /// Applied numeric version.
@@ -58,6 +63,10 @@ pub struct SchemaCompatibilityRecord {
 pub struct SchemaObservation {
     /// Ordered rows read from `schema_version`, or empty when the table is absent.
     pub applied_migrations: Vec<AppliedMigration>,
+    /// A shard lease exists. Only needed when the ledger is behind.
+    pub served: bool,
+    /// Identities prepared outside the ledger, possibly by a later release.
+    pub prepared_migrations: Vec<AppliedMigration>,
     /// Latest applicable `schema_compatibility` row, if the table/row exists.
     pub compatibility: Option<SchemaCompatibilityRecord>,
 }
@@ -76,6 +85,18 @@ pub enum SchemaDecision {
         from: u32,
         /// Target schema version.
         to: u32,
+    },
+    /// Add missing objects without advancing the version older nodes check.
+    Prepare {
+        /// Verified ledger head.
+        current: u32,
+        /// Last migration needed by this release.
+        target: u32,
+    },
+    /// Every migration above the ledger through this release's target is prepared.
+    Prepared {
+        /// Verified ledger head, still readable by the previous release.
+        current: u32,
     },
     /// Continue without migrating or downgrading.
     Compatible {
@@ -218,33 +239,29 @@ pub fn assess_schema_compatibility(
         if applied.version > contract.maximum_readable_version {
             return reject(SchemaIncompatibilityCategory::FutureSchema);
         }
-        let Some(expected) = recognized.get(index) else {
-            return reject(SchemaIncompatibilityCategory::UnknownMigration {
-                version: applied.version,
-            });
-        };
-        if applied.name != expected.name {
-            return reject(SchemaIncompatibilityCategory::MigrationNameMismatch {
-                version: applied.version,
-                expected: expected.name.clone(),
-                observed: applied.name.clone(),
-            });
-        }
-        if applied.checksum != expected.checksum {
-            return reject(SchemaIncompatibilityCategory::ChecksumMismatch {
-                version: applied.version,
-                expected: expected.checksum.clone(),
-                observed: applied.checksum.clone(),
-            });
+        if let Err(category) = verify_identity(recognized, applied) {
+            return reject(category);
         }
     }
 
+    let below_served_minimum = || {
+        SchemaDecision::Reject(SchemaIncompatibility {
+            observed_version,
+            minimum_supported_version: MINIMUM_SERVED_VERSION,
+            target_version: contract.target_version,
+            maximum_readable_version: contract.maximum_readable_version,
+            category: SchemaIncompatibilityCategory::BelowMinimum,
+        })
+    };
     let Some(current) = observed_version else {
         if let Some(metadata) = &observation.compatibility {
             return reject(SchemaIncompatibilityCategory::MetadataVersionMismatch {
                 current: 0,
                 metadata: metadata.schema_version,
             });
+        }
+        if observation.served {
+            return below_served_minimum();
         }
         return match policy {
             SchemaMigrationPolicy::Automatic => SchemaDecision::Initialize {
@@ -285,13 +302,40 @@ pub fn assess_schema_compatibility(
         }
     }
 
+    if observation.served && current < contract.target_version && current < MINIMUM_SERVED_VERSION {
+        return below_served_minimum();
+    }
     if current < contract.minimum_supported_version {
         return reject(SchemaIncompatibilityCategory::BelowMinimum);
     }
     if current > contract.maximum_readable_version {
         return reject(SchemaIncompatibilityCategory::FutureSchema);
     }
-    if current < contract.target_version {
+    let target = contract.target_version;
+    if current < target && observation.served {
+        // A later binary can be preparing beside us. Its rows above our
+        // target cannot prevent us from restarting. Check the full interval
+        // before acting on a hole, so a later mismatch still refuses writes.
+        let mut prepared = std::collections::BTreeSet::new();
+        for row in &observation.prepared_migrations {
+            if row.version > current && row.version <= target {
+                if let Err(category) = verify_identity(recognized, row) {
+                    return reject(category);
+                }
+                prepared.insert(row.version);
+            }
+        }
+        if (current + 1..=target).all(|version| prepared.contains(&version)) {
+            return SchemaDecision::Prepared { current };
+        }
+        return match policy {
+            SchemaMigrationPolicy::Automatic => SchemaDecision::Prepare { current, target },
+            SchemaMigrationPolicy::ValidateOnly => {
+                SchemaDecision::MigrationRequired { current, target }
+            }
+        };
+    }
+    if current < target {
         return match policy {
             SchemaMigrationPolicy::Automatic => SchemaDecision::Migrate {
                 from: current,
@@ -311,6 +355,31 @@ pub fn assess_schema_compatibility(
                 .as_ref()
                 .is_none_or(|metadata| metadata.schema_version < current),
     }
+}
+
+fn verify_identity(
+    recognized: &[MigrationIdentity],
+    row: &AppliedMigration,
+) -> Result<(), SchemaIncompatibilityCategory> {
+    let version = row.version;
+    let Some(expected) = recognized.get(version as usize - 1) else {
+        return Err(SchemaIncompatibilityCategory::UnknownMigration { version });
+    };
+    if row.name != expected.name {
+        return Err(SchemaIncompatibilityCategory::MigrationNameMismatch {
+            version,
+            expected: expected.name.clone(),
+            observed: row.name.clone(),
+        });
+    }
+    if row.checksum != expected.checksum {
+        return Err(SchemaIncompatibilityCategory::ChecksumMismatch {
+            version,
+            expected: expected.checksum.clone(),
+            observed: row.checksum.clone(),
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -353,6 +422,7 @@ mod tests {
         SchemaObservation {
             applied_migrations,
             compatibility,
+            ..Default::default()
         }
     }
 
@@ -362,16 +432,18 @@ mod tests {
         // Feature: managed-embedded-dsql, Property 7: schema compatibility matches the decision table.
         #[test]
         fn compatibility_matches_decision_table(
-            maximum in 2_u32..40,
+            maximum in prop_oneof![2_u32..40, MINIMUM_SERVED_VERSION+1..MINIMUM_SERVED_VERSION+8],
             minimum_seed in 1_u32..40,
-            target_seed in 1_u32..40,
-            current_seed in 0_u32..45,
+            target_seed in prop_oneof![1_u32..40, Just(0_u32)],
+            current_seed in prop_oneof![0_u32..45, MINIMUM_SERVED_VERSION..MINIMUM_SERVED_VERSION+6],
+            served in any::<bool>(),
+            prepared in any::<bool>(),
             automatic in any::<bool>(),
             metadata in any::<bool>(),
             corrupt_checksum in any::<bool>(),
         ) {
             let minimum = 1 + (minimum_seed - 1) % maximum;
-            let target = minimum + (target_seed - 1) % (maximum - minimum + 1);
+            let target = if target_seed == 0 { maximum } else { minimum + (target_seed - 1) % (maximum - minimum + 1) };
             let current = current_seed % (maximum + 2);
             let migrations = recognized(maximum);
             let contract = SchemaCompatibilityContract {
@@ -383,6 +455,10 @@ mod tests {
                     .expect("fixture full digest"),
             };
             let mut observed = observation(&migrations, current.min(maximum), metadata);
+            observed.served = served;
+            if prepared {
+                observed.prepared_migrations = observation(&migrations, maximum, false).applied_migrations;
+            }
             if current > maximum {
                 observed.applied_migrations.push(AppliedMigration {
                     version: maximum + 1,
@@ -410,6 +486,11 @@ mod tests {
                         ..
                     })
                 ), "checksum drift must reject before policy");
+            } else if served && current < target && current < MINIMUM_SERVED_VERSION {
+                prop_assert!(matches!(decision, SchemaDecision::Reject(SchemaIncompatibility {
+                    category: SchemaIncompatibilityCategory::BelowMinimum,
+                    minimum_supported_version: MINIMUM_SERVED_VERSION, ..
+                })), "old served stores must refuse");
             } else if current == 0 {
                 prop_assert_eq!(
                     decision,
@@ -429,6 +510,10 @@ mod tests {
                         ..
                     })
                 ), "below-minimum schemas must reject");
+            } else if served && current < target && prepared {
+                prop_assert_eq!(decision, SchemaDecision::Prepared {current});
+            } else if served && current < target && automatic {
+                prop_assert_eq!(decision, SchemaDecision::Prepare {current, target});
             } else if current < target {
                 prop_assert_eq!(
                     decision,
@@ -447,6 +532,103 @@ mod tests {
                     }
                 );
             }
+        }
+    }
+
+    #[test]
+    fn preparation_only_concerns_the_served_prefix_and_our_own_suffix() {
+        let current = MINIMUM_SERVED_VERSION;
+        let target = current + 2;
+        let migrations = recognized(target);
+        let contract = SchemaCompatibilityContract {
+            tokeira_release: "test".into(),
+            minimum_supported_version: 1,
+            target_version: target,
+            maximum_readable_version: target,
+            migration_set_digest: migration_set_digest(&migrations, target).unwrap(),
+        };
+        for policy in [
+            SchemaMigrationPolicy::Automatic,
+            SchemaMigrationPolicy::ValidateOnly,
+        ] {
+            let assess = |state: &SchemaObservation| {
+                assess_schema_compatibility(&contract, &migrations, state, policy)
+            };
+            for version in [0, current - 1] {
+                let mut old = observation(&migrations, version, true);
+                old.served = true;
+                assert!(matches!(
+                    assess(&old),
+                    SchemaDecision::Reject(SchemaIncompatibility {
+                        minimum_supported_version: MINIMUM_SERVED_VERSION,
+                        category: SchemaIncompatibilityCategory::BelowMinimum,
+                        ..
+                    })
+                ));
+            }
+            let mut state = observation(&migrations, current, true);
+            state.prepared_migrations = vec![
+                AppliedMigration {
+                    version: current,
+                    name: "old".into(),
+                    checksum: String::new(),
+                },
+                AppliedMigration {
+                    version: target + 1,
+                    name: "future".into(),
+                    checksum: String::new(),
+                },
+            ];
+            let missing = SchemaDecision::MigrationRequired { current, target };
+            assert_eq!(
+                assess(&state),
+                if policy == SchemaMigrationPolicy::Automatic {
+                    SchemaDecision::Migrate {
+                        from: current,
+                        to: target,
+                    }
+                } else {
+                    missing.clone()
+                }
+            );
+            state.served = true;
+            let incomplete = if policy == SchemaMigrationPolicy::Automatic {
+                SchemaDecision::Prepare { current, target }
+            } else {
+                missing
+            };
+            assert_eq!(assess(&state), incomplete);
+            let mut full = observation(&migrations, target, true);
+            let mut last = full.applied_migrations.last().unwrap().clone();
+            state.prepared_migrations.push(last.clone());
+            assert_eq!(assess(&state), incomplete);
+            last.name.push('x');
+            state.prepared_migrations[2] = last;
+            assert!(
+                matches!(assess(&state), SchemaDecision::Reject(SchemaIncompatibility {
+                category: SchemaIncompatibilityCategory::MigrationNameMismatch {version, ..}, ..
+            }) if version == target)
+            );
+            state.prepared_migrations[2] = full.applied_migrations.last().unwrap().clone();
+            state
+                .prepared_migrations
+                .push(full.applied_migrations[current as usize].clone());
+            assert_eq!(assess(&state), SchemaDecision::Prepared { current });
+            state.prepared_migrations[2].checksum.clear();
+            assert!(
+                matches!(assess(&state), SchemaDecision::Reject(SchemaIncompatibility {
+                category: SchemaIncompatibilityCategory::ChecksumMismatch {version, ..}, ..
+            }) if version == target)
+            );
+            full.served = true;
+            full.prepared_migrations = state.prepared_migrations;
+            assert_eq!(
+                assess(&full),
+                SchemaDecision::Compatible {
+                    current: target,
+                    legacy_backfill: false
+                }
+            );
         }
     }
 

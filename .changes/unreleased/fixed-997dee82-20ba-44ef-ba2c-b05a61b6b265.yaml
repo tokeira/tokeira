@@ -1,0 +1,5 @@
+kind: fixed
+body: A buffered schedule start begins as soon as the run before it closes on the same node, and within about a second if it closes on another.
+time: 2026-12-21T15:54:45+00:00
+custom:
+    Slice: 997dee82-20ba-44ef-ba2c-b05a61b6b265

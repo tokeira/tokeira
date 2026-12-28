@@ -58,6 +58,22 @@
   - [x] 6.2 Run `TestNexusAPIValidationTestSuite` twice clean in fresh processes.
     - _Requirements: 1.1-8.9_
 
+- [x] 7. Preserve raw content values and reject undecodable Temporal payloads
+  - DONE. Listener and callback tests cover first values, quoted bytes, RFC 2231 parameters
+    and both bad request messages before dispatch or resolution.
+  - _Requirements: 3.7-3.9_
+
+- [x] 8. Match Go's MIME case conversion for inbound Nexus payloads
+  - DONE. A request test combines a dotted capital I in the media type and quoted charset
+    and checks the protobuf encoding and message type.
+  - _Requirements: 3.9_
+
+- [x] 9. Preserve synchronous result bytes on HTTP/1.1 and HTTP/2
+  - DONE. The worker response property checks arbitrary metadata, data and length.
+    Socket-free listener tests cover high bytes, tabs, newlines, invalid names,
+    rejected controls and supplied lengths on both protocols.
+  - _Requirements: 6.1, 6.12-6.15_
+
 ## Task Dependency Graph
 
 ```json
@@ -68,7 +84,10 @@
     { "id": 2, "tasks": ["2.2", "2.3", "3.1", "3.2", "3.3"] },
     { "id": 3, "tasks": ["4.1", "4.2"] },
     { "id": 4, "tasks": ["5.1", "5.2"] },
-    { "id": 5, "tasks": ["6.1", "6.2"] }
+    { "id": 5, "tasks": ["6.1", "6.2"] },
+    { "id": 6, "tasks": ["7"] },
+    { "id": 7, "tasks": ["8"] },
+    { "id": 8, "tasks": ["9"] }
   ]
 }
 ```

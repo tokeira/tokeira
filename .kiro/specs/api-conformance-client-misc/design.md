@@ -69,8 +69,9 @@ Behavior is grounded in:
   fallback.
 - No new data-converter behavior is implemented. The three data-converter
   methods remain upstream-authored skips.
-- No cross-run reset-point rollover is fabricated. `current_run_only` and
-  prior-run resolution remain under the existing field-support classification.
+- No cross-run reset-point rollover is fabricated. Prior-run resolution remains
+  under the existing field-support classification. `current_run_only` belongs to
+  the [batch specification](../v132-batch-operations-and-workers/requirements.md).
 - No generic Temporal persistence-manager topology is added to the conformance
   fork. One read-only adapter serves the suite's direct mutable-state assertion
   through Tokeira's existing `DescribeMutableState` response.
@@ -382,7 +383,7 @@ write occurs. This central point covers normal and speculative live offers,
 backlog drain, and recovery.
 
 ### Query fallback (`tokeira-runtime/src/runtime/query.rs`,
-`tokeira-edge/src/workflow_service.rs`)
+`tokeira-runtime/src/runtime/query/delivery.rs`)
 
 A direct or released buffered query derives:
 
@@ -390,10 +391,14 @@ A direct or released buffered query derives:
 sticky_deadline = now + affinity.schedule_to_start_timeout;
 ```
 
-The query task retains sticky preference until that per-query deadline, then
-falls back through the existing query broker path. It never compares `now`
-with the time of the last WFT completion because that time is no longer stored
-as affinity expiry.
+`now` is when the query is sent, which for a buffered query is its release.
+The run's owner makes one sticky offer, which only the cached worker can take.
+It ends at that per-query deadline, at the caller's deadline if that comes
+first, or at once if the worker hasn't polled recently. Only then does the
+owner make a separate offer on the normal queue, for the time that is left.
+The two queues can live on different nodes, so no query waits in both
+([direct workflow queries](../queue-home-delivery/design.md#direct-workflow-queries)).
+The age of the affinity plays no part, because an affinity has no expiry.
 
 ### Auto-reset points (`tokeira-kernel/src/state.rs`,
 `tokeira-kernel/src/kernel.rs`)
@@ -461,9 +466,8 @@ remain wire-default.
 `first_workflow_task_completed_id` only when the point is resettable, unexpired,
 and part of the selected current run's retained point list. It does not inspect
 `WorkflowState.build_id` and does not translate build-ID targeting into
-`FirstWorkflowTask`. Cross-run rollover and `current_run_only` remain outside
-this tier because Tokeira does not yet retain prior-run points in the current
-run's summary.
+`FirstWorkflowTask`. Cross-run rollover remains outside this tier because Tokeira
+does not yet retain prior-run points in the current run's summary.
 
 The returned event ID enters the unchanged reset transition, preserving its
 fork boundary and reapply behavior.

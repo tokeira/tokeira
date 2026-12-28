@@ -4,11 +4,11 @@
 
 This design adds Nexus operation support to `tokeira-kernel`. Nexus is Temporal's mechanism for cross-namespace workflow invocation through typed service contracts. The feature introduces:
 
-1. **ScheduleNexusOperation** — workflow command (within `WorkflowTaskCompleted`) that initiates a Nexus operation. Follows the same pattern as `StartChildWorkflow`: emit event, create pending entry, push dispatch op, reject duplicates.
-2. **CancelNexusOperation** — workflow command that requests cancellation of a pending Nexus operation. Emits event, pushes dispatch op. The operation remains pending until resolved.
-3. **NexusOperationResolved** — top-level command from the runtime when the Nexus operation reaches a result. Five resolution variants: Started (non-terminal), Completed, Failed, Canceled, TimedOut.
+1. **ScheduleNexusOperation** creates an event, pending entry and dispatch only after the checks in [`.kiro/specs/v132-nexus/`](../v132-nexus/design.md). `DuplicateNexusOperationId` protects the internal map if a caller supplies an ID that is in use.
+2. **CancelNexusOperation** records a valid request. Cancellation dispatch requires a started operation.
+3. **NexusOperationResolved** checks runtime deliveries against the pending operation before applying a start, attempt failure, callback or terminal result.
 
-The key structural difference from other entity resolution patterns: **Started does NOT remove from pending and does NOT schedule a WFT.** Only terminal resolutions (Completed, Failed, Canceled, TimedOut) remove the operation and schedule a WFT. (Non-terminal runtime callbacks exist elsewhere — WFT failure/timeout also leave the entity live — but Started is the first non-terminal *entity resolution* where the pending entry is retained.) There is no parent close policy for Nexus operations — `close()` simply clears the map.
+A start and a retryable attempt failure keep the operation pending. A terminal outcome retires it and requests a workflow task if needed. Workflow close clears remaining operations without issuing any new cancellation.
 
 ## Architecture
 
@@ -42,8 +42,13 @@ sequenceDiagram
 
     Note over Worker,Kernel: CancelNexusOperation (workflow command within WFT completion)
     Worker->>Kernel: WorkflowTaskCompleted { commands: [CancelNexusOperation { ... }] }
-    Note over Kernel: emit NexusOperationCancelRequested event<br/>push DispatchOp::CancelNexusOperation<br/>operation stays pending
-    Kernel-->>Runtime: transition committed
+    alt Pending and cancellation already requested, or missing without a buffered finish
+        Kernel-->>Runtime: InvalidCommandAttributes
+    else Matching buffered finish
+        Kernel-->>Runtime: Record request only
+    else First request for a pending operation
+        Kernel-->>Runtime: Record request and dispatch if started
+    end
 ```
 
 ## Components and Interfaces
@@ -63,25 +68,9 @@ pub struct PendingNexusOperation {
 }
 ```
 
-**`command.rs` — `NexusResolution` and `NexusOperationResolvedRequest`:**
-```rust
-#[derive(Clone, Debug, PartialEq)]
-pub enum NexusResolution {
-    Started,
-    Completed { result: Payloads },
-    Failed { failure: String },
-    Canceled,
-    TimedOut,
-}
+**Resolution inputs**
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct NexusOperationResolvedRequest {
-    pub operation_id: String,
-    pub scheduled_event_id: i64,
-    pub resolution: NexusResolution,
-    pub now: OffsetDateTime,
-}
-```
+`NexusOperationResolvedRequest` identifies the operation, scheduled event and optional expected attempt. Its `NexusResolution` distinguishes a start with a token, a retryable attempt failure, a callback and terminal outcomes. [`.kiro/specs/v132-nexus/`](../v132-nexus/design.md) defines the outcome payloads and the rules for accepting a callback before the start response.
 
 ### Enum Variant Additions
 
@@ -170,6 +159,7 @@ StaleNexusResolution {
 },
 #[error("nexus operation already started: {0}")]
 NexusOperationAlreadyStarted(String),
+StaleNexusAttempt { operation_id: String, expected_attempt: u32 },
 ```
 
 ### `WorkflowState` Changes
@@ -186,127 +176,22 @@ pub pending_nexus_operations: BTreeMap<String, PendingNexusOperation>,
 Command::NexusOperationResolved(req) => self.apply_nexus_operation_resolved(loaded, req),
 ```
 
-**`apply_nexus_operation_resolved`** — follows ExternalSignalResolved/ChildResolved pattern with key difference for Started:
-```rust
-fn apply_nexus_operation_resolved(
-    &self,
-    loaded: LoadedRun,
-    req: NexusOperationResolvedRequest,
-) -> Result<Transition, Reject> {
-    let state = expect_open(loaded)?;
-    let pending = state
-        .pending_nexus_operations
-        .get(&req.operation_id)
-        .cloned()
-        .ok_or_else(|| Reject::UnknownNexusOperation(req.operation_id.clone()))?;
+**Applying a resolution**
 
-    if pending.scheduled_event_id != req.scheduled_event_id {
-        return Err(Reject::StaleNexusResolution {
-            operation_id: req.operation_id,
-            expected_scheduled_event_id: pending.scheduled_event_id,
-        });
-    }
+Check the run, then the pending operation by ID, then the scheduled event. An unknown ID gives `UnknownNexusOperation`. A mismatched event gives `StaleNexusResolution`. An attempt number must match a live start delivery with no backoff and no recorded start. When delivery has stopped, only a completion callback or timeout without an attempt can resolve the operation. These checks give `StaleNexusAttempt` before a repeated `Started` can give `NexusOperationAlreadyStarted`.
 
-    let mut builder = TransitionBuilder::new(state, req.now);
-    let is_terminal = !matches!(req.resolution, NexusResolution::Started);
+An accepted start records the token and releases any waiting cancellation. A terminal resolution removes the pending entry and requests a workflow task if none is pending. External events wait in the buffer while a task runs. [`.kiro/specs/v132-nexus/`](../v132-nexus/design.md) covers retryable failures, early callbacks and stopped delivery.
 
-    match req.resolution {
-        NexusResolution::Started => {
-            if pending.started {
-                return Err(Reject::NexusOperationAlreadyStarted(pending.operation_id));
-            }
-            builder.emit(HistoryEventKind::NexusOperationStarted {
-                operation_id: pending.operation_id.clone(),
-                scheduled_event_id: pending.scheduled_event_id,
-            });
-            if let Some(entry) = builder.state.pending_nexus_operations.get_mut(&pending.operation_id) {
-                entry.started = true;
-            }
-            // Started is non-terminal: do NOT remove from pending, do NOT schedule WFT
-        }
-        NexusResolution::Completed { result } => {
-            builder.emit(HistoryEventKind::NexusOperationCompleted {
-                operation_id: pending.operation_id.clone(),
-                scheduled_event_id: pending.scheduled_event_id,
-                result,
-            });
-        }
-        NexusResolution::Failed { failure } => {
-            builder.emit(HistoryEventKind::NexusOperationFailed {
-                operation_id: pending.operation_id.clone(),
-                scheduled_event_id: pending.scheduled_event_id,
-                failure,
-            });
-        }
-        NexusResolution::Canceled => {
-            builder.emit(HistoryEventKind::NexusOperationCanceled {
-                operation_id: pending.operation_id.clone(),
-                scheduled_event_id: pending.scheduled_event_id,
-            });
-        }
-        NexusResolution::TimedOut => {
-            builder.emit(HistoryEventKind::NexusOperationTimedOut {
-                operation_id: pending.operation_id.clone(),
-                scheduled_event_id: pending.scheduled_event_id,
-            });
-        }
-    }
 
-    if is_terminal {
-        builder.state.pending_nexus_operations.remove(&pending.operation_id);
-        if builder.state.pending_workflow_task.is_none() {
-            builder.schedule_workflow_task();
-        }
-    }
+**Scheduling an operation**
 
-    Ok(builder.finish())
-}
-```
+The kernel handles a validation error at the schedule's position in the command list. An invalid endpoint or attribute fails the task with `BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES`. For ordinary endpoints the input size check precedes header errors. The pending count check precedes recording the schedule (`components/nexusoperations/workflow/commands.go:53-109,152-191 @ v1.32.0`). A disabled operation gives `NexusOperationDisabled` and the RPC returns `Unimplemented` without a commit. On success the event, pending entry and dispatch use the effective timeouts.
 
-**`apply_workflow_command`** — new match arms:
-```rust
-WorkflowCommand::ScheduleNexusOperation {
-    operation_id, endpoint, service, operation, input, schedule_to_close_timeout,
-} => {
-    if builder.state.pending_nexus_operations.contains_key(&operation_id) {
-        return Err(Reject::DuplicateNexusOperationId(operation_id));
-    }
-    let scheduled_event_id = builder.emit(HistoryEventKind::NexusOperationScheduled {
-        operation_id: operation_id.clone(),
-        endpoint: endpoint.clone(),
-        service: service.clone(),
-        operation: operation.clone(),
-        input: input.clone(),
-        schedule_to_close_timeout,
-    });
-    builder.state.pending_nexus_operations.insert(
-        operation_id.clone(),
-        PendingNexusOperation {
-            operation_id: operation_id.clone(),
-            scheduled_event_id,
-            endpoint: endpoint.clone(),
-            service: service.clone(),
-            operation: operation.clone(),
-            started: false,
-        },
-    );
-    builder.dispatch_ops.push(DispatchOp::ScheduleNexusOperation {
-        operation_id, endpoint, service, operation, input, schedule_to_close_timeout,
-    });
-    Ok(false)
-}
-WorkflowCommand::CancelNexusOperation { scheduled_event_id } => {
-    // Validate that the scheduled_event_id references a pending Nexus operation
-    let found = builder.state.pending_nexus_operations.values()
-        .any(|op| op.scheduled_event_id == scheduled_event_id);
-    if !found {
-        return Err(Reject::UnknownNexusOperation(format!("scheduled_event_id={scheduled_event_id}")));
-    }
-    builder.emit(HistoryEventKind::NexusOperationCancelRequested { scheduled_event_id });
-    builder.dispatch_ops.push(DispatchOp::CancelNexusOperation { scheduled_event_id });
-    Ok(false)
-}
-```
+**Cancelling an operation**
+
+Cancellation uses the scheduled event ID. For example, a request for event 7 can cancel only the operation scheduled at event 7. A missing operation fails the task unless its finish is buffered. In that case the kernel records only the request. A repeated cancel of a pending operation fails the task. Both errors carry `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES` with distinct messages (`components/nexusoperations/workflow/commands.go:258-323 @ v1.32.0`). [`.kiro/specs/v132-visibility-query-converter/`](../v132-visibility-query-converter/design.md) specifies the RPC response and text.
+
+The first request for a pending operation keeps it pending. Cancellation waits for `Started` if necessary so the worker can use the operation token (`components/nexusoperations/statemachine.go:379-390,428-448 @ v1.32.0`).
 
 **`apply_start`** — `WorkflowState` initializer gains:
 ```rust
@@ -350,39 +235,39 @@ Lifecycle:
 
 ### Property 2: ScheduleNexusOperation event and state pass-through
 
-*For any* `ScheduleNexusOperation` workflow command with a unique `operation_id`, `endpoint`, `service`, `operation`, `input`, and `schedule_to_close_timeout` applied within a valid `WorkflowTaskCompleted`: (a) the transition shall contain a `NexusOperationScheduled` event with the exact same field values, (b) `next_state.pending_nexus_operations` shall contain an entry keyed by `operation_id` with the correct `scheduled_event_id`, `endpoint`, `service`, and `operation`, (c) the transition shall contain a `DispatchOp::ScheduleNexusOperation` with the same field values, and (d) the run shall remain open.
+*For any* accepted `ScheduleNexusOperation` in a completion that keeps the run open, the scheduled event, pending entry and dispatch SHALL agree on the operation identity and effective timeouts. The pending entry and dispatch SHALL refer to that scheduled event.
 
 **Validates: Requirements 2.1.1, 2.1.2, 2.1.3, 2.1.4, 7.4.1**
 
 ### Property 3: ScheduleNexusOperation duplicate rejection
 
-*For any* open `WorkflowState` with a pending Nexus operation keyed by `operation_id`, scheduling another Nexus operation with the same `operation_id` shall be rejected with `DuplicateNexusOperationId`.
+*For any* direct schedule that reaches the kernel with a pending internal operation ID, the kernel SHALL return `DuplicateNexusOperationId` without creating another operation.
 
 **Validates: Requirements 2.2.1**
 
 ### Property 4: CancelNexusOperation event and dispatch
 
-*For any* `CancelNexusOperation` workflow command with a `scheduled_event_id` applied within a valid `WorkflowTaskCompleted`: (a) the transition shall contain a `NexusOperationCancelRequested` event carrying the `scheduled_event_id`, (b) the transition shall contain a `DispatchOp::CancelNexusOperation` with the same `scheduled_event_id`, (c) the pending Nexus operations map shall be unchanged (the operation remains pending), and (d) the run shall remain open.
+*For any* first cancellation of a pending operation in a completion that leaves the run open, the kernel SHALL record the request and retain the operation. The transition SHALL dispatch cancellation exactly when the operation has started. For a matching buffered finish without a pending entry, it SHALL record the request without dispatch. Missing targets without such a finish and repeated requests on pending operations SHALL fail the task.
 
-**Validates: Requirements 3.1.1, 3.1.2, 3.1.3, 3.1.4**
+**Validates: Requirements 3.1.1, 3.1.2, 3.1.3, 3.1.4, 3.2.1, 3.2.2**
 
 ### Property 5: Started resolution is non-terminal
 
-*For any* `NexusOperationResolved` command with a `Started` variant against a known pending Nexus operation with matching `scheduled_event_id`: (a) the transition shall contain a `NexusOperationStarted` event with the correct `operation_id` and `scheduled_event_id`, (b) `next_state.pending_nexus_operations` shall still contain the operation entry, (c) the transition shall NOT contain a `DispatchOp::EnqueueWorkflowTask`, (d) `next_state.pending_workflow_task` shall be `None` if it was `None` before, and (e) the transition shall contain zero `RequestDedupeOps`.
+*For any* accepted first `Started` resolution, the kernel SHALL record or buffer `NexusOperationStarted`, retain the pending entry and issue no workflow task or request deduplication operation. A waiting cancellation SHALL be dispatched.
 
 **Validates: Requirements 4.1.1, 4.1.2, 4.1.3, 4.1.4, 7.6.1, 7.7.1, 7.7.2**
 
 ### Property 6: Terminal resolution removes from pending and schedules WFT
 
-*For any* `NexusOperationResolved` command with a terminal variant (Completed, Failed, Canceled, TimedOut) against a known pending Nexus operation with matching `scheduled_event_id`: (a) the transition shall contain the appropriate event (`NexusOperationCompleted`, `NexusOperationFailed`, `NexusOperationCanceled`, or `NexusOperationTimedOut`) with correct fields, (b) `next_state.pending_nexus_operations` shall NOT contain the resolved operation, (c) if no WFT was pending before, a WFT shall be scheduled (pending_workflow_task is Some and DispatchOp::EnqueueWorkflowTask is present), (d) if a WFT was already pending, no second WFT shall be scheduled, and (e) the transition shall contain zero `RequestDedupeOps`.
+*For any* accepted terminal resolution, the kernel SHALL append or buffer the terminal event and remove the pending entry. A runnable workflow SHALL have a task to receive the outcome, without a second task if one is already pending. The resolution SHALL add no request deduplication entry.
 
 **Validates: Requirements 4.2.1–4.5.4, 7.4.3, 7.6.1**
 
 ### Property 7: NexusOperationResolved rejection paths
 
-*For any* `NexusOperationResolved` command: (a) if the `operation_id` is not in the pending Nexus operations map, the kernel shall reject with `UnknownNexusOperation`, and (b) if the `operation_id` is in the map but the `scheduled_event_id` does not match, the kernel shall reject with `StaleNexusResolution` carrying the expected `scheduled_event_id`.
+*For any* `NexusOperationResolved` on an open run, the kernel SHALL reject an unknown operation with `UnknownNexusOperation`, a mismatched scheduled event with `StaleNexusResolution` carrying the expected event ID, and a stale delivery with `StaleNexusAttempt`, in that order.
 
-**Validates: Requirements 4.6.1, 4.6.2**
+**Validates: Requirements 4.6.1, 4.6.2, 4.6.3**
 
 ### Property 8: Close clears pending Nexus operations without dispatch ops
 
@@ -400,14 +285,15 @@ Lifecycle:
 
 | Scenario | Reject variant | Notes |
 |---|---|---|
-| ScheduleNexusOperation with duplicate operation_id | `DuplicateNexusOperationId(operation_id)` | Same pattern as `DuplicateActivityId` |
-| CancelNexusOperation with unknown scheduled_event_id | `UnknownNexusOperation(...)` | Validates referenced operation exists |
+| Direct schedule with a pending internal operation ID | `DuplicateNexusOperationId(operation_id)` | Protects the pending map. |
+| Missing operation without a buffered finish, or repeat cancel of a pending operation | `InvalidCommandAttributes` with `BAD_REQUEST_CANCEL_NEXUS_OPERATION_ATTRIBUTES` | Fails the task. A matching buffered finish permits a request without dispatch. |
 | NexusOperationResolved with unknown operation_id | `UnknownNexusOperation(operation_id)` | Same pattern as `UnknownExternalSignal` |
 | NexusOperationResolved with stale scheduled_event_id | `StaleNexusResolution { operation_id, expected_scheduled_event_id }` | Same pattern as `StaleChildConfirmation` |
-| NexusOperationResolved Started for already-started operation | `NexusOperationAlreadyStarted(operation_id)` | Prevents duplicate Started events |
+| Stale resolution delivery | `StaleNexusAttempt` | Checked after the scheduled event ID. |
+| Repeated Started after delivery checks | `NexusOperationAlreadyStarted(operation_id)` | Prevents duplicate Started events. |
 | NexusOperationResolved against `LoadedRun::Absent` | `MissingRun` | Standard `expect_open` |
 | NexusOperationResolved against closed run | `RunClosed(status)` | Standard `expect_open` |
-| ScheduleNexusOperation after close command in same WFT | `CommandsAfterClose { index }` | Existing sequential processing |
+| Schedule follows a close | `CommandsAfterClose { index }` on direct kernel input | On the wire an invalid sequence gives `InvalidArgument` before applying commands. |
 
 ## Testing Strategy
 
@@ -419,7 +305,7 @@ Individual `#[test]` functions covering:
 
 1. `schedule_nexus_operation_happy_path` — WFT completion with a single `ScheduleNexusOperation`. Assert: `NexusOperationScheduled` event with correct fields, pending entry created, `DispatchOp::ScheduleNexusOperation` present, run still open.
 2. `schedule_nexus_operation_duplicate_rejected` — WFT completion with `ScheduleNexusOperation` where operation_id already in pending map. Assert: `Reject::DuplicateNexusOperationId`.
-3. `cancel_nexus_operation_happy_path` — WFT completion with `CancelNexusOperation`. Assert: `NexusOperationCancelRequested` event, `DispatchOp::CancelNexusOperation`, operation still in pending map.
+3. `cancel_nexus_operation_happy_path` checks immediate dispatch after start. `cancel_nexus_operation_before_start_dispatches_after_started_resolution` checks deferred dispatch. `cancel_nexus_operation_unknown` and `cancel_nexus_operation_twice_or_after_a_buffered_finish` cover both failure messages and the buffered finish.
 4. `nexus_operation_resolved_started` — `NexusOperationResolved` with Started variant. Assert: `NexusOperationStarted` event, operation still pending, no WFT scheduled, no dedup ops.
 5. `nexus_operation_resolved_completed` — `NexusOperationResolved` with Completed variant, no WFT pending. Assert: `NexusOperationCompleted` event, operation removed from pending, WFT scheduled.
 6. `nexus_operation_resolved_completed_with_pending_wft` — Same but with WFT already pending. Assert: no second WFT.
@@ -457,7 +343,7 @@ Property tests to implement (one `proptest!` test per property):
 1. Property 1 — extend existing `property_1_start_field_pass_through` to assert `pending_nexus_operations` is empty.
 2. Property 2 — new test: generate random `ScheduleNexusOperation`, apply in WFT completion, assert event fields match, pending entry correct, dispatch op present.
 3. Property 3 — new test: generate state with pending nexus operation, schedule duplicate, assert `DuplicateNexusOperationId`.
-4. Property 4 — new test: generate random `CancelNexusOperation`, apply in WFT completion with pending nexus operation, assert event + dispatch op + operation still pending.
+4. Property 4 — vary the started flag and check the recorded request, pending state and conditional dispatch. Golden tests cover missing, repeated and buffered cases.
 5. Property 5 — new test: generate random pending nexus operation, resolve with Started, assert event + stays pending + no WFT + no dedup.
 6. Property 6 — new test: generate random pending nexus operation and terminal resolution variant, assert event + removed from pending + conditional WFT + no dedup.
 7. Property 7 — new test: generate random NexusOperationResolved against state without matching operation, assert correct rejection.

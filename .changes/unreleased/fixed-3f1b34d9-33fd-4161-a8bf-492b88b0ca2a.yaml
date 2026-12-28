@@ -1,0 +1,5 @@
+kind: fixed
+body: Messages that no command names are processed after a command that closes the run, and namespaces answer v1.32.0's failover version and replication state.
+time: 2026-12-22T02:22:06+00:00
+custom:
+    Slice: 3f1b34d9-33fd-4161-a8bf-492b88b0ca2a

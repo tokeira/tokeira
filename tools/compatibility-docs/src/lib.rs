@@ -14,16 +14,16 @@ use tokeira_compatibility::{
 use tokeira_config::{CONFIG_FIELD_CATALOG, ConfigFieldDocumentation, TokeiraConfig};
 
 /// Relative path of the generated Temporal configuration denominator.
-pub const TEMPORAL_CONFIGURATION_PATH: &str = "docs/conformance/v1.31.0/temporal-configuration.md";
+pub const TEMPORAL_CONFIGURATION_PATH: &str = "docs/conformance/v1.32.0/temporal-configuration.md";
 /// Relative path of the generated Tokeira operator configuration reference.
-pub const TOKEIRA_CONFIGURATION_PATH: &str = "docs/conformance/v1.31.0/tokeira-configuration.md";
+pub const TOKEIRA_CONFIGURATION_PATH: &str = "docs/conformance/v1.32.0/tokeira-configuration.md";
 /// Relative path of the canonical annotated production configuration example.
 pub const CONFIG_EXAMPLE_PATH: &str = "config.example.toml";
 
 /// One complete deterministic render.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RenderedDocumentation {
-    /// Complete Temporal v1.31.0 configuration denominator.
+    /// Complete Temporal v1.32.0 target configuration denominator.
     pub temporal_configuration: String,
     /// Tokeira feature/configuration reference.
     pub tokeira_configuration: String,
@@ -51,18 +51,22 @@ pub(crate) fn render_temporal_configuration(ledger: &VerifiedConfigurationLedger
 
     let mut output = String::new();
     output.push_str(
-        "# Temporal v1.31.0 configuration surface\n\n\
-> This is the complete source-aware configuration denominator for Tokeira's \
-Temporal server v1.31.0 compatibility target. It records what Temporal exposes \
-and Tokeira's treatment of each item; it is not a list of raw keys accepted by \
-`tokeirad`.\n\n\
+        "# Temporal v1.32.0 configuration surface\n\n\
+> This is the denominator for **v1.32.0**, the release that Tokeira claims to match \
+(`TEMPORAL_SERVER_COMPAT`). This is not a list of raw keys accepted by `tokeirad`. A note \
+that names an owning spec or delta says where the behavior is specified, not that work is \
+open.\n\n\
 ## Method and authority\n\n\
 The checked audit reads production, non-test Go files from the local Temporal \
-source at tag `v1.31.0`, parses `New*Setting` declarations with the Go AST, and \
+source at tag `v1.32.0`, parses `New*Setting` declarations with the Go AST, and \
 records constructor, scope, value kind, default expression, and source anchor. \
 The immutable extraction snapshot is joined one-to-one with an owner-authored \
 classification ledger. Duplicate, missing, extra, non-literal, or unresolved \
-entries fail verification before this document can be generated.\n\n",
+entries fail verification before this document can be generated. Removed keys \
+are audited separately and excluded from the denominator. Their retained \
+conformance overrides remain checked against the actual registry until the \
+owning delta migrates the consult site. Unchanged treatments describe the \
+current v1.32.0 profile.\n\n",
     );
     writeln!(
         output,
@@ -77,8 +81,8 @@ entries fail verification before this document can be generated.\n\n",
     )
     .expect("String writes are infallible");
     output.push_str(
-        "- Source evidence: `crates/tokeira-compatibility/data/temporal-v1.31.0-settings.json`.\n\
-- Product decisions: `crates/tokeira-compatibility/data/temporal-v1.31.0-classification.json`.\n\n\
+        "- Source evidence: `crates/tokeira-compatibility/data/temporal-v1.32.0-settings.json`.\n\
+- Product decisions: `crates/tokeira-compatibility/data/temporal-v1.32.0-classification.json`.\n\n\
 ## Disposition summary\n\n\
 Counts below include dynamic settings and the separately audited static groups.\n\n\
 | Tokeira treatment | Count |\n\
@@ -87,6 +91,61 @@ Counts below include dynamic settings and the separately audited static groups.\
     for (disposition, count) in &ledger.disposition_counts {
         writeln!(output, "| {} | {count} |", disposition.label())
             .expect("String writes are infallible");
+    }
+
+    output.push_str(
+        "\n## Changes from v1.31.0\n\n\
+Added keys include renames and consolidations. Defaults are source expressions; \
+notes resolve symbolic values and distinguish representation changes from \
+behavior changes. Every changed default names its owning delta spec.\n\n\
+| Target key | Added in | Previous keys | Previous default | Target default | Owner | Notes |\n\
+|---|---|---|---|---|---|---|\n",
+    );
+    for (_, entry) in &dynamic {
+        if entry.added_in.is_none() && entry.default_changed_from.is_none() {
+            continue;
+        }
+        writeln!(
+            output,
+            "| `{}` | {} | {} | {} | `{}` | `{}` | {} |",
+            markdown(&entry.temporal_key),
+            entry.added_in.as_deref().unwrap_or("—"),
+            code_list(&entry.renamed_from),
+            entry
+                .default_changed_from
+                .as_deref()
+                .map_or_else(|| "—".to_owned(), |value| format!("`{}`", markdown(value)),),
+            markdown(&entry.temporal_default),
+            markdown(&entry.owner),
+            markdown(
+                entry
+                    .change_notes
+                    .as_deref()
+                    .unwrap_or(&entry.tokeira_treatment)
+            ),
+        )
+        .expect("String writes are infallible");
+    }
+    output.push_str(
+        "\n## Removed keys\n\n\
+These historical records are excluded from target counts. A wired override \
+here describes an existing Tokeira consult site, not a v1.32.0 setting.\n\n\
+| Previous key | Removed in | Previous default | Retained conformance override | Owner | Migration | Evidence |\n\
+|---|---|---|---|---|---|---|\n",
+    );
+    for entry in &ledger.removed_settings {
+        writeln!(
+            output,
+            "| `{}` | {} | `{}` | {} | `{}` | {} | {} |",
+            markdown(&entry.temporal_key),
+            entry.removed_in.as_deref().unwrap_or("—"),
+            markdown(&entry.temporal_default),
+            entry.conformance_override.label(),
+            markdown(&entry.owner),
+            markdown(&entry.tokeira_treatment),
+            code_list(&entry.evidence),
+        )
+        .expect("String writes are infallible");
     }
 
     output.push_str(
@@ -109,13 +168,13 @@ Counts below include dynamic settings and the separately audited static groups.\
 
     output.push_str(
         "\n## Dynamic settings\n\n\
-| Temporal key | Scope / type | Temporal default | Tokeira treatment | Conformance override | Source |\n\
-|---|---|---|---|---|---|\n",
+| Temporal key | Scope / type | Temporal default | Tokeira treatment | Conformance override | Owner | Source at v1.32.0 |\n\
+|---|---|---|---|---|---|---|\n",
     );
     for (declaration, classification) in dynamic {
         writeln!(
             output,
-            "| `{}` | {} / `{}` | `{}` | {} — {} | {} | `{}` |",
+            "| `{}` | {} / `{}` | `{}` | {} — {} | {} | `{}` | `{}` |",
             markdown(&declaration.key),
             declaration.scope.label(),
             markdown(&declaration.value_kind),
@@ -123,6 +182,7 @@ Counts below include dynamic settings and the separately audited static groups.\
             classification.classification.label(),
             markdown(&classification.tokeira_treatment),
             classification.conformance_override.label(),
+            markdown(&classification.owner),
             markdown(&declaration.source),
         )
         .expect("String writes are infallible");
@@ -145,26 +205,56 @@ pub(crate) fn render_tokeira_configuration(
     output.push_str(
         "# Tokeira configuration and feature availability\n\n\
 > This is the canonical operator-facing configuration reference for the \
-Temporal v1.31.0 compatibility profile. The Feature Catalog and strict typed \
+Temporal v1.32.0 compatibility profile. The Feature Catalog and strict typed \
 configuration schema generate it; hand-maintained test outcomes do not define \
 feature availability.\n\n\
 ## Empty Configuration guarantee\n\n\
 An empty TOML document is valid. It selects Tokeira's documented safe defaults: \
-Temporal priority bands remain active, User Fairness is disabled, Standalone \
-Activities are disabled, authentication/authorization is a stock-compatible \
-no-op until an identity source is configured, and no emergency restriction is \
-active. Production accepts typed Tokeira fields only—never raw Temporal dynamic \
-configuration keys.\n\n\
+Temporal priority bands remain active, Standalone Activities and eager activity \
+execution are enabled as in Temporal v1.32.0, User Fairness is disabled, \
+authentication/authorization is a stock-compatible no-op until an identity \
+source is configured, and no emergency restriction is active. Production accepts \
+typed Tokeira fields only—never raw Temporal dynamic configuration keys.\n\n\
 ## Operational warnings\n\n\
 - **JWT issuer routing is exact.** Each configured `policy.authorization.jwt.issuers[].issuer` \
 must exactly match the signed token's `iss` value; a friendly provider name is not a substitute.\n\
-- **Nexus callbacks require routability.** `policy.nexus_completion.system_callback_url` \
-must be reachable from Nexus workers. The loopback default is suitable only when workers are co-located.\n\
+- **Workers never connect to the Nexus callback address.** They get `temporal://system` as the \
+callback of an operation. The node that has the result posts it to \
+`policy.nexus_completion.system_callback_url`, on the port of `http_addr`, so the loopback default \
+also serves workers on other hosts. An address of your own has to lead from every node to a node of \
+the fleet. Operations that 0.9.x started keep [the address they were \
+given](../../operations/upgrades.md#keep-the-old-callback-address).\n\
 - **Priority and User Fairness are distinct.** Omitting `[policy.task_queues]` preserves \
 five priority bands and default key 3 while leaving weighted User Fairness disabled. Enable it with \
 `[policy.task_queues] enable_fairness = true`.\n\
 - **Conformance overrides are not production configuration.** A conformance build may \
 receive selected Temporal keys from the test bridge; stock production builds expose no such input path.\n\n\
+## Defaults that Temporal v1.32.0 turned on\n\n\
+With an empty configuration Tokeira has each of these on, as v1.32.0 has.\n\n\
+| Default | Temporal setting | How to turn it off |\n\
+|---|---|---|\n\
+| Standalone Activities | `activity.enableStandalone` (`chasm/lib/activity/config.go:11-15 @ v1.32.0`) | `policy.compatibility.enable_standalone_activities = false` |\n\
+| A start delay for a standalone activity | `activity.startDelayEnabled` (`chasm/lib/activity/config.go:31-35 @ v1.32.0`) | No setting of its own |\n\
+| Eager activity execution | `system.enableActivityEagerExecution` (`common/dynamicconfig/constants.go:203-207 @ v1.32.0`) | `policy.compatibility.enable_activity_eager_execution = false` |\n\
+| The unified converter for visibility queries | `system.visibilityEnableUnifiedQueryConverter` (`common/dynamicconfig/constants.go:96-101 @ v1.32.0`) | No setting |\n\
+| Version reactivation signals | `history.enableVersionReactivationSignals` (`common/dynamicconfig/constants.go:3260-3266 @ v1.32.0`) | No setting |\n\n\
+With the unified converter, `GROUP BY TemporalNamespaceDivision` counts the workflows \
+of each division and returns the empty string for the default division.\n\n\
+## External Nexus operations\n\n\
+Set `policy.nexus_completion.callback_url_template` to a frontend address the external \
+handler can reach. Without it, all external starts wait for configuration, including \
+synchronous calls. The publisher retries with backoff until the operation can start, times \
+out or is cancelled. Worker and system endpoints use `temporal://system` independently of \
+this setting.\n\n\
+```toml\n\
+[policy.nexus_completion]\n\
+callback_url_template = \"https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback\"\n\
+```\n\n\
+For namespace `demo`, the example sends \
+`https://frontend.example/namespaces/demo/nexus/callback`. Only `{{.NamespaceName}}` and \
+`{{.NamespaceID}}` expand. An unknown or unfinished expression prevents startup. Restart the \
+server after setting the template. Both \
+[Temporal callback settings](temporal-configuration.md) map to this field.\n\n\
 ## Feature catalog\n\n\
 | Feature | State | Conformance | Temporal maturity | Temporal default | Empty Configuration | Enablement | Scope / mutability |\n\
 |---|---|---|---|---|---|---|---|\n",
@@ -326,7 +416,7 @@ Temporal's file-backed dynamic-config loader, separate frontend/history/matching
 service topology, plugin persistence selection, multi-cluster redirection, and excluded \
 feature controls are not Tokeira production configuration surfaces. See \
 [`temporal-configuration.md`](./temporal-configuration.md) for the complete denominator \
-and treatment of all 613 source declarations.\n",
+and the treatment of every source declaration.\n",
     );
     output
 }
@@ -343,7 +433,7 @@ pub(crate) fn render_config_example(fields: &[ConfigFieldDocumentation]) -> Resu
 # An empty document is valid; the active values below spell out the same safe defaults.\n\
 # Priority remains enabled. User Fairness is disabled unless enable_fairness is true.\n\
 # Worker Compute is disabled; enabling it may cause configured providers to create billable capacity.\n\
-# The Nexus callback URL must be reachable from Nexus workers; loopback assumes co-location.\n\
+# Only nodes post Nexus results to system_callback_url. Loopback also serves workers on other hosts.\n\
 # JWT issuer routing requires issuer to exactly equal the token's signed iss value.\n\
 # Optional JWT/AWS identity sources are shown commented and are not enabled by this file.\n\n\
 # Complete accepted-field inventory. These generated markers occur once per strict schema leaf.\n",
@@ -437,7 +527,23 @@ mod tests {
         assert!(
             rendered
                 .temporal_configuration
-                .contains("Dynamic setting declarations: **613**")
+                .contains("Dynamic setting declarations: **683**")
+        );
+        assert!(
+            rendered
+                .temporal_configuration
+                .contains("`TEMPORAL_SERVER_COMPAT`")
+        );
+        assert!(
+            rendered
+                .temporal_configuration
+                .contains("the release that Tokeira claims to match")
+        );
+        assert!(rendered.temporal_configuration.contains("## Removed keys"));
+        assert!(
+            rendered
+                .temporal_configuration
+                .contains("20 seconds to 60 seconds")
         );
         assert!(
             rendered
@@ -459,6 +565,19 @@ mod tests {
                 .tokeira_configuration
                 .contains("Activity By-ID aliases, standalone Activities")
         );
+        for expected in [
+            "`system.visibilityEnableUnifiedQueryConverter`",
+            "`history.enableVersionReactivationSignals`",
+            "`system.enableActivityEagerExecution`",
+            "`activity.enableStandalone`",
+            "`activity.startDelayEnabled`",
+            "/namespaces/{{.NamespaceName}}/nexus/callback",
+        ] {
+            assert!(
+                rendered.tokeira_configuration.contains(expected),
+                "the operator page does not name {expected}"
+            );
+        }
         assert!(
             rendered
                 .config_example

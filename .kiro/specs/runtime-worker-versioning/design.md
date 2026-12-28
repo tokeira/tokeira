@@ -12,7 +12,7 @@ The `InMemoryBroker` and `InMemoryActivityBroker` already key their ready queues
 4. The edge layer's `poll_request` translation ignores deployment/build_id from gRPC requests.
 5. Activity retry in `runtime.rs` hardcodes `None` for deployment/build_id in the retry `QueueKey`.
 
-The design adds a `WorkerRegistry` to store version metadata, wires it into poll paths, propagates version fields from `WorkflowState` through kernel dispatch ops, and updates the edge translation layer.
+The design adds a `WorkerRegistry` that remembers each version's recent pollers, propagates version fields from `WorkflowState` through kernel dispatch ops, and updates the edge translation layer.
 
 ## Architecture
 
@@ -38,9 +38,9 @@ flowchart TD
 
     GRPC -->|"PollRequest + deployment/build_id"| TR
     TR -->|"QueueKey(deployment, build_id)"| RT
-    RT -->|"register_worker(identity, deployment, build_id)"| WR
-    RT -->|"lookup → QueueKey"| WB
-    RT -->|"lookup → QueueKey"| AB
+    GRPC -->|"a poll that names a version"| WR
+    RT -->|"poll(QueueKey)"| WB
+    RT -->|"poll(QueueKey)"| AB
     K -->|"DispatchOp(QueueKey with deployment/build_id)"| PUB
     PUB -->|"publish(task)"| WB
     PUB -->|"publish(task)"| AB
@@ -49,57 +49,49 @@ flowchart TD
 
 The data flow is:
 
-1. Worker registers with the edge layer, providing optional deployment/build_id.
+1. Worker polls, providing optional deployment/build_id.
 2. Edge layer translates gRPC fields into `QueueKey` with deployment/build_id.
-3. Runtime stores version metadata in `WorkerRegistry`, keyed by `(WorkerIdentity, NamespaceId, TaskQueueName)`.
-4. On poll, runtime looks up the worker's registered metadata and constructs `QueueKey` accordingly.
+3. Edge layer records a poll that names a version in `WorkerRegistry`, under that version's queue.
+4. Runtime polls the broker with the `QueueKey` it was given.
 5. Kernel reads `WorkflowState.deployment`/`build_id` when emitting dispatch ops.
 6. Broker matches tasks to pollers by exact `QueueKey` equality (already implemented).
 
 ## Components and Interfaces
 
-### 1. WorkerRegistry (new, `tokeira-runtime`)
+### 1. WorkerRegistry (`tokeira-runtime`)
 
-A concurrent map storing worker version metadata. Thread-safe via `Arc<Mutex<HashMap<...>>>` (matching the broker's concurrency model).
+The recent pollers of each deployment version, by the queue they polled and the type of task. Clones share one `Arc<Mutex<...>>`, and nothing awaits while holding the lock.
 
 ```rust
-/// Key for worker registration lookup.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub struct WorkerRegistrationKey {
-    pub worker_identity: WorkerIdentity,
+/// One deployment version's queue of one type, as its workers poll it.
+pub struct WorkerVersionQueue {
     pub namespace_id: NamespaceId,
     pub task_queue: TaskQueueName,
-}
-
-/// Stored version metadata for a registered worker.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkerVersionMetadata {
-    pub deployment: Option<DeploymentId>,
-    pub build_id: Option<BuildId>,
-}
-
-/// In-memory registry of worker version metadata.
-#[derive(Default, Clone)]
-pub struct WorkerRegistry {
-    inner: Arc<Mutex<HashMap<WorkerRegistrationKey, WorkerVersionMetadata>>>,
+    pub task_class: WorkerTaskClass,
+    pub deployment: DeploymentId,
+    pub build_id: BuildId,
 }
 
 impl WorkerRegistry {
-    /// Register or update a worker's version metadata.
-    pub fn register(&self, key: WorkerRegistrationKey, metadata: WorkerVersionMetadata);
+    /// Record that `worker` polled `queue` at `now`.
+    pub fn register(&self, queue: WorkerVersionQueue, worker: WorkerIdentity, now: OffsetDateTime);
 
-    /// Look up a worker's version metadata. Returns None-valued
-    /// metadata if the worker is not registered.
-    pub fn lookup(&self, key: &WorkerRegistrationKey) -> WorkerVersionMetadata;
+    /// Forget a worker after an explicit shutdown.
+    pub fn remove_worker(&self, namespace_id: NamespaceId, task_queue: &TaskQueueName, worker: &WorkerIdentity);
+
+    /// Whether any worker of a version polled within `recent_window`.
+    /// A second query narrows this to one queue and type of task.
+    pub fn has_recent_poller_for_deployment_version(/* version, now, recent_window */) -> bool;
 }
 ```
 
-Design decision: `lookup` returns a default `WorkerVersionMetadata { deployment: None, build_id: None }` for unregistered workers rather than `Option<WorkerVersionMetadata>`. This simplifies callers — an unregistered worker is semantically identical to an unversioned worker. Note: the registry is observational/diagnostic, not authoritative for routing. Routing is request-carried — the edge layer builds the QueueKey from the poll request's deployment/build_id fields.
+Both readers ask about versions only, so an unversioned poll isn't recorded. Neither looks further back than the five minutes in which a poller counts as active. `register` therefore drops older polls from its own queue on each call and from every queue once in five minutes, because a queue whose workers have gone may never be polled again. A queue at 1,000 identities drops its oldest one, which can't change an answer, because the rest are more recent.
+
+The registry is observational and local to the node: it never decides where a task goes. Routing is request-carried — the edge layer builds the QueueKey from the poll request's deployment/build_id fields.
 
 ### 2. TokeiraRuntime changes (`tokeira-runtime/src/runtime.rs`)
 
-- Add `worker_registry: WorkerRegistry` field to `TokeiraRuntime`.
-- Add `pub fn register_worker(...)` method that delegates to `WorkerRegistry::register`.
+- `TokeiraRuntime` owns the `WorkerRegistry` and shares it with the edge layer, which records polls, and with the deployment registry, which reads it.
 - `poll_workflow_task` and `poll_activity_task` already accept `QueueKey` — no signature change needed. The caller (edge layer) is responsible for constructing the correct `QueueKey`. Routing is request-carried, not registry-derived.
 - `retry_activity_task`: change the hardcoded `deployment: None, build_id: None` to read from the existing `ActivityState`'s associated `QueueKey` or from `WorkflowState`.
 
@@ -185,20 +177,15 @@ Both brokers already use `HashMap<QueueKey, VecDeque<...>>` where `QueueKey` der
 
 ## Data Models
 
-### WorkerRegistrationKey
+### WorkerVersionQueue
 
 | Field | Type | Description |
 |-------|------|-------------|
-| worker_identity | WorkerIdentity | Self-reported worker identity string |
-| namespace_id | NamespaceId | Namespace the worker belongs to |
-| task_queue | TaskQueueName | Task queue the worker polls |
-
-### WorkerVersionMetadata
-
-| Field | Type | Description |
-|-------|------|-------------|
-| deployment | Option\<DeploymentId\> | Deployment group, None for unversioned |
-| build_id | Option\<BuildId\> | Build identifier, None for unversioned |
+| namespace_id | NamespaceId | Namespace of the task queue |
+| task_queue | TaskQueueName | Name the worker polled, which is the sticky name for a sticky poll |
+| task_class | WorkerTaskClass | Workflow, activity or Nexus |
+| deployment | DeploymentId | Deployment the worker belongs to |
+| build_id | BuildId | Build the worker runs |
 
 ### WorkflowState additions
 
@@ -219,15 +206,15 @@ Both brokers already use `HashMap<QueueKey, VecDeque<...>>` where `QueueKey` der
 
 *A property is a characteristic or behavior that should hold true across all valid executions of a system — essentially, a formal statement about what the system should do. Properties serve as the bridge between human-readable specifications and machine-verifiable correctness guarantees.*
 
-### Property 1: Worker registration round-trip
+### Property 1: Bounds never change an answer
 
-*For any* worker identity, namespace, task queue, and version metadata (arbitrary `Option<DeploymentId>` × `Option<BuildId>`), registering the worker and then looking up its metadata SHALL return the most recently registered values. If the worker re-registers with different metadata, the lookup SHALL return the new values.
+*For any* sequence of polls by any workers for any versions, at any times, the WorkerRegistry SHALL say that a version has a recent poller exactly when a complete list of the polls holds one for that version in the last five minutes.
 
-**Validates: Requirements 1.2, 1.3, 1.4, 1.5**
+**Validates: Requirements 1.2, 1.3, 1.4**
 
-### Property 2: Poll QueueKey reflects registered metadata
+### Property 2: Poll QueueKey reflects the request's version
 
-*For any* worker with registered version metadata (including the unversioned case of `(None, None)`), when the edge layer constructs a `QueueKey` for a poll request, the resulting `QueueKey.deployment` and `QueueKey.build_id` SHALL equal the values provided in the poll request's deployment and build_id fields.
+*For any* poll, with or without a version, when the edge layer constructs a `QueueKey` for a poll request, the resulting `QueueKey.deployment` and `QueueKey.build_id` SHALL equal the values provided in the poll request's deployment and build_id fields.
 
 **Validates: Requirements 2.1, 2.2, 2.3, 2.4**
 
@@ -265,8 +252,8 @@ Both brokers already use `HashMap<QueueKey, VecDeque<...>>` where `QueueKey` der
 
 | Scenario | Handling |
 |----------|----------|
-| Worker polls without prior registration | Treated as unversioned: `QueueKey` gets `(None, None)` for deployment/build_id. No error. |
-| Worker re-registers with different metadata mid-flight | Registry overwrites. In-flight polls that already constructed a QueueKey are unaffected (they use the QueueKey they were given). Next poll uses updated metadata. |
+| Worker polls without a deployment or build_id | Unversioned: `QueueKey` gets `(None, None)` for deployment/build_id, and the registry records nothing. No error. |
+| One worker identity polls for two versions | Each poll uses the `QueueKey` it was given, and both versions have a recent poller. |
 | Edge layer receives empty string for deployment/build_id | Treated as `None` (empty string → `None` mapping in translation). |
 | Kernel encounters WorkflowState with no deployment/build_id | Already the default. QueueKey gets `(None, None)`. No error. |
 | Versioned task published but no compatible poller exists | Task held in broker ready queue indefinitely (current behavior). Future: durable backlog fallback after grace window. |
@@ -286,7 +273,7 @@ Each property test will be tagged with a comment referencing the design property
 
 **Property tests to implement:**
 
-1. **WorkerRegistry round-trip** (Property 1): Generate random `(WorkerIdentity, NamespaceId, TaskQueueName, Option<DeploymentId>, Option<BuildId>)` tuples. Register, lookup, verify equality. Then re-register with different metadata, verify overwrite.
+1. **WorkerRegistry bounds** (Property 1): Generate polls by several workers for several versions with random gaps. After each one, compare the registry's answer for every version with the answer from the complete list.
 
 2. **Edge translation preservation** (Property 3): Generate random `PollWorkflowTaskQueueRequest` with arbitrary `Option<String>` deployment/build_id. Call `to_internal::poll_request`, verify QueueKey fields match.
 

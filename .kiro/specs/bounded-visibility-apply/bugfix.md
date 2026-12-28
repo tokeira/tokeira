@@ -13,8 +13,7 @@ A projection apply on DSQL is one transaction per image (`apply_row` in `crates/
 The attribute index, `execution_visibility_attr_index` (V052), holds:
 - one row for each single-valued attribute;
 - one row for each element of a `KeywordList`;
-- one row for each distinct token of a `Text` value (`attr_cells`; `text_search_tokens` in
-  `crates/tokeira-projection/src/types.rs`).
+- one row per distinct internal Text token, or one sentinel when there are none, plus one ordered word sequence per present value.
 
 Each row also carries the attribute's whole encoded value in `value_data`. The List hydration of component executions
 and the load's used-versions seed read the value from any one of the attribute's rows (`hydrate_component_attributes`;
@@ -81,17 +80,17 @@ that advances the run's row. Index rows SHALL hold only what queries match. The 
 load's used-versions seed (projection-passes criterion 2.4) SHALL read the value from there, at the run's current
 version.
 
-2.6 WHEN a node of this release, listener-backed or embedded, starts on a cluster whose attribute index holds rows
-written by an earlier release THEN it SHALL copy them into the new layout before it builds anything that can apply an
-image:
-- each run's rows at the run's current version, one value per attribute;
-- in transactions of at most 2,500 rows, each recording the copy's position durably, so a copy that stops part-way
-  resumes where it stopped;
-- recording completion durably when nothing is left to copy.
-A copy transaction refused with a write conflict SHALL run again, so concurrent copies take turns and none fails its
-node's start. No image SHALL be applied before completion is recorded, and a copy SHALL stop once it is.
+2.6 The releases from 0.7.0 to 0.9.1 copy the rows of the old index into the new tables and record when that is
+complete. A later release SHALL NOT contain the copy, and SHALL refuse a store on which it isn't recorded as complete
+(`online-upgrades`, Requirement 18).
 
-2.7 The fix SHALL not change what List, Count, the component hydration or the seed returns for any run.
+Text values that a release up to 0.9.1 didn't store, and the ordered words, SHALL be restored in the background while
+nodes serve, by the visibility pass of `online-upgrades`, Requirements 13 and 14. Every statement of the pass that
+writes cells or values SHALL write at most 128 of each. A store that a release with the ordered words creates SHALL
+have the copy and the pass recorded as complete from its creation.
+
+2.7 Neither DSQL engine SHALL convert stored visibility data at its start, and none SHALL refuse a store because the
+pass hasn't restored everything yet. The in-memory store needs no pass.
 
 ### Unchanged Behavior (Regression Prevention)
 
@@ -102,7 +101,7 @@ apply SHALL CONTINUE TO read that row by its whole primary key and to commit its
 3.2 A run whose apply fails SHALL CONTINUE TO keep its images while its pass goes on (projection-passes).
 
 3.3 Filters on custom attributes SHALL CONTINUE TO match as they do:
-- equality on a keyword list's elements and on a `Text` value's tokens;
+- whole elements for a keyword list and consecutive phrases for Text as defined in the [projection design](../projection-visibility/design.md);
 - the typed comparisons;
 - `IS NULL` and negation;
 - Count grouped by a custom attribute.
@@ -118,8 +117,7 @@ apply SHALL CONTINUE TO read that row by its whole primary key and to commit its
 - A commit over 3,000 rows, such as a workflow task completion that schedules thousands of activities: it gets a
   design of its own.
 - A worker deployment's record that outgrows a transaction.
-- The plans of `Text` and range predicates, which read a namespace's index rows today. The new index keeps the plans
-  the old one had.
+- The plans for range predicates.
 - Dropping `execution_visibility_attr_index`. That takes a later migration, after a full release with the copy's
   completion recorded and no reads of the old table, as `crates/tokeira-storage/AGENTS.md` has it for CHASM's legacy
   pointers.

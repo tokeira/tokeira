@@ -68,7 +68,7 @@ pub struct NamespaceId(pub Uuid);
 
 /// Identity retained for the bootstrapped `default` namespace so existing runs
 /// remain reachable. Other namespaces receive random IDs on registration
-/// (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:190 @ v1.32.0`).
 pub const DEFAULT_NAMESPACE_ID: NamespaceId =
     NamespaceId(Uuid::from_u128(0xd8a94736_eddb_752d_6564_67652d6e7321));
 
@@ -290,8 +290,8 @@ pub struct PlacementConfig {
 /// Fence token for a shard or bundle lease.
 ///
 /// The important property is **monotonicity**, not global
-/// uniqueness. When a lane acquires a shard it bumps the epoch;
-/// any in-flight operation carrying a stale epoch is rejected.
+/// uniqueness. When a node acquires a shard it bumps the epoch;
+/// any write still fenced at an earlier epoch is rejected.
 /// See `docs/architecture/010-history-as-authority.md` for the
 /// fencing model.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]

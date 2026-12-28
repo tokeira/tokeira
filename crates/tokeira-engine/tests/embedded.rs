@@ -438,3 +438,40 @@ async fn served_in_memory_snapshot_round_trips_across_listener_restarts() -> Res
     second.shutdown().await?;
     Ok(())
 }
+
+#[tokio::test]
+async fn preparing_in_memory_is_refused() {
+    let error = Engine::prepare_successor(Default::default())
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("prepare_successor"), "{error}");
+    #[cfg(feature = "chasm-extensions")]
+    assert!(
+        Engine::builder(Default::default())
+            .prepare_successor()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("prepare_successor")
+    );
+}
+
+#[tokio::test]
+async fn the_server_successor_setting_is_refused_before_preparation() {
+    let mut config = tokeira_engine::EmbeddedEngineConfig::default();
+    config.server.runtime.successor = true;
+    let error = Engine::prepare_successor(config).await.unwrap_err();
+    assert!(error.to_string().contains("runtime.successor"), "{error}");
+}
+
+#[tokio::test]
+async fn an_engine_in_memory_never_receives_a_request() -> Result<()> {
+    let engine = Engine::start().await?;
+    tokio::select! {
+        biased;
+        owner = engine.handover_requested() => panic!("unexpected request from {owner}"),
+        () = tokio::task::yield_now() => {}
+    }
+    engine.shutdown().await?;
+    Ok(())
+}

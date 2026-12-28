@@ -2,63 +2,62 @@
 
 ## Overview
 
-Give the plain migration paths the guarded path's per-migration retry and index-build wait. One shared
-helper runs a migration's transaction, retrying `40001` failures, and then waits for any `ASYNC` index build
-the migration started. `apply`, `apply_connection` and the guarded path's step all use it. The guarded path
-keeps its own idempotency check in front of it.
+All migration paths retry DSQL conflicts on the same connection. The plain runner can submit independent
+additions while indexes build. It validates the whole batch before recording the first version in it.
+Fenced creation checks one migration at a time. Existing servers continue serving during preparation.
+A server starting alone waits for preparation, whose index builds cover only new tables.
 
-## Root Cause
+## Why a retry needs the same connection
 
-`apply` (pool) and `apply_connection` (one connection) in `crates/tokeira-storage/src/dsql/migration.rs`
-each inline a single `begin`, `execute` and `commit` per migration. They return the first error, and never
-call `wait_for_async_index`. `execute_migration_step` has the retry loop and the wait, but it also rejects
-migrations that aren't idempotent (`migration_is_idempotent`), which the guarded path needs for its
-crash-recovery semantics. So the plain paths can't simply call it.
+An index can finish while an independent migration is committing. A catalog conflict aborts that transaction.
+Beginning a fresh transaction on the same connection refreshes the session's catalog. The runner keeps the
+builds it has already submitted and repeats only the refused statement.
 
 ## Fix Implementation
 
-- **Shared step.** Extract the loop from `execute_migration_step` into one function,
-  `attempt_migration_with_retries`, that takes a session and a migration and returns the job id of any
-  `ASYNC` index build:
-  - begin, execute, and commit (`MigrationSession::attempt`, a trait private to the module that
-    `PgConnection` implements);
-  - on a `40001` (`is_occ_error`) from the statement or the commit, start again in a new transaction on the
-    same connection, up to `DEFAULT_MIGRATION_OCC_RETRIES`;
-  - on any other error, or a failure to begin, return it, saying where it happened.
+- **Shared step.** `attempt_migration_with_retries` runs one migration through `MigrationSession::attempt`
+  and returns the job ID of any `ASYNC` build. A conflict on the statement or commit starts a new transaction
+  on that connection, up to `DEFAULT_MIGRATION_OCC_RETRIES`. Other errors identify which operation failed.
 
-  The existing `wait_for_async_index` waits for the build when `parse_async_index_spec` recognises the
-  statement. `execute_migration_step` becomes the idempotency check, then the shared step, then the wait,
-  with the same behaviour as today.
-- **`apply_connection`.** For each unapplied migration, run `apply_plain_migration` (the shared step and the
-  wait, with today's error context) on the given connection, then record the migration as today. Retrying
-  on the same connection is what refreshes its catalog cache.
-- **`apply` (pool).** Acquire one connection per migration and run `apply_plain_migration` on it, so every
-  retry of a migration uses one session. Return the connection to the pool before recording the migration,
-  so the path still holds one connection at a time.
-- **Errors.** When the retries run out, or a non-`40001` error occurs, return today's context: "failed to
-  apply migration V…" for a statement and "failed to commit migration V…" for a commit. Record the failure
-  metric for these as today. A failed wait for an index build stops the run with "failed waiting for the
-  index build of migration V…" and records nothing, as on the guarded path. A rerun repeats the migration,
-  which every `ASYNC` index migration in the corpus allows with `IF NOT EXISTS`.
+  `schema_conflict` accepts SQLSTATE `40001`, which DSQL sends for a data conflict (OC000), a changed catalog
+  (OC001) and a changed system setting (OC002). It also accepts a database error whose text holds such a code
+  under another SQLSTATE, so that a conflict isn't taken for a fault because of its SQLSTATE alone. The first
+  one of these in a process is logged as a warning. It refuses a syntax error, whose text can quote the
+  migration, and a connection exception, because a session that is gone can't run the retry.
+
+- **Plain creation.** `apply_connection` uses the supplied connection throughout. `apply` borrows one
+  connection from the pool per batch. Both call `apply_batch` to submit statements in version order, validate
+  every build with `wait_for_async_index`, then record each version in order on that connection. For example,
+  an index on the batch table can build while the runner creates the schedule table. Only independent additions
+  identical to embedded migrations can follow an index in the same batch. A dependent statement starts a new batch.
+- **Fenced creation.** `execute_migration_step` checks idempotency before submission. The caller renews
+  the lease before waiting, validates the build and renews again before recording that migration.
+- **Errors.** If the database refuses an index statement while this runner has builds outstanding, the runner
+  waits for one of its own builds before repeating the statement. Each repeat consumes one outstanding build.
+  With none left, the refusal reaches the caller. A failed validation leaves the batch unrecorded. On a repeat,
+  `IF NOT EXISTS` can find an index that is still building, so the runner still checks it before recording.
 - **No idempotency gate on the plain paths.** A `40001` failure aborts the transaction, so the retried
-  migration applied nothing, whatever its form (criterion 2.1). The gate stays where it serves its purpose,
-  on the guarded path.
+  migration applied nothing, whatever its form (criterion 2.1). A conflict code under another SQLSTATE gives no
+  such guarantee. All embedded migrations can be repeated, so the retry is safe for them, and whoever runs
+  migrations from a directory of their own must see to that. The gate stays where it serves its purpose, on the
+  guarded path.
 
 ## Correctness Properties
 
 Property 1: A conflict is retried and the migration is recorded once
 
-_For any_ sequence of at most `DEFAULT_MIGRATION_OCC_RETRIES` `40001` failures on a migration's statement or
-commit, followed by success, the plain paths SHALL commit the migration once, record it once in
-`schema_version`, and go on to the next migration. With one failure more, they SHALL stop with today's error,
-having recorded nothing for that migration.
+_For any_ sequence of at most `DEFAULT_MIGRATION_OCC_RETRIES` DSQL conflicts on a migration's statement or
+commit, followed by success, the plain paths SHALL commit the migration once and record it once in
+`schema_version` after the batch passes validation. If validation fails, the runner SHALL record no
+version in the batch. If the last allowed attempt also conflicts, the runner SHALL return that last
+conflict at the statement or commit that failed and record no version in the batch.
 
 **Validates: Requirements 2.1, 2.3**
 
-Property 2: Other failures stop the run
+Property 2: Other failures stop the run unless an outstanding build can free a slot
 
-_For any_ failure whose SQLSTATE isn't `40001`, the plain paths SHALL stop at once, with today's error, and
-retry nothing.
+_For any_ failure other than a DSQL conflict, the plain paths SHALL stop at once, except when a database
+refuses an index statement and the runner still has a build of its own to wait for.
 
 **Validates: Requirement 3.3**
 
@@ -66,16 +65,14 @@ retry nothing.
 
 - **Unit tests** of the shared step over an executor double that fails the statement or the commit with
   `40001` a set number of times, then succeeds. Cover Properties 1 and 2, and check that the guarded path
-  still refuses a non-idempotent migration. If the step needs a small internal trait or closure to accept
-  the double, keep it private to the module. The double, `ScriptedSession`, scripts the attempts at a
-  migration that the guarded step would refuse as not idempotent.
+  still refuses a non-idempotent migration. `the_plain_runner_records_only_a_validated_batch` exercises the
+  plain runner with a successful batch and one whose last index fails validation.
 - **Live tests** on an ephemeral Aurora DSQL cluster, never a PostgreSQL stand-in. On a newly created
   cluster:
   - `apply_connection` and `apply` each migrate the full embedded corpus to the target in one run;
   - a second run applies nothing.
 
   OC001 can't be provoked on demand, so the unit tests carry the retry, and the live tests prove the
-  rewired paths end to end, including the waits for index builds.
-- **Exploration.** Run as a negative control once the step was shared: with the shared loop cut to a single
-  attempt, which is all the plain paths made, the unit test for Property 1 fails.
+  paths end to end, including the waits for index builds.
+- **Exploration.** Limiting the shared step to a single attempt makes the conflict retry test fail.
 - **Preservation.** The existing migration tests stay green, the guarded path's tests included.

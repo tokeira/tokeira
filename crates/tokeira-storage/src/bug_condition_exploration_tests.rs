@@ -39,6 +39,7 @@ mod tests {
     fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -70,11 +71,14 @@ mod tests {
                 attempt: 1,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             }),
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -102,11 +106,13 @@ mod tests {
             activities: Default::default(),
             timers: Default::default(),
             children: Default::default(),
+            closed_children_for_describe: None,
             pending_external_signals: Default::default(),
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
@@ -140,6 +146,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         }
     }
 
@@ -238,6 +245,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
 
         // Runtime A (stale) calls commit_transition_for_bundle with its old fence.
@@ -342,7 +350,7 @@ mod tests {
                     dispatch_ops: Default::default(),
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
-                    growth_limits: None,
+                    growth_limits: None, current_run_seen: None,
                 };
 
                 // Stale caller uses commit_transition_for_bundle with its old

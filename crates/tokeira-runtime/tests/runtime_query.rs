@@ -112,6 +112,7 @@ async fn closed_run_query_with_explicit_run_id_still_dispatches() -> Result<()> 
                 run_id: Some(run_id),
             },
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "done".into(),
                 details: None,
                 identity: "tester".into(),
@@ -448,6 +449,7 @@ async fn quiesce_workflow(
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;

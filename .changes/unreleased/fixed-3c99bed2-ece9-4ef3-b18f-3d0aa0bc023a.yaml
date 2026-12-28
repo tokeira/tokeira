@@ -1,0 +1,5 @@
+kind: fixed
+body: An activity is no longer offered over and over while its workflow moves to another worker version, which kept the database busy. It starts as soon as the move completes.
+time: 2026-12-22T11:00:00+00:00
+custom:
+    Slice: 3c99bed2-ece9-4ef3-b18f-3d0aa0bc023a

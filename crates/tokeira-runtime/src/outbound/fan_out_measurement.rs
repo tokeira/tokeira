@@ -64,22 +64,31 @@ impl FanOutMeasurement {
                     if let HistoryEventKind::ChildWorkflowExecutionStarted {
                         child_workflow_id,
                         child_run_id,
+                        initiated_event_id,
                         ..
                     } = event.kind
                     {
                         started += 1;
-                        runs.insert(child_workflow_id, child_run_id);
+                        ensure!(
+                            runs.insert(initiated_event_id, (child_workflow_id, child_run_id))
+                                .is_none(),
+                            "duplicate Started for {initiated_event_id}"
+                        );
                     }
                 }
                 if started == children.len() && runs.len() == children.len() {
-                    for child in children {
-                        let run = runs
-                            .get(child)
-                            .context("expected child has no start event")?;
+                    let mut expected = children.to_vec();
+                    expected.sort_unstable();
+                    let mut actual: Vec<_> = runs.values().map(|(id, _)| id.clone()).collect();
+                    actual.sort_unstable();
+                    ensure!(actual == expected, "fan-out started unexpected children");
+                    for (&initiation, (child, run)) in &runs {
                         let key = RunKey::derive(parent.namespace_id, child, *run);
                         ensure!(
-                            matches!(repo.load_run(key).await?, LoadedRun::Existing(_)),
-                            "started child {child:?} is missing"
+                            matches!(repo.load_run(key).await?, LoadedRun::Existing(state)
+                                if state.parent_initiated_event_id == initiation
+                                    && state.workflow_id == *child && state.run_id == *run),
+                            "missing or mismatched child at initiation {initiation}"
                         );
                     }
                     let mut bound = ScanBound::Capture;

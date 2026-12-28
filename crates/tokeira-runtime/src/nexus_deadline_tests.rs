@@ -3,12 +3,15 @@
 use std::{future::Future, task::Poll};
 
 use proptest::prelude::*;
+use tokeira_kernel::{OperationIncarnation, OperationKey, OperationKind};
+use tokeira_storage::OperationRow;
 use tokeira_types::ShardEpoch;
 
 use super::*;
 
 fn operation(now: OffsetDateTime) -> PendingNexusOperation {
     PendingNexusOperation {
+        delivery_stopped: false,
         operation_id: "operation".into(),
         scheduled_event_id: 5,
         endpoint: String::new(),
@@ -21,6 +24,7 @@ fn operation(now: OffsetDateTime) -> PendingNexusOperation {
         started: false,
         started_at: None,
         attempt: 0,
+        last_attempt_complete_time: None,
         last_attempt_failure: None,
         next_attempt_at: None,
         operation_token: String::new(),
@@ -57,7 +61,10 @@ fn nexus_due_matches_inclusive_evaluator_and_disabled_unknown_overflow() {
         let due = nexus_timeout_due_at(&entry(&op)).unwrap();
         assert_eq!(due, now + Duration::seconds(5));
         assert!(evaluate_nexus_timeout(&op, due - Duration::NANOSECOND).is_none());
-        assert!(evaluate_nexus_timeout(&op, due).is_some());
+        let timeout = evaluate_nexus_timeout(&op, due).unwrap();
+        op.delivery_stopped = true;
+        assert_eq!(nexus_timeout_due_at(&entry(&op)), Some(due));
+        assert_eq!(evaluate_nexus_timeout(&op, due), Some(timeout));
         if kind == 1 {
             op.started = true;
             assert_eq!(nexus_timeout_due_at(&entry(&op)), None);
@@ -74,6 +81,53 @@ fn nexus_due_matches_inclusive_evaluator_and_disabled_unknown_overflow() {
     op.schedule_to_close_timeout = Some(Duration::MAX);
     assert_eq!(nexus_timeout_due_at(&entry(&op)), Some(op.scheduled_at));
     assert!(evaluate_nexus_timeout(&op, op.scheduled_at).is_some());
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_workflow_nexus_attempts_keep_the_operation_deadline() {
+    let now = OffsetDateTime::UNIX_EPOCH;
+    let owner = Arc::new(RwLock::new(ShardOwner::new(1)));
+    owner
+        .write()
+        .unwrap()
+        .record_acquired(ShardId(0), ShardEpoch(1));
+    owner.write().unwrap().mark_active(ShardId(0));
+    let attempt = crate::outbound::driver::Attempt::capture(&owner, ShardId(0)).unwrap();
+    for kind in [OperationKind::NexusStart, OperationKind::NexusCancel] {
+        let mut op = operation(now);
+        op.schedule_to_close_timeout = Some(Duration::seconds(10));
+        op.schedule_to_start_timeout = Some(Duration::seconds(2));
+        if kind == OperationKind::NexusCancel {
+            op.started = true;
+            op.started_at = Some(now + Duration::seconds(1));
+            op.start_to_close_timeout = Some(Duration::seconds(3));
+        }
+        let row = OperationRow {
+            incarnation: OperationIncarnation {
+                key: OperationKey {
+                    source_run: RunKey::new(),
+                    kind,
+                    initiating_event: op.scheduled_event_id,
+                },
+                requested_event: if op.started { 7 } else { 0 },
+                attempt: 0,
+            },
+            source_home: ShardId(0),
+            due_at: now,
+            target: None,
+        };
+        let authority = NexusDeliveryAuthority::for_operation(
+            row,
+            attempt.clone(),
+            now,
+            NEXUS_REQUEST_TIMEOUT.unsigned_abs(),
+            &op,
+        );
+        let deadline = now + Duration::seconds(if op.started { 4 } else { 2 });
+        assert!(authority.waiting_at(deadline - Duration::NANOSECOND));
+        assert!(!authority.waiting_at(deadline));
+        assert!(authority.active());
+    }
 }
 
 #[test]
@@ -97,6 +151,7 @@ fn callback_due_follows_lifecycle() {
         entry.timing = Some(CompletionCallbackTiming {
             state: state.clone(),
             next_attempt_at: Some(now),
+            waits: None,
         });
         match state {
             tokeira_kernel::CallbackState::BackingOff => {
@@ -108,6 +163,7 @@ fn callback_due_follows_lifecycle() {
     entry.timing = Some(CompletionCallbackTiming {
         state: tokeira_kernel::CallbackState::BackingOff,
         next_attempt_at: None,
+        waits: None,
     });
     assert_eq!(callback_due_at(&entry), None);
     entry.timing.as_mut().unwrap().next_attempt_at =
@@ -145,6 +201,7 @@ async fn nexus_and_callback_notify_only_earlier_deadlines() {
             timing: Some(CompletionCallbackTiming {
                 state: tokeira_kernel::CallbackState::BackingOff,
                 next_attempt_at: Some(due),
+                waits: None,
             }),
         });
         assert_eq!(notified(&nexus.wake).await, earlier);
@@ -222,7 +279,7 @@ proptest! {
         for delay in &delays {
             let mut op = operation(now); op.schedule_to_close_timeout = Some(Duration::milliseconds(*delay));
             nexus.insert(entry(&op));
-            callbacks.insert(CompletionCallbackTrackingEntry { run_key: RunKey::new(), shard_id: ShardId(0), callback_index: 0, timing: Some(CompletionCallbackTiming { state: tokeira_kernel::CallbackState::BackingOff, next_attempt_at: Some(now + Duration::milliseconds(*delay)) }) });
+            callbacks.insert(CompletionCallbackTrackingEntry { run_key: RunKey::new(), shard_id: ShardId(0), callback_index: 0, timing: Some(CompletionCallbackTiming { state: tokeira_kernel::CallbackState::BackingOff, next_attempt_at: Some(now + Duration::milliseconds(*delay)), waits: None }) });
         }
         let interval = std::time::Duration::from_millis(maximum);
         let expected = interval.min(std::time::Duration::from_millis(*delays.iter().min().unwrap() as u64));

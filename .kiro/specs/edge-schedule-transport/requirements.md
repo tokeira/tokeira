@@ -11,7 +11,7 @@ This is Feature 6 from the umbrella spec `edge-complete-implementation`. It has 
 3. **Operational** (Phase 3): `patch_schedule` (trigger immediately, pause, unpause, backfill), `list_schedules` (paginated listing), `list_schedule_matching_times` (compute future action times from a spec).
 4. **Integration** (Phase 4): Wire `cron_schedule` field on `WorkflowExecutionStartedEventAttributes` for schedule-triggered workflows, and ensure schedule-triggered starts flow through the existing `StartWorkflowExecution` path.
 
-The schedule store is in-memory for MVP — a `DashMap<(NamespaceId, ScheduleId), ScheduleEntry>` with conflict tokens for optimistic concurrency (same pattern as `VersioningRuleStore`). Durable persistence is deferred to the DSQL storage spec.
+Schedules are durable: each is one row in the store, with a conflict token for optimistic concurrency, and any node can serve and drive it. `v132-lifecycle-fidelity` Requirement 31 states what holds through failures and restarts.
 
 The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer concerns. Schedule-triggered workflow starts use the existing `StartWorkflowExecution` path.
 
@@ -20,7 +20,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 - **Edge_Layer**: The `tokeira-edge` crate providing gRPC transport between SDK clients and the Tokeira runtime.
 - **Runtime**: The `tokeira-runtime` crate that orchestrates kernel transitions, storage, and task dispatch.
 - **Kernel**: The pure state-machine in `tokeira-kernel` that computes all workflow state transitions with zero I/O.
-- **ScheduleStore**: The in-memory store (in `tokeira-runtime`) that persists schedule entries per (namespace, schedule_id) with conflict tokens for optimistic concurrency.
+- **ScheduleStore**: The part of `tokeira-runtime` that serves and drives the stored schedules, one row per (namespace, schedule_id), with conflict tokens for optimistic concurrency.
 - **ScheduleId**: A string identifier for a schedule, unique within a namespace.
 - **ScheduleEntry**: The full stored state of a schedule: spec, action, policies, state, info, memo, and search attributes.
 - **ScheduleSpec**: The proto `temporal.api.schedule.v1.ScheduleSpec` describing when actions fire — composed of structured calendars, intervals, cron strings, exclusions, start/end times, jitter, and timezone.
@@ -42,7 +42,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 ## Phase 1: Schedule Storage and CRUD
 
-### Requirement 1: ScheduleStore — In-Memory Schedule Storage
+### Requirement 1: ScheduleStore — Schedule Storage
 
 **User Story:** As a Tokeira developer, I want to store schedule entries per (namespace, schedule_id), so that schedule CRUD operations have a backing store.
 
@@ -62,14 +62,14 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 #### Acceptance Criteria
 
-1. WHEN the `create_schedule` endpoint is called with a valid namespace, schedule_id, and schedule definition, THE handler SHALL store the schedule entry and return a conflict token.
-2. WHEN the `create_schedule` endpoint is called with a schedule_id that already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`.
+1. WHEN the `create_schedule` endpoint is called with a valid namespace, schedule_id, request_id, and schedule definition, THE handler SHALL store the schedule entry and return a conflict token. The request checks that come before translation, and their order, are those of `v132-lifecycle-fidelity` Requirement 13.
+2. WHEN the `create_schedule` endpoint is called with a schedule_id that already exists in the namespace, THE handler SHALL return `ALREADY_EXISTS`. A repeated request, here and in Requirements 4 and 5, is answered as `v132-lifecycle-fidelity` Requirement 31.9 states.
 3. WHEN the request includes an `initial_patch`, THE handler SHALL apply the patch to the newly created schedule before returning (e.g., trigger immediately on creation).
 4. WHEN the request includes `memo` and `search_attributes`, THE handler SHALL store them alongside the schedule entry.
 5. THE handler SHALL initialize `ScheduleInfo` with zero action counts, empty recent actions, and a `create_time` set to the current timestamp.
 6. THE handler SHALL initialize `ScheduleState` from the provided schedule state (or defaults: not paused, no limited actions).
 7. WHEN the schedule_id is empty, THE handler SHALL return `INVALID_ARGUMENT`.
-8. WHEN the schedule definition is missing (no spec or no action), THE handler SHALL return `INVALID_ARGUMENT`.
+8. WHEN the request has no schedule, no spec or no action, THE handler SHALL create the schedule with an empty one, as v1.32.0 does (`service/frontend/workflow_handler.go:3851-3862,3933-3935,6925-6927` and `service/worker/scheduler/workflow.go:397-425 @ v1.32.0`). `v132-lifecycle-fidelity` Requirement 31.36 says what a schedule without an action does.
 
 ### Requirement 3: describe_schedule Handler
 
@@ -77,10 +77,14 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 #### Acceptance Criteria
 
-1. WHEN the `describe_schedule` endpoint is called with a valid namespace and schedule_id, THE handler SHALL return the schedule definition, info, memo, search attributes, and conflict token.
+1. WHEN `DescribeSchedule` finds the schedule, THE handler SHALL return the schedule definition, info and conflict token.
 2. WHEN the schedule does not exist, THE handler SHALL return `NOT_FOUND`.
 3. THE response SHALL include computed `future_action_times` (next 10 scheduled action times from the current moment).
 4. THE response SHALL include `recent_actions` (most recent 10 action results).
+5. WHEN describing a schedule, THE handler SHALL return only its public search
+   attributes and memo fields, omitting each message if it has no public fields.
+   For example, a schedule with only `TemporalSchedulePaused` and the memo key
+   `ScheduleInfo` has neither message in the response.
 
 ### Requirement 4: update_schedule Handler
 
@@ -94,6 +98,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 4. WHEN the schedule does not exist, THE handler SHALL return `NOT_FOUND`.
 5. WHEN the request includes `search_attributes`, THE handler SHALL update the stored search attributes.
 6. THE handler SHALL update `ScheduleInfo.update_time` to the current timestamp.
+7. WHEN the request has no spec, THE handler SHALL replace the spec with an empty one. WHEN it has no action, THE handler SHALL return `INVALID_ARGUMENT`, although a create without one is accepted (`service/frontend/workflow_handler.go:4676-4681,6886-6889,6925-6927 @ v1.32.0`).
 
 ### Requirement 5: delete_schedule Handler
 
@@ -126,13 +131,13 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 9. WHEN the spec has a `timezone_name` set, THE computation SHALL interpret calendar specs in that timezone.
 10. FOR ALL valid ScheduleSpec values, computing matching times for a range and then computing for a sub-range SHALL return a subset of the original result (monotonicity property).
 
-### Requirement 7: Schedule Execution Engine — Background Ticker
+### Requirement 7: Schedule Execution Engine — Background Driver
 
 **User Story:** As a Tokeira operator, I want schedules to automatically trigger workflow starts at the configured times, so that recurring workflows execute without manual intervention.
 
 #### Acceptance Criteria
 
-1. THE ScheduleExecutionEngine SHALL periodically evaluate all active (non-paused, non-deleted) schedules to determine if any actions are due.
+1. THE ScheduleExecutionEngine SHALL look once a second for the schedules that are due, and evaluate each of them.
 2. WHEN an action time has passed and is within the schedule's catchup window, THE engine SHALL trigger the action.
 3. WHEN an action time has passed and is outside the catchup window, THE engine SHALL skip the action and increment `ScheduleInfo.missed_catchup_window`.
 4. WHEN the OverlapPolicy is `SKIP` and a previous action is still running, THE engine SHALL skip the new action and increment `ScheduleInfo.overlap_skipped`.
@@ -162,9 +167,9 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 
 1. WHEN `SchedulePolicies.pause_on_failure` is true and a schedule-triggered workflow reaches a terminal failed state (after all retries are exhausted), THE engine SHALL set `ScheduleState.paused` to true and update `ScheduleState.notes` with a message indicating the failure.
 2. WHEN `SchedulePolicies.pause_on_failure` is false, THE engine SHALL NOT pause the schedule regardless of workflow outcomes.
-3. THE ScheduleExecutionEngine SHALL periodically reconcile `ScheduleInfo.running_workflows` by querying the runtime for workflow execution status, removing entries that have reached a terminal state (completed, failed, terminated, cancelled, timed out).
+3. WHEN a schedule decides about a start, WHEN a describe finds that a running workflow has ended, and once a second WHILE a start waits for a running workflow, THE ScheduleExecutionEngine SHALL query the runtime for the status of the workflows in `ScheduleInfo.running_workflows` that matter for it, removing entries that have reached a terminal state (completed, failed, terminated, cancelled, timed out).
 4. WHEN a running workflow reaches a terminal state, THE engine SHALL update `ScheduleInfo.running_workflows` to remove it, and drain any buffered actions that were waiting for the workflow to complete.
-5. THE reconciliation interval SHALL be configurable (default: same as tick interval) and SHALL NOT block the main evaluation loop.
+5. These queries SHALL NOT hold up any other schedule.
 
 ---
 
@@ -191,11 +196,17 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. WHEN the `list_schedules` endpoint is called with a namespace, THE handler SHALL return a paginated list of `ScheduleListEntry` items for all schedules in that namespace.
-2. EACH `ScheduleListEntry` SHALL include `schedule_id`, `memo`, `search_attributes`, and `ScheduleListInfo` (abbreviated spec, workflow type, notes, paused state, recent actions, future action times).
+2. EACH `ScheduleListEntry` SHALL include `schedule_id` and `ScheduleListInfo` (abbreviated spec, workflow type, notes, paused state, the last 5 recent actions, the first 5 future action times).
 3. WHEN the request includes `maximum_page_size`, THE handler SHALL return at most that many entries per page.
 4. WHEN more entries exist beyond the page, THE handler SHALL return a `next_page_token` that can be used to fetch the next page.
 5. WHEN the request includes a `next_page_token`, THE handler SHALL return the next page of results starting after the previous page's last entry.
 6. WHEN no schedules exist in the namespace, THE handler SHALL return an empty list with no next_page_token.
+7. WHEN listing schedules, THE handler SHALL return only public fields in each
+   entry, keeping `memo` even when empty and omitting empty `search_attributes`.
+   For example, a schedule with only `TemporalSchedulePaused` and the memo key
+   `ScheduleInfo` has an empty memo and no search attributes in its list entry.
+   Only `DescribeSchedule` omits the empty memo
+   (`service/frontend/workflow_handler.go:3895-3902,4417-4426,4556-4560,5117,5128-5131,5219-5237 @ v1.32.0`).
 
 ### Requirement 12: list_schedule_matching_times Handler
 
@@ -233,7 +244,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 3. THE engine SHALL add the started workflow to `ScheduleInfo.running_workflows`.
 4. WHEN a schedule-triggered start fails (e.g., due to workflow ID conflict with `REJECT_DUPLICATE` policy), THE engine SHALL record the failure in `ScheduleInfo.recent_actions` with the appropriate status and continue evaluating the schedule for future actions.
 
-> **NOTE:** The execution engine lives in `tokeira-runtime` and calls `TokeiraRuntime::start_workflow_with_policy()` directly. It does NOT call through the edge gRPC handler (which would create a crate cycle). Versioning rule evaluation (assignment rules) is performed by the engine before calling `start_workflow_with_policy()` using the same `VersioningRuleStore::evaluate_assignment()` function that the edge layer uses. This ensures schedule-triggered starts get the same versioning behavior without requiring the edge crate. Schedules do not support pinned versioning overrides — schedule actions always use assignment rule evaluation (equivalent to `AutoUpgrade` behavior).
+> **NOTE:** The execution engine lives in `tokeira-runtime` and calls `TokeiraRuntime::start_workflow_with_policy()` directly. It does NOT call through the edge gRPC handler (which would create a crate cycle). Versioning rule evaluation (assignment rules) is performed by the engine before calling `start_workflow_with_policy()` using the same `VersioningRuleStore::evaluate_assignment()` function that the edge layer uses. This ensures schedule-triggered starts get the same versioning behavior without requiring the edge crate. The `versioning_override` of a schedule's action never reaches the start, so its runs are routed as if there were none (`service/worker/scheduler/workflow.go:1514-1533 @ v1.32.0`).
 
 ### Requirement 15: Proto Translation for Schedule Types
 
@@ -242,7 +253,7 @@ The kernel stays pure. Schedule evaluation and execution are edge/runtime-layer 
 #### Acceptance Criteria
 
 1. THE Edge_Layer SHALL provide translation functions between proto `Schedule`, `ScheduleSpec`, `ScheduleAction`, `SchedulePolicies`, `ScheduleState`, `ScheduleInfo`, `SchedulePatch`, `ScheduleListEntry`, and their internal domain representations.
-2. THE translation functions SHALL preserve all proto fields that have corresponding internal domain fields. The following fields are intentionally not round-tripped and are documented as lossy: `ScheduleSpec.timezone_data` (dropped on describe/list per proto documentation), original `CalendarSpec`/`cron_string` (compiled to `StructuredCalendarSpec` on ingest), and `NewWorkflowExecutionInfo` fields not modeled internally (headers, user_metadata — documented as unsupported in UNSUPPORTED_FIELDS.md). `NewWorkflowExecutionInfo.versioning_override` is intentionally not supported: schedules always use assignment rule evaluation (equivalent to `AutoUpgrade`); pinned versioning overrides on schedule actions are rejected with `INVALID_ARGUMENT`.
+2. THE translation functions SHALL preserve all proto fields that have corresponding internal domain fields. Two fields are intentionally not round-tripped, as in v1.32.0: a list drops `ScheduleSpec.timezone_data`, and the original `CalendarSpec` and `cron_string` are compiled to `StructuredCalendarSpec` on ingest (`service/worker/scheduler/workflow.go:1201-1203` and `service/frontend/workflow_handler.go:6935-6942 @ v1.32.0`). The translation SHALL accept any `versioning_override` and any `retry_policy` of a `NewWorkflowExecutionInfo` without checking it, and describe SHALL return the action as it was sent, except for a task queue's default kind, a search attribute's type and the longest timeout of 100 years (`service/frontend/workflow_handler.go:3929-3984,4562-4626` and `common/tqid/task_queue_validator.go:87-98 @ v1.32.0`).
 3. WHEN a proto field contains an invalid value (e.g., negative interval duration), THE translation function SHALL return a descriptive error rather than silently defaulting.
 4. THE translation functions SHALL handle `CalendarSpec` and `cron_string` compilation into `StructuredCalendarSpec` on the create/update path.
 5. THE translation functions SHALL handle `ScheduleListInfo` construction from full schedule data for the list endpoint (dropping `timezone_data` from the spec copy per proto documentation).

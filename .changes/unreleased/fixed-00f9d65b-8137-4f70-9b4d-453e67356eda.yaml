@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone activity starts validate task queues, options, user metadata and callbacks in Temporal order and return the same timeout message as workflow activities.
+time: 2026-12-12T17:52:20+00:00
+custom:
+    Slice: 00f9d65b-8137-4f70-9b4d-453e67356eda

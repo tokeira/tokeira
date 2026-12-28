@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker queries succeed when they name an unknown field. A worker is excluded if evaluation reaches that field, as in Temporal v1.32.0.
+time: 2026-12-12T18:16:42+00:00
+custom:
+    Slice: 09f97b1c-31cd-4d5c-b8a9-bfbb13ddf827

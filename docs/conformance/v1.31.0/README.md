@@ -1,3 +1,5 @@
+> Tokeira now targets Temporal v1.32.0; see [the current definition](../v1.32.0/README.md). This folder records the earlier claim.
+
 # What "Tokeira targets Temporal v1.31.0" means
 
 > **This is a definitional document, not a status report.** It describes *what conformance to Temporal

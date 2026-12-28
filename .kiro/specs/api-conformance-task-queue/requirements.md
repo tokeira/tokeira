@@ -28,7 +28,7 @@ from runtime diagnostics and worker/versioning stores.
 |---|---|---|---|
 | Pollers | Partial | Preserve existing active poller listing | Poller registry |
 | Task queue status/backlog | Partial | Populate count/age/rate where available | Broker/backlog diagnostics |
-| Build id reachability | Partial | Populate from worker/versioning stores or omit only when allowed | Worker registry/versioning |
+| Build id reachability | Partial | Requirement 12.6–12.10 of [v132-batch-operations-and-workers](../v132-batch-operations-and-workers/requirements.md) | Visibility |
 | Partitions | Stubbed | Return one normal partition for current model | Queue config |
 | Sticky partitions | Underspecified | Return only supported sticky topology | Sticky broker/config |
 
@@ -52,7 +52,7 @@ from runtime diagnostics and worker/versioning stores.
 
 1. The response SHALL preserve existing poller listing behavior.
 2. The response SHALL populate backlog status fields when runtime broker/backlog data is available.
-3. The response SHALL populate worker/build-id reachability using the worker registry/versioning rule store.
+3. The response SHALL report build-id reachability as Requirement 12.6–12.10 of [v132-batch-operations-and-workers](../v132-batch-operations-and-workers/requirements.md) states.
 4. Status fields SHALL be populated from runtime diagnostics and worker/versioning stores; fields that the proto marks optional may be absent only when the runtime has no data.
 5. Deprecated request fields SHALL be handled according to existing compatibility behavior and covered by tests.
 

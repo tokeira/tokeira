@@ -14,7 +14,7 @@
 //! first colliding create-only key, never as an overwrite. (The
 //! operation-lease spec makes the race impossible; this makes it loud.)
 
-use std::{collections::HashMap, num::NonZeroU64, path::PathBuf};
+use std::{collections::HashMap, num::NonZeroU64, path::PathBuf, str::FromStr};
 
 use aws_lc_rs::rand::SystemRandom;
 use jiff::Timestamp;
@@ -31,6 +31,17 @@ use super::{
     writer::{UploadOutcome, WriteSource, writer_for},
 };
 use crate::ProvisionerBundle;
+
+// tough exposes its own Jiff 0.2 timestamp in the role types without
+// re-exporting it. Infer that type from the editor and use Jiff's lossless
+// UTC representation so the conversion preserves subsecond precision on
+// every platform.
+pub(super) fn role_expiry<T: FromStr>(instant: Timestamp) -> Result<T, PublishError> {
+    instant
+        .to_string()
+        .parse()
+        .map_err(|_| PublishError::Other(format!("cannot represent role expiration {instant}")))
+}
 
 /// One document of the publication: target name + bytes (definition root,
 /// companions, config-tree files — all small).
@@ -225,6 +236,7 @@ pub async fn publish_transition(
     let timestamp_expires = now
         .checked_add(lifetimes.timestamp())
         .map_err(|error| PublishError::Other(error.to_string()))?;
+    let metadata_expires = role_expiry(metadata_expires)?;
     editor
         .targets_version(non_zero)
         .map_err(|error| PublishError::Other(error.to_string()))?
@@ -233,7 +245,7 @@ pub async fn publish_transition(
         .snapshot_version(non_zero)
         .snapshot_expires(metadata_expires)
         .timestamp_version(non_zero)
-        .timestamp_expires(timestamp_expires);
+        .timestamp_expires(role_expiry(timestamp_expires)?);
 
     let signed = editor
         .sign(&config.keys.online_sources())
@@ -380,7 +392,7 @@ async fn author_root(
         consistent_snapshot: true,
         version: NonZeroU64::new(version)
             .ok_or_else(|| PublishError::Other("root version is zero".to_string()))?,
-        expires,
+        expires: role_expiry(expires)?,
         keys: HashMap::new(),
         roles: HashMap::new(),
         _extra: HashMap::new(),

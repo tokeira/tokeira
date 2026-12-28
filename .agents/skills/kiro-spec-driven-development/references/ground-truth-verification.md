@@ -42,7 +42,7 @@ correctness is: *does our response match what X@V would return for the same inpu
 ## Citation rules
 
 - Cite by **repo-relative path + version/tag**, e.g.
-  `service/frontend/workflow_handler.go @ v1.31.0`, optionally with a pinned-tag URL.
+  `service/frontend/workflow_handler.go @ v1.32.0`, optionally with a pinned-tag URL.
 - **Never** put an absolute developer-machine path in a committed spec, doc, or code.
 - Cite inline wherever a behaviour decision is non-obvious, so a reviewer can re-check
   against the same ground truth.

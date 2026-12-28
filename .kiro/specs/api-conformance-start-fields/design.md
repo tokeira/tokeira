@@ -11,7 +11,7 @@ This design closes field gaps on workflow starts by threading every externally-a
 - Owns the completion-callback lifecycle end to end: persisting registrations, giving the kernel `CompletionCallback` representable fields, dispatching on terminal transition, and rendering `DescribeWorkflowExecution.callbacks`. `api-conformance-workflow-describe` consumes this state and emits an empty `callbacks` list until this spec lands.
 - Owns `priority` authoring at start: persists it on run state and threads it into `WorkflowExecutionInfo.priority`. `api-conformance-workflow-describe` reads it (it lists priority as owned-elsewhere); this spec is the owner.
 - Owns `on_conflict_options`: it modifies the running workflow under `USE_EXISTING` and is part of completing the conflict-policy contract, not a separable feature.
-- `eager_worker_deployment_options` is owned by `worker-deployments`; this spec leaves it default. `time_skipping_config` is a test-server feature and is rejected, not implemented. The deprecated `control` field on SignalWithStart is ignored.
+- `eager_worker_deployment_options` is ignored on ordinary and eager starts. `time_skipping_config` is a test-server feature and is rejected, not implemented. The deprecated `control` field on SignalWithStart is ignored.
 - `SignalWithStartWorkflowExecution` and `StartWorkflowExecution` differ in conflict-policy defaulting: Start defaults to `FAIL`; SignalWithStart defaults to `USE_EXISTING` and treats `FAIL` as invalid. Parity applies to every other start field.
 - Does not implement external client access to server-internal `continued_failure` or `last_completion_result`; those remain `INVALID_ARGUMENT` unless produced by internal continue-as-new/schedule paths.
 - Full workflow-id reuse/conflict parity requires storage/current-execution changes and must be implemented atomically with tests.
@@ -62,7 +62,7 @@ flowchart LR
 | Versioning override | Persist on run state and apply to WFT dispatch routing |
 | Priority | Persist on run state and thread into `WorkflowExecutionInfo.priority` |
 | Client cron | Store recurring-start policy and use timer/schedule machinery for next run |
-| `eager_worker_deployment_options` | Owned by `worker-deployments`; left default until that feature lands |
+| `eager_worker_deployment_options` | Ignored, including incomplete pairs (`service/history/api/create_workflow_util.go:90-118 @ v1.32.0`) |
 | `time_skipping_config` | Test-server feature; reject behavioural requests as `INVALID_ARGUMENT` |
 | `control` (SignalWithStart) | Deprecated upstream field; ignored |
 | Continued failure/result | Internal-only; reject normal client values |

@@ -114,7 +114,7 @@ conformance.
 
 The transaction-start repair also needs preservation checks for the affected
 CHASM, worker and outbound entry points. Run these supplemental live entries
-after the preparation-sensitive group and before the final repair/isolation
+before the final repair/isolation
 reruns; each still requires the configured test URL:
 
 - `dsql_nodes_over_the_part_size_read_back`
@@ -122,7 +122,7 @@ reruns; each still requires the configured test URL:
 - `dsql_requests_over_the_part_size_read_back`
 - `dsql_worker_deployment_repository_cas_and_pagination_match_contract`
 - `outbound_live_future_child_result_retains_deleted_parent`
-- `outbound_live_interrupted_large_legacy_cutover`
+- `outbound_live_old_state_pointer_loads_and_is_purged_with_its_run`
 - `outbound_live_original_fences_and_retained_destination_proof`
 - `outbound_live_reset_conflict_preserves_all_participants`
 
@@ -159,8 +159,7 @@ before the generated properties. The existing
 [plain migration-runner paths](dsql-live-suites.md#plain-migration-runner-paths)
 describe the empty-database gate and acknowledgement; select that integration
 binary from the matching archive when using it for setup. Do not run its
-empty-database setup against an already initialized schema. The new contract
-fixtures perform placement preparation themselves.
+empty-database setup against an already initialized schema.
 
 Keep this setup separate from the property timeout: initial migration plus the
 100-case projection property can exceed twenty minutes even when the warm
@@ -178,22 +177,17 @@ cargo nextest run --archive-file storage-contract.tar.zst --workspace-remap "$PW
 cargo nextest run --archive-file storage-contract.tar.zst --workspace-remap "$PWD" --profile dsql-live --run-ignored all --success-output final -E 'test(storage_contract_live_) & !test(storage_contract_live_projection_) & !test(storage_contract_live_acquisition_)'
 ```
 
-Run the new acquisition next, while the placement marker still records 4096
-homes. The existing placement fixtures subsequently reset their marker to eight
-homes, so running the new acquisition after them would fail the routing check.
+Run the acquisition on its reserved homes.
 
 ```bash
 cargo nextest run --archive-file storage-contract.tar.zst --workspace-remap "$PWD" --profile dsql-live --run-ignored all --success-output final -E 'test(storage_contract_live_acquisition_spans_recovery_pages)'
 ```
 
-Then execute the existing preparation-sensitive group in the live-suite
-runbook's order, including the superseded-acquisition, runtime activity-input and
-edge remote-start baselines. Run the edge baseline on the separate freshly
+Run the runtime activity-input and superseded-acquisition checks. Run the edge baseline on the separate freshly
 migrated disposable database required by that runbook, preserving all 16
 scenarios and exact read assertions. Build a separate immutable archive
 including edge if selecting that sibling check; the two-package archive above
-does not contain it. After the shared-database preparation-sensitive checks
-finish, execute the owning-suite selections from the matrix. Preserve the
+does not contain it. Execute the owning-suite selections from the matrix. Preserve the
 runbook's complete-repair and projection-isolation reruns after the bulk suites.
 The isolated edge baseline may run last; all live test processes remain serial.
 
@@ -202,8 +196,7 @@ projection cases use real partition 3 of 16 and decoys in partition 4/fanout 2;
 run them before other suites populate those partitions. Foreign rows are a
 fixture error, never silently filtered or deleted. Every trial removes only its
 own rows. Runtime cleanup stops acquisition/renewal before releasing owned
-leases and purging owned runs. Do not run global preparation while leases from
-other suites remain active.
+leases and purging owned runs.
 
 The existing `dsql-live` profile is serial, has no retries and allows twenty
 minutes per test. If a property exceeds it, split the property into named seeded

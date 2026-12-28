@@ -2,33 +2,60 @@
 //!
 //! A namespace deletion commits its intent before background execution. Reclaim
 //! uses the immutable record ID; a conditional deadline makes retries and restart
-//! recovery share the same post-reclaim delay.
+//! recovery share the same post-reclaim delay. The record goes only after a last
+//! reclaim, which begins when every other node has noticed the deletion.
 
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use tokeira_kernel::deadline_after;
+use tokeira_projection::STANDARD_SEARCH_ATTRIBUTES;
+use tokeira_storage::{
+    NamespaceWriteError, NexusEndpointStoreError, SharedForms, SharedFormsHandle,
+};
+use tokeira_types::NamespaceId;
 
 use anyhow::Result;
 use async_trait::async_trait;
 use http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
+    chasm_activity::ActivityBridge,
     errors::{EdgeError, EdgeResult},
     interceptors::{Action, EdgeInterceptors},
     namespace_cache::{NamespaceCache, NamespaceDeletion, NamespaceState, ResolvedNamespace},
     nexus_endpoint::NexusEndpointAdmin,
 };
 
-/// The v1.31.0 default post-reclaim namespace-delete delay.
+/// The v1.32.0 default post-reclaim namespace-delete delay.
 ///
 /// Temporal reads this from `frontend.deleteNamespaceNamespaceDeleteDelay`, whose
-/// release default is zero (`common/dynamicconfig/constants.go @ v1.31.0`). Tokeira
+/// release default is zero (`common/dynamicconfig/constants.go @ v1.32.0`). Tokeira
 /// pins behavioural defaults rather than exposing Temporal's dynamic-config surface.
 pub const DEFAULT_NAMESPACE_DELETE_DELAY: Duration = Duration::ZERO;
 
-const NAMESPACE_TOMBSTONE_OBSERVATION_GRACE: Duration = Duration::from_millis(100);
+/// How long a deletion waits at least between its first reclaim and its last look at the
+/// namespace.
+///
+/// Until a node next reads the namespaces, it takes new starts in the one that is
+/// deleted. Every release that can use the store reads them at this interval. The two
+/// seconds more are v1.32.0's
+/// (`service/worker/deletenamespace/reclaimresources/workflow.go:160-172 @ v1.32.0`), for
+/// that read and for a start that was accepted just before it. They are no limit: only
+/// its caller's deadline ends a start, and a caller need not set one.
+const NAMESPACE_NOTICED_AFTER: Duration =
+    crate::namespace_cache::NAMESPACE_REFRESH_INTERVAL.saturating_add(Duration::from_secs(2));
+
+/// Until somebody repairs it, a damaged execution fails every try of its namespace's
+/// deletion, on every node at work, with log lines each time. So the wait after a failure
+/// doubles up to this one.
+const LONGEST_RETRY_WAIT: Duration = Duration::from_secs(60);
 
 /// Edge representation of OperatorService `DeleteNamespaceRequest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,11 +79,70 @@ pub struct DeleteNamespaceResponse {
 ///
 /// Implementations delete every run for one namespace through the ordinary fenced
 /// run-deletion path. Namespace metadata remains an edge/operator concern and is not
-/// exposed to this trait.
+/// exposed to this trait. [`WholeNamespace`] is the one that leaves nothing behind.
 #[async_trait]
 pub trait NamespaceDeletionApi: Send + Sync + 'static {
-    /// Delete every authoritative run owned by `namespace_id`.
-    async fn reclaim_namespace_runs(&self, namespace_id: tokeira_types::NamespaceId) -> Result<()>;
+    /// Delete every authoritative run owned by `namespace_id`, of the kinds that this
+    /// implementation knows.
+    ///
+    /// Once `stopping` is cancelled, no further run is begun and the answer
+    /// comes early. So `Ok` only means that no run is left if `stopping` isn't
+    /// cancelled afterwards.
+    async fn reclaim_namespace_runs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        stopping: &CancellationToken,
+    ) -> Result<()>;
+}
+
+/// Reclaims all that a namespace holds: its workflow runs, with their batches and
+/// schedules, and its standalone activities and other component executions.
+///
+/// v1.32.0 finds them in one list, because it asks visibility for every kind
+/// (`service/worker/deletenamespace/deleteexecutions/activities.go:146-215 @ v1.32.0`).
+/// Here each kind has a store of its own.
+pub struct WholeNamespace {
+    /// Reclaims the workflow runs.
+    pub runs: Arc<dyn NamespaceDeletionApi>,
+    /// Reclaims everything else.
+    pub components: Arc<ActivityBridge>,
+}
+
+impl std::fmt::Debug for WholeNamespace {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WholeNamespace")
+            .field("components", &self.components)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl NamespaceDeletionApi for WholeNamespace {
+    async fn reclaim_namespace_runs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        stopping: &CancellationToken,
+    ) -> Result<()> {
+        // Until one pass finds neither, because either can start the other: a node that
+        // hasn't noticed the deletion still lets a worker or a component do so.
+        loop {
+            let runs = self
+                .runs
+                .reclaim_namespace_runs(namespace_id, stopping)
+                .await;
+            // Also after a failure there: a run that can't be deleted keeps the
+            // namespace, but not everything else that it holds.
+            let deleted = self
+                .components
+                .delete_namespace(namespace_id, stopping)
+                .await;
+            runs?;
+            // Both begin nothing more once `stopping` is cancelled, so this ends then too.
+            if deleted? == 0 {
+                return Ok(());
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -69,91 +155,122 @@ impl NamespaceDeletionConfig {
     /// Retry persistence/reclaim failures without losing the durable intent. Several
     /// nodes may run this concurrently: run deletion and record removal are
     /// idempotent, and only a successful revision check chooses the deadline.
+    ///
+    /// The stack may end at any point, because its record keeps the intent and
+    /// every start resumes it. The deletion then drops its waits and reads and
+    /// begins nothing more. A write that is under way is still finished:
+    /// nobody could tell whether one that was cut off commits after the claim
+    /// on the store has gone to somebody else.
     async fn finish_deletion(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         clock: &dyn tokeira_clock::Clock,
+        stopping: &CancellationToken,
     ) {
-        loop {
-            match self.deletion_step(namespace_id, clock).await {
-                Ok(()) => return,
-                Err(error) => {
-                    tracing::warn!(%error, namespace_id = %namespace_id.0, "namespace deletion failed; retrying durable intent");
-                    tokio::time::sleep(crate::namespace_cache::NAMESPACE_REFRESH_INTERVAL).await;
-                }
+        let mut wait = crate::namespace_cache::NAMESPACE_REFRESH_INTERVAL;
+        while let Err(error) = self.deletion_step(namespace_id, clock, stopping).await {
+            if stopping.is_cancelled() {
+                return;
             }
+            tracing::warn!(%error, namespace_id = %namespace_id.0, "namespace deletion failed; retrying durable intent");
+            let waited = stopping.run_until_cancelled(tokio::time::sleep(wait)).await;
+            if waited.is_none() {
+                return;
+            }
+            wait = (wait * 2).min(LONGEST_RETRY_WAIT);
         }
     }
 
-    /// One pass over a deletion in progress: reclaim, choose the removal
-    /// deadline once, wait for it, remove. A record without a deletion is left
-    /// alone, whatever its state: an update that marked it deleted started none
-    /// (`service/frontend/namespace_handler.go:434-440`;
-    /// `service/worker/deletenamespace/workflow.go:170-188 @ v1.31.0`).
+    /// The namespace's record. `None` if it is gone, or if the stack ends before
+    /// the store has answered. Either way the pass has nothing more to do.
+    async fn load_unless_stopping(
+        &self,
+        id: &str,
+        stopping: &CancellationToken,
+    ) -> Result<Option<ResolvedNamespace>> {
+        stopping
+            .run_until_cancelled(self.namespaces.load_by_id(id))
+            .await
+            .unwrap_or(Ok(None))
+    }
+
+    /// An update of namespace state alone starts no deletion
+    /// (`service/frontend/namespace_handler.go:468-476 @ v1.32.0`).
+    /// Repeating DeleteNamespace replaces the running reclaim
+    /// (`service/worker/deletenamespace/workflow.go:63-69 @ v1.32.0`).
     ///
-    /// A repeated `DeleteNamespace` replaces the deletion, as v1.31.0's reclaim
-    /// workflow is started under terminate-if-running
-    /// (`service/worker/deletenamespace/workflow.go:63-70 @ v1.31.0`). This pass
-    /// then finds another deadline than the one it waited for and starts again
-    /// with the new delay rather than removing the record early.
+    /// Temporal waits for caches, reclaims, then waits out the requested delay
+    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:157-194 @ v1.32.0`).
+    /// Here the first reclaim can overlap cache refresh. A second one after
+    /// both waits catches late starts while the namespace can still be found.
     async fn deletion_step(
         &self,
         namespace_id: tokeira_types::NamespaceId,
         clock: &dyn tokeira_clock::Clock,
+        stopping: &CancellationToken,
     ) -> Result<()> {
+        let conflicts = |error: &anyhow::Error| {
+            error.downcast_ref::<NamespaceWriteError>() == Some(&NamespaceWriteError::Conflict)
+        };
         let id = namespace_id.0.to_string();
+        let mut waited_for = None;
         loop {
-            let Some(mut namespace) = self.namespaces.load_by_id(&id).await? else {
+            let Some(mut namespace) = self.load_unless_stopping(&id, stopping).await? else {
                 return Ok(());
             };
-            if namespace.deletion.is_none() {
+            let Some(mut deletion) = namespace.deletion else {
+                return Ok(());
+            };
+            self.deletion
+                .reclaim_namespace_runs(namespace_id, stopping)
+                .await?;
+            // A reclaim that ended early proves nothing. Going on would remove
+            // a namespace that still has runs.
+            if stopping.is_cancelled() {
                 return Ok(());
             }
-            // Always prove the namespace empty, including recovery after its deadline
-            // was persisted. Another node may have completed the same reclaim already.
-            self.deletion.reclaim_namespace_runs(namespace_id).await?;
-            let remove_after = loop {
-                let Some(mut deletion) = namespace.deletion else {
-                    return Ok(());
-                };
-                if let Some(deadline) = deletion.remove_after {
-                    break deadline;
+            // A repeat can have the same deadline. Even a revision can recur
+            // if another node removed and registered the same ID. Only the
+            // record we waited for may be removed after this last sweep.
+            if waited_for.as_ref() == Some(&namespace) {
+                match self.namespaces.remove_unchanged(&namespace).await {
+                    Err(error) if conflicts(&error) => continue,
+                    removed => return removed,
                 }
-                let delay = if deletion.delay.is_zero() {
-                    time::Duration::try_from(NAMESPACE_TOMBSTONE_OBSERVATION_GRACE)?
-                } else {
-                    deletion.delay
-                };
-                let deadline = deadline_after(clock.now(), delay);
+            }
+            // Reclaim can take hours. Its result cannot start the delay
+            // for a different deletion that arrived in the meantime.
+            if self.load_unless_stopping(&id, stopping).await?.as_ref() != Some(&namespace) {
+                continue;
+            }
+            let remove_after = if let Some(deadline) = deletion.remove_after {
+                deadline
+            } else {
+                let deadline = deadline_after(clock.now(), deletion.delay);
                 deletion.remove_after = Some(deadline);
                 namespace.deletion = Some(deletion);
-                match self
-                    .namespaces
-                    .replace(namespace.clone(), namespace.revision)
-                    .await
-                {
-                    Ok(_) => break deadline,
-                    Err(error)
-                        if error.downcast_ref::<tokeira_storage::NamespaceWriteError>()
-                            == Some(&tokeira_storage::NamespaceWriteError::Conflict) =>
-                    {
-                        // Never overwrite another node's deadline with a later one.
-                        let Some(stored) = self.namespaces.load_by_id(&id).await? else {
-                            return Ok(());
-                        };
-                        namespace = stored;
-                    }
+                let read = namespace.revision;
+                namespace = match self.namespaces.replace(namespace, read).await {
+                    Ok(saved) => saved,
+                    Err(error) if conflicts(&error) => continue,
                     Err(error) => return Err(error),
-                }
+                };
+                deadline
             };
-            tokeira_runtime::deadline::sleep_until(clock, remove_after).await;
-            let Some(current) = self.namespaces.load_by_id(&id).await? else {
-                return Ok(());
+            // Not counted from before the reclaim. `default` can have been removed,
+            // registered and deleted again meanwhile, and without a deadline its
+            // two records can be equal in every field: its ID is fixed, and its
+            // revisions begin at one again. Counted also if the deadline is over,
+            // because 0.9.1 sets one without waiting for the other nodes.
+            let noticed = tokio::time::Instant::now() + NAMESPACE_NOTICED_AFTER;
+            let waits = async {
+                tokeira_runtime::deadline::sleep_until(clock, remove_after).await;
+                tokio::time::sleep_until(noticed).await;
             };
-            if current.deletion.and_then(|deletion| deletion.remove_after) == Some(remove_after) {
-                self.namespaces.remove_by_id(namespace_id).await?;
+            if stopping.run_until_cancelled(waits).await.is_none() {
                 return Ok(());
             }
+            waited_for = Some(namespace);
         }
     }
 }
@@ -163,10 +280,13 @@ enum NamespaceSelector<'a> {
     Id(&'a str),
 }
 
-fn namespace_selector(req: &DeleteNamespaceRequest) -> EdgeResult<NamespaceSelector<'_>> {
-    match (&req.namespace, &req.namespace_id) {
+fn namespace_selector<'a>(
+    name: Option<&'a str>,
+    id: Option<&'a str>,
+) -> EdgeResult<NamespaceSelector<'a>> {
+    match (name, id) {
         (None, None) => Err(EdgeError::BadRequest(
-            "namespace or namespace ID is required".to_owned(),
+            "Namespace not set on request.".to_owned(),
         )),
         (Some(_), Some(_)) => Err(EdgeError::BadRequest(
             "Only one of namespace name or Id should be set on request.".to_owned(),
@@ -176,11 +296,36 @@ fn namespace_selector(req: &DeleteNamespaceRequest) -> EdgeResult<NamespaceSelec
     }
 }
 
+/// Only registration reserves names. Applying this to reads or removals
+/// would strand existing aliases.
+pub(crate) fn validate_search_attribute_name(name: &str) -> EdgeResult<()> {
+    crate::text_admission::check_text("SearchAttributeName", name)
+        .map_err(EdgeError::BadRequest)?;
+    // The standard catalog covers the system and predefined tables.
+    // The prefix and internal fields are also unavailable as aliases
+    // (common/searchattribute/sadefs/constants.go:126-143,170-199,299-310
+    // and service/frontend/errors.go:82,85 @ v1.32.0).
+    if name.starts_with("Temporal")
+        || matches!(
+            name,
+            "NamespaceId" | "MemoEncoding" | "Memo" | "VisibilityTaskKey"
+        )
+        || STANDARD_SEARCH_ATTRIBUTES
+            .iter()
+            .any(|attr| attr.name == name)
+    {
+        return Err(EdgeError::BadRequest(format!(
+            "Search attribute {name} is reserved by system."
+        )));
+    }
+    Ok(())
+}
+
 /// The name a deleted namespace takes: its name with `-deleted-` and a prefix of
 /// its ID, five characters to begin with and one more after each collision. At
 /// each length a name that already ends with that suffix is kept as it is, and
 /// that test comes before the collision lookup
-/// (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`).
+/// (`service/worker/deletenamespace/activities.go:171-205 @ v1.32.0`).
 async fn deleted_namespace_name(
     namespaces: &dyn NamespaceCache,
     namespace: &ResolvedNamespace,
@@ -207,6 +352,30 @@ async fn deleted_namespace_name(
     )))
 }
 
+/// The refusal of a deletion before which the endpoints couldn't be read. The cause is
+/// in the log, as with v1.32.0, whose workflow tries for five minutes before it gives up
+/// (`service/worker/deletenamespace/activities.go:117-121`,
+/// `service/worker/deletenamespace/workflow.go:57-61 @ v1.32.0`). Here the caller hears
+/// at once whether another try can help.
+fn unlisted_endpoints(error: NexusEndpointStoreError, namespace: &ResolvedNamespace) -> EdgeError {
+    tracing::error!(
+        namespace = %namespace.name,
+        namespace_id = %namespace.namespace_id.0,
+        ?error,
+        "a namespace isn't deleted, because the Nexus endpoints can't be read"
+    );
+    if let NexusEndpointStoreError::Store(cause) = error {
+        match EdgeError::from(cause) {
+            EdgeError::Internal(_) => {}
+            classified => return classified,
+        }
+    }
+    EdgeError::Internal(format!(
+        "unable to list Nexus endpoints for namespace {}",
+        namespace.name
+    ))
+}
+
 fn namespace_delete_delay(explicit: Option<Duration>) -> Duration {
     explicit.unwrap_or(DEFAULT_NAMESPACE_DELETE_DELAY)
 }
@@ -217,13 +386,27 @@ pub struct SearchAttributeDefinition {
     pub attr_type: String,
 }
 
+/// First failover version of a cluster without peers. v1.32.0 refuses a
+/// configuration with zero, and its own single-cluster ones have this value
+/// (common/cluster/metadata.go:508-511 and
+/// common/config/config_template_embedded.yaml:344,350 @ v1.32.0).
+pub(crate) const INITIAL_FAILOVER_VERSION: i64 = 1;
+/// How far one failover would raise the version, from the same configurations.
+pub(crate) const FAILOVER_VERSION_INCREMENT: i64 = 10;
+
+/// What the running node knows about its cluster, for `GetClusterInfo` and
+/// `ListClusters`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterInfo {
+    /// The configured name, which is also the cluster's ID. No generated ID is
+    /// stored, and the name is the same after a restart and on every node.
     pub cluster_name: String,
+    /// Advertisable gRPC endpoint, empty when this deployment has no public listener.
+    pub address: String,
     pub version: String,
-    pub notes: Vec<String>,
     pub shard_count: i32,
-    pub supported_clients: BTreeMap<String, String>,
+    /// The store that holds both the executions and their visibility records.
+    pub store: String,
 }
 
 #[async_trait]
@@ -241,14 +424,28 @@ pub trait OperatorApi: Send + Sync + 'static {
         attr: SearchAttributeDefinition,
     ) -> Result<()>;
 
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()>;
+    /// Check an exact alias before treating a SQL field name as non-custom.
+    async fn has_custom_attribute(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool>;
+
+    /// Remove the validated set together, scoped to the namespace authorized by the edge.
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()>;
 
     /// Seed a namespace's system/predefined search attributes so visibility
     /// queries in it resolve the map-backed predefined fields. Invoked when a
     /// namespace is registered; must be idempotent. Predefined attributes are
     /// registered only in the visibility store's registry, never the user catalog,
     /// so they never surface as user-defined attributes in `list_search_attributes`
-    /// (`common/searchattribute/sadefs/constants.go @ v1.31.0`). The default is a
+    /// (`common/searchattribute/sadefs/constants.go @ v1.32.0`). The default is a
     /// no-op for implementations without a visibility store (e.g. test/in-memory
     /// catalogs); the store-backed implementation overrides it.
     async fn seed_predefined_search_attributes(
@@ -276,18 +473,27 @@ impl InMemoryOperatorApi {
         Self {
             cluster_info: RwLock::new(ClusterInfo {
                 cluster_name: cluster_name.into(),
+                address: String::new(),
                 version: server_version.into(),
-                notes: vec!["in-memory operator api".to_string()],
                 shard_count: 1,
-                supported_clients: BTreeMap::from([
-                    ("temporal-go".to_string(), ">=1.26.0".to_string()),
-                    ("temporal-java".to_string(), ">=1.22.0".to_string()),
-                    ("temporal-python".to_string(), ">=1.6.0".to_string()),
-                    ("temporal-typescript".to_string(), ">=1.10.0".to_string()),
-                ]),
+                store: "in-memory".to_string(),
             }),
             attrs: RwLock::new(BTreeMap::new()),
         }
+    }
+    /// Supply the effective placement, listener and store before sharing the
+    /// catalog. Only the catalog itself is always in memory.
+    pub fn with_cluster_metadata(
+        mut self,
+        shard_count: i32,
+        address: String,
+        store: impl Into<String>,
+    ) -> Self {
+        let info = self.cluster_info.get_mut();
+        info.shard_count = shard_count;
+        info.address = address;
+        info.store = store.into();
+        self
     }
 }
 
@@ -327,11 +533,50 @@ impl OperatorApi for InMemoryOperatorApi {
         Ok(())
     }
 
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()> {
+    async fn has_custom_attribute(
+        &self,
+        namespace: &str,
+        _namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .attrs
+            .read()
+            .await
+            .get(namespace)
+            .is_some_and(|attrs| attrs.contains_key(name)))
+    }
+
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        _namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
         if let Some(attrs) = self.attrs.write().await.get_mut(namespace) {
-            attrs.remove(attr_name);
+            for name in names {
+                attrs.remove(name);
+            }
         }
         Ok(())
+    }
+}
+
+// SQL preallocates these names even when a namespace has no custom aliases
+// (common/searchattribute/sadefs/constants.go:253-261,352-365 @ v1.32.0).
+fn sql_field(name: &str) -> bool {
+    let Some((kind, suffix)) = name.split_at_checked(name.len().saturating_sub(2)) else {
+        return false;
+    };
+    match kind {
+        "Keyword" => matches!(
+            suffix,
+            "01" | "02" | "03" | "04" | "05" | "06" | "07" | "08" | "09" | "10"
+        ),
+        "Bool" | "Int" | "Double" | "Datetime" | "Text" | "KeywordList" => {
+            matches!(suffix, "01" | "02" | "03")
+        }
+        _ => false,
     }
 }
 
@@ -348,6 +593,9 @@ pub struct OperatorService {
     /// `*NexusEndpoint(s)` RPCs, each gated through the operator interceptor below.
     nexus_endpoints: Option<Arc<NexusEndpointAdmin>>,
     namespace_deletion: Option<NamespaceDeletionConfig>,
+    /// Nodes of both releases read the attribute registry until an upgrade is
+    /// finished, and the one before can't take a removal.
+    shared_forms: SharedFormsHandle,
 }
 
 impl std::fmt::Debug for OperatorService {
@@ -363,7 +611,16 @@ impl OperatorService {
             interceptors,
             nexus_endpoints: None,
             namespace_deletion: None,
+            shared_forms: SharedFormsHandle::new(SharedForms::Current),
         }
+    }
+
+    /// Follow the process's answer about an upgrade. Without it the service
+    /// takes the store for one that no earlier release shares, so a node that
+    /// serves a durable store always gives its own.
+    pub fn with_shared_forms(mut self, shared_forms: SharedFormsHandle) -> Self {
+        self.shared_forms = shared_forms;
+        self
     }
 
     /// Attach the Nexus endpoint admin, enabling the `*NexusEndpoint(s)` RPCs.
@@ -399,43 +656,55 @@ impl OperatorService {
             .ok_or_else(|| EdgeError::Unimplemented("delete_namespace".to_owned()))
     }
 
-    /// Mark, rename, and asynchronously reclaim a namespace, in v1.31.0's order:
+    /// Mark, rename, and asynchronously reclaim a namespace, in v1.32.0's order:
     /// refuse the system namespace, refuse a namespace a Nexus endpoint targets,
     /// mark it deleted whatever its state, rename it unless it already carries
     /// its deleted suffix, then start the reclaim with the request's delay
     /// (`service/worker/deletenamespace/workflow.go:82-197`;
-    /// `service/worker/deletenamespace/activities.go:99-205 @ v1.31.0`).
+    /// `service/worker/deletenamespace/activities.go:99-205 @ v1.32.0`).
     ///
     /// Resolve persistence directly and conditionally replace the read revision,
     /// retaining the ID (`service/worker/deletenamespace/activities.go:143-163,
-    /// 207-219 @ v1.31.0`).
+    /// 207-219 @ v1.32.0`).
     ///
     /// A namespace an update marked deleted is renamed like any other. A delete
     /// repeated while a reclaim is in progress replaces that deletion: the new
     /// delay applies and the removal deadline is computed afresh, as the reclaim
     /// workflow is started under terminate-if-running
-    /// (`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.32.0`).
     ///
     /// The response waits for mark-and-rename but not execution reclaim, matching
     /// `DeleteNamespaceWorkflow` starting `ReclaimResourcesWorkflow` and returning
-    /// after the child starts (`service/worker/deletenamespace/workflow.go @ v1.31.0`).
+    /// after the child starts (`service/worker/deletenamespace/workflow.go @ v1.32.0`).
     pub async fn delete_namespace(
         &self,
         headers: &HeaderMap,
         req: DeleteNamespaceRequest,
     ) -> EdgeResult<DeleteNamespaceResponse> {
-        let _ctx = self
-            .interceptors
-            .begin(
-                headers,
-                req.namespace.as_deref(),
-                Action::DeleteNamespace,
-                false,
-            )
-            .await?;
-        let config = self.namespace_deletion()?.clone();
+        self.delete_namespace_with_delay(
+            headers,
+            req.namespace.as_deref(),
+            req.namespace_id.as_deref(),
+            || Ok(req.namespace_delete_delay),
+        )
+        .await
+    }
 
-        let mut namespace = match namespace_selector(&req)? {
+    /// The wire delay belongs to the handler. Even a malformed duration must
+    /// follow authorization and selector lookup (common/rpc/interceptor/namespace_validator.go:287-300 @ v1.32.0).
+    pub(crate) async fn delete_namespace_with_delay(
+        &self,
+        headers: &HeaderMap,
+        name: Option<&str>,
+        id: Option<&str>,
+        delay: impl FnOnce() -> EdgeResult<Option<Duration>>,
+    ) -> EdgeResult<DeleteNamespaceResponse> {
+        self.interceptors
+            .begin(headers, name, Action::DeleteNamespace, false)
+            .await?;
+        let selector = namespace_selector(name, id)?;
+        let config = self.namespace_deletion()?.clone();
+        let mut namespace = match selector {
             NamespaceSelector::Name(name) => config
                 .namespaces
                 .load(name)
@@ -450,6 +719,7 @@ impl OperatorService {
                 .ok_or_else(|| EdgeError::NamespaceNotFound(namespace_id.to_owned()))?,
         };
 
+        let delay = delay()?;
         if namespace.name == "temporal-system" {
             return Err(EdgeError::FailedPrecondition(
                 "unable to delete system namespace".to_owned(),
@@ -458,19 +728,15 @@ impl OperatorService {
 
         let namespace_id = namespace.namespace_id;
 
-        // v1.31.0's `frontend.allowDeleteNamespaceIfNexusEndpointTarget` lifts
+        // v1.32.0's `frontend.allowDeleteNamespaceIfNexusEndpointTarget` lifts
         // this refusal and defaults to false; Tokeira pins the default
         // (`service/worker/deletenamespace/activities.go:106-134`;
-        // `common/dynamicconfig/constants.go:936-940 @ v1.31.0`).
+        // `common/dynamicconfig/constants.go:1025-1029 @ v1.32.0`).
         if let Some(endpoints) = &self.nexus_endpoints
             && let Some(endpoint) = endpoints
                 .endpoint_targeting_namespace(&namespace_id.0.to_string())
-                .map_err(|_| {
-                    EdgeError::Internal(format!(
-                        "unable to list Nexus endpoints for namespace {}",
-                        namespace.name
-                    ))
-                })?
+                .await
+                .map_err(|error| unlisted_endpoints(error, &namespace))?
         {
             return Err(EdgeError::FailedPrecondition(format!(
                 "cannot delete a namespace that is a target of a Nexus endpoint {endpoint}"
@@ -483,7 +749,7 @@ impl OperatorService {
         // Always a new deletion: a repeat restarts the reclaim with this
         // request's delay and no deadline yet.
         namespace.deletion = Some(NamespaceDeletion {
-            delay: time::Duration::try_from(namespace_delete_delay(req.namespace_delete_delay))
+            delay: time::Duration::try_from(namespace_delete_delay(delay))
                 .unwrap_or(time::Duration::MAX),
             remove_after: None,
         });
@@ -495,8 +761,11 @@ impl OperatorService {
 
         let response_name = deleted_name;
         let clock = self.interceptors.clock().clone();
+        let stopping = self.interceptors.stopping();
         self.interceptors.spawn_request(async move {
-            config.finish_deletion(namespace_id, clock.as_ref()).await;
+            config
+                .finish_deletion(namespace_id, clock.as_ref(), &stopping)
+                .await;
         });
 
         Ok(DeleteNamespaceResponse {
@@ -507,18 +776,24 @@ impl OperatorService {
     /// Resume durable deletion intents only for stacks running background work.
     /// Only a record with a deletion in progress is resumed: a namespace that an
     /// update marked deleted has none and keeps its runs
-    /// (`service/frontend/namespace_handler.go:434-440 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:472-478 @ v1.32.0`).
     /// Each record supplies its immutable ID, delay and committed removal deadline,
     /// replacing the durable workflow/timer in
-    /// `service/worker/deletenamespace/reclaimresources/workflow.go:157-200 @ v1.31.0`.
+    /// `service/worker/deletenamespace/reclaimresources/workflow.go:157-200 @ v1.32.0`.
     /// Cancellation stops this node; another node or restart can finish the record.
-    pub async fn resume_namespace_deletions(
-        &self,
-        cancel: tokio_util::sync::CancellationToken,
-    ) -> EdgeResult<()> {
+    /// It doesn't wait for a read that the store is still to answer. It does wait for
+    /// a write, so when this returns, nothing of the deletions is under way any more.
+    pub async fn resume_namespace_deletions(&self, cancel: CancellationToken) -> EdgeResult<()> {
         let config = self.namespace_deletion()?.clone();
         let records = loop {
-            match config.namespaces.list_all().await {
+            // This service holds the whole engine. An engine that its host has
+            // dropped would keep its memory, and go on using the store, for as
+            // long as the store takes to answer. Nothing is lost with a read.
+            let listed = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                listed = config.namespaces.list_all() => listed,
+            };
+            match listed {
                 Ok(records) => break records,
                 Err(error) => {
                     tracing::warn!(%error, "namespace deletion enumeration failed; retrying");
@@ -536,22 +811,21 @@ impl OperatorService {
         {
             let config = config.clone();
             let clock = self.interceptors.clock().clone();
+            let stopping = cancel.clone();
             tasks.spawn(async move {
                 config
-                    .finish_deletion(namespace.namespace_id, clock.as_ref())
+                    .finish_deletion(namespace.namespace_id, clock.as_ref(), &stopping)
                     .await;
             });
         }
-        loop {
-            tokio::select! {
-                _ = cancel.cancelled() => return Ok(()),
-                result = tasks.join_next() => match result {
-                    None => return Ok(()),
-                    Some(Ok(())) => {},
-                    Some(Err(error)) => return Err(EdgeError::Internal(format!("namespace deletion task failed: {error}"))),
-                }
-            }
+        // Each ends by itself at the cancellation. Dropping the set would cut
+        // off a write.
+        while let Some(result) = tasks.join_next().await {
+            result.map_err(|error| {
+                EdgeError::Internal(format!("namespace deletion task failed: {error}"))
+            })?;
         }
+        Ok(())
     }
 
     pub async fn cluster_info(&self, headers: &HeaderMap) -> EdgeResult<ClusterInfo> {
@@ -579,47 +853,184 @@ impl OperatorService {
             .map_err(EdgeError::from)
     }
 
+    /// Register one typed definition under the same admission policy as a wire map.
     pub async fn upsert_search_attribute(
         &self,
         headers: &HeaderMap,
         namespace: &str,
         attr: SearchAttributeDefinition,
     ) -> EdgeResult<()> {
-        let _ctx = self
-            .interceptors
-            .begin(headers, Some(namespace), Action::AddSearchAttributes, false)
-            .await?;
-
-        self.api
-            .upsert_search_attribute(namespace, attr)
-            .await
-            .map_err(EdgeError::from)
+        self.add_search_attributes(
+            headers,
+            namespace,
+            std::iter::once_with(|| {
+                validate_search_attribute_name(&attr.name)?;
+                Ok((attr.name, Some(attr.attr_type)))
+            }),
+        )
+        .await
     }
 
-    pub async fn remove_search_attribute(
+    /// Admit the entire map once. Delay wire conversion until admission and
+    /// collect all definitions before committing any individual registration
+    /// (service/frontend/operator_handler.go:149-160,261-264 @ v1.32.0).
+    pub(crate) async fn add_search_attributes(
         &self,
         headers: &HeaderMap,
         namespace: &str,
-        attr_name: &str,
+        attributes: impl Iterator<Item = EdgeResult<(String, Option<String>)>>,
     ) -> EdgeResult<()> {
-        let _ctx = self
+        let ctx = self
             .interceptors
             .begin(
                 headers,
-                Some(namespace),
+                (!namespace.is_empty()).then_some(namespace),
+                Action::AddSearchAttributes,
+                false,
+            )
+            .await?;
+        let definitions = attributes.collect::<EdgeResult<Vec<_>>>()?;
+        if definitions.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "SearchAttributes are not set on request.".into(),
+            ));
+        }
+        if namespace.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "Namespace is not set on request.".into(),
+            ));
+        }
+        // SQL skips existing aliases even if the requested type differs.
+        // Resolve the whole map before writing so iteration order cannot
+        // leave a partial registration when a new alias has no matching
+        // field (service/frontend/operator_handler.go:277-318,
+        // common/searchattribute/sadefs/constants.go:253-269,370-373 and
+        // service/frontend/errors.go:98 @ v1.32.0).
+        let namespace_id = ctx.namespace_id()?;
+        let mut pending = Vec::new();
+        for (name, kind) in definitions {
+            if self
+                .api
+                .has_custom_attribute(namespace, namespace_id, &name)
+                .await?
+            {
+                tracing::warn!(namespace, alias = %name, "search attribute already exists");
+                continue;
+            }
+            let Some(attr_type) = kind else {
+                return Err(EdgeError::BadRequest(
+                    "Unable to create search attributes: cannot have more than 0 search attribute of type Unspecified.".into(),
+                ));
+            };
+            pending.push(SearchAttributeDefinition { name, attr_type });
+        }
+        for definition in pending {
+            self.api
+                .upsert_search_attribute(namespace, definition)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Single-cluster deployments have no remote membership to change.
+    /// Cluster administration permission still precedes the refusal
+    /// (common/api/metadata.go:200-201 @ v1.32.0).
+    pub(crate) async fn admit_remote_cluster(
+        &self,
+        headers: &HeaderMap,
+        action: Action,
+    ) -> EdgeResult<()> {
+        self.interceptors
+            .begin(headers, None, action, false)
+            .await?;
+        Ok(())
+    }
+
+    /// Authorize the operator RPC separately from WorkflowService discovery.
+    pub async fn list_clusters(&self, headers: &HeaderMap) -> EdgeResult<ClusterInfo> {
+        self.interceptors
+            .begin(headers, None, Action::ListClusters, false)
+            .await?;
+        self.api.cluster_info().await.map_err(EdgeError::from)
+    }
+
+    /// Validate in request order before changing any definition. A nonempty
+    /// namespace is resolved even for an empty list. The SQL handler checks
+    /// an omitted namespace only after the list (common/rpc/interceptor/namespace_validator.go:303-314
+    /// and service/frontend/operator_handler.go:335-342,431-467 @ v1.32.0).
+    pub async fn remove_search_attributes(
+        &self,
+        headers: &HeaderMap,
+        namespace: &str,
+        names: Vec<String>,
+    ) -> EdgeResult<()> {
+        let ctx = self
+            .interceptors
+            .begin(
+                headers,
+                (!namespace.is_empty()).then_some(namespace),
                 Action::RemoveSearchAttributes,
                 false,
             )
             .await?;
-
+        if names.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "SearchAttributes are not set on request.".into(),
+            ));
+        }
+        if namespace.is_empty() {
+            return Err(EdgeError::BadRequest(
+                "Namespace is not set on request.".into(),
+            ));
+        }
+        let namespace_id = ctx.namespace_id()?;
+        let mut unique = BTreeSet::new();
+        for name in names {
+            if unique.contains(&name) {
+                continue;
+            }
+            // Standard names never identify custom aliases. A predefined
+            // field like BuildIds shares the registry with custom fields.
+            // A SQL slot like Bool01 can itself be an alias
+            // (service/frontend/operator_handler.go:443-459 @ v1.32.0).
+            let protected = STANDARD_SEARCH_ATTRIBUTES
+                .iter()
+                .any(|attr| attr.name == name)
+                || (sql_field(&name)
+                    && !self
+                        .api
+                        .has_custom_attribute(namespace, namespace_id, &name)
+                        .await?);
+            if protected {
+                return Err(EdgeError::BadRequest(format!(
+                    "Unable to remove non-custom search attributes: {name}."
+                )));
+            }
+            unique.insert(name);
+        }
+        // 0.9.1 keeps an attribute in memory after its row is gone, and then
+        // can't publish a run that carries it until another node takes over the
+        // run's partition. A name that no attribute has removes nothing, so it
+        // succeeds as always (`removeSearchAttributesSQL`,
+        // service/frontend/operator_handler.go:443-463 @ v1.32.0). One read
+        // answers for every name: the list holds just what an operator added.
+        if let Err(not_finished) = self.shared_forms.require_current() {
+            let registered = self.api.list_search_attributes(Some(namespace)).await?;
+            return if registered.iter().any(|attr| unique.contains(&attr.name)) {
+                Err(not_finished.into())
+            } else {
+                Ok(())
+            };
+        }
+        let names = unique.into_iter().collect::<Vec<_>>();
         self.api
-            .remove_search_attribute(namespace, attr_name)
+            .remove_search_attributes(namespace, namespace_id, &names)
             .await
             .map_err(EdgeError::from)
     }
 
     // === Nexus endpoint admin (global resources; authz-gated like every other
-    // operator RPC). All five require cluster Admin in v1.31.0, including Get/List.
+    // operator RPC). All five require cluster Admin in v1.32.0, including Get/List.
     // `namespace = None` because endpoints are cluster-global. Each
     // first passes the operator interceptor, then delegates to the admin — closing
     // the gap where the bare gRPC stubs bypassed authorization entirely. ===
@@ -702,9 +1113,9 @@ mod tests {
         );
     }
 
-    /// The rename follows v1.31.0's loop: at each prefix length the already
+    /// The rename follows v1.32.0's loop: at each prefix length the already
     /// suffixed test comes first, then the collision lookup
-    /// (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/activities.go:171-205 @ v1.32.0`).
     #[tokio::test]
     async fn deleted_namespace_name_follows_the_v1_31_0_loop() {
         let id = uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap();
@@ -796,12 +1207,12 @@ mod tests {
                 namespace_delete_delay: None,
             };
             prop_assert_eq!(
-                namespace_selector(&request).is_ok(),
+                namespace_selector(request.namespace.as_deref(), request.namespace_id.as_deref()).is_ok(),
                 request.namespace.is_some() ^ request.namespace_id.is_some()
             );
         }
 
-        /// Explicit request presence always wins over the v1.31.0 zero default.
+        /// Explicit request presence always wins over the v1.32.0 zero default.
         // Feature: api-conformance-namespace-full, Property 4: delete-delay precedence controls final removal
         #[test]
         fn explicit_namespace_delete_delay_has_precedence(millis in 0_u64..1_000_000) {

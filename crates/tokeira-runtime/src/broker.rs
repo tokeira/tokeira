@@ -10,7 +10,7 @@
 //!
 //! Workflow tasks and direct query tasks share the same poll wake path because
 //! Temporal SDKs only poll `PollWorkflowTaskQueue` for both surfaces
-//! (`service/matching/matching_engine.go:1084 @ v1.31.0`). Work enters a
+//! (`service/matching/matching_engine.go:1116 @ v1.32.0`). Work enters a
 //! *sticky* tier only when that worker has polled recently or is actively
 //! parked. Otherwise publication immediately selects the supplied normal-queue
 //! fallback. A pending WFT deadline is a timeout fence, not an affinity expiry;
@@ -50,16 +50,21 @@ use tokeira_storage::test_hooks::{HintGate, Rediscovery, ResourceKey};
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    pin::Pin,
     sync::{
-        Arc, RwLock as StdRwLock,
+        Arc, Mutex as StdMutex, RwLock as StdRwLock,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll, ready},
 };
 
 use anyhow::Result;
 use time::OffsetDateTime;
 use tokeira_clock::{Clock, system_clock};
-use tokeira_storage::{DeliveryOrder, DispatchableActivityTask, DispatchableWorkflowTask};
+use tokeira_storage::{
+    DeliveryOrder, DispatchableActivityTask, DispatchableWorkflowTask, StoredRoutingConfig,
+    WorkerDeploymentVersionKey,
+};
 use tokeira_types::{
     LogicalTaskSeq, NamespaceId, QueueKey, RunKey, ShardId, TaskQueueName, WorkerComputeQueueKey,
     WorkerComputeTaskType, WorkerIdentity,
@@ -72,13 +77,16 @@ use tokio::{
 use crate::{
     ConfiguredDeliveryModeProvider, DeliveryMetrics, DeliveryModeProvider, DeliveryOrdering,
     DemandMatchKind, DemandObservation, DemandObservationSink, DisabledWorkerComputeSink,
-    DispatchEligibility, DispatchRateLimits, InMemoryTaskQueueConfigStore, QueryResult, QueryTask,
+    DispatchEligibility, DispatchRateLimits, InMemoryTaskQueueConfigStore, QueryTask,
     StartedWorkflowTask, TaskQueueConfigEntry, TaskQueueConfigKey, TaskQueueConfigKind,
     TaskQueueConfigStore, WorkerComputeQueueMetrics,
     activity_offers::{ActivityOfferReservation, ActivityOfferToken, ActivityOffers, incarnation},
+    denied_workers::DeniedWorkers,
+    deployment_registry::RoutingSnapshot,
     discovery::{QueueHome, QueueHomeProvider},
     effective_priority, metrics as runtime_metrics,
-    poller_scaling::{self, PollMatch, ScalingBook, TaskRates},
+    poller_scaling::{self, MatchBacklog, PollMatch, QueueScaling, ScalingBook, TaskSource},
+    runtime::queue_stats::{PolledVersion, Versions},
     task_ordering::DEFAULT_PRIORITY_KEY,
     workflow_offers::{
         OfferAdmission, OfferAdmissionInput, OfferKey, OfferReservation, OfferRevision,
@@ -86,10 +94,90 @@ use crate::{
     },
 };
 
+// Query cancellation runs in Drop. Only the broker may take both locks,
+// always broker first. Neither claiming nor withdrawing waits on I/O.
+#[derive(Debug, Default)]
+struct QueryOffers {
+    next: u64,
+    queues: HashMap<QueueKey, BTreeMap<u64, QueryTask>>,
+    // Index only offers that follow current or ramping traffic.
+    routes: HashMap<u64, Arc<RoutingSnapshot>>,
+    holds: HashMap<u64, crate::NexusQueueHold>,
+}
+
+/// Holds one offer until the worker takes it or the matching attempt ends.
+/// Dropping it after a claim leaves the worker's reply channel alone.
+#[must_use]
+#[derive(Debug)]
+pub struct QueryOffer {
+    offers: Arc<StdMutex<QueryOffers>>,
+    polls: QueryPollQueue,
+    queue: QueueKey,
+    id: u64,
+}
+
+impl QueryOffer {
+    pub(crate) fn withdraw(&self) -> Option<QueryTask> {
+        self.withdraw_if(|_| true)
+    }
+
+    fn withdraw_if(&self, eligible: impl FnOnce(&QueryTask) -> bool) -> Option<QueryTask> {
+        let mut offers = self.offers.lock().expect("query offers poisoned");
+        let queue = offers.queues.get_mut(&self.queue)?;
+        if !eligible(queue.get(&self.id)?) {
+            return None;
+        }
+        let task = queue.remove(&self.id);
+        if queue.is_empty() {
+            offers.queues.remove(&self.queue);
+        }
+        offers.routes.remove(&self.id);
+        offers.holds.remove(&self.id);
+        task
+    }
+}
+
+impl Drop for QueryOffer {
+    fn drop(&mut self) {
+        // A caller leaving without another poll must free its own payload
+        // (service/matching/matcher_data.go:295-309 @ v1.32.0).
+        self.withdraw();
+    }
+}
+
+// Unmatched queries use poll starts on the selected physical queue. Sticky
+// availability also observes completed polls and uses a shorter window
+// (service/matching/matcher_data.go:322-328,603-607,
+// common/dynamicconfig/constants.go:1456-1460 @ v1.32.0).
+const QUERY_POLLER_WINDOW: Duration = Duration::from_secs(20);
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum QueryPollQueue {
+    Normal(QueueKey),
+    Sticky(NamespaceId, TaskQueueName),
+}
+
+impl QueryPollQueue {
+    fn of(queue: &QueueKey, sticky: bool) -> Self {
+        // A sticky partition cannot select a deployment, even if the
+        // poll names one (common/tqid/task_queue_id.go:308-315 @ v1.32.0).
+        if sticky {
+            Self::Sticky(queue.namespace_id, queue.task_queue.clone())
+        } else {
+            Self::Normal(queue.clone())
+        }
+    }
+}
+
 const STICKY_POLLER_AVAILABILITY_WINDOW: Duration = Duration::from_secs(10);
 
 #[cfg(test)]
 mod admission_tests;
+mod ready;
+#[cfg(test)]
+mod scaling_tests;
+
+use ready::{OrderedReady, Ready, ReadyQueues};
 
 struct AdmissionOutcome(Option<OfferSource>);
 
@@ -133,11 +221,14 @@ pub struct InMemoryBroker {
     #[cfg(feature = "test-support")]
     hint_tasks: crate::RuntimeShutdownHandle,
     inner: Arc<Mutex<BrokerState>>,
+    /// Tasks that [`TakenTaskStart`] has given up, until [`Self::expire_locked`] has them
+    /// wait again.
+    given_up: Arc<StdMutex<Vec<TimestampedWorkflowTask>>>,
     policy: Arc<BrokerPolicy>,
     queue_homes: Option<Arc<dyn QueueHomeProvider>>,
     capacity_changed: Arc<Notify>,
     retirement_changed: Arc<Notify>,
-    /// Judges sticky-query deadlines and backlog age. It must be the clock the
+    /// Judges query deadlines and backlog age. It must be the clock the
     /// runtime stamps those deadlines and `scheduled_at` with.
     clock: Arc<dyn Clock>,
 }
@@ -179,25 +270,67 @@ impl std::fmt::Debug for InMemoryActivityBroker {
 }
 
 /// Live backlog shape used by matching diagnostics and poller scaling.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct BrokerBacklogStats {
     /// Number of runnable tasks currently held by the disposable broker.
     pub count: usize,
     /// Age of the oldest runnable task, or zero for an empty queue.
     pub oldest_age: Duration,
+    /// Admissions per second, including work already handed out.
+    pub add_rate: f32,
+    /// Handouts per second over the same interval as admissions.
+    pub dispatch_rate: f32,
+    /// True across all bands when a ready match was recently delayed.
+    pub rate_limiting_active: bool,
 }
 
-/// Live broker backlog grouped by effective priority band.
+impl BrokerBacklogStats {
+    /// Combine independent sources without diluting a busy queue's rates
+    /// or hiding a limit on one source (common/taskqueue/stats.go:9-18 @ v1.32.0).
+    pub fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.oldest_age = self.oldest_age.max(other.oldest_age);
+        self.add_rate += other.add_rate;
+        self.dispatch_rate += other.dispatch_rate;
+        self.rate_limiting_active |= other.rate_limiting_active;
+    }
+}
+
+/// Counts and oldest ages use the effective delivery priority. Add and
+/// dispatch rates use each task's own priority key, with zero mapped to the
+/// default. The rate-limit flag applies to the whole physical queue
+/// (service/matching/physical_task_queue_manager.go:687-701,963-988 @ v1.32.0).
 pub type PriorityBacklogStats = BTreeMap<i32, BrokerBacklogStats>;
 
-/// The priority key a task with `priority` counts its add and dispatch rates
-/// under. v1.31.0 keys its rate trackers by the task's own priority key
-/// whatever the queue's delivery mode, so unlike a delivery order's key this
-/// is never folded to the default when priority is off; a task without a key
-/// counts under the default (`getOrCreateTaskTracker`,
-/// `physical_task_queue_manager.go:581, 903-915` @ v1.31.0).
+/// What the memory of a task queue's home has on one physical queue. Stored tasks
+/// are not in it, because every node can read those itself.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HeldQueueStats {
+    /// Rates, and the counts and ages of the tasks that aren't stored.
+    pub bands: PriorityBacklogStats,
+    /// The rate-limit flag of every band. It is also here because a queue can be
+    /// held back while only its stored tasks have priorities to show.
+    pub rate_limited: bool,
+}
+
+impl From<PriorityBacklogStats> for HeldQueueStats {
+    fn from(bands: PriorityBacklogStats) -> Self {
+        Self {
+            rate_limited: bands.values().any(|band| band.rate_limiting_active),
+            bands,
+        }
+    }
+}
+
+// Delivery ordering can fold priorities, but rates use the task's own
+// key, defaulting only zero (service/matching/task.go:329-336 and
+// service/matching/physical_task_queue_manager.go:531-533,963-988 @ v1.32.0).
 fn rate_priority_key(priority: Option<&tokeira_kernel::Priority>) -> i32 {
-    match priority.map_or(0, |priority| priority.priority_key) {
+    rate_key_or_default(priority.map_or(0, |priority| priority.priority_key))
+}
+
+fn rate_key_or_default(key: i32) -> i32 {
+    match key {
         0 => DEFAULT_PRIORITY_KEY,
         key => key,
     }
@@ -223,38 +356,31 @@ fn add_priority_stat(stats: &mut PriorityBacklogStats, priority_key: i32, age: D
         .or_insert(BrokerBacklogStats {
             count: 1,
             oldest_age: age,
+            ..Default::default()
         });
 }
 
-fn aggregate_priority_stats(stats: &PriorityBacklogStats) -> BrokerBacklogStats {
-    stats
-        .values()
-        .fold(BrokerBacklogStats::default(), |mut aggregate, band| {
-            aggregate.count += band.count;
-            aggregate.oldest_age = aggregate.oldest_age.max(band.oldest_age);
-            aggregate
-        })
+/// Total the priority bands from a single snapshot, including drained bands
+/// whose rate windows still contain events.
+pub fn aggregate_priority_stats(stats: &PriorityBacklogStats) -> BrokerBacklogStats {
+    let mut total = BrokerBacklogStats::default();
+    for band in stats.values() {
+        total.merge(*band);
+    }
+    total
 }
 
-pub(crate) fn merge_priority_stats(
-    target: &mut PriorityBacklogStats,
-    source: PriorityBacklogStats,
-) {
+/// Absorb another physical source into the corresponding priority bands.
+pub fn merge_priority_stats(target: &mut PriorityBacklogStats, source: PriorityBacklogStats) {
     for (priority_key, band) in source {
-        target
-            .entry(priority_key)
-            .and_modify(|current| {
-                current.count += band.count;
-                current.oldest_age = current.oldest_age.max(band.oldest_age);
-            })
-            .or_insert(band);
+        target.entry(priority_key).or_default().merge(band);
     }
 }
 
 struct ActivityBrokerState {
     acquisitions: BTreeMap<(ShardId, u64), QueueHome>,
     offers: ActivityOffers,
-    ready: HashMap<QueueKey, OrderedReady<TimestampedActivityTask>>,
+    ready: ReadyQueues<TimestampedActivityTask>,
     enqueued: HashSet<tokeira_storage::ActivityIncarnation>,
     /// Last successful claim per physical queue.
     ///
@@ -263,7 +389,7 @@ struct ActivityBrokerState {
     /// distinction: older entries in a healthy backlog naturally outlive the
     /// grace window while earlier entries are processed. Temporal keeps such
     /// spooled work in one reader/ack lifecycle until each task is completed
-    /// (`service/matching/backlog_manager.go:165-231 @ v1.31.0`); the
+    /// (`service/matching/backlog_manager.go:165-231 @ v1.32.0`); the
     /// process-local timestamp preserves that progress property across
     /// Tokeira's live-broker/durable-backlog split.
     last_take_at: HashMap<QueueKey, Instant>,
@@ -271,12 +397,20 @@ struct ActivityBrokerState {
     waiter_counts: HashMap<QueueKey, Arc<AtomicUsize>>,
     /// Per-queue wake handles (see the module's "Per-queue wake pattern").
     wakes: HashMap<QueueKey, Arc<Notify>>,
-    denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
+    denied_workers: DeniedWorkers,
+    /// See [`BrokerState::polls_stopped`].
+    polls_stopped: bool,
     rate_origin: Instant,
     rate_limits: DispatchRateLimits,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: ScalingBook<QueueKey>,
+    waiting_routes: WaitingRoutes<ActivityRouting>,
 }
+
+/// Everything in a listing that decides where an activity queue's tasks wait: the
+/// queue's own split, and the versions that serve it, which keep the activities
+/// of the runs that are pinned to them.
+pub(crate) type ActivityRouting = (StoredRoutingConfig, BTreeSet<WorkerDeploymentVersionKey>);
 
 #[cfg(test)]
 #[path = "broker/activity_queue_home_retirement_tests.rs"]
@@ -297,17 +431,31 @@ impl Default for ActivityBrokerState {
         Self {
             acquisitions: BTreeMap::new(),
             offers: ActivityOffers::default(),
-            ready: HashMap::new(),
+            ready: ReadyQueues::default(),
             enqueued: HashSet::new(),
             last_take_at: HashMap::new(),
             ordering: DeliveryOrdering::default(),
             waiter_counts: HashMap::new(),
             wakes: HashMap::new(),
-            denied_workers: HashSet::new(),
+            denied_workers: DeniedWorkers::default(),
+            polls_stopped: false,
             rate_origin: Instant::now(),
             rate_limits: DispatchRateLimits::default(),
             scaling: ScalingBook::default(),
+            waiting_routes: WaitingRoutes::default(),
         }
+    }
+}
+
+impl ActivityBrokerState {
+    /// Whether `worker` may take nothing from `queue`. A worker without a name
+    /// can't be denied by name, but the node's stop denies it like any other.
+    fn denies(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
+        self.polls_stopped
+            || !worker.0.is_empty()
+                && self
+                    .denied_workers
+                    .contains(queue.namespace_id, &queue.task_queue, worker)
     }
 }
 
@@ -315,8 +463,8 @@ impl Default for ActivityBrokerState {
 struct BrokerState {
     acquisitions: BTreeMap<(tokeira_types::ShardId, u64), QueueHome>,
     offers: WorkflowOffers,
-    sticky_ready: HashMap<QueueKey, OrderedReady<TimestampedWorkflowTask>>,
-    general_ready: HashMap<QueueKey, OrderedReady<TimestampedWorkflowTask>>,
+    sticky_ready: ReadyQueues<TimestampedWorkflowTask>,
+    general_ready: ReadyQueues<TimestampedWorkflowTask>,
     enqueued: HashSet<(RunKey, LogicalTaskSeq)>,
     /// Last successful claim per physical queue; see
     /// [`ActivityBrokerState::last_take_at`].
@@ -329,23 +477,335 @@ struct BrokerState {
     normal_alias_waiter_counts: HashMap<QueueKey, usize>,
     /// Parked workflow polls per queue, the targets of a start's reservation.
     /// A waiter leaves only through its own poll, which deregisters it as it
-    /// takes work or exits, or through `try_reserve_poller`, whose
+    /// takes work or exits and leaves a note if it is dropped ([`ParkedPoll`]),
+    /// or through `try_reserve_poller`, whose
     /// `ReservedPoller` then delivers to it, returns it or drops it. A poll
     /// whose waiter is gone waits on its channel for one of those, so removing
     /// a waiter any other way would hang that poll past its deadline.
     workflow_waiters: HashMap<QueueKey, VecDeque<WorkflowWaiter>>,
+    departed: DepartedPolls,
     next_workflow_waiter_id: u64,
-    query_ready: HashMap<QueueKey, VecDeque<QueryTask>>,
+    query_ready: Arc<StdMutex<QueryOffers>>,
     query_waiter_counts: HashMap<QueueKey, usize>,
-    denied_workers: HashSet<(NamespaceId, TaskQueueName, WorkerIdentity)>,
+    denied_workers: DeniedWorkers,
+    /// The node is stopping: every worker is denied on every queue, for good.
+    /// Its polls end as those of a worker that shuts down do, by the one way
+    /// out that can't lose a task: under the lock, and only while the poll is
+    /// still parked.
+    polls_stopped: bool,
     poller_observations: HashMap<(QueueKey, WorkerIdentity), Instant>,
+    query_poll_starts: HashMap<QueryPollQueue, Instant>,
     /// Per-queue wake handles, created on first use and shared by workflow and
     /// query pollers on that queue (they share the poll path). Grows with
     /// distinct queues seen, like the ready/waiter maps; the broker is
     /// process-local and disposable, so this is bounded by live queues.
     wakes: HashMap<QueueKey, Arc<Notify>>,
+    // A sticky tier can share a name with a normal tier. Its rates must
+    // stay out of a normal Describe even after both tiers drain.
+    sticky_scaling: ScalingBook<(NamespaceId, TaskQueueName)>,
     /// Each queue's poller-scaling limiter and add/dispatch rates.
     scaling: ScalingBook<QueueKey>,
+    refused: RefusedOffers,
+    waiting_routes: WaitingRoutes<StoredRoutingConfig>,
+}
+
+impl BrokerState {
+    /// Whether `worker` may take nothing from `queue`: it is shutting down and
+    /// said so for this queue, or the node is stopping.
+    fn denies(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
+        self.polls_stopped
+            || self
+                .denied_workers
+                .contains(queue.namespace_id, &queue.task_queue, worker)
+    }
+
+    fn start_query_poll(&mut self, queue: &QueueKey, sticky: bool) {
+        let now = Instant::now();
+        let key = QueryPollQueue::of(queue, sticky);
+        if let Some(start) = self.query_poll_starts.get_mut(&key) {
+            *start = now;
+            return;
+        }
+        // Reclaim stale keys when the map would otherwise grow. Checking
+        // age on lookup keeps quiet queues correct between collections.
+        if self.query_poll_starts.len() == self.query_poll_starts.capacity() {
+            self.query_poll_starts
+                .retain(|_, start| now.duration_since(*start) <= QUERY_POLLER_WINDOW);
+        }
+        self.query_poll_starts.insert(key, now);
+    }
+
+    fn observe_poller(&mut self, queue: &QueueKey, worker: &WorkerIdentity) {
+        let now = Instant::now();
+        self.poller_observations.retain(|_, observed_at| {
+            now.duration_since(*observed_at) <= STICKY_POLLER_AVAILABILITY_WINDOW
+        });
+        self.poller_observations
+            .insert((queue.clone(), worker.clone()), now);
+    }
+}
+
+/// What each task queue's waiting tasks were last routed by, under its
+/// unversioned key. Grows with distinct queues seen, as `wakes` does.
+///
+/// The tasks are moved in the background, one run read at a time, so the next
+/// change can arrive before the last one has been applied. The latest listing
+/// decides for every task. An earlier one starts nothing, and stops where it is.
+struct WaitingRoutes<T>(HashMap<QueueKey, WaitingRoute<T>>);
+
+/// One queue's routing. Listings are named by their place among the registry's.
+struct WaitingRoute<T> {
+    routing: T,
+    /// The listing that brought this routing.
+    since: u64,
+    /// The latest listing that was looked at, which may have changed nothing.
+    seen: u64,
+    /// When this routing replaced another. `None` for the first one.
+    changed: Option<Instant>,
+}
+
+/// How long after a change a task can still arrive on the queue that the old
+/// routing gave it: the node that offers it may read its listing just before the
+/// change, keep it until it expires and then take its whole time to deliver.
+const LATE_ARRIVALS: Duration = crate::deployment_registry::ROUTING_CACHE_TTL
+    .saturating_add(crate::workflow_delivery::sender::TOTAL);
+
+impl<T> Default for WaitingRoutes<T> {
+    fn default() -> Self {
+        Self(HashMap::new())
+    }
+}
+
+impl<T: PartialEq> WaitingRoutes<T> {
+    /// Whether the registry's listing `sequence` changes how the tasks that wait
+    /// on `queue` are routed. The caller takes on routing them: asking again
+    /// gives `false`. A listing that was looked at before costs one comparison.
+    fn supersede(&mut self, queue: &QueueKey, sequence: u64, routing: impl FnOnce() -> T) -> bool {
+        if let Some(route) = self.0.get_mut(queue) {
+            if sequence <= route.seen {
+                return false;
+            }
+            route.seen = sequence;
+            let routing = routing();
+            if route.routing == routing {
+                return false;
+            }
+            route.routing = routing;
+            route.since = sequence;
+            route.changed = Some(Instant::now());
+        } else {
+            let route = WaitingRoute {
+                routing: routing(),
+                since: sequence,
+                seen: sequence,
+                changed: None,
+            };
+            self.0.insert(queue.clone(), route);
+        }
+        true
+    }
+
+    /// Whether no listing after `sequence` has changed `queue`'s routing.
+    fn decides(&self, queue: &QueueKey, sequence: u64) -> bool {
+        self.0
+            .get(queue)
+            .is_some_and(|route| route.since <= sequence)
+    }
+
+    /// Whether a task that arrives on `queue` now may have been routed there
+    /// before the queue's routing changed.
+    fn arrives_late(&self, queue: &QueueKey) -> bool {
+        self.0
+            .get(queue)
+            .and_then(|route| route.changed)
+            .is_some_and(|changed| changed.elapsed() < LATE_ARRIVALS)
+    }
+
+    /// The namespace's queues whose routing was looked at before.
+    fn names_in(&self, namespace_id: NamespaceId) -> impl Iterator<Item = &TaskQueueName> {
+        self.0
+            .keys()
+            .filter(move |queue| queue.namespace_id == namespace_id)
+            .map(|queue| &queue.task_queue)
+    }
+}
+
+/// Offers whose start the execution owner refused because the queue's build
+/// is not the run's build, by task incarnation and queue.
+///
+/// Matching drops such a task once and history schedules no copy on that
+/// build (service/matching/matching_engine.go:809-819 @ v1.32.0). A refusal
+/// commits nothing, so the dispatch row stays as it was and every discovery
+/// pass would admit the task to the same queue again, for every poller there
+/// to refuse. The refusal cannot change while the incarnation lasts: only a
+/// completion or a start moves the build, and either ends the incarnation.
+/// A later commit that publishes the task again still admits it. Memory only,
+/// holding at most [`Self::CAPACITY`] refusals and forgetting them first in,
+/// first out by first refusal: refusing the same offer again does not renew
+/// it. Forgetting an entry costs one more refused start.
+#[derive(Debug, Default)]
+struct RefusedOffers {
+    // Keyed by incarnation so the discovery check needs no owned queue key.
+    // A task is refused on few queues, so each list stays short.
+    queues: HashMap<OfferKey, Vec<QueueKey>>,
+    order: VecDeque<(OfferKey, QueueKey)>,
+}
+
+impl RefusedOffers {
+    const CAPACITY: usize = 1024;
+
+    fn insert(&mut self, key: OfferKey, queue: QueueKey) {
+        let queues = self.queues.entry(key).or_default();
+        if queues.contains(&queue) {
+            return;
+        }
+        queues.push(queue.clone());
+        self.order.push_back((key, queue));
+        if self.order.len() > Self::CAPACITY
+            && let Some((oldest, oldest_queue)) = self.order.pop_front()
+            && let Some(queues) = self.queues.get_mut(&oldest)
+        {
+            queues.retain(|queue| *queue != oldest_queue);
+            if queues.is_empty() {
+                self.queues.remove(&oldest);
+            }
+        }
+    }
+
+    fn contains(&self, key: OfferKey, queue: &QueueKey) -> bool {
+        self.queues
+            .get(&key)
+            .is_some_and(|queues| queues.contains(queue))
+    }
+}
+
+impl BrokerState {
+    /// The ready work that a poll on `queue`'s sticky or normal tier reads. Take
+    /// it under the take's lock.
+    fn sample(&self, queue: &QueueKey, sticky: bool, now: OffsetDateTime) -> MatchBacklog {
+        let ready = if sticky {
+            &self.sticky_ready
+        } else {
+            &self.general_ready
+        };
+        ready.sample(queue, |scheduled_at| workflow_age(scheduled_at, now))
+    }
+
+    fn scaling_for(&mut self, sticky: bool, queue: &QueueKey, now: Instant) -> &mut QueueScaling {
+        if sticky {
+            self.sticky_scaling.queue(&sticky_key(queue), now)
+        } else {
+            self.scaling.queue(queue, now)
+        }
+    }
+
+    /// Take off the waiters of the polls that have ended. A reader of the waiters' counts
+    /// does this first, under the same lock.
+    fn clear_departed(&mut self) {
+        let departed = {
+            let mut notes = self.departed.lock().expect("departed polls lock poisoned");
+            std::mem::take(&mut *notes)
+        };
+        // Many polls can end together, as when a load balancer goes. Every poll and push
+        // of the node waits for this lock, so each list is gone through once only.
+        let mut by_queue = HashMap::<_, HashMap<_, _>>::new();
+        for (queue, normal_queue, waiter_id) in departed {
+            let gone = by_queue.entry(queue).or_default();
+            gone.insert(waiter_id, normal_queue);
+        }
+        for (queue, mut gone) in by_queue {
+            let Some(waiters) = self.workflow_waiters.get_mut(&queue) else {
+                continue;
+            };
+            let mut taken_off = Vec::new();
+            waiters.retain(|waiter| match gone.remove(&waiter.id) {
+                Some(normal_queue) => {
+                    taken_off.push(normal_queue);
+                    false
+                }
+                None => true,
+            });
+            for normal_queue in taken_off {
+                InMemoryBroker::uncount_waiter(self, &queue, normal_queue.as_ref());
+            }
+        }
+    }
+
+    /// The polls that wait for a task of `queue`, with those on the sticky queues that
+    /// take one from it too.
+    fn waiting_polls(&self, queue: &QueueKey) -> usize {
+        [&self.waiter_counts, &self.normal_alias_waiter_counts]
+            .into_iter()
+            .filter_map(|counts| counts.get(queue))
+            .sum()
+    }
+
+    /// What lies ready on `queue` and goes after a task of `band` for being less urgent,
+    /// from the one that would go last.
+    fn less_urgent(
+        &self,
+        queue: &QueueKey,
+        band: i16,
+    ) -> impl Iterator<Item = &TimestampedWorkflowTask> {
+        self.general_ready
+            .get(queue)
+            .into_iter()
+            .flat_map(|ready| ready.iter().rev())
+            .take_while(move |entry| entry.priority_key() > band)
+    }
+
+    /// Have the offer of `queue` that would go last give its place to a task of `band`
+    /// and `bytes`, if it is less urgent. Its own task goes on waiting in storage, and a
+    /// pass offers it again. So one that no pass would find keeps its place.
+    fn give_way(&mut self, queue: &QueueKey, band: i16, bytes: usize) {
+        let last = self
+            .less_urgent(queue, band)
+            .find(|entry| entry.managed && a_pass_finds(&entry.task))
+            .map(|entry| (entry.task.run_key, entry.task.logical_seq, entry.entered_at));
+        if let Some((run_key, logical_seq, revision)) = last
+            && self
+                .offers
+                .give_way((run_key, logical_seq), revision, bytes)
+            && let Some(ready) = self.general_ready.get_mut(queue)
+        {
+            ready.remove_where(|entry| {
+                (entry.task.run_key, entry.task.logical_seq, entry.entered_at)
+                    == (run_key, logical_seq, revision)
+            });
+            metrics::counter!(runtime_metrics::WORKFLOW_OFFER_SATURATION_TOTAL, "bound" => "count")
+                .increment(1);
+        }
+    }
+}
+
+/// Whether discovery finds this task again, so that its offer may wait or be given up.
+///
+/// The row of a sticky task is in no range that a pass reads, and it stays a sticky row
+/// after the offer has fallen back to the normal queue. The offer keeps the sticky
+/// deadline there, which tells it from the others.
+fn a_pass_finds(task: &DispatchableWorkflowTask) -> bool {
+    task.sticky_preferred.is_none() && task.sticky_deadline.is_none()
+}
+
+// A sticky partition always uses the default physical queue, including
+// when the worker supplies a deployment (common/tqid/task_queue_id.go:314
+// and service/matching/task_queue_partition_manager.go:739-760 @ v1.32.0).
+fn sticky_key(queue: &QueueKey) -> (NamespaceId, TaskQueueName) {
+    (queue.namespace_id, queue.task_queue.clone())
+}
+
+/// The queue of the same name that isn't any version's.
+fn default_queue(queue: &QueueKey) -> QueueKey {
+    QueueKey {
+        deployment: None,
+        build_id: None,
+        ..queue.clone()
+    }
+}
+
+/// How long a workflow task has waited since it was scheduled.
+fn workflow_age(scheduled_at: OffsetDateTime, now: OffsetDateTime) -> Duration {
+    (now - scheduled_at).try_into().unwrap_or_default()
 }
 
 struct BrokerPolicy {
@@ -491,6 +951,7 @@ impl Default for InMemoryBroker {
             #[cfg(feature = "test-support")]
             hint_tasks: crate::RuntimeShutdownHandle::new(),
             inner: Arc::new(Mutex::new(BrokerState::default())),
+            given_up: Arc::default(),
             policy: Arc::new(BrokerPolicy::default()),
             queue_homes: None,
             capacity_changed: Arc::new(Notify::new()),
@@ -517,143 +978,53 @@ impl Default for InMemoryActivityBroker {
     }
 }
 
-/// Ready tasks indexed by runtime-assigned delivery order.
-///
-/// The collision bucket is a correctness guard for best-effort order rebuilt
-/// after independent process loss: equal disposable order values must never
-/// cause one logical task to overwrite another.
-#[derive(Debug)]
-struct OrderedReady<T> {
-    entries: BTreeMap<DeliveryOrder, VecDeque<T>>,
-    seen_priority_keys: BTreeSet<i32>,
-    len: usize,
-}
-
 fn prefer_sticky_candidate(sticky_priority: Option<i16>, normal_priority: Option<i16>) -> bool {
     sticky_priority.is_some_and(|sticky| normal_priority.is_none_or(|normal| sticky <= normal))
 }
 
-impl<T> Default for OrderedReady<T> {
-    fn default() -> Self {
-        Self {
-            entries: BTreeMap::new(),
-            seen_priority_keys: BTreeSet::new(),
-            len: 0,
-        }
-    }
-}
-
-impl<T> OrderedReady<T> {
-    fn len(&self) -> usize {
-        self.len
-    }
-
-    fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-
-    fn insert(&mut self, order: DeliveryOrder, value: T) {
-        self.seen_priority_keys
-            .insert(i32::from(order.priority_key));
-        self.entries.entry(order).or_default().push_back(value);
-        self.len += 1;
-    }
-
-    fn seen_priority_keys(&self) -> impl Iterator<Item = i32> + '_ {
-        self.seen_priority_keys.iter().copied()
-    }
-
-    fn has_seen_priority_keys(&self) -> bool {
-        !self.seen_priority_keys.is_empty()
-    }
-
-    fn front(&self) -> Option<&T> {
-        self.entries
-            .first_key_value()
-            .and_then(|(_, bucket)| bucket.front())
-    }
-
-    fn pop_front(&mut self) -> Option<T> {
-        let order = *self.entries.first_key_value()?.0;
-        let bucket = self
-            .entries
-            .get_mut(&order)
-            .expect("first delivery-order bucket exists");
-        let value = bucket.pop_front();
-        if value.is_some() {
-            self.len -= 1;
-        }
-        if bucket.is_empty() {
-            self.entries.remove(&order);
-        }
-        value
-    }
-
-    fn iter(&self) -> impl Iterator<Item = &T> {
-        self.entries.values().flat_map(VecDeque::iter)
-    }
-
-    fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.entries.values_mut().flat_map(VecDeque::iter_mut)
-    }
-
-    fn remove_where(&mut self, predicate: impl Fn(&T) -> bool) -> Option<T> {
-        let order = self
-            .entries
-            .iter()
-            .find_map(|(order, bucket)| bucket.iter().any(&predicate).then_some(*order))?;
-        let bucket = self
-            .entries
-            .get_mut(&order)
-            .expect("selected delivery-order bucket exists");
-        let index = bucket
-            .iter()
-            .position(predicate)
-            .expect("selected bucket contains matching task");
-        let value = bucket.remove(index);
-        if value.is_some() {
-            self.len -= 1;
-        }
-        if bucket.is_empty() {
-            self.entries.remove(&order);
-        }
-        value
-    }
-
-    fn retain(&mut self, mut keep: impl FnMut(&T) -> bool) {
-        let mut retained = 0;
-        self.entries.retain(|_, bucket| {
-            bucket.retain(|value| {
-                let should_keep = keep(value);
-                retained += usize::from(should_keep);
-                should_keep
-            });
-            !bucket.is_empty()
-        });
-        self.len = retained;
-    }
-
-    fn append(&mut self, other: &mut Self) {
-        self.seen_priority_keys
-            .extend(other.seen_priority_keys.iter().copied());
-        for (order, mut bucket) in std::mem::take(&mut other.entries) {
-            self.len += bucket.len();
-            self.entries.entry(order).or_default().append(&mut bucket);
-        }
-        other.len = 0;
-    }
-}
-
 /// What a reservation hands its parked poll: the task started for it, when
-/// the reservation matched them, which ends the poll's wait, and the priority
-/// key its rates count under.
-type HandOff = Result<Option<(StartedWorkflowTask, Instant, i32)>>;
+/// the reservation matched them, the priority key its rates count under
+/// and the work that was ready at reservation time.
+type HandOff = Result<Option<(StartedWorkflowTask, Instant, i32, MatchBacklog)>>;
 
 #[derive(Debug)]
 struct WorkflowWaiter {
+    worker_version: Option<tokeira_kernel::WorkerVersionStamp>,
     id: u64,
     worker: WorkerIdentity,
+    sticky: bool,
     response_tx: oneshot::Sender<HandOff>,
+}
+
+/// The queue, the normal queue of a sticky poll and the waiter id of each poll that has
+/// ended since [`BrokerState::clear_departed`] last looked.
+type DepartedPolls = Arc<StdMutex<Vec<(QueueKey, Option<QueueKey>, u64)>>>;
+
+/// A poll's end of its [`WorkflowWaiter`].
+///
+/// If its client goes, the poll is dropped where it stands, and it can't await the
+/// broker's lock to take its waiter off. So it leaves a note. Counted on, such waiters
+/// would look like polls that nothing is offered to, and new tasks would take the places
+/// that are kept for older ones. A poll that has taken work or was reserved leaves its
+/// note too. Its waiter has gone by then, and the id finds nothing to take off.
+struct ParkedPoll {
+    waiter_id: u64,
+    queue: QueueKey,
+    normal_queue: Option<QueueKey>,
+    hand_off: oneshot::Receiver<HandOff>,
+    departed: DepartedPolls,
+}
+
+impl Drop for ParkedPoll {
+    fn drop(&mut self) {
+        // Before the note, which may be read at once. A start that hands this poll back
+        // later must find it closed, or its waiter would be parked for good.
+        self.hand_off.close();
+        self.departed
+            .lock()
+            .expect("departed polls lock poisoned")
+            .push((self.queue.clone(), self.normal_queue.take(), self.waiter_id));
+    }
 }
 
 /// A workflow waiter that has been pulled off the wait queue so a producer can
@@ -666,16 +1037,22 @@ struct WorkflowWaiter {
 pub struct ReservedPoller {
     queue: QueueKey,
     /// The parked poll's waiter. Its poll stops taking other work while the
-    /// reservation holds it, and resumes under this id if it is handed back.
-    waiter_id: u64,
-    worker_identity: WorkerIdentity,
-    response_tx: oneshot::Sender<HandOff>,
+    /// reservation holds it, and resumes under the same id and queue kind
+    /// if it is handed back.
+    waiter: WorkflowWaiter,
     reserved_at: Instant,
+    backlog: MatchBacklog,
 }
 
 impl ReservedPoller {
+    // Reservation hands the poll to a different task, outside the poll's
+    // RPC scope. The start caller's identity cannot recover its build.
+    pub(crate) fn worker_version(&self) -> Option<&tokeira_kernel::WorkerVersionStamp> {
+        self.waiter.worker_version.as_ref()
+    }
+
     pub fn worker_identity(&self) -> &WorkerIdentity {
-        &self.worker_identity
+        &self.waiter.worker
     }
 
     /// Deliver a started task to the reserved poller. `priority` is the
@@ -688,11 +1065,13 @@ impl ReservedPoller {
         task: StartedWorkflowTask,
         priority: Option<&tokeira_kernel::Priority>,
     ) -> bool {
-        self.response_tx
+        self.waiter
+            .response_tx
             .send(Ok(Some((
                 task,
                 self.reserved_at,
                 rate_priority_key(priority),
+                self.backlog,
             ))))
             .is_ok()
     }
@@ -722,19 +1101,85 @@ pub struct WorkflowOfferStamp {
     pub(crate) cancel: Option<tokio_util::sync::CancellationToken>,
     /// Volatile route; absent only for legacy/speculative publication.
     pub(crate) execution_home: Option<ShardId>,
-    /// How old the task was in the polled queue's own backlog when taken, for
-    /// the poll's scaling decision; `None` when it came from another queue.
-    pub(crate) backlog_age: Option<Duration>,
+    source: TaskSource,
+    scheduled_at: OffsetDateTime,
 }
 
+/// The stamp of a task that isn't put back, so the last two fields are never read.
 impl From<Instant> for WorkflowOfferStamp {
     fn from(entered_at: Instant) -> Self {
         Self {
             entered_at,
             cancel: None,
             execution_home: None,
-            backlog_age: None,
+            source: TaskSource::Default,
+            scheduled_at: OffsetDateTime::UNIX_EPOCH,
         }
+    }
+}
+
+/// The start of a task that a poll has taken, until it has an answer.
+///
+/// If the poll's client goes or its time runs out, the poll is dropped where it stands, and
+/// this with it. The task then goes to the next poll at once, as in Temporal v1.32.0, whose
+/// start call ends with the poll (service/matching/matching_engine.go:783,848-849,3578-3588
+/// and service/matching/pri_task_reader.go:116-130 @ v1.32.0).
+///
+/// The run may have committed the start all the same. Nothing here can tell, and nothing
+/// has to: the run starts a task only once, so it refuses the next start, which ends the
+/// offer. Only the task's own timeouts bring a started task back.
+pub(crate) struct TakenTaskStart<'a, F> {
+    broker: &'a InMemoryBroker,
+    task: Option<TimestampedWorkflowTask>,
+    /// In a box of its own, so that a drop can end it first.
+    start: Option<Pin<Box<F>>>,
+}
+
+impl<F: Future> Future for TakenTaskStart<'_, F> {
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<F::Output> {
+        let start = self.start.as_mut().expect("only a drop takes the start");
+        let answer = ready!(start.as_mut().poll(context));
+        // The poll is still here, so the answer decides what becomes of the offer.
+        self.task = None;
+        Poll::Ready(answer)
+    }
+}
+
+impl<F> Drop for TakenTaskStart<'_, F> {
+    fn drop(&mut self) {
+        // The start ends before the task is given back. Otherwise the next start could
+        // reach the lane while somebody still seems to wait for this one.
+        self.start = None;
+        let Some(entry) = self.task.take() else {
+            return;
+        };
+        let run_key = entry.task.run_key;
+        tracing::debug!(
+            run_key = %run_key.0,
+            "the poll of a workflow task went away before the start's answer; the task waits again"
+        );
+        let broker = self.broker;
+        broker
+            .given_up
+            .lock()
+            .expect("given up tasks lock poisoned")
+            .push(entry);
+        // A drop can't wait for the broker's lock. The discovery loop hears of this and
+        // puts the task back, if nothing else that looks at the offers does so first.
+        tokeira_storage::notify_hint!(
+            broker.hint_gate.as_ref(),
+            broker.capacity_changed,
+            notify_one,
+            "workflow_offer_capacity",
+            ResourceKey::Named {
+                domain: "component".into(),
+                key: "workflow_discovery".into()
+            },
+            vec![ResourceKey::Run(run_key)],
+            Rediscovery::Pass("DiscoveryPass::run_once".into()),
+        );
     }
 }
 
@@ -752,7 +1197,7 @@ impl PartialEq for WorkflowPollResult {
                     && left.query_args == right.query_args
                     && left.queue == right.queue
                     && left.sticky_preferred == right.sticky_preferred
-                    && left.sticky_deadline == right.sticky_deadline
+                    && left.sticky_queue == right.sticky_queue
             }
             _ => false,
         }
@@ -782,6 +1227,25 @@ pub(crate) struct TimestampedWorkflowTask {
     pub(crate) task: DispatchableWorkflowTask,
     pub(crate) entered_at: Instant,
     pub(crate) scheduled_at: OffsetDateTime,
+    /// Where the task counts for poller scaling. Moving it to a promoted
+    /// version's queue doesn't change this.
+    pub(crate) source: TaskSource,
+}
+
+impl Ready for TimestampedWorkflowTask {
+    type Time = OffsetDateTime;
+
+    fn source(&self) -> TaskSource {
+        self.source
+    }
+
+    fn priority_key(&self) -> i16 {
+        delivery_priority_key(self.task.order)
+    }
+
+    fn created(&self) -> OffsetDateTime {
+        self.scheduled_at
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -790,6 +1254,85 @@ pub(crate) struct TimestampedActivityTask {
     pub(crate) task: DispatchableActivityTask,
     pub(crate) entered_at: Instant,
     token: Option<ActivityOfferToken>,
+    /// See [`TimestampedWorkflowTask::source`].
+    source: TaskSource,
+    /// When the task became due. An offer leaves the broker after a few
+    /// seconds and is found again, and `entered_at` starts over each time.
+    created_at: Instant,
+}
+
+impl Ready for TimestampedActivityTask {
+    type Time = Instant;
+
+    fn source(&self) -> TaskSource {
+        self.source
+    }
+
+    fn priority_key(&self) -> i16 {
+        delivery_priority_key(self.task.order)
+    }
+
+    fn created(&self) -> Instant {
+        self.created_at
+    }
+}
+
+impl TimestampedActivityTask {
+    fn new(
+        task: DispatchableActivityTask,
+        execution_home: Option<ShardId>,
+        token: Option<ActivityOfferToken>,
+        created_at: Instant,
+    ) -> Self {
+        Self {
+            execution_home,
+            source: activity_source(&task),
+            task,
+            entered_at: Instant::now(),
+            token,
+            created_at,
+        }
+    }
+}
+
+fn delivery_priority_key(order: Option<DeliveryOrder>) -> i16 {
+    order.map_or(DEFAULT_PRIORITY_KEY as i16, |order| order.priority_key)
+}
+
+/// A task counts on the queue it is on only if that is a version's or a legacy
+/// build's.
+fn source_on(queue: &QueueKey, source: TaskSource) -> TaskSource {
+    if queue.deployment.is_none() && queue.build_id.is_none() {
+        TaskSource::Default
+    } else {
+        source
+    }
+}
+
+/// The source of an activity task. Routing gives a pinned task or one of a
+/// legacy build no dispatch revision, and gives the current or ramping
+/// version's work the revision that chose the version. A pinned activity whose
+/// version doesn't poll the queue is routed as unpinned
+/// (service/matching/task_queue_partition_manager.go:2122-2265 @ v1.32.0).
+fn activity_source(task: &DispatchableActivityTask) -> TaskSource {
+    source_on(
+        &task.queue,
+        if task.dispatch_revision == 0 {
+            TaskSource::Own
+        } else {
+            TaskSource::Default
+        },
+    )
+}
+
+/// `dispatch_at` as an instant, at most a minute before `now`.
+///
+/// An instant can't always represent an earlier time, and scaling asks only
+/// whether a task waited longer than 200 ms.
+fn created_at(now: Instant, now_wall: OffsetDateTime, dispatch_at: OffsetDateTime) -> Instant {
+    let waited: Duration = (now_wall - dispatch_at).try_into().unwrap_or_default();
+    now.checked_sub(waited.min(Duration::from_secs(60)))
+        .unwrap_or(now)
 }
 
 /// Legacy local publications lack a routing hint; zero remains a valid home.
@@ -838,14 +1381,27 @@ impl InMemoryBroker {
         reservation: Option<&mut OfferReservation>,
         retarget: bool,
     ) -> OfferAdmission {
-        self.admit_workflow_offer_at_home(task, source, scheduled_at, reservation, retarget, None)
-            .await
+        self.admit_workflow_offer_at_home(
+            task,
+            TaskSource::Default,
+            source,
+            scheduled_at,
+            reservation,
+            retarget,
+            None,
+        )
+        .await
     }
 
     /// Keep the disposable route with the retained revision, including fallback.
+    /// `task_source` says which queue's statistics the task belongs to while it
+    /// waits.
+    // Each argument belongs to admission; see `publish_workflow_offer`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn admit_workflow_offer_at_home(
         &self,
         task: DispatchableWorkflowTask,
+        task_source: TaskSource,
         source: OfferSource,
         scheduled_at: Option<OffsetDateTime>,
         reservation: Option<&mut OfferReservation>,
@@ -860,6 +1416,7 @@ impl InMemoryBroker {
         }
         self.publish_workflow_offer(
             task,
+            task_source,
             None,
             scheduled_at,
             reservation,
@@ -994,9 +1551,122 @@ impl InMemoryBroker {
         }
     }
 
+    /// Bring the offers up to date before they are looked at: those whose time is over
+    /// end, and those whose poll went away wait again.
     fn expire_locked(&self, inner: &mut BrokerState, now: Instant) {
         let keys = inner.offers.expire(now);
         Self::forget_offers(inner, &keys);
+        let given_up = {
+            let mut given_up = self.given_up.lock().expect("given up tasks lock poisoned");
+            std::mem::take(&mut *given_up)
+        };
+        let returned: Vec<_> = given_up
+            .into_iter()
+            .filter_map(|entry| Self::put_back(inner, entry))
+            .collect();
+        self.wake_polls_for(inner, &returned);
+    }
+
+    /// Have a task wait again where it was, and say which queue and run that is. An offer
+    /// that has ended or was replaced meanwhile isn't this one's to give out.
+    fn put_back(
+        inner: &mut BrokerState,
+        entry: TimestampedWorkflowTask,
+    ) -> Option<(QueueKey, RunKey)> {
+        let key = (entry.task.run_key, entry.task.logical_seq);
+        if !inner.offers.put_back(key, entry.entered_at) {
+            return None;
+        }
+        let queue = entry.task.queue.clone();
+        let order = entry.task.order.expect("broker assigns workflow order");
+        let tier = match entry.task.sticky_preferred {
+            Some(_) => &mut inner.sticky_ready,
+            None => &mut inner.general_ready,
+        };
+        tier.entry(queue.clone()).or_default().insert(order, entry);
+        Some((queue, key.0))
+    }
+
+    /// Wake the polls that may take one of the tasks that have come back. When a worker
+    /// goes, those can be many, so the polls of a queue are woken once for them all.
+    fn wake_polls_for(&self, inner: &BrokerState, returned: &[(QueueKey, RunKey)]) {
+        let queues: HashSet<_> = returned.iter().map(|(queue, _)| queue).collect();
+        let mut polled = queues.clone();
+        for queue in &queues {
+            Self::emit_queue_depths(inner, queue);
+            polled.extend(inner.normal_alias_wakes.get(*queue).into_iter().flatten());
+        }
+        #[cfg(feature = "test-support")]
+        let polled = {
+            let mut polled: Vec<_> = polled.into_iter().collect();
+            // As with a publication, only scheduled fixtures show the order.
+            if self.hint_tasks.is_scheduled() {
+                polled.sort_by(|a, b| compare_queues(a, b));
+            }
+            polled
+        };
+        for queue in polled {
+            let Some(wake) = inner.wakes.get(queue) else {
+                continue;
+            };
+            tokeira_storage::notify_hint!(
+                self.hint_gate.as_ref(),
+                wake,
+                notify_waiters,
+                if queues.contains(queue) {
+                    "workflow_poller"
+                } else {
+                    "workflow_alias_poller"
+                },
+                ResourceKey::Queue(queue.clone()),
+                Self::work_for_polls_of(inner, queue, returned),
+                Rediscovery::Pass("DiscoveryPass::run_once".into()),
+            );
+        }
+    }
+
+    /// What a poll of `polled` may find among the tasks that have come back, told as the
+    /// publication of each would tell it: the queue where the task lies, and its run.
+    #[cfg(any(test, feature = "test-support"))]
+    fn work_for_polls_of(
+        inner: &BrokerState,
+        polled: &QueueKey,
+        returned: &[(QueueKey, RunKey)],
+    ) -> Vec<ResourceKey> {
+        let mut work = Vec::new();
+        for (queue, run_key) in returned {
+            let aliases = inner.normal_alias_wakes.get(queue);
+            if queue == polled || aliases.is_some_and(|aliases| aliases.contains(polled)) {
+                let queue = ResourceKey::Queue(queue.clone());
+                if !work.contains(&queue) {
+                    work.push(queue);
+                }
+                work.push(ResourceKey::Run(*run_key));
+            }
+        }
+        work
+    }
+
+    /// Start a task that a poll has taken. Nothing may be awaited between the take and
+    /// this. Only a retained offer can wait again.
+    pub(crate) fn start_taken<F: Future>(
+        &self,
+        task: DispatchableWorkflowTask,
+        stamp: &WorkflowOfferStamp,
+        start: impl FnOnce(DispatchableWorkflowTask) -> F,
+    ) -> TakenTaskStart<'_, F> {
+        TakenTaskStart {
+            broker: self,
+            task: stamp.cancel.is_some().then(|| TimestampedWorkflowTask {
+                managed: true,
+                execution_home: stamp.execution_home,
+                task: task.clone(),
+                entered_at: stamp.entered_at,
+                scheduled_at: stamp.scheduled_at,
+                source: stamp.source,
+            }),
+            start: Some(Box::pin(start(task))),
+        }
     }
 
     pub(crate) async fn expire_offers(&self, now: Instant) {
@@ -1026,11 +1696,29 @@ impl InMemoryBroker {
         inner.offers.reserve(home, count)
     }
 
+    /// Look at the offers while none is added, taken or given back. Discovery compares
+    /// them with the polls that wait, under its own lock inside this one.
+    pub(crate) async fn with_offers<T>(&self, look: impl FnOnce(&WorkflowOffers) -> T) -> T {
+        look(&self.inner.lock().await.offers)
+    }
+
     #[cfg(test)]
     pub(crate) async fn knows_offer(&self, key: OfferKey) -> bool {
         let mut inner = self.inner.lock().await;
         self.expire_locked(&mut inner, Instant::now());
         inner.enqueued.contains(&key) || inner.offers.contains(key)
+    }
+
+    /// Keep discovery from admitting `key` to `queue` again after the owner
+    /// refused its start there for an obsolete build. Call before finishing
+    /// the offer, whose capacity notice can start a discovery pass.
+    pub(crate) async fn refuse_offer(&self, key: OfferKey, queue: QueueKey) {
+        self.inner.lock().await.refused.insert(key, queue);
+    }
+
+    /// Whether [`Self::refuse_offer`] keeps `key` from `queue`.
+    pub(crate) async fn refuses_offer(&self, key: OfferKey, queue: &QueueKey) -> bool {
+        self.inner.lock().await.refused.contains(key, queue)
     }
 
     pub(crate) async fn finish_offer(&self, key: OfferKey, entered_at: Instant) {
@@ -1086,7 +1774,7 @@ impl InMemoryBroker {
         scheduled_at: OffsetDateTime,
         reservation: &mut OfferReservation,
     ) -> OfferAdmission {
-        self.publish_discovered_at_home(task, scheduled_at, reservation, None)
+        self.publish_discovered_at_home(task, TaskSource::Default, scheduled_at, reservation, None)
             .await
     }
 
@@ -1094,12 +1782,14 @@ impl InMemoryBroker {
     pub(crate) async fn publish_discovered_at_home(
         &self,
         task: DispatchableWorkflowTask,
+        task_source: TaskSource,
         scheduled_at: OffsetDateTime,
         reservation: &mut OfferReservation,
         execution_home: Option<ShardId>,
     ) -> OfferAdmission {
         self.admit_workflow_offer_at_home(
             task,
+            task_source,
             OfferSource::Discovered,
             Some(scheduled_at),
             Some(reservation),
@@ -1112,9 +1802,10 @@ impl InMemoryBroker {
     pub(crate) async fn publish_speculative_workflow_task(
         &self,
         task: DispatchableWorkflowTask,
+        task_source: TaskSource,
         metrics: Option<&DeliveryMetrics>,
     ) {
-        self.publish_workflow_offer(task, metrics, None, None, None, true, None)
+        self.publish_workflow_offer(task, task_source, metrics, None, None, None, true, None)
             .await;
     }
 
@@ -1163,61 +1854,49 @@ impl InMemoryBroker {
         runtime_metrics::set_queue_depth(queue, "general", general);
     }
 
-    /// The poller-scaling decision for a workflow poll on `queue` that matched
-    /// as `matched` says, made now; see [`poller_scaling`]. `poll_started` is
-    /// when the poll reached matching, `recent_pollers` how many workers
-    /// polled `queue` recently, and `sticky` whether `queue` is a worker's
-    /// sticky queue, which never takes the root's rate rule.
+    /// The scaling decision for a poll on `queue` that got a task, from the
+    /// polled version's part of the queue's statistics
+    /// (service/matching/physical_task_queue_manager.go:880-942 and
+    /// service/matching/task_queue_partition_manager.go:864-886 @ v1.32.0).
+    /// `versions` says how the default queue is divided. It runs only for a
+    /// poll that needs it, outside the lock, because it walks the
+    /// namespace's deployments.
     ///
-    /// The backlog is the queue's live broker entries: a sticky queue's sticky
-    /// tier, a normal queue's general tier. Work held only in durable rows,
-    /// which `DescribeTaskQueue` also counts, is not read here: a decision
-    /// costs no storage read.
-    pub async fn poller_scaling_decision(
+    /// The counts come from the ready offers that this node holds, not from
+    /// the durable backlog. A version that gets a share gets the oldest age
+    /// too, so a smaller count changes nothing for it. It can matter for a
+    /// remainder: the default queue's while a version ramps, and a legacy
+    /// build's.
+    pub(crate) async fn poller_scaling_decision(
         &self,
         queue: &QueueKey,
         matched: &PollMatch,
         poll_started: Instant,
         recent_pollers: usize,
         sticky: bool,
+        versions: impl FnOnce() -> Versions,
     ) -> Option<i32> {
         if let Some(decision) = poller_scaling::decide_by_wait(matched.waited(poll_started)) {
             return Some(decision);
         }
-        let now = Instant::now();
-        let clock_now = self.clock.now();
-        let mut inner = self.inner.lock().await;
-        let BrokerState {
-            sticky_ready,
-            general_ready,
-            scaling,
-            ..
-        } = &mut *inner;
-        let ready = if sticky { sticky_ready } else { general_ready };
-        scaling
-            .queue(queue, now)
-            .decide(now, recent_pollers, !sticky, || {
-                matched.took_aged_backlog(now)
-                    || ready.get(queue).is_some_and(|ready| {
-                        ready.iter().any(|task| {
-                            Duration::try_from(clock_now - task.scheduled_at)
-                                .is_ok_and(|age| age > poller_scaling::SCALING_BACKLOG_AGE)
-                        })
-                    })
-            })
-    }
-
-    /// `queue`'s add and dispatch rates now, by priority key, for
-    /// `DescribeTaskQueue`.
-    pub async fn task_rates_by_priority(&self, queue: &QueueKey) -> BTreeMap<i32, TaskRates> {
-        let now = Instant::now();
-        self.inner
-            .lock()
-            .await
-            .scaling
-            .existing(queue, now)
-            .map(|scaling| scaling.rates_by_priority(now))
-            .unwrap_or_default()
+        let (polled, rates) = {
+            let mut inner = self.inner.lock().await;
+            let now = Instant::now();
+            if sticky {
+                let key = sticky_key(queue);
+                let rates = inner
+                    .sticky_scaling
+                    .admit_decision(&key, &key, now, recent_pollers);
+                (PolledVersion::Default, rates)
+            } else {
+                let rates =
+                    inner
+                        .scaling
+                        .admit_decision(&default_queue(queue), queue, now, recent_pollers);
+                (PolledVersion::of(queue), rates)
+            }
+        };
+        poller_scaling::decide_by_share(matched, rates?, &versions(), &polled)
     }
 
     /// The poll on `queue` that began at `began` received `response` from the
@@ -1234,24 +1913,18 @@ impl InMemoryBroker {
         let Ok(handed) = response else {
             return Ok(None);
         };
-        let Some((task, matched_at, priority_key)) = handed? else {
+        let Some((task, matched_at, priority_key, backlog)) = handed? else {
             return Ok(None);
         };
-        let now = Instant::now();
         {
             let mut inner = self.inner.lock().await;
+            let now = Instant::now();
             let scaling = inner.scaling.queue(queue, now);
             scaling.added(priority_key, now);
             scaling.dispatched(priority_key, now);
         }
-        poller_scaling::record_poll_match(began, matched_at, None);
+        poller_scaling::record_poll_match(began, matched_at, || backlog);
         Ok(Some(WorkflowPollResult::Started(task)))
-    }
-
-    /// How long `task` has been backlog, measured as `DescribeTaskQueue`
-    /// measures a workflow backlog's age.
-    fn backlog_age(&self, task: &TimestampedWorkflowTask) -> Duration {
-        Duration::try_from(self.clock.now() - task.scheduled_at).unwrap_or_default()
     }
 
     /// Whether `queue` holds runnable workflow work in this broker, in its
@@ -1277,20 +1950,11 @@ impl InMemoryBroker {
 
     /// Snapshot volatile workflow backlog by priority, excluding retained durable offers.
     pub async fn backlog_stats_by_priority(&self, queue: &QueueKey) -> PriorityBacklogStats {
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
+        let mut stats = inner.scaling.snapshot(queue, Instant::now());
         let Some(ready) = inner.general_ready.get(queue) else {
-            return PriorityBacklogStats::new();
+            return stats;
         };
-        // v1.31.0 retains add/dispatch rate trackers for every priority key a
-        // physical queue has used, so DescribeTaskQueue keeps the zero-count
-        // band after its final task drains
-        // (`physical_task_queue_manager.go:646-664 @ v1.31.0`). The broker's
-        // seen-key set is the equivalent disposable observation; it does not
-        // carry workflow correctness.
-        let mut stats = ready
-            .seen_priority_keys()
-            .map(|priority_key| (priority_key, BrokerBacklogStats::default()))
-            .collect();
         for task in ready.iter().filter(|entry| {
             !inner
                 .offers
@@ -1301,9 +1965,7 @@ impl InMemoryBroker {
                 task.task
                     .order
                     .map_or(3, |order| i32::from(order.priority_key)),
-                (self.clock.now() - task.scheduled_at)
-                    .try_into()
-                    .unwrap_or_default(),
+                workflow_age(task.scheduled_at, self.clock.now()),
             );
         }
         stats
@@ -1343,14 +2005,13 @@ impl InMemoryBroker {
     /// this observation separate prevents that conformance/admin read from changing
     /// the public normal-queue scaling statistic.
     pub async fn sticky_backlog_stats_by_priority(&self, queue: &QueueKey) -> PriorityBacklogStats {
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
+        let mut stats = inner
+            .sticky_scaling
+            .snapshot(&sticky_key(queue), Instant::now());
         let Some(ready) = inner.sticky_ready.get(queue) else {
-            return PriorityBacklogStats::new();
+            return stats;
         };
-        let mut stats = ready
-            .seen_priority_keys()
-            .map(|priority_key| (priority_key, BrokerBacklogStats::default()))
-            .collect();
         for task in ready.iter().filter(|entry| {
             !inner
                 .offers
@@ -1361,62 +2022,134 @@ impl InMemoryBroker {
                 task.task
                     .order
                     .map_or(3, |order| i32::from(order.priority_key)),
-                (self.clock.now() - task.scheduled_at)
-                    .try_into()
-                    .unwrap_or_default(),
+                workflow_age(task.scheduled_at, self.clock.now()),
             );
         }
         stats
     }
 
-    /// Move already-ready unversioned work onto a newly promoted deployment
-    /// queue and wake pollers parked there.
-    ///
-    /// Temporal matching lets a Current (or 100% Ramping) version consume the
-    /// unversioned backlog that existed before promotion. Rekeying disposable
-    /// broker entries preserves that observable routing without changing the
-    /// authoritative pending workflow task.
-    pub async fn promote_unversioned_backlog(&self, target: &QueueKey) {
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
-            deployment: None,
-            build_id: None,
-        };
+    /// Every normal task that waits on `queue`'s task queue, under any version,
+    /// if the registry's listing `sequence` changes the queue's `routing`. The
+    /// caller settles each with [`Self::settle_waiting_task`].
+    pub(crate) async fn waiting_under_old_routing(
+        &self,
+        queue: &QueueKey,
+        sequence: u64,
+        routing: impl FnOnce() -> StoredRoutingConfig,
+    ) -> Vec<TimestampedWorkflowTask> {
+        let unversioned = default_queue(queue);
         let mut inner = self.inner.lock().await;
-        let mut moved = inner.general_ready.remove(&source).unwrap_or_default();
-        if moved.is_empty() {
-            if moved.has_seen_priority_keys() {
-                inner.general_ready.insert(source, moved);
-            }
-            return;
-        }
-        for entry in moved.iter_mut() {
-            entry.task.queue = target.clone();
+        if !inner
+            .waiting_routes
+            .supersede(&unversioned, sequence, routing)
+        {
+            return Vec::new();
         }
         inner
             .general_ready
-            .entry(target.clone())
+            .of_every_version(queue)
+            .cloned()
+            .collect()
+    }
+
+    /// The task queues of a namespace that a change of its routing concerns here:
+    /// those where tasks wait, and those that versioned workers have polled.
+    pub(crate) async fn routed_task_queues(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> BTreeSet<TaskQueueName> {
+        let inner = self.inner.lock().await;
+        inner
+            .general_ready
+            .names_in(namespace_id)
+            .chain(inner.waiting_routes.names_in(namespace_id))
+            .cloned()
+            .collect()
+    }
+
+    /// The normal task `key` as it waits on `queue`, if its sender may have routed
+    /// it before the queue's routing changed. The change has already looked at the
+    /// tasks that waited then, so the caller settles this one with
+    /// [`Self::settle_waiting_task`].
+    pub(crate) async fn late_arrival(
+        &self,
+        queue: &QueueKey,
+        key: OfferKey,
+    ) -> Option<TimestampedWorkflowTask> {
+        let inner = self.inner.lock().await;
+        if !inner.waiting_routes.arrives_late(&default_queue(queue)) {
+            return None;
+        }
+        inner
+            .general_ready
+            .get(queue)?
+            .iter()
+            .find(|entry| (entry.task.run_key, entry.task.logical_seq) == key)
+            .cloned()
+    }
+
+    /// Have one waiting task wait on `to`, the version of its task queue that the
+    /// listing `sequence` gives it, and wake the polls that wait there. Its place
+    /// in the delivery order, its age and its deduplication identity stay: this
+    /// corrects a disposable coordinate and publishes nothing. `task_source` says
+    /// whose statistics the task belongs to there. A task that a poll has taken
+    /// meanwhile is left alone.
+    ///
+    /// `false` once a later listing decides. Its own caller has listed this task
+    /// and all the others, under this lock, so this caller has nothing left to do.
+    pub(crate) async fn settle_waiting_task(
+        &self,
+        waiting: &TimestampedWorkflowTask,
+        to: QueueKey,
+        task_source: TaskSource,
+        sequence: u64,
+    ) -> bool {
+        let from = &waiting.task.queue;
+        let key = (waiting.task.run_key, waiting.task.logical_seq);
+        let mut inner = self.inner.lock().await;
+        if !inner.waiting_routes.decides(&default_queue(from), sequence) {
+            return false;
+        }
+        if to == *from {
+            return true;
+        }
+        let Some(mut entry) = inner.general_ready.get_mut(from).and_then(|ready| {
+            ready.remove_where(|entry| {
+                (entry.task.run_key, entry.task.logical_seq) == key
+                    && entry.entered_at == waiting.entered_at
+            })
+        }) else {
+            return true;
+        };
+        // Speculative work has no retained offer to keep in step.
+        let moved = !entry.managed || inner.offers.reroute(key, entry.entered_at, &to);
+        if moved {
+            entry.task.queue = to.clone();
+            entry.source = source_on(&to, task_source);
+        }
+        let order = entry.task.order.expect("broker assigns workflow order");
+        inner
+            .general_ready
+            .entry(entry.task.queue.clone())
             .or_default()
-            .append(&mut moved);
-        // Re-keying work does not erase the source physical queue's observed
-        // add-rate priority bands in v1.31.0. Keep the empty observation while
-        // copying the bands to the destination that will dispatch the tasks.
-        inner.general_ready.insert(source.clone(), moved);
-        Self::emit_queue_depths(&inner, &source);
-        Self::emit_queue_depths(&inner, target);
-        let wake = inner.wakes.entry(target.clone()).or_default().clone();
+            .insert(order, entry);
+        if !moved {
+            return true;
+        }
+        Self::emit_queue_depths(&inner, from);
+        Self::emit_queue_depths(&inner, &to);
+        let wake = inner.wakes.entry(to.clone()).or_default().clone();
         drop(inner);
         tokeira_storage::notify_hint!(
             self.hint_gate.as_ref(),
             wake,
             notify_waiters,
             "workflow_poller",
-            ResourceKey::Queue(target.clone()),
-            vec![ResourceKey::Queue(target.clone())],
+            ResourceKey::Queue(to.clone()),
+            vec![ResourceKey::Queue(to.clone()), ResourceKey::Run(key.0)],
             Rediscovery::Pass("DiscoveryPass::run_once".into()),
         );
+        true
     }
 
     /// Take a specific run's task out of the general tier by run key, if present.
@@ -1472,13 +2205,7 @@ impl InMemoryBroker {
             .queue_homes
             .as_ref()
             .is_none_or(|homes| homes.local_home(queue).is_some_and(|home| home.valid()));
-        if let Some(worker) = worker
-            && inner.denied_workers.contains(&(
-                queue.namespace_id,
-                queue.task_queue.clone(),
-                worker.clone(),
-            ))
-        {
+        if worker.is_some_and(|worker| inner.denies(queue, worker)) {
             return None;
         }
 
@@ -1519,8 +2246,11 @@ impl InMemoryBroker {
                 .remove(&(removed.task.run_key, removed.task.logical_seq));
             let now = Instant::now();
             inner
-                .scaling
-                .queue(&removed.task.queue, now)
+                .scaling_for(
+                    removed.task.sticky_preferred.is_some(),
+                    &removed.task.queue,
+                    now,
+                )
                 .dispatched(priority_key_of(&removed.task), now);
             inner.last_take_at.insert(queue.clone(), now);
             if let Some(normal_queue) = normal_queue {
@@ -1538,8 +2268,91 @@ impl InMemoryBroker {
         None
     }
 
+    #[cfg(test)]
+    pub(crate) async fn first_query_id(&self, queue: &QueueKey) -> Option<u64> {
+        self.inner
+            .lock()
+            .await
+            .query_ready
+            .lock()
+            .unwrap()
+            .queues
+            .get(queue)?
+            .keys()
+            .next()
+            .copied()
+    }
+
+    /// Number of offers still claimable in this fixture, across all queues.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn waiting_query_count(&self) -> usize {
+        let offers = self.inner.lock().await.query_ready.clone();
+        offers
+            .lock()
+            .expect("query offers poisoned")
+            .queues
+            .values()
+            .map(BTreeMap::len)
+            .sum()
+    }
+
     /// Publish a query task without deduplication or backlog participation.
-    pub async fn publish_query_task(&self, mut task: QueryTask) {
+    pub async fn publish_query_task(&self, task: QueryTask) -> QueryOffer {
+        self.offer_query(task, None, false, None)
+            .await
+            .expect("normal fallback is allowed")
+    }
+
+    /// A worker that already took the offer has the entire reply budget.
+    /// Take both locks in claim order so neither a new poll nor a claim
+    /// can slip between the observation and withdrawal.
+    pub(crate) async fn withdraw_unpolled_query(&self, offer: &QueryOffer) -> bool {
+        let inner = self.inner.lock().await;
+        if inner
+            .query_poll_starts
+            .get(&offer.polls)
+            .is_some_and(|start| start.elapsed() <= QUERY_POLLER_WINDOW)
+        {
+            return false;
+        }
+        // Matching gives an already waiting worker the task before checking
+        // the deadline (service/matching/matcher_data.go:281-293,
+        // service/matching/pri_matcher.go:465-477 @ v1.32.0). A wake leaves
+        // the waiter registered until the take under this same broker lock.
+        // Its poll start can be old even on the first check of a new route.
+        offer
+            .withdraw_if(|task| !Self::query_worker_waiting(&inner, task))
+            .is_some()
+    }
+
+    fn query_worker_waiting(inner: &BrokerState, task: &QueryTask) -> bool {
+        if let Some(worker) = &task.sticky_preferred {
+            let mut queue = task.queue.clone();
+            if let Some(name) = &task.sticky_queue {
+                queue.task_queue.clone_from(name);
+            }
+            return !inner.denies(&queue, worker)
+                && Self::sticky_worker_waiting(inner, &queue, worker);
+        }
+        inner
+            .workflow_waiters
+            .get(&task.queue)
+            .is_some_and(|waiters| {
+                waiters.iter().any(|waiter| {
+                    !waiter.sticky
+                        && !waiter.response_tx.is_closed()
+                        && !inner.denies(&task.queue, &waiter.worker)
+                })
+            })
+    }
+
+    pub(crate) async fn offer_query(
+        &self,
+        mut task: QueryTask,
+        route: Option<Arc<RoutingSnapshot>>,
+        sticky_only: bool,
+        hold: Option<&crate::NexusQueueHold>,
+    ) -> Option<QueryOffer> {
         let queue = task.queue.clone();
         let sticky_queue = task
             .sticky_queue
@@ -1550,44 +2363,49 @@ impl InMemoryBroker {
             })
             .or_else(|| task.sticky_preferred.as_ref().map(|_| queue.clone()));
         let mut inner = self.inner.lock().await;
-        // Matching returns StickyWorkerUnavailable immediately when the
-        // targeted sticky worker has no active/recent poll, so history can
-        // retry the query on the normal queue without consuming the entire
-        // sticky S2S window (`matching_engine.go:1093-1099` and
-        // `queryworkflow/api.go:350-410 @ v1.31.0`). This is transient routing
-        // only: durable affinity is left for the normal fallback start/query
-        // lifecycle to resolve.
         if let (Some(sticky_queue), Some(worker)) =
             (sticky_queue.as_ref(), task.sticky_preferred.as_ref())
             && !Self::sticky_worker_available(&inner, sticky_queue, worker)
         {
+            // Only the caller can find the normal queue's home, which
+            // may be another node (service/matching/matching_engine.go:1124-1135 @ v1.32.0).
+            if sticky_only {
+                return None;
+            }
             task.sticky_preferred = None;
             task.sticky_queue = None;
-            task.sticky_deadline = None;
         }
         let wake_sticky = task.sticky_preferred.is_some();
-        // A query counts as added where it is dispatched, as v1.31.0 counts
-        // one (`DispatchQueryTask`, `physical_task_queue_manager.go:581` @
-        // v1.31.0). Queries carry no priority, so they count under the
-        // default key.
+        // Each sticky or normal attempt is an admission on its destination
+        // (service/matching/physical_task_queue_manager.go:607-614 @ v1.32.0).
         let target = match (&sticky_queue, wake_sticky) {
             (Some(sticky), true) => sticky,
             _ => &queue,
         };
         let now = Instant::now();
         inner
-            .scaling
-            .queue(target, now)
-            .added(DEFAULT_PRIORITY_KEY, now);
-        inner
-            .query_ready
-            .entry(queue.clone())
-            .or_default()
-            .push_back(task);
-        // The task stays indexed by its normal queue for fallback, but a live
-        // sticky poll is parked on the SDK-generated sticky queue. Wake both
-        // observations so the sticky-first attempt does not wait for an
-        // unrelated event (`queryworkflow/api.go:350-410 @ v1.31.0`).
+            .scaling_for(wake_sticky, target, now)
+            .added(rate_key_or_default(task.priority_key), now);
+        let offers = inner.query_ready.clone();
+        let id = {
+            let mut ready = offers.lock().expect("query offers poisoned");
+            let id = ready.next;
+            ready.next += 1;
+            if let Some(route) = route {
+                ready.routes.insert(id, route);
+            }
+            if let Some(hold) = hold {
+                ready.holds.insert(id, hold.clone());
+            }
+            ready
+                .queues
+                .entry(queue.clone())
+                .or_default()
+                .insert(id, task);
+            id
+        };
+        // The map uses the versioned normal key. A sticky worker may
+        // already be asleep on its SDK-generated name.
         let normal_wake = inner.wakes.entry(queue.clone()).or_default().clone();
         let sticky_wake = wake_sticky
             .then_some(())
@@ -1600,6 +2418,41 @@ impl InMemoryBroker {
         if let Some(wake) = sticky_wake {
             wake.notify_waiters();
         }
+        Some(QueryOffer {
+            offers,
+            polls: QueryPollQueue::of(target, wake_sticky),
+            queue,
+            id,
+        })
+    }
+
+    /// Replace only the listing under the claim lock. A poll that found
+    /// the old listing invalid may already be asleep, so wake the target
+    /// after making the offer claimable again.
+    pub(crate) async fn refresh_query(
+        &self,
+        offer: &QueryOffer,
+        listing: Arc<RoutingSnapshot>,
+    ) -> bool {
+        let inner = self.inner.lock().await;
+        let mut ready = offer.offers.lock().expect("query offers poisoned");
+        let Some(previous) = ready.routes.get_mut(&offer.id) else {
+            return false;
+        };
+        let wake = previous.invalidated();
+        *previous = listing;
+        if wake {
+            let task = &ready.queues[&offer.queue][&offer.id];
+            let mut target = offer.queue.clone();
+            if let Some(cache) = &task.sticky_queue {
+                target.task_queue = cache.clone();
+            }
+            drop(ready);
+            if let Some(wake) = inner.wakes.get(&target) {
+                wake.notify_waiters();
+            }
+        }
+        true
     }
 
     /// Long-poll for a read-only query task on `queue`.
@@ -1613,6 +2466,7 @@ impl InMemoryBroker {
         worker: &WorkerIdentity,
         wait_for: Duration,
     ) -> Option<QueryTask> {
+        self.inner.lock().await.start_query_poll(queue, false);
         if let Some(task) = self.try_take_query(queue, worker).await {
             return Some(task);
         }
@@ -1634,15 +2488,9 @@ impl InMemoryBroker {
             if remaining.is_zero() {
                 break None;
             }
-            // A sticky-only query becomes takeable once its sticky window closes;
-            // bound the wait by that so we re-check then even with no new publish.
-            let wait = match self.query_fallback_wait(queue).await {
-                Some(fallback) if !fallback.is_zero() => fallback.min(remaining),
-                _ => remaining,
-            };
             crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
                 _ = notified.as_mut() => {}
-                _ = tokio::time::sleep(wait) => {}
+                _ = tokio::time::sleep(remaining) => {}
             }
         };
 
@@ -1663,53 +2511,109 @@ impl InMemoryBroker {
         worker: &WorkerIdentity,
         wait_for: Duration,
     ) -> Result<Option<WorkflowPollResult>> {
-        self.poll_workflow_inner(queue, normal_queue, worker, wait_for, true)
+        self.poll_workflow_activation_with_kind(
+            queue,
+            normal_queue,
+            normal_queue.is_some(),
+            worker,
+            wait_for,
+        )
+        .await
+    }
+
+    /// Preserve the poll's queue kind for scaling even when a sticky
+    /// caller omits its normal queue name or takes normal work.
+    pub(crate) async fn poll_workflow_activation_with_kind(
+        &self,
+        queue: &QueueKey,
+        normal_queue: Option<&QueueKey>,
+        sticky: bool,
+        worker: &WorkerIdentity,
+        wait_for: Duration,
+    ) -> Result<Option<WorkflowPollResult>> {
+        self.poll_workflow_activation_until_moved(
+            queue,
+            normal_queue,
+            sticky,
+            worker,
+            wait_for,
+            std::future::pending(),
+        )
+        .await
+    }
+
+    /// [`Self::poll_workflow_activation_with_kind`] for a node that can lose the
+    /// queue: `moved` ends the wait early, as `wait_for` does, once another node has
+    /// taken the queue over.
+    pub(crate) async fn poll_workflow_activation_until_moved(
+        &self,
+        queue: &QueueKey,
+        normal_queue: Option<&QueueKey>,
+        sticky: bool,
+        worker: &WorkerIdentity,
+        wait_for: Duration,
+        moved: impl std::future::Future<Output = ()> + Send,
+    ) -> Result<Option<WorkflowPollResult>> {
+        self.poll_workflow_inner(queue, normal_queue, sticky, worker, wait_for, moved, true)
             .await
     }
 
     /// Shared workflow-task long-poll loop (see the module's per-queue wake
-    /// pattern). Holds until a task for `queue` is available or `wait_for`
-    /// elapses, except while a start holds the poll's reservation: a reserved
-    /// poll waits for its start's task, or for the reservation to come back,
-    /// past `wait_for` (`reserved-poll-handoff`). A wake on this queue is a
+    /// pattern). Holds until a task for `queue` is available, `wait_for`
+    /// elapses or `moved` resolves, except while a start holds the poll's
+    /// reservation: a reserved poll waits for its start's task, or for the
+    /// reservation to come back, past both (`reserved-poll-handoff`). A wake on this queue is a
     /// hint to re-derive readiness, never a reason to return empty early. `include_query` mirrors the Temporal
     /// contract that `PollWorkflowTaskQueue` also satisfies a ready direct query
-    /// (`service/matching/matching_engine.go:1084 @ v1.31.0`); the workflow-only
+    /// (`service/matching/matching_engine.go:1116 @ v1.32.0`); the workflow-only
     /// internal path passes `false`.
     async fn poll_workflow_inner(
         &self,
         queue: &QueueKey,
         normal_queue: Option<&QueueKey>,
+        sticky: bool,
         worker: &WorkerIdentity,
         wait_for: Duration,
+        moved: impl std::future::Future<Output = ()> + Send,
         include_query: bool,
     ) -> Result<Option<WorkflowPollResult>> {
+        tokio::pin!(moved);
+        let mut queue_moved = false;
         // This try of the poll began here: its scaling decision times a retry's
         // wait from it (`poller_scaling::record_poll_match`).
         let began = Instant::now();
-        if !self.record_workflow_poller(queue, worker).await {
-            return Ok(None);
+        {
+            let mut inner = self.inner.lock().await;
+            if inner.denies(queue, worker) {
+                return Ok(None);
+            }
+            inner.observe_poller(queue, worker);
+            inner.start_query_poll(queue, sticky);
         }
-        if let Some(task) = self.try_take(queue, normal_queue, worker, None).await? {
-            poller_scaling::record_poll_match(began, Instant::now(), task.1.backlog_age);
-            let _ = self.record_workflow_poller(queue, worker).await;
+        if let Some(task) = self
+            .try_take(queue, normal_queue, sticky, worker, None, began)
+            .await?
+        {
             return Ok(Some(WorkflowPollResult::Queued(task.0, task.1)));
         }
-        if include_query && let Some(task) = self.try_take_query(queue, worker).await {
-            poller_scaling::record_poll_match(began, Instant::now(), None);
+        if include_query
+            && let Some(task) = self
+                .try_take_query_as(queue, normal_queue, sticky, worker, None, began)
+                .await
+        {
             let _ = self.record_workflow_poller(queue, worker).await;
             return Ok(Some(WorkflowPollResult::Query(task)));
         }
 
         // The waiter is the sync-match target of a start's reservation (via
-        // `response_rx`). The poll deregisters it as it takes work or exits,
+        // `parked.hand_off`). The poll deregisters it as it takes work or exits,
         // under the lock that checks it is still parked; a reservation removes
-        // it instead, and the poll then waits on `response_rx`.
+        // it instead, and the poll then waits on `parked.hand_off`.
         let deadline = Instant::now() + wait_for;
-        let (response_tx, mut response_rx) = oneshot::channel();
-        let waiter_id = self
-            .insert_workflow_waiter(queue, normal_queue, worker.clone(), response_tx)
+        let mut parked = self
+            .insert_workflow_waiter(queue, normal_queue, sticky, worker.clone())
             .await;
+        let waiter_id = parked.waiter_id;
         let wake = self.queue_wake(queue).await;
 
         let result = loop {
@@ -1720,13 +2624,13 @@ impl InMemoryBroker {
 
             // A start reserved this poll (`try_reserve_poller`): it has started the
             // run's first workflow task for this poll's identity and delivers it on
-            // `response_rx`, or hands the reservation back. Taking other work, or
+            // `parked.hand_off`, or hands the reservation back. Taking other work, or
             // leaving at the deadline, would strand that task until its timeout, so
-            // wait only for the hand-off, as a matched v1.31.0 poller waits for its
-            // one task (`service/matching/pri_matcher.go:587-627 @ v1.31.0`).
+            // wait only for the hand-off, as a matched v1.32.0 poller waits for its
+            // one task (`service/matching/pri_matcher.go:601-645 @ v1.32.0`).
             if !self.holds_waiter(queue, waiter_id).await {
                 crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
-                    response = &mut response_rx => {
+                    response = &mut parked.hand_off => {
                         break self.handed_off(queue, began, response).await;
                     }
                     // A returned reservation re-parks the waiter and wakes the queue.
@@ -1746,23 +2650,21 @@ impl InMemoryBroker {
                 continue;
             }
             if let Some(task) = self
-                .try_take(queue, normal_queue, worker, Some(waiter_id))
+                .try_take(queue, normal_queue, sticky, worker, Some(waiter_id), began)
                 .await?
             {
-                poller_scaling::record_poll_match(began, Instant::now(), task.1.backlog_age);
                 break Ok(Some(WorkflowPollResult::Queued(task.0, task.1)));
             }
             if include_query
                 && let Some(task) = self
-                    .try_take_query_as(queue, normal_queue, worker, waiter_id)
+                    .try_take_query_as(queue, normal_queue, sticky, worker, Some(waiter_id), began)
                     .await
             {
-                poller_scaling::record_poll_match(began, Instant::now(), None);
                 break Ok(Some(WorkflowPollResult::Query(task)));
             }
 
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            if remaining.is_zero() || queue_moved {
                 if self
                     .remove_workflow_waiter(queue, normal_queue, waiter_id)
                     .await
@@ -1771,50 +2673,55 @@ impl InMemoryBroker {
                 }
                 continue;
             }
-            let wait = match (include_query, self.query_fallback_wait(queue).await) {
-                (true, Some(fallback)) if !fallback.is_zero() => fallback.min(remaining),
-                _ => remaining,
-            };
-
             crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
-                response = &mut response_rx => {
+                response = &mut parked.hand_off => {
                     break self.handed_off(queue, began, response).await;
                 }
                 _ = notified.as_mut() => {}
-                _ = tokio::time::sleep(wait) => {}
+                // Leave on the next turn, where a start can't reserve the poll meanwhile.
+                _ = moved.as_mut() => queue_moved = true,
+                _ = tokio::time::sleep(remaining) => {}
             }
         };
 
-        self.remove_workflow_waiter(queue, normal_queue, waiter_id)
-            .await;
+        // A take has recorded the poll already. If it waited here, a poll that is dropped
+        // meanwhile would take its task along.
+        if matches!(result, Ok(Some(WorkflowPollResult::Queued(..)))) {
+            return result;
+        }
         // Reaching this point is a normal completion or timeout. Client
         // cancellation drops the future before here, so it deliberately does
         // not refresh the admission observation
         // (`ctx.Err() != context.Canceled`,
-        // task_queue_partition_manager.go:617-621 @ v1.31.0).
+        // task_queue_partition_manager.go:849-853 @ v1.32.0).
         let _ = self.record_workflow_poller(queue, worker).await;
         result
     }
 
-    /// Enqueue a workflow task for delivery.
-    ///
-    /// Duplicate publications (same `run_key` + `logical_seq`)
-    /// are silently suppressed. Sticky-preferred tasks are
-    /// placed in the sticky tier; all others go to general.
-    pub async fn publish_workflow_task(
+    /// Publish a task that counts on the default queue.
+    #[cfg(test)]
+    pub(crate) async fn publish_workflow_task(
         &self,
         task: DispatchableWorkflowTask,
         metrics: Option<&DeliveryMetrics>,
     ) {
-        self.publish_workflow_task_at_home(task, metrics, None)
+        self.publish_workflow_task_at_home(task, TaskSource::Default, metrics, None)
             .await;
     }
 
-    /// Publish with an execution-home hint carried to the poll without a run read.
-    /// The owner still validates the hint against authoritative execution identity.
+    /// Enqueue a workflow task for delivery.
+    ///
+    /// Duplicate publications (same `run_key` + `logical_seq`) are silently
+    /// suppressed. Sticky-preferred tasks are placed in the sticky tier; all
+    /// others go to general. `task_source` says whose statistics the task
+    /// belongs to on its normal queue.
+    ///
+    /// The execution-home hint reaches the poll without a run read. The owner
+    /// still validates it against authoritative execution identity.
     pub async fn publish_workflow_task_at_home(
         &self,
         mut task: DispatchableWorkflowTask,
+        task_source: TaskSource,
         metrics: Option<&DeliveryMetrics>,
         execution_home: Option<ShardId>,
     ) {
@@ -1838,6 +2745,7 @@ impl InMemoryBroker {
         }
         self.publish_workflow_offer(
             task,
+            task_source,
             metrics,
             None,
             None,
@@ -1857,6 +2765,7 @@ impl InMemoryBroker {
     async fn publish_workflow_offer(
         &self,
         mut task: DispatchableWorkflowTask,
+        task_source: TaskSource,
         metrics: Option<&DeliveryMetrics>,
         scheduled_at: Option<OffsetDateTime>,
         reservation: Option<&mut OfferReservation>,
@@ -1866,11 +2775,9 @@ impl InMemoryBroker {
     ) -> OfferAdmission {
         let mut reservation = AdmissionReservation(reservation, false);
         let speculative = source.is_none();
-        // Rediscovery re-reads a task already added, as v1.31.0's backlog
-        // reader re-reads its backlog without counting an add; every other
-        // admission is the authority handing matching a task, which v1.31.0
-        // counts (`TrySyncMatch`, `physical_task_queue_manager.go:686` @
-        // v1.31.0).
+        // A backlog read reuses an admission. Only newly offered work
+        // counts (service/matching/pri_task_reader.go:292-303 and
+        // service/matching/physical_task_queue_manager.go:718-723 @ v1.32.0).
         let counts_as_added = !matches!(source, Some(OfferSource::Discovered));
         let outcome = AdmissionOutcome(source);
         let captured = self
@@ -1880,6 +2787,7 @@ impl InMemoryBroker {
         let (mode, scope_generation, config) = self.policy.delivery_inputs(&task.queue).await;
         let mut inner = self.inner.lock().await;
         let now = Instant::now();
+        inner.clear_departed();
         if self.queue_homes.is_some() {
             self.expire_locked(&mut inner, now);
         }
@@ -1892,7 +2800,7 @@ impl InMemoryBroker {
             task.queue = normal_queue;
             task.sticky_preferred = None;
             // Matching retains the sticky timeout as TTL on a normal fallback
-            // (service/history/transfer_queue_active_task_executor.go @ v1.31.0).
+            // (service/history/transfer_queue_active_task_executor.go @ v1.32.0).
             if speculative {
                 task.sticky_deadline = None;
             }
@@ -1927,6 +2835,38 @@ impl InMemoryBroker {
                 metrics::counter!(runtime_metrics::WORKFLOW_OFFER_SATURATION_TOTAL, "bound" => "count").increment(1);
                 return outcome.record(OfferAdmission::Full);
             }
+            // Only discovery rereads a row the refusal left unchanged. Like a
+            // known offer, the skip keeps the page moving past this row.
+            if matches!(source, Some(OfferSource::Discovered))
+                && inner.refused.contains(dedupe_key, &queue)
+            {
+                reservation.1 = true;
+                return outcome.record(OfferAdmission::Known);
+            }
+            // A known task has its place already, and may be here to go to another version.
+            let is_new = !matches!(source, Some(OfferSource::Discovered))
+                && !inner.offers.contains(dedupe_key);
+            let band = task.order.map_or_else(
+                || mode.band(&effective_priority(task.priority.as_ref(), config.as_ref())),
+                |order| order.priority_key,
+            );
+            // One that goes before a task which lies ready may have the places that are
+            // kept, and below the place of a less urgent one if none is left. Matching
+            // has a reader for each priority, so there too the less urgent tasks hold
+            // nothing back (service/matching/pri_backlog_manager.go:181-191 @ v1.32.0).
+            // It is still refused if the hints would have too many bytes, or if the less
+            // urgent ones are all fallen-back sticky tasks, which keep their places.
+            let is_urgent = is_new && inner.less_urgent(&queue, band).next().is_some();
+            if is_new
+                && !is_urgent
+                && a_pass_finds(&task)
+                && inner
+                    .offers
+                    .last_page_is_kept(&queue, inner.waiting_polls(&queue))
+            {
+                metrics::counter!(runtime_metrics::WORKFLOW_OFFER_SATURATION_TOTAL, "bound" => "count").increment(1);
+                return outcome.record(OfferAdmission::Full);
+            }
             inner
                 .acquisitions
                 .entry((home.id, home.generation))
@@ -1955,6 +2895,13 @@ impl InMemoryBroker {
                     (at - self.clock.now()).try_into().unwrap_or(Duration::ZERO);
                 admission_now + remaining.min(crate::workflow_offers::READY_RETENTION)
             });
+            // Only for a task that is admitted then, or a place would be lost for nothing.
+            if is_urgent
+                && inner.offers.is_full(&queue, &home)
+                && deadline.is_none_or(|at| at > admission_now)
+            {
+                inner.give_way(&queue, band, bytes);
+            }
             let (result, admitted_revision, removed) = inner.offers.admit(OfferAdmissionInput {
                 key: dedupe_key,
                 queue: queue.clone(),
@@ -1966,6 +2913,14 @@ impl InMemoryBroker {
                 retarget,
             });
             Self::forget_offers(&mut inner, &removed);
+            if matches!(result, OfferAdmission::Admitted | OfferAdmission::Known)
+                && let Some(placement) = reservation
+                    .0
+                    .as_ref()
+                    .and_then(|reserved| reserved.placed_by.clone())
+            {
+                inner.offers.placed(&home, dedupe_key, &queue, placement);
+            }
             if result != OfferAdmission::Admitted {
                 // Expiry skips one candidate, not the rest of the page. Releasing
                 // its slots here would restart discovery at the same expired row.
@@ -1983,21 +2938,22 @@ impl InMemoryBroker {
             inner.enqueued.insert(dedupe_key);
         }
         let is_sticky = task.sticky_preferred.is_some();
+        let scheduled_at = scheduled_at.unwrap_or_else(|| self.clock.now());
         let order = match task.order {
             Some(order) => inner.ordering.preserve(order),
-            None => inner.ordering.assign(
+            None => inner.ordering.assign_by_age(
                 &task.queue,
                 task.priority.as_ref(),
                 is_sticky,
                 config.as_ref(),
                 mode,
+                Some(scheduled_at),
             ),
         };
         task.order = Some(order);
         if counts_as_added {
             inner
-                .scaling
-                .queue(&task.queue, now)
+                .scaling_for(is_sticky, &task.queue, now)
                 .added(priority_key_of(&task), now);
         }
         let has_waiter = inner.waiter_counts.get(&task.queue).copied().unwrap_or(0) > 0;
@@ -2016,9 +2972,15 @@ impl InMemoryBroker {
         let timestamped = TimestampedWorkflowTask {
             managed: !speculative && self.queue_homes.is_some(),
             execution_home,
+            // A sticky queue has only a default queue; see `sticky_key`.
+            source: if is_sticky {
+                TaskSource::Default
+            } else {
+                source_on(&task.queue, task_source)
+            },
             task,
             entered_at: revision,
-            scheduled_at: scheduled_at.unwrap_or_else(|| self.clock.now()),
+            scheduled_at,
         };
 
         if timestamped.task.sticky_preferred.is_some() {
@@ -2122,56 +3084,49 @@ impl InMemoryBroker {
         queue: &QueueKey,
         worker: &WorkerIdentity,
     ) -> bool {
-        if inner.denied_workers.contains(&(
-            queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        )) {
+        // A worker that may take nothing isn't there, however lately it polled.
+        // Held for it, a task would wait for its sticky timeout.
+        if inner.denies(queue, worker) {
             return false;
         }
-        // v1.31.0 leaves modern deployment polls on the unversioned physical
-        // queue when the partition is sticky; only normal queues select a
-        // deployment-version physical queue
-        // (`task_queue_partition_manager.go:519-531 @ v1.31.0`). Sticky
-        // availability must therefore compare the physical sticky queue and
-        // worker while ignoring deployment/build coordinates.
-        let same_physical_queue = |candidate: &QueueKey| {
-            candidate.namespace_id == queue.namespace_id
-                && candidate.task_queue == queue.task_queue
-                && candidate.task_kind == queue.task_kind
-        };
-        let active = inner.workflow_waiters.iter().any(|(candidate, waiters)| {
-            same_physical_queue(candidate)
-                && waiters
-                    .iter()
-                    .any(|waiter| waiter.worker == *worker && !waiter.response_tx.is_closed())
-        });
-        active
+        Self::sticky_worker_waiting(inner, queue, worker)
             || inner.poller_observations.iter().any(
                 |((candidate, candidate_worker), observed_at)| {
-                    same_physical_queue(candidate)
+                    Self::same_sticky_queue(candidate, queue)
                         && candidate_worker == worker
                         && observed_at.elapsed() <= STICKY_POLLER_AVAILABILITY_WINDOW
                 },
             )
     }
 
+    // A recent poll completion can justify trying the cache, but only
+    // a live waiter can take an offer after its poll start has aged out.
+    fn sticky_worker_waiting(
+        inner: &BrokerState,
+        queue: &QueueKey,
+        worker: &WorkerIdentity,
+    ) -> bool {
+        inner.workflow_waiters.iter().any(|(candidate, waiters)| {
+            Self::same_sticky_queue(candidate, queue)
+                && waiters
+                    .iter()
+                    .any(|waiter| waiter.worker == *worker && !waiter.response_tx.is_closed())
+        })
+    }
+
+    // The deployment on the pending task can differ from the sticky poll's.
+    fn same_sticky_queue(candidate: &QueueKey, queue: &QueueKey) -> bool {
+        candidate.namespace_id == queue.namespace_id
+            && candidate.task_queue == queue.task_queue
+            && candidate.task_kind == queue.task_kind
+    }
+
     async fn record_workflow_poller(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
         let mut inner = self.inner.lock().await;
-        if inner.denied_workers.contains(&(
-            queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        )) {
+        if inner.denies(queue, worker) {
             return false;
         }
-        let now = Instant::now();
-        inner.poller_observations.retain(|_, observed_at| {
-            now.duration_since(*observed_at) <= STICKY_POLLER_AVAILABILITY_WINDOW
-        });
-        inner
-            .poller_observations
-            .insert((queue.clone(), worker.clone()), now);
+        inner.observe_poller(queue, worker);
         true
     }
 
@@ -2189,7 +3144,7 @@ impl InMemoryBroker {
         let mut inner = self.inner.lock().await;
         inner
             .denied_workers
-            .insert((namespace_id, task_queue.clone(), worker.clone()));
+            .insert(namespace_id, task_queue.clone(), worker.clone());
         inner.poller_observations.retain(|(queue, identity), _| {
             queue.namespace_id != namespace_id
                 || queue.task_queue != task_queue
@@ -2198,18 +3153,41 @@ impl InMemoryBroker {
         // Deny carries only (namespace, task_queue, worker) — not a poller's full
         // QueueKey — and is a rare shutdown path, so wake every queue's waiters;
         // each re-checks `is_denied` on wake and the denied one returns empty.
-        let wakes = inner.wakes.iter();
+        self.wake_every_poll(inner);
+    }
+
+    /// End every open workflow poll with an empty answer, and give no later one
+    /// a task. For a node that stops; there is no way back.
+    ///
+    /// A poll that a start has reserved, or that has taken a task, is past this:
+    /// it goes on to its answer, so no started task is left without its worker.
+    /// The tasks that stay here are copies of stored ones, and the next owner of
+    /// their runs offers them again.
+    pub async fn stop_polls(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.polls_stopped = true;
+        self.wake_every_poll(inner);
+    }
+
+    /// Have every parked poll look again whether it is denied.
+    ///
+    /// It takes the lock under which the denial was written. A poll enables its
+    /// wake before it asks, so it either sees the denial or gets this wake.
+    fn wake_every_poll(&self, inner: tokio::sync::MutexGuard<'_, BrokerState>) {
+        let mut wakes: Vec<_> = inner.wakes.iter().collect();
+        // A node that stops ends its polls in one order, so that a simulated one
+        // ends them as it did in an earlier run of the same seed. It does this
+        // once. A denied worker comes more often, and sorting would only hold the
+        // lock for longer.
+        let in_order = inner.polls_stopped;
+        // Wake accounting is observable to a scheduled fixture; hash layout
+        // must not determine which queue becomes runnable first.
         #[cfg(feature = "test-support")]
-        let wakes = {
-            let mut wakes: Vec<_> = wakes.collect();
-            // Wake accounting is observable to a scheduled fixture; hash layout
-            // must not determine which queue becomes runnable first.
-            if self.hint_tasks.is_scheduled() {
-                wakes.sort_by(|(a, _), (b, _)| compare_queues(a, b));
-            }
-            wakes.into_iter()
-        };
-        let wakes: Vec<_> = wakes.map(|(_, wake)| wake.clone()).collect();
+        let in_order = in_order || self.hint_tasks.is_scheduled();
+        if in_order {
+            wakes.sort_by(|(a, _), (b, _)| compare_queues(a, b));
+        }
+        let wakes: Vec<_> = wakes.into_iter().map(|(_, wake)| wake.clone()).collect();
         drop(inner);
         for wake in wakes {
             wake.notify_waiters();
@@ -2229,34 +3207,42 @@ impl InMemoryBroker {
         worker: &WorkerIdentity,
         wait_for: Duration,
     ) -> Result<Option<WorkflowPollResult>> {
-        self.poll_workflow_inner(queue, None, worker, wait_for, false)
-            .await
+        self.poll_workflow_inner(
+            queue,
+            None,
+            false,
+            worker,
+            wait_for,
+            std::future::pending(),
+            false,
+        )
+        .await
     }
 
     /// Pull one waiting poller off `queue`'s wait list for synchronous delivery.
     ///
     /// Skips waiters whose response channel has already closed (the poll's
-    /// client cancelled it) so a producer never reserves a dead poller. Returns
-    /// `None` when no live waiter is parked.
+    /// client cancelled it) so a producer never reserves a dead poller. The
+    /// note that such a poll leaves takes its waiter off. Leaves
+    /// sticky waiters parked in their order: a sticky queue can have the name
+    /// of a normal one, but takes only its own worker's work
+    /// (service/matching/task_queue_partition_manager.go:739-760 @ v1.32.0).
+    /// Returns `None` when no live normal waiter is parked.
     pub async fn try_reserve_poller(&self, queue: &QueueKey) -> Option<ReservedPoller> {
         let mut inner = self.inner.lock().await;
-        loop {
-            let waiter = inner
-                .workflow_waiters
-                .get_mut(queue)
-                .and_then(|waiters| waiters.pop_front())?;
-            Self::decrement_waiter_count(&mut inner, queue);
-            if waiter.response_tx.is_closed() {
-                continue;
-            }
-            return Some(ReservedPoller {
-                queue: queue.clone(),
-                waiter_id: waiter.id,
-                worker_identity: waiter.worker,
-                response_tx: waiter.response_tx,
-                reserved_at: Instant::now(),
-            });
-        }
+        inner.clear_departed();
+        let waiters = inner.workflow_waiters.get_mut(queue)?;
+        let next = waiters
+            .iter()
+            .position(|waiter| !waiter.sticky && !waiter.response_tx.is_closed())?;
+        let waiter = waiters.remove(next)?;
+        Self::decrement_waiter_count(&mut inner, queue);
+        Some(ReservedPoller {
+            queue: queue.clone(),
+            reserved_at: Instant::now(),
+            backlog: inner.sample(queue, false, self.clock.now()),
+            waiter,
+        })
     }
 
     /// Return a previously reserved poller to the front of its wait list.
@@ -2266,19 +3252,17 @@ impl InMemoryBroker {
     /// the failed synchronous-match attempt. It keeps its waiter id, so its poll
     /// sees it parked again and resumes. A closed channel is dropped.
     pub async fn return_reserved_poller(&self, reserved: ReservedPoller) {
-        if reserved.response_tx.is_closed() {
+        let mut inner = self.inner.lock().await;
+        // Under the lock: the note of a closed poll may have been read already. One that
+        // closes from now on leaves its note later, and that finds the waiter here.
+        if reserved.waiter.response_tx.is_closed() {
             return;
         }
-        let mut inner = self.inner.lock().await;
         inner
             .workflow_waiters
             .entry(reserved.queue.clone())
             .or_default()
-            .push_front(WorkflowWaiter {
-                id: reserved.waiter_id,
-                worker: reserved.worker_identity,
-                response_tx: reserved.response_tx,
-            });
+            .push_front(reserved.waiter);
         *inner
             .waiter_counts
             .entry(reserved.queue.clone())
@@ -2293,9 +3277,9 @@ impl InMemoryBroker {
     /// The backlog drain loop uses this to stay demand-driven — it only
     /// re-hydrates queues someone is actually waiting on.
     pub async fn queues_with_waiters(&self) -> HashSet<QueueKey> {
-        self.inner
-            .lock()
-            .await
+        let mut inner = self.inner.lock().await;
+        inner.clear_departed();
+        inner
             .waiter_counts
             .iter()
             .filter_map(|(queue, count)| (*count > 0).then_some(queue.clone()))
@@ -2312,7 +3296,8 @@ impl InMemoryBroker {
     /// complete without a drain, and the budget can never re-seed without a
     /// completed poll).
     pub async fn workflow_waiter_counts(&self) -> HashMap<QueueKey, u32> {
-        let inner = self.inner.lock().await;
+        let mut inner = self.inner.lock().await;
+        inner.clear_departed();
         let mut counts = inner
             .waiter_counts
             .iter()
@@ -2333,35 +3318,36 @@ impl InMemoryBroker {
             &mut *self.inner.lock().await,
             queue,
             worker,
-            self.clock.now(),
-            #[cfg(feature = "test-support")]
-            self.hint_tasks.is_scheduled(),
+            self.clock.as_ref(),
         )
     }
 
-    /// A direct query for the poll holding waiter `waiter_id`, taken only while
-    /// that waiter is still parked, and deregistering it in the same critical
-    /// section (see [`Self::try_take`]).
+    /// Like a workflow take, a parked poll may take a query only if it
+    /// still owns its waiter under the same lock.
     async fn try_take_query_as(
         &self,
         queue: &QueueKey,
         normal_queue: Option<&QueueKey>,
+        sticky: bool,
         worker: &WorkerIdentity,
-        waiter_id: u64,
+        waiter_id: Option<u64>,
+        began: Instant,
     ) -> Option<QueryTask> {
         let mut inner = self.inner.lock().await;
-        if !Self::waiter_registered(&inner, queue, waiter_id) {
+        if waiter_id.is_some_and(|id| !Self::waiter_registered(&inner, queue, id)) {
             return None;
         }
-        let task = Self::take_query_locked(
-            &mut inner,
-            queue,
-            worker,
-            self.clock.now(),
-            #[cfg(feature = "test-support")]
-            self.hint_tasks.is_scheduled(),
-        )?;
-        Self::deregister_waiter_locked(&mut inner, queue, normal_queue, waiter_id);
+        let now = self.clock.now();
+        let task = Self::take_query_locked(&mut inner, queue, worker, self.clock.as_ref())?;
+        // A normal poll can take a query preferred by this worker.
+        // Its scaling decision still belongs to the normal queue
+        // (service/matching/task_queue_partition_manager.go:848-851 @ v1.32.0).
+        poller_scaling::record_poll_match(began, Instant::now(), || {
+            inner.sample(queue, sticky, now)
+        });
+        if let Some(id) = waiter_id {
+            Self::deregister_waiter_locked(&mut inner, queue, normal_queue, id);
+        }
         Some(task)
     }
 
@@ -2369,132 +3355,83 @@ impl InMemoryBroker {
         inner: &mut BrokerState,
         queue: &QueueKey,
         worker: &WorkerIdentity,
-        now: OffsetDateTime,
-        #[cfg(feature = "test-support")] scheduled: bool,
+        clock: &dyn Clock,
     ) -> Option<QueryTask> {
-        // Expire sticky preferences FIRST: past the sticky deadline v1.31.0
-        // abandons the sticky attempt and re-dispatches on the normal queue
-        // with full history (queryworkflow/api.go:355-385) — even the
-        // preferred worker must then receive the task as a NON-sticky
-        // delivery (its cache may be gone; empty history would strand it).
-        // That re-dispatch counts as added on the normal queue.
+        // A sticky timeout sends a new offer to the normal queue even
+        // when the original worker returns. The worker may have lost its
+        // cache (service/history/api/queryworkflow/api.go:354-407 @ v1.32.0).
         let at = Instant::now();
-        let BrokerState {
-            query_ready,
-            scaling,
+        let mut offers = inner.query_ready.lock().expect("query offers poisoned");
+        let now = clock.now();
+        let QueryOffers {
+            queues: ready,
+            routes,
+            holds,
             ..
-        } = &mut *inner;
-        for (normal_queue, ready) in query_ready.iter_mut() {
-            for task in ready.iter_mut() {
-                if task.sticky_deadline.is_some_and(|deadline| deadline <= now) {
-                    task.sticky_preferred = None;
-                    task.sticky_queue = None;
-                    task.sticky_deadline = None;
-                    scaling
-                        .queue(normal_queue, at)
-                        .added(DEFAULT_PRIORITY_KEY, at);
-                }
-            }
-        }
-        let task = Self::take_query_entry(
-            inner,
-            queue,
-            worker,
-            #[cfg(feature = "test-support")]
-            scheduled,
-        )?;
-        inner
-            .scaling
-            .queue(queue, at)
-            .dispatched(DEFAULT_PRIORITY_KEY, at);
-        Some(task)
-    }
-
-    /// The query a poll on `queue` by `worker` takes, if any; see
-    /// [`Self::take_query_locked`].
-    fn take_query_entry(
-        inner: &mut BrokerState,
-        queue: &QueueKey,
-        worker: &WorkerIdentity,
-        #[cfg(feature = "test-support")] scheduled: bool,
-    ) -> Option<QueryTask> {
-        if let Some(ready) = inner.query_ready.get_mut(queue) {
-            if let Some(idx) = ready.iter().position(|task| {
-                task.sticky_preferred.as_ref() == Some(worker)
-                    && task
-                        .sticky_queue
-                        .as_ref()
-                        .is_none_or(|sticky| sticky == &queue.task_queue)
-            }) {
-                return ready.remove(idx);
-            }
-
-            if let Some(idx) = ready
-                .iter()
-                .position(|task| task.sticky_preferred.is_none())
-            {
-                return ready.remove(idx);
-            }
-        }
-
-        // Sticky query tasks remain indexed by their normal queue. A poll on
-        // the sticky queue may claim exactly the task carrying that sticky
-        // queue name and worker identity, but cannot see siblings from another
-        // namespace or deployment version.
-        let queues = inner.query_ready.iter_mut();
-        #[cfg(feature = "test-support")]
-        let queues = {
-            let mut queues: Vec<_> = queues.collect();
-            // Multiple normal queues can share a sticky queue. Their hash
-            // placement must not choose the query returned by a fixture poll.
-            if scheduled {
-                queues.sort_by(|(a, _), (b, _)| compare_queues(a, b));
-            }
-            queues.into_iter()
+        } = &mut *offers;
+        // A deadline can pass before the waiting future is scheduled. Test
+        // liveness under the same lock as removal, including on sticky polls.
+        // An invalidation can beat the waiting future to this lock.
+        // Only a fresh listing can make that offer claimable again.
+        let live = |id: &u64, task: &QueryTask| {
+            task.deadline > now
+                && !task.response_tx.is_closed()
+                && routes.get(id).is_none_or(|route| !route.invalidated())
+                && holds.get(id).is_none_or(crate::NexusQueueHold::valid)
         };
-        for (normal_queue, ready) in queues {
-            if normal_queue.namespace_id != queue.namespace_id
-                || normal_queue.deployment != queue.deployment
-                || normal_queue.build_id != queue.build_id
-            {
-                continue;
-            }
-            if let Some(idx) = ready.iter().position(|task| {
-                task.sticky_preferred.as_ref() == Some(worker)
-                    && task.sticky_queue.as_ref() == Some(&queue.task_queue)
-            }) {
-                return ready.remove(idx);
-            }
+        let preferred = |id: &u64, task: &QueryTask| {
+            live(id, task) && task.sticky_preferred.as_ref() == Some(worker)
+        };
+        let local = ready.get(queue).and_then(|tasks| {
+            tasks
+                .iter()
+                .find(|(id, task)| {
+                    preferred(id, task)
+                        && task
+                            .sticky_queue
+                            .as_ref()
+                            .is_none_or(|sticky| sticky == &queue.task_queue)
+                })
+                .or_else(|| {
+                    tasks
+                        .iter()
+                        .find(|(id, task)| task.sticky_preferred.is_none() && live(id, task))
+                })
+                .map(|(id, _)| (queue.clone(), *id))
+        });
+        let (normal, id) = local.or_else(|| {
+            // Several normal queues can share a sticky name. Use the same
+            // physical queue order regardless of hash iteration order.
+            ready
+                .iter()
+                .filter(|(normal, _)| {
+                    normal.namespace_id == queue.namespace_id
+                        && normal.deployment == queue.deployment
+                        && normal.build_id == queue.build_id
+                })
+                .filter_map(|(normal, tasks)| {
+                    tasks
+                        .iter()
+                        .find(|(id, task)| {
+                            preferred(id, task)
+                                && task.sticky_queue.as_ref() == Some(&queue.task_queue)
+                        })
+                        .map(|(id, _)| (normal.clone(), *id))
+                })
+                .min_by(|(a, _), (b, _)| compare_queues(a, b))
+        })?;
+        let tasks = ready.get_mut(&normal)?;
+        let task = tasks.remove(&id)?;
+        routes.remove(&id);
+        holds.remove(&id);
+        if tasks.is_empty() {
+            ready.remove(&normal);
         }
-
-        None
-    }
-
-    /// Return the next sticky-query fallback interval for `queue`.
-    ///
-    /// A query's sticky deadline is not durable state; it is the in-memory
-    /// equivalent of Temporal's sticky query attempt context deadline
-    /// (`service/history/api/queryworkflow/api.go:350-410 @ v1.31.0`). Pollers
-    /// include this interval in their wait so a live worker can take the same
-    /// query as soon as the sticky-only window expires, even if no new work is
-    /// published to wake the broker.
-    async fn query_fallback_wait(&self, queue: &QueueKey) -> Option<Duration> {
-        let inner = self.inner.lock().await;
-        let now = self.clock.now();
+        drop(offers);
         inner
-            .query_ready
-            .get(queue)?
-            .iter()
-            .filter(|task| task.sticky_preferred.is_some())
-            .filter_map(|task| task.sticky_deadline)
-            .min()
-            .map(|deadline| {
-                if deadline <= now {
-                    Duration::ZERO
-                } else {
-                    (deadline - now).try_into().unwrap_or(Duration::ZERO)
-                }
-            })
+            .scaling_for(task.sticky_preferred.is_some(), queue, at)
+            .dispatched(rate_key_or_default(task.priority_key), at);
+        Some(task)
     }
 
     /// Remove and return tasks that have sat in either tier longer than
@@ -2508,6 +3445,7 @@ impl InMemoryBroker {
         grace_window: Duration,
     ) -> Vec<TimestampedWorkflowTask> {
         let mut inner = self.inner.lock().await;
+        inner.clear_departed();
         if self.queue_homes.is_some() {
             self.expire_locked(&mut inner, Instant::now());
         }
@@ -2570,8 +3508,10 @@ impl InMemoryBroker {
         &self,
         queue: &QueueKey,
         normal_queue: Option<&QueueKey>,
+        sticky: bool,
         worker: &WorkerIdentity,
         waiter_id: Option<u64>,
+        began: Instant,
     ) -> Result<Option<(DispatchableWorkflowTask, WorkflowOfferStamp)>> {
         let mut inner = self.inner.lock().await;
         if waiter_id.is_some_and(|id| !Self::waiter_registered(&inner, queue, id)) {
@@ -2580,11 +3520,7 @@ impl InMemoryBroker {
         if self.queue_homes.is_some() {
             self.expire_locked(&mut inner, Instant::now());
         }
-        if inner.denied_workers.contains(&(
-            queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        )) {
+        if inner.denies(queue, worker) {
             return Ok(None);
         }
         let owns_poll = self
@@ -2655,17 +3591,27 @@ impl InMemoryBroker {
             }
             // A sticky poll may serve its normal queue's work; each queue's
             // rates count what left that queue.
-            let source = if task.task.sticky_preferred.is_some() {
-                queue
-            } else {
-                general_queue
-            };
+            let source_sticky = task.task.sticky_preferred.is_some();
+            let source = if source_sticky { queue } else { general_queue };
             let taken_at = Instant::now();
             inner
-                .scaling
-                .queue(source, taken_at)
+                .scaling_for(source_sticky, source, taken_at)
                 .dispatched(priority_key_of(&task.task), taken_at);
-            let backlog_age = (source == queue).then(|| self.backlog_age(&task));
+            inner.observe_poller(queue, worker);
+            let clock_now = self.clock.now();
+            poller_scaling::record_poll_match(began, taken_at, || {
+                let mut backlog = inner.sample(queue, sticky, clock_now);
+                // Sticky and normal work may share a queue name. Only a task
+                // taken from the polled tier belongs to that tier's backlog.
+                if source == queue && source_sticky == sticky {
+                    backlog.of(task.source).add(
+                        task.priority_key(),
+                        1,
+                        workflow_age(task.scheduled_at, clock_now),
+                    );
+                }
+                backlog
+            });
             inner
                 .enqueued
                 .remove(&(task.task.run_key, task.task.logical_seq));
@@ -2691,7 +3637,8 @@ impl InMemoryBroker {
                     entered_at: task.entered_at,
                     cancel,
                     execution_home: task.execution_home,
-                    backlog_age,
+                    source: task.source,
+                    scheduled_at: task.scheduled_at,
                 },
             )));
         }
@@ -2703,14 +3650,11 @@ impl InMemoryBroker {
     }
 
     async fn is_denied(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
-        self.inner.lock().await.denied_workers.contains(&(
-            queue.namespace_id,
-            queue.task_queue.clone(),
-            worker.clone(),
-        ))
+        self.inner.lock().await.denies(queue, worker)
     }
 
-    /// Whether worker shutdown currently fences this identity from the queue.
+    /// Whether the worker's shutdown, or the node's, keeps this identity from
+    /// the queue.
     pub async fn is_worker_denied(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
         self.is_denied(queue, worker).await
     }
@@ -2732,10 +3676,12 @@ impl InMemoryBroker {
         &self,
         queue: &QueueKey,
         normal_queue: Option<&QueueKey>,
+        sticky: bool,
         worker: WorkerIdentity,
-        response_tx: oneshot::Sender<HandOff>,
-    ) -> u64 {
+    ) -> ParkedPoll {
+        let (response_tx, hand_off) = oneshot::channel();
         let mut inner = self.inner.lock().await;
+        inner.clear_departed();
         let id = inner.next_workflow_waiter_id;
         inner.next_workflow_waiter_id = inner.next_workflow_waiter_id.wrapping_add(1);
         inner
@@ -2743,8 +3689,10 @@ impl InMemoryBroker {
             .entry(queue.clone())
             .or_default()
             .push_back(WorkflowWaiter {
+                worker_version: crate::worker_stamp::poll_stamp(queue),
                 id,
                 worker,
+                sticky,
                 response_tx,
             });
         *inner.waiter_counts.entry(queue.clone()).or_default() += 1;
@@ -2759,7 +3707,14 @@ impl InMemoryBroker {
                 .entry(normal_queue.clone())
                 .or_default() += 1;
         }
-        id
+        // Nothing is awaited from here on: a poll that is counted always has its end.
+        ParkedPoll {
+            waiter_id: id,
+            queue: queue.clone(),
+            normal_queue: normal_queue.cloned(),
+            hand_off,
+            departed: inner.departed.clone(),
+        }
     }
 
     /// Take waiter `waiter_id` off `queue`'s wait list. Returns whether it was
@@ -2806,17 +3761,21 @@ impl InMemoryBroker {
             })
             .is_some();
         if removed {
-            Self::decrement_waiter_count(inner, queue);
-            if let Some(normal_queue) = normal_queue
-                && let Some(count) = inner.normal_alias_waiter_counts.get_mut(normal_queue)
-            {
-                *count -= 1;
-                if *count == 0 {
-                    inner.normal_alias_waiter_counts.remove(normal_queue);
-                }
-            }
+            Self::uncount_waiter(inner, queue, normal_queue);
         }
         removed
+    }
+
+    fn uncount_waiter(inner: &mut BrokerState, queue: &QueueKey, normal_queue: Option<&QueueKey>) {
+        Self::decrement_waiter_count(inner, queue);
+        if let Some(normal_queue) = normal_queue
+            && let Some(count) = inner.normal_alias_waiter_counts.get_mut(normal_queue)
+        {
+            *count -= 1;
+            if *count == 0 {
+                inner.normal_alias_waiter_counts.remove(normal_queue);
+            }
+        }
     }
 
     fn decrement_waiter_count(inner: &mut BrokerState, queue: &QueueKey) {
@@ -2830,14 +3789,14 @@ impl InMemoryBroker {
 
     #[cfg(test)]
     fn drain_expired_workflow_queue(
-        queues: &mut HashMap<QueueKey, OrderedReady<TimestampedWorkflowTask>>,
+        queues: &mut ReadyQueues<TimestampedWorkflowTask>,
         protected: &HashSet<OfferKey>,
         active_queues: &HashSet<QueueKey>,
         grace_window: Duration,
         expired: &mut Vec<TimestampedWorkflowTask>,
         dedupe_keys: &mut Vec<(RunKey, LogicalTaskSeq)>,
     ) {
-        for (queue, ready) in queues {
+        for (queue, ready) in queues.iter_mut() {
             if active_queues.contains(queue) {
                 continue;
             }
@@ -2866,11 +3825,10 @@ impl InMemoryBroker {
         }
     }
 
-    /// Remove every queued workflow task and direct query for a deleted run.
-    ///
-    /// Broker state is disposable, but retaining stale entries wastes worker
-    /// polls and can strand query callers. Authoritative storage still fences a
-    /// task already handed to a worker; this only cleans work not yet delivered.
+    /// Remove queued workflow tasks for a deleted run. Direct offers belong
+    /// to their matching attempts, even when this broker also owns the run.
+    /// Claim reads the run and returns an empty poll and the caller's error
+    /// (service/matching/matching_engine.go:726-742,1150-1156 @ v1.32.0).
     pub async fn remove_run(&self, run_key: RunKey) {
         let mut inner = self.inner.lock().await;
         inner.offers.remove_run(run_key);
@@ -2884,38 +3842,16 @@ impl InMemoryBroker {
             .enqueued
             .retain(|(candidate, _)| *candidate != run_key);
 
-        let mut removed_queries = Vec::new();
-        for ready in inner.query_ready.values_mut() {
-            let mut retained = VecDeque::with_capacity(ready.len());
-            while let Some(query) = ready.pop_front() {
-                if query.run_key == run_key {
-                    removed_queries.push(query);
-                } else {
-                    retained.push_back(query);
-                }
-            }
-            *ready = retained;
-        }
-
         let workflow_queues = inner
             .sticky_ready
             .keys()
             .chain(inner.general_ready.keys())
             .cloned()
             .collect::<HashSet<_>>();
-        inner.sticky_ready.retain(|_, ready| !ready.is_empty());
-        inner.general_ready.retain(|_, ready| !ready.is_empty());
-        inner.query_ready.retain(|_, ready| !ready.is_empty());
+        inner.sticky_ready.retain(|ready| !ready.is_empty());
+        inner.general_ready.retain(|ready| !ready.is_empty());
         for queue in workflow_queues {
             Self::emit_queue_depths(&inner, &queue);
-        }
-        drop(inner);
-
-        for query in removed_queries {
-            let _ = query.response_tx.send(QueryResult::Failed {
-                message: "workflow execution was deleted".to_owned(),
-                failure: None,
-            });
         }
     }
 }
@@ -2956,7 +3892,7 @@ impl InMemoryActivityBroker {
     /// Admission, take and cleanup share this lock; removing old tokens cannot
     /// erase a replacement admitted after the acquisition ended. A handed-off
     /// start retains its receipt identity and remains authoritative at the owner
-    /// (service/history/api/recordactivitytaskstarted/api.go @ v1.31.0).
+    /// (service/history/api/recordactivitytaskstarted/api.go @ v1.32.0).
     pub(crate) async fn retire_acquisition(
         &self,
         registry: &crate::activity_discovery::ActivityDiscoveryRegistry,
@@ -3194,47 +4130,27 @@ impl InMemoryActivityBroker {
         runtime_metrics::set_queue_depth(queue, "general", depth);
     }
 
-    /// The poller-scaling decision for an activity poll on `queue` that
-    /// matched as `matched` says, made now; see
-    /// [`InMemoryBroker::poller_scaling_decision`]. An activity queue is
-    /// always normal, so it takes the root's rate rule.
-    pub async fn poller_scaling_decision(
+    /// The scaling decision for an activity poll that got a task; see
+    /// [`InMemoryBroker::poller_scaling_decision`]. The counts come from the
+    /// ready offers that this node holds, with the same effect.
+    pub(crate) async fn poller_scaling_decision(
         &self,
         queue: &QueueKey,
         matched: &PollMatch,
         poll_started: Instant,
         recent_pollers: usize,
+        versions: impl FnOnce() -> Versions,
     ) -> Option<i32> {
         if let Some(decision) = poller_scaling::decide_by_wait(matched.waited(poll_started)) {
             return Some(decision);
         }
-        let now = Instant::now();
-        let mut inner = self.inner.lock().await;
-        let ActivityBrokerState { ready, scaling, .. } = &mut *inner;
-        scaling
-            .queue(queue, now)
-            .decide(now, recent_pollers, true, || {
-                matched.took_aged_backlog(now)
-                    || ready.get(queue).is_some_and(|ready| {
-                        ready.iter().any(|task| {
-                            now.saturating_duration_since(task.entered_at)
-                                > poller_scaling::SCALING_BACKLOG_AGE
-                        })
-                    })
-            })
-    }
-
-    /// `queue`'s add and dispatch rates now, by priority key, for
-    /// `DescribeTaskQueue`.
-    pub async fn task_rates_by_priority(&self, queue: &QueueKey) -> BTreeMap<i32, TaskRates> {
-        let now = Instant::now();
-        self.inner
-            .lock()
-            .await
-            .scaling
-            .existing(queue, now)
-            .map(|scaling| scaling.rates_by_priority(now))
-            .unwrap_or_default()
+        let rates = self.inner.lock().await.scaling.admit_decision(
+            &default_queue(queue),
+            queue,
+            Instant::now(),
+            recent_pollers,
+        );
+        poller_scaling::decide_by_share(matched, rates?, &versions(), &PolledVersion::of(queue))
     }
 
     /// Count `task` as added to its queue; see
@@ -3247,18 +4163,6 @@ impl InMemoryActivityBroker {
             .added(activity_priority_key(task), now);
     }
 
-    /// Record the match of a poll that began at `began` and took `offer` from
-    /// its queue's backlog, aged as `DescribeTaskQueue` ages an activity
-    /// backlog.
-    fn record_match(began: Instant, offer: &crate::runtime::ActivityTaskOffer) {
-        let now = Instant::now();
-        poller_scaling::record_poll_match(
-            began,
-            now,
-            Some(now.saturating_duration_since(offer.entered_at)),
-        );
-    }
-
     /// Whether `queue` holds runnable activity work in this broker.
     pub async fn has_runnable_backlog(&self, queue: &QueueKey) -> bool {
         self.inner
@@ -3267,6 +4171,32 @@ impl InMemoryActivityBroker {
             .ready
             .get(queue)
             .is_some_and(|ready| !ready.is_empty())
+    }
+
+    /// Record one match delayed by the worker's advertised rate. The caller
+    /// cancels this observation when its wait ends. A poll delayed on an empty
+    /// queue only becomes a delayed match if work arrives during the wait.
+    pub async fn observe_worker_rate_limit(&self, queue: &QueueKey) {
+        let wake = self.queue_wake(queue).await;
+        loop {
+            // Subscribe before inspecting to cover publication between the
+            // empty check and parking. Never consume a task or a rate slot.
+            let notified = wake.notified();
+            {
+                let mut inner = self.inner.lock().await;
+                self.expire_locked(&mut inner, Instant::now());
+                if inner
+                    .ready
+                    .get(queue)
+                    .is_some_and(|ready| !ready.is_empty())
+                {
+                    let now = Instant::now();
+                    inner.scaling.queue(queue, now).limited(now);
+                    return;
+                }
+            }
+            notified.await;
+        }
     }
 
     /// Whether this disposable broker still holds the exact durable dispatch offer.
@@ -3288,16 +4218,16 @@ impl InMemoryActivityBroker {
         aggregate_priority_stats(&self.backlog_stats_by_priority(queue).await)
     }
 
-    /// Snapshot activity backlog by effective priority band.
+    /// Snapshot activity counts, ages and rates as defined by [`PriorityBacklogStats`].
     pub async fn backlog_stats_by_priority(&self, queue: &QueueKey) -> PriorityBacklogStats {
-        self.priority_backlog_stats(queue, true).await
+        self.priority_backlog_stats(queue, true).await.0
     }
 
     /// Snapshot volatile activity work, excluding offers counted from durable rows.
     pub(crate) async fn volatile_backlog_stats_by_priority(
         &self,
         queue: &QueueKey,
-    ) -> PriorityBacklogStats {
+    ) -> (PriorityBacklogStats, bool) {
         self.priority_backlog_stats(queue, false).await
     }
 
@@ -3305,15 +4235,12 @@ impl InMemoryActivityBroker {
         &self,
         queue: &QueueKey,
         include_retained_offers: bool,
-    ) -> PriorityBacklogStats {
-        let inner = self.inner.lock().await;
+    ) -> (PriorityBacklogStats, bool) {
+        let mut inner = self.inner.lock().await;
+        let (mut stats, limited) = inner.scaling.snapshot_with_limit(queue, Instant::now());
         let Some(ready) = inner.ready.get(queue) else {
-            return PriorityBacklogStats::new();
+            return (stats, limited);
         };
-        let mut stats = ready
-            .seen_priority_keys()
-            .map(|priority_key| (priority_key, BrokerBacklogStats::default()))
-            .collect();
         for entry in ready.iter().filter(|entry| {
             include_retained_offers || !inner.offers.contains(&incarnation(&entry.task))
         }) {
@@ -3326,7 +4253,12 @@ impl InMemoryActivityBroker {
                 entry.entered_at.elapsed(),
             );
         }
-        stats
+        if limited {
+            for band in stats.values_mut() {
+                band.rate_limiting_active = true;
+            }
+        }
+        (stats, limited)
     }
 
     /// Snapshot volatile backlog for exact-version activity queues, excluding retained offers.
@@ -3347,170 +4279,115 @@ impl InMemoryActivityBroker {
             .collect()
     }
 
-    /// Move already-ready unversioned activities onto a newly promoted
-    /// deployment queue and wake its pollers.
-    pub async fn promote_unversioned_backlog(&self, target: &QueueKey) {
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
-            deployment: None,
-            build_id: None,
-        };
+    /// Every activity that waits on `queue`'s task queue, under any version, if
+    /// the registry's listing `sequence` changes the queue's `routing`, and `None`
+    /// if it doesn't. The caller settles each with [`Self::settle_waiting_task`].
+    pub(crate) async fn waiting_under_old_routing(
+        &self,
+        queue: &QueueKey,
+        sequence: u64,
+        routing: impl FnOnce() -> ActivityRouting,
+    ) -> Option<Vec<TimestampedActivityTask>> {
+        let unversioned = default_queue(queue);
         let mut inner = self.inner.lock().await;
-        let mut moved = inner.ready.remove(&source).unwrap_or_default();
-        if moved.is_empty() {
-            if moved.has_seen_priority_keys() {
-                inner.ready.insert(source, moved);
-            }
-            return;
+        inner
+            .waiting_routes
+            .supersede(&unversioned, sequence, routing)
+            .then(|| inner.ready.of_every_version(queue).cloned().collect())
+    }
+
+    /// [`InMemoryBroker::routed_task_queues`] for activities.
+    pub(crate) async fn routed_task_queues(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> BTreeSet<TaskQueueName> {
+        let inner = self.inner.lock().await;
+        inner
+            .ready
+            .names_in(namespace_id)
+            .chain(inner.waiting_routes.names_in(namespace_id))
+            .cloned()
+            .collect()
+    }
+
+    /// [`InMemoryBroker::late_arrival`] for an activity.
+    pub(crate) async fn late_arrival(
+        &self,
+        queue: &QueueKey,
+        key: &tokeira_storage::ActivityIncarnation,
+    ) -> Option<TimestampedActivityTask> {
+        let inner = self.inner.lock().await;
+        if !inner.waiting_routes.arrives_late(&default_queue(queue)) {
+            return None;
         }
-        let mut kept = OrderedReady::default();
-        while let Some(mut entry) = moved.pop_front() {
-            let order = entry.task.order.expect("broker assigns activity order");
-            if inner
-                .offers
-                .reroute(&incarnation(&entry.task), entry.token, target)
-            {
-                entry.task.queue = target.clone();
-                inner
-                    .ready
-                    .entry(target.clone())
-                    .or_default()
-                    .insert(order, entry);
-            } else {
-                kept.insert(order, entry);
-            }
+        inner
+            .ready
+            .get(queue)?
+            .iter()
+            .find(|entry| incarnation(&entry.task) == *key)
+            .cloned()
+    }
+
+    /// [`InMemoryBroker::settle_waiting_task`] for an activity, which also takes
+    /// the `revision` of the listing's decision: the start compares it with the
+    /// run's own.
+    pub(crate) async fn settle_waiting_task(
+        &self,
+        waiting: &TimestampedActivityTask,
+        (to, revision): (QueueKey, i64),
+        sequence: u64,
+    ) -> bool {
+        let from = &waiting.task.queue;
+        let key = incarnation(&waiting.task);
+        let mut inner = self.inner.lock().await;
+        if !inner.waiting_routes.decides(&default_queue(from), sequence) {
+            return false;
         }
-        kept.seen_priority_keys.extend(moved.seen_priority_keys);
-        inner.ready.insert(source.clone(), kept);
-        Self::emit_queue_depth(&inner, &source);
-        Self::emit_queue_depth(&inner, target);
-        let wake = inner.wakes.entry(target.clone()).or_default().clone();
+        if to == *from && revision == waiting.task.dispatch_revision {
+            return true;
+        }
+        let Some(mut entry) = inner.ready.get_mut(from).and_then(|ready| {
+            ready.remove_where(|entry| {
+                incarnation(&entry.task) == key && entry.token == waiting.token
+            })
+        }) else {
+            return true;
+        };
+        let settled = inner.offers.reroute(&key, entry.token, &to);
+        if settled {
+            entry.task.queue = to.clone();
+            entry.task.dispatch_revision = revision;
+            entry.source = activity_source(&entry.task);
+        }
+        let order = entry
+            .task
+            .order
+            .expect("broker publication assigns activity delivery order");
+        inner
+            .ready
+            .entry(entry.task.queue.clone())
+            .or_default()
+            .insert(order, entry);
+        if !settled || to == *from {
+            return true;
+        }
+        Self::emit_queue_depth(&inner, from);
+        Self::emit_queue_depth(&inner, &to);
+        let wake = inner.wakes.entry(to.clone()).or_default().clone();
         drop(inner);
         tokeira_storage::notify_hint!(
             self.hint_gate.as_ref(),
             wake,
             notify_waiters,
             "activity_poller",
-            ResourceKey::Queue(target.clone()),
-            vec![ResourceKey::Queue(target.clone())],
+            ResourceKey::Queue(to.clone()),
+            vec![
+                ResourceKey::Queue(to.clone()),
+                ResourceKey::Run(key.run_key)
+            ],
             Rediscovery::Pass("DiscoveryPass::run_once".into()),
         );
-    }
-
-    /// Snapshot live-ready unversioned activities for authoritative rerouting.
-    ///
-    /// The caller resolves each task outside the broker lock because routing
-    /// may read durable run and deployment state. The subsequent selective
-    /// rekey applies only identities still present, closing the race with a
-    /// concurrent poll or grace demotion without making broker state authoritative.
-    pub(crate) async fn unversioned_ready_tasks(
-        &self,
-        target: &QueueKey,
-    ) -> Vec<DispatchableActivityTask> {
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
-            deployment: None,
-            build_id: None,
-        };
-        self.inner
-            .lock()
-            .await
-            .ready
-            .get(&source)
-            .map(|ready| ready.iter().map(|entry| entry.task.clone()).collect())
-            .unwrap_or_default()
-    }
-
-    /// Selectively rekey live-ready unversioned activities after routing was
-    /// re-derived from authoritative state.
-    ///
-    /// Timestamps and deduplication identities are preserved: this is only a
-    /// disposable queue-coordinate correction, not a new task publication.
-    pub(crate) async fn reroute_unversioned_ready_tasks(
-        &self,
-        target: &QueueKey,
-        routes: &HashMap<(RunKey, String, u32), QueueKey>,
-    ) {
-        if routes.is_empty() {
-            return;
-        }
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: target.task_kind,
-            deployment: None,
-            build_id: None,
-        };
-        let mut inner = self.inner.lock().await;
-        let Some(mut ready) = inner.ready.remove(&source) else {
-            return;
-        };
-        let mut kept = OrderedReady::default();
-        let mut destinations = HashSet::new();
-        while let Some(mut entry) = ready.pop_front() {
-            let order = entry
-                .task
-                .order
-                .expect("broker publication assigns activity delivery order");
-            let identity = (
-                entry.task.run_key,
-                entry.task.activity_id.clone(),
-                entry.task.attempt,
-            );
-            if let Some(queue) = routes.get(&identity)
-                && inner
-                    .offers
-                    .reroute(&incarnation(&entry.task), entry.token, queue)
-            {
-                entry.task.queue = queue.clone();
-                destinations.insert(queue.clone());
-                inner
-                    .ready
-                    .entry(queue.clone())
-                    .or_default()
-                    .insert(order, entry);
-            } else {
-                kept.insert(order, entry);
-            }
-        }
-        kept.seen_priority_keys.extend(ready.seen_priority_keys);
-        if !kept.is_empty() || kept.has_seen_priority_keys() {
-            inner.ready.insert(source.clone(), kept);
-        }
-        Self::emit_queue_depth(&inner, &source);
-        let wakes: Vec<_> = destinations
-            .iter()
-            .map(|queue| {
-                Self::emit_queue_depth(&inner, queue);
-                let wake = inner.wakes.entry(queue.clone()).or_default().clone();
-                #[cfg(any(test, feature = "test-support"))]
-                {
-                    (queue.clone(), wake)
-                }
-                #[cfg(not(any(test, feature = "test-support")))]
-                {
-                    wake
-                }
-            })
-            .collect();
-        drop(inner);
-        for wake in wakes {
-            #[cfg(any(test, feature = "test-support"))]
-            let (queue, wake) = wake;
-            tokeira_storage::notify_hint!(
-                self.hint_gate.as_ref(),
-                wake,
-                notify_waiters,
-                "activity_poller",
-                ResourceKey::Queue(queue.clone()),
-                vec![ResourceKey::Queue(queue)],
-                Rediscovery::Pass("DiscoveryPass::run_once".into()),
-            );
-        }
+        true
     }
 
     /// Take a specific activity out of the ready queue by run key and activity
@@ -3550,10 +4427,6 @@ impl InMemoryActivityBroker {
         }
         let taken_at = Instant::now();
         inner.last_take_at.insert(queue.clone(), taken_at);
-        inner
-            .scaling
-            .queue(queue, taken_at)
-            .dispatched(activity_priority_key(&removed.task), taken_at);
         inner.enqueued.remove(&incarnation(&removed.task));
         let lease = match removed.token {
             Some(token) => Some(inner.offers.take(
@@ -3564,6 +4437,10 @@ impl InMemoryActivityBroker {
             )?),
             None => None,
         };
+        inner
+            .scaling
+            .queue(queue, taken_at)
+            .dispatched(activity_priority_key(&removed.task), taken_at);
         Self::emit_queue_depth(&inner, queue);
         drop(inner);
         if let Some(metric_key) = metric_key {
@@ -3607,7 +4484,8 @@ impl InMemoryActivityBroker {
                 return OfferAdmission::Known;
             }
             Self::count_added(&mut inner, &task);
-            self.enqueue_locked(inner, task, None, None, mode, config.as_ref(), metrics);
+            let entry = TimestampedActivityTask::new(task, None, None, Instant::now());
+            self.enqueue_locked(inner, entry, mode, config.as_ref(), metrics);
             return OfferAdmission::Admitted;
         }
         let now = OffsetDateTime::now_utc();
@@ -3646,9 +4524,8 @@ impl InMemoryActivityBroker {
             expires_at: offer.expires_at,
             bytes: offer.retained_bytes(),
         };
-        // Rediscovery and recovery re-read an activity task already added, as
-        // v1.31.0's backlog reader re-reads its backlog without counting an
-        // add (see `InMemoryBroker::publish_workflow_offer`).
+        // Recovery and discovery read existing work, like the workflow
+        // backlog reader (service/matching/pri_task_reader.go:292-303 @ v1.32.0).
         let counts_as_added = !matches!(
             source,
             crate::activity_delivery::ActivityAdmissionSource::Discovery
@@ -3754,15 +4631,13 @@ impl InMemoryActivityBroker {
         if counts_as_added {
             Self::count_added(&mut inner, &task);
         }
-        self.enqueue_locked(
-            inner,
+        let entry = TimestampedActivityTask::new(
             task,
             hint.execution_home,
             token,
-            mode,
-            config.as_ref(),
-            metrics,
+            created_at(now, now_wall, hint.dispatch_at),
         );
+        self.enqueue_locked(inner, entry, mode, config.as_ref(), metrics);
         crate::ActivityOfferOutcome::Admitted
     }
 
@@ -3771,13 +4646,12 @@ impl InMemoryActivityBroker {
     fn enqueue_locked(
         &self,
         mut inner: tokio::sync::MutexGuard<'_, ActivityBrokerState>,
-        mut task: DispatchableActivityTask,
-        execution_home: Option<ShardId>,
-        token: Option<ActivityOfferToken>,
+        mut entry: TimestampedActivityTask,
         mode: crate::DeliveryMode,
         config: Option<&TaskQueueConfigEntry>,
         metrics: Option<&DeliveryMetrics>,
     ) {
+        let task = &mut entry.task;
         let queue = task.queue.clone();
         let order = match task.order {
             Some(order) => inner.ordering.preserve(order),
@@ -3807,15 +4681,11 @@ impl InMemoryActivityBroker {
                 ResourceKey::Run(task.run_key),
             ]
         });
-        inner.ready.entry(task.queue.clone()).or_default().insert(
-            order,
-            TimestampedActivityTask {
-                execution_home,
-                task,
-                entered_at: Instant::now(),
-                token,
-            },
-        );
+        inner
+            .ready
+            .entry(queue.clone())
+            .or_default()
+            .insert(order, entry);
         Self::emit_queue_depth(&inner, &queue);
         let wake = inner.wakes.entry(queue).or_default().clone();
         drop(inner);
@@ -3890,11 +4760,8 @@ impl InMemoryActivityBroker {
         if self.is_denied(queue, worker).await {
             return Ok(None);
         }
-        match self.try_take(queue).await? {
-            ActivityTakeOutcome::Ready(task) => {
-                Self::record_match(began, &task);
-                return Ok(Some(task));
-            }
+        match self.try_take(queue, began).await? {
+            ActivityTakeOutcome::Ready(task) => return Ok(Some(task)),
             ActivityTakeOutcome::WaitUntil(_)
             | ActivityTakeOutcome::Blocked
             | ActivityTakeOutcome::Empty => {}
@@ -3922,11 +4789,8 @@ impl InMemoryActivityBroker {
             if remaining.is_zero() {
                 break Ok(None);
             }
-            let rate_wait = match self.try_take(queue).await? {
-                ActivityTakeOutcome::Ready(task) => {
-                    Self::record_match(began, &task);
-                    break Ok(Some(task));
-                }
+            let rate_wait = match self.try_take(queue, began).await? {
+                ActivityTakeOutcome::Ready(task) => break Ok(Some(task)),
                 ActivityTakeOutcome::WaitUntil(eligible_at) => {
                     eligible_at.saturating_duration_since(Instant::now())
                 }
@@ -3952,19 +4816,28 @@ impl InMemoryActivityBroker {
         let mut inner = self.inner.lock().await;
         inner
             .denied_workers
-            .insert((namespace_id, task_queue, worker));
-        let wakes = inner.wakes.iter();
+            .insert(namespace_id, task_queue, worker);
+        self.wake_every_poll(inner);
+    }
+
+    /// [`InMemoryBroker::stop_polls`] for the activity polls. A poll that holds
+    /// an offer goes on to start it.
+    pub async fn stop_polls(&self) {
+        let mut inner = self.inner.lock().await;
+        inner.polls_stopped = true;
+        self.wake_every_poll(inner);
+    }
+
+    /// See [`InMemoryBroker::wake_every_poll`].
+    fn wake_every_poll(&self, inner: tokio::sync::MutexGuard<'_, ActivityBrokerState>) {
+        let mut wakes: Vec<_> = inner.wakes.iter().collect();
+        let in_order = inner.polls_stopped;
         #[cfg(feature = "test-support")]
-        let wakes = {
-            let mut wakes: Vec<_> = wakes.collect();
-            // Match workflow shutdown's scheduled wake order without changing
-            // the production broker's iteration or notification contract.
-            if self.hint_tasks.is_scheduled() {
-                wakes.sort_by(|(a, _), (b, _)| compare_queues(a, b));
-            }
-            wakes.into_iter()
-        };
-        let wakes: Vec<_> = wakes.map(|(_, wake)| wake.clone()).collect();
+        let in_order = in_order || self.hint_tasks.is_scheduled();
+        if in_order {
+            wakes.sort_by(|(a, _), (b, _)| compare_queues(a, b));
+        }
+        let wakes: Vec<_> = wakes.into_iter().map(|(_, wake)| wake.clone()).collect();
         drop(inner);
         for wake in wakes {
             wake.notify_waiters();
@@ -3972,12 +4845,7 @@ impl InMemoryActivityBroker {
     }
 
     async fn is_denied(&self, queue: &QueueKey, worker: &WorkerIdentity) -> bool {
-        !worker.0.is_empty()
-            && self.inner.lock().await.denied_workers.contains(&(
-                queue.namespace_id,
-                queue.task_queue.clone(),
-                worker.clone(),
-            ))
+        self.inner.lock().await.denies(queue, worker)
     }
 
     /// Per-queue wake handle, created on first use.
@@ -4021,7 +4889,7 @@ impl InMemoryActivityBroker {
             .collect();
         let mut expired = Vec::new();
         let mut dedupe_keys = Vec::new();
-        for (queue, ready) in &mut inner.ready {
+        for (queue, ready) in inner.ready.iter_mut() {
             if active_queues.contains(queue) {
                 continue;
             }
@@ -4039,7 +4907,7 @@ impl InMemoryActivityBroker {
         expired
     }
 
-    async fn try_take(&self, queue: &QueueKey) -> Result<ActivityTakeOutcome> {
+    async fn try_take(&self, queue: &QueueKey, began: Instant) -> Result<ActivityTakeOutcome> {
         let config_key = activity_config_key(queue);
         let config = self
             .policy
@@ -4055,17 +4923,29 @@ impl InMemoryActivityBroker {
         };
         let effective = effective_priority(candidate.task.priority.as_ref(), config.as_ref());
         let now = inner.rate_origin.elapsed();
-        match inner
+        let eligibility = inner
             .rate_limits
-            .inspect(&config_key, &effective, config.as_ref(), now)
-        {
-            DispatchEligibility::Blocked => return Ok(ActivityTakeOutcome::Blocked),
+            .inspect(&config_key, &effective, config.as_ref(), now);
+        let ready = inner
+            .ready
+            .get_mut(queue)
+            .expect("candidate is still locked");
+        // A poll and a ready candidate must coincide. Merely setting a
+        // limit is not a delayed match (service/matching/matcher_data.go:530-548 @ v1.32.0).
+        match eligibility {
+            DispatchEligibility::Blocked => {
+                let at = Instant::now();
+                inner.scaling.queue(queue, at).limited(at);
+                return Ok(ActivityTakeOutcome::Blocked);
+            }
             DispatchEligibility::At(offset) => {
+                let at = Instant::now();
+                inner.scaling.queue(queue, at).limited(at);
                 return Ok(ActivityTakeOutcome::WaitUntil(inner.rate_origin + offset));
             }
             DispatchEligibility::Ready => {}
         }
-        let task = inner.ready.get_mut(queue).and_then(|q| q.pop_front());
+        let task = ready.pop_front();
         let metric_key = task.as_ref().and_then(|task| {
             demand_observation(&task.task.queue, WorkerComputeTaskType::Activity, false)
                 .map(|observation| observation.queue_key())
@@ -4080,10 +4960,6 @@ impl InMemoryActivityBroker {
             inner.enqueued.remove(&incarnation(&task.task));
             let taken_at = Instant::now();
             inner.last_take_at.insert(queue.clone(), taken_at);
-            inner
-                .scaling
-                .queue(queue, taken_at)
-                .dispatched(activity_priority_key(&task.task), taken_at);
         }
         Self::emit_queue_depth(&inner, queue);
         let outcome = task.map_or(ActivityTakeOutcome::Empty, |task| {
@@ -4099,6 +4975,21 @@ impl InMemoryActivityBroker {
                 },
                 None => None,
             };
+            // An expired offer can fail the lease check even after removal.
+            // Count only tasks the poller actually receives.
+            let at = Instant::now();
+            inner
+                .scaling
+                .queue(queue, at)
+                .dispatched(activity_priority_key(&task.task), at);
+            poller_scaling::record_poll_match(began, at, || {
+                let age = |created_at| at.saturating_duration_since(created_at);
+                let mut backlog = inner.ready.sample(queue, age);
+                backlog
+                    .of(task.source)
+                    .add(task.priority_key(), 1, age(task.created_at));
+                backlog
+            });
             ActivityTakeOutcome::Ready(crate::runtime::ActivityTaskOffer {
                 request_id: self.identities.next_uuid(),
                 task: task.task,
@@ -4139,7 +5030,7 @@ impl InMemoryActivityBroker {
             .enqueued
             .retain(|candidate| candidate.run_key != run_key);
         let queues = inner.ready.keys().cloned().collect::<Vec<_>>();
-        inner.ready.retain(|_, ready| !ready.is_empty());
+        inner.ready.retain(|ready| !ready.is_empty());
         for queue in queues {
             Self::emit_queue_depth(&inner, &queue);
         }
@@ -4154,8 +5045,8 @@ fn activity_config_key(queue: &QueueKey) -> TaskQueueConfigKey {
     }
 }
 
-/// Full physical queue order, used only for fixture-visible set traversal.
-#[cfg(feature = "test-support")]
+/// Full physical queue order, for the places where a fixture or a simulated node
+/// shows the order in which it goes through a set of queues.
 pub(crate) fn compare_queues(a: &QueueKey, b: &QueueKey) -> std::cmp::Ordering {
     (
         a.namespace_id,
@@ -4341,6 +5232,97 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn worker_rate_limit_requires_ready_work_during_the_wait() {
+        let broker = InMemoryActivityBroker::default();
+        let queue = activity_queue("worker-limit");
+        let observation = broker.observe_worker_rate_limit(&queue);
+        tokio::pin!(observation);
+        tokio::select! {
+            biased;
+            () = &mut observation => panic!("empty queue reported a delay"),
+            () = std::future::ready(()) => {}
+        }
+        broker
+            .publish_activity_task(activity_task(queue.clone()), None)
+            .await
+            .unwrap();
+        observation.await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(broker.backlog_stats(&queue).await.rate_limiting_active);
+        tokio::time::advance(Duration::from_secs(34)).await;
+        assert!(!broker.backlog_stats(&queue).await.rate_limiting_active);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delayed_activity_match_marks_every_priority() {
+        let rate = crate::TaskQueueConfigFieldPatch::Set((
+            Some(1.0),
+            TaskQueueConfigMetadata {
+                reason: "pacing".into(),
+                update_identity: "operator".into(),
+                update_time: OffsetDateTime::UNIX_EPOCH,
+            },
+        ));
+        for patch in [
+            crate::TaskQueueConfigPatch {
+                queue_rate_limit: rate.clone(),
+                ..Default::default()
+            },
+            crate::TaskQueueConfigPatch {
+                fairness_key_rate_limit_default: rate,
+                ..Default::default()
+            },
+        ] {
+            let broker = InMemoryActivityBroker::default();
+            let queue = activity_queue("rate-limited");
+            let store = Arc::new(InMemoryTaskQueueConfigStore::default());
+            broker.set_task_queue_config_store(store.clone());
+            store
+                .apply(activity_config_key(&queue), patch, 1_000)
+                .await
+                .unwrap();
+            for i in 0..10 {
+                let task =
+                    named_activity_task(&queue, i.to_string(), priority(1 + i % 2, "tenant", 1.0));
+                broker
+                    .publish_activity_task(task.clone(), None)
+                    .await
+                    .unwrap();
+                broker.publish_activity_task(task, None).await.unwrap();
+            }
+            tokio::time::advance(Duration::from_secs(1)).await;
+            assert!(!broker.backlog_stats(&queue).await.rate_limiting_active);
+            assert!(
+                broker
+                    .poll_activity_task(&queue, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert!(
+                broker
+                    .poll_activity_task(&queue, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let bands = broker.backlog_stats_by_priority(&queue).await;
+            assert_eq!(bands.len(), 2);
+            assert!(
+                bands
+                    .values()
+                    .all(|band| band.rate_limiting_active && band.add_rate == 5.0)
+            );
+            let total = broker.backlog_stats(&queue).await;
+            assert_eq!(
+                (total.count, total.add_rate, total.dispatch_rate),
+                (9, 10.0, 1.0)
+            );
+            assert!(total.rate_limiting_active);
+        }
+    }
+
     #[tokio::test]
     async fn drained_activity_queue_retains_its_zero_count_priority_band() {
         let broker = InMemoryActivityBroker::default();
@@ -4364,7 +5346,52 @@ mod tests {
         );
 
         let drained = broker.backlog_stats_by_priority(&queue).await;
-        assert_eq!(drained.get(&3), Some(&BrokerBacklogStats::default()));
+        assert_eq!(drained[&3].count, 0);
+        assert_eq!(drained[&3].oldest_age, Duration::ZERO);
+        assert!(drained[&3].add_rate > 0.0);
+        assert_eq!(drained[&3].add_rate, drained[&3].dispatch_rate);
+    }
+
+    /// Take every activity that waits on `to`'s task queue there.
+    async fn move_waiting_activities(broker: &InMemoryActivityBroker, to: &QueueKey) {
+        let waiting = broker
+            .waiting_under_old_routing(to, 1, ActivityRouting::default)
+            .await
+            .expect("the first listing decides");
+        assert!(!waiting.is_empty());
+        for task in &waiting {
+            assert!(broker.settle_waiting_task(task, (to.clone(), 0), 1).await);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_delay_before_the_first_dispatch_marks_only_real_activity_bands() {
+        let broker = InMemoryActivityBroker::default();
+        let source = activity_queue("promoted");
+        let target = QueueKey {
+            deployment: Some(DeploymentId("orders".into())),
+            build_id: Some(BuildId("blue".into())),
+            ..source.clone()
+        };
+        let task = activity_task(source);
+        broker.publish_activity_task(task, None).await.unwrap();
+        move_waiting_activities(&broker, &target).await;
+        broker.observe_worker_rate_limit(&target).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let ready = broker.backlog_stats_by_priority(&target).await;
+        assert_eq!(ready[&3].count, 1);
+        assert!(ready[&3].rate_limiting_active);
+        assert!(
+            broker
+                .poll_activity_task(&target, Duration::ZERO)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let drained = broker.backlog_stats_by_priority(&target).await;
+        assert_eq!(drained[&3].dispatch_rate, 1.0);
+        assert!(drained[&3].rate_limiting_active);
     }
 
     #[tokio::test]
@@ -4377,14 +5404,11 @@ mod tests {
             ..source.clone()
         };
         let task = named_activity_task(&source, "activity", priority(3, "", 0.0));
-        let identity = (task.run_key, task.activity_id.clone(), task.attempt);
         broker
             .publish_activity_task(task, None)
             .await
             .expect("publish activity");
-        broker
-            .reroute_unversioned_ready_tasks(&target, &HashMap::from([(identity, target.clone())]))
-            .await;
+        move_waiting_activities(&broker, &target).await;
         assert!(
             broker
                 .poll_activity_task(&target, Duration::ZERO)
@@ -4394,7 +5418,12 @@ mod tests {
         );
 
         let source_stats = broker.backlog_stats_by_priority(&source).await;
-        assert_eq!(source_stats.get(&3), Some(&BrokerBacklogStats::default()));
+        assert_eq!(source_stats[&3].count, 0);
+        assert!(source_stats[&3].add_rate > 0.0);
+        assert_eq!(source_stats[&3].dispatch_rate, 0.0);
+        let destination = broker.backlog_stats(&target).await;
+        assert_eq!(destination.add_rate, 0.0);
+        assert!(destination.dispatch_rate > 0.0);
     }
 
     #[tokio::test]
@@ -4432,7 +5461,10 @@ mod tests {
         );
 
         let drained = broker.backlog_stats_by_priority(&queue).await;
-        assert_eq!(drained.get(&2), Some(&BrokerBacklogStats::default()));
+        assert_eq!(drained[&2].count, 0);
+        assert_eq!(drained[&2].oldest_age, Duration::ZERO);
+        assert!(drained[&2].add_rate > 0.0);
+        assert_eq!(drained[&2].add_rate, drained[&2].dispatch_rate);
     }
 
     #[tokio::test]
@@ -4934,6 +5966,7 @@ mod tests {
             active_waiter in any::<bool>(),
             closed_waiter in any::<bool>(),
             denied in any::<bool>(),
+            stopped in any::<bool>(),
         ) {
             // Feature: api-conformance-client-misc, Property 5: sticky availability and immediate fallback
             let queue = workflow_queue("sticky", None, None);
@@ -4962,20 +5995,25 @@ mod tests {
                     .entry(queue.clone())
                     .or_default()
                     .push_back(WorkflowWaiter {
+                        worker_version: None,
                         id: 1,
                         worker: worker.clone(),
+                        sticky: true,
                         response_tx,
                     });
             }
             if denied {
-                state.denied_workers.insert((
+                state.denied_workers.insert(
                     queue.namespace_id,
                     queue.task_queue.clone(),
                     worker.clone(),
-                ));
+                );
             }
 
+            state.polls_stopped = stopped;
+
             let expected = !denied
+                && !stopped
                 && (recent_observation || (active_waiter && !closed_waiter));
             prop_assert_eq!(
                 InMemoryBroker::sticky_worker_available(&state, &queue, &worker),
@@ -5507,16 +6545,16 @@ mod tests {
                 .is_some()
         );
         assert!(!broker.has_runnable_backlog(&queue).await);
-        assert_eq!(
-            broker.backlog_stats(&queue).await,
-            BrokerBacklogStats::default()
-        );
+        let stats = broker.backlog_stats(&queue).await;
+        assert_eq!(stats.count, 0);
+        assert_eq!(stats.oldest_age, Duration::ZERO);
+        assert!(stats.dispatch_rate > 0.0);
     }
 
-    // Tier 4.29 invariant: promotion rekeys disposable backlog without losing
+    // Tier 4.29 invariant: rerouting rekeys disposable backlog without losing
     // or duplicating authoritative work.
     #[tokio::test]
-    async fn promotion_moves_workflow_and_activity_backlog_to_versioned_queues() {
+    async fn rerouting_moves_workflow_and_activity_backlog_to_versioned_queues() {
         let workflow_broker = InMemoryBroker::default();
         let unversioned_workflow = workflow_queue("queue-a", None, None);
         let versioned_workflow = QueueKey {
@@ -5527,9 +6565,49 @@ mod tests {
         workflow_broker
             .publish_workflow_task(workflow_task(unversioned_workflow.clone()), None)
             .await;
-        workflow_broker
-            .promote_unversioned_backlog(&versioned_workflow)
+        let routing = StoredRoutingConfig::default();
+        let changed = StoredRoutingConfig {
+            ramping_to_unversioned: true,
+            ..routing.clone()
+        };
+        let waiting = workflow_broker
+            .waiting_under_old_routing(&versioned_workflow, 2, || routing.clone())
             .await;
+        assert_eq!(waiting.len(), 1);
+        // A listing applies once. One that came before it, or that changes
+        // nothing, applies to no task.
+        for (sequence, answer) in [(2, &changed), (1, &changed), (3, &routing)] {
+            assert!(
+                workflow_broker
+                    .waiting_under_old_routing(&unversioned_workflow, sequence, || answer.clone())
+                    .await
+                    .is_empty()
+            );
+        }
+        for task in &waiting {
+            // The repeat finds the task gone from where it waited.
+            for to in [&versioned_workflow, &unversioned_workflow] {
+                assert!(
+                    workflow_broker
+                        .settle_waiting_task(task, to.clone(), TaskSource::Default, 2)
+                        .await
+                );
+            }
+        }
+        let waiting = workflow_broker
+            .waiting_under_old_routing(&versioned_workflow, 4, || changed.clone())
+            .await;
+        assert!(
+            !workflow_broker
+                .settle_waiting_task(
+                    &waiting[0],
+                    unversioned_workflow.clone(),
+                    TaskSource::Default,
+                    2
+                )
+                .await,
+            "the later listing decides"
+        );
 
         assert_eq!(
             workflow_broker
@@ -5556,13 +6634,12 @@ mod tests {
             build_id: versioned_workflow.build_id.clone(),
             ..unversioned_activity.clone()
         };
+        let task = activity_task(unversioned_activity.clone());
         activity_broker
-            .publish_activity_task(activity_task(unversioned_activity.clone()), None)
+            .publish_activity_task(task, None)
             .await
             .unwrap();
-        activity_broker
-            .promote_unversioned_backlog(&versioned_activity)
-            .await;
+        move_waiting_activities(&activity_broker, &versioned_activity).await;
 
         assert_eq!(
             activity_broker
@@ -5827,6 +6904,7 @@ mod tests {
         while !broker.queues_with_waiters().await.contains(&queue) {
             tokio::task::yield_now().await;
         }
+        assert!(broker.backlog_stats(&queue).await.rate_limiting_active);
         store
             .apply(
                 config_key,
@@ -5842,15 +6920,163 @@ mod tests {
         assert!(waiter.await.expect("poll task").is_some());
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_poll_protects_a_query_until_it_can_take_it() {
+        for sticky in [false, true] {
+            let broker = clocked_broker();
+            let normal = workflow_queue("orders", Some("orders"), Some("blue"));
+            let cache = QueueKey {
+                task_queue: TaskQueueName("cache".into()),
+                ..normal.clone()
+            };
+            let queue = if sticky { &cache } else { &normal };
+            let worker = WorkerIdentity("worker".into());
+            let poll = broker.poll_workflow_activation(
+                queue,
+                sticky.then_some(&normal),
+                &worker,
+                Duration::from_secs(40),
+            );
+            tokio::pin!(poll);
+            tokio::select! {
+                result = &mut poll => panic!("early poll {result:?}"),
+                () = await_workflow_waiter(&broker, queue) => {}
+            }
+            tokio::time::advance(Duration::from_secs(21)).await;
+            let (tx, _rx) = oneshot::channel();
+            let offer = broker
+                .publish_query_task(QueryTask {
+                    claim: None,
+                    required_barrier: 0,
+                    priority_key: 0,
+                    run_key: RunKey::new(),
+                    query_type: "status".into(),
+                    query_args: Payloads::default(),
+                    origin: query_origin(&normal),
+                    queue: normal.clone(),
+                    sticky_preferred: sticky.then(|| worker.clone()),
+                    sticky_queue: sticky.then(|| cache.task_queue.clone()),
+                    deadline: broker.clock.now() + TimeDuration::milliseconds(500),
+                    response_tx: tx,
+                })
+                .await;
+            assert!(
+                !broker.withdraw_unpolled_query(&offer).await,
+                "sticky={sticky}"
+            );
+            assert!(matches!(
+                poll.await.unwrap(),
+                Some(WorkflowPollResult::Query(_))
+            ));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_poller_recency_uses_the_poll_start_and_exact_build() {
+        let broker = clocked_broker();
+        let queue = workflow_queue("orders", Some("orders"), Some("blue"));
+        let other = QueueKey {
+            build_id: Some(BuildId("green".into())),
+            ..queue.clone()
+        };
+        let worker = WorkerIdentity("worker".into());
+        let make_offer = |queue: QueueKey| {
+            let (tx, rx) = oneshot::channel();
+            let task = QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 0,
+                run_key: RunKey::new(),
+                query_type: "status".into(),
+                query_args: Payloads::default(),
+                origin: query_origin(&queue),
+                queue,
+                sticky_preferred: None,
+                sticky_queue: None,
+                deadline: broker.clock.now() + TimeDuration::MINUTE,
+                response_tx: tx,
+            };
+            (broker.publish_query_task(task), rx)
+        };
+        let poll = broker.poll_workflow_activation(&queue, None, &worker, Duration::from_secs(10));
+        assert!(poll.await.unwrap().is_none());
+        let (offer, _rx) = make_offer(queue.clone());
+        let offer = offer.await;
+        let other_version = broker
+            .insert_workflow_waiter(&queue, None, false, worker.clone())
+            .await;
+        let _sticky = broker
+            .insert_workflow_waiter(&other, None, true, worker.clone())
+            .await;
+        drop(
+            broker
+                .insert_workflow_waiter(&other, None, false, worker.clone())
+                .await,
+        );
+        let (elsewhere, _other) = make_offer(other);
+        assert!(broker.withdraw_unpolled_query(&elsewhere.await).await);
+        drop(other_version);
+        tokio::time::advance(Duration::from_secs(10)).await;
+        assert!(!broker.withdraw_unpolled_query(&offer).await);
+        tokio::time::advance(Duration::from_millis(1)).await;
+        assert!(broker.withdraw_unpolled_query(&offer).await);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn query_claim_checks_the_deadline_and_caller_under_the_offer_lock() {
+        let broker = clocked_broker();
+        let queue = workflow_queue("deadline", None, None);
+        let worker = WorkerIdentity("worker".into());
+        let mut waiting = Vec::new();
+        for name in ["expired", "gone", "cancel", "live"] {
+            let (tx, mut rx) = oneshot::channel();
+            let offer = broker
+                .publish_query_task(QueryTask {
+                    claim: None,
+                    required_barrier: 0,
+                    priority_key: 0,
+                    run_key: RunKey::new(),
+                    query_type: name.into(),
+                    query_args: Payloads::default(),
+                    queue: queue.clone(),
+                    origin: query_origin(&queue),
+                    sticky_preferred: None,
+                    sticky_queue: None,
+                    deadline: broker.clock.now()
+                        + TimeDuration::seconds(if name == "expired" { 1 } else { 2 }),
+                    response_tx: tx,
+                })
+                .await;
+            if name == "gone" {
+                rx.close();
+            }
+            if name != "cancel" {
+                waiting.push((offer, rx));
+            }
+        }
+        let offers = broker.inner.lock().await.query_ready.clone();
+        assert_eq!(offers.lock().unwrap().queues[&queue].len(), 3);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let task = broker.try_take_query(&queue, &worker).await.unwrap();
+        assert_eq!(task.query_type, "live");
+        drop(waiting);
+        assert!(offers.lock().unwrap().queues.is_empty());
+        assert!(task.response_tx.is_closed());
+    }
+
     #[tokio::test]
     async fn query_tasks_bypass_dedup_and_all_deliver() {
         let broker = InMemoryBroker::default();
         let queue = workflow_queue("queue-a", None, None);
 
+        let mut waiting = Vec::new();
         for query_type in ["q1", "q2"] {
-            let (tx, _rx) = oneshot::channel();
-            broker
+            let (tx, rx) = oneshot::channel();
+            let offer = broker
                 .publish_query_task(QueryTask {
+                    claim: None,
+                    required_barrier: 0,
+                    priority_key: 0,
                     run_key: RunKey::new(),
                     query_type: query_type.to_string(),
                     query_args: Payloads::default(),
@@ -5858,11 +7084,11 @@ mod tests {
                     origin: query_origin(&queue),
                     sticky_preferred: None,
                     sticky_queue: None,
-                    sticky_deadline: None,
                     deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                     response_tx: tx,
                 })
                 .await;
+            waiting.push((offer, rx));
         }
 
         let first = broker
@@ -5893,8 +7119,11 @@ mod tests {
         let sticky_worker = WorkerIdentity("worker-a".into());
         assert!(broker.record_workflow_poller(&queue, &sticky_worker).await);
         let (sticky_tx, _sticky_rx) = oneshot::channel();
-        broker
+        let _offer = broker
             .publish_query_task(QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 0,
                 run_key: RunKey::new(),
                 query_type: "sticky".into(),
                 query_args: Payloads::default(),
@@ -5902,14 +7131,16 @@ mod tests {
                 origin: query_origin(&queue),
                 sticky_preferred: Some(sticky_worker.clone()),
                 sticky_queue: None,
-                sticky_deadline: None,
                 deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                 response_tx: sticky_tx,
             })
             .await;
         let (general_tx, _general_rx) = oneshot::channel();
-        broker
+        let _offer = broker
             .publish_query_task(QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 0,
                 run_key: RunKey::new(),
                 query_type: "general".into(),
                 query_args: Payloads::default(),
@@ -5917,7 +7148,6 @@ mod tests {
                 origin: query_origin(&queue),
                 sticky_preferred: None,
                 sticky_queue: None,
-                sticky_deadline: None,
                 deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                 response_tx: general_tx,
             })
@@ -5952,8 +7182,11 @@ mod tests {
         let worker = WorkerIdentity("worker-a".into());
         assert!(broker.record_workflow_poller(&sticky_queue, &worker).await);
         let (tx, _rx) = oneshot::channel();
-        broker
+        let _offer = broker
             .publish_query_task(QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 0,
                 run_key: RunKey::new(),
                 query_type: "sticky".into(),
                 query_args: Payloads::default(),
@@ -5961,7 +7194,6 @@ mod tests {
                 origin: query_origin(&normal_queue),
                 sticky_preferred: Some(worker.clone()),
                 sticky_queue: Some(sticky_name),
-                sticky_deadline: None,
                 deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                 response_tx: tx,
             })
@@ -5987,7 +7219,7 @@ mod tests {
         assert_eq!(task.query_type, "sticky");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn unversioned_sticky_observation_keeps_a_versioned_query_sticky() {
         let broker = InMemoryBroker::default();
         let normal_queue = workflow_queue("normal", Some("payments"), Some("build-a"));
@@ -6009,8 +7241,11 @@ mod tests {
                 .await
         );
         let (tx, _rx) = oneshot::channel();
-        broker
+        let _offer = broker
             .publish_query_task(QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 0,
                 run_key: RunKey::new(),
                 query_type: "cross-version-sticky".into(),
                 query_args: Payloads::default(),
@@ -6018,7 +7253,6 @@ mod tests {
                 origin: query_origin(&normal_queue),
                 sticky_preferred: Some(worker.clone()),
                 sticky_queue: Some(sticky_name),
-                sticky_deadline: Some(OffsetDateTime::now_utc() + TimeDuration::seconds(5)),
                 deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                 response_tx: tx,
             })
@@ -6038,15 +7272,27 @@ mod tests {
                 .query_type,
             "cross-version-sticky"
         );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let stats = broker
+            .sticky_backlog_stats_by_priority(&unversioned_sticky)
+            .await;
+        let band = stats[&DEFAULT_PRIORITY_KEY];
+        assert_eq!(
+            (band.count, band.add_rate, band.dispatch_rate),
+            (0, 1.0, 1.0)
+        );
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn workflow_poll_delivers_direct_query_task() {
         let broker = InMemoryBroker::default();
         let queue = workflow_queue("queue-a", None, None);
         let (tx, _rx) = oneshot::channel();
-        broker
+        let _offer = broker
             .publish_query_task(QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 2,
                 run_key: RunKey::new(),
                 query_type: "direct".into(),
                 query_args: Payloads::default(),
@@ -6054,7 +7300,6 @@ mod tests {
                 origin: query_origin(&queue),
                 sticky_preferred: None,
                 sticky_queue: None,
-                sticky_deadline: None,
                 deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                 response_tx: tx,
             })
@@ -6071,6 +7316,12 @@ mod tests {
             .unwrap()
             .expect("workflow poll should deliver direct query");
 
+        tokio::time::advance(Duration::from_secs(1)).await;
+        let band = broker.backlog_stats_by_priority(&queue).await[&2];
+        assert_eq!(
+            (band.count, band.add_rate, band.dispatch_rate),
+            (0, 1.0, 1.0)
+        );
         match polled {
             WorkflowPollResult::Query(task) => assert_eq!(task.query_type, "direct"),
             other => panic!("unexpected workflow poll result: {other:?}"),
@@ -6078,94 +7329,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_poll_promotes_expired_sticky_query_to_live() {
-        let broker = InMemoryBroker::default();
-        let queue = workflow_queue("queue-a", None, None);
-        let (tx, _rx) = oneshot::channel();
-        broker
-            .publish_query_task(QueryTask {
-                run_key: RunKey::new(),
-                query_type: "sticky-expired".into(),
-                query_args: Payloads::default(),
-                queue: queue.clone(),
-                origin: query_origin(&queue),
-                sticky_preferred: Some(WorkerIdentity("worker-a".into())),
-                sticky_queue: None,
-                sticky_deadline: Some(OffsetDateTime::UNIX_EPOCH),
-                deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
-                response_tx: tx,
-            })
-            .await;
-
-        let polled = broker
-            .poll_workflow_activation(
-                &queue,
-                None,
-                &WorkerIdentity("worker-b".into()),
-                std::time::Duration::from_millis(5),
-            )
-            .await
-            .unwrap()
-            .expect("expired sticky query should fall back to live delivery");
-
-        match polled {
-            WorkflowPollResult::Query(task) => {
-                assert_eq!(task.query_type, "sticky-expired");
-                assert_eq!(task.sticky_preferred, None);
-            }
-            other => panic!("unexpected workflow poll result: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn workflow_poll_falls_back_when_sticky_query_deadline_elapses() {
-        let broker = InMemoryBroker::default();
-        let queue = workflow_queue("queue-a", None, None);
-        let sticky_worker = WorkerIdentity("worker-a".into());
-        assert!(broker.record_workflow_poller(&queue, &sticky_worker).await);
-        let (tx, _rx) = oneshot::channel();
-        broker
-            .publish_query_task(QueryTask {
-                run_key: RunKey::new(),
-                query_type: "sticky-waits".into(),
-                query_args: Payloads::default(),
-                queue: queue.clone(),
-                origin: query_origin(&queue),
-                sticky_preferred: Some(sticky_worker),
-                sticky_queue: None,
-                sticky_deadline: Some(OffsetDateTime::now_utc() + TimeDuration::milliseconds(1)),
-                deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
-                response_tx: tx,
-            })
-            .await;
-
-        let polled = broker
-            .poll_workflow_activation(
-                &queue,
-                None,
-                &WorkerIdentity("worker-b".into()),
-                std::time::Duration::from_millis(50),
-            )
-            .await
-            .unwrap()
-            .expect("live worker should receive query after sticky fallback deadline");
-
-        match polled {
-            WorkflowPollResult::Query(task) => {
-                assert_eq!(task.query_type, "sticky-waits");
-                assert_eq!(task.sticky_preferred, None);
-            }
-            other => panic!("unexpected workflow poll result: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn unavailable_sticky_query_falls_back_without_waiting_for_its_deadline() {
+    async fn a_local_query_without_a_sticky_worker_can_be_taken_immediately() {
         let broker = InMemoryBroker::default();
         let normal_queue = workflow_queue("normal", None, None);
         let (tx, _rx) = oneshot::channel();
-        broker
+        let _offer = broker
             .publish_query_task(QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 0,
                 run_key: RunKey::new(),
                 query_type: "fallback-now".into(),
                 query_args: Payloads::default(),
@@ -6173,7 +7345,6 @@ mod tests {
                 origin: query_origin(&normal_queue),
                 sticky_preferred: Some(WorkerIdentity("departed-worker".into())),
                 sticky_queue: Some(TaskQueueName("sticky".into())),
-                sticky_deadline: Some(OffsetDateTime::now_utc() + TimeDuration::seconds(5)),
                 deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                 response_tx: tx,
             })
@@ -6195,7 +7366,6 @@ mod tests {
         assert_eq!(task.query_type, "fallback-now");
         assert_eq!(task.sticky_preferred, None);
         assert_eq!(task.sticky_queue, None);
-        assert_eq!(task.sticky_deadline, None);
     }
 
     proptest! {
@@ -6296,6 +7466,7 @@ mod tests {
                         "operation".to_owned(),
                         7,Default::default(),
                         NexusTaskRequest::CancelOperation {
+                            endpoint: "endpoint".to_owned(),
                             service: "service".to_owned(),
                             operation: "cancel".to_owned(),
                             operation_id: "operation".to_owned(),
@@ -6353,6 +7524,7 @@ mod tests {
                         == crate::WorkerComputeQueueCounters {
                             adds: 1,
                             dispatches: 1,
+                            removals: 0,
                         }
                 });
                 prop_assert!(all_counted_once);
@@ -6739,8 +7911,11 @@ mod tests {
             .expect("the parked poll is reserved");
 
         let (query_tx, _query_rx) = oneshot::channel();
-        broker
+        let _offer = broker
             .publish_query_task(QueryTask {
+                claim: None,
+                required_barrier: 0,
+                priority_key: 0,
                 run_key: RunKey::new(),
                 query_type: "status".into(),
                 query_args: Payloads::default(),
@@ -6748,7 +7923,6 @@ mod tests {
                 origin: query_origin(&queue),
                 sticky_preferred: None,
                 sticky_queue: None,
-                sticky_deadline: None,
                 deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(1),
                 response_tx: query_tx,
             })
@@ -6783,6 +7957,61 @@ mod tests {
         assert!(reserved.deliver(reserved_start_task(&queue, &worker), None));
         let polled = poll.await.expect("poll task").expect("poll");
         assert!(matches!(polled, Some(WorkflowPollResult::Started(_))));
+    }
+
+    // Feature: reserved-poll-handoff, Property 1. A start can reserve a poll in the
+    // moment in which another node takes the queue over. The task is started for this
+    // poll and has nowhere else to go, so the poll leaves only without it.
+    #[tokio::test(start_paused = true)]
+    async fn a_reserved_poll_outlasts_its_queues_move_for_its_start_task() {
+        for returned in [false, true] {
+            let broker = Arc::new(InMemoryBroker::default());
+            let queue = workflow_queue("reserved-move", None, None);
+            let worker = WorkerIdentity("reserved".into());
+            let moved = Arc::new(Notify::new());
+            let mut poll = tokio::spawn({
+                let (broker, queue, worker) = (broker.clone(), queue.clone(), worker.clone());
+                let moved = moved.clone();
+                async move {
+                    broker
+                        .poll_workflow_activation_until_moved(
+                            &queue,
+                            None,
+                            false,
+                            &worker,
+                            Duration::from_secs(60),
+                            moved.notified(),
+                        )
+                        .await
+                }
+            });
+            while !broker.queues_with_waiters().await.contains(&queue) {
+                tokio::task::yield_now().await;
+            }
+
+            moved.notify_one();
+            let reserved = broker
+                .try_reserve_poller(&queue)
+                .await
+                .expect("the poll has not run since the move");
+            assert!(
+                tokio::time::timeout(Duration::from_secs(5), &mut poll)
+                    .await
+                    .is_err(),
+                "the reserved poll waits for its start"
+            );
+
+            if returned {
+                broker.return_reserved_poller(reserved).await;
+                let polled = poll.await.expect("poll task").expect("poll");
+                assert!(polled.is_none(), "a poll handed back leaves the queue");
+                assert!(!broker.queues_with_waiters().await.contains(&queue));
+            } else {
+                assert!(reserved.deliver(reserved_start_task(&queue, &worker), None));
+                let polled = poll.await.expect("poll task").expect("poll");
+                assert!(matches!(polled, Some(WorkflowPollResult::Started(_))));
+            }
+        }
     }
 
     // Feature: reserved-poll-handoff, Property 2. A start that doesn't commit hands
@@ -6877,9 +8106,11 @@ mod tests {
                         }
                         Meanwhile::Query => {
                             let (query_tx, query_rx) = oneshot::channel();
-                            queries.push(query_rx);
-                            broker
+                            let offer = broker
                                 .publish_query_task(QueryTask {
+                                    claim: None,
+                                    required_barrier: 0,
+                                    priority_key: 0,
                                     run_key: RunKey::new(),
                                     query_type: "status".into(),
                                     query_args: Payloads::default(),
@@ -6887,11 +8118,11 @@ mod tests {
                                     origin: query_origin(&queue),
                                     sticky_preferred: None,
                                     sticky_queue: None,
-                                    sticky_deadline: None,
                                     deadline: OffsetDateTime::now_utc() + TimeDuration::minutes(5),
                                     response_tx: query_tx,
                                 })
                                 .await;
+                            queries.push((offer, query_rx));
                         }
                         Meanwhile::Wait(seconds) => {
                             tokio::time::sleep(Duration::from_secs(*seconds)).await;
@@ -6986,6 +8217,63 @@ mod tests {
         }
     }
 
+    // Offers leave the broker after a few seconds and are found again. A task's
+    // age runs from its creation (service/matching/pri_task_reader.go:139-153,292 @ v1.32.0).
+    #[tokio::test(start_paused = true)]
+    async fn an_activity_found_again_keeps_its_age() {
+        let mut queue = activity_queue("rediscovered");
+        queue.deployment = Some(DeploymentId("d".into()));
+        queue.build_id = Some(BuildId("blue".into()));
+        let home = QueueHome {
+            id: ShardId(0),
+            generation: 1,
+            cancel: Default::default(),
+            deadline: Default::default(),
+        };
+        let broker = InMemoryActivityBroker::with_discovery(Arc::new(PolicyHome(home.clone())));
+        let created = OffsetDateTime::UNIX_EPOCH;
+        let mut offer = crate::ActivityQueueOffer {
+            task: activity_task(queue.clone()),
+            execution_home: ShardId(7),
+            dispatch_at: created,
+            expires_at: created + TimeDuration::seconds(1),
+        };
+        assert_eq!(
+            broker
+                .admit_activity_offer(
+                    offer.clone(),
+                    Some(&home),
+                    OfferSource::Local,
+                    created,
+                    None
+                )
+                .await,
+            crate::ActivityOfferOutcome::Admitted
+        );
+        tokio::time::advance(Duration::from_secs(1)).await;
+        offer.expires_at += TimeDuration::seconds(1);
+        assert_eq!(
+            broker
+                .admit_activity_offer(
+                    offer,
+                    Some(&home),
+                    OfferSource::Discovered,
+                    created + TimeDuration::seconds(1),
+                    None,
+                )
+                .await,
+            crate::ActivityOfferOutcome::Admitted
+        );
+        let (polled, matched) =
+            crate::scope_poll_match(None, broker.poll_activity_task(&queue, Duration::ZERO)).await;
+        assert!(polled.unwrap().is_some());
+        // No dispatch revision means that the task is pinned.
+        assert_eq!(
+            matched.unwrap().backlog.own.total(),
+            (1, Duration::from_secs(1))
+        );
+    }
+
     fn clocked_broker() -> InMemoryBroker {
         InMemoryBroker::default().with_clock(Arc::new(crate::test_clock::TestClock::new()))
     }
@@ -6995,12 +8283,14 @@ mod tests {
     async fn scoped_workflow_poll(
         broker: &InMemoryBroker,
         queue: &QueueKey,
+        sticky: bool,
     ) -> (Option<WorkflowPollResult>, Option<PollMatch>) {
         let (polled, matched) = crate::scope_poll_match(
             None,
-            broker.poll_workflow_activation(
+            broker.poll_workflow_activation_with_kind(
                 queue,
                 None,
+                sticky,
                 &WorkerIdentity("scaling".into()),
                 Duration::ZERO,
             ),
@@ -7021,49 +8311,250 @@ mod tests {
             .await;
         tokio::time::advance(poller_scaling::SCALING_BACKLOG_AGE + Duration::from_millis(50)).await;
         let poll_started = Instant::now();
-        let (polled, matched) = scoped_workflow_poll(&broker, &queue).await;
+        let (polled, matched) = scoped_workflow_poll(&broker, &queue, false).await;
         assert!(matches!(polled, Some(WorkflowPollResult::Queued(..))));
         let matched = matched.expect("the take records its match");
-        assert!(
-            matched
-                .taken_age
-                .is_some_and(|age| age > poller_scaling::SCALING_BACKLOG_AGE)
+        assert_eq!(
+            matched.backlog.default.total(),
+            (
+                1,
+                poller_scaling::SCALING_BACKLOG_AGE + Duration::from_millis(50)
+            )
         );
         assert_eq!(
             broker
-                .poller_scaling_decision(&queue, &matched, poll_started, 1, false)
+                .poller_scaling_decision(
+                    &queue,
+                    &matched,
+                    poll_started,
+                    1,
+                    false,
+                    Versions::default
+                )
                 .await,
             Some(1)
         );
     }
 
-    // A young workflow backlog added faster than it is dispatched adds a
-    // poller to the root, never to a worker's sticky queue.
     #[tokio::test(start_paused = true)]
-    async fn workflow_rates_add_a_poller_only_at_the_root() {
-        let broker = clocked_broker();
-        let queue = workflow_queue("scaling-rates", None, None);
-        for _ in 0..3 {
-            broker
-                .publish_workflow_task(workflow_task(queue.clone()), None)
-                .await;
+    async fn workflow_rates_add_a_poller_on_normal_and_sticky_queues() {
+        for sticky in [false, true] {
+            let broker = clocked_broker();
+            let queue = workflow_queue("scaling-rates", None, None);
+            let worker = WorkerIdentity("scaling".into());
+            assert!(broker.record_workflow_poller(&queue, &worker).await);
+            for _ in 0..3 {
+                let mut task = workflow_task(queue.clone());
+                task.sticky_preferred = sticky.then(|| worker.clone());
+                broker.publish_workflow_task(task, None).await;
+            }
+            tokio::time::advance(Duration::from_millis(10)).await;
+            let poll_started = Instant::now();
+            let (_, matched) = scoped_workflow_poll(&broker, &queue, sticky).await;
+            let matched = matched.expect("the take records its match");
+            assert_eq!(
+                broker
+                    .poller_scaling_decision(
+                        &queue,
+                        &matched,
+                        poll_started,
+                        1,
+                        sticky,
+                        Versions::default
+                    )
+                    .await,
+                Some(1)
+            );
+            if sticky {
+                assert!(broker.backlog_stats_by_priority(&queue).await.is_empty());
+            }
         }
-        tokio::time::advance(Duration::from_millis(10)).await;
-        let poll_started = Instant::now();
-        let (_, matched) = scoped_workflow_poll(&broker, &queue).await;
-        let matched = matched.expect("the take records its match");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_start_does_not_age_remaining_workflow_or_activity_tasks() {
+        let workflows = clocked_broker();
+        let activities = InMemoryActivityBroker::default();
+        let workflow = workflow_queue("workflow", None, None);
+        let activity = activity_queue("activity");
+        // Six adds and five dispatches put both rates exactly at the
+        // threshold, isolating the age of the last ready task.
+        for _ in 0..6 {
+            workflows
+                .publish_workflow_task(workflow_task(workflow.clone()), None)
+                .await;
+            activities
+                .publish_activity_task(activity_task(activity.clone()), None)
+                .await
+                .unwrap();
+        }
+        for _ in 0..4 {
+            assert!(
+                scoped_workflow_poll(&workflows, &workflow, false)
+                    .await
+                    .0
+                    .is_some()
+            );
+            assert!(
+                activities
+                    .poll_activity_task(&activity, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        let young = Duration::from_millis(100);
+        tokio::time::advance(young).await;
+        let began = Instant::now();
+        let (_, workflow_match) = scoped_workflow_poll(&workflows, &workflow, false).await;
+        let (_, activity_match) = crate::scope_poll_match(
+            None,
+            activities.poll_activity_task(&activity, Duration::ZERO),
+        )
+        .await;
+        let workflow_match = workflow_match.unwrap();
+        let activity_match = activity_match.unwrap();
+        for matched in [workflow_match, activity_match] {
+            assert_eq!(matched.backlog.default.total(), (2, young));
+        }
+        tokio::time::advance(Duration::from_millis(900)).await;
         assert_eq!(
-            broker
-                .poller_scaling_decision(&queue, &matched, poll_started, 1, false)
-                .await,
-            Some(1)
-        );
-        assert_eq!(
-            broker
-                .poller_scaling_decision(&queue, &matched, poll_started, 1, true)
+            workflows
+                .poller_scaling_decision(
+                    &workflow,
+                    &workflow_match,
+                    began,
+                    1,
+                    false,
+                    Versions::default
+                )
                 .await,
             None
         );
+        assert_eq!(
+            activities
+                .poller_scaling_decision(&activity, &activity_match, began, 1, Versions::default)
+                .await,
+            None
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn another_poll_cannot_hide_the_oldest_ready_task_at_the_match() {
+        let broker = clocked_broker();
+        let queue = workflow_queue("sticky", None, None);
+        let worker = WorkerIdentity("scaling".into());
+        assert!(broker.record_workflow_poller(&queue, &worker).await);
+        let mut older = workflow_task(queue.clone());
+        older.sticky_preferred = Some(WorkerIdentity("other".into()));
+        assert!(
+            broker
+                .record_workflow_poller(&queue, older.sticky_preferred.as_ref().unwrap())
+                .await
+        );
+        broker.publish_workflow_task(older, None).await;
+        tokio::time::advance(Duration::from_millis(300)).await;
+        let mut newer = workflow_task(queue.clone());
+        newer.sticky_preferred = Some(worker);
+        broker.publish_workflow_task(newer, None).await;
+        let began = Instant::now();
+        let (_, matched) = scoped_workflow_poll(&broker, &queue, true).await;
+        let matched = matched.unwrap();
+        assert_eq!(
+            matched.backlog.default.total(),
+            (2, Duration::from_millis(300))
+        );
+        assert!(
+            broker
+                .poll_workflow_task(&queue, &WorkerIdentity("other".into()), Duration::ZERO)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            broker
+                .poller_scaling_decision(&queue, &matched, began, 1, true, Versions::default)
+                .await,
+            Some(1)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_query_match_samples_the_polled_tier_even_with_sticky_preference() {
+        for sticky in [false, true] {
+            let broker = clocked_broker();
+            let queue = workflow_queue("shared-name", None, None);
+            let worker = WorkerIdentity("scaling".into());
+            let other = WorkerIdentity("other".into());
+            assert!(broker.record_workflow_poller(&queue, &worker).await);
+            assert!(broker.record_workflow_poller(&queue, &other).await);
+            let mut older = workflow_task(queue.clone());
+            older.sticky_preferred = Some(other.clone());
+            broker.publish_workflow_task(older, None).await;
+            tokio::time::advance(Duration::from_millis(300)).await;
+
+            let (response_tx, _rx) = oneshot::channel();
+            let _offer = broker
+                .publish_query_task(QueryTask {
+                    claim: None,
+                    required_barrier: 0,
+                    priority_key: 0,
+                    run_key: RunKey::new(),
+                    query_type: "preferred".into(),
+                    query_args: Payloads::default(),
+                    queue: queue.clone(),
+                    origin: query_origin(&queue),
+                    sticky_preferred: Some(worker.clone()),
+                    sticky_queue: None,
+                    deadline: broker.clock.now() + TimeDuration::minutes(1),
+                    response_tx,
+                })
+                .await;
+            let began = Instant::now();
+            let (polled, matched) = scoped_workflow_poll(&broker, &queue, sticky).await;
+            let Some(WorkflowPollResult::Query(query)) = polled else {
+                panic!("expected a query");
+            };
+            assert_eq!(query.sticky_preferred, Some(worker));
+            let matched = matched.unwrap();
+            assert_eq!(
+                matched.backlog.default.total(),
+                if sticky {
+                    (1, Duration::from_millis(300))
+                } else {
+                    (0, Duration::ZERO)
+                }
+            );
+            assert!(
+                broker
+                    .poll_workflow_task(&queue, &other, Duration::ZERO)
+                    .await
+                    .unwrap()
+                    .is_some()
+            );
+            assert_eq!(
+                broker
+                    .poller_scaling_decision(&queue, &matched, began, 1, sticky, Versions::default)
+                    .await,
+                sticky.then_some(1)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_normal_poll_does_not_count_a_taken_sticky_task_as_its_backlog() {
+        let broker = clocked_broker();
+        let queue = workflow_queue("shared-name", None, None);
+        let worker = WorkerIdentity("scaling".into());
+        assert!(broker.record_workflow_poller(&queue, &worker).await);
+        let mut task = workflow_task(queue.clone());
+        task.sticky_preferred = Some(worker);
+        broker.publish_workflow_task(task, None).await;
+        tokio::time::advance(Duration::from_millis(300)).await;
+        let (polled, matched) = scoped_workflow_poll(&broker, &queue, false).await;
+        assert!(matches!(polled, Some(WorkflowPollResult::Queued(..))));
+        let matched = matched.unwrap();
+        assert_eq!(matched.backlog, MatchBacklog::default());
     }
 
     // A workflow poll that waited a second or more drops a poller.
@@ -7076,11 +8567,18 @@ mod tests {
         broker
             .publish_workflow_task(workflow_task(queue.clone()), None)
             .await;
-        let (_, matched) = scoped_workflow_poll(&broker, &queue).await;
+        let (_, matched) = scoped_workflow_poll(&broker, &queue, false).await;
         let matched = matched.expect("the take records its match");
         assert_eq!(
             broker
-                .poller_scaling_decision(&queue, &matched, poll_started, 1, false)
+                .poller_scaling_decision(
+                    &queue,
+                    &matched,
+                    poll_started,
+                    1,
+                    false,
+                    Versions::default
+                )
                 .await,
             Some(-1)
         );
@@ -7125,20 +8623,109 @@ mod tests {
         ));
         let matched = matched.expect("the hand-off records its match");
         assert_eq!(matched.waited(poll_started), Duration::from_millis(100));
-        assert_eq!(matched.taken_age, None);
+        assert_eq!(matched.backlog, MatchBacklog::default());
         tokio::time::advance(Duration::from_millis(100)).await;
         assert_eq!(
             broker
-                .poller_scaling_decision(&queue, &matched, poll_started, 1, false)
+                .poller_scaling_decision(
+                    &queue,
+                    &matched,
+                    poll_started,
+                    1,
+                    false,
+                    Versions::default
+                )
                 .await,
             None
         );
-        let rates = broker.task_rates_by_priority(&queue).await;
+        let rates = broker.backlog_stats_by_priority(&queue).await;
         let rates = rates
             .get(&1)
             .expect("a started task counts under its workflow's priority key");
-        assert!(rates.add > 0.0);
-        assert_eq!(rates.add, rates.dispatch);
+        assert!(rates.add_rate > 0.0);
+        assert_eq!(rates.add_rate, rates.dispatch_rate);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_off_keeps_the_ready_backlog_seen_at_reservation() {
+        for (age, aged) in [
+            (poller_scaling::SCALING_BACKLOG_AGE, false),
+            (
+                poller_scaling::SCALING_BACKLOG_AGE + Duration::from_millis(1),
+                true,
+            ),
+        ] {
+            let broker = clocked_broker();
+            let queue = workflow_queue("reserved", None, None);
+            let worker = WorkerIdentity("reserved".into());
+            let began = Instant::now();
+            let poll = crate::scope_poll_match(
+                None,
+                broker.poll_workflow_activation(&queue, None, &worker, Duration::from_secs(60)),
+            );
+            tokio::pin!(poll);
+            tokio::select! {
+                _ = &mut poll => panic!("poll completed before reservation"),
+                _ = async {
+                    while !broker.queues_with_waiters().await.contains(&queue) {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            broker
+                .publish_workflow_task(workflow_task(queue.clone()), None)
+                .await;
+            tokio::time::advance(age).await;
+            let reserved = broker.try_reserve_poller(&queue).await.unwrap();
+            assert!(
+                scoped_workflow_poll(&broker, &queue, false)
+                    .await
+                    .0
+                    .is_some()
+            );
+            assert!(reserved.deliver(reserved_start_task(&queue, &worker), None));
+            let (polled, matched) = poll.await;
+            assert!(matches!(
+                polled.unwrap(),
+                Some(WorkflowPollResult::Started(_))
+            ));
+            let matched = matched.unwrap();
+            assert_eq!(matched.backlog.default.total(), (1, age));
+            assert_eq!(
+                broker
+                    .poller_scaling_decision(&queue, &matched, began, 1, false, Versions::default)
+                    .await,
+                aged.then_some(1)
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_activity_match_finds_aged_backlog_behind_younger_tasks() {
+        let broker = InMemoryActivityBroker::default();
+        let queue = activity_queue("activity-priorities");
+        broker
+            .publish_activity_task(
+                named_activity_task(&queue, "old", priority(5, "", 1.0)),
+                None,
+            )
+            .await
+            .unwrap();
+        tokio::time::advance(Duration::from_millis(300)).await;
+        for id in ["first", "second"] {
+            broker
+                .publish_activity_task(named_activity_task(&queue, id, priority(1, "", 1.0)), None)
+                .await
+                .unwrap();
+        }
+        let (polled, matched) =
+            crate::scope_poll_match(None, broker.poll_activity_task(&queue, Duration::ZERO)).await;
+        assert!(polled.unwrap().is_some());
+        let matched = matched.unwrap();
+        assert_eq!(
+            matched.backlog.default.total(),
+            (3, Duration::from_millis(300))
+        );
     }
 
     // A poll that took an activity task older than the backlog threshold adds
@@ -7159,7 +8746,7 @@ mod tests {
         let matched = matched.expect("the take records its match");
         assert_eq!(
             broker
-                .poller_scaling_decision(&queue, &matched, poll_started, 1)
+                .poller_scaling_decision(&queue, &matched, poll_started, 1, Versions::default)
                 .await,
             Some(1)
         );
@@ -7170,7 +8757,7 @@ mod tests {
     async fn activity_rates_count_by_priority() {
         let broker = InMemoryActivityBroker::default();
         let queue = activity_queue("scaling-activity-rates");
-        assert!(broker.task_rates_by_priority(&queue).await.is_empty());
+        assert!(broker.backlog_stats_by_priority(&queue).await.is_empty());
         broker
             .publish_activity_task(
                 named_activity_task(&queue, "high", priority(1, "", 1.0)),
@@ -7186,12 +8773,12 @@ mod tests {
             .await
             .expect("publish");
         tokio::time::advance(Duration::from_millis(100)).await;
-        let rates = broker.task_rates_by_priority(&queue).await;
+        let rates = broker.backlog_stats_by_priority(&queue).await;
         assert_eq!(rates.keys().copied().collect::<Vec<_>>(), vec![1, 5]);
         assert!(
             rates
                 .values()
-                .all(|rates| rates.add > 0.0 && rates.dispatch == 0.0)
+                .all(|rates| rates.add_rate > 0.0 && rates.dispatch_rate == 0.0)
         );
     }
 }

@@ -137,6 +137,8 @@ async fn by_id_completion_preserves_events_in_one_commit_and_deduplicates() {
                     activity_id: "by-id".into(),
                     identity: WorkerIdentity("completer".into()),
                     principal: None,
+                    deployment: None,
+                    worker_version: None,
                     mode: ActivityStartMode::CompletedById,
                     now: f.runtime.clock.now(),
                 },
@@ -146,6 +148,7 @@ async fn by_id_completion_preserves_events_in_one_commit_and_deduplicates() {
             .apply(
                 LoadedRun::Existing(started.next_state),
                 Command::ActivityResolved(ActivityResolvedRequest {
+                    worker_version: None,
                     activity_id: "by-id".into(),
                     resolution: ActivityResolution::Completed {
                         result: Payloads::default(),

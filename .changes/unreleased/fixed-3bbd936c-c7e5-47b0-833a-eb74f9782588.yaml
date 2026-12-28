@@ -1,0 +1,5 @@
+kind: fixed
+body: Terminate, cancel, pause and unpause act on the run they name. Given a first execution run ID, terminate and cancel act on the current run and refuse a run from another chain.
+time: 2026-12-17T21:57:01+00:00
+custom:
+    Slice: 3bbd936c-c7e5-47b0-833a-eb74f9782588

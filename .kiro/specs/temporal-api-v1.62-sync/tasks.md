@@ -37,7 +37,7 @@ Target crates and files:
   - Each placeholder is a `.kiro/specs/<name>/.placeholder.md` file containing a one-paragraph scope statement and a pointer back to `temporal-api-v1.62-sync` as the spec that identified the need. Property 3 in design.md requires every Surface_Audit `Target Spec` column value — whether on a `Classification_Deferred` row (where the target is mandatory per Req 2.3.1) or on a non-Deferred row that carries a forward pointer to follow-up work — to exist as a directory under `.kiro/specs/`. This section satisfies that invariant for every placeholder name that is not already present in the workspace.
   - [x] 1.1 Create `tokeira/.kiro/specs/worker-deployments/.placeholder.md`
     - Scope: the 11 Worker Deployments RPCs enumerated in design.md §5 Surface_Audit and the `temporal.api.deployment.v1` messages consumed by them.
-    - Flip target for `SystemCapabilities.server_scaled_deployments` from `false` to `true` when this spec lands.
+    - `SystemCapabilities.server_scaled_deployments` is `true`; `v132-gated-surfaces` Requirement 7 owns the value.
     - (Req 2.1.3 Worker Deployments rows, Req 6.2, Property 3)
   - [x] 1.2 Create `tokeira/.kiro/specs/workflow-rules/.placeholder.md`
     - Scope: the 5 Workflow Rules RPCs and the `temporal.api.rules.v1` package.
@@ -94,7 +94,7 @@ Target crates and files:
   - Every DTO listed below lives in `crates/tokeira-edge/src/translate/mod.rs` unless otherwise noted. Each addition is a pure data-structure change; behaviour lands in sections 5–10.
   - [x] 4.1 Extend `SystemCapabilities` with v1.62 fields
     - Add `server_scaled_deployments: bool` and `worker_heartbeats: bool` to `SystemCapabilities` per §2 Data Models.
-    - Field rationale comments per §2: `server_scaled_deployments` defaults to `false` (Worker Deployments deferred); `worker_heartbeats` defaults to `true` (no-op handler accepts calls).
+    - Field rationale comments per §2: `server_scaled_deployments` is `true` (the server knows compute configuration); `worker_heartbeats` defaults to `true` (no-op handler accepts calls).
     - (Req 4.1.1, 4.1.2)
   - [x] 4.2 Add `NamespaceCapabilities` and extend `NamespaceDescription`
     - Add a new `NamespaceCapabilities` struct with `worker_heartbeats: bool` and `reported_problems_search_attribute: bool`.
@@ -137,7 +137,7 @@ Target crates and files:
 
 - [x] 5. Capability advertisement in edge translators (§11 Migration Step 2, part 2; §3 Capability advertisement)
   - [x] 5.1 Update `system_info_to_proto` to emit v1.62 capability flags
-    - In `crates/tokeira-edge/src/grpc/translate.rs` around lines 825–848, extend the returned `workflowservice::get_system_info_response::Capabilities` with `server_scaled_deployments: sys.capabilities.server_scaled_deployments` and `worker_heartbeats: sys.capabilities.worker_heartbeats`.
+    - In `crates/tokeira-edge/src/grpc/translate.rs` around lines 825–848, extend the returned `workflowservice::get_system_info_response::Capabilities` with `server_scaled_deployments: sys.capabilities.server_scaled_deployments`. That message has no `worker_heartbeats` field; sub-task 5.2 sends the flag for a namespace.
     - Drive values from the `SystemCapabilities` DTO, not from literals; flipping a flag is a one-line change at the construction site in sub-task 5.3.
     - Populate any additional Classification_Capability fields identified in the Surface_Audit (e.g. `nexus`, `sdk_metadata`, `count_group_by_execution_status`) from the DTO where not already wired.
     - (Req 4.1.3)
@@ -147,7 +147,7 @@ Target crates and files:
     - Update the rationale comment to reference `temporal-api-v1.62-sync` and name `worker-heartbeat-observability` as the spec owning real observability. Do NOT rely on `..Default::default()` for new capability flags — write the values out verbatim so the classification is visible at the call site.
     - (Req 3.3.1, 3.3.2, 3.3.3, 4.1.4)
   - [x] 5.3 Update the `SystemInfo` construction site in `workflow_service.rs`
-    - In `crates/tokeira-edge/src/workflow_service.rs` around lines 2283–2288, populate the new `SystemCapabilities` fields explicitly: `server_scaled_deployments: false` (Worker Deployments deferred) and `worker_heartbeats: true` (no-op handler keeps the SDK alive). Do NOT use `..Default::default()` for these fields.
+    - In `crates/tokeira-edge/src/workflow_service.rs` around lines 2283–2288, populate the new `SystemCapabilities` fields explicitly: `server_scaled_deployments: true` (the server knows compute configuration) and `worker_heartbeats: true` (what the namespaces advertise; `GetSystemInfo` does not send it). Do NOT use `..Default::default()` for these fields.
     - (Req 4.1.5, 3.5.2)
 
 - [x] 6. `CountSchedules` implementation (§11 Migration Step 2, part 3; §4 CountSchedules impl)
@@ -310,7 +310,7 @@ Target crates and files:
 
 - [x] 16. v0.4 SDK integration test (§11 Migration Step 5; §3 component 10)
   - [x] 16.1 Write `apps/tokeira-bench/tests/v0_4_integration.rs`
-    - Landed at `apps/tokeira-bench/tests/v0_4_integration.rs`: `v0_4_sdk_echo_roundtrip_against_post_sync_tokeirad` spawns `TokeiradHandle::start_in_memory`, constructs a v0.4 `temporalio_client::Client` via `ConnectionOptions::new(target_url)`, asserts `capabilities.worker_heartbeats == true` on the cached `GetSystemInfo` capabilities, asserts the same on `DescribeNamespace("default")`, brings up a v0.4 `Worker` registered with `EchoWorkflow`, starts a workflow with input `"hello"`, awaits `get_result` with a 30s per-workflow timeout, and asserts the echo round-trip equals the input.
+    - Landed at `apps/tokeira-bench/tests/v0_4_integration.rs`: `v0_4_sdk_echo_roundtrip_against_post_sync_tokeirad` spawns `TokeiradHandle::start_in_memory`, constructs a v0.4 `temporalio_client::Client` via `ConnectionOptions::new(target_url)`, asserts `capabilities.worker_heartbeats == true` on `DescribeNamespace("default")`, brings up a v0.4 `Worker` registered with `EchoWorkflow`, starts a workflow with input `"hello"`, awaits `get_result` with a 30s per-workflow timeout, and asserts the echo round-trip equals the input.
     - (Req 7.1.2, 7.1.3, 7.1.4, 7.1.5, 7.1.6, 7.2.2)
   - [x] 16.2 Use `tokio::sync::Notify` for synchronisation; no explicit sleeps
     - All synchronisation uses `tokio::sync::Notify` (worker-ready signal) and `tokio::time::timeout` (per-workflow and overall-deadline budgets). No `tokio::time::sleep` or `std::thread::sleep` anywhere per AGENTS.md Rule 1. Overall deadline: 120 s; per-workflow: 30 s.
@@ -332,7 +332,7 @@ Target crates and files:
     - (Req 3.5.1)
 
 - [x] 18. Final checkpoint — spec complete
-  - Temporal API v1.43 → v1.62.11 proto resync landed; capability advertisement wired from DTO (`worker_heartbeats = true`, `server_scaled_deployments = false`); `CountSchedules` + `UpdateTaskQueueConfig` absorbed as in-memory implementations; `record_worker_heartbeat` handler migrated to the upstream-typed request with a `worker-heartbeat-observability`-facing rationale comment; 28 deferred-stub RPCs landed in bracketed blocks with structural tests enforcing the shape; Surface_Audit §5 amended to match the vendored v1.62.11 surface (some originally-Wire-through rows reclassified `Classification_Deferred` with named consumer specs where v1.62.11 shape diverged from the original design sketch); `TokeiradHandle` facade factored out of `main.rs` so integration tests spin up `tokeirad` in-process; v0.4 SDK round-trip integration test gated `#[ignore]` under `apps/tokeira-bench/tests/v0_4_integration.rs`.
+  - Temporal API v1.43 → v1.62.11 proto resync landed; capability advertisement wired from DTO (`worker_heartbeats = true`, `server_scaled_deployments = true`); `CountSchedules` + `UpdateTaskQueueConfig` absorbed as in-memory implementations; `record_worker_heartbeat` handler migrated to the upstream-typed request with a `worker-heartbeat-observability`-facing rationale comment; 28 deferred-stub RPCs landed in bracketed blocks with structural tests enforcing the shape; Surface_Audit §5 amended to match the vendored v1.62.11 surface (some originally-Wire-through rows reclassified `Classification_Deferred` with named consumer specs where v1.62.11 shape diverged from the original design sketch); `TokeiradHandle` facade factored out of `main.rs` so integration tests spin up `tokeirad` in-process; v0.4 SDK round-trip integration test gated `#[ignore]` under `apps/tokeira-bench/tests/v0_4_integration.rs`.
   - CI matrix per design.md §10: `cargo +nightly fmt --all --check`, `cargo lint`, `cargo check --workspace`, `cargo test --workspace`, and the `#[ignore]`d integration test via `cargo test --package tokeira-bench --test v0_4_integration -- --include-ignored`. The proto-upstream pin is validated by `test "$(cat proto/UPSTREAM_VERSION)" = "v1.62.11"`.
 
 ## Notes

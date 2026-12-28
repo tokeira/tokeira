@@ -20,7 +20,7 @@ graph TD
 
 Core invariants:
 
-- SDK-visible RPC surface is unchanged: empty response bodies remain empty, and `worker_heartbeats` stays advertised as `true`.
+- SDK-visible RPC surface is unchanged: empty response bodies remain empty, and `DescribeNamespace` still advertises `worker_heartbeats` as `true`.
 - The kernel is untouched. Heartbeats are observations, not authoritative workflow transitions.
 - Runtime does not depend on edge. The shared heartbeat model and trait live in `tokeira-types`.
 - Metrics do not rely on unsupported per-series deletion in the current Prometheus exporter. Eviction sets an active gauge to `0`.

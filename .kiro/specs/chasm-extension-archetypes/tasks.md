@@ -57,6 +57,10 @@ test with `proptest`, ≥100 cases, tagged `// Feature: chasm-extension-archetyp
   driver before CHASM construction, using the registered activity id and batches of
   500. Marker-complete boots skip copying; zero-sized batches are rejected.
 
+  The copy and the fallback read of tasks 1.2 and 1.3 are in the releases up to 0.9.1. Later
+  ones have neither, and check at their start that the marker is there (`online-upgrades`,
+  tasks 9.1 and 9.2).
+
 - [x] 1.4 Record the retirement rule in `crates/tokeira-storage/AGENTS.md`: `chasm_current_run`
   is dropped by a later migration only after a full release with the marker set; add a test
   asserting no code path writes `chasm_current_run` after this stage.

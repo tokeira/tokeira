@@ -392,7 +392,7 @@ Key changes from the previous plan:
     - Define `NotShardOwner { bundle_id: BundleId, current_epoch: ShardEpoch, current_owner_node_id: Option<IncarnationId> }` error variant
     - In runtime request handling: when a request arrives for a bundle the node does not own, return `NotShardOwner` with bundle_id, current_epoch, and optional current_owner_node_id hint
     - Runtime fast-fails if `observed_bundle_epoch` from edge differs from local epoch, before trying a DSQL transaction
-    - Map `NotShardOwner` to appropriate gRPC status code (e.g., `ABORTED` with metadata)
+    - Map `NotShardOwner` to `UNAVAILABLE`, `shard unavailable, please backoff and retry` (`common/rpc/interceptor/frontend_service_error.go:41-42 @ v1.32.0`), with the bundle, epoch and owner as metadata
     - _Requirements: 5.2.1_
 
   - [x] 9.4 Implement NotShardOwner multi-path retry logic in edge routing
@@ -480,6 +480,19 @@ Key changes from the previous plan:
     - **Property 8: A connection budget share holds until the next directive**
     - **Validates: Requirements 9.1.5, 9.2.1, 9.2.2, 9.2.4, 9.2.5**
   - [x] 12.3 Checkpoint — the §10.4 bar passes
+
+- [x] 13. End the polls of a queue that has moved to another node
+  - [x] 13.1 Write the failing test
+    - A workflow, a sticky, an activity and a Nexus poll wait at a node with a real runtime, and its routes then name another node. Each poll has to end empty within a second.
+    - A further test lets the routes change after a poll has passed its route check and before it begins to wait.
+    - _Requirements: 6.2.4_
+  - [x] 13.2 Tell a waiting poll that another node has its queue
+    - `CacheBackedRouter::task_queue_moved` in `crates/tokeira-edge/src/routing.rs` watches the routing cache and looks again after half a second.
+    - The workflow, activity and Nexus brokers wait for it beside their queue's wake. The poll that serves both kinds of activities ends as a whole.
+    - _Requirements: 6.2.4, 6.2.5, 6.2.6_
+  - [x] 13.3 Property test: Property 9
+    - _Requirements: 6.2.4, 6.2.5_
+  - [x] 13.4 Checkpoint — the §10.4 bar passes
 
 ## Notes
 

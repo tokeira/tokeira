@@ -90,7 +90,7 @@ impl From<&ActivityState> for ActivityTimeouts {
 /// Floor a timeout deadline to the timer executor's millisecond precision.
 /// Euclidean division also floors dates before the Unix epoch, matching Go's
 /// Truncate (service/history/queues/queue_scheduled.go:286-300 and
-/// common/constants.go:46 @ v1.31.0).
+/// common/constants.go:52 @ v1.32.0).
 fn timeout_tick(at: OffsetDateTime) -> OffsetDateTime {
     OffsetDateTime::from_unix_timestamp_nanos(
         at.unix_timestamp_nanos().div_euclid(1_000_000) * 1_000_000,
@@ -159,7 +159,7 @@ impl ActivityTrackingEntry {
         let started_at = activity.started_at?;
         // Retry state can retain the preceding attempt's durable heartbeat.
         // Only heartbeats from this start onward extend this attempt's budget
-        // (service/history/workflow/timer_sequence.go:323-355 @ v1.31.0).
+        // (service/history/workflow/timer_sequence.go:410-442 @ v1.32.0).
         self.last_heartbeat_at
             .max(activity.last_heartbeat_at)
             .filter(|heartbeat| *heartbeat >= started_at)
@@ -210,6 +210,17 @@ fn tracked_activity_due_at(tracked: &TrackedActivity) -> Option<OffsetDateTime> 
     activity_timeout_due_at(&tracked.entry)
 }
 
+// Timers run outside a frontend call. Use the same name cache as the
+// publisher and never replace a failed lookup with a UUID label.
+#[derive(Clone, Default)]
+struct MetricNamespaces(Option<Arc<dyn crate::nexus::NexusNamespaceResolver>>);
+
+impl std::fmt::Debug for MetricNamespaces {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MetricNamespaces").finish_non_exhaustive()
+    }
+}
+
 /// Shared in-memory tracking state for open activities.
 ///
 /// Cloning shares the underlying map; lanes, the scanner, and shard recovery all
@@ -217,6 +228,7 @@ fn tracked_activity_due_at(tracked: &TrackedActivity) -> Option<OffsetDateTime> 
 /// activities open at once.
 #[derive(Clone, Debug)]
 pub struct ActivityTrackingState {
+    metric_namespaces: MetricNamespaces,
     pub(crate) wake: crate::deadline_wake::DeadlineWake,
     pub(crate) eligibility: crate::activity_eligibility::ActivityEligibility,
     pub(crate) inner:
@@ -227,6 +239,7 @@ impl Default for ActivityTrackingState {
     fn default() -> Self {
         let wake = crate::deadline_wake::DeadlineWake::default();
         Self {
+            metric_namespaces: MetricNamespaces::default(),
             eligibility: crate::activity_eligibility::ActivityEligibility::with_wake(wake.clone()),
             inner: crate::acquisition_tracking::AcquisitionEntries::with_deadlines(
                 wake.clone(),
@@ -238,6 +251,31 @@ impl Default for ActivityTrackingState {
 }
 
 impl ActivityTrackingState {
+    pub(crate) fn with_metric_namespaces(
+        mut self,
+        resolver: Option<Arc<dyn crate::nexus::NexusNamespaceResolver>>,
+    ) -> Self {
+        self.metric_namespaces = MetricNamespaces(resolver);
+        self
+    }
+
+    async fn record_timeout(
+        &self,
+        state: &tokeira_kernel::WorkflowState,
+        activity: &ActivityState,
+        violation: TimeoutViolation,
+        closed_at: Option<OffsetDateTime>,
+    ) {
+        if let Some(resolver) = &self.metric_namespaces.0
+            && let Ok(Some(name)) = resolver.name_for_id(state.namespace_id).await
+        {
+            let elapsed =
+                closed_at.map(|now| (now - activity.scheduled_at).try_into().unwrap_or_default());
+            runtime_metrics::ActivityMetrics::workflow(&name, state, activity)
+                .timed_out(timeout_type_name(violation), elapsed);
+        }
+    }
+
     pub(crate) fn set_owner(&self, owner: Arc<RwLock<ShardOwner>>) {
         self.eligibility.set_owner(owner.clone());
         self.inner.set_owner(owner);
@@ -279,7 +317,7 @@ impl ActivityTrackingState {
     /// workflow unpause — the schedule-to-close anchor (`original_scheduled_at`)
     /// is preserved so the overall deadline still spans from the first schedule,
     /// matching Temporal's absolute schedule-to-close deadline
-    /// (`timer_sequence.go:266-277 @ v1.31.0`). Only the per-attempt dispatch and
+    /// (`timer_sequence.go:341-352 @ v1.32.0`). Only the per-attempt dispatch and
     /// start/heartbeat clocks reset. Without this, an unpaused activity would be
     /// granted a fresh full schedule-to-close budget on every resume.
     pub fn record_scheduled(
@@ -615,12 +653,12 @@ impl Default for ActivityTimeoutScannerConfig {
 /// heartbeat deadline with a heartbeat at or after the reloaded start.
 ///
 /// Choose the earliest active deadline, breaking ties by wire timeout enum order
-/// (service/history/workflow/timer_sequence.go:394-425 @ v1.31.0). The one exception is an
+/// (service/history/workflow/timer_sequence.go:481-512 @ v1.32.0). The one exception is an
 /// eager start, which shares its scheduling transition's instant: a deadline anchored on it
-/// follows a schedule-to-close deadline at the same instant, as v1.31.0's later start stamp
+/// follows a schedule-to-close deadline at the same instant, as v1.32.0's later start stamp
 /// orders them. Due times are
 /// inclusive at millisecond precision (service/history/queues/queue_scheduled.go:286-300 and
-/// common/constants.go:46 @ v1.31.0). Only the current attempt contributes timers;
+/// common/constants.go:52 @ v1.32.0). Only the current attempt contributes timers;
 /// a heartbeat cannot move its anchor before that attempt's start.
 /// Zero/unset durations create no timer.
 pub fn evaluate_activity_timeout(
@@ -641,20 +679,20 @@ fn evaluate_activity_timeout_with_heartbeat(
     }
     // Sorting exact deadlines before the due check preserves ordering even when
     // several distinct deadlines fall in the same millisecond. Only one timer
-    // can resolve an attempt (service/history/timer_queue_active_task_executor.go:243-267,292-295
-    // @ v1.31.0); the commit rechecks this same choice against durable anchors.
+    // can resolve an attempt (service/history/timer_queue_active_task_executor.go:248-272,297-300
+    // @ v1.32.0); the commit rechecks this same choice against durable anchors.
     //
     // `after_schedule` marks a deadline anchored on a start that shares the schedule's
-    // instant. v1.31.0 reads the clock again for every start, after the schedule it starts:
+    // instant. v1.32.0 reads the clock again for every start, after the schedule it starts:
     // an eager start is recorded once the completion's commands are applied
     // (`handlePostCommandEagerExecuteActivity`,
-    // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:533-565),
-    // stamped `timeSource.Now()` (service/history/workflow/mutable_state_impl.go:4147, or the
-    // started event's time, service/history/historybuilder/event_factory.go:262 @ v1.31.0).
+    // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:574-613),
+    // stamped `timeSource.Now()` (service/history/workflow/mutable_state_impl.go:4416, or the
+    // started event's time, service/history/historybuilder/event_factory.go:264 @ v1.32.0).
     // A deadline anchored on that start is later there than a schedule-to-close deadline of
     // the same length, so schedule-to-close fires first. Tokeira's eager start takes the
     // scheduling transition's instant, so the two tie here; ranking the start-anchored
-    // deadline second restores v1.31.0's order. Any other tie happens in v1.31.0 too, and
+    // deadline second restores v1.32.0's order. Any other tie happens in v1.32.0 too, and
     // keeps the timeout enum order.
     let deadline = |anchor, timeout: Option<Duration>, kind, after_schedule: bool| {
         timeout
@@ -771,8 +809,8 @@ impl ActivityTimeoutCheck {
         };
         // The write's expected sequence fences this exact state. Repeating the
         // check after an OCC conflict provides the workflow-lock guarantee of
-        // service/history/timer_queue_active_task_executor.go:204-258,292-295
-        // @ v1.31.0, without trusting a scanner's earlier read or volatile cache.
+        // service/history/timer_queue_active_task_executor.go:209-263,297-300
+        // @ v1.32.0, without trusting a scanner's earlier read or volatile cache.
         if activity.attempt != self.attempt
             || activity.schedule_event_id != self.schedule_event_id
             || activity.pause_info.is_some()
@@ -916,10 +954,10 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
             continue;
         }
         // A closed run keeps its activities in state, but none of their
-        // timeouts can fire: v1.31.0's activity-timeout task returns
+        // timeouts can fire: v1.32.0's activity-timeout task returns
         // `ErrWorkflowCompleted` for a closed run
-        // (timer_queue_active_task_executor.go:218-221 @ v1.31.0), a NotFound
-        // the queue completes rather than retries (queues/executable.go:401).
+        // (timer_queue_active_task_executor.go:223-226 @ v1.32.0), a NotFound
+        // the queue completes rather than retries (queues/executable.go:443).
         // Untrack instead of retrying or resolving an activity of a closed run.
         if !state.is_open() {
             tracking
@@ -949,7 +987,7 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
 
         // Temporal suspends all four activity timers while an activity is paused:
         // `LoadAndSortActivityTimers` skips paused activities
-        // (timer_sequence.go:181-183 @ v1.31.0), so a pending timer task hitting
+        // (timer_sequence.go:192-194 @ v1.32.0), so a pending timer task hitting
         // a paused activity fires nothing. The entry is left tracked (not removed)
         // so evaluation resumes on unpause with the original schedule-to-close
         // anchor intact. Reloading state each scan also means a paused activity
@@ -962,22 +1000,18 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
             continue;
         };
 
-        let retry_policy = activity
-            .retry_policy
-            .clone()
-            .or_else(|| state.retry_policy.clone());
         // A firing timeout runs the retry machinery FIRST; only a terminal
         // retry state resolves the activity to its workflow
         // (`processSingleActivityTimeoutTask`,
-        // timer_queue_active_task_executor.go:302-316 @ v1.31.0). The decision
+        // timer_queue_active_task_executor.go:307-321 @ v1.32.0). The decision
         // is the one worker failures use: it reads the activity's durable
         // cancel bit, so a stale tracking flag cannot allow another attempt.
         // Timeout failures classify against the non-retryable list as
-        // "TemporalTimeout:<type>" (`isRetryable`, retry.go:124-132 +
-        // retrypolicy.TimeoutFailureTypePrefix @ v1.31.0).
+        // "TemporalTimeout:<type>" (`IsRetryableFailure`,
+        // common/retrypolicy/retry_policy.go:36-47 + TimeoutFailureTypePrefix @
+        // v1.32.0).
         let retry_state = match activity_retry_decision(
             &activity,
-            retry_policy.as_ref(),
             &crate::retry::ActivityFailure::Timeout(proto_timeout_type(violation) as i32),
             now,
         ) {
@@ -1013,7 +1047,7 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
                     // The timed-out attempt's failure becomes durable retry
                     // bookkeeping (`RetryLastFailure`), surfaced by Describe
                     // (`processSingleActivityTimeoutTask` builds it via
-                    // `failure.NewTimeoutFailure` @ v1.31.0).
+                    // `failure.NewTimeoutFailure` @ v1.32.0).
                     Some(timeout_failure_payload(violation)),
                     // A timeout carries no worker progress.
                     None,
@@ -1052,6 +1086,9 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
                             );
                         } else {
                             runtime_metrics::record_activity_task_retry(OutcomeLabel::Success);
+                            tracking
+                                .record_timeout(&state, &activity, violation, None)
+                                .await;
                         }
                         runtime_metrics::record_scanner_dispatched(
                             "activity_timeout",
@@ -1069,7 +1106,7 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
         // ScheduleToClose — this covers both backoff exhaustion and a directly
         // fired ScheduleToClose under a retry policy; a fired ScheduleToStart
         // keeps its own type (`processSingleActivityTimeoutTask`,
-        // timer_queue_active_task_executor.go:307-316 @ v1.31.0).
+        // timer_queue_active_task_executor.go:312-321 @ v1.32.0).
         let converted =
             retry_state == RetryState::Timeout && violation != TimeoutViolation::ScheduleToStart;
         let timeout_type = if converted {
@@ -1087,6 +1124,7 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
             .submit_activity_timeout(
                 entry.run_key,
                 ActivityResolvedRequest {
+                    worker_version: None,
                     activity_id: entry.activity_id.clone(),
                     resolution: ActivityResolution::TimedOut {
                         timeout_type,
@@ -1113,6 +1151,9 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
                 tracking
                     .inner
                     .remove_submitted(&(entry.run_key, entry.activity_id.clone()), &tracked);
+                tracking
+                    .record_timeout(&state, &activity, violation, Some(now))
+                    .await;
             }
             Err(error) => {
                 // A stale observation is still live work. Request a reload,
@@ -1155,7 +1196,7 @@ pub(crate) async fn scan_activity_timeouts_at<R: RunRepository + 'static>(
 }
 
 /// The enum-name form of a fired timeout, used in failure messages and retry
-/// classification — mirrors `enumspb.TimeoutType.String()` (api-go v1.62.8
+/// classification — mirrors `enumspb.TimeoutType.String()` (api-go v1.63.5
 /// custom Stringer: "StartToClose", "ScheduleToStart", "ScheduleToClose",
 /// "Heartbeat").
 fn timeout_type_name(violation: TimeoutViolation) -> &'static str {
@@ -1179,15 +1220,15 @@ fn proto_timeout_type(violation: TimeoutViolation) -> enums_proto::TimeoutType {
 
 /// The timeout failure recorded as retry bookkeeping for a timed-out attempt:
 /// message `"activity <Type> timeout"` (`common.FailureReasonActivityTimeout`,
-/// common/util.go:95 @ v1.31.0) wrapping a `TimeoutFailureInfo` of the fired
-/// type (`failure.NewTimeoutFailure`, common/failure/failure.go:36 @ v1.31.0).
-/// No heartbeat details: v1.31.0 folds those onto the TERMINAL failure only
-/// (after the in-progress early return, timer_queue_active_task_executor.go:341).
+/// common/util.go:95 @ v1.32.0) wrapping a `TimeoutFailureInfo` of the fired
+/// type (`failure.NewTimeoutFailure`, common/failure/failure.go:36 @ v1.32.0).
+/// No heartbeat details: v1.32.0 folds those onto the TERMINAL failure only
+/// (after the in-progress early return, timer_queue_active_task_executor.go:346).
 fn timeout_failure_payload(violation: TimeoutViolation) -> Payload {
     failure_to_payload(&failure_proto::Failure {
         message: format!("activity {} timeout", timeout_type_name(violation)),
         // Server-generated timeouts identify their origin even when retained
-        // only for retry bookkeeping (common/failure/failure.go:36-46 @ v1.31.0).
+        // only for retry bookkeeping (common/failure/failure.go:36-46 @ v1.32.0).
         source: "Server".into(),
         failure_info: Some(failure_proto::failure::FailureInfo::TimeoutFailureInfo(
             failure_proto::TimeoutFailureInfo {
@@ -1204,7 +1245,7 @@ fn timeout_failure_payload(violation: TimeoutViolation) -> Payload {
 /// TIMEOUT and the fired type is not ScheduleToStart — the converted
 /// ScheduleToClose failure; the last recorded heartbeat details ride along
 /// (`processSingleActivityTimeoutTask`,
-/// timer_queue_active_task_executor.go:307-345 @ v1.31.0).
+/// timer_queue_active_task_executor.go:312-350 @ v1.32.0).
 fn terminal_timeout_failure(
     violation: TimeoutViolation,
     converted_to_schedule_to_close: bool,
@@ -1225,11 +1266,11 @@ fn terminal_timeout_failure(
     };
     failure_to_payload(&failure_proto::Failure {
         message,
-        source: "Server".into(), // common/failure/failure.go:36-46 @ v1.31.0.
+        source: "Server".into(), // common/failure/failure.go:36-46 @ v1.32.0.
         // The terminal timeout must retain the preceding attempt's failure,
         // including on ScheduleToClose conversion; the current timeout has not
         // replaced RetryLastFailure (AddActivityTaskTimedOutEvent,
-        // service/history/workflow/mutable_state_impl.go:4327 @ v1.31.0).
+        // service/history/workflow/mutable_state_impl.go:4596 @ v1.32.0).
         cause: last_failure.map(|failure| Box::new(payload_to_failure(failure))),
         failure_info: Some(failure_proto::failure::FailureInfo::TimeoutFailureInfo(
             failure_proto::TimeoutFailureInfo {
@@ -1342,9 +1383,11 @@ mod tests {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "a".into(),
             activity_type: "activity-type".into(),
@@ -1363,6 +1406,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -1414,7 +1458,7 @@ mod tests {
         }
 
         // Feature: activity-heartbeat-time, Property 6: The heartbeat deadline is
-        // v1.31.0's inclusive timer comparison (service/history/queues/queue_scheduled.go:298-300 @ v1.31.0).
+        // v1.32.0's inclusive timer comparison (service/history/queues/queue_scheduled.go:298-300 @ v1.32.0).
         #[test]
         fn property_heartbeat_deadline_runs_from_the_later_of_start_and_heartbeat(
             started_offset in -10_000i64..10_000,
@@ -1507,7 +1551,7 @@ mod tests {
     }
 
     // Feature: runtime-activity-timeouts, Property 11: equal deadlines follow timeout enum order.
-    // service/history/workflow/timer_sequence.go:394-425 @ v1.31.0.
+    // service/history/workflow/timer_sequence.go:481-512 @ v1.32.0.
     #[test]
     fn equal_deadlines_follow_timeout_enum_order() {
         let now = OffsetDateTime::now_utc();
@@ -1534,8 +1578,8 @@ mod tests {
         );
     }
 
-    // An eager start shares its schedule's instant, which v1.31.0's start never does
-    // (service/history/workflow/mutable_state_impl.go:4147 @ v1.31.0).
+    // An eager start shares its schedule's instant, which v1.32.0's start never does
+    // (service/history/workflow/mutable_state_impl.go:4416 @ v1.32.0).
     #[test]
     fn eager_start_deadlines_follow_an_equal_schedule_to_close() {
         let scheduled = OffsetDateTime::UNIX_EPOCH + Duration::days(20_000);
@@ -1558,7 +1602,7 @@ mod tests {
             Some(TimeoutViolation::StartToClose)
         );
         // A later heartbeat anchors its deadline off the shared instant, so that deadline
-        // precedes a start-to-close deadline at the same instant, as in v1.31.0.
+        // precedes a start-to-close deadline at the same instant, as in v1.32.0.
         activity.schedule_to_close_timeout = None;
         activity.start_to_close_timeout = Some(Duration::seconds(2));
         let heartbeat = Some(scheduled + Duration::seconds(1));
@@ -1575,7 +1619,7 @@ mod tests {
     proptest! {
         // Coinciding schedule-to-close and start-to-close deadlines resolve to
         // schedule-to-close exactly when the start shares the schedule's instant, as an
-        // eager start does; any later start ties as v1.31.0 does, in timeout enum order.
+        // eager start does; any later start ties as v1.32.0 does, in timeout enum order.
         #[test]
         fn property_coinciding_close_deadlines_follow_the_start_anchor(
             start_delay_ns in prop_oneof![Just(0i64), 1i64..5_000_000_000],

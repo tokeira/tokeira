@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 
 use super::*;
+use proptest::prelude::*;
+use tokeira_proto::conversions::common::search_attributes_without_nil_from_domain;
 
 fn json(value: &str) -> proto_common::Payload {
     proto_common::Payload {
@@ -38,6 +40,51 @@ fn check_one(attr_type: SearchAttrType, value: proto_common::Payload) -> Result<
     let attributes = attributes(&[("Custom", value)]);
     let lookup = all_registered(&attributes, attr_type);
     validate("ns", &attributes, &lookup)
+}
+
+#[test]
+fn command_nul_values_reach_the_kernel_for_limit_checks() {
+    let sent = attributes(&[("Title", json(r#""a\u0000b""#))]);
+    let lookup = all_registered(&sent, SearchAttrType::Text);
+    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(Default::default());
+    apply_command_types(&mut command, &sent, &lookup).unwrap();
+    let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command else {
+        panic!("expected upsert patch")
+    };
+    assert_eq!(
+        patch.0["Title"],
+        FieldChange::Set(SearchAttrValue::Text("a\0b".into()))
+    );
+}
+
+#[test]
+fn command_typing_rejects_bad_values_and_preserves_clears() {
+    let mut sent = attributes(&[
+        ("Clear", nil()),
+        ("Count", json(r#""many""#)),
+        ("Title", json(r#""winter""#)),
+    ]);
+    let mut command = WorkflowCommand::UpsertSearchAttributesPatch(Default::default());
+    let lookup = SearchAttributeLookup::Registered(vec![
+        SearchAttrType::Text,
+        SearchAttrType::Int,
+        SearchAttrType::Text,
+    ]);
+    assert_eq!(
+        apply_command_types(&mut command, &sent, &lookup).unwrap_err(),
+        "invalid value for search attribute Count of type Int: many"
+    );
+    sent.indexed_fields.insert("Count".into(), json("[3]"));
+    apply_command_types(&mut command, &sent, &lookup).unwrap();
+    let WorkflowCommand::UpsertSearchAttributesPatch(patch) = command else {
+        panic!("expected upsert patch")
+    };
+    assert_eq!(patch.0["Clear"], FieldChange::Clear);
+    assert_eq!(patch.0["Count"], FieldChange::Set(SearchAttrValue::Int(3)));
+    assert_eq!(
+        patch.0["Title"],
+        FieldChange::Set(SearchAttrValue::Text("winter".into()))
+    );
 }
 
 #[test]
@@ -202,7 +249,7 @@ fn a_value_is_checked_against_the_registered_type() {
 
 /// A SQL visibility store never accepts several values for a scalar type
 /// (`common/persistence/visibility/defs.go:19-35`;
-/// `common/searchattribute/sadefs/encode_value.go:105-129 @ v1.31.0`).
+/// `common/searchattribute/sadefs/encode_value.go:106-134 @ v1.32.0`).
 #[test]
 fn a_list_of_several_values_is_refused_for_a_scalar_type() {
     assert_eq!(
@@ -251,6 +298,49 @@ fn a_value_with_another_encoding_is_refused() {
     assert_eq!(
         check_one(SearchAttrType::Keyword, raw),
         Err("invalid value for search attribute Custom of type Keyword: [1 2 255]".to_owned())
+    );
+}
+
+// A value that doesn't decode is printed as the payload's protobuf text, each
+// string and bytes field quoted as protobuf-go's text encoder quotes it: a
+// byte that isn't UTF-8 as `\x`, a C1 control character as `\u`, and other
+// non-ASCII text as it is.
+#[test]
+fn an_undecodable_value_is_printed_as_protobuf_text() {
+    let mut value = json("{");
+    value.metadata.insert(
+        "k".to_owned(),
+        b"caf\xe9 \xc2\x85\x07\x00\xc3\xa9\"\\'\xc2\xa0\x7f\n".to_vec(),
+    );
+    assert_eq!(
+        check_one(SearchAttrType::Int, value),
+        Err(
+            "invalid value for search attribute Custom of type Int: value from \
+             <metadata:{key:\"encoding\" value:\"json/plain\"} \
+             metadata:{key:\"k\" value:\"caf\\xe9 \\u0085\\x07\\x00é\\\"\\\\'\u{a0}\\x7f\\n\"} \
+             data:\"{\">"
+                .to_owned()
+        )
+    );
+}
+
+// An enum type name is a scalar type too, so a list of one value is that value.
+#[test]
+fn an_enum_type_name_types_an_unregistered_value() {
+    let mut value = json("[\"a\"]");
+    value
+        .metadata
+        .insert("type".to_owned(), b"INDEXED_VALUE_TYPE_KEYWORD".to_vec());
+    let stored = to_stored(
+        &attributes(&[("Custom", value)]),
+        &SearchAttributeLookup::Unavailable,
+    );
+    assert_eq!(
+        stored.map(|stored| stored.0),
+        Ok(BTreeMap::from([(
+            "Custom".to_owned(),
+            SearchAttrValue::Keyword("a".to_owned())
+        )]))
     );
 }
 
@@ -368,6 +458,22 @@ fn stored_one(
         .remove("Custom")
 }
 
+proptest! {
+    // Feature: temporal-v1.32-compatibility, Property 16
+    // A present empty KeywordList survives a read followed by a second write.
+    #[test]
+    fn empty_keyword_list_round_trips(whitespace in "[ \\t\\n\\r]{0,16}", nested in any::<bool>()) {
+        let empty = format!("[{whitespace}]");
+        let data = if nested { format!("[{empty}]") } else { empty };
+        let sent = attributes(&[("Custom", json(&data))]);
+        let lookup = all_registered(&sent, SearchAttrType::KeywordList);
+        let stored = to_stored(&sent, &lookup).unwrap();
+        prop_assert_eq!(stored.0.contains_key("Custom"), data != "[]");
+        let returned = search_attributes_without_nil_from_domain(&stored);
+        prop_assert_eq!(to_stored(&returned, &lookup).unwrap(), stored);
+    }
+}
+
 fn instant(text: &str) -> tokeira_types::SearchAttrValue {
     tokeira_types::SearchAttrValue::Datetime(
         time::OffsetDateTime::parse(text, &time::format_description::well_known::Rfc3339).unwrap(),
@@ -376,7 +482,7 @@ fn instant(text: &str) -> tokeira_types::SearchAttrValue {
 
 /// A value is stored as its key's registered type decodes it, whatever the
 /// payload's own `type` metadata says
-/// (`common/searchattribute/sadefs/encode_value.go:39-129 @ v1.31.0`).
+/// (`common/searchattribute/sadefs/encode_value.go:40-134 @ v1.32.0`).
 #[test]
 fn a_value_is_stored_as_its_registered_type() {
     use SearchAttrType as T;
@@ -530,7 +636,13 @@ fn a_value_is_stored_as_its_registered_type() {
         ("nil", T::Int, nil(), None),
         ("null", T::Keyword, json("null"), None),
         ("empty list", T::Keyword, json("[]"), None),
-        ("empty keyword list", T::KeywordList, json(" [ ] "), None),
+        ("keyword list clear", T::KeywordList, json("[]"), None),
+        (
+            "spaced empty list",
+            T::KeywordList,
+            json(" [ ] "),
+            Some(list(&[])),
+        ),
     ];
     for (name, attr_type, value, expected) in cases {
         assert_eq!(stored_one(attr_type, value), expected, "{name}");
@@ -549,7 +661,7 @@ fn a_value_is_stored_as_its_registered_type() {
 }
 
 /// A Datetime is read as Go's `time.Time` reads it from JSON under the Go
-/// 1.26.2 that v1.31.0 builds with: whatever `time.Parse(time.RFC3339, text)`
+/// 1.26.8 that v1.32.0 builds with: whatever `time.Parse(time.RFC3339, text)`
 /// accepts, since `parseStrictRFC3339`'s strict checks are switched off, and
 /// from the bytes between the quotes as they are (`time/time.go:1604-1616`,
 /// `time/format_rfc3339.go:154-187`, `time/format.go:1072-1290, 1381-1392`).
@@ -731,7 +843,7 @@ fn a_datetime_with_an_offset_of_a_day_is_kept_in_utc() {
 /// string, and an escape of a surrogate without its pair, into U+FFFD, so
 /// `validateStrings` sees valid text and the value is accepted
 /// (`encoding/json/decode.go` `unquoteBytes`;
-/// `common/searchattribute/sadefs/encode_value.go:71-90 @ v1.31.0`).
+/// `common/searchattribute/sadefs/encode_value.go:72-91 @ v1.32.0`).
 #[test]
 fn a_string_is_read_as_gos_json_reads_it() {
     use tokeira_types::SearchAttrValue as V;
@@ -828,4 +940,34 @@ fn without_a_registry_a_custom_value_is_typed_by_its_payload() {
     assert_eq!(stored.get("TypedList"), Some(&V::Int(7)));
     assert_eq!(stored.get("Untyped"), Some(&V::Keyword("b".to_owned())));
     assert_eq!(stored.get("Nil"), None);
+}
+
+#[test]
+fn nul_is_refused_in_decoded_search_strings_only() {
+    for (kind, data) in [
+        (SearchAttrType::Keyword, r#""x\u0000y""#),
+        (SearchAttrType::Text, r#"["\u0000"]"#),
+        (SearchAttrType::KeywordList, r#"["ok","a\u0000"]"#),
+        (SearchAttrType::KeywordList, r#"[["\u0000","ok"]]"#),
+    ] {
+        let expected = format!(
+            "invalid value for search attribute Custom of type {}: value must not contain the NUL character (U+0000).",
+            type_name(kind)
+        );
+        assert_eq!(check_one(kind, json(data)), Err(expected.clone()));
+        let sent = attributes(&[("Custom", typed(data, type_name(kind)))]);
+        assert_eq!(
+            validate("ns", &sent, &SearchAttributeLookup::Unavailable),
+            Err(expected.clone())
+        );
+        assert_eq!(check_text_fields("ns", Some(&sent)), Err(expected));
+    }
+    for data in [r#""a\\u0000""#, r#""\u0001日本語\ufffd""#] {
+        check_one(SearchAttrType::Text, json(data)).unwrap();
+    }
+    let bad = attributes(&[("Custom\0", nil())]);
+    assert_eq!(
+        check_text_fields("ns", Some(&bad)).unwrap_err(),
+        "Namespace ns has no mapping defined for search attribute Custom\0"
+    );
 }

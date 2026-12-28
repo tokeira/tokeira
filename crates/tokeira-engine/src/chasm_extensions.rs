@@ -30,8 +30,16 @@ impl std::fmt::Debug for VisibilityQueryStore {
 
 type LibraryRegistration = fn(&mut RegistryBuilder) -> Result<(), ChasmError>;
 
-/// Inputs consumed once by the shared bootstrap before admission opens.
-#[derive(Default)]
+/// A test's stores of standalone activities and of visibility, which stacks can share.
+#[cfg(test)]
+pub(crate) type ActivityStores = (
+    Arc<tokeira_storage::InMemoryChasmNodeStore>,
+    tokeira_projection::InMemoryVisibilityStore,
+);
+
+/// Inputs consumed once by the shared bootstrap before admission opens. A
+/// successor that has to build again uses a clone.
+#[derive(Clone, Default)]
 pub(crate) struct ChasmExtensions {
     /// Monomorphized registration functions; libraries need no runtime instance.
     pub libraries: Vec<LibraryRegistration>,
@@ -46,6 +54,10 @@ pub(crate) struct ChasmExtensions {
         Arc<dyn tokeira_storage::ChasmNodeRepository>,
         tokeira_projection::InMemoryVisibilityStore,
     )>,
+    // The clock of an engine in memory. Its store, its runtime and each lane keep
+    // it, so a test that holds it weakly sees when the last of them has gone.
+    #[cfg(test)]
+    pub test_clock: Option<Arc<dyn tokeira_clock::Clock>>,
 }
 
 impl std::fmt::Debug for ChasmExtensions {
@@ -92,11 +104,20 @@ impl EngineBuilder {
         self
     }
 
+    /// Prepare a DSQL successor with these registrations. As with
+    /// [`Engine::prepare_successor`], admission of stored components waits
+    /// until the previous engine has released its claim.
+    pub async fn prepare_successor(
+        self,
+    ) -> Result<crate::PreparedEngine, EmbeddedEngineStartError> {
+        crate::on_heap(|| Engine::prepare_with_extensions(self.config, self.extensions)).await
+    }
+
     /// Validate configuration, select storage and start the shared service stack.
     /// Storage with unknown archetypes, incompatible attribute declarations or
     /// unserviceable outboxes is refused before opening admission.
     pub async fn build(self) -> Result<Engine, EmbeddedEngineStartError> {
-        Engine::start_with_extensions(self.config, self.extensions).await
+        crate::on_heap(|| Engine::start_with_extensions(self.config, self.extensions)).await
     }
 }
 
@@ -135,6 +156,11 @@ impl NodeBuilder {
 
     /// Parse the process's arguments as `tokeirad` does, then serve until ctrl-C
     /// or SIGTERM and drain.
+    ///
+    /// Everything that must finish has finished once this returns. A blocking
+    /// call that a stop made pointless may still run then, such as a read from a
+    /// disk that hangs. End the tokio runtime with `shutdown_timeout`, as
+    /// `tokeirad` does: dropping it waits for that call without a limit.
     pub async fn run(self) -> anyhow::Result<()> {
         self.run_from_cli(crate::__cli_parse()).await
     }

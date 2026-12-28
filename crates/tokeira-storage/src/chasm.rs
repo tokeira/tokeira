@@ -15,9 +15,7 @@
 //! Verification; spec task 15.1); the DSQL implementation persists the same
 //! semantics against the `chasm_node` table (migration `V049`) and lives behind the
 //! `dsql` feature. Current-run pointers are keyed by namespace, archetype and
-//! business id, and are committed with new nodes. During migration, root-checked
-//! legacy fallback keeps activities reachable until the bootstrap backfill's
-//! durable completion marker disables it.
+//! business id, and are committed with new nodes.
 //!
 //! ## The CAS-fenced, all-or-nothing batch
 //!
@@ -31,14 +29,15 @@
 //! the per-node VT stamp.
 
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, HashMap},
     sync::Mutex,
 };
 
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState, VersionedTransition};
+use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState, NodeMetadata, VersionedTransition};
+use uuid::Uuid;
 
 /// The compare-and-set precondition for persisting one dirty node (Requirement
 /// 9.4). It fences a write on the node's prior last-update [`VersionedTransition`]
@@ -86,7 +85,7 @@ pub enum NodePersistOutcome {
 /// `run_id`) request to a concrete run. `status` is advisory for scans; the Start
 /// path reads the live root for reuse/conflict policy. `vt_epoch` is the run's committing
 /// `VersionedTransition` — the optimistic fence for a superseding advance, the analog
-/// of v1.31.0's `last_write_version` conditional update on the current-execution row.
+/// of v1.32.0's `last_write_version` conditional update on the current-execution row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurrentRun {
     /// The current run's id.
@@ -96,8 +95,8 @@ pub struct CurrentRun {
     /// (a) idempotently return the existing run when a retried Start carries the same
     /// request id, and (b) populate the `StartRequestId` of the targeted release's
     /// `ActivityExecutionAlreadyStarted` error on a rejected conflicting Start
-    /// (the analog of v1.31.0's `currentExecutionInfo.createRequestID`,
-    /// `service/history/chasm_engine.go` @ v1.31.0).
+    /// (the analog of v1.32.0's `currentExecutionInfo.createRequestID`,
+    /// `service/history/chasm_engine.go` @ v1.32.0).
     pub request_id: String,
     /// The current run's lifecycle status (live vs terminal — see [`LifecycleState`]).
     /// Advisory: it records the status at the time the pointer was last written, not
@@ -119,50 +118,119 @@ pub struct CurrentExecution {
     pub key: ExecutionKey,
     /// Root archetype owning this business-id space.
     pub archetype_id: u32,
-    /// Persisted pointer value.
+    /// Persisted pointer value. A replaced run has no create request id here.
     pub current: CurrentRun,
+    /// Whether the run has lost its business id to a newer one while it still had work.
+    /// The scan lists it until
+    /// [`forget_replaced_execution`](ChasmNodeRepository::forget_replaced_execution).
+    pub replaced: bool,
+}
+
+impl CurrentExecution {
+    /// The execution behind a stored row.
+    pub(crate) fn from_row(place: CurrentExecutionCursor, mut current: CurrentRun) -> Self {
+        let archetype_id = place.archetype_id;
+        let of_replaced = place.namespace_of_replaced().map(ToOwned::to_owned);
+        let replaced = of_replaced.is_some();
+        let (namespace_id, business_id) = match of_replaced {
+            Some(namespace_id) => (namespace_id, std::mem::take(&mut current.request_id)),
+            None => (place.namespace_id, place.business_id),
+        };
+        Self {
+            key: ExecutionKey::new(namespace_id, business_id, &current.run_id),
+            archetype_id,
+            current,
+            replaced,
+        }
+    }
+
+    /// Where a scan that has come to this execution goes on.
+    pub fn cursor(&self) -> CurrentExecutionCursor {
+        if self.replaced {
+            CurrentExecutionCursor::of_replaced(&self.key, self.archetype_id)
+        } else {
+            CurrentExecutionCursor::of_current(&self.key, self.archetype_id)
+        }
+    }
 }
 
 /// Exclusive keyset position for a current-pointer scan. The next page starts
 /// strictly after this key, including when the cursor's row no longer exists.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct CurrentExecutionCursor {
-    /// Namespace owning the pointer.
+    /// Namespace owning the pointer. For a replaced run, the one that no namespace has.
     pub namespace_id: String,
     /// Root archetype owning the business-id space.
     pub archetype_id: u32,
-    /// Business id within the namespace and archetype.
+    /// Business id within the namespace and archetype. For a replaced run, its namespace
+    /// and its run id.
     pub business_id: String,
 }
 
-/// Complete the legacy activity-pointer copy before serving requests. Existing
-/// scoped pointers win, so restarting a partially finished backfill is harmless.
-/// A failed batch leaves the marker unset; callers may retry the whole driver.
-/// Returns this invocation's copied rows (zero when already marked complete).
-/// `batch` must be nonzero; zero must never masquerade as a completed backfill.
-pub async fn run_current_execution_backfill(
-    repo: &dyn ChasmNodeRepository,
-    archetype_id: u32,
-    batch: usize,
-) -> Result<u64> {
-    anyhow::ensure!(batch > 0, "CHASM backfill batch must be nonzero");
-    if repo
-        .backfill_marker_set(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-        .await?
-    {
-        return Ok(0);
-    }
-    let mut copied = 0;
-    loop {
-        let count = repo
-            .backfill_current_executions(archetype_id, batch)
-            .await?;
-        if count == 0 {
-            repo.set_backfill_marker(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-                .await?;
-            return Ok(copied);
+/// A run that a newer one replaces while it still has work keeps a row of its own beside
+/// the pointers. The row stands under this namespace. Its business id is the run's
+/// namespace and run id, and the column of the create request id holds the business id
+/// that the run had.
+///
+/// So the scan finds the run whatever becomes of the newer one, and the closing and the
+/// deletion of either don't touch the other.
+///
+/// The server makes every namespace id itself, as a random UUID of version 4 or, for
+/// `default`, the fixed one, and this is neither. So no caller's business id is ever
+/// compared with such a row. As the last of all UUIDs it also puts these rows behind
+/// every pointer: a run that is replaced during a scan is still ahead of it.
+///
+/// Release 0.9.1 looks for a run under this namespace, finds none and goes on
+/// (`crates/tokeira-runtime/src/chasm/rebuild.rs @ v0.9.1`). A reserved archetype would
+/// have stopped it: it doesn't start while the table names one that it doesn't know
+/// (`crates/tokeira-engine/src/chasm_extensions.rs @ v0.9.1`).
+pub(crate) const REPLACED_RUNS_NAMESPACE: Uuid = Uuid::max();
+
+impl CurrentExecutionCursor {
+    fn of_current(key: &ExecutionKey, archetype_id: u32) -> Self {
+        Self {
+            namespace_id: key.namespace_id.clone(),
+            archetype_id,
+            business_id: key.business_id.clone(),
         }
-        copied += u64::try_from(count)?;
+    }
+
+    fn of_replaced(key: &ExecutionKey, archetype_id: u32) -> Self {
+        Self {
+            namespace_id: REPLACED_RUNS_NAMESPACE.to_string(),
+            archetype_id,
+            business_id: replaced_place(&key.namespace_id, &key.run_id),
+        }
+    }
+
+    /// The namespace of the run, if this is the place of a replaced one.
+    fn namespace_of_replaced(&self) -> Option<&str> {
+        if self.namespace_id != REPLACED_RUNS_NAMESPACE.to_string() {
+            return None;
+        }
+        let (namespace_id, _) = self.business_id.split_once('/')?;
+        Some(namespace_id)
+    }
+}
+
+/// What the row of a replaced run has where a pointer has its business id.
+pub(crate) fn replaced_place(namespace_id: &str, run_id: &str) -> String {
+    format!("{namespace_id}/{run_id}")
+}
+
+/// Whether a run that loses its pointer has to stay in the scan.
+pub(crate) fn has_work(root: &NodeMetadata) -> bool {
+    root.lifecycle_state == Some(LifecycleState::Running)
+}
+
+/// The row of the run that `pointer` named, once a newer one has its business id.
+pub(crate) fn replaced_row(pointer: &CurrentRun, business_id: &str) -> CurrentRun {
+    CurrentRun {
+        run_id: pointer.run_id.clone(),
+        request_id: business_id.to_owned(),
+        // The scan asks for this status.
+        status: LifecycleState::Running,
+        vt_epoch: pointer.vt_epoch,
     }
 }
 
@@ -187,14 +255,17 @@ pub trait ChasmNodeRepository: Send + Sync {
     /// Persist the dirty-node batch for a **new run** and set the
     /// `(namespace_id, archetype_id, business_id)` current-run pointer to it, in one atomic unit
     /// (`activity-executions-first-class` Req 1, 2). The pointer write is
-    /// co-transactional with the node batch — the analog of v1.31.0 writing the
+    /// co-transactional with the node batch — the analog of v1.32.0 writing the
     /// `current_executions` row inside the entity-create transaction — so a run's
     /// nodes and its current-run pointer never tear. Node fences behave exactly as in
     /// [`persist_dirty`](Self::persist_dirty); on a node conflict nothing is written
     /// and the pointer is left unchanged. `expected_current` is the pointer read
-    /// during policy evaluation (`None` means absent), including archetype-checked
-    /// legacy fallback. A mismatch rolls back the entire batch and returns
+    /// during policy evaluation (`None` means absent). A mismatch rolls back the entire batch and returns
     /// [`NodePersistOutcome::Conflict`] so the caller reloads and re-evaluates policy.
+    ///
+    /// If the root of the run that loses the pointer is still running, that run stays in
+    /// [`scan_current_executions`](Self::scan_current_executions), in the same atomic
+    /// unit. The scan is what finds its work again after a restart.
     async fn persist_new_execution(
         &self,
         key: &ExecutionKey,
@@ -208,8 +279,6 @@ pub trait ChasmNodeRepository: Send + Sync {
     /// (empty `run_id`) request addresses (Req 1). `None` when the id has never had a
     /// run or its run was deleted. Authoritative; never derived from the visibility
     /// projection (a bare-id read is a read-your-write against authoritative state).
-    /// Before the backfill marker is set, an absent scoped pointer falls back to
-    /// the legacy table only if its root exists and has the requested archetype.
     async fn current_run(
         &self,
         namespace_id: &str,
@@ -218,7 +287,8 @@ pub trait ChasmNodeRepository: Send + Sync {
     ) -> Result<Option<CurrentRun>>;
 
     /// Scan scoped pointers with the given advisory status, ordered by namespace,
-    /// archetype and business id. `after` is exclusive; zero limit returns no rows.
+    /// archetype and business id, and among them the replaced runs that still had work.
+    /// `after` is exclusive ([`CurrentExecution::cursor`]); zero limit returns no rows.
     /// Pages observe current state independently, not a snapshot across calls.
     async fn scan_current_executions(
         &self,
@@ -227,20 +297,15 @@ pub trait ChasmNodeRepository: Send + Sync {
         limit: usize,
     ) -> Result<Vec<CurrentExecution>>;
 
-    /// Copy at most `batch` (capped at 500) remaining legacy pointers under the activity archetype,
-    /// in old-key order, without overwriting scoped pointers. Returns rows copied;
-    /// zero means exhausted. Rejects a zero batch. Call only during bootstrap,
-    /// before admitting mutations; legacy writers must have stopped.
-    async fn backfill_current_executions(&self, archetype_id: u32, batch: usize) -> Result<usize>;
+    /// Take a replaced run out of
+    /// [`scan_current_executions`](Self::scan_current_executions). The caller has found
+    /// its root closed or gone, and neither ever changes again. Does nothing to a run
+    /// that has the pointer, or that isn't listed.
+    async fn forget_replaced_execution(&self, key: &ExecutionKey, archetype_id: u32) -> Result<()>;
 
-    /// Count scoped pointers per archetype, in ascending archetype-id order.
+    /// Count scoped pointers and replaced runs per archetype, in ascending archetype-id
+    /// order.
     async fn distinct_archetypes(&self) -> Result<Vec<(u32, u64)>>;
-
-    /// Whether a named durable backfill completion marker exists.
-    async fn backfill_marker_set(&self, name: &str) -> Result<bool>;
-
-    /// Idempotently record completion, only after every backfill batch committed.
-    async fn set_backfill_marker(&self, name: &str) -> Result<()>;
 
     /// Load every node of an execution, in encoded-path order (a whole-tree range
     /// scan). Empty when the execution does not exist.
@@ -257,7 +322,15 @@ pub trait ChasmNodeRepository: Send + Sync {
 
     /// Range-delete the entire node subtree of an execution (Requirement 6.1,
     /// `DeleteExecution`). Idempotent: deleting an absent execution is a no-op.
-    async fn delete_execution(&self, key: &ExecutionKey) -> Result<()>;
+    ///
+    /// With `root`, nothing is deleted unless the root node is at that version. The
+    /// caller has published the deletion as newer than that version, and a transition
+    /// that committed since would be newer still.
+    async fn delete_execution(
+        &self,
+        key: &ExecutionKey,
+        root: Option<VersionedTransition>,
+    ) -> Result<NodePersistOutcome>;
 
     /// Enumerate every execution's **root component node** (the node at the empty
     /// `ROOT_PATH`), in a deterministic `(namespace_id, business_id, run_id)` order.
@@ -268,6 +341,30 @@ pub trait ChasmNodeRepository: Send + Sync {
     /// permanently lack a projection. Ordered output is required — an unordered scan
     /// is a determinism hazard (`tokeira-runtime/AGENTS.md`).
     async fn scan_executions(&self) -> Result<Vec<(ExecutionKey, ChasmNode)>>;
+
+    /// List a namespace's executions, open and closed and of every archetype, in
+    /// `(business_id, run_id)` order: at most `limit` of those after `after`.
+    ///
+    /// The deletion of a namespace deletes what it finds here. It reads the nodes, not
+    /// the pointers, because a pointer names only the latest run of an id. Each page
+    /// shows the state of its own moment, so only a pass from the start that finds
+    /// nothing shows that the namespace is empty.
+    async fn namespace_executions(
+        &self,
+        namespace_id: &str,
+        after: Option<&ExecutionKey>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionKey>>;
+}
+
+/// The answer of a deletion whose fence on the root node failed.
+pub(crate) fn root_moved(
+    expected: Option<VersionedTransition>,
+    stored: Option<VersionedTransition>,
+) -> NodePersistOutcome {
+    NodePersistOutcome::Conflict {
+        reason: format!("root is at {stored:?}, not at {expected:?}, so nothing is deleted"),
+    }
 }
 
 /// In-memory [`ChasmNodeRepository`] for tests, examples, and the CHASM engine
@@ -291,15 +388,11 @@ pub struct InMemoryChasmNodeStore {
 #[derive(Debug, Default)]
 struct InMemoryPointers {
     current: BTreeMap<CurrentExecutionCursor, CurrentRun>,
-    // Read-only legacy state; only test fixtures populate this map.
-    legacy: BTreeMap<(String, String), CurrentRun>,
-    markers: HashSet<String>,
 }
 
 impl InMemoryPointers {
     fn resolve<'a>(
         &'a self,
-        executions: &HashMap<ExecutionKey, BTreeMap<Vec<u8>, ChasmNode>>,
         namespace_id: &str,
         archetype_id: u32,
         business_id: &str,
@@ -309,29 +402,7 @@ impl InMemoryPointers {
             archetype_id,
             business_id: business_id.to_owned(),
         };
-        if let Some(current) = self.current.get(&cursor) {
-            return Some(current);
-        }
-        if self
-            .markers
-            .contains(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-        {
-            return None;
-        }
-        // The legacy key has no archetype. The root supplies it so fallback never
-        // leaks another archetype's run, and a deleted legacy run stays absent.
-        self.legacy
-            .get(&(namespace_id.to_owned(), business_id.to_owned()))
-            .filter(|current| {
-                executions
-                    .get(&ExecutionKey::new(
-                        namespace_id,
-                        business_id,
-                        &current.run_id,
-                    ))
-                    .and_then(|tree| tree.get(b"".as_slice()))
-                    .is_some_and(|root| root.metadata.component_type_id == archetype_id)
-            })
+        self.current.get(&cursor)
     }
 }
 
@@ -419,29 +490,28 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
             .map_err(|_| anyhow::anyhow!("chasm pointer store mutex poisoned"))?;
         // The same locks cover lookup, node writes and pointer advance. Checking
         // before creating the tree prevents a losing start from leaving any nodes.
-        if pointers.resolve(
-            &executions,
-            &key.namespace_id,
-            archetype_id,
-            &key.business_id,
-        ) != expected_current.as_ref()
+        if pointers.resolve(&key.namespace_id, archetype_id, &key.business_id)
+            != expected_current.as_ref()
         {
             return Ok(NodePersistOutcome::Conflict {
                 reason: "current-run pointer changed during start admission".into(),
             });
         }
+        let replaced = expected_current.and_then(|pointer| {
+            let old = ExecutionKey::new(&key.namespace_id, &key.business_id, &pointer.run_id);
+            let root = executions.get(&old)?.get(b"".as_slice())?;
+            has_work(&root.metadata).then(|| {
+                let place = CurrentExecutionCursor::of_replaced(&old, archetype_id);
+                (place, replaced_row(&pointer, &key.business_id))
+            })
+        });
         let tree = executions.entry(key.clone()).or_default();
         if let Some(reason) = check_and_apply_node_batch(tree, batch) {
             return Ok(NodePersistOutcome::Conflict { reason });
         }
-        pointers.current.insert(
-            CurrentExecutionCursor {
-                namespace_id: key.namespace_id.clone(),
-                archetype_id,
-                business_id: key.business_id.clone(),
-            },
-            current,
-        );
+        pointers.current.extend(replaced);
+        let place = CurrentExecutionCursor::of_current(key, archetype_id);
+        pointers.current.insert(place, current);
         Ok(NodePersistOutcome::Applied)
     }
 
@@ -451,16 +521,12 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
         archetype_id: u32,
         business_id: &str,
     ) -> Result<Option<CurrentRun>> {
-        let executions = self
-            .executions
-            .lock()
-            .map_err(|_| anyhow::anyhow!("chasm node store mutex poisoned"))?;
         let pointers = self
             .pointers
             .lock()
             .map_err(|_| anyhow::anyhow!("chasm pointer store mutex poisoned"))?;
         Ok(pointers
-            .resolve(&executions, namespace_id, archetype_id, business_id)
+            .resolve(namespace_id, archetype_id, business_id)
             .cloned())
     }
 
@@ -481,51 +547,18 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
                 after.as_ref().is_none_or(|after| *key > after) && current.status == status
             })
             .take(limit)
-            .map(|(key, current)| CurrentExecution {
-                key: ExecutionKey::new(&key.namespace_id, &key.business_id, &current.run_id),
-                archetype_id: key.archetype_id,
-                current: current.clone(),
-            })
+            .map(|(place, current)| CurrentExecution::from_row(place.clone(), current.clone()))
             .collect())
     }
 
-    async fn backfill_current_executions(&self, archetype_id: u32, batch: usize) -> Result<usize> {
-        anyhow::ensure!(batch > 0, "CHASM backfill batch must be nonzero");
-        let executions = self
-            .executions
-            .lock()
-            .map_err(|_| anyhow::anyhow!("chasm node store mutex poisoned"))?;
+    async fn forget_replaced_execution(&self, key: &ExecutionKey, archetype_id: u32) -> Result<()> {
         let mut pointers = self
             .pointers
             .lock()
             .map_err(|_| anyhow::anyhow!("chasm pointer store mutex poisoned"))?;
-        // Already copied keys are the durable progress record. Filtering before
-        // limiting both resumes after a crash and advances past a full first page.
-        let rows: Vec<_> = pointers
-            .legacy
-            .iter()
-            .filter_map(|((namespace_id, business_id), current)| {
-                let cursor = CurrentExecutionCursor {
-                    namespace_id: namespace_id.clone(),
-                    archetype_id,
-                    business_id: business_id.clone(),
-                };
-                let root_matches = executions
-                    .get(&ExecutionKey::new(
-                        namespace_id,
-                        business_id,
-                        &current.run_id,
-                    ))
-                    .and_then(|tree| tree.get(b"".as_slice()))
-                    .is_some_and(|root| root.metadata.component_type_id == archetype_id);
-                (!pointers.current.contains_key(&cursor) && root_matches)
-                    .then(|| (cursor, current.clone()))
-            })
-            .take(batch.min(500))
-            .collect();
-        let count = rows.len();
-        pointers.current.extend(rows);
-        Ok(count)
+        let place = CurrentExecutionCursor::of_replaced(key, archetype_id);
+        pointers.current.remove(&place);
+        Ok(())
     }
 
     async fn distinct_archetypes(&self) -> Result<Vec<(u32, u64)>> {
@@ -538,24 +571,6 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
             *counts.entry(key.archetype_id).or_insert(0) += 1;
         }
         Ok(counts.into_iter().collect())
-    }
-
-    async fn backfill_marker_set(&self, name: &str) -> Result<bool> {
-        Ok(self
-            .pointers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("chasm pointer store mutex poisoned"))?
-            .markers
-            .contains(name))
-    }
-
-    async fn set_backfill_marker(&self, name: &str) -> Result<()> {
-        self.pointers
-            .lock()
-            .map_err(|_| anyhow::anyhow!("chasm pointer store mutex poisoned"))?
-            .markers
-            .insert(name.to_owned());
-        Ok(())
     }
 
     async fn load_execution(&self, key: &ExecutionKey) -> Result<Vec<(Vec<u8>, ChasmNode)>> {
@@ -589,7 +604,11 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
             .unwrap_or_default())
     }
 
-    async fn delete_execution(&self, key: &ExecutionKey) -> Result<()> {
+    async fn delete_execution(
+        &self,
+        key: &ExecutionKey,
+        root: Option<VersionedTransition>,
+    ) -> Result<NodePersistOutcome> {
         let mut executions = self
             .executions
             .lock()
@@ -598,15 +617,23 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
             .pointers
             .lock()
             .map_err(|_| anyhow::anyhow!("chasm pointer store mutex poisoned"))?;
+        let stored = executions
+            .get(key)
+            .and_then(|tree| tree.get(b"".as_slice()))
+            .map(|node| node.metadata.versioned_transition);
+        if root.is_some() && stored != root {
+            return Ok(root_moved(root, stored));
+        }
         executions.remove(key);
         // A delete has no archetype argument: the full run key identifies its
-        // pointer. Superseded runs and other archetypes' runs remain untouched.
+        // pointer, or its row if a newer run has that. The rows of other runs and
+        // archetypes remain untouched.
         pointers.current.retain(|cursor, current| {
-            cursor.namespace_id != key.namespace_id
-                || cursor.business_id != key.business_id
-                || current.run_id != key.run_id
+            let pointer = CurrentExecutionCursor::of_current(key, cursor.archetype_id);
+            let replaced = CurrentExecutionCursor::of_replaced(key, cursor.archetype_id);
+            (*cursor != pointer && *cursor != replaced) || current.run_id != key.run_id
         });
-        Ok(())
+        Ok(NodePersistOutcome::Applied)
     }
 
     async fn scan_executions(&self) -> Result<Vec<(ExecutionKey, ChasmNode)>> {
@@ -634,11 +661,33 @@ impl ChasmNodeRepository for InMemoryChasmNodeStore {
         });
         Ok(out)
     }
-}
 
-#[cfg(all(test, feature = "test-support"))]
-#[path = "test_hooks/repository/tests/backfill.rs"]
-mod hook_tests;
+    async fn namespace_executions(
+        &self,
+        namespace_id: &str,
+        after: Option<&ExecutionKey>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionKey>> {
+        let executions = self
+            .executions
+            .lock()
+            .map_err(|_| anyhow::anyhow!("chasm node store mutex poisoned"))?;
+        let place = |key: &ExecutionKey| (key.business_id.clone(), key.run_id.clone());
+        let after = after.map(place);
+        let mut listed: Vec<ExecutionKey> = executions
+            .iter()
+            .filter(|(key, tree)| {
+                key.namespace_id == namespace_id
+                    && tree.contains_key(b"".as_slice())
+                    && after.as_ref().is_none_or(|after| place(key) > *after)
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        listed.sort_by_key(place);
+        listed.truncate(limit);
+        Ok(listed)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -818,7 +867,7 @@ mod tests {
         let store = InMemoryChasmNodeStore::new();
         let (key, batch) = first_commit_batch();
         store.persist_dirty(&key, batch).await.unwrap();
-        store.delete_execution(&key).await.unwrap();
+        store.delete_execution(&key, None).await.unwrap();
         assert!(store.load_execution(&key).await.unwrap().is_empty());
     }
 }
@@ -827,6 +876,7 @@ mod tests {
 pub(crate) mod pointer_tests {
     use super::*;
     use proptest::prelude::*;
+    use std::collections::BTreeSet;
     use tokeira_chasm::{BusinessIdConflictPolicy, BusinessIdReusePolicy, NodeMetadata};
     use uuid::Uuid;
 
@@ -835,7 +885,6 @@ pub(crate) mod pointer_tests {
         pub(crate) archetypes: [u32; 2],
         pub(crate) legacy: Vec<Option<LifecycleState>>,
         starts: Vec<Start>,
-        marker_at: usize,
         batch: usize,
     }
 
@@ -864,7 +913,7 @@ pub(crate) mod pointer_tests {
     #[cfg(feature = "dsql")]
     pub(crate) fn dsql_scenarios() -> impl Strategy<Value = Scenario> {
         // Keep 100 real-database cases within the integration test time budget;
-        // the same model covers all policies and marker positions with short traces.
+        // the same model covers all policies with short traces.
         scenario_strategy(3, 6)
     }
 
@@ -884,12 +933,11 @@ pub(crate) mod pointer_tests {
                 ),
                 1..steps,
             ),
-            any::<usize>(),
-            1_usize..4,
+            1usize..4,
         )
-            .prop_map(|(first, mask, legacy, starts, marker_at, batch)| Scenario {
+            .prop_map(|(first, mask, legacy, starts, batch)| Scenario {
+                batch,
                 archetypes: [first, first ^ mask],
-                marker_at: marker_at % (starts.len() + 1),
                 legacy,
                 starts: starts
                     .into_iter()
@@ -904,7 +952,6 @@ pub(crate) mod pointer_tests {
                         },
                     )
                     .collect(),
-                batch,
             })
     }
 
@@ -932,6 +979,7 @@ pub(crate) mod pointer_tests {
         }
     }
 
+    #[cfg(feature = "dsql")]
     pub(crate) fn legacy_rows(
         scenario: &Scenario,
         namespace: &str,
@@ -1033,32 +1081,8 @@ pub(crate) mod pointer_tests {
         scenario: &Scenario,
         namespace: &str,
     ) -> Result<()> {
-        let mut model: BTreeMap<(u32, String), (CurrentRun, LifecycleState)> =
-            legacy_rows(scenario, namespace)
-                .into_iter()
-                .map(|(key, pointer)| {
-                    (
-                        (scenario.archetypes[0], key.business_id),
-                        (pointer.clone(), pointer.status),
-                    )
-                })
-                .collect();
+        let mut model: BTreeMap<(u32, String), (CurrentRun, LifecycleState)> = BTreeMap::new();
         for step in 0..=scenario.starts.len() {
-            if step == scenario.marker_at {
-                run_current_execution_backfill(repo, scenario.archetypes[0], scenario.batch)
-                    .await?;
-                anyhow::ensure!(
-                    repo.backfill_marker_set(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-                        .await?,
-                    "missing marker"
-                );
-                anyhow::ensure!(
-                    run_current_execution_backfill(repo, scenario.archetypes[0], scenario.batch)
-                        .await?
-                        == 0,
-                    "driver not idempotent"
-                );
-            }
             for archetype in scenario.archetypes {
                 for business in 0..scenario.legacy.len() {
                     let business = format!("business-{business}");
@@ -1089,7 +1113,7 @@ pub(crate) mod pointer_tests {
                 &business,
                 Uuid::from_u128(step as u128 + 100).to_string(),
             );
-            // service/history/chasm_engine.go @ v1.31.0: request-id idempotence
+            // service/history/chasm_engine.go @ v1.32.0: request-id idempotence
             // precedes the live-conflict / terminal-reuse matrix.
             let expected = match model.get(&(archetype, business.clone())) {
                 None => Outcome::Created,
@@ -1151,11 +1175,7 @@ pub(crate) mod pointer_tests {
                 .scan_current_executions(LifecycleState::Running, after, scenario.batch)
                 .await?;
             let Some(last) = page.last() else { break };
-            after = Some(CurrentExecutionCursor {
-                namespace_id: last.key.namespace_id.clone(),
-                archetype_id: last.archetype_id,
-                business_id: last.key.business_id.clone(),
-            });
+            after = Some(last.cursor());
             paged.extend(page);
             anyhow::ensure!(
                 paged.len() <= model.len(),
@@ -1177,26 +1197,8 @@ pub(crate) mod pointer_tests {
         Ok(())
     }
 
-    async fn seed(
-        store: &InMemoryChasmNodeStore,
-        key: &ExecutionKey,
-        archetype: u32,
-        pointer: CurrentRun,
-    ) {
-        store
-            .persist_dirty(key, vec![root(archetype, pointer.status, 1)])
-            .await
-            .unwrap();
-        store
-            .pointers
-            .lock()
-            .unwrap()
-            .legacy
-            .insert((key.namespace_id.clone(), key.business_id.clone()), pointer);
-    }
-
     // Feature: chasm-extension-archetypes, Property 8: archetype-scoped business ids
-    // Interleaving archetypes and backfill preserves independent single-archetype outcomes.
+    // Interleaving archetypes preserves independent single-archetype outcomes.
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
         #[test]
@@ -1205,9 +1207,6 @@ pub(crate) mod pointer_tests {
             runtime.block_on(async {
                 let store = InMemoryChasmNodeStore::new();
                 let namespace = Uuid::new_v4().to_string();
-                for (key, pointer) in legacy_rows(&scenario, &namespace) {
-                    seed(&store, &key, scenario.archetypes[0], pointer).await;
-                }
                 exercise(&store, &scenario, &namespace).await.unwrap();
             });
         }
@@ -1292,9 +1291,460 @@ pub(crate) mod pointer_tests {
             Some(pointer(&successor))
         );
         for key in [first, second, successor] {
-            repo.delete_execution(&key).await?;
+            repo.delete_execution(&key, None).await?;
         }
         Ok(())
+    }
+
+    /// Run by the in-memory test below and by the DSQL repository's.
+    pub(crate) async fn a_deletion_is_fenced_on_the_root(
+        repo: &dyn ChasmNodeRepository,
+        namespace: &str,
+    ) -> Result<()> {
+        let key = ExecutionKey::new(namespace, "deleted", uuid::Uuid::new_v4().to_string());
+        let pointer = current(key.run_id.clone(), "start", LifecycleState::Running);
+        let nodes = vec![root(7, LifecycleState::Running, 1)];
+        repo.persist_new_execution(&key, 7, nodes, pointer.clone(), None)
+            .await?;
+        let stored = repo.load_execution(&key).await?;
+        let at = stored[0].1.metadata.versioned_transition;
+        let later =
+            VersionedTransition::new(at.namespace_failover_version, at.transition_count + 1);
+
+        let refused = repo.delete_execution(&key, Some(later)).await?;
+        assert!(matches!(refused, NodePersistOutcome::Conflict { .. }));
+        assert_eq!(repo.load_execution(&key).await?, stored);
+        let current_run = repo.current_run(namespace, 7, "deleted").await?;
+        assert_eq!(current_run, Some(pointer));
+
+        let deleted = repo.delete_execution(&key, Some(at)).await?;
+        assert_eq!(deleted, NodePersistOutcome::Applied);
+        assert!(repo.load_execution(&key).await?.is_empty());
+        assert_eq!(repo.current_run(namespace, 7, "deleted").await?, None);
+        // Something else has deleted it in between.
+        let gone = repo.delete_execution(&key, Some(at)).await?;
+        assert!(matches!(gone, NodePersistOutcome::Conflict { .. }));
+        assert_eq!(
+            repo.delete_execution(&key, None).await?,
+            NodePersistOutcome::Applied
+        );
+        Ok(())
+    }
+
+    /// Run by the in-memory test below and by the DSQL repository's.
+    pub(crate) async fn a_namespace_lists_its_executions_page_by_page(
+        repo: &dyn ChasmNodeRepository,
+        namespace: &str,
+    ) -> Result<()> {
+        let neighbour = Uuid::new_v4().to_string();
+        // Two archetypes with one id, and an id with a closed run and the run after it.
+        let starts = [
+            (namespace, 7, "listed-a", LifecycleState::Running),
+            (namespace, 8, "listed-a", LifecycleState::Running),
+            (namespace, 7, "listed-b", LifecycleState::Completed),
+            (namespace, 7, "listed-b", LifecycleState::Running),
+            (neighbour.as_str(), 7, "listed-a", LifecycleState::Running),
+        ];
+        let mut keys = Vec::new();
+        for (namespace, archetype, id, status) in starts {
+            let key = ExecutionKey::new(namespace, id, Uuid::new_v4().to_string());
+            let replaces = repo.current_run(namespace, archetype, id).await?;
+            let pointer = current(key.run_id.clone(), "start", status);
+            let nodes = vec![root(archetype, status, 1)];
+            let started = repo
+                .persist_new_execution(&key, archetype, nodes, pointer, replaces)
+                .await?;
+            assert_eq!(started, NodePersistOutcome::Applied);
+            keys.push(key);
+        }
+        let others = keys.split_off(4);
+        keys.sort_by_key(|key| (key.business_id.clone(), key.run_id.clone()));
+
+        assert_eq!(repo.namespace_executions(namespace, None, 100).await?, keys);
+        assert!(
+            repo.namespace_executions(namespace, None, 0)
+                .await?
+                .is_empty()
+        );
+        for limit in [1, 3] {
+            let mut listed: Vec<ExecutionKey> = Vec::new();
+            loop {
+                let page = repo
+                    .namespace_executions(namespace, listed.last(), limit)
+                    .await?;
+                assert!(page.len() <= limit);
+                if page.is_empty() {
+                    break;
+                }
+                listed.extend(page);
+            }
+            assert_eq!(listed, keys);
+        }
+        for key in keys {
+            repo.delete_execution(&key, None).await?;
+        }
+        let left = repo.namespace_executions(namespace, None, 100).await?;
+        assert!(left.is_empty());
+        let left = repo.namespace_executions(&neighbour, None, 100).await?;
+        assert_eq!(left, others);
+        repo.delete_execution(&others[0], None).await?;
+        Ok(())
+    }
+
+    /// The runs of one namespace in the scan, read with a page of one: the business id,
+    /// the run id, and whether a newer run has replaced it.
+    async fn listed(
+        repo: &dyn ChasmNodeRepository,
+        namespace: &str,
+    ) -> Result<Vec<(String, String, bool)>> {
+        let replaced_runs = REPLACED_RUNS_NAMESPACE.to_string();
+        let mut listed = Vec::new();
+        for range in [namespace, &replaced_runs] {
+            let mut after = CurrentExecutionCursor {
+                namespace_id: range.to_owned(),
+                archetype_id: 0,
+                business_id: String::new(),
+            };
+            loop {
+                let page = repo
+                    .scan_current_executions(LifecycleState::Running, Some(after), 1)
+                    .await?;
+                let Some(row) = page.into_iter().next() else {
+                    break;
+                };
+                after = row.cursor();
+                if after.namespace_id != range {
+                    break;
+                }
+                // The database may hold the rows of other tests.
+                if row.key.namespace_id == namespace {
+                    listed.push((row.key.business_id, row.key.run_id, row.replaced));
+                }
+            }
+        }
+        Ok(listed)
+    }
+
+    /// Run by the in-memory test below and by the DSQL repository's.
+    pub(crate) async fn a_replaced_run_stays_in_the_scan(
+        repo: &dyn ChasmNodeRepository,
+        namespace: &str,
+    ) -> Result<()> {
+        let start = async |id: &str, status, replaces: Option<CurrentRun>| -> Result<_> {
+            let key = ExecutionKey::new(namespace, id, Uuid::new_v4().to_string());
+            let pointer = current(key.run_id.clone(), "request", LifecycleState::Running);
+            let nodes = vec![root(7, status, 1)];
+            let outcome = repo
+                .persist_new_execution(&key, 7, nodes, pointer.clone(), replaces)
+                .await?;
+            Ok((key, pointer, outcome == NodePersistOutcome::Applied))
+        };
+        let running = LifecycleState::Running;
+        let row =
+            |key: &ExecutionKey, replaced| (key.business_id.clone(), key.run_id.clone(), replaced);
+
+        let (first, first_pointer, _) = start("again", running, None).await?;
+        let (second, second_pointer, _) = start("again", running, Some(first_pointer)).await?;
+        let (third, third_pointer, _) = start("again", running, Some(second_pointer)).await?;
+        let mut replaced = vec![row(&first, true), row(&second, true)];
+        replaced.sort_by(|left, right| left.1.cmp(&right.1));
+        let mut expected = vec![row(&third, false)];
+        expected.extend(replaced);
+        assert_eq!(listed(repo, namespace).await?, expected);
+
+        // A caller's own id can be the text of such a row, and is an id like any.
+        let place = replaced_place(namespace, &first.run_id);
+        assert_eq!(repo.current_run(namespace, 7, &place).await?, None);
+        let (same_text, pointer, applied) = start(&place, running, None).await?;
+        assert!(applied);
+        let now = repo.current_run(namespace, 7, &place).await?;
+        assert_eq!(now, Some(pointer));
+        assert_eq!(listed(repo, namespace).await?.len(), expected.len() + 1);
+        repo.delete_execution(&same_text, None).await?;
+        let now = repo.current_run(namespace, 7, "again").await?;
+        assert_eq!(now, Some(third_pointer));
+        assert_eq!(listed(repo, namespace).await?, expected);
+
+        // Each goes with its own run, and by itself only once it is over.
+        repo.forget_replaced_execution(&third, 7).await?;
+        repo.forget_replaced_execution(&first, 8).await?;
+        assert_eq!(listed(repo, namespace).await?, expected);
+        repo.delete_execution(&third, None).await?;
+        expected.remove(0);
+        assert_eq!(listed(repo, namespace).await?, expected);
+        repo.forget_replaced_execution(&first, 7).await?;
+        assert_eq!(listed(repo, namespace).await?, vec![row(&second, true)]);
+        assert_eq!(repo.load_execution(&first).await?.len(), 1);
+        repo.delete_execution(&second, None).await?;
+        assert_eq!(listed(repo, namespace).await?, vec![]);
+
+        // A run without work leaves nothing behind.
+        let (closed, pointer, _) = start("again", LifecycleState::Failed, None).await?;
+        let (last, _, _) = start("again", running, Some(pointer)).await?;
+        assert_eq!(listed(repo, namespace).await?, vec![row(&last, false)]);
+        for key in [last, closed, first] {
+            repo.delete_execution(&key, None).await?;
+        }
+        assert_eq!(listed(repo, namespace).await?, vec![]);
+        Ok(())
+    }
+
+    /// What 0.9.1 does with the rows, copied from
+    /// `crates/tokeira-storage/src/{chasm,dsql/chasm_node}.rs`,
+    /// `crates/tokeira-runtime/src/chasm/rebuild.rs` and
+    /// `crates/tokeira-engine/src/chasm_extensions.rs` at the tag `v0.9.1`, and never
+    /// edited to make a test pass.
+    mod at_0_9_1 {
+        use super::*;
+
+        type Rows = BTreeMap<CurrentExecutionCursor, CurrentRun>;
+        type Nodes = HashMap<ExecutionKey, BTreeMap<Vec<u8>, ChasmNode>>;
+
+        /// `scan_current_executions`, with the key that its caller goes on from.
+        fn scan(
+            rows: &Rows,
+            after: Option<&CurrentExecutionCursor>,
+            limit: usize,
+        ) -> Vec<(ExecutionKey, CurrentExecutionCursor)> {
+            rows.iter()
+                .filter(|(key, current)| {
+                    after.is_none_or(|after| *key > after)
+                        && current.status == LifecycleState::Running
+                })
+                .take(limit)
+                .map(|(key, current)| {
+                    let execution =
+                        ExecutionKey::new(&key.namespace_id, &key.business_id, &current.run_id);
+                    let cursor = CurrentExecutionCursor {
+                        namespace_id: execution.namespace_id.clone(),
+                        archetype_id: key.archetype_id,
+                        business_id: execution.business_id.clone(),
+                    };
+                    (execution, cursor)
+                })
+                .collect()
+        }
+
+        /// `rebuild_once`: the executions that it serves, and those that it passes over
+        /// because it finds no root.
+        pub(super) fn rebuild(rows: &Rows, nodes: &Nodes) -> (Vec<ExecutionKey>, usize) {
+            let (mut served, mut passed) = (Vec::new(), 0);
+            let mut cursor = None;
+            loop {
+                let page = scan(rows, cursor.as_ref(), 1);
+                let Some((_, last)) = page.last() else { break };
+                cursor = Some(last.clone());
+                for (key, _) in page {
+                    let root = nodes.get(&key).and_then(|tree| tree.get(b"".as_slice()));
+                    match root.map(|root| root.metadata.lifecycle_state) {
+                        Some(state) if state.is_some_and(LifecycleState::is_closed) => {}
+                        Some(_) => served.push(key),
+                        None => passed += 1,
+                    }
+                }
+            }
+            (served, passed)
+        }
+
+        /// `check_registered_archetypes` over `distinct_archetypes`: whether it starts.
+        pub(super) fn starts(rows: &Rows, registered: &[u32]) -> bool {
+            rows.keys()
+                .all(|key| registered.contains(&key.archetype_id))
+        }
+
+        /// `delete_execution`.
+        pub(super) fn delete(rows: &mut Rows, nodes: &mut Nodes, key: &ExecutionKey) {
+            nodes.remove(key);
+            rows.retain(|cursor, current| {
+                cursor.namespace_id != key.namespace_id
+                    || cursor.business_id != key.business_id
+                    || current.run_id != key.run_id
+            });
+        }
+    }
+
+    /// Release 0.9.1 serves the same store during a rolling upgrade, and after a way back.
+    #[tokio::test]
+    async fn release_0_9_1_passes_over_the_row_of_a_replaced_run() {
+        let store = InMemoryChasmNodeStore::new();
+        let namespace = Uuid::new_v4().to_string();
+        let mut keys = Vec::new();
+        for _ in 0..2 {
+            let key = ExecutionKey::new(&namespace, "again", Uuid::new_v4().to_string());
+            let pointer = current(key.run_id.clone(), "request", LifecycleState::Running);
+            let nodes = vec![root(7, LifecycleState::Running, 1)];
+            let replaces = store.current_run(&namespace, 7, "again").await.unwrap();
+            store
+                .persist_new_execution(&key, 7, nodes, pointer, replaces)
+                .await
+                .unwrap();
+            keys.push(key);
+        }
+        let [old, new] = &keys[..] else {
+            unreachable!()
+        };
+        {
+            let mut executions = store.executions.lock().unwrap();
+            let mut pointers = store.pointers.lock().unwrap();
+            let before = pointers.current.clone();
+            let rebuilt = at_0_9_1::rebuild(&pointers.current, &executions);
+            assert_eq!(rebuilt, (vec![new.clone()], 1));
+            assert!(at_0_9_1::starts(&pointers.current, &[7]));
+            assert_eq!(pointers.current, before);
+            at_0_9_1::delete(&mut pointers.current, &mut executions, new);
+        }
+        // Its deletion of the newer run loses nothing of the older one.
+        let row = |key: &ExecutionKey| (key.business_id.clone(), key.run_id.clone(), true);
+        assert_eq!(listed(&store, &namespace).await.unwrap(), vec![row(old)]);
+        assert_eq!(store.load_execution(old).await.unwrap().len(), 1);
+        {
+            let mut executions = store.executions.lock().unwrap();
+            let mut pointers = store.pointers.lock().unwrap();
+            at_0_9_1::delete(&mut pointers.current, &mut executions, old);
+        }
+        // Its deletion of the older one leaves the row, which the next scan of this
+        // release takes away, because there is no root.
+        assert_eq!(listed(&store, &namespace).await.unwrap(), vec![row(old)]);
+        store.forget_replaced_execution(old, 7).await.unwrap();
+        assert_eq!(listed(&store, &namespace).await.unwrap(), vec![]);
+    }
+
+    #[derive(Debug, Clone)]
+    enum Step {
+        /// Start a run with this id, whatever the current one does.
+        Start(usize),
+        /// Close one of the runs so far, or delete it.
+        Close(prop::sample::Index),
+        Delete(prop::sample::Index),
+        /// Scan as the engine does, and forget what is over.
+        Scan,
+    }
+
+    fn steps() -> impl Strategy<Value = Vec<Step>> {
+        let step = prop_oneof![
+            4 => (0_usize..3).prop_map(Step::Start),
+            3 => any::<prop::sample::Index>().prop_map(Step::Close),
+            2 => any::<prop::sample::Index>().prop_map(Step::Delete),
+            2 => Just(Step::Scan),
+        ];
+        prop::collection::vec(step, 1..40)
+    }
+
+    // Feature: v132-standalone-activities, Property 19: The scan finds every run with
+    // work left
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(128))]
+        #[test]
+        fn the_scan_finds_every_run_with_work_left(steps in steps(), page in 1_usize..4) {
+            let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            runtime.block_on(async {
+                let store = InMemoryChasmNodeStore::new();
+                let namespace = Uuid::new_v4().to_string();
+                // Every run that isn't deleted, and whether it has work left.
+                let mut runs: Vec<(ExecutionKey, bool)> = Vec::new();
+                let works = |runs: &[(ExecutionKey, bool)], run: &String| {
+                    runs.iter().any(|(key, open)| *open && key.run_id == *run)
+                };
+                // What the scan has to list: the latest run of each ID, closed or not,
+                // and the earlier runs that lost their ID with work left.
+                let mut latest: BTreeMap<String, String> = BTreeMap::new();
+                let mut earlier: BTreeSet<String> = BTreeSet::new();
+                for step in steps {
+                    let scanned = matches!(step, Step::Scan);
+                    match step {
+                        Step::Start(business) => {
+                            let business = format!("business-{business}");
+                            let run = Uuid::new_v4().to_string();
+                            let key = ExecutionKey::new(&namespace, &business, &run);
+                            let replaces =
+                                store.current_run(&namespace, 7, &business).await.unwrap();
+                            let pointer = current(run.clone(), "", LifecycleState::Running);
+                            let nodes = vec![root(7, LifecycleState::Running, 1)];
+                            store
+                                .persist_new_execution(&key, 7, nodes, pointer, replaces)
+                                .await
+                                .unwrap();
+                            let before = latest.insert(business, run);
+                            earlier.extend(before.filter(|before| works(&runs, before)));
+                            runs.push((key, true));
+                        }
+                        Step::Close(index) if !runs.is_empty() => {
+                            let (key, open) = index.get_mut(&mut runs);
+                            if std::mem::take(open) {
+                                let mut close = root(7, LifecycleState::Completed, 2);
+                                close.expected =
+                                    ExpectedVersion::Vt(VersionedTransition::new(1, 1));
+                                store.persist_dirty(key, vec![close]).await.unwrap();
+                            }
+                        }
+                        Step::Delete(index) if !runs.is_empty() => {
+                            let (key, _) = runs.remove(index.index(runs.len()));
+                            store.delete_execution(&key, None).await.unwrap();
+                            latest.retain(|_, run| *run != key.run_id);
+                            earlier.remove(&key.run_id);
+                        }
+                        Step::Close(_) | Step::Delete(_) | Step::Scan => {}
+                    }
+                    let mut found = Vec::new();
+                    let mut after = None;
+                    loop {
+                        let rows = store
+                            .scan_current_executions(LifecycleState::Running, after, page)
+                            .await
+                            .unwrap();
+                        let Some(last) = rows.last() else { break };
+                        after = Some(last.cursor());
+                        found.extend(rows);
+                    }
+                    let rows = found.len();
+                    let (replaced, pointers): (Vec<_>, Vec<_>) =
+                        found.into_iter().partition(|row| row.replaced);
+                    let pointers = pointers.into_iter().map(|row| row.key);
+                    let pointers: BTreeMap<_, _> =
+                        pointers.map(|key| (key.business_id, key.run_id)).collect();
+                    assert_eq!(pointers, latest);
+                    let kept = replaced.iter().map(|row| row.key.run_id.clone());
+                    assert_eq!(kept.collect::<BTreeSet<_>>(), earlier);
+                    assert_eq!(rows, latest.len() + earlier.len(), "a run is listed twice");
+                    if !scanned {
+                        continue;
+                    }
+                    for row in replaced {
+                        if !works(&runs, &row.key.run_id) {
+                            store.forget_replaced_execution(&row.key, 7).await.unwrap();
+                        }
+                    }
+                    earlier.retain(|run| works(&runs, run));
+                    let left = listed(&store, &namespace).await.unwrap();
+                    let left = left.into_iter().filter(|(_, _, replaced)| *replaced);
+                    assert_eq!(left.map(|(_, run, _)| run).collect::<BTreeSet<_>>(), earlier);
+                }
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn in_memory_scan_keeps_a_replaced_run() {
+        let store = InMemoryChasmNodeStore::new();
+        a_replaced_run_stays_in_the_scan(&store, "ns")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_memory_deletion_is_fenced_on_the_root() {
+        let store = InMemoryChasmNodeStore::new();
+        a_deletion_is_fenced_on_the_root(&store, "ns")
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn in_memory_a_namespace_lists_its_executions_page_by_page() {
+        let store = InMemoryChasmNodeStore::new();
+        a_namespace_lists_its_executions_page_by_page(&store, "ns")
+            .await
+            .unwrap();
     }
 
     #[tokio::test]
@@ -1302,150 +1752,6 @@ pub(crate) mod pointer_tests {
         exercise_pointer_fence(&InMemoryChasmNodeStore::new(), "ns")
             .await
             .unwrap();
-    }
-
-    #[tokio::test]
-    async fn create_fence_uses_archetype_checked_legacy_fallback() {
-        let store = InMemoryChasmNodeStore::new();
-        let old = ExecutionKey::new("ns", "business", "old");
-        let legacy = current("old".into(), "old-request", LifecycleState::Running);
-        seed(&store, &old, 7, legacy.clone()).await;
-        let new = ExecutionKey::new("ns", "business", "new");
-        let pointer = current("new".into(), "new-request", LifecycleState::Running);
-        assert!(matches!(
-            store
-                .persist_new_execution(
-                    &new,
-                    7,
-                    vec![root(7, LifecycleState::Running, 1)],
-                    pointer.clone(),
-                    None
-                )
-                .await
-                .unwrap(),
-            NodePersistOutcome::Conflict { .. }
-        ));
-        assert!(store.load_execution(&new).await.unwrap().is_empty());
-        let other = ExecutionKey::new("ns", "business", "other");
-        assert_eq!(
-            store
-                .persist_new_execution(
-                    &other,
-                    8,
-                    vec![root(8, LifecycleState::Running, 1)],
-                    current("other".into(), "request", LifecycleState::Running),
-                    None
-                )
-                .await
-                .unwrap(),
-            NodePersistOutcome::Applied
-        );
-        assert_eq!(
-            store
-                .persist_new_execution(
-                    &new,
-                    7,
-                    vec![root(7, LifecycleState::Running, 1)],
-                    pointer.clone(),
-                    Some(legacy)
-                )
-                .await
-                .unwrap(),
-            NodePersistOutcome::Applied
-        );
-        assert_eq!(
-            store.current_run("ns", 7, "business").await.unwrap(),
-            Some(pointer)
-        );
-        assert_eq!(store.pointers.lock().unwrap().legacy.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn backfill_resumes_and_preserves_newer_pointers() {
-        let store = InMemoryChasmNodeStore::new();
-        for id in 0..7 {
-            let key = ExecutionKey::new("ns", id.to_string(), "old");
-            seed(
-                &store,
-                &key,
-                7,
-                current("old".into(), "old-request", LifecycleState::Running),
-            )
-            .await;
-        }
-        assert_eq!(store.backfill_current_executions(7, 2).await.unwrap(), 2);
-        assert!(
-            !store
-                .backfill_marker_set(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-                .await
-                .unwrap()
-        );
-        let key = ExecutionKey::new("ns", "3", "new");
-        let new = current("new".into(), "new-request", LifecycleState::Failed);
-        store
-            .persist_new_execution(
-                &key,
-                7,
-                vec![root(7, LifecycleState::Failed, 1)],
-                new.clone(),
-                store.current_run("ns", 7, "3").await.unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            run_current_execution_backfill(&store, 7, 2).await.unwrap(),
-            4
-        );
-        assert_eq!(store.current_run("ns", 7, "3").await.unwrap(), Some(new));
-        assert_eq!(store.distinct_archetypes().await.unwrap(), vec![(7, 7)]);
-        assert_eq!(
-            run_current_execution_backfill(&store, 7, 2).await.unwrap(),
-            0
-        );
-        assert_eq!(store.pointers.lock().unwrap().legacy.len(), 7);
-    }
-
-    #[tokio::test]
-    async fn fallback_requires_matching_root_and_unset_marker() {
-        let store = InMemoryChasmNodeStore::new();
-        let key = ExecutionKey::new("ns", "business", "old");
-        let pointer = current("old".into(), "request", LifecycleState::Completed);
-        seed(&store, &key, 7, pointer.clone()).await;
-        assert_eq!(
-            store.current_run("ns", 7, "business").await.unwrap(),
-            Some(pointer)
-        );
-        assert_eq!(store.current_run("ns", 8, "business").await.unwrap(), None);
-        store
-            .set_backfill_marker(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-            .await
-            .unwrap();
-        store
-            .set_backfill_marker(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-            .await
-            .unwrap();
-        assert_eq!(store.current_run("ns", 7, "business").await.unwrap(), None);
-        assert!(!store.backfill_marker_set("different-marker").await.unwrap());
-    }
-
-    #[tokio::test]
-    async fn deleted_legacy_root_cannot_be_resurrected() {
-        let store = InMemoryChasmNodeStore::new();
-        let key = ExecutionKey::new("ns", "business", "old");
-        seed(
-            &store,
-            &key,
-            7,
-            current("old".into(), "request", LifecycleState::Running),
-        )
-        .await;
-        store.delete_execution(&key).await.unwrap();
-        assert_eq!(store.current_run("ns", 7, "business").await.unwrap(), None);
-        assert_eq!(
-            run_current_execution_backfill(&store, 7, 1).await.unwrap(),
-            0
-        );
-        assert_eq!(store.pointers.lock().unwrap().legacy.len(), 1);
     }
 
     #[tokio::test]
@@ -1486,7 +1792,7 @@ pub(crate) mod pointer_tests {
                 .unwrap(),
             NodePersistOutcome::Conflict { .. }
         ));
-        store.delete_execution(&old).await.unwrap();
+        store.delete_execution(&old, None).await.unwrap();
         assert_eq!(
             store
                 .current_run("ns", 7, "business")
@@ -1497,7 +1803,7 @@ pub(crate) mod pointer_tests {
             "new"
         );
         store
-            .delete_execution(&ExecutionKey::new("ns", "business", "new"))
+            .delete_execution(&ExecutionKey::new("ns", "business", "new"), None)
             .await
             .unwrap();
         assert_eq!(store.current_run("ns", 7, "business").await.unwrap(), None);
@@ -1510,7 +1816,6 @@ pub(crate) mod pointer_tests {
                 .run_id,
             "other"
         );
-        assert!(store.pointers.lock().unwrap().legacy.is_empty());
         assert!(
             store
                 .scan_current_executions(LifecycleState::Running, None, 0)
@@ -1594,21 +1899,8 @@ pub(crate) mod pointer_tests {
         );
     }
 
-    #[tokio::test]
-    async fn zero_batch_cannot_mark_an_incomplete_backfill() {
-        let store = InMemoryChasmNodeStore::new();
-        assert!(store.backfill_current_executions(7, 0).await.is_err());
-        assert!(run_current_execution_backfill(&store, 7, 0).await.is_err());
-        assert!(
-            !store
-                .backfill_marker_set(CHASM_CURRENT_EXECUTION_BACKFILL_MARKER)
-                .await
-                .unwrap()
-        );
-    }
-
     #[test]
-    fn legacy_pointer_sql_is_read_only() {
+    fn production_sql_never_names_the_old_pointer() {
         fn check(path: &std::path::Path) {
             for entry in std::fs::read_dir(path).unwrap() {
                 let path = entry.unwrap().path();
@@ -1622,19 +1914,11 @@ pub(crate) mod pointer_tests {
                         .collect::<Vec<_>>()
                         .join(" ")
                         .to_ascii_lowercase();
-                    for verb in [
-                        "insert into",
-                        "update",
-                        "delete from",
-                        "truncate",
-                        "merge into",
-                    ] {
-                        assert!(
-                            !normalized.contains(&format!("{verb} chasm_current_run")),
-                            "legacy write in {}",
-                            path.display()
-                        );
-                    }
+                    assert!(
+                        !normalized.contains("chasm_current_run"),
+                        "legacy access in {}",
+                        path.display()
+                    );
                 }
             }
         }

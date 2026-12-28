@@ -42,20 +42,23 @@ ground-truthed to v1.31.0 (cite path + tag inline).
     non-sticky), no started/scheduled WFT event id.
     - _Requirements: 1.3, 3.3, 3.4_
   - [x] 3.3 Register the caller's `response_tx` in `PendingQueryStore` keyed by
-    `(query_task_token, LEGACY_QUERY_ID)`, mirroring `attach_buffered_queries`; rely on the existing
-    `respond_query_task_completed` to resolve it.
+    `(query_task_token, LEGACY_QUERY_ID)`; rely on the existing `respond_query_task_completed` to
+    resolve it.
     - _Requirements: 4.1, 4.2_
 
 - [x] 4. Sticky-first routing with normal-queue fallback
   - [x] 4.1 Route a query to the sticky tier first when the run has live sticky affinity; add a
     per-query sticky schedule-to-start deadline.
     - _Requirements: 2.1_
-  - [x] 4.2 On sticky-deadline expiry, clear `sticky_preferred` so any matching worker can take the
-    query (live fallback), mirroring `queryworkflow/api.go:377-410 @ v1.31.0` and the existing
-    expired-sticky → general workflow-task promotion. Preserve at-most-once.
+  - [x] 4.2 End the sticky call before normal delivery and reset an unresponsive cache.
+    - DONE. The run owner times the attempt and the broker has no fallback timer for queries.
     - _Requirements: 2.2, 2.4, 6.2_
   - [x] 4.3 No sticky affinity → deliver on the live tier directly.
     - _Requirements: 2.3_
+
+  - [x] 4.4 Keep an offer in place during a routing refresh
+    - _Requirements: 2.5, 2.6_
+    - DONE. An unchanged route retains its offer ID and a failed listing read recovers without losing the caller.
 
 - [x] 5. Checkpoint — query delivery green
   - Run `cargo test -p tokeira-runtime -p tokeira-edge`; the task 1.1 repro now passes; 1.2 still passes.
@@ -63,7 +66,7 @@ ground-truthed to v1.31.0 (cite path + tag inline).
 - [x] 6. Make broker tiers explicit (refactor)
   - [x] 6.1 Name the sticky / live / backlog tiers in `broker.rs`, folding query readiness into the
     same poll/match path; update the module doc (remove the "TODO: split into tiers" note) to describe
-    the realized model and promotion rules.
+    the realized model and the choice of the queue.
     - _Requirements: 5.1, 5.2_
   - [x] 6.2 Preserve workflow-task delivery semantics: identical sticky-vs-live take rules, no
     double-delivery.
@@ -72,7 +75,7 @@ ground-truthed to v1.31.0 (cite path + tag inline).
 - [x] 7. Property + regression tests
   - [x] 7.1 Property: at-most-once query answer (sticky→live fallback never double-delivers).
     - _Requirements: 6.2, 7.4_
-  - [x] 7.2 Property: tier promotion (sticky-expiry → live) for both workflow tasks and queries.
+  - [x] 7.2 Property: the choice between the sticky and the normal queue from the worker's availability.
     - _Requirements: 5.2, 7.4_
   - [x] 7.3 Regression: `accepted_update_is_not_redelivered_as_pending_transport` still passes; the
     consistent-query buffered path still passes.
@@ -86,6 +89,22 @@ ground-truthed to v1.31.0 (cite path + tag inline).
   - Boot `tokeirad`, run the OpenAI Agents SDK sandbox sample (local backend) + TUI; confirm a turn
     completes and `get_turn_state` polling no longer times out.
     **Passed live 2026-06-12** during the walking-skeleton durability proof.
+
+- [x] 10. Withdraw a query when its attempt ends
+  - _Requirements: 1.6, 1.7_
+  - DONE. The outage and claim tests cover a timeout without a poll, a closed channel, cancellation and the next live caller.
+
+- [x] 11. Follow a change of current while a query waits
+  - _Requirements: 2.5, 2.6_
+  - DONE. Cutover tests check the new worker origin, loss of the old sticky route, a claim followed by another change and a pinned run.
+
+- [x] 12. Check recent polls before withdrawing a query
+  - _Requirements: 1.6–1.8_
+  - DONE. Tests cover the poll start, the selected version, the twenty-second boundary and a worker that already took the task.
+
+- [x] 13. Protect a waiting poll during withdrawal
+  - _Requirements: 1.2, 1.8, 2.5_
+  - DONE. Broker tests check withdrawal before a normal or sticky poll resumes. Fleet tests cover short calls and a change of version.
 
 ## Notes
 

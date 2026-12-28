@@ -200,12 +200,11 @@ Correctness properties P1–P10 from the design are distributed across the tasks
     - Test framework: unit test (deterministic enumeration)
     - Test location: `crates/tokeira-compatibility/src/matrix.rs` `#[cfg(test)]` module
 
-  - [ ]* 3.4 Write property test: baseline flag agreement (P3)
-    - **Property P3: Baseline Flag Agreement**
+  - [x]* 3.4 Write test: flags match the targeted release (P3)
+    - **Property P3: Flags Match the Targeted Release**
     - **Validates: Requirements 25**
-    - With a dynamic-config reader that always returns `false`: every `capabilities.*` flag is `true` iff the matching feature is `Implemented`
-    - Test framework: unit test (deterministic with mock config)
-    - Test location: `crates/tokeira-compatibility/tests/baseline_flags.rs`
+    - DONE. `discovery_and_namespace_reads_via_grpc` compares the service's whole `Capabilities` answer, with every field written out
+    - Test location: `crates/tokeira-edge/tests/grpc_new_endpoints.rs`
 
 - [ ] 4. Kernel adoption — `cfg_feature!` gates
   - [ ] 4.1 Wrap existing feature-gated kernel modules
@@ -244,24 +243,18 @@ Correctness properties P1–P10 from the design are distributed across the tasks
 
 - [x] 6. Standard `GetSystemInfo` handler (upstream-only)
   - [x] 6.1 Implement the handler
-    - In `crates/tokeira-edge/src/workflow_service.rs`, preserve the existing hardcoded `SystemCapabilities` baseline returned by `get_system_info`
-    - Walk `FEATURE_MATRIX`; for each entry capability field, apply the compatibility overlay without changing currently true baseline flags
-    - `Partial`, `Implemented`, and `Experimental` entries do not alter the baseline; `Stubbed`/`Unsupported` entries only preserve already-false flags
-    - Add `TODO(temporal-compatibility)` documenting that the hardcoded baseline can be removed once the matrix has full conformance evidence for every capability
+    - In `crates/tokeira-edge/src/workflow_service.rs`, `get_system_info` returns `SystemCapabilities` with the targeted release's value for every field, written out as literals
     - Set `server_version = TEMPORAL_SERVER_COMPAT`
     - Return ONLY upstream `GetSystemInfoResponse` fields — NO Tokeira-specific fields
     - _Requirements: 23.1–23.8, 24.1–24.4, 25.1–25.9_
 
-  - [x] 6.2 Implement `set_capability_field` helper
-    - A `match` over known capability field names; the current overlay preserves the hardcoded baseline while accepting matrix-owned field names
-    - _Requirements: 25.1–25.5_
+  - [x] 6.2 Keep the feature matrix out of the flags
+    - `FEATURE_MATRIX` names the feature that owns each capability field; no matrix state reaches the handler
+    - _Requirements: 25.3, 25.4_
 
-  - [x]* 6.3 Write unit test for handler output
-    - Construct baseline capabilities matching the current `GetSystemInfo` response
-    - Assert the matrix overlay preserves existing true baseline flags
-    - Assert experimental and unmapped matrix entries do not alter existing false baseline flags
-    - Assert a mapped `Stubbed` capability preserves an already-true baseline flag per the audit-informed MVP contract
-    - Test location: `crates/tokeira-edge/src/workflow_service.rs` `#[cfg(test)]` module
+  - [x]* 6.3 Write test for handler output
+    - Call `GetSystemInfo` through gRPC and compare the whole answer with the targeted release's (P3, task 3.4)
+    - Test location: `crates/tokeira-edge/tests/grpc_new_endpoints.rs`
     - _Requirements: 23.7, 24.1, 25.1–25.9_
 
   - [x]* 6.4 Write property test: standard handshake wire-shape (P7)

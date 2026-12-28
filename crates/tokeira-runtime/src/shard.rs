@@ -8,7 +8,7 @@
 //! node owns, their epochs, and their lifecycle state.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
 };
 
@@ -77,7 +77,10 @@ impl OwnedShard {
 #[derive(Debug)]
 pub struct ShardOwner {
     pub(crate) timer_wake: crate::scanner::TimerWake,
-    shards: HashMap<ShardId, OwnedShard>,
+    /// Ordered, because every sweep of the node goes through its shards in this
+    /// order and a simulation replays a run from its seed. A node usually has at
+    /// most a few hundred, so a lookup costs no more than a hash.
+    shards: BTreeMap<ShardId, OwnedShard>,
     shard_count: u32,
     next_generation: u64,
     cache_generation: u64,
@@ -116,6 +119,12 @@ impl ShardOwner {
     /// unfenced.
     pub(crate) fn fence_writes(&mut self, owner_identity: String) {
         self.lease_owner = Some(owner_identity);
+    }
+
+    /// Whether other nodes can hold the homes this one doesn't: placement is
+    /// controller-managed. A node that assigns itself every home serves them all.
+    pub(crate) fn shares_homes(&self) -> bool {
+        self.lease_owner.is_some()
     }
 
     /// The fence of a write at `home` under the acquisition at `epoch`: the
@@ -167,7 +176,7 @@ impl ShardOwner {
         assert!(shard_count > 0, "shard_count must be > 0");
         Self {
             timer_wake: crate::scanner::TimerWake::default(),
-            shards: HashMap::new(),
+            shards: BTreeMap::new(),
             shard_count,
             next_generation: 0,
             cache_generation: 0,
@@ -562,36 +571,39 @@ mod tests {
         }
     }
 
-    // ── Property 4: Stale epoch completions rejected ────
+    // ── Property 4: A new acquisition replaces the epoch
+    //    that writes are fenced at ─────────────────────
     // Feature: runtime-sweeper-recovery
     // **Validates: Requirements 3.3**
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
         #[test]
-        fn stale_epoch_completions_rejected(
+        fn a_new_acquisition_replaces_the_fenced_epoch(
             shard_id in arb_shard_id(),
             epoch_a in arb_shard_epoch(),
             epoch_b in arb_shard_epoch(),
         ) {
             let mut owner = ShardOwner::new(1024);
+            owner.fence_writes("node".to_owned());
             let _cancel =
                 owner.record_acquired(shard_id, epoch_a);
             owner.mark_active(shard_id);
 
-            // Simulate failover: remove old, acquire new
+            // The home leaves this node and comes back.
             owner.remove(shard_id);
+            prop_assert_eq!(owner.write_fence(shard_id), None);
             let _cancel2 =
                 owner.record_acquired(shard_id, epoch_b);
             owner.mark_active(shard_id);
 
-            let current = owner.epoch_of(shard_id).unwrap();
-            if epoch_a != epoch_b {
-                // Token from old epoch doesn't match
-                prop_assert_ne!(epoch_a, current);
-            }
-            // Current epoch always matches
-            prop_assert_eq!(current, epoch_b);
+            // A reply to a task started at `epoch_a` is written at
+            // `epoch_b`, the only epoch the lease admits.
+            prop_assert_eq!(owner.epoch_of(shard_id), Some(epoch_b));
+            prop_assert_eq!(
+                owner.write_fence(shard_id),
+                Some(owner.fence_at(shard_id, epoch_b)),
+            );
         }
     }
 
@@ -629,6 +641,7 @@ mod tests {
             for i in 0..count_a {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_a,
                     workflow_execution_timeout: Some(
@@ -663,6 +676,7 @@ mod tests {
             for i in 0..count_b {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_b,
                     workflow_execution_timeout: Some(
@@ -767,6 +781,7 @@ mod tests {
             for i in 0..count_a {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_a,
                     workflow_execution_timeout: Some(
@@ -801,6 +816,7 @@ mod tests {
             for i in 0..count_b {
                 let rk = RunKey::new();
                 wts.insert(WorkflowTimeoutEntry {
+                    recorded_execution_expiration: None,
                     run_key: rk,
                     shard_id: shard_b,
                     workflow_execution_timeout: Some(

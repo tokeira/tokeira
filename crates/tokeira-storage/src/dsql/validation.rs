@@ -179,7 +179,7 @@ impl DdlValidator {
     }
 }
 
-fn identifier_tokens(sql: &str) -> Vec<&str> {
+pub(super) fn identifier_tokens(sql: &str) -> Vec<&str> {
     sql.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
         .filter(|token| !token.is_empty())
         .collect()

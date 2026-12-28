@@ -17,7 +17,9 @@ fn arb_action() -> impl Strategy<Value = BrokerAction> {
     prop_oneof![
         Just(BrokerAction::PublishSticky),
         Just(BrokerAction::Reserve),
+        Just(BrokerAction::GiveBack),
         Just(BrokerAction::Commit),
+        Just(BrokerAction::LateCommit),
         Just(BrokerAction::Complete),
         Just(BrokerAction::Crash),
         Just(BrokerAction::LeaseExpire),

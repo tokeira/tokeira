@@ -1,8 +1,6 @@
-//! The schedule, Worker Deployment and task-queue configuration calls are
-//! authorized like every other namespace call: before the namespace is looked
-//! up and before the handler reads or writes anything
-//! (`service/frontend/fx.go:256-290`, `common/authorization/interceptor.go:126-182`,
-//! `common/api/metadata.go:125-175 @ v1.31.0`).
+//! Check authorization before namespace lookup and handler validation
+//! (`service/frontend/fx.go:285-305`, `common/authorization/interceptor.go:160-184`,
+//! `common/api/metadata.go:92-106,126,133-140,148-149,167-179,189-191 @ v1.32.0`).
 
 use std::sync::{
     Mutex,
@@ -10,11 +8,16 @@ use std::sync::{
 };
 
 use super::*;
+use bytes::Bytes;
+use http_body_util::Full;
 use tokeira_auth::{
     AuthPrincipal, Authorizer, AuthzDecision, AuthzError, CallTarget, ClaimMapper, Claims,
     DefaultAuthorizer, GrantRules, JwksKeyProvider, JwtAuthenticator, JwtIssuerProfile,
 };
-use tokeira_edge::{Authenticator, PolicyAuthenticator};
+use tokeira_edge::{
+    Authenticator, HttpApiCatalog, HttpApiTranscoder, JsonRepresentation,
+    MAX_NAMESPACE_NAME_LENGTH, PolicyAuthenticator, render_error,
+};
 use tokeira_proto::{
     common::WorkflowType,
     public::temporal::api::{schedule::v1 as schedule, workflow::v1 as workflow},
@@ -23,17 +26,22 @@ use tokeira_proto::{
 use tokeira_runtime::{ScheduleEntry, TaskQueueConfigEntry};
 use tokeira_storage::StoredWorkerDeployment;
 use tokeira_types::DEFAULT_NAMESPACE_ID;
+use tower::ServiceExt as _;
+
+#[path = "authorization_order.rs"]
+mod authorization_order;
 
 const NAMESPACE: &str = "default";
 const IDENTITY: &str = "operator";
 const DEPLOYMENT: &str = "deployment-a";
-const DENIED: &str = "Request unauthorized.";
+pub(super) const DENIED: &str = "Request unauthorized.";
+const NEXUS_DISABLED: &str = "Standalone Nexus operation is disabled";
 
 /// What the policy under test decides; `Configured` is the stock role
 /// authorizer behind a configured JWT issuer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
-enum Mode {
+pub(super) enum Mode {
     Allow = 0,
     Deny = 1,
     Configured = 2,
@@ -41,13 +49,13 @@ enum Mode {
 
 /// Records every decision the edge asks for, then decides by [`Mode`].
 #[derive(Debug, Default)]
-struct RecordingAuthorizer {
+pub(super) struct RecordingAuthorizer {
     mode: AtomicU8,
     calls: Mutex<Vec<(String, Option<String>)>>,
 }
 
 impl RecordingAuthorizer {
-    fn set(&self, mode: Mode) {
+    pub(super) fn set(&self, mode: Mode) {
         self.mode.store(mode as u8, Ordering::SeqCst);
     }
 
@@ -57,6 +65,10 @@ impl RecordingAuthorizer {
 }
 
 impl Authorizer for RecordingAuthorizer {
+    fn worker_preflight_is_final(&self) -> bool {
+        DefaultAuthorizer.worker_preflight_is_final()
+    }
+
     fn authorize(
         &self,
         claims: Option<&Claims>,
@@ -81,7 +93,7 @@ impl Authorizer for RecordingAuthorizer {
 
 /// The JWT mapper `tokeirad` builds for a configured issuer. Its key set is
 /// empty: no caller in this test presents a verifiable token.
-fn configured_jwt_issuer() -> Arc<dyn ClaimMapper> {
+pub(super) fn configured_jwt_issuer() -> Arc<dyn ClaimMapper> {
     let keys = JwksKeyProvider::from_jwks("https://issuer.test/keys".to_owned(), br#"{"keys":[]}"#)
         .unwrap();
     Arc::new(JwtAuthenticator::new(vec![JwtIssuerProfile::new(
@@ -101,6 +113,19 @@ async fn authorized_grpc(
     store: Arc<InMemoryStore>,
     authenticator: Arc<dyn Authenticator>,
 ) -> (WorkflowServiceGrpc, WorkflowService) {
+    let namespaces = Arc::new(InMemoryNamespaceCache::new());
+    namespaces
+        .insert(ResolvedNamespace::default())
+        .await
+        .unwrap();
+    authorized_grpc_with_cache(store, authenticator, namespaces)
+}
+
+fn authorized_grpc_with_cache(
+    store: Arc<InMemoryStore>,
+    authenticator: Arc<dyn Authenticator>,
+    namespaces: Arc<dyn NamespaceCache>,
+) -> (WorkflowServiceGrpc, WorkflowService) {
     let worker_deployments: Arc<dyn WorkerDeploymentRepository> = store.clone();
     let runtime = Arc::new(
         TokeiraRuntime::new(
@@ -112,11 +137,6 @@ async fn authorized_grpc(
         )
         .with_worker_deployment_repository(worker_deployments),
     );
-    let namespaces = Arc::new(InMemoryNamespaceCache::new());
-    namespaces
-        .insert(ResolvedNamespace::default())
-        .await
-        .unwrap();
     let workflow_broker = runtime.broker();
     let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime));
     let service = WorkflowService::new(
@@ -144,6 +164,364 @@ async fn authorized_grpc(
     (WorkflowServiceGrpc::new(service.clone()), service)
 }
 
+#[derive(Debug, Default)]
+pub(super) struct AdmissionProbe {
+    policy: Arc<RecordingAuthorizer>,
+    reads: Mutex<Vec<String>>,
+}
+
+impl AdmissionProbe {
+    pub(super) fn service(self: &Arc<Self>, allow: bool) -> WorkflowServiceGrpc {
+        self.policy
+            .set(if allow { Mode::Allow } else { Mode::Deny });
+        authorized_grpc_with_cache(
+            Arc::new(InMemoryStore::default()),
+            Arc::new(PolicyAuthenticator::new(
+                configured_jwt_issuer(),
+                self.policy.clone(),
+                false,
+            )),
+            self.clone(),
+        )
+        .0
+    }
+
+    pub(super) fn assert_call(&self, method: &str, namespace: &str, allowed: bool) {
+        if namespace.len() > MAX_NAMESPACE_NAME_LENGTH {
+            assert!(self.policy.take().is_empty(), "{method}");
+            assert!(self.reads.lock().unwrap().is_empty(), "{method}");
+            return;
+        }
+        let api = format!("/temporal.api.workflowservice.v1.WorkflowService/{method}");
+        assert_eq!(self.policy.take(), [(api, Some(namespace.to_owned()))]);
+        let reads = std::mem::take(&mut *self.reads.lock().unwrap());
+        assert_eq!(
+            reads,
+            Vec::from_iter((allowed && !namespace.is_empty()).then_some(namespace)),
+            "{method}"
+        );
+    }
+}
+
+#[async_trait]
+impl NamespaceCache for AdmissionProbe {
+    async fn get(&self, name: &str) -> Result<Option<ResolvedNamespace>> {
+        assert_eq!(
+            self.policy.calls.lock().unwrap().len(),
+            1,
+            "lookup before authorization"
+        );
+        self.reads.lock().unwrap().push(name.to_owned());
+        Ok(match name {
+            NAMESPACE => Some(ResolvedNamespace::default()),
+            "deleted" => Some(ResolvedNamespace {
+                state: tokeira_storage::NamespaceState::Deleted,
+                ..ResolvedNamespace::active(name)
+            }),
+            _ => None,
+        })
+    }
+
+    async fn get_by_id(&self, id: &str) -> Result<Option<ResolvedNamespace>> {
+        self.load_by_id(id).await
+    }
+
+    async fn load_by_id(&self, id: &str) -> Result<Option<ResolvedNamespace>> {
+        self.reads.lock().unwrap().push(id.to_owned());
+        Ok((id == DEFAULT_NAMESPACE_ID.0.to_string()).then(ResolvedNamespace::default))
+    }
+
+    async fn list_all(&self) -> Result<Vec<ResolvedNamespace>> {
+        panic!("admission must look up the requested name")
+    }
+
+    async fn insert(&self, _: ResolvedNamespace) -> Result<()> {
+        panic!("admission must leave the namespace unchanged")
+    }
+}
+
+#[tokio::test]
+async fn worker_config_requires_namespace_admission_before_the_disabled_command() {
+    let too_long = "n".repeat(MAX_NAMESPACE_NAME_LENGTH + 1);
+    for allow in [false, true] {
+        let probe = Arc::new(AdmissionProbe::default());
+        let grpc = probe.service(allow);
+        for namespace in [NAMESPACE, "missing", "", "deleted", &too_long] {
+            let check = |method, status: tonic::Status, disabled| {
+                probe.assert_call(method, namespace, allow);
+                let expected = match namespace {
+                    _ if namespace == too_long => {
+                        (Code::InvalidArgument, "Namespace length exceeds limit.")
+                    }
+                    _ if !allow => (Code::PermissionDenied, DENIED),
+                    "" => (Code::InvalidArgument, "Namespace is empty."),
+                    "missing" => (Code::NotFound, "Namespace missing is not found."),
+                    "deleted" => (
+                        Code::FailedPrecondition,
+                        "Namespace has invalid state: Deleted. Must be Registered or Deprecated.",
+                    ),
+                    _ => (Code::Unimplemented, disabled),
+                };
+                assert_eq!(
+                    (status.code(), status.message()),
+                    expected,
+                    "{method} in {namespace}"
+                );
+            };
+            let fetch = grpc
+                .fetch_worker_config(Request::new(workflowservice::FetchWorkerConfigRequest {
+                    namespace: namespace.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            check(
+                "FetchWorkerConfig",
+                fetch,
+                "FetchWorkerConfig command is not enabled.",
+            );
+            let update = grpc
+                .update_worker_config(Request::new(workflowservice::UpdateWorkerConfigRequest {
+                    namespace: namespace.into(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap_err();
+            check(
+                "UpdateWorkerConfig",
+                update,
+                "UpdateWorkerConfig command is not enabled.",
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn standalone_nexus_requires_namespace_admission_before_refusal() {
+    let too_long = "n".repeat(MAX_NAMESPACE_NAME_LENGTH + 1);
+    for (allow, authorization) in [
+        (false, None),
+        (true, None),
+        (true, Some("Bearer not-a-token")),
+    ] {
+        let probe = Arc::new(AdmissionProbe::default());
+        let grpc = probe.service(allow);
+        for namespace in [NAMESPACE, "missing", "", "deleted", &too_long] {
+            let check = |method, status: tonic::Status| {
+                // An unverifiable credential fails before the policy can allow it
+                // (common/authorization/interceptor.go:145-153 @ v1.32.0).
+                if authorization.is_some() {
+                    assert!(probe.policy.take().is_empty(), "{method}");
+                    assert!(probe.reads.lock().unwrap().is_empty(), "{method}");
+                } else {
+                    probe.assert_call(method, namespace, allow);
+                }
+                let expected = match namespace {
+                    _ if namespace == too_long => {
+                        (Code::InvalidArgument, "Namespace length exceeds limit.")
+                    }
+                    _ if !allow || authorization.is_some() => (Code::PermissionDenied, DENIED),
+                    "" => (Code::InvalidArgument, "Namespace is empty."),
+                    "missing" => (Code::NotFound, "Namespace missing is not found."),
+                    "deleted" => (
+                        Code::FailedPrecondition,
+                        "Namespace has invalid state: Deleted. Must be Registered or Deprecated.",
+                    ),
+                    _ => (Code::Unimplemented, NEXUS_DISABLED),
+                };
+                assert_eq!(
+                    (status.code(), status.message()),
+                    expected,
+                    "{method} in {namespace}"
+                );
+            };
+            macro_rules! invoke {
+                ($rpc:ident, $request:ident) => {{
+                    let mut request = Request::new(workflowservice::$request {
+                        namespace: namespace.into(),
+                        ..Default::default()
+                    });
+                    if let Some(header) = authorization {
+                        request
+                            .metadata_mut()
+                            .insert("authorization", header.parse().unwrap());
+                    }
+                    let method = stringify!($request).strip_suffix("Request").unwrap();
+                    check(method, grpc.$rpc(request).await.unwrap_err());
+                }};
+            }
+            invoke!(
+                start_nexus_operation_execution,
+                StartNexusOperationExecutionRequest
+            );
+            invoke!(
+                describe_nexus_operation_execution,
+                DescribeNexusOperationExecutionRequest
+            );
+            invoke!(
+                poll_nexus_operation_execution,
+                PollNexusOperationExecutionRequest
+            );
+            invoke!(
+                list_nexus_operation_executions,
+                ListNexusOperationExecutionsRequest
+            );
+            invoke!(
+                count_nexus_operation_executions,
+                CountNexusOperationExecutionsRequest
+            );
+            invoke!(
+                request_cancel_nexus_operation_execution,
+                RequestCancelNexusOperationExecutionRequest
+            );
+            invoke!(
+                terminate_nexus_operation_execution,
+                TerminateNexusOperationExecutionRequest
+            );
+            invoke!(
+                delete_nexus_operation_execution,
+                DeleteNexusOperationExecutionRequest
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn worker_config_http_bindings_preserve_admission_and_refusal() {
+    assert_disabled_http_bindings(&[
+        (
+            "POST",
+            "workers/fetch-config",
+            "FetchWorkerConfig",
+            "FetchWorkerConfig command is not enabled.",
+        ),
+        (
+            "POST",
+            "workers/update-config",
+            "UpdateWorkerConfig",
+            "UpdateWorkerConfig command is not enabled.",
+        ),
+    ])
+    .await;
+}
+
+#[tokio::test]
+async fn standalone_nexus_http_bindings_preserve_admission_and_refusal() {
+    // Delete has no HTTP binding (temporal/api/workflowservice/v1/service.proto:2041).
+    assert_disabled_http_bindings(&[
+        (
+            "POST",
+            "nexus-operations/op",
+            "StartNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operations/op",
+            "DescribeNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operations/op/poll",
+            "PollNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operations",
+            "ListNexusOperationExecutions",
+            NEXUS_DISABLED,
+        ),
+        (
+            "GET",
+            "nexus-operation-count",
+            "CountNexusOperationExecutions",
+            NEXUS_DISABLED,
+        ),
+        (
+            "POST",
+            "nexus-operations/op/cancel",
+            "RequestCancelNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+        (
+            "POST",
+            "nexus-operations/op/terminate",
+            "TerminateNexusOperationExecution",
+            NEXUS_DISABLED,
+        ),
+    ])
+    .await;
+}
+
+async fn assert_disabled_http_bindings(bindings: &[(&str, &str, &str, &str)]) {
+    let catalog = HttpApiCatalog::pinned().unwrap();
+    let too_long = "n".repeat(MAX_NAMESPACE_NAME_LENGTH + 1);
+    for &(verb, route, method, disabled) in bindings {
+        for (namespace, allow, http_code, code, message) in [
+            (
+                too_long.as_str(),
+                false,
+                400,
+                Code::InvalidArgument,
+                "Namespace length exceeds limit.",
+            ),
+            (NAMESPACE, false, 403, Code::PermissionDenied, DENIED),
+            ("missing", false, 403, Code::PermissionDenied, DENIED),
+            (
+                "missing",
+                true,
+                404,
+                Code::NotFound,
+                "Namespace missing is not found.",
+            ),
+            (NAMESPACE, true, 501, Code::Unimplemented, disabled),
+        ] {
+            let probe = Arc::new(AdmissionProbe::default());
+            let grpc = probe.service(allow).into_service();
+            for prefix in ["", "/api/v1"] {
+                let path = format!("{prefix}/namespaces/{namespace}/{route}");
+                let matched = catalog.recognize(verb, &path).unwrap().unwrap();
+                let dispatch = HttpApiTranscoder::transcode(
+                    &matched,
+                    if verb == "POST" { b"{}" } else { b"" },
+                    None,
+                    JsonRepresentation::inbound(None),
+                    JsonRepresentation::outbound(None, None),
+                )
+                .unwrap();
+                let mut frame = vec![0];
+                frame.extend_from_slice(
+                    &u32::try_from(dispatch.protobuf.len())
+                        .unwrap()
+                        .to_be_bytes(),
+                );
+                frame.extend_from_slice(&dispatch.protobuf);
+                let request = http::Request::post(&dispatch.grpc_path)
+                    .header("content-type", "application/grpc")
+                    .body(tonic::body::Body::new(Full::new(Bytes::from(frame))))
+                    .unwrap();
+                let response = grpc.clone().oneshot(request).await.unwrap();
+                let status = tonic::Status::from_header_map(response.headers()).unwrap();
+                probe.assert_call(method, namespace, allow);
+                let rendered = render_error(
+                    &dispatch.output,
+                    dispatch.representation,
+                    status.code() as i32,
+                    status.message(),
+                    Some(status.details()),
+                )
+                .unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&rendered.body).unwrap();
+                assert_eq!(rendered.status, http_code, "{path}");
+                assert_eq!(body["code"], code as i32, "{path}");
+                assert_eq!(body["message"], message, "{path}");
+            }
+        }
+    }
+}
+
 /// Everything the 22 calls can write, read back past the gRPC surface.
 #[derive(Debug, PartialEq)]
 struct NamespaceState {
@@ -153,10 +531,18 @@ struct NamespaceState {
 }
 
 async fn namespace_state(service: &WorkflowService, store: &InMemoryStore) -> NamespaceState {
-    let (schedules, _) = service
-        .schedule_store()
-        .list(DEFAULT_NAMESPACE_ID, 1_000, &[], None)
+    let schedule_store = service.schedule_store();
+    // A pass that a call has caused may still be under way.
+    schedule_store.settle().await;
+    let (page, _) = schedule_store
+        .list_page(DEFAULT_NAMESPACE_ID, 1_000, &[], None)
+        .await
         .unwrap();
+    let mut schedules = Vec::new();
+    for listed in page {
+        let schedule = schedule_store.describe(DEFAULT_NAMESPACE_ID, &listed.schedule_id);
+        schedules.push(schedule.await.unwrap());
+    }
     let mut task_queue_configs = service
         .task_queue_config_store()
         .list(&DEFAULT_NAMESPACE_ID)
@@ -173,12 +559,13 @@ async fn namespace_state(service: &WorkflowService, store: &InMemoryStore) -> Na
     }
 }
 
-fn every_minute() -> schedule::Schedule {
+/// Nothing it starts can change the namespace during a test.
+fn every_fifty_years() -> schedule::Schedule {
     schedule::Schedule {
         spec: Some(schedule::ScheduleSpec {
             interval: vec![schedule::IntervalSpec {
                 interval: Some(prost_types::Duration {
-                    seconds: 60,
+                    seconds: 50 * 365 * 86_400,
                     nanos: 0,
                 }),
                 phase: None,
@@ -259,7 +646,6 @@ impl Call {
         Self::UpdateTaskQueueConfig,
     ];
 
-    /// The method path v1.31.0 hands its authorizer.
     fn api_name(self) -> String {
         format!("/temporal.api.workflowservice.v1.WorkflowService/{self:?}")
     }
@@ -287,7 +673,7 @@ impl Call {
                     workflowservice::CreateScheduleRequest {
                         namespace: namespace(),
                         schedule_id: "created".into(),
-                        schedule: Some(every_minute()),
+                        schedule: Some(every_fifty_years()),
                         identity: identity(),
                         request_id: "create-schedule".into(),
                         ..Default::default()
@@ -311,7 +697,7 @@ impl Call {
                     workflowservice::UpdateScheduleRequest {
                         namespace: namespace(),
                         schedule_id: "seeded".into(),
-                        schedule: Some(every_minute()),
+                        schedule: Some(every_fifty_years()),
                         identity: identity(),
                         request_id: "update-schedule".into(),
                         ..Default::default()
@@ -596,7 +982,8 @@ async fn namespace_store_calls_are_authorized_before_they_act() {
     grpc.create_schedule(Request::new(workflowservice::CreateScheduleRequest {
         namespace: NAMESPACE.into(),
         schedule_id: "seeded".into(),
-        schedule: Some(every_minute()),
+        schedule: Some(every_fifty_years()),
+        request_id: "seed-schedule".into(),
         ..Default::default()
     }))
     .await
@@ -651,9 +1038,9 @@ async fn namespace_store_calls_are_authorized_before_they_act() {
                 "{call:?} under {mode:?}"
             );
             let decisions = authorizer.take();
-            // A credential the issuer cannot verify fails before any
-            // decision; v1.31.0 refuses it from the claim mapper
-            // (`interceptor.go:139-147 @ v1.31.0`).
+            // The claim mapper rejects unverifiable credentials before the
+            // authorizer can make a decision
+            // (`common/authorization/interceptor.go:145-153 @ v1.32.0`).
             let expected = if authorization.is_some() {
                 Vec::new()
             } else {
@@ -699,10 +1086,10 @@ async fn namespace_store_calls_are_authorized_before_they_act() {
     );
 }
 
-/// An empty namespace is authorized as the empty name and then refused as
-/// unset, as v1.31.0's state check refuses it after authorization
-/// (`common/rpc/interceptor/namespace_validator.go:306-311 @ v1.31.0`); an
-/// unknown one is not found only to a caller allowed to ask.
+/// Neither an empty nor an unknown namespace should expose handler errors.
+/// The state check runs between authorization and handler validation
+/// (`service/frontend/fx.go:285-305`,
+/// `common/rpc/interceptor/namespace_validator.go:315-320 @ v1.32.0`).
 #[tokio::test]
 async fn namespace_store_calls_check_the_namespace_after_authorization() {
     let store = Arc::new(InMemoryStore::default());
@@ -717,13 +1104,22 @@ async fn namespace_store_calls_check_the_namespace_after_authorization() {
     )
     .await;
 
+    let update_with_memo = |namespace: &str, schedule| {
+        Request::new(workflowservice::UpdateScheduleRequest {
+            namespace: namespace.into(),
+            schedule_id: "missing".into(),
+            schedule,
+            memo: Some(Default::default()),
+            ..Default::default()
+        })
+    };
     for (mode, namespace, code, message) in [
         (Mode::Deny, "", Code::PermissionDenied, DENIED),
         (
             Mode::Allow,
             "",
             Code::InvalidArgument,
-            "Namespace not set on request.",
+            "Namespace is empty.",
         ),
         (Mode::Deny, "missing", Code::PermissionDenied, DENIED),
         (
@@ -734,7 +1130,25 @@ async fn namespace_store_calls_check_the_namespace_after_authorization() {
         ),
     ] {
         authorizer.set(mode);
-        let schedule = grpc
+        let create = grpc
+            .create_schedule(Request::new(workflowservice::CreateScheduleRequest {
+                namespace: namespace.into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("admission precedes the request ID check");
+        let update = grpc
+            .update_schedule(update_with_memo(namespace, None))
+            .await
+            .expect_err("admission precedes the action and memo checks");
+        let patch = grpc
+            .patch_schedule(Request::new(workflowservice::PatchScheduleRequest {
+                namespace: namespace.into(),
+                ..Default::default()
+            }))
+            .await
+            .expect_err("admission precedes the missing patch check");
+        let count = grpc
             .count_schedules(Request::new(workflowservice::CountSchedulesRequest {
                 namespace: namespace.into(),
                 query: String::new(),
@@ -752,7 +1166,7 @@ async fn namespace_store_calls_check_the_namespace_after_authorization() {
             ))
             .await
             .expect_err("no namespace to create in");
-        for status in [schedule, deployment] {
+        for status in [create, update, patch, count, deployment] {
             assert_eq!(
                 (status.code(), status.message()),
                 (code, message),
@@ -761,13 +1175,38 @@ async fn namespace_store_calls_check_the_namespace_after_authorization() {
         }
         assert_eq!(
             authorizer.take(),
-            vec![
-                (Call::CountSchedules.api_name(), Some(namespace.to_owned())),
-                (
-                    Call::CreateWorkerDeployment.api_name(),
-                    Some(namespace.to_owned())
-                ),
+            [
+                Call::CreateSchedule,
+                Call::UpdateSchedule,
+                Call::PatchSchedule,
+                Call::CountSchedules,
+                Call::CreateWorkerDeployment,
             ]
+            .map(|call| (call.api_name(), Some(namespace.to_owned())))
+        );
+    }
+
+    authorizer.set(Mode::Allow);
+    for (schedule, code, message) in [
+        (
+            None,
+            Code::InvalidArgument,
+            "Only StartWorkflow action is supported for schedules",
+        ),
+        (
+            Some(every_fifty_years()),
+            Code::FailedPrecondition,
+            "memo updates are not supported on workflow-backed schedules",
+        ),
+    ] {
+        let status = grpc
+            .update_schedule(update_with_memo(NAMESPACE, schedule))
+            .await
+            .expect_err("action and memo checks precede schedule lookup");
+        assert_eq!((status.code(), status.message()), (code, message));
+        assert_eq!(
+            authorizer.take(),
+            [(Call::UpdateSchedule.api_name(), Some(NAMESPACE.to_owned()))]
         );
     }
 }

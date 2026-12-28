@@ -136,7 +136,7 @@ impl HttpApiPolicy {
                 continue;
             };
             // Only the `Grpc-Timeout` header sets the call's deadline (`call_timeout`). In
-            // v1.31.0, forwarded metadata of this name reaches the handler as an entry
+            // v1.32.0, forwarded metadata of this name reaches the handler as an entry
             // nothing reads. Here the in-process service would read it as the deadline,
             // so it is not forwarded.
             if target == "grpc-timeout" {
@@ -153,7 +153,7 @@ impl HttpApiPolicy {
                 })?;
             } else if value.iter().any(|byte| !(0x20..=0x7e).contains(byte)) {
                 // gRPC-Gateway logs and skips non-ASCII text metadata rather
-                // than failing the request (`runtime/context.go @ v2.27.1`).
+                // than failing the request (`runtime/context.go @ v2.29.0`).
                 continue;
             }
             append(&mut outgoing, &target, value.clone());
@@ -372,7 +372,7 @@ mod tests {
 
     #[test]
     fn binary_headers_are_admitted_padded_or_unpadded() {
-        // `decodeBinHeader`, runtime/context.go @ grpc-gateway v2.27.1.
+        // `decodeBinHeader`, runtime/context.go @ grpc-gateway v2.29.0.
         let policy = HttpApiPolicy::permissive();
         let forward = |value: &str| {
             policy.forward_headers(

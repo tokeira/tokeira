@@ -1,0 +1,5 @@
+kind: fixed
+body: A zero or negative schedule catchup window resolves to 10 seconds, as in the v1.32.0 default scheduler.
+time: 2026-12-17T19:03:05+00:00
+custom:
+    Slice: 4194ddf7-caba-4f77-8c04-32f6ced81b6d

@@ -5,7 +5,11 @@
 //! DSQL connection foundation and codecs; projection owns how semantic projection
 //! ops become visibility rows.
 
-use std::{collections::BTreeSet, sync::Arc, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::{Arc, LazyLock},
+    time::Instant,
+};
 use tokeira_storage::dsql::in_operation;
 
 use anyhow::{Result, anyhow, bail};
@@ -32,9 +36,9 @@ use crate::{
     rollup::{ROLLUP_STRIPES, compute_rollup_deltas, stripe_for},
     types::{
         AttrDescriptor, AttrId, CompareOp, CompiledFilter, CountResult, ExecutionRow, FieldRef,
-        FilterExpr, FilterValue, GroupByField, ListResult, PageBounds, PageToken, RollupCounter,
-        RollupDelta, RollupDimension, SearchAttrType, SortOrder, SystemField,
-        normalize_search_attr_value, search_attr_type_of, text_search_tokens,
+        FilterExpr, FilterValue, GroupByField, ListResult, NAMESPACE_DIVISION, PageBounds,
+        PageToken, RollupCounter, RollupDelta, RollupDimension, SearchAttrType, SortOrder,
+        SystemField, projected_value, search_attr_type_of, text_search_tokens,
         visibility_version_is_newer, workflow_status_from_keyword,
     },
 };
@@ -83,6 +87,10 @@ mod passes_tests;
 mod bounded_apply_tests;
 
 #[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_rebuild_tests.rs"]
+mod rebuild_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
 #[path = "dsql_memo_read_pause.rs"]
 mod memo_read_pause;
 
@@ -91,8 +99,16 @@ mod memo_read_pause;
 mod large_value_tests;
 
 #[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_read_conflict_tests.rs"]
+mod read_conflict_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
 #[path = "dsql_transaction_start_tests.rs"]
 mod transaction_start_tests;
+
+#[cfg(all(test, feature = "dsql-integration"))]
+#[path = "dsql_division_tests.rs"]
+mod division_tests;
 
 #[cfg(test)]
 #[path = "dsql_class_tests.rs"]
@@ -103,13 +119,37 @@ mod memo_parts;
 
 #[path = "dsql_attributes.rs"]
 mod attributes;
+#[path = "dsql_rebuild.rs"]
+mod rebuild;
+#[path = "dsql_text_match.rs"]
+mod text_match;
+#[cfg(test)]
+#[path = "dsql_text_match_tests.rs"]
+mod text_match_tests;
+#[path = "dsql_unresolved.rs"]
+mod unresolved;
+#[path = "dsql_upgrade.rs"]
+mod upgrade;
+#[path = "dsql_visibility_pass.rs"]
+mod visibility_pass;
+#[path = "dsql_visibility_pass_supervisor.rs"]
+mod visibility_pass_supervisor;
+pub use rebuild::VisibilityPass;
+pub use unresolved::{
+    RepairedRun, UnresolvedRun, VisibilityRepair, VisibilityRepairAction, VisibilityStatus,
+};
+pub use visibility_pass::{
+    ActivityTextSource, UndecodableActivity, VisibilityPassCounts, VisibilityPassOutcome,
+    VisibilityPassReport,
+};
+pub use visibility_pass_supervisor::supervise_visibility_pass;
 
 use attributes::{
     ATTR_CELL_TABLE, ApplyPlan, ApplyRows, ImageAttributes, ImageCell, TRANSACTION_ROW_BUDGET,
-    Version, cell_batches, count_below, delete_cells_below, delete_values_below, insert_cells,
-    insert_values,
+    Version, cell_batches, count_below, delete_cells_below, delete_unresolved, delete_values_below,
+    insert_cells, insert_values, retry_conflicts,
 };
-pub use attributes::{CopyPosition, CopyReport, LegacyCellKey};
+use text_match::{TextMatch, TextSwitch, WordTest};
 
 /// The visibility rows of a DSQL cluster, in one of two forms that differ only in the
 /// connections they ask for.
@@ -117,11 +157,14 @@ pub use attributes::{CopyPosition, CopyReport, LegacyCellKey};
 /// A client waits for what the *clients' store* does, so it reads in the `read` class and
 /// writes in `commit`: the lists and counts, the look-ups of search attributes, an
 /// activity's row, a deleted run's tombstone. No client waits for the *writer's store*,
-/// which the projectors and the repair scan hold, so everything it does takes
-/// `projection`. A caller chooses by the form it is given, never by an argument.
+/// which the projectors, the repair scan and the visibility pass hold, so everything it
+/// does takes `projection`. A caller chooses by the form it is given, never by an argument.
 #[derive(Clone, Debug)]
 pub struct DsqlVisibilityStore {
     director: Arc<DsqlConnectionDirector>,
+    /// Shared by both forms and every clone, so that one completed marker changes them all
+    /// over and is never read again.
+    text_switch: Arc<TextSwitch>,
     /// The class of what this form reads.
     reads: DbClass,
     /// The class of what this form writes.
@@ -171,11 +214,32 @@ async fn lock_stripe(
     Ok(stripes[usize::try_from(stripe_for(run_key))?].lock().await)
 }
 
+// Read the marker before opening the page snapshot so a finished pass
+// covers every row in it. Both reads borrow the same permit, and a conflict
+// anywhere starts a fresh page within the same budget.
+async fn read_with_text<T, M, Q>(
+    switch: &TextSwitch,
+    filter: &CompiledFilter,
+    marker: impl Fn() -> M,
+    query: impl Fn(TextMatch) -> Q,
+) -> Result<T>
+where
+    M: std::future::Future<Output = Result<bool>>,
+    Q: std::future::Future<Output = Result<T>>,
+{
+    retry_conflicts(Some(READ_ATTEMPTS), || async {
+        let text = switch.choose(filter, marker()).await?;
+        query(text).await
+    })
+    .await
+}
+
 impl DsqlVisibilityStore {
     /// The clients' store.
     pub fn new(director: Arc<DsqlConnectionDirector>) -> Self {
         Self {
             director,
+            text_switch: Arc::default(),
             reads: DbClass::Read,
             writes: DbClass::Commit,
             stripes: unlocked_stripes(),
@@ -189,6 +253,7 @@ impl DsqlVisibilityStore {
     pub fn writer(&self) -> Self {
         Self {
             director: Arc::clone(&self.director),
+            text_switch: Arc::clone(&self.text_switch),
             reads: DbClass::Projection,
             writes: DbClass::Projection,
             stripes: unlocked_stripes(),
@@ -201,9 +266,49 @@ impl DsqlVisibilityStore {
         self.director.acquire(self.reads).await
     }
 
+    /// The connection for all tries of one read with
+    /// `retry_conflicts(Some(READ_ATTEMPTS), …)`.
+    ///
+    /// DSQL refuses a session's first statement after a schema change, a plain
+    /// SELECT included. The same session has the new catalog at its next statement,
+    /// while another connection may not have met the change yet, so a read keeps its
+    /// connection. The lock never waits: the tries follow each other, and it only
+    /// lets each of them borrow the permit.
+    async fn reading_again(&self) -> Result<tokio::sync::Mutex<DsqlPermit>> {
+        Ok(tokio::sync::Mutex::new(self.reading().await?))
+    }
+
     /// A connection for something this form writes.
     async fn writing(&self) -> Result<DsqlPermit> {
         self.director.acquire(self.writes).await
+    }
+
+    /// The connection for all tries of one change that is safe to repeat, kept for
+    /// the reason that `reading_again` gives.
+    async fn writing_again(&self) -> Result<tokio::sync::Mutex<DsqlPermit>> {
+        Ok(tokio::sync::Mutex::new(self.writing().await?))
+    }
+
+    async fn image_definitions(
+        &self,
+        namespace_id: NamespaceId,
+        attributes: &SearchAttributes,
+    ) -> Result<HashMap<String, AttrDescriptor>> {
+        if attributes.0.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let names: Vec<_> = attributes.0.keys().map(String::as_str).collect();
+        let mut permit = self.reading().await?;
+        let rows = sqlx::query(
+            "SELECT attr_name, attr_id, attr_type FROM sa_registry WHERE namespace_id = $1 AND attr_name = ANY($2)",
+        )
+        .bind(namespace_id.0)
+        .bind(names)
+        .fetch_all(permit.connection()?)
+        .await?;
+        rows.into_iter()
+            .map(|row| Ok((row.try_get("attr_name")?, row_to_attr_descriptor(row)?)))
+            .collect()
     }
 
     fn is_occ_conflict(error: &anyhow::Error) -> bool {
@@ -299,9 +404,8 @@ impl DsqlVisibilityStore {
         search_attrs: &[(AttrDescriptor, SearchAttrValue)],
         partition_id: u32,
     ) -> Result<ApplyOutcome> {
-        let memo = codec::encode(&row.memo)?;
-        let image =
-            ImageAttributes::build(search_attrs, row.archetype_id != ArchetypeId::WORKFLOW)?;
+        let memo = codec::encode_memo(&row.memo)?;
+        let image = ImageAttributes::build(search_attrs)?;
         let version = Version::of_row(row);
         let first = {
             let _stripe = lock_stripe(&self.stripes, row.run_key).await?;
@@ -451,6 +555,7 @@ impl DsqlVisibilityStore {
                 value_parts::parts_of(memo.len()),
                 previous_parts,
             )?,
+            unresolved: below.unresolved,
         };
         if rows.plan() == ApplyPlan::Staged {
             tx.rollback().await?;
@@ -481,6 +586,9 @@ impl DsqlVisibilityStore {
         .await?;
         delete_cells_below(&mut tx, row.namespace_id, row.run_key, version).await?;
         delete_values_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        if below.unresolved > 0 {
+            delete_unresolved(&mut tx, row.namespace_id, row.run_key).await?;
+        }
         storage_metrics::record_dsql_statement_duration(
             "projection_apply",
             "upsert_search_attr",
@@ -551,6 +659,7 @@ impl DsqlVisibilityStore {
                 value_parts::parts_of(memo.len()),
                 previous_parts,
             )?,
+            unresolved: below.unresolved,
         };
         anyhow::ensure!(
             rows.flip_fits(),
@@ -574,6 +683,9 @@ impl DsqlVisibilityStore {
         .await?;
         if rows.flip_deletes_older_values() {
             delete_values_below(&mut tx, row.namespace_id, row.run_key, version).await?;
+        }
+        if below.unresolved > 0 {
+            delete_unresolved(&mut tx, row.namespace_id, row.run_key).await?;
         }
         for delta in deltas {
             upsert_rollup_row(&mut tx, &delta).await?;
@@ -601,7 +713,7 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::info_span!("dsql.visibility.upsert_execution", run_key = %row.run_key.0),
             async move {
-                let memo = codec::encode(&row.memo)?;
+                let memo = codec::encode_memo(&row.memo)?;
                 let mut permit = self.writing().await?;
                 // Preserve the one-statement whole-value write. The extra guard refuses to
                 // overwrite a split row here; that case must read its count and remove its
@@ -669,10 +781,10 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.upsert_search_attr_index"),
             async move {
-                let image = ImageAttributes::build(
-                    &[(AttrDescriptor { attr_id, attr_type }, value.clone())],
-                    false,
-                )?;
+                let image = ImageAttributes::build(&[(
+                    AttrDescriptor { attr_id, attr_type },
+                    value.clone(),
+                )])?;
                 let mut permit = self.writing().await?;
                 let mut tx = permit.begin().await?;
                 let version = current_version_of(&mut tx, namespace_id, run_key).await?;
@@ -732,71 +844,30 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.list_executions"),
             async move {
-                let mut permit = self.reading().await?;
-                let (query, rows) =
-                    list_rows(permit.connection()?, namespace_id, filter, sort, page).await?;
-                if memo_page_needs_snapshot(
-                    rows.iter()
-                        .map(|row| row.try_get("memo_parts"))
-                        .collect::<Result<Vec<Option<i32>>, _>>()?
-                        .iter()
-                        .copied(),
-                ) {
-                    // The autocommit page is only a probe. Reread its rows and parts in
-                    // one guarded snapshot; a flip may replace parts between reads.
-                    let mut tx = permit.begin_read_only().await?;
-                    let rows = fetch_list_rows(
-                        &mut tx,
-                        &query.sql,
-                        namespace_id,
-                        &query.values,
-                        query.limit,
-                    )
-                    .await?;
-                    #[cfg(all(test, feature = "dsql-integration"))]
-                    memo_read_pause::reached(namespace_id).await;
-                    let result =
-                        decode_list_page(&mut tx, rows, namespace_id, sort, query.limit, false)
-                            .await?;
-                    tx.commit().await?;
-                    Ok(result)
-                } else {
-                    decode_list_page(
-                        permit.connection()?,
-                        rows,
-                        namespace_id,
-                        sort,
-                        query.limit,
-                        false,
-                    )
-                    .await
-                }
-            },
-        )
-        .await
-    }
-
-    async fn list_component_executions(
-        &self,
-        namespace_id: NamespaceId,
-        filter: &CompiledFilter,
-        sort: SortOrder,
-        page: &PageBounds,
-    ) -> Result<ListResult> {
-        in_operation(
-            tracing::debug_span!("dsql.visibility.list_component_executions"),
-            async move {
-                let mut permit = self.reading().await?;
-                // Both SELECTs must share DSQL's transaction snapshot: the hydration keeps
-                // only the values at each listed row's version, and a flip and its cleanup
-                // between two separate reads would delete them, so the row would list
-                // without its attributes.
-                let mut tx = permit.begin_read_only().await?;
-                let (query, rows) = list_rows(&mut tx, namespace_id, filter, sort, page).await?;
-                let result =
-                    decode_list_page(&mut tx, rows, namespace_id, sort, query.limit, true).await?;
-                tx.commit().await?;
-                Ok(result)
+                let permit = &self.reading_again().await?;
+                read_with_text(
+                    &self.text_switch,
+                    filter,
+                    || async {
+                        Self::ordered_words_complete(permit.lock().await.connection()?).await
+                    },
+                    |text| async move {
+                        let mut permit = permit.lock().await;
+                        // A concurrent image flip can retire values or memo parts. Read
+                        // the page, definitions and both kinds of data in one snapshot.
+                        let mut tx = permit.begin_read_only().await?;
+                        let (query, rows) =
+                            list_rows(&mut tx, namespace_id, filter, text, sort, page).await?;
+                        #[cfg(all(test, feature = "dsql-integration"))]
+                        memo_read_pause::reached(namespace_id).await;
+                        let result =
+                            decode_list_page(&mut tx, rows, namespace_id, sort, query.limit)
+                                .await?;
+                        tx.commit().await?;
+                        Ok(result)
+                    },
+                )
+                .await
             },
         )
         .await
@@ -818,15 +889,45 @@ impl VisibilityStore for DsqlVisibilityStore {
                 let referenced_tables =
                     referenced_search_attr_index_tables(filter, group_attr_type)?;
                 let started = Instant::now();
-                let result = match group_by {
-                    Some(GroupByField::Custom {
-                        attr_id, attr_type, ..
-                    }) => count_custom_group(self, namespace_id, filter, attr_id, attr_type).await,
-                    Some(GroupByField::System(field)) => {
-                        count_system_group(self, namespace_id, filter, field).await
-                    }
-                    None => count_without_group(self, namespace_id, filter).await,
-                };
+                let permit = &self.reading_again().await?;
+                let group_by = &group_by;
+                let result = read_with_text(
+                    &self.text_switch,
+                    filter,
+                    || async {
+                        Self::ordered_words_complete(permit.lock().await.connection()?).await
+                    },
+                    |text| async move {
+                        let mut permit = permit.lock().await;
+                        let connection = permit.connection()?;
+                        match group_by {
+                            Some(GroupByField::Custom {
+                                name,
+                                attr_id,
+                                attr_type,
+                            }) => {
+                                count_custom_group(
+                                    connection,
+                                    namespace_id,
+                                    filter,
+                                    text,
+                                    name,
+                                    *attr_id,
+                                    *attr_type,
+                                )
+                                .await
+                            }
+                            Some(GroupByField::System(field)) => {
+                                count_system_group(connection, namespace_id, filter, text, *field)
+                                    .await
+                            }
+                            None => {
+                                count_without_group(connection, namespace_id, filter, text).await
+                            }
+                        }
+                    },
+                )
+                .await;
                 let duration = started.elapsed();
                 projection_metrics::record_visibility_query_duration("count", duration);
                 for table in referenced_tables {
@@ -847,27 +948,27 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.count_from_rollup"),
             async move {
-                let mut permit = self.reading().await?;
-                // Fan in the stripes for each value (`stripe = hash(run_key) % 16`). `SUM`
-                // over a BIGINT column is NUMERIC, so cast it back to decode as `i64`.
-                let rows = sqlx::query(
-                    r#"
-                SELECT value, SUM(counter)::BIGINT AS counter
-                FROM execution_visibility_rollup
-                WHERE namespace_id = $1 AND archetype_id = $2 AND dimension = $3
-                GROUP BY value
-                HAVING SUM(counter) <> 0
-                "#,
-                )
-                .bind(namespace_id.0)
-                .bind(i64::from(archetype_id.0))
-                .bind(dimension.to_db_smallint())
-                .fetch_all(permit.connection()?)
+                let permit = self.reading_again().await?;
+                let rows = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    Ok(sqlx::query(ROLLUP_SQL)
+                        .bind(namespace_id.0)
+                        .bind(i64::from(archetype_id.0))
+                        .bind(dimension.to_db_smallint())
+                        .fetch_all(permit.connection()?)
+                        .await?)
+                })
                 .await?;
-                rows_to_count_result(rows)
+                rows_to_count_result(rows, dimension == RollupDimension::ExecutionStatus)
             },
         )
         .await
+    }
+
+    fn division_attr_id(&self, namespace_id: NamespaceId) -> AttrId {
+        // register_attr has always written this hash. A namespace that has
+        // never registered the division has no matching cells to exclude.
+        deterministic_attr_id(namespace_id, NAMESPACE_DIVISION)
     }
 
     async fn resolve_attr(
@@ -878,17 +979,21 @@ impl VisibilityStore for DsqlVisibilityStore {
         in_operation(
             tracing::debug_span!("dsql.visibility.resolve_attr"),
             async move {
-                let mut permit = self.reading().await?;
-                let row = sqlx::query(
-                    r#"
+                let permit = self.reading_again().await?;
+                let row = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    Ok(sqlx::query(
+                        r#"
                 SELECT attr_id, attr_type
                 FROM sa_registry
                 WHERE namespace_id = $1 AND attr_name = $2
                 "#,
-                )
-                .bind(namespace_id.0)
-                .bind(name)
-                .fetch_optional(permit.connection()?)
+                    )
+                    .bind(namespace_id.0)
+                    .bind(name)
+                    .fetch_optional(permit.connection()?)
+                    .await?)
+                })
                 .await?;
                 row.map(row_to_attr_descriptor).transpose()
             },
@@ -907,57 +1012,110 @@ impl VisibilityStore for DsqlVisibilityStore {
             async move {
                 let attr_id = deterministic_attr_id(namespace_id, &name);
                 let attr_id_i64 = i64_from_u64(attr_id.0, "search attribute id")?;
-                let mut permit = self.writing().await?;
-                let insert = sqlx::query(
-                    r#"
+                let permit = self.writing_again().await?;
+                // Safe to repeat: a name that is already there stays as it is.
+                retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    let insert = sqlx::query(
+                        r#"
                 INSERT INTO sa_registry (attr_id, namespace_id, attr_name, attr_type)
                 VALUES ($1, $2, $3, $4)
                 ON CONFLICT (namespace_id, attr_name) DO NOTHING
                 RETURNING attr_id
                 "#,
-                )
-                .bind(attr_id_i64)
-                .bind(namespace_id.0)
-                .bind(&name)
-                .bind(attr_type.to_db_smallint())
-                .fetch_optional(permit.connection()?)
-                .await;
+                    )
+                    .bind(attr_id_i64)
+                    .bind(namespace_id.0)
+                    .bind(&name)
+                    .bind(attr_type.to_db_smallint())
+                    .fetch_optional(permit.connection()?)
+                    .await;
 
-                match insert {
-                    Ok(Some(row)) => return attr_id_from_i64(row.try_get("attr_id")?),
-                    Ok(None) => {}
-                    Err(sqlx::Error::Database(error))
-                        if error.constraint() == Some("sa_registry_pkey") =>
-                    {
-                        bail!(
-                            "search attribute id hash collision for namespace {} attribute {name}",
-                            namespace_id.0
-                        );
+                    match insert {
+                        Ok(Some(row)) => return attr_id_from_i64(row.try_get("attr_id")?),
+                        Ok(None) => {}
+                        Err(sqlx::Error::Database(error))
+                            if error.constraint() == Some("sa_registry_pkey") =>
+                        {
+                            bail!(
+                                "search attribute id hash collision for namespace {} attribute \
+                                 {name}",
+                                namespace_id.0
+                            );
+                        }
+                        Err(error) => return Err(error.into()),
                     }
-                    Err(error) => return Err(error.into()),
-                }
 
-                let row = sqlx::query(
-                    r#"
+                    let row = sqlx::query(
+                        r#"
                 SELECT attr_id, attr_type
                 FROM sa_registry
                 WHERE namespace_id = $1 AND attr_name = $2
                 "#,
-                )
-                .bind(namespace_id.0)
-                .bind(&name)
-                .fetch_one(permit.connection()?)
-                .await?;
-                let existing_type: i16 = row.try_get("attr_type")?;
-                let existing_type = SearchAttrType::try_from(existing_type)?;
-                if existing_type != attr_type {
-                    bail!(
-                        "search attribute {name} already registered as {:?}, not {:?}",
-                        existing_type,
-                        attr_type
-                    );
-                }
-                attr_id_from_i64(row.try_get("attr_id")?)
+                    )
+                    .bind(namespace_id.0)
+                    .bind(&name)
+                    .fetch_one(permit.connection()?)
+                    .await?;
+                    let existing_type: i16 = row.try_get("attr_type")?;
+                    let existing_type = SearchAttrType::try_from(existing_type)?;
+                    if existing_type != attr_type {
+                        bail!(
+                            "search attribute {name} already registered as {:?}, not {:?}",
+                            existing_type,
+                            attr_type
+                        );
+                    }
+                    attr_id_from_i64(row.try_get("attr_id")?)
+                })
+                .await
+            },
+        )
+        .await
+    }
+
+    async fn registered_attrs(
+        &self,
+        namespace_id: NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        in_operation(tracing::debug_span!("dsql.visibility.registered_attrs"), async move {
+            let permit = self.reading_again().await?;
+            let rows = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                let mut permit = permit.lock().await;
+                Ok(sqlx::query("SELECT attr_name, attr_type FROM sa_registry WHERE namespace_id = $1 ORDER BY attr_name")
+                    .bind(namespace_id.0)
+                    .fetch_all(permit.connection()?)
+                    .await?)
+            })
+            .await?;
+            rows.into_iter().map(|row| {
+                let ty: i16 = row.try_get("attr_type")?;
+                Ok((row.try_get("attr_name")?, SearchAttrType::try_from(ty)?))
+            }).collect()
+        }).await
+    }
+
+    async fn unregister_attrs(&self, namespace_id: NamespaceId, names: &[String]) -> Result<()> {
+        in_operation(
+            tracing::debug_span!("dsql.visibility.unregister_attrs"),
+            async move {
+                let permit = self.writing_again().await?;
+                // One statement makes a multi-name removal atomic, and safe to
+                // repeat. The unique (namespace_id, attr_name) index bounds the
+                // keys by the request.
+                // Keep the typed cells and values so a re-registration can recover them.
+                retry_conflicts(Some(READ_ATTEMPTS), || async {
+                    let mut permit = permit.lock().await;
+                    sqlx::query(
+                        "DELETE FROM sa_registry WHERE namespace_id = $1 AND attr_name = ANY($2)",
+                    )
+                    .bind(namespace_id.0)
+                    .bind(names)
+                    .execute(permit.connection()?)
+                    .await?;
+                    Ok(())
+                })
+                .await
             },
         )
         .await
@@ -968,14 +1126,21 @@ impl VisibilityStore for DsqlVisibilityStore {
     // This is a trait-level limitation — the warn! log is the best we can do.
     async fn get_row(&self, run_key: RunKey) -> Option<ExecutionRow> {
         in_operation(tracing::debug_span!("dsql.visibility.get_row"), async move {
-            match self.reading().await {
-                Ok(mut permit) => match get_execution_row(&mut permit, run_key).await {
-                    Ok(row) => row,
-                    Err(error) => {
-                        warn!(%error, run_key = %run_key.0, "failed to read DSQL visibility row");
-                        None
+            match self.reading_again().await {
+                Ok(permit) => {
+                    let row = retry_conflicts(Some(READ_ATTEMPTS), || async {
+                        let mut permit = permit.lock().await;
+                        get_execution_row(&mut permit, run_key).await
+                    })
+                    .await;
+                    match row {
+                        Ok(row) => row,
+                        Err(error) => {
+                            warn!(%error, run_key = %run_key.0, "failed to read DSQL visibility row");
+                            None
+                        }
                     }
-                },
+                }
                 Err(error) => {
                     warn!(%error, run_key = %run_key.0, "failed to get a DSQL connection to read a visibility row");
                     None
@@ -1030,31 +1195,16 @@ impl DsqlVisibilityStore {
         // apply's transaction, decides only whether the image is newer and what the
         // rollup deltas are.
         let mut row = ExecutionRow::from_projection_record(record);
-        let search_patch = record.context.search_attributes.clone();
-
-        let mut resolved_search_attrs = Vec::new();
-        for (name, value) in &search_patch.0 {
-            let Some(attr) = self.resolve_attr(record.context.namespace_id, name).await? else {
-                projection_metrics::record_sink_error_with_kind(
-                    partition_id,
-                    tokeira_observability::ProjectionErrorKindLabel::Sink,
-                );
-                bail!("unknown search attribute: {name}");
-            };
-            let normalized = match normalize_search_attr_value(attr.attr_type, value) {
-                Ok(normalized) => normalized,
-                Err(error) => {
-                    projection_metrics::record_sink_error_with_kind(
-                        partition_id,
-                        tokeira_observability::ProjectionErrorKindLabel::Serialization,
-                    );
-                    bail!("search attribute {name}: {error}");
-                }
-            };
-            resolved_search_attrs.push((attr, normalized.clone()));
-            row.search_attributes.0.insert(name.clone(), normalized);
-            row.search_attr_version += 1;
-        }
+        // Schedules, standalone activities and older runs can carry only
+        // the JSON shape. Resolve this image's names in one registry snapshot
+        // before building either the index cells or the values returned by List
+        // (common/persistence/visibility/store/sql/visibility_store.go:787-804 @ v1.32.0).
+        let registered = self
+            .image_definitions(row.namespace_id, &row.search_attributes)
+            .await?;
+        let resolved_search_attrs =
+            resolve_image_attributes(row.namespace_id, &mut row.search_attributes, &registered);
+        row.search_attr_version = resolved_search_attrs.len() as u64;
 
         let outcome = self
             .apply_row(record, &row, &resolved_search_attrs, partition_id)
@@ -1064,7 +1214,32 @@ impl DsqlVisibilityStore {
     }
 }
 
-/// Retain the probe's exact statement and binds for a snapshot reread.
+fn resolve_image_attributes(
+    namespace_id: NamespaceId,
+    attributes: &mut SearchAttributes,
+    registered: &HashMap<String, AttrDescriptor>,
+) -> Vec<(AttrDescriptor, SearchAttrValue)> {
+    let mut resolved_search_attrs = Vec::with_capacity(attributes.0.len());
+    attributes.0.retain(|name, value| {
+        // Removal can race an already admitted image. The name-derived ID
+        // keeps its cells private until a matching registration returns.
+        let attr = registered
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| AttrDescriptor {
+                attr_id: deterministic_attr_id(namespace_id, name),
+                attr_type: search_attr_type_of(value),
+            });
+        let Some(normalized) = projected_value(name, attr.attr_type, value) else {
+            return false;
+        };
+        *value = normalized;
+        resolved_search_attrs.push((attr, value.clone()));
+        true
+    });
+    resolved_search_attrs
+}
+
 struct ListQuery {
     sql: String,
     values: Vec<SqlValue>,
@@ -1075,10 +1250,36 @@ async fn list_rows(
     connection: &mut PgConnection,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    text: TextMatch,
     sort: SortOrder,
     page: &PageBounds,
 ) -> Result<(ListQuery, Vec<PgRow>)> {
-    let (filter_sql, mut values, next_param) = compile_filter(filter, 2)?;
+    let query = list_query(filter, text, sort, page)?;
+    let referenced_tables = referenced_search_attr_index_tables(filter, None)?;
+    let started = Instant::now();
+    let rows = fetch_list_rows(
+        connection,
+        &query.sql,
+        namespace_id,
+        &query.values,
+        query.limit,
+    )
+    .await?;
+    let duration = started.elapsed();
+    projection_metrics::record_visibility_query_duration("list", duration);
+    for table in referenced_tables {
+        projection_metrics::record_sa_index_scan_duration(table, duration);
+    }
+    Ok((query, rows))
+}
+
+fn list_query(
+    filter: &CompiledFilter,
+    text: TextMatch,
+    sort: SortOrder,
+    page: &PageBounds,
+) -> Result<ListQuery> {
+    let (filter_sql, mut values, next_param) = compile_filter(filter, text, 2)?;
     let (cursor_sql, cursor_values, next_param) =
         cursor_predicate(sort, page.after.as_ref(), next_param)?;
     values.extend(cursor_values);
@@ -1124,19 +1325,7 @@ async fn list_rows(
         sort_clause(sort),
         next_param
     );
-    let referenced_tables = referenced_search_attr_index_tables(filter, None)?;
-    let started = Instant::now();
-    let rows = fetch_list_rows(connection, &sql, namespace_id, &values, limit).await?;
-    let duration = started.elapsed();
-    projection_metrics::record_visibility_query_duration("list", duration);
-    for table in referenced_tables {
-        projection_metrics::record_sa_index_scan_duration(table, duration);
-    }
-    Ok((ListQuery { sql, values, limit }, rows))
-}
-
-fn memo_page_needs_snapshot(counts: impl Iterator<Item = Option<i32>>) -> bool {
-    counts.into_iter().any(|count| count.is_some())
+    Ok(ListQuery { sql, values, limit })
 }
 
 async fn fetch_list_rows(
@@ -1150,7 +1339,7 @@ async fn fetch_list_rows(
     // values stay bound parameters, including the page's cursor and limit.
     let query = sqlx::query(AssertSqlSafe(sql.to_owned())).bind(namespace_id.0);
     Ok(bind_sql_values(query, values)
-        .bind(i64::try_from(limit + 1)?)
+        .bind(i64::try_from(limit)?)
         .fetch_all(connection)
         .await?)
 }
@@ -1161,34 +1350,20 @@ async fn decode_list_page(
     namespace_id: NamespaceId,
     sort: SortOrder,
     limit: usize,
-    hydrate_attributes: bool,
 ) -> Result<ListResult> {
     let mut executions = Vec::with_capacity(rows.len());
     for row in rows {
         executions.push(row_to_execution(connection, row).await?);
     }
-    let next_page_token = if executions.len() > limit {
-        let last = executions[limit - 1].clone();
-        executions.truncate(limit);
-        Some(PageToken {
-            close_time: last.close_time,
-            start_time: last.start_time,
-            run_key: last.run_key,
-            sort_order: sort,
-        })
-    } else {
-        None
-    };
-    if hydrate_attributes {
-        hydrate_component_attributes(connection, namespace_id, &mut executions).await?;
-    }
+    let next_page_token = PageToken::for_page(&executions, limit, sort);
+    hydrate_attributes(connection, namespace_id, &mut executions).await?;
     Ok(ListResult {
         rows: executions,
         next_page_token,
     })
 }
 
-async fn hydrate_component_attributes(
+async fn hydrate_attributes(
     connection: &mut PgConnection,
     namespace_id: NamespaceId,
     executions: &mut [ExecutionRow],
@@ -1197,16 +1372,19 @@ async fn hydrate_component_attributes(
         return Ok(());
     }
     let run_keys: Vec<Uuid> = executions.iter().map(|row| row.run_key.0).collect();
-    // One value per attribute per image (`bounded-visibility-apply`). Rows of other
-    // versions, awaiting cleanup, are skipped below: only the listed row's version
-    // is the run's attributes.
+    // Restrict the read to current images of this page. A removed name has
+    // no registry row. A retyped name has the same ID but different type.
     let values = sqlx::query(
         "SELECT value.run_key, value.authority_epoch, value.source_transition_seq,
                 registry.attr_name, value.value_data
-         FROM execution_visibility_attr_value value
+         FROM execution_visibility_current current_row
+         JOIN execution_visibility_attr_value value ON value.namespace_id = current_row.namespace_id
+             AND value.run_key = current_row.run_key
+             AND value.authority_epoch = current_row.authority_epoch
+             AND value.source_transition_seq = current_row.source_transition_seq
          JOIN sa_registry registry ON registry.namespace_id = value.namespace_id
-             AND registry.attr_id = value.attr_id
-         WHERE value.namespace_id = $1 AND value.run_key = ANY($2)",
+             AND registry.attr_id = value.attr_id AND registry.attr_type = value.attr_type
+         WHERE current_row.namespace_id = $1 AND current_row.run_key = ANY($2)",
     )
     .bind(namespace_id.0)
     .bind(&run_keys)
@@ -1227,7 +1405,7 @@ async fn hydrate_component_attributes(
         let decoded: SearchAttrValue = codec::decode(&data)?;
         anyhow::ensure!(
             row.search_attributes.0.insert(name, decoded).is_none(),
-            "conflicting component visibility attribute images for run {key}"
+            "conflicting visibility attribute images for run {key}"
         );
     }
     Ok(())
@@ -1409,17 +1587,22 @@ fn attr_cells(attr_type: SearchAttrType, value: &SearchAttrValue) -> Result<Vec<
     })
 }
 
-fn stored_attr_cells(
-    attr_type: SearchAttrType,
-    value: &SearchAttrValue,
-    preserve_empty: bool,
-) -> Result<Vec<AttrCell>> {
+fn stored_attr_cells(attr_type: SearchAttrType, value: &SearchAttrValue) -> Result<Vec<AttrCell>> {
     let mut cells = attr_cells(attr_type, value)?;
-    // Empty lists and tokenless text still contribute a component value. Retain
-    // its encoded image without inventing an element/token that could match a
-    // predicate. Workflow writes retain their existing empty-value semantics.
-    if preserve_empty && cells.is_empty() {
+    // An exact [] clears the key before projection. A nested [[]] decodes
+    // to a present empty list. Like tokenless text it needs a cell for
+    // IS NOT NULL without inventing a searchable element or token
+    // (common/searchattribute/sadefs/encode_value.go:65-66,110-129,
+    // schema/postgresql/v12/visibility/schema.sql:85-88 @ v1.32.0).
+    if cells.is_empty() {
         cells.push(AttrCell::default());
+    }
+    if let SearchAttrValue::Text(text) = value {
+        cells.push(AttrCell {
+            discriminator: crate::text::ORDERED.into(),
+            text_token: Some(crate::text::sequence(text)),
+            ..AttrCell::default()
+        });
     }
     Ok(cells)
 }
@@ -1481,6 +1664,11 @@ enum SqlValue {
     Text(String),
     Timestamp(time::OffsetDateTime),
     Uuid(Uuid),
+    Bools(Vec<bool>),
+    Floats(Vec<f64>),
+    Ints(Vec<i64>),
+    Strings(Vec<String>),
+    Timestamps(Vec<time::OffsetDateTime>),
 }
 
 struct SqlCompiler {
@@ -1506,13 +1694,14 @@ impl SqlCompiler {
 
 fn compile_filter(
     filter: &CompiledFilter,
+    text: TextMatch,
     param_offset: usize,
 ) -> Result<(String, Vec<SqlValue>, usize)> {
     let Some(expr) = &filter.expr else {
         return Ok((String::new(), Vec::new(), param_offset));
     };
     let mut compiler = SqlCompiler::new(param_offset);
-    let sql = compile_expr(expr, &mut compiler)?;
+    let sql = compile_polar(expr, false, text, &mut compiler)?;
     Ok((format!("AND {sql}"), compiler.values, compiler.next_param))
 }
 
@@ -1554,37 +1743,121 @@ fn collect_referenced_tables(expr: &FilterExpr, tables: &mut BTreeSet<&'static s
     Ok(())
 }
 
-fn compile_expr(expr: &FilterExpr, compiler: &mut SqlCompiler) -> Result<String> {
+/// Compile `expr`, or its negation when `negated`, with SQL's three-valued meaning.
+///
+/// `1.32.0`'s SQL store keeps each search attribute in a column, so a run with no
+/// value is SQL `NULL` and every comparison on it is unknown, negated or not
+/// (`common/persistence/sql/sqlplugin/postgresql/query_converter.go:54-124 @
+/// v1.32.0`). Here a custom attribute is a set of cells, and a membership test such
+/// as `row IN (SELECT … cells …)` is never unknown: wrapping it in `NOT (…)` would
+/// return runs that have no value at all. So `NOT` is never emitted; it is pushed
+/// down to the comparisons (De Morgan over `AND`/`OR`), and each comparison is
+/// compiled in its negated form directly — an inverted operator, `NOT IN`,
+/// `NOT BETWEEN` or `NOT LIKE` evaluated *inside* the cell subquery, or, for the
+/// multi-valued `KeywordList`/`Text`, a per-run count of matching cells that is
+/// `NULL` when the run has no cells. Every negated comparison therefore still
+/// requires the field to be present. System columns are real nullable columns, where
+/// the inverted comparison is already unknown on `NULL`. `IS NULL` is never unknown,
+/// so its negation is plain `IS NOT NULL`/`EXISTS`.
+fn compile_polar(
+    expr: &FilterExpr,
+    negated: bool,
+    text: TextMatch,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
     match expr {
-        FilterExpr::And(lhs, rhs) => Ok(format!(
-            "({} AND {})",
-            compile_expr(lhs, compiler)?,
-            compile_expr(rhs, compiler)?
-        )),
-        FilterExpr::Or(lhs, rhs) => Ok(format!(
-            "({} OR {})",
-            compile_expr(lhs, compiler)?,
-            compile_expr(rhs, compiler)?
-        )),
-        FilterExpr::Not(expr) => Ok(format!("NOT ({})", compile_expr(expr, compiler)?)),
+        FilterExpr::And(lhs, rhs) | FilterExpr::Or(lhs, rhs) => {
+            let conjunction = matches!(expr, FilterExpr::And(..)) != negated;
+            Ok(format!(
+                "({} {} {})",
+                compile_polar(lhs, negated, text, compiler)?,
+                if conjunction { "AND" } else { "OR" },
+                compile_polar(rhs, negated, text, compiler)?
+            ))
+        }
+        FilterExpr::Not(expr) => compile_polar(expr, !negated, text, compiler),
+        FilterExpr::IsNull { field } if negated => compile_presence(field, compiler),
         FilterExpr::IsNull { field } => compile_is_null(field, compiler),
-        FilterExpr::Compare { field, op, value } => compile_compare(field, *op, value, compiler),
-        FilterExpr::In { field, values } => compile_in(field, values, compiler),
-        FilterExpr::Between { field, low, high } => compile_between(field, low, high, compiler),
-        FilterExpr::StartsWith { field, prefix } => compile_starts_with(field, prefix, compiler),
+        FilterExpr::Compare { field, op, value } => {
+            let op = if negated { negate_compare_op(*op) } else { *op };
+            compile_compare(field, op, value, text, compiler)
+        }
+        FilterExpr::In { field, values } => compile_in(field, values, negated, compiler),
+        FilterExpr::Between { field, low, high } => {
+            compile_between(field, low, high, negated, compiler)
+        }
+        FilterExpr::StartsWith { field, prefix } => {
+            compile_starts_with(field, prefix, negated, compiler)
+        }
     }
 }
 
-fn compile_is_null(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<String> {
+/// The operator whose result is the negation of `op` on any present value. Values
+/// are totally ordered here (PostgreSQL orders `NaN` above every other double), so
+/// `NOT (a < b)` is exactly `a >= b`.
+fn negate_compare_op(op: CompareOp) -> CompareOp {
+    match op {
+        CompareOp::Eq => CompareOp::Ne,
+        CompareOp::Ne => CompareOp::Eq,
+        CompareOp::Lt => CompareOp::Ge,
+        CompareOp::Le => CompareOp::Gt,
+        CompareOp::Gt => CompareOp::Le,
+        CompareOp::Ge => CompareOp::Lt,
+    }
+}
+
+/// True when the run has a value for `field`: the negation of [`compile_is_null`].
+fn compile_presence(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<String> {
     match field {
-        FieldRef::System(field) => Ok(format!("{} IS NULL", system_column(*field))),
-        FieldRef::Custom { attr_id, .. } => {
+        FieldRef::System(field) => Ok(format!("{} IS NOT NULL", system_column(*field))),
+        FieldRef::Custom {
+            attr_id, attr_type, ..
+        } => {
+            let type_id = attr_type.to_db_smallint();
             let attr = compiler.push(SqlValue::Int(i64_from_u64(
                 attr_id.0,
                 "search attribute id",
             )?));
             Ok(format!(
-                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr})"
+                "EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id})"
+            ))
+        }
+    }
+}
+
+/// True when the run has at least one `KeywordList`/`Text` cell for the attribute and
+/// none satisfies `matching` (a predicate over `idx.<column>`); unknown — the count
+/// is `NULL` — when it has none, as SQL's `NOT` over a `NULL` column is.
+fn compile_multi_value_none(
+    attr_type: SearchAttrType,
+    attr_id: AttrId,
+    matching: &str,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let attr = compiler.push(SqlValue::Int(i64_from_u64(
+        attr_id.0,
+        "search attribute id",
+    )?));
+    let type_id = attr_type.to_db_smallint();
+    let scope = token_scope(attr_type);
+    Ok(format!(
+        "(SELECT SUM(CASE WHEN {matching} THEN 1 ELSE 0 END) FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id}{scope}) = 0"
+    ))
+}
+
+fn compile_is_null(field: &FieldRef, compiler: &mut SqlCompiler) -> Result<String> {
+    match field {
+        FieldRef::System(field) => Ok(format!("{} IS NULL", system_column(*field))),
+        FieldRef::Custom {
+            attr_id, attr_type, ..
+        } => {
+            let type_id = attr_type.to_db_smallint();
+            let attr = compiler.push(SqlValue::Int(i64_from_u64(
+                attr_id.0,
+                "search attribute id",
+            )?));
+            Ok(format!(
+                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id})"
             ))
         }
     }
@@ -1594,6 +1867,7 @@ fn compile_compare(
     field: &FieldRef,
     op: CompareOp,
     value: &FilterValue,
+    text: TextMatch,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
     match field {
@@ -1607,7 +1881,7 @@ fn compile_compare(
         }
         FieldRef::Custom {
             attr_id, attr_type, ..
-        } => compile_custom_compare(*attr_id, *attr_type, op, value, compiler),
+        } => compile_custom_compare(*attr_id, *attr_type, op, value, text, compiler),
     }
 }
 
@@ -1616,6 +1890,7 @@ fn compile_custom_compare(
     attr_type: SearchAttrType,
     op: CompareOp,
     value: &FilterValue,
+    text: TextMatch,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
     if matches!(
@@ -1627,20 +1902,26 @@ fn compile_custom_compare(
     ) {
         bail!("{attr_type:?} does not support ordered comparison operators");
     }
+    if attr_type == SearchAttrType::Text && text == TextMatch::OneWord {
+        let test = WordTest::new(op, &expect_string_filter(value, attr_type)?);
+        return compile_word_test(attr_id, test, compiler);
+    }
     if attr_type == SearchAttrType::Text {
-        let FilterValue::String(value) = value else {
-            return Ok(match op {
-                CompareOp::Ne => "TRUE".to_owned(),
-                _ => "FALSE".to_owned(),
-            });
-        };
-        let Some(value) = normalize_text_literal(value) else {
-            return Ok(match op {
-                CompareOp::Ne => "TRUE".to_owned(),
-                _ => "FALSE".to_owned(),
-            });
-        };
-        return compile_text_token_compare(attr_id, op, value, compiler);
+        // Require the ordered cell even for inequality. Negating ANY inside
+        // EXISTS preserves absence through outer NOT and complements the OR,
+        // including an empty array of alternatives (common/persistence/sql/
+        // sqlplugin/postgresql/query_converter.go:105-124 @ v1.32.0).
+        let patterns = crate::text::patterns(&expect_string_filter(value, attr_type)?);
+        let attr = compiler.push(SqlValue::Int(i64_from_u64(
+            attr_id.0,
+            "search attribute id",
+        )?));
+        let array = compiler.push(SqlValue::Strings(patterns));
+        let polarity = if op == CompareOp::Ne { "FALSE" } else { "TRUE" };
+        let ordered = crate::text::ORDERED;
+        return Ok(format!(
+            "EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = 6 AND idx.value_discriminator = '{ordered}' AND (idx.text_token LIKE ANY({array}::text[])) = {polarity})"
+        ));
     }
     if attr_type == SearchAttrType::KeywordList {
         let value = expect_string_filter(value, attr_type)?;
@@ -1655,19 +1936,38 @@ fn compile_custom_compare(
     compile_scalar_custom_compare(attr_id, attr_type, op, value, compiler)
 }
 
-fn compile_text_token_compare(
+/// Each form is two-valued, as 0.9.1's are, so pushing `NOT` down to the operator gives
+/// what its `NOT (...)` around the comparison gives. No scope excludes the ordered
+/// words: they start with a slash, and a word has only letters and digits.
+fn compile_word_test(
     attr_id: AttrId,
-    op: CompareOp,
-    value: String,
+    test: WordTest,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
-    compile_multi_value_compare(
-        SearchAttrType::Text,
-        attr_id,
-        op,
-        SqlValue::Text(value),
-        compiler,
-    )
+    match test {
+        WordTest::Never => Ok("FALSE".to_owned()),
+        WordTest::Always => Ok("TRUE".to_owned()),
+        WordTest::Has(word) => compile_multi_value_compare(
+            SearchAttrType::Text,
+            attr_id,
+            CompareOp::Eq,
+            SqlValue::Text(word),
+            compiler,
+        ),
+        // Not `compile_multi_value_none`, which is unknown on a run without the
+        // attribute. 0.9.1 returns that run.
+        WordTest::Lacks(word) => {
+            let attr = compiler.push(SqlValue::Int(i64_from_u64(
+                attr_id.0,
+                "search attribute id",
+            )?));
+            let word = compiler.push(SqlValue::Text(word));
+            let type_id = SearchAttrType::Text.to_db_smallint();
+            Ok(format!(
+                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id} AND idx.text_token = {word})"
+            ))
+        }
+    }
 }
 
 fn compile_multi_value_compare(
@@ -1691,14 +1991,13 @@ fn compile_multi_value_compare(
             ))
         }
         CompareOp::Ne => {
-            let attr = compiler.push(SqlValue::Int(i64_from_u64(
-                attr_id.0,
-                "search attribute id",
-            )?));
             let value = compiler.push(value);
-            Ok(format!(
-                "NOT EXISTS (SELECT 1 FROM {ATTR_CELL_TABLE} idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = {attr} AND idx.attr_type = {type_id} AND idx.{column} = {value})"
-            ))
+            compile_multi_value_none(
+                attr_type,
+                attr_id,
+                &format!("idx.{column} = {value}"),
+                compiler,
+            )
         }
         CompareOp::Lt | CompareOp::Le | CompareOp::Gt | CompareOp::Ge => {
             bail!("multi-value search attributes do not support ordered comparison operators")
@@ -1727,29 +2026,81 @@ fn compile_scalar_custom_compare(
     ))
 }
 
+// The PostgreSQL Bind message has a 16-bit parameter count. Use the same
+// array parameters as the run-key reads in this store, so list length never
+// determines the number of parameters. An Int field also accepts fractions.
+// Separate the two numeric types to avoid rounding large i64 candidates
+// through f64. Negating a union of matches requires every set to miss.
+fn compile_membership(
+    column: &str,
+    values: Vec<SqlValue>,
+    negated: bool,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let mut strings = Vec::new();
+    let mut ints = Vec::new();
+    let mut floats = Vec::new();
+    let mut bools = Vec::new();
+    let mut times = Vec::new();
+    for value in values {
+        match value {
+            SqlValue::Text(s) => strings.push(s),
+            SqlValue::Int(i) => ints.push(i),
+            SqlValue::Float(f) => floats.push(f),
+            SqlValue::Bool(b) => bools.push(b),
+            SqlValue::Timestamp(t) => times.push(t),
+            _ => bail!("expected scalar search attribute candidates"),
+        }
+    }
+    let mut tests = Vec::new();
+    let operator = if negated { "<> ALL" } else { "= ANY" };
+    for array in [
+        (!strings.is_empty()).then_some(SqlValue::Strings(strings)),
+        (!ints.is_empty()).then_some(SqlValue::Ints(ints)),
+        (!floats.is_empty()).then_some(SqlValue::Floats(floats)),
+        (!bools.is_empty()).then_some(SqlValue::Bools(bools)),
+        (!times.is_empty()).then_some(SqlValue::Timestamps(times)),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let bind = compiler.push(array);
+        tests.push(format!("{column} {operator}({bind})"));
+    }
+    match tests.len() {
+        0 => bail!("empty membership must be handled as a presence test"),
+        1 => Ok(tests.remove(0)),
+        _ => Ok(format!(
+            "({})",
+            tests.join(if negated { " AND " } else { " OR " })
+        )),
+    }
+}
+
 fn compile_in(
     field: &FieldRef,
     values: &[FilterValue],
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
     if values.is_empty() {
-        return Ok("FALSE".to_owned());
+        return if negated {
+            compile_presence(field, compiler)
+        } else {
+            Ok("FALSE".to_owned())
+        };
     }
     match field {
         FieldRef::System(field) => {
-            let placeholders = values
+            let values = values
                 .iter()
-                .map(|value| Ok(compiler.push(sql_value_from_filter(value)?)))
+                .map(sql_value_from_filter)
                 .collect::<Result<Vec<_>>>()?;
-            Ok(format!(
-                "{} IN ({})",
-                system_column(*field),
-                placeholders.join(", ")
-            ))
+            compile_membership(system_column(*field), values, negated, compiler)
         }
         FieldRef::Custom {
             attr_id, attr_type, ..
-        } => compile_custom_in(*attr_id, *attr_type, values, compiler),
+        } => compile_custom_in(*attr_id, *attr_type, values, negated, compiler),
     }
 }
 
@@ -1757,11 +2108,9 @@ fn compile_custom_in(
     attr_id: AttrId,
     attr_type: SearchAttrType,
     values: &[FilterValue],
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
-    let table = index_table(attr_type)?;
-    let column = attr_value_column(attr_type);
-    let type_id = attr_type.to_db_smallint();
     let sql_values = if attr_type == SearchAttrType::Text {
         values
             .iter()
@@ -1778,20 +2127,60 @@ fn compile_custom_in(
             .map(|value| sql_value_for_attr(attr_type, value))
             .collect::<Result<Vec<_>>>()?
     };
+    compile_cell_in(attr_id, attr_type, sql_values, negated, compiler)
+}
+
+// Internal Text membership and prefix filters still address the distinct
+// ASCII tokens. Even an empty prefix must miss the ordered sequence.
+fn token_scope(kind: SearchAttrType) -> &'static str {
+    if kind == SearchAttrType::Text {
+        " AND value_discriminator <> '~u1'"
+    } else {
+        ""
+    }
+}
+
+fn compile_cell_in(
+    attr_id: AttrId,
+    attr_type: SearchAttrType,
+    sql_values: Vec<SqlValue>,
+    negated: bool,
+    compiler: &mut SqlCompiler,
+) -> Result<String> {
+    let table = index_table(attr_type)?;
+    let column = attr_value_column(attr_type);
+    let type_id = attr_type.to_db_smallint();
     if sql_values.is_empty() {
-        return Ok("FALSE".to_owned());
+        return if negated {
+            compile_presence(
+                &FieldRef::Custom {
+                    name: String::new(),
+                    attr_id,
+                    attr_type,
+                },
+                compiler,
+            )
+        } else {
+            Ok("FALSE".to_owned())
+        };
+    }
+    if negated
+        && matches!(
+            attr_type,
+            SearchAttrType::KeywordList | SearchAttrType::Text
+        )
+    {
+        let matching = compile_membership(&format!("idx.{column}"), sql_values, false, compiler)?;
+        return compile_multi_value_none(attr_type, attr_id, &matching, compiler);
     }
     let attr = compiler.push(SqlValue::Int(i64_from_u64(
         attr_id.0,
         "search attribute id",
     )?));
-    let placeholders = sql_values
-        .into_iter()
-        .map(|value| compiler.push(value))
-        .collect::<Vec<_>>();
+    let matching = compile_membership(column, sql_values, negated, compiler)?;
+    let scope = token_scope(attr_type);
     Ok(format!(
-        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} IN ({}))",
-        placeholders.join(", ")
+        "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id}{scope} AND {matching})"
     ))
 }
 
@@ -1799,14 +2188,16 @@ fn compile_between(
     field: &FieldRef,
     low: &FilterValue,
     high: &FilterValue,
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
+    let between = if negated { "NOT BETWEEN" } else { "BETWEEN" };
     match field {
         FieldRef::System(field) => {
             let low = compiler.push(sql_value_from_filter(low)?);
             let high = compiler.push(sql_value_from_filter(high)?);
             Ok(format!(
-                "{} BETWEEN {low} AND {high}",
+                "{} {between} {low} AND {high}",
                 system_column(*field)
             ))
         }
@@ -1832,7 +2223,7 @@ fn compile_between(
             let low = compiler.push(sql_value_for_attr(*attr_type, low)?);
             let high = compiler.push(sql_value_for_attr(*attr_type, high)?);
             Ok(format!(
-                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} BETWEEN {low} AND {high})"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} {between} {low} AND {high})"
             ))
         }
     }
@@ -1841,13 +2232,15 @@ fn compile_between(
 fn compile_starts_with(
     field: &FieldRef,
     prefix: &str,
+    negated: bool,
     compiler: &mut SqlCompiler,
 ) -> Result<String> {
+    let like = if negated { "NOT LIKE" } else { "LIKE" };
     match field {
         FieldRef::System(field) => {
             let pattern = compiler.push(SqlValue::Text(like_prefix(prefix)));
             Ok(format!(
-                "{} LIKE {pattern} ESCAPE '\\'",
+                "{} {like} {pattern} ESCAPE '\\'",
                 system_column(*field)
             ))
         }
@@ -1863,18 +2256,24 @@ fn compile_starts_with(
             let table = index_table(*attr_type)?;
             let column = attr_value_column(*attr_type);
             let type_id = attr_type.to_db_smallint();
-            let attr = compiler.push(SqlValue::Int(i64_from_u64(
-                attr_id.0,
-                "search attribute id",
-            )?));
+            let scope = token_scope(*attr_type);
             let prefix = if *attr_type == SearchAttrType::Text {
                 prefix.to_ascii_lowercase()
             } else {
                 prefix.to_owned()
             };
+            if negated && *attr_type != SearchAttrType::Keyword {
+                let pattern = compiler.push(SqlValue::Text(like_prefix(&prefix)));
+                let matching = format!("idx.{column} LIKE {pattern} ESCAPE '\\'");
+                return compile_multi_value_none(*attr_type, *attr_id, &matching, compiler);
+            }
+            let attr = compiler.push(SqlValue::Int(i64_from_u64(
+                attr_id.0,
+                "search attribute id",
+            )?));
             let pattern = compiler.push(SqlValue::Text(like_prefix(&prefix)));
             Ok(format!(
-                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id} AND {column} LIKE {pattern} ESCAPE '\\')"
+                "{ROW_AT_VERSION} IN (SELECT {CELL_VERSION_COLUMNS} FROM {table} WHERE namespace_id = $1 AND attr_id = {attr} AND attr_type = {type_id}{scope} AND {column} {like} {pattern} ESCAPE '\\')"
             ))
         }
     }
@@ -1896,6 +2295,10 @@ fn sql_value_for_attr(attr_type: SearchAttrType, value: &FilterValue) -> Result<
             Ok(SqlValue::Text(value.clone()))
         }
         (SearchAttrType::Int, FilterValue::Int(value)) => Ok(SqlValue::Int(*value)),
+        // `Int` and `Double` fields accept either number kind; PostgreSQL compares a
+        // bigint column with a double parameter numerically
+        // (`converter.go:664-671 @ v1.32.0`).
+        (SearchAttrType::Int, FilterValue::Float(value)) => Ok(SqlValue::Float(*value)),
         (SearchAttrType::Bool, FilterValue::Bool(value)) => Ok(SqlValue::Bool(*value)),
         (SearchAttrType::Double, FilterValue::Float(value)) => Ok(SqlValue::Float(*value)),
         (SearchAttrType::Datetime, FilterValue::Datetime(value)) => Ok(SqlValue::Timestamp(*value)),
@@ -1956,6 +2359,19 @@ fn system_column(field: SystemField) -> &'static str {
     // workflow-shaped ones; the workflow query surface keeps the same field names.
     match field {
         SystemField::Archetype => "archetype_id",
+        SystemField::ActivityDivision => {
+            // WHERE and GROUP BY must see the same public keyword. The separate
+            // equality on the stored key still scopes the scan. Only constants
+            // enter the expression, so user values remain parameters.
+            static DIVISION: LazyLock<String> = LazyLock::new(|| {
+                format!(
+                    "(CASE archetype_id WHEN {} THEN '{}' ELSE archetype_id::TEXT END)",
+                    crate::STORED_ACTIVITY_ARCHETYPE.0,
+                    crate::ACTIVITY_DIVISION,
+                )
+            });
+            &DIVISION
+        }
         SystemField::WorkflowId => "business_id",
         SystemField::RunId => "run_id::TEXT",
         SystemField::WorkflowType => "execution_type",
@@ -2010,6 +2426,7 @@ fn index_table(_attr_type: SearchAttrType) -> Result<&'static str> {
 
 fn sort_clause(sort: SortOrder) -> &'static str {
     match sort {
+        SortOrder::Workflow => "close_time DESC NULLS FIRST, start_time DESC, run_id ASC",
         SortOrder::Default => "close_time DESC NULLS LAST, start_time DESC, run_key DESC",
         SortOrder::StartTimeAsc => "start_time ASC, run_key ASC",
         SortOrder::StartTimeDesc => "start_time DESC, run_key DESC",
@@ -2026,11 +2443,25 @@ fn cursor_predicate(
     let Some(token) = token else {
         return Ok((String::new(), Vec::new(), param_offset));
     };
-    if token.sort_order != sort {
-        bail!("page token sort order does not match requested sort order");
-    }
+    token.check_order(sort)?;
     let mut compiler = SqlCompiler::new(param_offset);
     let sql = match sort {
+        SortOrder::Workflow => {
+            // The run id ascends while both times descend. A single tuple '<'
+            // would skip or repeat tied runs across pages
+            // (common/persistence/sql/sqlplugin/postgresql/query_converter.go:141-178 @ v1.32.0).
+            let start = compiler.push(SqlValue::Timestamp(token.start_time));
+            let run = compiler.push(SqlValue::Uuid(token.run_key.0));
+            let later =
+                format!("(start_time < {start} OR (start_time = {start} AND run_id > {run}))");
+            match token.close_time {
+                None => format!("AND (close_time IS NOT NULL OR {later})"),
+                Some(time) => {
+                    let close = compiler.push(SqlValue::Timestamp(time));
+                    format!("AND (close_time < {close} OR (close_time = {close} AND {later}))")
+                }
+            }
+        }
         SortOrder::Default => {
             let close = compiler.push(SqlValue::OptionalTimestamp(token.close_time));
             let start = compiler.push(SqlValue::Timestamp(token.start_time));
@@ -2080,17 +2511,18 @@ fn bind_sql_values<'q>(
             SqlValue::Text(value) => query.bind(value.clone()),
             SqlValue::Timestamp(value) => query.bind(*value),
             SqlValue::Uuid(value) => query.bind(*value),
+            SqlValue::Bools(values) => query.bind(values),
+            SqlValue::Floats(values) => query.bind(values),
+            SqlValue::Ints(values) => query.bind(values),
+            SqlValue::Strings(values) => query.bind(values),
+            SqlValue::Timestamps(values) => query.bind(values),
         };
     }
     query
 }
 
-async fn count_without_group(
-    store: &DsqlVisibilityStore,
-    namespace_id: NamespaceId,
-    filter: &CompiledFilter,
-) -> Result<CountResult> {
-    let (filter_sql, values, _next_param) = compile_filter(filter, 2)?;
+fn count_sql(filter: &CompiledFilter, text: TextMatch) -> Result<(String, Vec<SqlValue>)> {
+    let (filter_sql, values, _next_param) = compile_filter(filter, text, 2)?;
     let archetype_sql = archetype_clause(filter);
     let sql = format!(
         r#"
@@ -2102,26 +2534,89 @@ async fn count_without_group(
           {filter_sql}
         "#
     );
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    let mut permit = store.reading().await?;
-    let row = query.fetch_one(permit.connection()?).await?;
+    Ok((sql, values))
+}
+
+/// How often a read that a client's call begins with is tried before its
+/// serialization conflict reaches the client, as storage's own reads are. A
+/// change of the registered attributes is tried as often.
+const READ_ATTEMPTS: u32 = 5;
+
+async fn count_without_group(
+    connection: &mut PgConnection,
+    namespace_id: NamespaceId,
+    filter: &CompiledFilter,
+    text: TextMatch,
+) -> Result<CountResult> {
+    let (sql, values) = count_sql(filter, text)?;
+
+    // SQL safety: the compiler supplies every identifier. Request values only
+    // reach the statement through bound parameters.
+    let query = sqlx::query(AssertSqlSafe(sql.as_str())).bind(namespace_id.0);
+    let query = bind_sql_values(query, &values);
+    let row = query.fetch_one(connection).await?;
+
     Ok(CountResult {
         total_count: row.try_get("total_count")?,
         groups: Vec::new(),
     })
 }
 
+// SUM over BIGINT is NUMERIC. Cast the total of the stripes back to the
+// counter's type before decoding it as i64.
+const ROLLUP_SQL: &str = "
+    SELECT value, SUM(counter)::BIGINT AS counter
+    FROM execution_visibility_rollup
+    WHERE namespace_id = $1 AND archetype_id = $2 AND dimension = $3
+    GROUP BY value
+    HAVING SUM(counter) <> 0";
+
+/// A single statement gives both counts the same snapshot across concurrent
+/// status changes and deletions. Start the deduction at the division lookup
+/// index. A scalar keyword has one cell per run version, and matching the
+/// current version excludes both staged cells and cells awaiting cleanup.
+fn default_status_sql() -> String {
+    format!(
+        "SELECT totals.value, totals.counter - COALESCE(divided.n, 0) AS counter
+         FROM ({ROLLUP_SQL}) totals
+         LEFT JOIN (
+             SELECT ve.status_keyword, COUNT(*) AS n
+             FROM {ATTR_CELL_TABLE} idx
+             JOIN execution_visibility_current ve
+               ON ve.namespace_id = idx.namespace_id AND ve.run_key = idx.run_key
+              AND ve.authority_epoch = idx.authority_epoch
+              AND ve.source_transition_seq = idx.source_transition_seq
+             WHERE idx.namespace_id = $1 AND idx.attr_id = $4 AND idx.attr_type = {}
+               AND ve.archetype_id = $2 AND ve.lifecycle_state <> 2
+             GROUP BY ve.status_keyword
+         ) divided ON divided.status_keyword = totals.value
+         WHERE totals.counter > COALESCE(divided.n, 0)",
+        SearchAttrType::Keyword.to_db_smallint()
+    )
+}
+
 async fn count_system_group(
-    store: &DsqlVisibilityStore,
+    connection: &mut PgConnection,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    text: TextMatch,
     field: SystemField,
 ) -> Result<CountResult> {
-    let (filter_sql, values, _next_param) = compile_filter(filter, 2)?;
+    if field == SystemField::ExecutionStatus
+        && let Some(division) = filter.default_division_id()
+    {
+        // SQL safety: the statement contains only fixed identifiers and type
+        // constants. Both namespace and registry ids are bound.
+        let rows = sqlx::query(AssertSqlSafe(default_status_sql()))
+            .bind(namespace_id.0)
+            .bind(i64::from(ArchetypeId::WORKFLOW.0))
+            .bind(RollupDimension::ExecutionStatus.to_db_smallint())
+            .bind(i64_from_u64(division.0, "division attribute id")?)
+            .fetch_all(connection)
+            .await?;
+        return rows_to_count_result(rows, true);
+    }
+    let (filter_sql, values, _next_param) = compile_filter(filter, text, 2)?;
     let archetype_sql = archetype_clause(filter);
     let group_column = system_column(field);
     let sql = format!(
@@ -2135,62 +2630,53 @@ async fn count_system_group(
         GROUP BY {group_column}
         "#
     );
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    let mut permit = store.reading().await?;
-    let rows = query.fetch_all(permit.connection()?).await?;
-    let mut total_count = 0;
+
+    // SQL safety: the compiler supplies every identifier. Request values only
+    // reach the statement through bound parameters.
+    let query = sqlx::query(AssertSqlSafe(sql.as_str())).bind(namespace_id.0);
+    let query = bind_sql_values(query, &values);
+    let rows = query.fetch_all(connection).await?;
     let mut groups = Vec::new();
     for row in rows {
         let count = row.try_get("group_count")?;
-        total_count += count;
         let value = system_group_value(field, &row)?;
         groups.push(RollupCounter { value, count });
     }
-    Ok(CountResult {
-        total_count,
+    Ok(CountResult::grouped(
         groups,
-    })
+        field == SystemField::ExecutionStatus,
+    ))
 }
 
 async fn count_custom_group(
-    store: &DsqlVisibilityStore,
+    connection: &mut PgConnection,
     namespace_id: NamespaceId,
     filter: &CompiledFilter,
+    text: TextMatch,
+    name: &str,
     attr_id: AttrId,
     attr_type: SearchAttrType,
 ) -> Result<CountResult> {
-    let (sql, values) = custom_group_sql(filter, attr_id, attr_type)?;
-    // SQL safety: `sql` is the SQL compiler's output. Request values reach it
-    // only as `$n` placeholders (Property 2) and are bound below; interpolated
-    // identifiers come from the compiler's own tables.
-    let mut query = sqlx::query(AssertSqlSafe(sql)).bind(namespace_id.0);
-    query = bind_sql_values(query, &values);
-    let mut permit = store.reading().await?;
-    let rows = query.fetch_all(permit.connection()?).await?;
-    let mut total_count = 0;
-    let mut groups = Vec::new();
+    let (sql, values) = custom_group_sql(filter, text, attr_id, attr_type)?;
+
+    // SQL safety: the compiler supplies every identifier. Request values only
+    // reach the statement through bound parameters.
+    let query = sqlx::query(AssertSqlSafe(sql.as_str())).bind(namespace_id.0);
+    let query = bind_sql_values(query, &values);
+    let rows = query.fetch_all(connection).await?;
+    let mut groups = Vec::with_capacity(rows.len());
     for row in rows {
         let count = row.try_get("group_count")?;
-        total_count += count;
-        groups.push(RollupCounter {
-            value: custom_group_value(attr_type, &row)?,
-            count,
-        });
+        groups.push((custom_group_value(attr_type, &row)?, count));
     }
-    Ok(CountResult {
-        total_count,
-        groups,
-    })
+    Ok(CountResult::grouped_attributes(name, groups))
 }
 
 /// The Count grouped by a custom attribute: each listed row joined with its attribute's
 /// cell at the row's version.
 fn custom_group_sql(
     filter: &CompiledFilter,
+    text: TextMatch,
     attr_id: AttrId,
     attr_type: SearchAttrType,
 ) -> Result<(String, Vec<SqlValue>)> {
@@ -2202,8 +2688,10 @@ fn custom_group_sql(
     }
     let table = index_table(attr_type)?;
     let column = attr_value_column(attr_type);
+    // Keep NULL distinct from '' until CountResult::grouped_attributes formats
+    // the buckets (common/persistence/sql/sqlplugin/visibility.go:217-223 @ v1.32.0).
     let type_id = attr_type.to_db_smallint();
-    let (filter_sql, mut values, next_param) = compile_filter(filter, 2)?;
+    let (filter_sql, mut values, next_param) = compile_filter(filter, text, 2)?;
     let archetype_sql = archetype_clause(filter);
     let attr_placeholder = format!("${next_param}");
     values.push(SqlValue::Int(i64_from_u64(
@@ -2254,48 +2742,37 @@ fn system_group_value(field: SystemField, row: &PgRow) -> Result<String> {
     })
 }
 
-fn custom_group_value(attr_type: SearchAttrType, row: &PgRow) -> Result<String> {
+fn custom_group_value(attr_type: SearchAttrType, row: &PgRow) -> Result<Option<String>> {
     Ok(match attr_type {
-        SearchAttrType::Keyword => row
-            .try_get::<Option<String>, _>("group_value")?
-            .unwrap_or_default(),
+        SearchAttrType::Keyword => row.try_get("group_value")?,
         SearchAttrType::Int => row
             .try_get::<Option<i64>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::Bool => row
             .try_get::<Option<bool>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::Double => row
             .try_get::<Option<f64>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::Datetime => row
             .try_get::<Option<time::OffsetDateTime>, _>("group_value")?
-            .map(|value| value.to_string())
-            .unwrap_or_default(),
+            .map(|value| value.to_string()),
         SearchAttrType::KeywordList | SearchAttrType::Text => {
             bail!("group-by is not supported for KeywordList or Text search attributes")
         }
     })
 }
 
-fn rows_to_count_result(rows: Vec<PgRow>) -> Result<CountResult> {
-    let mut total_count = 0;
+fn rows_to_count_result(rows: Vec<PgRow>, status: bool) -> Result<CountResult> {
     let mut groups = Vec::new();
     for row in rows {
         let count = row.try_get("counter")?;
-        total_count += count;
         groups.push(RollupCounter {
             value: row.try_get("value")?,
             count,
         });
     }
-    Ok(CountResult {
-        total_count,
-        groups,
-    })
+    Ok(CountResult::grouped(groups, status))
 }
 
 /// Selects a stored visibility row, filtered by `$filter`.
@@ -2497,7 +2974,7 @@ fn attr_id_from_i64(value: i64) -> Result<AttrId> {
 }
 
 fn decode_optional_memo(data: Option<Vec<u8>>) -> Result<Option<Memo>> {
-    data.map(|bytes| codec::decode::<Memo>(&bytes)).transpose()
+    data.map(|bytes| codec::decode_memo(&bytes)).transpose()
 }
 
 #[cfg(test)]
@@ -2569,6 +3046,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use proptest::prelude::*;
+    use sqlx::{Arguments, Execute};
     use time::OffsetDateTime;
     use tokeira_storage::ProjectionContext;
     #[cfg(feature = "dsql-integration")]
@@ -2581,17 +3059,289 @@ mod tests {
     use super::*;
     use crate::types::{workflow_lifecycle_state, workflow_status_keyword};
 
+    #[tokio::test]
+    async fn keyword_nul_never_reaches_a_dsql_bind() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let ns = NamespaceId(Uuid::nil());
+        store
+            .register_attr(ns, "Tags".into(), SearchAttrType::KeywordList)
+            .await
+            .unwrap();
+        let text = |value: &str| SqlValue::Text(value.to_owned());
+        let keep = || SqlValue::Strings(vec!["keep".to_owned()]);
+        for (query, binds) in [
+            (r"WorkflowId = 'x\0'", vec![]),
+            ("WorkflowId NOT STARTS_WITH 'x\0'", vec![]),
+            (
+                r"WorkflowId BETWEEN 'a\0' AND 'z\0'",
+                vec![
+                    ("business_id > $", text("a")),
+                    ("business_id <= $", text("z")),
+                ],
+            ),
+            (
+                r"WorkflowId >= 'a\0b'",
+                vec![("business_id > $", text("a"))],
+            ),
+            (
+                r"WorkflowId < 'a\0b'",
+                vec![("business_id <= $", text("a"))],
+            ),
+            (r"Tags != '\0'", vec![]),
+            (
+                r"Tags IN ('keep', 'x\0')",
+                vec![("keyword_value = ANY($", keep())],
+            ),
+            (
+                r"WorkflowId NOT IN ('x\0', 'keep')",
+                vec![("business_id <> ALL($", keep())],
+            ),
+        ] {
+            let filter =
+                crate::compile_query(Some(query), ns, &store, crate::QuerySurface::Workflow)
+                    .await
+                    .unwrap()
+                    .filter;
+            let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
+            assert!(!sql.contains('\0'));
+            let text_binds = values
+                .iter()
+                .filter(|value| matches!(value, SqlValue::Text(_) | SqlValue::Strings(_)))
+                .count();
+            assert_eq!(text_binds, binds.len(), "{query}: {sql}");
+            for (operator, expected) in binds {
+                let (_, rest) = sql
+                    .split_once(operator)
+                    .unwrap_or_else(|| panic!("{query}: {operator} missing from {sql}"));
+                let param: usize = rest
+                    .chars()
+                    .take_while(char::is_ascii_digit)
+                    .collect::<String>()
+                    .parse()
+                    .unwrap();
+                assert_eq!(values[param - 2], expected, "{query}: {sql}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn activity_division_sql_compares_and_groups_public_text_with_stored_scope() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let ns = NamespaceId(Uuid::nil());
+        let activity = ArchetypeId(356_119_067);
+        for test in [
+            "= '3332429922'",
+            "!= '356119067'",
+            "IN ('3332429922', 'x')",
+            "NOT IN ('356119067', 'x')",
+            "BETWEEN '33' AND '34'",
+            "STARTS_WITH '333'",
+        ] {
+            let query = format!("TemporalNamespaceDivision {test} GROUP BY NamespaceDivision");
+            let compiled = crate::compile_query(
+                Some(&query),
+                ns,
+                &store,
+                crate::QuerySurface::Activity(activity),
+            )
+            .await
+            .unwrap();
+            let mut filter = compiled.filter;
+            filter.archetype = Some(activity);
+            let (sql, _) = count_sql(&filter, TextMatch::Ordered).unwrap();
+            let Some(GroupByField::System(group)) = compiled.group_by else {
+                panic!("missing division")
+            };
+            let column = system_column(group);
+            assert!(column.contains("3332429922"), "{column}");
+            assert!(
+                sql.contains(column) && sql.contains("AND archetype_id = 356119067"),
+                "{sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn workflow_division_sql_uses_only_the_current_version() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let ns = NamespaceId(Uuid::nil());
+        let division = store
+            .register_attr(
+                ns,
+                "TemporalNamespaceDivision".into(),
+                SearchAttrType::Keyword,
+            )
+            .await
+            .unwrap();
+        let mut filter = crate::compile_query(None, ns, &store, crate::QuerySurface::Workflow)
+            .await
+            .unwrap()
+            .filter;
+        filter.archetype = Some(ArchetypeId::WORKFLOW);
+        assert_eq!(filter.default_division_id(), Some(division));
+        let page = PageBounds {
+            limit: 20,
+            after: None,
+        };
+        let list = list_query(&filter, TextMatch::Ordered, SortOrder::Workflow, &page).unwrap();
+        let count = count_sql(&filter, TextMatch::Ordered).unwrap();
+        assert!(
+            list.sql
+                .contains("ORDER BY close_time DESC NULLS FIRST, start_time DESC, run_id ASC")
+        );
+        assert!(list.sql.contains("LIMIT $3"));
+        for (sql, values) in [(list.sql, list.values), count] {
+            assert!(sql.contains("AND archetype_id = 0"), "{sql}");
+            let keyword = SearchAttrType::Keyword.to_db_smallint();
+            assert!(sql.contains(&format!("NOT EXISTS (SELECT 1 FROM execution_visibility_attr_cell idx WHERE {CELL_AT_ROW_VERSION} AND idx.attr_id = $2 AND idx.attr_type = {keyword})")), "{sql}");
+            assert_eq!(values, [SqlValue::Int(i64::try_from(division.0).unwrap())]);
+        }
+        let sql = default_status_sql();
+        for part in [
+            ROLLUP_SQL,
+            "totals.counter - COALESCE(divided.n, 0)",
+            "idx.namespace_id = $1 AND idx.attr_id = $4",
+            "ve.archetype_id = $2 AND ve.lifecycle_state <> 2",
+            "ve.authority_epoch = idx.authority_epoch",
+            "ve.source_transition_seq = idx.source_transition_seq",
+            "GROUP BY ve.status_keyword",
+        ] {
+            assert!(sql.contains(part), "{sql}");
+        }
+        let (sql, _) = custom_group_sql(
+            &CompiledFilter::default(),
+            TextMatch::Ordered,
+            division,
+            SearchAttrType::Keyword,
+        )
+        .unwrap();
+        assert!(sql.contains("LEFT JOIN execution_visibility_attr_cell"));
+        assert!(sql.contains("GROUP BY idx.keyword_value"));
+        assert!(!sql.contains("COALESCE"));
+    }
+
     #[test]
-    fn only_memo_pages_with_counts_need_a_snapshot() {
-        assert!(!memo_page_needs_snapshot([].into_iter()));
-        assert!(!memo_page_needs_snapshot([None, None].into_iter()));
-        for count in [0, 2, 3] {
-            assert!(memo_page_needs_snapshot([None, Some(count)].into_iter()));
+    fn workflow_cursor_seeks_past_tied_open_and_closed_runs() {
+        for close_time in [None, Some(OffsetDateTime::UNIX_EPOCH)] {
+            let token = PageToken {
+                sort_order: SortOrder::Workflow,
+                run_key: RunKey(Uuid::nil()),
+                close_time,
+                start_time: OffsetDateTime::UNIX_EPOCH,
+            };
+            let (sql, _, next) = cursor_predicate(SortOrder::Workflow, Some(&token), 3).unwrap();
+            let old = PageToken {
+                sort_order: SortOrder::Default,
+                ..token
+            };
+            let error = cursor_predicate(SortOrder::Workflow, Some(&old), 3).unwrap_err();
+            assert!(error.is::<crate::InvalidVisibilityPageToken>());
+            assert!(sql.contains("start_time < $3 OR (start_time = $3 AND run_id > $4)"));
+            if close_time.is_some() {
+                assert!(sql.contains("close_time < $5 OR (close_time = $5"));
+                assert_eq!(next, 6);
+            } else {
+                assert!(sql.contains("close_time IS NOT NULL OR"));
+                assert_eq!(next, 5);
+            }
         }
     }
 
     #[test]
-    fn empty_component_values_have_an_image_without_searchable_elements() {
+    fn retyped_values_only_build_decodable_cells() -> Result<()> {
+        let ns = NamespaceId(Uuid::nil());
+        let definitions = ["Score", "Fraction", "Overflow", "Minimum", "Wrong"]
+            .into_iter()
+            .map(|name| {
+                (
+                    name.to_owned(),
+                    AttrDescriptor {
+                        attr_id: deterministic_attr_id(ns, name),
+                        attr_type: SearchAttrType::Int,
+                    },
+                )
+            })
+            .collect();
+        let mut attrs = SearchAttributes(
+            [
+                ("Score".into(), SearchAttrValue::Double(3.0)),
+                ("Fraction".into(), SearchAttrValue::Double(3.25)),
+                ("Overflow".into(), SearchAttrValue::Double(i64::MAX as f64)),
+                ("Minimum".into(), SearchAttrValue::Double(i64::MIN as f64)),
+                ("Wrong".into(), SearchAttrValue::Keyword("three".into())),
+                ("Private".into(), SearchAttrValue::Bool(true)),
+                ("Empty".into(), SearchAttrValue::KeywordList(vec![])),
+            ]
+            .into(),
+        );
+        let resolved = resolve_image_attributes(ns, &mut attrs, &definitions);
+        assert_eq!(attrs.0.len(), 4);
+        assert_eq!(attrs.0["Score"], SearchAttrValue::Int(3));
+        assert_eq!(attrs.0["Minimum"], SearchAttrValue::Int(i64::MIN));
+        assert_eq!(attrs.0["Private"], SearchAttrValue::Bool(true));
+        assert!(resolved.iter().any(|(attr, _)| attr.attr_id
+            == deterministic_attr_id(ns, "Private")
+            && attr.attr_type == SearchAttrType::Bool));
+        let image = ImageAttributes::build(&resolved)?;
+        assert_eq!(image.cells.len(), 4);
+        assert_eq!(image.values.len(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn untyped_strings_build_text_tokens_and_typed_list_values() -> Result<()> {
+        let ns = NamespaceId(Uuid::nil());
+        let name = "Report".to_owned();
+        let attr_id = deterministic_attr_id(ns, &name);
+        let definitions = HashMap::from([(
+            name.clone(),
+            AttrDescriptor {
+                attr_id,
+                attr_type: SearchAttrType::Text,
+            },
+        )]);
+        let mut attrs = SearchAttributes(
+            [(
+                name.clone(),
+                SearchAttrValue::Keyword("nightly report".into()),
+            )]
+            .into(),
+        );
+        let resolved = resolve_image_attributes(ns, &mut attrs, &definitions);
+        let image = ImageAttributes::build(&resolved)?;
+        assert!(
+            image
+                .cells
+                .iter()
+                .any(|c| c.cell.text_token.as_deref() == Some("nightly")
+                    && c.attr_type == SearchAttrType::Text.to_db_smallint()
+                    && c.attr_id == attr_id.0 as i64)
+        );
+        assert_eq!(image.values.len(), 1);
+        assert_eq!(
+            image.values[0].attr_type,
+            SearchAttrType::Text.to_db_smallint()
+        );
+        let value: SearchAttrValue = codec::decode(&image.values[0].value_data)?;
+        assert_eq!(value, SearchAttrValue::Text("nightly report".into()));
+        assert_eq!(attrs.0[&name], value);
+        Ok(())
+    }
+
+    #[test]
+    fn null_and_presence_checks_require_the_registered_type() {
+        let field = custom(SearchAttrType::Text);
+        for compile in [compile_presence, compile_is_null] {
+            let sql = compile(&field, &mut SqlCompiler::new(2)).unwrap();
+            assert!(sql.contains(&format!(
+                "idx.attr_type = {}",
+                SearchAttrType::Text.to_db_smallint()
+            )));
+        }
+    }
+
+    #[test]
+    fn empty_values_have_an_image_without_searchable_elements() -> Result<()> {
         for (kind, value) in [
             (
                 SearchAttrType::KeywordList,
@@ -2599,20 +3349,51 @@ mod tests {
             ),
             (SearchAttrType::Text, SearchAttrValue::Text("  !!! ".into())),
         ] {
-            let cells = stored_attr_cells(kind, &value, true).unwrap();
-            assert_eq!(cells.len(), 1);
-            assert!(cells[0].keyword_value.is_none());
-            assert!(cells[0].text_token.is_none());
-            assert!(stored_attr_cells(kind, &value, false).unwrap().is_empty());
+            let attr = AttrDescriptor {
+                attr_id: AttrId(7),
+                attr_type: kind,
+            };
+            let image = ImageAttributes::build(&[(attr, value.clone())])?;
+            assert_eq!(
+                image.cells.len(),
+                if kind == SearchAttrType::Text { 2 } else { 1 }
+            );
+            assert!(image.cells[0].cell.keyword_value.is_none());
+            assert!(image.cells[0].cell.text_token.is_none());
+            assert_eq!(image.values.len(), 1);
+            assert_eq!(
+                codec::decode::<SearchAttrValue>(&image.values[0].value_data)?,
+                value
+            );
         }
         let actual_empty_keyword = stored_attr_cells(
             SearchAttrType::KeywordList,
             &SearchAttrValue::KeywordList(vec![String::new()]),
-            true,
-        )
-        .unwrap();
+        )?;
         assert_eq!(actual_empty_keyword[0].keyword_value.as_deref(), Some(""));
+        Ok(())
     }
+    #[test]
+    fn a_workflows_tokenless_text_keeps_a_value_no_token_can_match() {
+        for text in ["", "  ", " !!! "] {
+            let value = SearchAttrValue::Text(text.into());
+            let cells = stored_attr_cells(SearchAttrType::Text, &value).unwrap();
+            assert_eq!(cells.len(), 2, "{text:?}");
+            assert_eq!(cells[1].discriminator, "~u1");
+            assert_eq!(cells[1].text_token.as_deref(), Some("/"));
+            assert!(cells[0].text_token.is_none());
+            let image = ImageAttributes::build(&[(
+                AttrDescriptor {
+                    attr_id: AttrId(7),
+                    attr_type: SearchAttrType::Text,
+                },
+                value,
+            )])
+            .unwrap();
+            assert_eq!(image.values.len(), 1, "the value is kept for {text:?}");
+        }
+    }
+
     #[test]
     fn memo_patch_extends_existing_memo() {
         let mut existing_entries = BTreeMap::new();
@@ -2688,7 +3469,7 @@ mod tests {
     }
 
     #[test]
-    fn keyword_list_ne_uses_anti_join() {
+    fn keyword_list_ne_requires_a_value_and_no_match() {
         let attr_id = AttrId(7);
         let filter = CompiledFilter {
             archetype: None,
@@ -2703,20 +3484,235 @@ mod tests {
             }),
         };
 
-        let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+        let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
 
-        assert!(sql.contains("NOT EXISTS"));
-        assert!(sql.contains("execution_visibility_attr_cell"));
-        assert!(sql.contains("keyword_value"));
-        assert!(!sql.contains("value <>"));
+        // A run with no cells sums to NULL, so `!=` is unknown on it, as SQL's `NOT`
+        // over a NULL column is.
+        assert!(!sql.contains("NOT EXISTS"), "{sql}");
+        assert!(
+            sql.contains("SUM(CASE WHEN idx.keyword_value = $2 THEN 1 ELSE 0 END)"),
+            "{sql}"
+        );
+        assert!(sql.ends_with(") = 0"), "{sql}");
         assert_eq!(
             values,
-            vec![SqlValue::Int(7), SqlValue::Text("a".to_owned())]
+            vec![SqlValue::Text("a".to_owned()), SqlValue::Int(7)]
         );
     }
 
+    fn custom(attr_type: SearchAttrType) -> FieldRef {
+        FieldRef::Custom {
+            name: format!("{attr_type:?}"),
+            attr_id: AttrId(9),
+            attr_type,
+        }
+    }
+
+    fn not(expr: FilterExpr) -> FilterExpr {
+        FilterExpr::Not(Box::new(expr))
+    }
+
+    fn negated_comparisons() -> Vec<FilterExpr> {
+        let keyword = || FilterValue::String("a".to_owned());
+        let mut out = Vec::new();
+        for attr_type in [
+            SearchAttrType::Keyword,
+            SearchAttrType::KeywordList,
+            SearchAttrType::Text,
+            SearchAttrType::Int,
+        ] {
+            let value = if attr_type == SearchAttrType::Int {
+                FilterValue::Int(2)
+            } else {
+                keyword()
+            };
+            let field = custom(attr_type);
+            out.push(FilterExpr::Compare {
+                field: field.clone(),
+                op: CompareOp::Ne,
+                value: value.clone(),
+            });
+            out.push(not(FilterExpr::Compare {
+                field: field.clone(),
+                op: CompareOp::Eq,
+                value: value.clone(),
+            }));
+            out.push(not(FilterExpr::In {
+                field: field.clone(),
+                values: vec![value.clone()],
+            }));
+            if matches!(attr_type, SearchAttrType::Keyword | SearchAttrType::Int) {
+                out.push(not(FilterExpr::Between {
+                    field: field.clone(),
+                    low: value.clone(),
+                    high: value.clone(),
+                }));
+                out.push(not(FilterExpr::Compare {
+                    field: field.clone(),
+                    op: CompareOp::Lt,
+                    value: value.clone(),
+                }));
+            }
+            if attr_type != SearchAttrType::Int {
+                out.push(not(FilterExpr::StartsWith {
+                    field,
+                    prefix: "a".to_owned(),
+                }));
+            }
+        }
+        out
+    }
+
+    /// The forms that may stand in a three-valued compiled predicate for a negated
+    /// comparison: a semijoin into the attribute's cells (which requires a cell), or a
+    /// per-run count of matching cells (`NULL`, hence unknown, without one).
+    fn requires_presence(sql: &str) -> bool {
+        sql.starts_with("AND (run_key, authority_epoch, source_transition_seq) IN (SELECT ")
+            || (sql.starts_with("AND EXISTS (SELECT ")
+                && sql.contains("LIKE ANY(")
+                && sql.ends_with("= FALSE)"))
+            || (sql.starts_with("AND (SELECT SUM(CASE WHEN ") && sql.ends_with(") = 0"))
+    }
+
     #[test]
-    fn text_eq_normalizes_single_token_and_rejects_multi_token() {
+    fn negated_comparisons_require_the_field_and_never_negate_a_two_valued_match() {
+        for expr in negated_comparisons() {
+            let filter = CompiledFilter {
+                archetype: None,
+                expr: Some(expr.clone()),
+            };
+            let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
+            assert!(!sql.contains("NOT ("), "{expr:?}: {sql}");
+            assert!(!sql.contains("NOT EXISTS"), "{expr:?}: {sql}");
+            assert!(requires_presence(&sql), "{expr:?}: {sql}");
+        }
+    }
+
+    #[test]
+    fn negated_system_comparisons_stay_null_aware_columns() {
+        let close_time = FieldRef::System(SystemField::CloseTime);
+        let at = FilterValue::Datetime(OffsetDateTime::UNIX_EPOCH);
+        for (expr, expected) in [
+            (
+                not(FilterExpr::Compare {
+                    field: close_time.clone(),
+                    op: CompareOp::Eq,
+                    value: at.clone(),
+                }),
+                "AND close_time <> $2",
+            ),
+            (
+                not(FilterExpr::In {
+                    field: close_time.clone(),
+                    values: vec![at.clone()],
+                }),
+                "AND close_time <> ALL($2)",
+            ),
+            (
+                not(FilterExpr::Between {
+                    field: close_time.clone(),
+                    low: at.clone(),
+                    high: at.clone(),
+                }),
+                "AND close_time NOT BETWEEN $2 AND $3",
+            ),
+            (
+                not(FilterExpr::IsNull {
+                    field: close_time.clone(),
+                }),
+                "AND close_time IS NOT NULL",
+            ),
+            (
+                not(FilterExpr::StartsWith {
+                    field: FieldRef::System(SystemField::ParentWorkflowId),
+                    prefix: "p".to_owned(),
+                }),
+                "AND parent_workflow_id NOT LIKE $2 ESCAPE '\\'",
+            ),
+        ] {
+            let filter = CompiledFilter {
+                archetype: None,
+                expr: Some(expr),
+            };
+            assert_eq!(
+                compile_filter(&filter, TextMatch::Ordered, 2).unwrap().0,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn not_is_pushed_through_and_and_or() {
+        let keyword = custom(SearchAttrType::Keyword);
+        let eq = |value: &str| FilterExpr::Compare {
+            field: keyword.clone(),
+            op: CompareOp::Eq,
+            value: FilterValue::String(value.to_owned()),
+        };
+        let filter = CompiledFilter {
+            archetype: None,
+            expr: Some(not(FilterExpr::And(
+                Box::new(eq("a")),
+                Box::new(not(FilterExpr::Or(Box::new(eq("b")), Box::new(eq("c"))))),
+            ))),
+        };
+        let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
+        // NOT (a AND NOT (b OR c)) = (NOT a) OR (b OR c).
+        assert!(!sql.contains("NOT ("), "{sql}");
+        assert_eq!(sql.matches(" OR ").count(), 2, "{sql}");
+        assert_eq!(sql.matches("keyword_value <> ").count(), 1, "{sql}");
+        assert_eq!(sql.matches("keyword_value = ").count(), 2, "{sql}");
+        // Custom `IS NULL` is the one place an anti-join is right: it is never unknown.
+        let filter = CompiledFilter {
+            archetype: None,
+            expr: Some(not(not(FilterExpr::IsNull {
+                field: keyword.clone(),
+            }))),
+        };
+        assert!(
+            compile_filter(&filter, TextMatch::Ordered, 2)
+                .unwrap()
+                .0
+                .contains("NOT EXISTS")
+        );
+        let filter = CompiledFilter {
+            archetype: None,
+            expr: Some(not(FilterExpr::IsNull { field: keyword })),
+        };
+        let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
+        assert!(sql.starts_with("AND EXISTS ("), "{sql}");
+    }
+
+    fn arb_negatable() -> impl Strategy<Value = FilterExpr> {
+        let leaf = prop::sample::select(negated_comparisons()).prop_map(|expr| match expr {
+            FilterExpr::Not(inner) => *inner,
+            other => other,
+        });
+        leaf.prop_recursive(4, 16, 2, |inner| {
+            prop_oneof![
+                inner.clone().prop_map(not),
+                (inner.clone(), inner.clone())
+                    .prop_map(|(l, r)| FilterExpr::And(Box::new(l), Box::new(r))),
+                (inner.clone(), inner).prop_map(|(l, r)| FilterExpr::Or(Box::new(l), Box::new(r))),
+            ]
+        })
+    }
+
+    // Feature: v132-visibility-query-converter, Property 8: three-valued negation
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+        #[test]
+        fn prop_three_valued_negation_compiles_without_two_valued_not(expr in arb_negatable()) {
+            let filter = CompiledFilter { archetype: None, expr: Some(expr.clone()) };
+            let (sql, values, next_param) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
+            prop_assert!(!sql.contains("NOT ("), "{expr:?}: {sql}");
+            prop_assert!(!sql.contains("NOT EXISTS"), "{expr:?}: {sql}");
+            prop_assert_eq!(next_param, values.len() + 2);
+        }
+    }
+
+    #[test]
+    fn text_comparison_matches_any_phrase_and_negates_the_entire_match() {
         let field = FieldRef::Custom {
             name: "text".to_owned(),
             attr_id: AttrId(9),
@@ -2739,16 +3735,164 @@ mod tests {
             }),
         };
 
-        let (sql, values, _) = compile_filter(&single, 2).unwrap();
+        let (sql, values, _) = compile_filter(&single, TextMatch::Ordered, 2).unwrap();
         assert!(sql.contains("execution_visibility_attr_cell"));
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
-            vec![SqlValue::Int(9), SqlValue::Text("hello".to_owned())]
+            vec![
+                SqlValue::Int(9),
+                SqlValue::Strings(vec!["%/68656c6c6f/%".to_owned()])
+            ]
         );
-        let (sql, values, _) = compile_filter(&multi, 2).unwrap();
-        assert_eq!(sql, "AND FALSE");
-        assert!(values.is_empty());
+        let (sql, values, _) = compile_filter(&multi, TextMatch::Ordered, 2).unwrap();
+        assert!(sql.contains("text_token LIKE ANY($3::text[])) = TRUE"));
+        assert_eq!(values[0], SqlValue::Int(9));
+        let SqlValue::Strings(tokens) = &values[1] else {
+            panic!("expected text array")
+        };
+        assert_eq!(tokens.len(), 2);
+        assert!(tokens.contains(&"%/68656c6c6f/%".into()));
+        assert!(tokens.contains(&"%/776f726c64/%".into()));
+        for expr in [
+            not(multi.expr.unwrap()),
+            FilterExpr::Compare {
+                field: custom(SearchAttrType::Text),
+                op: CompareOp::Ne,
+                value: FilterValue::String("Hello world hello".into()),
+            },
+        ] {
+            let (sql, values, _) = compile_filter(
+                &CompiledFilter {
+                    expr: Some(expr),
+                    archetype: None,
+                },
+                TextMatch::Ordered,
+                2,
+            )
+            .unwrap();
+            assert!(sql.contains("idx.text_token LIKE ANY($3::text[])"));
+            assert!(sql.ends_with("= FALSE)"));
+            assert_eq!(values.len(), 2);
+            assert_eq!(values[0], SqlValue::Int(9));
+        }
+    }
+
+    #[test]
+    fn mixed_numeric_membership_preserves_exact_integers() {
+        let exact = 9_007_199_254_740_993;
+        for (negated, expected) in [
+            (false, "(value = ANY($2) OR value = ANY($3))"),
+            (true, "(value <> ALL($2) AND value <> ALL($3))"),
+        ] {
+            let mut compiler = SqlCompiler::new(2);
+            let sql = compile_membership(
+                "value",
+                vec![SqlValue::Int(exact), SqlValue::Float(0.5)],
+                negated,
+                &mut compiler,
+            )
+            .unwrap();
+            assert_eq!(sql, expected);
+            assert_eq!(
+                compiler.values,
+                [SqlValue::Ints(vec![exact]), SqlValue::Floats(vec![0.5])]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn large_memberships_bind_the_candidates_that_match_in_memory() {
+        let store = crate::InMemoryVisibilityStore::default();
+        let mut context = test_projection_context(ExecutionStatus::Running);
+        let ns = context.namespace_id;
+        let words = (0..70_000).map(|n| format!("word{n}")).collect::<Vec<_>>();
+        let last = words.last().unwrap().clone();
+        for (name, ty) in [
+            ("Notes", SearchAttrType::Text),
+            ("Kw", SearchAttrType::Keyword),
+        ] {
+            store.register_attr(ns, name.into(), ty).await.unwrap();
+        }
+        context.search_attributes = SearchAttributes(
+            [
+                ("Notes".into(), SearchAttrValue::Text(last.clone())),
+                ("Kw".into(), SearchAttrValue::Keyword(last.clone())),
+            ]
+            .into(),
+        );
+        context.workflow_id = WorkflowId(last.clone());
+        context.business_id = last.clone();
+        let record = ProjectionRecord {
+            partition_id: 0,
+            fanout: 1,
+            run_key: RunKey(Uuid::new_v4()),
+            transition_seq: TransitionSeq(1),
+            context,
+        };
+        crate::VisibilitySink::new(store.clone())
+            .apply(&record, 0)
+            .await
+            .unwrap();
+        for query in [
+            format!("Notes = '{}'", words.join(" ")),
+            format!("Kw IN ('{}')", words.join("','")),
+            format!("WorkflowId IN ('{}')", words.join("','")),
+        ] {
+            let filter =
+                crate::compile_query(Some(&query), ns, &store, crate::QuerySurface::Component)
+                    .await
+                    .unwrap()
+                    .filter;
+            let count = store.count_executions(ns, &filter, None).await.unwrap();
+            assert_eq!(count.total_count, 1);
+            let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
+            assert!(sql.contains("ANY("));
+            assert!(values.len() <= 2);
+            // Only exercise sqlx's argument encoding here. The filter is a
+            // WHERE fragment and cannot execute on its own.
+            assert!(sql.contains(&format!("${}", values.len() + 1)));
+            let query = sqlx::query("SELECT $1").bind(ns.0);
+            let mut query = bind_sql_values(query, &values);
+            let arguments = query.take_arguments().unwrap().unwrap();
+            assert_eq!(arguments.len(), values.len() + 1);
+            let Some(SqlValue::Strings(array)) = values.last() else {
+                panic!("expected a single text array")
+            };
+            assert_eq!(array.len(), words.len());
+            assert!(
+                array.contains(&last)
+                    || array.contains(&format!("%{}%", crate::text::sequence(&last)))
+            );
+        }
+    }
+
+    #[test]
+    fn internal_token_predicates_exclude_ordered_cells_in_both_directions() {
+        let field = custom(SearchAttrType::Text);
+        for term in [
+            FilterExpr::In {
+                field: field.clone(),
+                values: vec![FilterValue::String("hello".into())],
+            },
+            FilterExpr::StartsWith {
+                field,
+                prefix: String::new(),
+            },
+        ] {
+            for expr in [term.clone(), not(term)] {
+                let (sql, _, _) = compile_filter(
+                    &CompiledFilter {
+                        archetype: None,
+                        expr: Some(expr),
+                    },
+                    TextMatch::Ordered,
+                    2,
+                )
+                .unwrap();
+                assert!(sql.contains("value_discriminator <> '~u1'"), "{sql}");
+            }
+        }
     }
 
     #[test]
@@ -2768,13 +3912,16 @@ mod tests {
             }),
         };
 
-        let (sql, values, _) = compile_filter(&filter, 2).unwrap();
+        let (sql, values, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
 
         assert!(sql.contains("execution_visibility_attr_cell"));
         assert!(sql.contains("text_token"));
         assert_eq!(
             values,
-            vec![SqlValue::Int(9), SqlValue::Text("hello".to_owned())]
+            vec![
+                SqlValue::Int(9),
+                SqlValue::Strings(vec!["hello".to_owned()])
+            ]
         );
     }
 
@@ -2837,7 +3984,7 @@ mod tests {
                 archetype: None,
                 expr: Some(expr.clone()),
             };
-            let (sql, _, _) = compile_filter(&filter, 2).unwrap();
+            let (sql, _, _) = compile_filter(&filter, TextMatch::Ordered, 2).unwrap();
             assert!(
                 sql.contains("execution_visibility_attr_cell"),
                 "{expr:?}: {sql}"
@@ -2857,6 +4004,7 @@ mod tests {
         }
         let (sql, _) = custom_group_sql(
             &CompiledFilter::default(),
+            TextMatch::Ordered,
             AttrId(7),
             SearchAttrType::Keyword,
         )
@@ -2949,7 +4097,7 @@ mod tests {
                 archetype: None,
                 expr: Some(if negate { FilterExpr::Not(Box::new(expr)) } else { expr }),
             };
-            let (sql, values, next_param) = compile_filter(&filter, offset).unwrap();
+            let (sql, values, next_param) = compile_filter(&filter, TextMatch::Ordered, offset).unwrap();
             for text in request_text {
                 prop_assert!(!sql.contains(&text), "request text leaked into SQL: {:?}", sql);
             }
@@ -3070,7 +4218,10 @@ mod tests {
                 ..DsqlPoolConfig::default()
             };
             let store = DsqlStore::from_database_url_for_tests(url.clone(), config).await?;
-            store.migration_runner().apply(&pool).await?;
+            store
+                .migration_runner()
+                .apply(&pool, DsqlPoolConfig::default().shard_count)
+                .await?;
             Ok::<_, anyhow::Error>((pool, store))
         })?;
         // Every pair of stored and incoming versions, each an (authority epoch,
@@ -3147,7 +4298,10 @@ mod tests {
             ..DsqlPoolConfig::default()
         };
         let store = DsqlStore::from_database_url_for_tests(url, config).await?;
-        store.migration_runner().apply(&pool).await?;
+        store
+            .migration_runner()
+            .apply(&pool, DsqlPoolConfig::default().shard_count)
+            .await?;
         pool.close().await;
         let visibility = DsqlVisibilityStore::new(store.connection_director_arc());
         Ok(Some((store, visibility)))

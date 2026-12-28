@@ -82,7 +82,7 @@ Environment overrides (shared by worker and starter): `TEMPORAL_ADDRESS`,
 
 ## Ground truth
 
-Behaviour matches Temporal server v1.31.0 (the `TEMPORAL_SERVER_COMPAT` target), as
+Behaviour matches Temporal server v1.32.0 (the `TEMPORAL_SERVER_COMPAT` target), as
 captured and source-anchored in `.kiro/specs/worker-deployments/{requirements,design}.md`.
 Routing precedence, ramp bucketing, and promotion semantics all trace to that spec;
 consult it (not this README) for the authoritative contract.

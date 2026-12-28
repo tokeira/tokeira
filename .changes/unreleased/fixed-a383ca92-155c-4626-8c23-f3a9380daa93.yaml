@@ -1,0 +1,5 @@
+kind: fixed
+body: Update-with-start whose start request id started the workflow's closed run fails with UNAVAILABLE and aborts the update, unless that run completed the update, as in v1.32.0.
+time: 2026-12-09T20:56:26+00:00
+custom:
+    Slice: a383ca92-155c-4626-8c23-f3a9380daa93

@@ -1,0 +1,5 @@
+kind: changed
+body: A batch operation runs five targets at a time and at most 50 a second, and ignores max_operations_per_second, as v1.32.0 does.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: 5c998dbb-a166-46b9-bf21-9a2b6d8ad59d

@@ -76,9 +76,9 @@
   <text x="1524" y="248" class="mono">Start · Describe · Poll · Cancel · Terminate ·</text>
   <text x="1524" y="268" class="mono">Delete · List · Count — ActivityExecution</text>
   <text x="1524" y="296" class="small">The standalone-activity surface of WorkflowService.</text>
-  <text x="1524" y="316" class="small">Off by default — v1.31.0 answers UNIMPLEMENTED here.</text>
-  <text x="1524" y="336" class="small">Opting in is a deliberate step ahead of the baseline:</text>
-  <text x="1524" y="358" class="mono">[compatibility] enable_standalone_activities = true</text>
+  <text x="1524" y="316" class="small">On by default, as in v1.32.0.</text>
+  <text x="1524" y="336" class="small">To turn it off, and answer UNIMPLEMENTED here:</text>
+  <text x="1524" y="358" class="mono">[policy.compatibility] enable_standalone_activities = false</text>
 
   <rect x="1500" y="438" width="440" height="168" rx="10" fill="#F6F3EE" stroke="#C88D6F" stroke-opacity=".6" stroke-width="1.5" stroke-dasharray="8 5"/>
   <text x="1524" y="470" class="boxtitle">Two tables, one index</text>
@@ -117,7 +117,7 @@
     <text x="120" y="1022" class="mono">Key: clay = the commit path · dashed grey = sweeper / gated machinery · dashed slate-blue = derived visibility</text>
     <text x="120" y="1062" class="body">Why this plane exists: components that need durability without workflow semantics — no event history replay, no task queues,</text>
     <text x="120" y="1086" class="body">no worker round-trips. A standalone activity is state + retry policy + heartbeats, committed fenced, visible beside everything else.</text>
-    <text x="120" y="1126" class="small">Where the compatibility claim sits: of the five CHASM components Temporal ships at v1.31.0 — activity, callback, nexusoperation, scheduler,</text>
+    <text x="120" y="1126" class="small">Where the compatibility claim sits: of the five CHASM components Temporal ships at v1.32.0 — activity, callback, nexusoperation, scheduler,</text>
     <text x="120" y="1146" class="small">workflow — Tokeira answers standalone activities. A registered component is Tokeira-native surface with no upstream counterpart, so it adds</text>
     <text x="120" y="1166" class="small">no public RPC and sits outside that claim. The substrate was archetype-neutral by construction; registration is what made it reachable.</text>
   </g>

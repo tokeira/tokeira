@@ -35,7 +35,7 @@ pub(super) struct Exploration {
 
 /// Run a stored vector without consulting a random source.
 pub(super) async fn replay(case: &ReplayCase) -> Result<Run, HarnessError> {
-    execute(case, TestCluster::replay(case).await?).await
+    Box::pin(execute(case, Box::pin(TestCluster::replay(case)).await?)).await
 }
 
 /// Choose task priorities and their change points from a separate sampling seed.

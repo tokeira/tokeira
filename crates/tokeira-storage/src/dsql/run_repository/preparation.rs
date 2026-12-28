@@ -24,6 +24,12 @@ const READY: i16 = 2;
 const PURGING: i16 = 3;
 const PUBLISHED: i16 = 4;
 const RECONCILED: i16 = 5;
+
+/// A missing hot row alone cannot rule out an invisible bulk write.
+pub(super) const TARGET_OCCUPIED: &str =
+    "SELECT (SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL
+         OR EXISTS (SELECT 1 FROM run_bulk_write WHERE run_key = $1)";
+
 macro_rules! header_select { () => { "SELECT preparation_id,request_key,target_run_key,run_id,started_at_data,source_home,generation,phase,manifest_version,manifest_digest,manifest_data,manifest_parts FROM run_preparation" }; }
 type Header = (
     Uuid,
@@ -63,6 +69,15 @@ impl Record {
             first,
             parts,
         ) = row;
+        // A later manifest may also change the phases and part layout. Check
+        // its version before interpreting either as damage to this layout.
+        if version > 1 {
+            return Err(crate::codec::UnknownStoredForm {
+                kind: "publication header",
+                found: version as u32,
+            }
+            .into());
+        }
         ensure!(
             version == 1 && (UPLOADING..=RECONCILED).contains(&phase) && parts > 0,
             "unsupported publication header"
@@ -174,19 +189,21 @@ impl DsqlRunRepository {
         &self,
         request: &str,
     ) -> Result<Option<PreparationToken>> {
-        let mut permit = self.director.acquire(DbClass::Read).await?;
-        let row = sqlx::query_as::<_, Header>(concat!(header_select!(), " WHERE request_key=$1"))
-            .bind(request)
-            .fetch_optional(permit.connection()?)
-            .await?;
-        row.map(Record::decode)
-            .transpose()
-            .map(|record| record.map(|r| r.token))
+        repeat_read!(self.director, |permit| {
+            let row =
+                sqlx::query_as::<_, Header>(concat!(header_select!(), " WHERE request_key=$1"))
+                    .bind(request)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
+            row.map(Record::decode)
+                .transpose()
+                .map(|record| record.map(|r| r.token))
+        })
     }
 
     pub(super) async fn do_prepare_publication(
         &self,
-        proposed: Box<RunPreparation>,
+        proposed: &RunPreparation,
         fence: WriteFence,
     ) -> Result<PreparationToken> {
         let bytes = proposed.encode()?;
@@ -220,8 +237,10 @@ impl DsqlRunRepository {
                 }
                 record.token
             } else {
-                let (occupied,) = sqlx::query_as::<_, (bool,)>("SELECT EXISTS(SELECT 1 FROM workflow_hot WHERE run_key=$1) OR EXISTS(SELECT 1 FROM run_bulk_write WHERE run_key=$1)")
-                    .bind(state.run_key.0).fetch_one(&mut *tx).await?;
+                let occupied: bool = sqlx::query_scalar(TARGET_OCCUPIED)
+                    .bind(state.run_key.0)
+                    .fetch_one(&mut *tx)
+                    .await?;
                 ensure!(!occupied, "preparation target already has run storage");
                 claim_creation(&mut tx, state.run_key, proposed_token.generation).await?;
                 sqlx::query("INSERT INTO run_preparation(preparation_id,request_key,target_run_key,run_id,started_at_data,source_home,generation,phase,manifest_version,manifest_digest,manifest_data,manifest_parts) VALUES($1,$2,$3,$4,$5,$6,$7,$8,1,$9,$10,$11)")
@@ -239,7 +258,7 @@ impl DsqlRunRepository {
             }
         };
         let publication = self
-            .upload_manifest(&selected, &proposed, &bytes, &fence)
+            .upload_manifest(&selected, proposed, &bytes, &fence)
             .await?;
         if let Some(publication) = publication {
             self.stage_publication(&selected, &publication, &fence)
@@ -314,5 +333,24 @@ impl DsqlRunRepository {
         }
         tx.commit().await?;
         Ok(Some(decoded))
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::*;
+
+    #[test]
+    fn a_later_manifest_is_unknown_even_if_its_phase_does_not_exist_here() {
+        for version in [-1, 0, 1, 2] {
+            let mut row = Header::default();
+            row.8 = version;
+            row.7 = RECONCILED + 1;
+            let error = Record::decode(row).err().expect("invalid header");
+            assert_eq!(
+                crate::codec::UnknownStoredForm::in_chain(&error).is_some(),
+                version > 1
+            );
+        }
     }
 }

@@ -2,11 +2,11 @@
 
 > Release-readiness status for configuration policy and its public documentation.
 > The authoritative operator contract is
-> [`tokeira-configuration.md`](../conformance/v1.31.0/tokeira-configuration.md);
+> [`tokeira-configuration.md`](../conformance/v1.32.0/tokeira-configuration.md);
 > Temporal's complete comparison denominator is
-> [`temporal-configuration.md`](../conformance/v1.31.0/temporal-configuration.md).
+> [`temporal-configuration.md`](../conformance/v1.32.0/temporal-configuration.md).
 
-**Last updated:** 2026-07-26
+**Last updated:** 2026-12-26
 
 ## Release posture
 
@@ -18,7 +18,7 @@ The configuration surface is now machine-accounted rather than estimated:
 - the generated [`config.example.toml`](../../config.example.toml) is parseable and
   resolves to the same Empty Configuration posture;
 - the Feature Catalog is the canonical feature/default/enablement inventory;
-- the verified Temporal v1.31.0 denominator contains 613 production dynamic-setting
+- the verified Temporal v1.32.0 denominator contains 683 production dynamic-setting
   declarations plus 12 relevant static groups;
 - production accepts typed Tokeira policy only. Raw Temporal key names remain confined
   to the conformance-only test bridge.
@@ -31,8 +31,14 @@ deployment-specific action are:
 - DSQL endpoint, region, and runtime roles when
   `infrastructure.storage = "dsql"`;
 - the public gRPC and metrics listener addresses;
-- `policy.nexus_completion.system_callback_url`, which must be reachable from Nexus
-  workers;
+- `policy.nexus_completion.system_callback_url`, to which a node sends the results of
+  Nexus operations that workers handle. It has to lead to a node of the fleet for as long
+  as operations run that were given it, so also after an
+  [upgrade from 0.9.x](../operations/upgrades.md#keep-the-old-callback-address);
+- `policy.nexus_completion.callback_url_template`, the address for the results of
+  operations at external endpoints. External handlers must be able to reach it. Without it
+  no operation at an external endpoint starts. Handlers keep the address that they were
+  given, so it too has to stay the same for as long as their operations run;
 - exact JWT issuer values and grants when authorization is enabled;
 - `[policy.task_queues] enable_fairness = true` when weighted User Fairness is wanted;
 - emergency restrictions, which are break-glass policy and generate warnings.

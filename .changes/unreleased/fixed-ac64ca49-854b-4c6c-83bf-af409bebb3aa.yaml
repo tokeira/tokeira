@@ -1,0 +1,5 @@
+kind: fixed
+body: A Nexus endpoint keeps a description that is present and empty, as in Temporal v1.32.0. It came back as an endpoint without a description.
+time: 2026-12-26T20:30:00+00:00
+custom:
+    Slice: ac64ca49-854b-4c6c-83bf-af409bebb3aa

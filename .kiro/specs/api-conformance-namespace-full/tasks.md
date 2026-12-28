@@ -35,6 +35,19 @@
   - [x] 3.2 Add asynchronous reclaim, delay, and final tombstone removal
     - Retain the tombstone on failure; explicit delay presence wins over the zero default.
     - _Requirements: 3.8, 3.9, 3.12, 3.13, 3.14, 3.15_
+  - [x] 3.3 Reclaim the component executions with the workflow runs
+    - List them from the stored nodes by page, delete each through the component engine,
+      and repeat both parts until a pass finds nothing.
+    - _Requirements: 3.10, 3.11, 3.23, 3.24, 3.25_
+    - DONE. Edge tests cover the cases that the testing strategy names. An engine test
+      deletes a namespace through the public call, and has a second server take one over.
+  - [x] 3.4 Reclaim again before the record goes, once every server has read the namespaces
+    - Wait in the background task only, and afresh on a server that takes over.
+    - Let the wait after a failure grow.
+    - _Requirements: 3.14, 3.20, 3.24, 3.26_
+    - DONE. An engine test has a second server accept a workflow and an activity one second
+      after the deletion. Edge tests cover the takeover, the repeated delete and the waits
+      after failures.
 
 - [x] 4. Implement the OperatorService wire path
   - [x] 4.1 Translate `DeleteNamespaceRequest` without losing selector or duration presence
@@ -115,7 +128,7 @@
     { "id": 0, "tasks": ["1.1", "1.2", "1.3", "1.4", "1.5", "1.6", "2.1"] },
     { "id": 1, "tasks": ["2.2", "5.1", "7.6", "7.7"] },
     { "id": 2, "tasks": ["3.1"] },
-    { "id": 3, "tasks": ["3.2", "4.1", "4.2", "4.3", "4.4"] },
+    { "id": 3, "tasks": ["3.2", "3.3", "4.1", "4.2", "4.3", "4.4"] },
     { "id": 4, "tasks": ["6", "7.1", "7.2", "7.3", "7.4", "7.5"] },
     { "id": 5, "tasks": ["8.1", "8.2", "8.3"] },
     { "id": 6, "tasks": ["8.4", "9"] }

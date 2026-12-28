@@ -1,0 +1,5 @@
+kind: fixed
+body: Deleting a running standalone activity terminates it first, so callers that wait for it on that server get its outcome or NOT_FOUND at once.
+time: 2026-12-26T12:00:00+00:00
+custom:
+    Slice: 86db3fe1-1507-461d-81f5-8f5c2ebd1db6

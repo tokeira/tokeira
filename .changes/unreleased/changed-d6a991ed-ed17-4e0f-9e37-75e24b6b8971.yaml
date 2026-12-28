@@ -1,0 +1,5 @@
+kind: changed
+body: Save every schedule before the upgrade, prepare a copy with the guide's script, and create it again once the last 0.9.x process has stopped. Start batch operations only then, too.
+time: 2026-12-22T15:01:00+00:00
+custom:
+    Slice: d6a991ed-ed17-4e0f-9e37-75e24b6b8971

@@ -200,6 +200,7 @@ fn completion(
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         now: OffsetDateTime::now_utc(),
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }
@@ -223,7 +224,9 @@ async fn reset(
                 new_run_id,
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
-                post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_nexus: false,
+                reapply_exclude_all: false,
+                post_reset_options: Vec::new(),
                 // The runtime reads it at admission.
                 expected_current_run_key: None,
                 reason: "reset".to_string(),

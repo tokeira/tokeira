@@ -1,0 +1,5 @@
+kind: fixed
+body: Where events record principals, those of a batch operation name the server and not the user who started the batch, as v1.32.0 does.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: 9568eff2-f651-448f-8abb-047053092727

@@ -598,7 +598,8 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
       is not open, change that one call, and the sentences in its spec that say "while the start limit is set".
     - _Requirements: 7.4, 7.7, 7.8, 7.9, 7.10, 9.1, 9.2, 9.3, 9.4, 9.5, 9.6, 9.7_
     - DONE — as listed. The gauge's name has the word `engine` because the metric manifest asks for four words after
-      `tokeira_`. No background work reads the start limit yet, so there was no call to change.
+      `tokeira_`. The batches of a node read the state (`NodePace` in `tokeira-edge`), and share one pace while it
+      says overloaded, with or without a limit: `batches_that_overload_a_node_without_starts_share_one_pace`.
 
 - [x] 21. One place a call
   - [x] 21.1 Property test: Property 16 — a call takes one place
@@ -655,8 +656,8 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
     - _Requirements: 3.6, 3.15_
     - DONE — not needed: two numbers meet the rule.
 
-- [ ] 23. Test engines and documents
-  - [ ] 23.1 Every test engine in the default mode
+- [x] 23. Test engines and documents
+  - [x] 23.1 Every test engine in the default mode
     - Remove `crates/tokeira-engine/tests/support/limits_engine.rs`. Its five users (`payload_admission_limits`,
       `run_growth_limits`, `signal_update_limits`, `workflow_task_command_limits` and `continue_as_new_advice`)
       start their engine with `Engine::start()`. They send payloads of a megabyte or more, so they are the test
@@ -676,7 +677,7 @@ tick-loop tests use Tokio's paused time. One test, of the probe, works for 0.2 s
     - _Requirements: 3.12, 3.13, 7.8, 9.4_
     - DONE — as listed.
 
-- [ ] 24. Checkpoint: third PR green
+- [x] 24. Checkpoint: third PR green
   - Run the §10.4 bar. Add a hand-written `changed` changie fragment: new workflow starts are refused only under an
     overload that lasts, and never below ten a second.
 

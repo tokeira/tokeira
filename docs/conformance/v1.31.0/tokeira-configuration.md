@@ -17,9 +17,10 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 
 | Feature | State | Conformance | Temporal maturity | Temporal default | Empty Configuration | Enablement | Scope / mutability |
 |---|---|---|---|---|---|---|---|
-| `activity-executions` — Activity execution management | experimental | in-surface | public-preview | disabled | disabled | toml: `policy.compatibility.enable_standalone_activities = true` | namespace / startup-static |
+| `activity-executions` — Activity execution management | implemented | in-surface | general-availability | enabled | enabled | toml: `policy.compatibility.enable_standalone_activities = true` | namespace / startup-static |
 | `activity-management` — Workflow-scoped activity management | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `activity-task-lifecycle` — Activity task lifecycle | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
+| `archived-visibility` — Archived visibility | implemented | in-surface | general-availability | disabled | disabled | unavailable | cluster / immutable |
 | `authorization` — Authentication, authorization, and principal attribution | implemented | in-surface | general-availability | disabled | disabled | toml: `policy.authorization` | cluster / startup-static |
 | `aws-iam-bearer-authorization` — AWS IAM bearer authorization | implemented | not-applicable | not-applicable | not-applicable | disabled | toml: `policy.authorization.aws_iam` | cluster / startup-static |
 | `batch-operations` — Batch operations | experimental | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
@@ -34,16 +35,19 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 | `nexus-admin` — Nexus endpoint administration | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `nexus-operation-executions` — Nexus operation executions | unsupported | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
 | `nexus-task-transport` — Nexus task transport | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
-| `remote-cluster` — Remote cluster administration | unsupported | in-surface | general-availability | enabled | unavailable | unavailable | not-applicable / not-applicable |
-| `reported-problems-search-attribute` — Workflow task reported problems | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
+| `remote-cluster` — Remote cluster administration | partial | in-surface | general-availability | enabled | conditional | none | not-applicable / immutable |
+| `reported-problems-search-attribute` — Workflow task reported problems | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `schedules` — Schedules | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `scoped-worker-authorization` — Scoped Worker authorization | implemented | not-applicable | not-applicable | not-applicable | disabled | toml: `policy.authorization.jwt.issuers[].worker_scopes or policy.authorization.aws_iam.worker_scopes` | worker, namespace, task-queue / startup-static |
-| `search-attributes` — Search attributes | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
+| `search-attributes` — Search attributes | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `task-queue-management` — Task queue management, priority, and fairness | implemented | in-surface | general-availability | enabled | enabled | public-api: `WorkflowService.UpdateTaskQueueConfig` | task-queue / durable-live-api |
 | `user-fairness` — Task queue User Fairness | implemented | in-surface | general-availability | disabled | disabled | toml: `policy.task_queues.enable_fairness = true` | cluster, task-queue / startup-static |
+| `v132-activity-execution-operators` — Activity execution operators | implemented | out-of-surface | absent | not-applicable | enabled | none | not-applicable / immutable |
+| `v132-count-workers` — Worker count | implemented | out-of-surface | absent | not-applicable | enabled | none | not-applicable / immutable |
+| `v132-time-skipping-poll` — Workflow time-skipping poll | implemented | out-of-surface | absent | not-applicable | unavailable | unavailable | not-applicable / not-applicable |
 | `visibility` — Workflow visibility | partial | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `worker-compute-controller` — Worker Compute Controller | experimental | out-of-surface | experimental | disabled | disabled | toml: `policy.worker_compute.enabled = true` | cluster / startup-static |
-| `worker-config` — Worker configuration | unsupported | in-surface | general-availability | enabled | unavailable | unavailable | not-applicable / not-applicable |
+| `worker-config` — Worker configuration | implemented | in-surface | general-availability | disabled | disabled | unavailable | namespace / immutable |
 | `worker-deployments` — Worker deployments | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
 | `worker-deployments-pre-release` — Worker deployments pre-release additions | experimental | out-of-surface | experimental | conditional | enabled | none | not-applicable / immutable |
 | `worker-heartbeats` — Worker heartbeats and live inventory | implemented | in-surface | general-availability | enabled | enabled | none | not-applicable / immutable |
@@ -63,11 +67,11 @@ An empty TOML document is valid. It selects Tokeira's documented safe defaults: 
 
 ### Activity execution management (`activity-executions`)
 
-Standalone (CHASM) activity execution — the first CHASM component. A v1.31.0 feature gated per-namespace by `activity.enableStandalone` (default off); disabled it answers UNIMPLEMENTED (`chasm/lib/activity/frontend.go:36 @ v1.31.0`), enabled it is served, so default conformance is preserved. Tokeira's enable is a server-start config (`policy.compatibility.enable_standalone_activities`), server-uniform and not runtime-injectable: the functional harness's dynamic-config override path is unsupported, so SA functional tests run under the server's start-time setting.
+Standalone activities and delayed starts are enabled by default (chasm/lib/activity/config.go:11-15,31-35 @ v1.32.0). The server-wide policy accepts an explicit opt-out. Disabled requests return UNIMPLEMENTED (chasm/lib/activity/frontend.go:41,97-100 @ v1.32.0).
 
-- Guidance: Set [policy.compatibility].enable_standalone_activities = true and restart tokeirad.
+- Guidance: Standalone activities are enabled by default. To disable them, set [policy.compatibility].enable_standalone_activities = false and restart tokeirad.
 - Prerequisites: none
-- Evidence: manual-review `chasm-foundation spec; ground-truthed to chasm/lib/activity/{frontend.go,statemachine.go,config.go} @ v1.31.0`
+- Evidence: manual-review `chasm/lib/activity/config.go:11-15,31-35 @ v1.32.0`
 
 ### Workflow-scoped activity management (`activity-management`)
 
@@ -84,6 +88,14 @@ Activity polling, heartbeats, and terminal responses exist, but strict Temporal 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
 - Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
+
+### Archived visibility (`archived-visibility`)
+
+The default refusal only. After namespace validation ListArchivedWorkflowExecutions returns INVALID_ARGUMENT with ‘Cluster is not configured for visibility archival.’, as Temporal v1.32.0 does on a cluster without visibility archival. A page size over 10000 is refused first, with ‘PageSize is larger than allowed 10000.’.
+
+- Guidance: Visibility archival is not available. There is no setting to enable it.
+- Prerequisites: none
+- Evidence: test `crates/tokeira-edge/src/grpc/workflow_service/tests/visibility.rs::archived_listing_is_refused_without_reading_the_store`; manual-review `service/frontend/workflow_handler.go:2768-2784 @ v1.32.0`; manual-review `common/archiver/archival_metadata.go:155-163,188-192 @ v1.32.0`
 
 ### Authentication, authorization, and principal attribution (`authorization`)
 
@@ -151,7 +163,7 @@ WorkflowService and OperatorService google.api.http annotations are discovered f
 
 ### Legacy visibility (`legacy-visibility`)
 
-The deprecated ScanWorkflowExecutions RPC is excluded; the still-served ListOpen, ListClosed, and ListArchived RPCs belong to the ordinary visibility feature.
+The deprecated ScanWorkflowExecutions RPC is excluded; the still-served ListOpen and ListClosed RPCs belong to the ordinary visibility feature.
 
 - Guidance: Excluded because Temporal v1.31.0 marks this surface deprecated and provides a GA replacement.
 - Prerequisites: none
@@ -183,7 +195,7 @@ Nexus endpoint CRUD, optimistic update, pagination, validation, and namespace-sa
 
 ### Nexus operation executions (`nexus-operation-executions`)
 
-These eight RPCs exist only in vendored API v1.62.11 and are absent from the v1.31.0 server's API v1.62.8.
+These eight RPCs are outside the v1.31.0 claim. After namespace validation they return UNIMPLEMENTED with the stock v1.32.0 refusal ‘Standalone Nexus operation is disabled’ (.kiro/specs/v132-nexus/).
 
 - Guidance: Absent from Temporal v1.31.0/API v1.62.8 and outside this compatibility claim.
 - Prerequisites: none
@@ -199,23 +211,23 @@ The three v1.31.0 Nexus worker transport RPCs and workflow operation lifecycle a
 
 ### Remote cluster administration (`remote-cluster`)
 
-Multi-cluster administration is outside the current deployment model.
+ListClusters returns the configured local cluster. Adding, updating and removing remote clusters are unsupported.
 
-- Guidance: Unavailable in Tokeira; no production enablement mechanism exists.
+- Guidance: ListClusters returns the local cluster. AddOrUpdateRemoteCluster and RemoveRemoteCluster return UNIMPLEMENTED.
 - Prerequisites: none
-- Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
+- Evidence: test `tokeira-engine list_clusters_uses_the_running_engines_configuration, service/frontend/operator_handler.go:714-750 @ v1.32.0`
 
 ### Workflow task reported problems (`reported-problems-search-attribute`)
 
-Describe derives the v1.31.0 TemporalReportedProblems KeywordList from kernel-state consecutive-problem accounting (failures and start-to-close timeouts, sticky-suppressed and cleared on WFT success, per failWorkflowTask @ v1.31.0) at the pinned default threshold of five; the last non-transient problem supplies the Failed or TimedOut category pair. The accumulator is durable with the run's hot state. Visibility-index projection of the attribute (v1.31.0 upserts it for ListWorkflowExecutions) remains open — the attribute currently surfaces on Describe only.
+Describe, List and Count share the TemporalReportedProblems KeywordList. Five consecutive counted workflow task failures or start-to-close timeouts expose the last non-transient category and cause. A successful task clears the pair (service/history/workflow/workflow_task_state_machine.go:873-878,1048-1093 @ v1.32.0).
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
-- Evidence: test `crates/tokeira-runtime/src/runtime/mod.rs::reported_problem_appears_at_default_threshold_and_carries_latest_cause`; test `apps/tokeirad/src/lib.rs::reported_problem_search_attribute_has_exact_v131_keyword_list`
+- Evidence: test `crates/tokeira-runtime/src/runtime/mod.rs::reported_problem_appears_at_default_threshold_and_carries_latest_cause`; test `crates/tokeira-engine/src/manual/tests/attributes.rs::reported_problems_match_describe_list_and_count_until_success`
 
 ### Schedules (`schedules`)
 
-The public v1.31.0 schedule behavior is conformance-tested; the native schedule store remains process-local, so restart durability is still open.
+The public v1.31.0 schedule behavior is conformance-tested. Schedules are stored durably, and any node serves and drives them, through restarts too.
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
@@ -231,11 +243,11 @@ Tokeira-native, presence-activated credential attenuation limits a standard SDK 
 
 ### Search attributes (`search-attributes`)
 
-Search-attribute administration interacts with visibility projection and remains experimental.
+Operators can add, list and remove custom search attributes by namespace. Values stay with their name. Visibility writes and workflow Describe use the current registered type.
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
-- Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
+- Evidence: test `tokeira-engine remove_search_attributes_controls_queries_and_returned_values, service/frontend/operator_handler.go:412-467 @ v1.32.0`
 
 ### Task queue management, priority, and fairness (`task-queue-management`)
 
@@ -252,6 +264,30 @@ Weighted within-priority handout is disabled by default, preserves metadata whil
 - Guidance: Set [policy.task_queues].enable_fairness = true and restart tokeirad; use UpdateTaskQueueConfig for per-key weights and rates.
 - Prerequisites: `Priority-aware delivery (enabled by default)`
 - Evidence: test `crates/tokeira-edge/tests/grpc_new_endpoints.rs::priority_orders_workflow_polls_and_projects_real_band_stats_via_grpc`; test `crates/tokeira-runtime/src/task_ordering.rs property tests`; test `Temporal functional corpus TestPrioritySuite, TestFairnessSuite, and TestFairnessAutoEnableSuite @ v1.31.0`
+
+### Activity execution operators (`v132-activity-execution-operators`)
+
+Workflow activities support pause, unpause, reset and options updates. Standalone requests receive the v1.32.0 default refusal.
+
+- Guidance: Supply a workflow ID to operate on a workflow activity. Standalone operator commands are disabled.
+- Prerequisites: none
+- Evidence: manual-review `.kiro/specs/v132-standalone-activities/`; manual-review `chasm/lib/activity/frontend.go:450-570 @ v1.32.0`
+
+### Worker count (`v132-count-workers`)
+
+Counts live workers matching the ListWorkers query and system-worker selection before paging.
+
+- Guidance: Enabled by default and outside the v1.31.0 compatibility claim.
+- Prerequisites: none
+- Evidence: manual-review `.kiro/specs/v132-batch-operations-and-workers/`; manual-review `service/frontend/workflow_handler.go:7416-7435 @ v1.32.0`
+
+### Workflow time-skipping poll (`v132-time-skipping-poll`)
+
+Stock v1.32.0 rejection only. After execution and namespace checks the poll returns UNIMPLEMENTED because frontend.WorkflowTimeSkippingEnabled defaults to false.
+
+- Guidance: Absent from Temporal v1.31.0/API v1.62.8 and outside this compatibility claim.
+- Prerequisites: none
+- Evidence: manual-review `.kiro/specs/v132-gated-surfaces/`; manual-review `service/frontend/workflow_handler.go:7608-7625 @ v1.32.0`; manual-review `common/dynamicconfig/constants.go:3639-3643 @ v1.32.0`
 
 ### Workflow visibility (`visibility`)
 
@@ -271,11 +307,11 @@ The opt-in controller activates only remote Nexus providers with the no-sync sca
 
 ### Worker configuration (`worker-config`)
 
-FetchWorkerConfig and UpdateWorkerConfig remain unsupported; live worker inventory belongs to worker-heartbeats.
+FetchWorkerConfig and UpdateWorkerConfig return UNIMPLEMENTED with the command name before request validation, as Temporal v1.32.0 does with worker commands disabled.
 
-- Guidance: Unavailable in Tokeira; no production enablement mechanism exists.
+- Guidance: Worker commands are disabled in every namespace. There is no setting to enable them.
 - Prerequisites: none
-- Evidence: manual-review `docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md`
+- Evidence: manual-review `.kiro/specs/v132-gated-surfaces/`; manual-review `service/frontend/workflow_handler.go:7491-7503 @ v1.32.0`; manual-review `common/dynamicconfig/constants.go:3622-3626 @ v1.32.0`
 
 ### Worker deployments (`worker-deployments`)
 
@@ -375,7 +411,7 @@ Start and signal-with-start are accepted as core surfaces, but the server compat
 
 ### Workflow task lifecycle (`workflow-task-lifecycle`)
 
-Workflow task polling and completion are core SDK paths. Completion-owned eager activities use the deployment-wide policy.compatibility.enable_activity_eager_execution setting, off by default, with no per-response limit. The current matrix shape records sdk_metadata as the primary capability; upsert_memo is preserved by the baseline until multi-capability matrix entries are introduced.
+Workflow task polling and completion are core SDK paths. Completion-owned eager activities use the deployment-wide policy.compatibility.enable_activity_eager_execution setting, on by default, with no per-response limit. The current matrix shape records sdk_metadata as the primary capability; upsert_memo is preserved by the baseline until multi-capability matrix entries are introduced.
 
 - Guidance: Enabled with an empty production configuration.
 - Prerequisites: none
@@ -405,7 +441,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `infrastructure.dsql.admin_role_arn` | infrastructure | `<unset>` | no | yes | — | Provisioning identity for DSQL administrative operations. |
 | `infrastructure.dsql.conn_lease_table` | infrastructure | `<unset>` | no | yes | — | No longer used; still accepted so existing configurations load, ignored with a warning at startup. |
 | `infrastructure.dsql.endpoint` | infrastructure | `<unset>` | yes | yes | — | Required when storage is dsql; normally written by the provisioner. |
-| `infrastructure.dsql.migration_policy` | infrastructure | `<unset>` | no | yes | — | Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused. |
+| `infrastructure.dsql.migration_policy` | infrastructure | `<unset>` | no | yes | — | On a served DSQL store, unset or automatic prepares missing migrations. validate_only refuses to start if any are missing. Create empty stores with tkr schema setup. |
 | `infrastructure.dsql.rate_limiter_table` | infrastructure | `<unset>` | no | yes | — | DynamoDB table holding the fleet's DSQL connection ledger, in the cluster's Region; unset, {cluster_name}-dsql-rate-limiter. Key pk (string), time to live on ttl_epoch. The engine needs dynamodb:GetItem, dynamodb:UpdateItem and dynamodb:BatchGetItem on it; a node that has never read it starts but opens no DSQL connections. It also needs servicequotas:GetServiceQuota on the DSQL connection quota, and a hard open-file limit of at least 65,536 to hold its fair share of the cluster's connections; see What the Engine Needs Where It Runs in docs/architecture/060-connection-management.md. |
 | `infrastructure.dsql.readonly_role_arn` | infrastructure | `<unset>` | no | yes | — | Read-only identity for inspection tooling. |
 | `infrastructure.dsql.region` | infrastructure | `<unset>` | no | yes | — | Optional DSQL signing region; defaults to infrastructure.region. |
@@ -434,7 +470,7 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `infrastructure.placement.bundle_count` | infrastructure | `1` | no | yes | — | Placement bundle count; must equal shard_count. Unequal counts fail startup; automatic repartitioning is not supported. |
 | `infrastructure.placement.controller_endpoint` | infrastructure | `<unset>` | no | yes | — | Placement-controller endpoint; absence selects the single-node path. |
 | `infrastructure.placement.hash_version` | infrastructure | `1` | no | yes | — | Pinned placement hash algorithm version. |
-| `infrastructure.placement.heartbeat_interval_ms` | infrastructure | `5000` | no | yes | — | Node membership heartbeat interval. |
+| `infrastructure.placement.heartbeat_interval_ms` | infrastructure | `5000` | no | yes | — | Time between a node's heartbeats to its placement controller; above 5000 it acts as 5000. |
 | `infrastructure.placement.node_host` | infrastructure | `"127.0.0.1"` | no | yes | — | Advertised node host; TOKEIRA_NODE_HOST may supply a per-pod value. |
 | `infrastructure.placement.node_port` | infrastructure | `<unset>` | no | yes | — | Advertised node port; defaults to the gRPC listener port. |
 | `infrastructure.placement.partition_count` | infrastructure | `16` | no | yes | — | Storage partition count; the DSQL profile promotes the legacy default to 4. |
@@ -466,31 +502,33 @@ All accepted production leaves are listed below. Fields are startup-static; chan
 | `policy.authorization.jwt.issuers[].worker_scopes[].namespace` | Tokeira native | `""` | yes | yes | `scoped-worker-authorization` | Exact namespace name authorized for the scoped Worker. |
 | `policy.authorization.jwt.issuers[].worker_scopes[].task_queues` | Tokeira native | `[]` | yes | yes | `scoped-worker-authorization` | Non-empty exact normal task-queue allowlist; sticky aliases are not configured. |
 | `policy.authorization.principal_attribution` | configured parity | `false` | no | yes | `authorization` | Write the authenticated principal to server-authored history metadata. |
-| `policy.compatibility.enable_activity_eager_execution` | configured parity | `false` | no | yes | `workflow-task-lifecycle` | Enable eager activity execution for every namespace; off by default. |
-| `policy.compatibility.enable_standalone_activities` | configured parity | `false` | no | yes | `activity-executions` | Enable the v1.31.0 preview standalone-activity surface. |
+| `policy.compatibility.enable_activity_eager_execution` | configured parity | `true` | no | yes | `workflow-task-lifecycle` | Enable eager activity execution for every namespace; on by default. |
+| `policy.compatibility.enable_standalone_activities` | configured parity | `true` | no | yes | `activity-executions` | Enable standalone activities by default as in chasm/lib/activity/config.go:11-15 @ v1.32.0. |
 | `policy.compatibility.enable_standalone_activity_callbacks` | configured parity | `false` | no | yes | `activity-executions` | Enable standalone-activity callbacks; requires standalone activities. |
 | `policy.default_retention_days` | stock parity | `30` | no | yes | `namespace-management` | Default workflow-history retention for newly created namespaces. |
 | `policy.http_api.additional_forwarded_headers` | configured parity | `[]` | no | yes | `http-json-api` | Additional exact or trailing-star header rules forwarded to gRPC. |
 | `policy.http_api.allowed_hosts` | stock parity | `["*"]` | no | yes | `http-json-api` | Case-sensitive host patterns admitted by the HTTP/JSON gateway. |
 | `policy.namespace_creation` | configured parity | `"open"` | no | yes | `namespace-management` | Choose open or controlled namespace creation. |
+| `policy.nexus_completion.callback_url_template` | configured parity | `<unset>` | no | yes | `nexus-task-transport` | Set a frontend URL reachable by external Nexus handlers, such as https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback. Only {{.NamespaceName}} and {{.NamespaceID}} expand. Without it, even synchronous external operations cannot start. |
 | `policy.nexus_completion.http_addr` | Tokeira native | `"127.0.0.1:7253"` | no | yes | `nexus-task-transport` | Inbound Nexus completion-callback listener. |
 | `policy.nexus_completion.retry_backoff_coefficient` | stock parity | `2.0` | no | yes | `nexus-task-transport` | Asynchronous Nexus completion retry multiplier. |
 | `policy.nexus_completion.retry_initial_interval_ms` | stock parity | `1000` | no | yes | `nexus-task-transport` | Initial asynchronous Nexus completion retry interval. |
 | `policy.nexus_completion.retry_max_attempts` | Tokeira native | `0` | no | yes | `nexus-task-transport` | Zero preserves v1.31.0's unbounded retry horizon; positive values impose a safety cap. |
 | `policy.nexus_completion.retry_max_interval_ms` | stock parity | `3600000` | no | yes | `nexus-task-transport` | Maximum asynchronous Nexus completion retry interval. |
 | `policy.nexus_completion.system_callback_url` | Tokeira native | `"http://127.0.0.1:7253"` | no | yes | `nexus-task-transport` | Callback URL that must be reachable from Nexus workers. |
-| `policy.nexus_endpoint_limits.description_max_size` | stock parity | `20000` | no | yes | `nexus-admin` | Maximum encoded Nexus endpoint description size. |
-| `policy.nexus_endpoint_limits.external_url_max_length` | stock parity | `4096` | no | yes | `nexus-admin` | Maximum external Nexus URL length. |
+| `policy.nexus_endpoint_limits.description_max_size` | stock parity | `20000` | no | yes | `nexus-admin` | Maximum encoded Nexus endpoint description size in bytes, at most 983,040. |
+| `policy.nexus_endpoint_limits.external_url_max_length` | stock parity | `4096` | no | yes | `nexus-admin` | Maximum external Nexus URL length in bytes, at most 983,040. |
 | `policy.nexus_endpoint_limits.list_default_page_size` | stock parity | `100` | no | yes | `nexus-admin` | Default Nexus endpoint list page size. |
 | `policy.nexus_endpoint_limits.list_max_page_size` | stock parity | `1000` | no | yes | `nexus-admin` | Maximum Nexus endpoint list page size. |
 | `policy.nexus_endpoint_limits.name_max_length` | stock parity | `200` | no | yes | `nexus-admin` | Maximum Nexus endpoint name length. |
-| `policy.nexus_endpoint_limits.task_queue_max_length` | stock parity | `1000` | no | yes | `nexus-admin` | Maximum Nexus worker task-queue name length. |
+| `policy.nexus_endpoint_limits.task_queue_max_length` | stock parity | `1000` | no | yes | `nexus-admin` | Maximum Nexus worker task-queue name length in bytes, at most 983,040. |
 | `policy.quotas.max_signal_payload_bytes` | configured parity | `4194304` | no | yes | `workflow-signal` | Maximum admitted signal payload size. |
 | `policy.quotas.max_workflow_timeout_seconds` | configured parity | `315360000` | no | yes | `workflow-start` | Maximum admitted workflow execution timeout. |
 | `policy.snapshot.interval_ms` | Tokeira native | `<unset>` | yes | yes | — | Positive cadence for refreshing the embedded-engine snapshot file. |
 | `policy.snapshot.location` | Tokeira native | `<unset>` | yes | yes | — | Embedded-engine snapshot file; the optional section is disabled when absent. |
 | `policy.task_queues.enable_fairness` | configured parity | `false` | no | yes | `user-fairness` | Opt in to weighted User Fairness; priority remains enabled. |
 | `policy.worker_compute.enabled` | Tokeira native | `false` | no | yes | `worker-compute-controller` | Enable the experimental remote Worker Compute Controller; configured providers may create billable capacity. |
+| `runtime.successor` | Tokeira native | `false` | no | yes | — | Wait without a limit for the process that holds the store, and take over as soon as it has stopped. Without it a start beside another process gives up after 80 seconds. It may stay set: a process that finds nobody starts as usual. But a second process that was started by mistake then waits too, and takes over when the first one stops, which upgrades the store if the second is newer. Only on DSQL and without infrastructure.placement.controller_endpoint. Remove the section before you go back to a release before 1.32, which refuses it. |
 
 ## Scoped Worker authorization
 

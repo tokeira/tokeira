@@ -19,14 +19,14 @@ use tokeira_runtime::{
 
 use async_trait::async_trait;
 use http::{HeaderMap, Request as HttpRequest, Response as HttpResponse};
-pub(super) use repository::Repository;
+pub(crate) use repository::{Repository, TakeCall};
 use std::{
     collections::BTreeMap,
     fmt,
     future::Future,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicI64, AtomicU8, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
@@ -36,10 +36,12 @@ use time::OffsetDateTime;
 use tokeira_auth::{AuthPrincipal, Claims};
 use tokeira_clock::Clock;
 use tokeira_edge::{
-    Action, EdgeContext, EdgeError, EdgeInterceptors, EdgeResult, InMemoryNamespaceCache,
-    NamespaceCache, ResolvedNamespace, RoutingCache, WorkflowService,
+    Action, CacheBackedRouter, EdgeContext, EdgeError, EdgeInterceptors, EdgeResult, EdgeRouter,
+    InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace, RouteTarget, RoutingCache,
+    WorkflowService,
     grpc::{
         runtime_adapter::RuntimeAdapter,
+        version_pollers::RemotePollRecords,
         workflow_dispatch::{RemoteWorkflowTaskStarter, WorkflowTaskDispatchGrpc},
         workflow_offer::{OFFER_PATH, PeerOfferEndpoint, delivery::PeerWorkflowOfferSink},
         workflow_service::WorkflowServiceGrpc,
@@ -62,9 +64,9 @@ use tokeira_runtime::{
 };
 use tokeira_storage::{InMemoryStore, RunRepository};
 use tokeira_types::{
-    BundleOwner, IncarnationId, NodeEndpoint, PlacementConfig, QueueKey, RoutingSnapshot, RunKey,
-    ShardEpoch, ShardId, TaskKind, bundle_for_partition, execution_home_bundle,
-    workflow_queue_partition,
+    BundleOwner, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, QueueKey,
+    RoutingSnapshot, RunKey, ShardEpoch, ShardId, TaskKind, bundle_for_partition,
+    execution_home_bundle, workflow_queue_partition,
 };
 use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::TcpListenerStream;
@@ -120,6 +122,36 @@ impl Authenticator for WorkerPolicy {
             return Err(EdgeError::Unauthorized("wrong namespace".into()));
         }
         Ok(None)
+    }
+}
+
+/// Routes worker replies as production does once [`Node::route_replies`] names
+/// the node; until then every call stays on the node it reached. Polls always
+/// stay, so a test chooses the node that parks them.
+#[derive(Debug, Default)]
+struct ReplyRouter(OnceLock<CacheBackedRouter>);
+#[async_trait]
+impl EdgeRouter for ReplyRouter {
+    fn routes_locally(&self) -> bool {
+        self.0.get().is_none()
+    }
+    async fn route_workflow(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &str,
+    ) -> EdgeResult<RouteTarget> {
+        match self.0.get() {
+            Some(router) => router.route_workflow(namespace_id, workflow_id).await,
+            None => Ok(RouteTarget::Local),
+        }
+    }
+    async fn route_task_queue(
+        &self,
+        _: NamespaceId,
+        _: &str,
+        _: TaskKind,
+    ) -> EdgeResult<RouteTarget> {
+        Ok(RouteTarget::Local)
     }
 }
 
@@ -407,6 +439,7 @@ pub(super) struct Node<R: RunRepository + 'static> {
     pub(super) start_faults: Arc<Faults>,
     pub(super) starts: Arc<Mutex<Vec<wire::StartActivityTaskRequest>>>,
     pub(super) activity_receipts: mpsc::UnboundedReceiver<ActivityReceipt>,
+    replies: Arc<ReplyRouter>,
 }
 impl<R: RunRepository + 'static> fmt::Debug for Node<R> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -519,11 +552,20 @@ async fn node_with_activity<R: RunRepository + 'static>(
         .insert(ResolvedNamespace::default())
         .await
         .unwrap();
+    let cache = Arc::new(RoutingCache::new(placement()));
+    // No route names the nil node, so every release crosses the wire.
+    let poll_records = RemotePollRecords::new(
+        cache.clone(),
+        IncarnationId(uuid::Uuid::nil()),
+        peer.clone(),
+    )
+    .with_peer_connector(Arc::new(tonic::transport::Endpoint::connect_lazy));
     let policy = Arc::new(WorkerPolicy::default());
     let interceptors = Arc::new(
         EdgeInterceptors::configured(namespaces.clone(), policy.clone(), false)
             .with_clock(runtime.clock().clone()),
     );
+    let replies = Arc::new(ReplyRouter::default());
     let workflow = WorkflowService::new_with_buffered_queries_and_history_wait_registry(
         Arc::new(RuntimeAdapter::new(runtime.clone())),
         Arc::new(tokeira_edge::InMemoryExecutionResolver::new()),
@@ -537,12 +579,12 @@ async fn node_with_activity<R: RunRepository + 'static>(
         runtime.buffered_queries(),
         runtime.broker(),
         tokeira_edge::LongPollGate::new(None),
-        Arc::new(tokeira_edge::LocalOnlyRouter),
+        replies.clone(),
         tokeira_edge::HistoryWaitRegistry::default(),
-    );
-    let service =
-        WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone(), workflow.clone())
-            .with_peer(Some(peer.clone()));
+    )
+    .with_peer_poll_records(Some(Arc::new(poll_records)));
+    let service = WorkflowTaskDispatchGrpc::new(runtime.clone(), interceptors.clone())
+        .with_peer(Some(peer.clone()));
     let faults = Arc::new(Faults::default());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
@@ -587,7 +629,6 @@ async fn node_with_activity<R: RunRepository + 'static>(
             .await
             .unwrap();
     });
-    let cache = Arc::new(RoutingCache::new(placement()));
     runtime.set_workflow_task_starter(Arc::new(RemoteWorkflowTaskStarter::new(cache.clone())));
     let (receipts, receive) = mpsc::unbounded_channel();
     runtime.set_workflow_offer_sink(Arc::new(ObservedSink {
@@ -622,9 +663,25 @@ async fn node_with_activity<R: RunRepository + 'static>(
         cancel,
         server,
         receipts: receive,
+        replies,
     }
 }
 impl<R: RunRepository + 'static> Node<R> {
+    /// Send worker replies for runs of other nodes to their owners, as the node
+    /// at `index` of the placements that [`route`] installs.
+    pub(super) fn route_replies(&self, index: usize) {
+        let node_id = IncarnationId(uuid::Uuid::from_u128(index as u128 + 1));
+        let homes = self.runtime.clone();
+        self.replies
+            .0
+            .set(CacheBackedRouter::new(
+                self.cache.clone(),
+                node_id,
+                move |home| homes.holds_execution_home(home),
+            ))
+            .expect("the node is named once");
+    }
+
     pub(super) async fn activity_receipt(&mut self) -> ActivityReceipt {
         tokio::time::timeout(Duration::from_secs(3), self.activity_receipts.recv())
             .await
@@ -808,7 +865,6 @@ fn start_dto() -> tokeira_edge::translate::StartWorkflowExecutionRequest {
         completion_callback_limit: usize::MAX,
         user_metadata: None,
         links: Vec::new(),
-        eager_worker_deployment_options: None,
         workflow_execution_timeout: None,
         workflow_run_timeout: None,
         workflow_task_timeout: None,
@@ -820,6 +876,8 @@ fn start_dto() -> tokeira_edge::translate::StartWorkflowExecutionRequest {
         on_conflict_options: None,
         priority: None,
         cron_schedule: None,
+        continued_failure: None,
+        last_completion_result: None,
         own_refusal: None,
         run_key: None,
         run_id: None,

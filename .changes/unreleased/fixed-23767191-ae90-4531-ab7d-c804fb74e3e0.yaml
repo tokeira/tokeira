@@ -1,0 +1,5 @@
+kind: fixed
+body: On a worker deployment, a query that waited for a workflow task reaches a worker of the run's version once the task or the run ends. It used to time out.
+time: 2026-12-24T18:04:00+00:00
+custom:
+    Slice: 23767191-ae90-4531-ab7d-c804fb74e3e0

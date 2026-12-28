@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 /// Behavioural authority for this catalog, independent of the vendored API version.
-pub const TAG: &str = "v1.31.0";
+pub const TAG: &str = "v1.32.0";
 /// Resolved annotated-tag commit read from the reference repository.
-pub const COMMIT: &str = "83881961df2bad7d78d93a2d50778dbc8bd1a2fc";
+pub const COMMIT: &str = "d94e34a1ebba5410a2e7d07119a76896909591aa";
 
 /// Inclusive, one-based source evidence for one decision row.
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -1,0 +1,5 @@
+kind: fixed
+body: Worker listings, counts and descriptions include workers that send heartbeats to another node in the same namespace, including during rolling upgrades.
+time: 2026-12-20T16:33:13+00:00
+custom:
+    Slice: 7b53ec91-68eb-4bff-b0cc-32632ad9fb02

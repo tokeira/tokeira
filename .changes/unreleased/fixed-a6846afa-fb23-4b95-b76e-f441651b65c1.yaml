@@ -1,0 +1,5 @@
+kind: fixed
+body: List and Count match TemporalReportedProblems after five consecutive workflow task failures or timeouts and stop matching after a successful task.
+time: 2026-12-19T16:14:23+00:00
+custom:
+    Slice: a6846afa-fb23-4b95-b76e-f441651b65c1

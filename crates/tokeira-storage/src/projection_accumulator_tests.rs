@@ -17,6 +17,7 @@ use crate::{
         prepare_workflow_projection, seed_workflow_projection_accumulator,
         seed_workflow_projection_accumulator_from_newer,
     },
+    previous_release::{self, forms, tests::values::upgraded},
     projection_accumulator_oracle::{
         legacy_codec, legacy_workflow_projection_context_with_previous as legacy_image,
         workflow_projection_context as expected_image,
@@ -129,6 +130,8 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
         priority: None,
     };
     let mut history = vec![HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: 1,
         happened_at: state.started_at,
         kind: start,
@@ -144,6 +147,8 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
                 attempt: 1,
             },
             HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 logical_seq,
                 scheduled_event_id: scheduled,
                 attempt: 1,
@@ -154,6 +159,7 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
                 suggest_continue_as_new_reasons: Vec::new(),
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
             HistoryEventKind::WorkflowTaskCompleted {
@@ -174,6 +180,8 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
         ];
         for kind in kinds {
             history.push(HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id: history.len() as i64 + 1,
                 happened_at: state.started_at,
                 kind,
@@ -184,7 +192,11 @@ pub(crate) fn reset_history(state: &WorkflowState) -> Vec<HistoryEvent> {
 }
 
 /// Execute the frozen old reader, previous-image fold, and tag-dropping writer.
-pub(crate) fn legacy_step(
+///
+/// Releases before 0.6.0 wrote like this. None of them can read a run that 0.9.1
+/// has written or converted, because they refuse its envelope version, so this
+/// only makes the past of a run: see [`converted_run`].
+fn legacy_step(
     state: &WorkflowState,
     previous: Option<&ProjectionContext>,
     observation: &Observation,
@@ -205,20 +217,104 @@ pub(crate) fn legacy_step(
     (decoded, context)
 }
 
-async fn memory_legacy_step(store: &InMemoryStore, key: RunKey, observation: &Observation) {
+/// What 0.9.1 leaves of a run, in its own bytes.
+pub(crate) struct PreviousReleaseWrite {
+    pub(crate) state: Vec<u8>,
+    /// The transition that the run's newest image belongs to.
+    pub(crate) image_seq: TransitionSeq,
+    pub(crate) image: Vec<u8>,
+}
+
+impl PreviousReleaseWrite {
+    fn of(state: &WorkflowState, image_seq: TransitionSeq, image: &ProjectionContext) -> Self {
+        let state = forms::of_workflow_state(state).value.unwrap();
+        let image = forms::of_projection_context(image).value.unwrap();
+        Self {
+            state: previous_release::encode_workflow_state(&state).unwrap(),
+            image_seq,
+            image: previous_release::codec::encode(&image).unwrap(),
+        }
+    }
+}
+
+/// A run that a release before 0.6.0 wrote last and 0.9.1 has converted since.
+///
+/// The old release kept the used versions only in the image. The conversion adds
+/// the outbound part and one transition, writes no image and may change nothing
+/// else, so the list stays missing from the state until the run's next write
+/// (`validate_write`, crates/tokeira-storage/src/outbound_upgrade.rs @ v0.9.1).
+pub(crate) fn converted_run(
+    start: &WorkflowState,
+    start_image: ProjectionContext,
+    observations: &[Observation],
+    history_size: i64,
+) -> PreviousReleaseWrite {
+    let (mut state, mut image) = (start.clone(), start_image);
+    for observation in observations {
+        (state, image) = legacy_step(&state, Some(&image), observation, history_size);
+    }
+    assert!(state.used_worker_deployment_versions.is_none() && state.outbound.is_none());
+    let image_seq = state.transition_seq;
+    state.outbound = Some(tokeira_kernel::OutboundState::default());
+    state.transition_seq = image_seq.next();
+    PreviousReleaseWrite::of(&state, image_seq, &image)
+}
+
+/// The run's next recorded completion, by 0.9.1: it takes the run over from the
+/// `stored` row, whichever release wrote that, and from the run's newest image.
+///
+/// 0.9.1 seeds a missing list from that image when it loads the run, and refuses to
+/// commit a run without one, so all it writes has the list
+/// (crates/tokeira-storage/src/dsql/run_repository/load.rs and
+/// `prepare_workflow_projection`, crates/tokeira-storage/src/api.rs @ v0.9.1).
+pub(crate) fn previous_release_step(
+    key: RunKey,
+    stored: &[u8],
+    newest: Option<&ProjectionContext>,
+    observation: &Observation,
+    history_size: i64,
+) -> PreviousReleaseWrite {
+    let read = previous_release::decode_workflow_state(key, stored).unwrap();
+    // The oracle and the kernel's bookkeeping are the same in both releases for these
+    // runs, but they take this release's type.
+    let mut next = upgraded(&read);
+    next.used_worker_deployment_versions
+        .get_or_insert_with(|| newest.map(image_versions).unwrap_or_default());
+    next.transition_seq = next.transition_seq.next();
+    complete(&mut next, observation);
+    let image = expected_image(&next, history_size).unwrap();
+    PreviousReleaseWrite::of(&next, next.transition_seq, &image)
+}
+
+async fn memory_converted_run(store: &InMemoryStore, key: RunKey, observations: &[Observation]) {
     let mut durable = store.inner.lock().await;
-    let previous = durable.latest_image(key).map(|record| &record.context);
-    let (mut state, context) = legacy_step(
+    let write = converted_run(
         &durable.runs[&key],
-        previous,
+        durable.latest_image(key).unwrap().context.clone(),
+        observations,
+        durable.history_size.get(&key).copied().unwrap_or(0),
+    );
+    install(&mut durable, key, &write);
+}
+
+async fn memory_previous_release_step(
+    store: &InMemoryStore,
+    key: RunKey,
+    observation: &Observation,
+) {
+    let mut durable = store.inner.lock().await;
+    let write = previous_release_step(
+        key,
+        &crate::codec::encode_workflow_state(&durable.runs[&key]).unwrap(),
+        durable.latest_image(key).map(|record| &record.context),
         observation,
         durable.history_size.get(&key).copied().unwrap_or(0),
     );
-    // Exercise the old projection algorithm within the current writer contract.
-    // Actual old binaries are now excluded by the outbound envelope/cutover;
-    // this projection oracle must not erase unrelated required runtime facts.
-    assert!(state.outbound.is_none());
-    state.outbound = durable.runs[&key].outbound.clone();
+    install(&mut durable, key, &write);
+}
+
+fn install(durable: &mut StoreState, key: RunKey, write: &PreviousReleaseWrite) {
+    let state = crate::codec::decode_workflow_state(key, &write.state).unwrap();
     durable
         .transition_audit
         .entry(key)
@@ -235,8 +331,8 @@ async fn memory_legacy_step(store: &InMemoryStore, key: RunKey, observation: &Ob
         partition_id: partition_for(key),
         fanout: 1,
         run_key: key,
-        transition_seq: state.transition_seq,
-        context,
+        transition_seq: write.image_seq,
+        context: crate::codec::decode_projection_context(&write.image).unwrap(),
     });
     durable.runs.insert(key, Box::new(state));
 }
@@ -247,19 +343,40 @@ async fn prune_fixture_images(store: &InMemoryStore) {
     durable.rebuild_projection_indexes();
 }
 
+fn reported((version, ..): &Observation) -> Option<WorkerDeploymentVersionRef> {
+    version.as_ref().map(|build_id| WorkerDeploymentVersionRef {
+        deployment_name: "deployment".to_owned(),
+        build_id: build_id.clone(),
+    })
+}
+
+/// A recorded completion as either release's kernel leaves it: [`observe`], and the
+/// version that the worker reported on the run's list.
+pub(crate) fn complete(state: &mut WorkflowState, observation: &Observation) {
+    observe(state, observation);
+    state.add_used_deployment_version(reported(observation).as_ref(), None);
+}
+
+/// The list that [`complete`] must leave, without the kernel's help.
+pub(crate) fn remember(listed: &mut Vec<String>, observation: &Observation) {
+    if let Some(build_id) = &observation.0 {
+        let version = format!("deployment:{build_id}");
+        if !listed.contains(&version) {
+            listed.push(version);
+        }
+    }
+}
+
 /// Apply the existing completion bookkeeping and a baseline-accepted raw attribute.
 pub(crate) fn observe(state: &mut WorkflowState, observation: &Observation) {
-    let (version, raw, unspecified) = observation;
+    let (_, raw, unspecified) = observation;
     state.apply_wft_versioning(
         if *unspecified {
             VersioningBehavior::Unspecified
         } else {
             VersioningBehavior::AutoUpgrade
         },
-        version.as_ref().map(|build_id| WorkerDeploymentVersionRef {
-            deployment_name: "deployment".to_owned(),
-            build_id: build_id.clone(),
-        }),
+        reported(observation),
         None,
     );
     let value = match raw {
@@ -368,7 +485,7 @@ proptest! {
             }
             {
                 let mut durable = store.inner.lock().await;
-                durable.runs.insert(key, Box::new(state.clone()));
+                durable.seed_snapshot_run(state.clone());
                 durable.history_size.insert(key, 99);
                 if image_case != 0 {
                     durable.append_projection_record(record.clone());
@@ -622,14 +739,15 @@ proptest! {
     }
 
     // Feature: projection-accumulator, Property 6: restart legacy writers and pruning
-    // Eviction, the legacy projection algorithm and restart preserve retained images.
+    // Eviction, restart and completions that 0.9.1 records between this release's
+    // keep the run's list, also when an older release left it in the image alone.
     #[test]
     fn projection_accumulator_survives_restart_and_legacy_projection(
         steps in observations(),
         old_on_even in any::<bool>(),
-        boundary in 0u8..3,
+        boundary in 0u8..4,
     ) {
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::runtime::Runtime::new().unwrap().block_on(crate::pin_case(|| async {
             for bundle in [false, true] {
                 let mut store = InMemoryStore::default();
                 let mut key = RunKey::new();
@@ -651,37 +769,40 @@ proptest! {
                     store.materialize_reset_successor(key, 10, new_id, expected, WriteFence::Unfenced).await.unwrap();
                     key = RunKey::derive(first.namespace_id, &first.workflow_id, new_id);
                 }
+                let (past, steps) = steps.split_at(if boundary == 3 { steps.len().div_ceil(2) } else { 0 });
+                let mut listed = if boundary == 3 {
+                    memory_converted_run(&store, key, past).await;
+                    let durable = store.inner.lock().await;
+                    assert!(durable.runs[&key].used_worker_deployment_versions.is_none());
+                    image_versions(&durable.latest_image(key).unwrap().context)
+                } else {
+                    store.inner.lock().await.runs[&key].used_worker_deployment_versions.clone().unwrap()
+                };
                 for (index, observation) in steps.iter().enumerate() {
                     let before_load = store.snapshot().await.unwrap();
                     let LoadedRun::Existing(state) = store.load_run(key).await.unwrap() else { panic!("load") };
+                    assert_eq!(state.used_worker_deployment_versions.as_ref(), Some(&listed));
                     assert_eq!(store.snapshot().await.unwrap(), before_load);
-                    let (previous, history_size) = {
-                        let durable = store.inner.lock().await;
-                        (durable.latest_image(key).map(|record| record.context.clone()), durable.history_size.get(&key).copied().unwrap_or(0))
-                    };
+                    let history_size = store.inner.lock().await.history_size.get(&key).copied().unwrap_or(0);
                     let mut transition = following(&state);
-                    observe(&mut transition.next_state, observation);
-                    // An older writer's run is next seeded from its image; a current
-                    // writer's keeps the list it committed.
-                    let (expected, listed) = if (index % 2 == 0) == old_on_even {
-                        let expected = legacy_image(&transition.next_state, previous.as_ref(), history_size).unwrap();
-                        memory_legacy_step(&store, key, observation).await;
-                        assert!(store.inner.lock().await.runs[&key].used_worker_deployment_versions.is_none());
-                        let listed = image_versions(&expected);
-                        (expected, listed)
+                    complete(&mut transition.next_state, observation);
+                    remember(&mut listed, observation);
+                    let next = transition.next_state.clone();
+                    if (index % 2 == 0) == old_on_even {
+                        memory_previous_release_step(&store, key, observation).await;
                     } else {
-                        let expected = expected_image(&transition.next_state, history_size).unwrap();
-                        let carried = transition.next_state.used_worker_deployment_versions.clone();
-                        let applied = applied(commit(&store, transition, bundle, WriteFence::Unfenced).await.unwrap());
-                        assert_eq!(applied.used_worker_deployment_versions, carried);
-                        assert_eq!(*store.inner.lock().await.runs[&key], applied);
-                        (expected, carried.expect("a ready list"))
-                    };
-                    assert_eq!(store.inner.lock().await.latest_image(key).unwrap().context, expected);
+                        applied(commit(&store, transition, bundle, WriteFence::Unfenced).await.unwrap());
+                    }
+                    // Whoever wrote, the state has the list and the image is complete.
+                    {
+                        let durable = store.inner.lock().await;
+                        assert_eq!(*durable.runs[&key], next);
+                        assert_eq!(durable.latest_image(key).unwrap().context, expected_image(&next, history_size).unwrap());
+                    }
                     let persisted = store.snapshot().await.unwrap();
                     store = InMemoryStore::from_snapshot(&persisted).unwrap();
                     let LoadedRun::Existing(loaded) = store.load_run(key).await.unwrap() else { panic!("restored") };
-                    assert_eq!(loaded.used_worker_deployment_versions, Some(listed));
+                    assert_eq!(loaded.used_worker_deployment_versions.as_ref(), Some(&listed));
                     assert_eq!(store.snapshot().await.unwrap(), persisted);
                 }
 
@@ -693,7 +814,7 @@ proptest! {
                 let persisted = store.snapshot().await.unwrap();
                 let pruned = InMemoryStore::from_snapshot(&persisted).unwrap();
                 prune_fixture_images(&pruned).await;
-                for observation in &steps {
+                for observation in steps {
                     let LoadedRun::Existing(state) = store.load_run(key).await.unwrap() else { panic!("control") };
                     let mut transition = following(&state);
                     observe(&mut transition.next_state, observation);
@@ -703,23 +824,26 @@ proptest! {
                     assert_eq!(store.inner.lock().await.latest_image(key).unwrap().context, pruned.inner.lock().await.latest_image(key).unwrap().context);
                 }
 
+                // 0.9.1 doesn't need the image of a run whose state has the list either.
+                let old_after_prune = InMemoryStore::from_snapshot(&persisted).unwrap();
+                prune_fixture_images(&old_after_prune).await;
+                memory_previous_release_step(&old_after_prune, key, &(None, 0, false)).await;
+                let LoadedRun::Existing(kept) = old_after_prune.load_run(key).await.unwrap() else { panic!("old writer after prune") };
+                assert_eq!(kept.used_worker_deployment_versions, ready.used_worker_deployment_versions);
+                assert_eq!(
+                    Some(image_versions(&old_after_prune.inner.lock().await.latest_image(key).unwrap().context)),
+                    kept.used_worker_deployment_versions
+                );
+
+                // Without a list in the state the image is the only copy.
                 let unseeded = InMemoryStore::from_snapshot(&persisted).unwrap();
-                let legacy_blob = legacy_codec::encode_workflow_state(&ready).unwrap();
-                let legacy = crate::codec::decode_workflow_state(key, &legacy_blob).unwrap();
-                unseeded.inner.lock().await.runs.insert(key, Box::new(legacy));
+                unseeded.inner.lock().await.runs.get_mut(&key).unwrap().used_worker_deployment_versions = None;
                 prune_fixture_images(&unseeded).await;
                 let LoadedRun::Existing(lost) = unseeded.load_run(key).await.unwrap() else { panic!("negative control") };
                 assert_eq!(lost.used_worker_deployment_versions, Some(Vec::new()));
                 assert_ne!(lost.used_worker_deployment_versions, ready.used_worker_deployment_versions);
-
-                let old_after_prune = InMemoryStore::from_snapshot(&persisted).unwrap();
-                prune_fixture_images(&old_after_prune).await;
-                memory_legacy_step(&old_after_prune, key, &(None, 0, false)).await;
-                let LoadedRun::Existing(lost) = old_after_prune.load_run(key).await.unwrap() else { panic!("old writer negative control") };
-                assert_eq!(lost.used_worker_deployment_versions, Some(Vec::new()));
-                assert_ne!(lost.used_worker_deployment_versions, ready.used_worker_deployment_versions);
             }
-        });
+        }));
     }
 }
 

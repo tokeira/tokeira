@@ -138,7 +138,9 @@ impl OpenRepository {
 
     /// The freshness statement's expiration instant, for reports.
     pub fn timestamp_expires(&self) -> jiff::Timestamp {
-        self.repo.timestamp().signed.expires
+        // Both Jiff versions represent the same range of Unix nanoseconds.
+        jiff::Timestamp::from_nanosecond(self.repo.timestamp().signed.expires.as_nanosecond())
+            .expect("a verified role expiration fits a Jiff timestamp")
     }
 
     /// The accepted root's version after any root-version walk — callers

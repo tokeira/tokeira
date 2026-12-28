@@ -1,0 +1,5 @@
+kind: fixed
+body: Standalone activities check admission before reporting a disabled service, keep dispatch deadlines across restarts and distinguish timeout outcomes from failed attempts.
+time: 2026-12-12T18:51:38+00:00
+custom:
+    Slice: c14f273a-f6fe-4d9a-b4e8-5a4e1a303956

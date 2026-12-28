@@ -10,8 +10,8 @@ This feature extends the projection sink contract with batched apply semantics a
 
 - A projector calls the sink. Where a criterion says Projection_Worker, read the projector.
 - There is no cursor and no Checkpoint. Criteria 1.4, 4.5, 5.4, 5.5, 8.2 and 8.3, which hold a cursor back or advance it, no longer apply. A failed apply keeps that run's images for a later pass, and the rest of the page goes on.
-- A failing image holds back nothing, so a Poison_Record no longer blocks its partition, and Requirement 5's durable retry counts have nothing to unblock. An image that never applies is retried every pass and counted. A Dead_Letter_Store stays outside projection-passes.
-- Projectors back off from 100 ms to at most 1 s after a failing pass, and wait 1 s after a pass that changed nothing (projection-passes criteria 2.6 and 2.7). Requirements 3, 4 and 7 would make that backoff configurable.
+- A failed image stays in the log. The projector keeps a bounded table of [retry histories](../projection-passes/design.md#image-retries) and reports the 70th unexpected failure of each tracked image. A Dead_Letter_Store stays outside projection-passes.
+- A log read or delete failure or a failure beyond the table's capacity backs off the partition from 100 ms to at most 1 s. Otherwise a productive pass repeats immediately. A pass that changes nothing waits 100 ms for an immediate retry and 1 s otherwise.
 - Batching can still follow. A batch would hold the newest image of each run in a page, and the runs it applies decide which of the page's images the projector deletes.
 - `WORKER_BATCH_RECORDS` is gone (criterion 9.5). Passes report the images they read, applied, found current, deleted and failed (projection-passes criterion 2.12).
 

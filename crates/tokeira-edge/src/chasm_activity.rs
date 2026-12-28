@@ -7,17 +7,9 @@
 //! and maps [`ChasmError`] to the edge's [`EdgeError`]. It does **not** implement
 //! activity semantics.
 //!
-//! ## The gate (Requirement 11.10)
-//!
-//! Standalone activities are ahead of the `v1.31.0` baseline behavioural claim, so
-//! they are gated off by default. When disabled, every operation returns
-//! [`EdgeError::Unimplemented`] carrying the targeted-release message
-//! ("Standalone activity is disabled"), ground-truthed to
-//! `chasm/lib/activity/frontend.go:36 @ v1.31.0`
-//! (`serviceerror.NewUnimplemented("Standalone activity is disabled")`). With the
-//! gate off the wire answer is `UNIMPLEMENTED`, which matches the conformance
-//! matrix; the feature only serves once an operator enables it (the
-//! conformance-override gate declares that deviation — a separate finish-line item).
+//! Standalone activities default to enabled (chasm/lib/activity/config.go:11-15 @ v1.32.0).
+//! An explicit opt-out refuses calls before validation with "Standalone activity is disabled"
+//! (chasm/lib/activity/frontend.go:41,97-100 @ v1.32.0).
 //!
 //! ## Surface
 //!
@@ -53,22 +45,46 @@ use tokeira_chasm_activity::{
     next_callback_retry_deadline, next_timeout_deadline, retry_decision, timeout_event,
     validate_and_normalize,
 };
+use tokeira_proto::{
+    common::{Payload, Payloads},
+    enums::TimeoutType,
+    failure::{Failure, failure::FailureInfo},
+};
 use tokeira_runtime::{
     StartLimit, StartRefusedForLoad,
     admission::StartCall,
-    chasm::{ChasmEngine, Engine, PollOutcome, PollRequest, TimeoutEvaluator, TypedEngine},
+    chasm::{CallbackSender, ChasmEngine, Engine, PollRequest, TimeoutEvaluator, TypedEngine},
+    nexus::NexusNamespaceResolver,
 };
-use tokeira_types::ArchetypeId;
+use tokeira_storage::{SharedForms, SharedFormsHandle, UpgradeNotFinished};
+use tokeira_types::{ArchetypeId, NamespaceId};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     chasm_executors::ActivityDispatchExecutor,
-    errors::{EdgeError, EdgeResult},
+    errors::{CONFLICTS_EXHAUSTED, EdgeError, EdgeResult},
 };
+
+/// A standalone activity's run ID, as v1.32.0's history reads it before it
+/// loads the execution: every CHASM call reaches the history cache, which
+/// refuses an ID google/uuid's `Validate` does not take, even one the
+/// activity validators' `Parse` let through
+/// (service/history/chasm_engine.go:1179-1230;
+/// service/history/api/consistency_checker.go:175-196,275-290;
+/// service/history/workflow/cache/cache.go:224-235,435-437 @ v1.32.0).
+/// An accepted ID takes the standard form an execution key carries, as
+/// [`crate::workflow_service::validated_run_id`] explains.
+pub(crate) fn standalone_run_id(run_id: &str) -> EdgeResult<String> {
+    crate::workflow_service::validated_run_id(
+        run_id,
+        crate::workflow_service::HISTORY_INVALID_RUN_ID,
+    )
+    .map(|run_id| run_id.0.to_string())
+}
 
 /// Temporal's namespace-scoped standalone-activity admission setting.
 ///
-/// `chasm/lib/activity/config.go @ v1.31.0` defines the false default and
-/// `chasm/lib/activity/frontend.go @ v1.31.0` consults it on every request.
+/// The default is true (chasm/lib/activity/config.go:11-15 @ v1.32.0).
 #[cfg(feature = "conformance")]
 const STANDALONE_ACTIVITIES_KEY: &str = "activity.enableStandalone";
 #[cfg(feature = "conformance")]
@@ -119,6 +135,14 @@ fn activity_long_poll_buffer(configured: std::time::Duration) -> std::time::Dura
 /// handler translates the proto request into).
 #[derive(Debug, Clone)]
 pub struct StartActivity {
+    /// Validated encoded Link messages, including duplicates.
+    pub links: Vec<Vec<u8>>,
+    /// Reused runs accept links only with this explicit request.
+    pub attach_links: bool,
+    /// Completion callbacks and links requested together must commit together.
+    pub attach_callbacks: bool,
+    /// Capped delay before the first dispatch. Preserve an explicit zero on Describe.
+    pub start_delay_nanos: Option<i64>,
     /// Validated completion destinations; Internal destinations are authored by executors.
     pub callbacks: Vec<CallbackSpec>,
     /// Exact worker release for internally staged work; public starts leave it absent.
@@ -148,8 +172,8 @@ pub struct StartActivity {
     /// Originating request id, if supplied.
     pub request_id: Option<String>,
     /// Business-id reuse/conflict policy mapped from the request's
-    /// `ActivityIdReusePolicy`/`ActivityIdConflictPolicy` (`handler.go:19-25 @
-    /// v1.31.0`). Governs whether a new Start may supersede the current run.
+    /// `ActivityIdReusePolicy`/`ActivityIdConflictPolicy` (`handler.go:21-27 @
+    /// v1.32.0`). Governs whether a new Start may supersede the current run.
     pub policy: BusinessIdPolicy,
     /// Encoded `Header` from the Start request (opaque; echoed on describe). Empty
     /// when unset.
@@ -158,7 +182,7 @@ pub struct StartActivity {
     /// Empty when unset.
     pub retry_policy: Vec<u8>,
     /// Retry-policy initial interval in nanoseconds, with Temporal's defaults already
-    /// applied at the edge (`retrypolicy.EnsureDefaults @ v1.31.0`: `1s` when unset).
+    /// applied at the edge (`retrypolicy.EnsureDefaults @ v1.32.0`: `1s` when unset).
     /// Folded out of `retry_policy` so the pure retry decision stays proto-free.
     pub retry_initial_interval_nanos: i64,
     /// Retry-policy backoff coefficient, defaulted to `2.0` when unset.
@@ -184,7 +208,7 @@ pub struct StartActivity {
 /// Outcome of [`ActivityBridge::start`].
 ///
 /// `started` mirrors the targeted release's `StartActivityExecutionResponse.started`
-/// (`result.Created` @ v1.31.0): `true` when a fresh run was created and scheduled,
+/// (`result.Created` @ v1.32.0): `true` when a fresh run was created and scheduled,
 /// `false` when the reuse/conflict policy (`UseExisting`) or request-id idempotency
 /// returned an already-live run.
 #[derive(Debug, Clone)]
@@ -199,6 +223,22 @@ pub struct StartActivityOutcome {
 /// responses).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActivityDescription {
+    /// Persisted node bytes before applying any response field masks.
+    pub state_size_bytes: i64,
+    /// All accepted heartbeats, regardless of detail disclosure.
+    pub total_heartbeat_count: i64,
+    /// Encoded execution links in attachment order.
+    pub links: Vec<Vec<u8>>,
+    /// Delay supplied at creation, absent for an immediate start without a delay.
+    pub start_delay_nanos: Option<i64>,
+    /// First dispatch remains fixed across retries.
+    pub execution_time_nanos: i64,
+    /// Worker client name at the most recent pickup, empty if absent.
+    pub sdk_name: String,
+    /// Worker client version at the most recent pickup, empty if absent.
+    pub sdk_version: String,
+    /// Terminal retry decision or the unspecified wire value for older executions.
+    pub retry_state: i32,
     /// Persisted callback state in attach order; the wire gate controls disclosure.
     pub callbacks: Vec<ActivityCallback>,
     /// Current status.
@@ -215,10 +255,10 @@ pub struct ActivityDescription {
     pub result: Vec<u8>,
     /// Failure message (set on a terminal failure).
     pub failure: String,
-    /// Full encoded `Failure` proto recorded on a worker failure (empty unless the
-    /// activity failed with a structured failure) — the source for the describe
-    /// outcome's `failure`.
+    /// Explicit terminal failure, also used for the attempt on legacy records.
     pub failure_payload: Vec<u8>,
+    /// A present empty payload means the schedule expired without a failed attempt.
+    pub attempt_failure_payload: Option<Vec<u8>>,
     /// Schedule-to-close timeout in nanoseconds (`0` = unset).
     pub schedule_to_close_nanos: i64,
     /// Schedule-to-start timeout in nanoseconds (`0` = unset).
@@ -227,7 +267,7 @@ pub struct ActivityDescription {
     pub start_to_close_nanos: i64,
     /// Heartbeat timeout in nanoseconds (`0` = unset).
     pub heartbeat_nanos: i64,
-    /// Last scheduled time in Unix nanoseconds.
+    /// Original schedule time before any delay or backoff.
     pub scheduled_time_nanos: i64,
     /// Scheduled time of the current attempt, including retry backoff.
     pub attempt_scheduled_time_nanos: i64,
@@ -280,6 +320,8 @@ pub struct ActivityDescription {
 /// matching + `RecordActivityTaskStarted` do server-side).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PolledActivityTask {
+    /// Normalized RetryPolicy bytes from the same attempt as the worker token.
+    pub retry_policy: Vec<u8>,
     /// Exact release admitted for this task, if internally targeted.
     pub version_target: Option<DeploymentVersionTarget>,
     /// Opaque token the worker echoes back on completion/failure; encodes the
@@ -297,7 +339,7 @@ pub struct PolledActivityTask {
     pub attempt: i32,
     /// Schedule-to-close timeout in nanoseconds (`0` = unset) — echoed on the poll
     /// response so the worker sees the same timeouts it started with
-    /// (`standalone_activity_test.go:326`).
+    /// (`activity_standalone_test.go:528`).
     pub schedule_to_close_nanos: i64,
     /// Start-to-close timeout in nanoseconds (`0` = unset) — `poll.start_to_close_timeout`.
     pub start_to_close_nanos: i64,
@@ -319,85 +361,75 @@ pub struct PolledActivityTask {
     pub heartbeat_details: Vec<u8>,
 }
 
-/// The worker task token: a wire-compatible mirror of Temporal's server-internal
-/// activity task token (`temporal.server.api.token.v1.Task`,
-/// `proto/internal/temporal/server/api/token/v1/message.proto @ v1.31.0`), carrying
-/// a serialized `ChasmComponentRef` in `component_ref` (field 14). This is the
-/// decoded, validated form; the wire form is the two `Proto*` mirrors below.
-///
-/// Wire compatibility is load-bearing, not cosmetic. The conformance corpus
-/// `Deserialize`s the issued token with Temporal's `tasktoken.Serializer`, swaps its
-/// `component_ref` for another namespace's, and re-`Serialize`s it
-/// (`MismatchedTokenComponentRef`, `standalone_activity_test.go:734 @ v1.31.0`); an
-/// SDK echoes the token verbatim on `RespondActivityTask*`. tokeira does not vendor
-/// the server-internal protos, so the subset the standalone path needs is
-/// hand-defined to the stable field numbers — the same approach as the typed-error
-/// encoding in `grpc/errors.rs`.
+/// Workers echo opaque tokens. The conformance corpus also round-trips them
+/// through Temporal's Go serializer to swap the component reference across
+/// namespaces (tests/activity_standalone_test.go:1387-1395 @ v1.32.0). Keep
+/// the identity fields wire-compatible and Tokeira's extensions independent.
 #[derive(Debug, Clone)]
-struct ActivityTaskToken {
+pub(crate) struct ActivityTaskToken {
+    stamp: i64,
     /// Server-authored release target; provenance authorizes scoped token use.
     version_target: Option<DeploymentVersionTarget>,
     /// Top-level `Task.namespace_id` (field 1) — the namespace-validator
     /// interceptor's check (`errTaskTokenNamespaceMismatch`,
-    /// `common/rpc/interceptor/namespace_validator.go:354 @ v1.31.0`). Issued equal
+    /// `common/rpc/interceptor/namespace_validator.go:361 @ v1.32.0`). Issued equal
     /// to the component ref's namespace; the corpus tampers them apart.
     namespace_id: String,
     /// The component ref's namespace (`ChasmComponentRef.namespace_id`) — the
-    /// `validateActivityTaskToken` check (`activity.go:804 @ v1.31.0`). The
+    /// `validateActivityTaskToken` check (chasm/lib/activity/activity.go:2072 @ v1.32.0). The
     /// activity is addressed by the ref, so this is also the addressed namespace.
     ref_namespace_id: String,
     /// The addressed activity id (`ChasmComponentRef.business_id`); also the id in
     /// the `NotFound "activity not found for ID: <id>"` message (the engine's
-    /// `convertNotFoundError` uses `ref.BusinessID`, `chasm_engine.go:1320`).
+    /// `convertNotFoundError` uses `ref.BusinessID`, service/history/chasm_engine.go:1353 @ v1.32.0).
     activity_id: String,
     /// Run id of the dispatched instance (`ChasmComponentRef.run_id`).
     run_id: String,
-    /// The attempt the dispatch was issued for (`Task.attempt`, field 5). The
-    /// v1.31.0 fence is `token.Attempt != LastAttempt.Count` (`activity.go:790`);
-    /// in tokeira `attempt` and `stamp` move together (both bump only on
-    /// Scheduled/Rescheduled), so this is the same fence the timers use.
+    /// Zero addresses the current attempt for a by-ID reply.
     attempt: i32,
 }
 
 impl ActivityTaskToken {
-    /// Encode the wire token a poll hands a worker: a marshaled `Task` whose
-    /// `component_ref` is a marshaled `ChasmComponentRef`. `namespace_id`,
-    /// `activity_id`, and `run_id` are written into both the top-level `Task` and
-    /// the embedded ref so the two namespace checks see consistent values until the
-    /// corpus deliberately diverges them.
     fn encode(
-        namespace_id: &str,
-        activity_id: &str,
-        run_id: &str,
+        key: &ExecutionKey,
         attempt: i32,
+        stamp: i64,
         archetype_id: u32,
         version_target: Option<DeploymentVersionTarget>,
-    ) -> EdgeResult<Vec<u8>> {
+    ) -> Vec<u8> {
         let component_ref = ProtoComponentRef {
-            namespace_id: namespace_id.to_owned(),
-            business_id: activity_id.to_owned(),
-            run_id: run_id.to_owned(),
+            namespace_id: key.namespace_id.clone(),
+            business_id: key.business_id.clone(),
+            run_id: key.run_id.clone(),
             archetype_id,
         }
         .encode_to_vec();
-        Ok(ProtoTaskToken {
-            namespace_id: namespace_id.to_owned(),
-            run_id: run_id.to_owned(),
+        ProtoTaskToken {
+            namespace_id: key.namespace_id.clone(),
+            run_id: key.run_id.clone(),
             attempt,
-            activity_id: activity_id.to_owned(),
+            activity_id: key.business_id.clone(),
             component_ref,
             version_target,
+            stamp,
         }
-        .encode_to_vec())
+        .encode_to_vec()
     }
 
-    /// Decode a wire token into the validated form. Fails `InvalidArgument` if the
-    /// bytes are not a `Task` carrying a well-formed `ChasmComponentRef` — the
-    /// `errDeserializingToken` / `malformed token` paths (`activity.go:797`).
+    /// Direct bridge callers already selected the standalone path, so an
+    /// unrecognized token is an error here.
     fn decode(bytes: &[u8]) -> EdgeResult<Self> {
-        let (task, component_ref) = Self::decode_proto(bytes)
-            .ok_or_else(|| EdgeError::BadRequest("malformed activity task token".to_owned()))?;
-        Ok(Self {
+        Self::from_worker_reply(bytes)
+            .ok_or_else(|| EdgeError::BadRequest("malformed activity task token".to_owned()))
+    }
+
+    /// Only a recognizable component reference diverts a reply from the
+    /// workflow activity codec, even when standalone execution is disabled
+    /// (service/frontend/workflow_handler.go:1445-1458 @ v1.32.0).
+    pub(crate) fn from_worker_reply(bytes: &[u8]) -> Option<Self> {
+        let (task, component_ref) = Self::decode_proto(bytes)?;
+        Some(Self {
+            stamp: task.stamp,
             namespace_id: task.namespace_id,
             ref_namespace_id: component_ref.namespace_id,
             activity_id: component_ref.business_id,
@@ -411,7 +443,7 @@ impl ActivityTaskToken {
     /// or `None` if the bytes are not a standalone-activity token. A standalone
     /// token is positively keyed on a present, well-formed `component_ref` with a
     /// namespace and business id (mirrors Temporal's `len(GetComponentRef()) > 0`
-    /// routing, `service/frontend/workflow_handler.go:1402 @ v1.31.0`); this is what
+    /// routing, `service/frontend/workflow_handler.go:1456 @ v1.32.0`); this is what
     /// distinguishes it from the workflow-activity token sharing the same RPC.
     fn decode_proto(bytes: &[u8]) -> Option<(ProtoTaskToken, ProtoComponentRef)> {
         let task = ProtoTaskToken::decode(bytes).ok()?;
@@ -425,6 +457,26 @@ impl ActivityTaskToken {
         Some((task, component_ref))
     }
 
+    /// Only the outer namespace can fill in an omitted name
+    /// (common/rpc/interceptor/namespace_validator.go:143-150,341-352 @ v1.32.0).
+    /// The bridge checks the component's namespace independently.
+    pub(crate) fn namespace_id(&self) -> &str {
+        &self.namespace_id
+    }
+
+    fn check_namespace(&self, request_namespace_id: &str) -> EdgeResult<()> {
+        // The interceptor checks the outer namespace before the handler
+        // consults the switch. The component reference belongs to the handler
+        // (common/rpc/interceptor/namespace_validator.go:244-249,355-363 and
+        // service/frontend/workflow_handler.go:1445-1458 @ v1.32.0).
+        if self.namespace_id != request_namespace_id {
+            return Err(EdgeError::BadRequest(
+                "Operation requested with a token from a different namespace.".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
     fn execution_key(&self) -> ExecutionKey {
         ExecutionKey::new(
             self.ref_namespace_id.clone(),
@@ -434,11 +486,8 @@ impl ActivityTaskToken {
     }
 }
 
-/// Minimal mirror of `temporal.server.api.token.v1.Task` (`message.proto @
-/// v1.31.0`). Only the fields the standalone-activity path reads or sets are
-/// declared, at their on-wire tags — protobuf is tag-keyed, so an unset field
-/// (e.g. `workflow_id`, `scheduled_event_id`) round-trips through the SDK and
-/// Temporal's serializer untouched.
+/// Standalone tokens share Temporal's Task identity fields through tag 14.
+/// Workflow activity tokens use a separate JSON envelope.
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct ProtoTaskToken {
     #[prost(string, tag = "1")]
@@ -451,17 +500,23 @@ struct ProtoTaskToken {
     activity_id: String,
     #[prost(bytes = "vec", tag = "14")]
     component_ref: Vec<u8>,
-    // Upstream Task ends at tag 14 (`token/v1/message.proto @ v1.31.0`).
-    // An absent extension emits no bytes, preserving every existing worker token.
+    /// Older Tokeira readers expect a message here, so a varint would make
+    /// even an untargeted poll unreadable during a rolling upgrade.
     #[prost(message, optional, tag = "15")]
     version_target: Option<DeploymentVersionTarget>,
+    /// Tokeira owns tag 50000, far above Temporal's sequential Task fields
+    /// (1–15 in proto/internal/temporal/server/api/token/v1/message.proto:39-56
+    /// @ v1.32.0) and outside protobuf's reserved range. Old readers skip it.
+    /// Zero preserves unstamped replies. Keep the full durable stamp width.
+    #[prost(int64, tag = "50000")]
+    stamp: i64,
 }
 
 /// Minimal mirror of `temporal.server.api.persistence.v1.ChasmComponentRef`
-/// (`chasm.proto @ v1.31.0`), the value of the task token's `component_ref`. Only
+/// (`chasm.proto @ v1.32.0`), the value of the task token's `component_ref`. Only
 /// the identity fields are carried; the namespace is what `validateActivityTaskToken`
 /// checks, and `archetype_id` keeps the ref faithful to what `ComponentRef.Serialize`
-/// emits (`chasm/ref.go:99 @ v1.31.0`).
+/// emits (`chasm/ref.go:150-159 @ v1.32.0`).
 #[derive(Clone, PartialEq, ::prost::Message)]
 struct ProtoComponentRef {
     #[prost(string, tag = "1")]
@@ -486,10 +541,8 @@ pub(crate) struct DispatchEntry {
     pub(crate) stamp: i64,
     /// Exact scoped release; absent targets admit only unscoped workers.
     pub(crate) target: Option<DeploymentVersionTarget>,
-    /// Earliest Unix-nanosecond time this dispatch may be handed to a worker. A
-    /// retry stages this at `now + backoff` so the new attempt is not pollable until
-    /// its backoff elapses (`statemachine.go:119 @ v1.31.0`); the first attempt
-    /// carries `None` (immediate).
+    /// Start delay and retry backoff both defer matching until this absolute time.
+    /// An immediate first attempt has no deadline (chasm/lib/activity/statemachine.go:76-83 @ v1.32.0).
     pub(crate) fire_at: Option<i64>,
 }
 
@@ -572,6 +625,14 @@ impl ActivityDispatchQueue {
                 })
             })
             .collect()
+    }
+
+    /// Rebuild can skip the component read for a known attempt. A concurrent
+    /// miss is harmless because enqueue checks again under the queue lock.
+    pub(crate) fn contains_attempt(&self, key: &ExecutionKey, stamp: i64) -> bool {
+        self.state
+            .lock()
+            .is_ok_and(|state| state.seen.contains(&(key.clone(), stamp)))
     }
 
     pub(crate) fn enqueue(&self, task_queue: String, entry: DispatchEntry) {
@@ -700,6 +761,9 @@ impl ActivityDispatchQueue {
     }
 }
 
+/// How many executions the deletion of a namespace lists at a time.
+pub(crate) const DELETION_PAGE: usize = 100;
+
 /// The standalone-activity bridge over a CHASM engine.
 pub struct ActivityBridge {
     engine: Arc<ChasmEngine>,
@@ -707,10 +771,15 @@ pub struct ActivityBridge {
     max_id_length: usize,
     archetype_id: u32,
     dispatch_executor: Option<Arc<ActivityDispatchExecutor>>,
+    callback_sender: Option<CallbackSender>,
+    namespace_resolver: Option<Arc<dyn NexusNamespaceResolver>>,
     /// Start admission that follows load, asked by a client's
     /// `StartActivityExecution` that is about to create an execution. `None`
     /// when `emergency.start_admission` is `off`.
     start_limit: Option<Arc<StartLimit>>,
+    /// Nodes of both releases work on every activity until an upgrade is
+    /// finished, so a start asks what it may store.
+    shared_forms: SharedFormsHandle,
 }
 
 impl std::fmt::Debug for ActivityBridge {
@@ -736,8 +805,34 @@ impl ActivityBridge {
             max_id_length,
             archetype_id,
             dispatch_executor: None,
+            callback_sender: None,
+            namespace_resolver: None,
             start_limit: None,
+            shared_forms: SharedFormsHandle::new(SharedForms::Current),
         }
+    }
+
+    /// Follow the process's answer about an upgrade. Without it the bridge
+    /// takes the store for one that no earlier release shares, so a node that
+    /// serves a durable store always gives its own.
+    pub fn with_shared_forms(mut self, shared_forms: SharedFormsHandle) -> Self {
+        self.shared_forms = shared_forms;
+        self
+    }
+
+    /// Share the workflow scanner's live namespace lookup so a rename also
+    /// changes the labels of activities that were already scheduled.
+    pub fn with_namespace_resolver(mut self, resolver: Arc<dyn NexusNamespaceResolver>) -> Self {
+        self.namespace_resolver = Some(resolver);
+        self
+    }
+
+    // Resolve only after commit. A missing namespace or failed lookup must
+    // never fail a pickup or timer, or leak a UUID into the name label.
+    async fn metric_namespace(&self, key: &ExecutionKey) -> Option<String> {
+        let resolver = self.namespace_resolver.as_ref()?;
+        let id = NamespaceId(key.namespace_id.parse().ok()?);
+        resolver.name_for_id(id).await.ok().flatten()
     }
 
     /// Attach the start limit that a client's start asks where it is about to
@@ -754,6 +849,13 @@ impl ActivityBridge {
         self
     }
 
+    /// Attach the sender that this engine's callbacks are handed to. A deletion lets
+    /// it read the activity first.
+    pub fn with_callback_sender(mut self, sender: CallbackSender) -> Self {
+        self.callback_sender = Some(sender);
+        self
+    }
+
     /// Whether the v1.32.0 completion callback wire surface is exposed.
     pub fn callbacks_enabled(&self) -> bool {
         self.config.enable_callbacks
@@ -765,21 +867,21 @@ impl ActivityBridge {
     }
 
     /// The configured max length for user-supplied ids (activity id, run id),
-    /// used by the edge admission validators. Mirrors v1.31.0's
-    /// `MaxIDLengthLimit` (`chasm/lib/activity/validator.go @ v1.31.0`).
+    /// used by the edge admission validators. Mirrors v1.32.0's
+    /// `MaxIDLengthLimit` (`chasm/lib/activity/validator.go @ v1.32.0`).
     pub fn max_id_length(&self) -> usize {
         self.max_id_length
     }
 
-    /// Server-side describe/poll long-poll timeout (`activity.longPollTimeout`,
-    /// default 20s @ v1.31.0). The wait returns an empty response when it elapses.
+    /// The longest that a call waits for an activity's outcome or next state before it
+    /// answers empty ([`ActivityConfig::long_poll_timeout`]). The only place that says
+    /// so: the engine's own wait has no end.
     pub fn long_poll_timeout(&self) -> std::time::Duration {
         activity_long_poll_timeout(self.config.long_poll_timeout)
     }
 
-    /// Slack subtracted from the caller's deadline so an empty long-poll response
-    /// is sent before the caller times out (`activity.longPollBuffer`, default 1s
-    /// @ v1.31.0).
+    /// How long before the caller's deadline such a call answers empty
+    /// ([`ActivityConfig::long_poll_buffer`]).
     pub fn long_poll_buffer(&self) -> std::time::Duration {
         activity_long_poll_buffer(self.config.long_poll_buffer)
     }
@@ -791,19 +893,28 @@ impl ActivityBridge {
         ArchetypeId(self.archetype_id)
     }
 
-    /// Whether `task_token` is one this bridge issued (a standalone-activity
-    /// token). The gRPC layer uses this to route a worker response onto the CHASM
-    /// path or fall through to the workflow-activity path — standalone and
-    /// workflow activities share the `RespondActivityTask*` RPCs. The discriminator
-    /// is a present, well-formed `component_ref` (`len(taskToken.GetComponentRef())
-    /// > 0`, `service/frontend/workflow_handler.go:1402 @ v1.31.0`).
+    /// Recognizes a standalone component reference without checking whether
+    /// its attempt is still live. Worker admission retains the decoded token
+    /// so the handler can skip this separate probe.
     pub fn owns_task_token(&self, task_token: &[u8]) -> bool {
         ActivityTaskToken::decode_proto(task_token).is_some()
     }
 
+    /// Oversized heartbeats enter failure handling, where the namespace and
+    /// switch errors must precede failure validation too
+    /// (service/frontend/workflow_handler.go:1838-1857 @ v1.32.0).
+    pub(crate) fn admit_failure_token(
+        &self,
+        token: &ActivityTaskToken,
+        namespace_id: &str,
+    ) -> EdgeResult<()> {
+        token.check_namespace(namespace_id)?;
+        self.ensure_enabled()
+    }
+
     /// The enable gate (Requirement 11.10): when off, every operation is rejected
     /// with the targeted-release `Unimplemented` status.
-    fn ensure_enabled(&self) -> EdgeResult<()> {
+    pub(crate) fn ensure_enabled(&self) -> EdgeResult<()> {
         if self.is_enabled() {
             Ok(())
         } else {
@@ -828,6 +939,7 @@ impl ActivityBridge {
             &self.config,
             self.max_id_length,
             self.start_limit.as_deref(),
+            self.shared_forms.get(),
             req,
         )
         .await
@@ -841,78 +953,63 @@ impl ActivityBridge {
             .read_component(&key)
             .await
             .map_err(|e| map_activity_not_found(e, &key))?;
-        let description = description_from(snapshot.data, snapshot.execution_vt)?;
+        let description = description_from(
+            snapshot.data,
+            snapshot.execution_vt,
+            snapshot.state_size_bytes,
+        )?;
         if description.status.is_terminal() {
             self.forget_dispatch(&key);
         }
         Ok(description)
     }
 
-    /// Monotonic long-poll: resolve when the activity's VT advances past `since`,
-    /// else `None` on deadline (Requirement 11.8, 6.5).
+    /// Monotonic long-poll: resolve when the activity's VT advances past `since`
+    /// (Requirement 11.8, 6.5). The caller ends the wait by dropping it.
     pub async fn poll(
         &self,
         key: ExecutionKey,
         since: VersionedTransition,
-    ) -> EdgeResult<Option<ActivityDescription>> {
+    ) -> EdgeResult<ActivityDescription> {
         self.ensure_enabled()?;
-        match self
+        let read = self
             .engine
             .poll_component(PollRequest {
                 key: key.clone(),
                 since,
             })
             .await
-            .map_err(map_chasm_err)?
-        {
-            PollOutcome::Advanced(read) => {
-                let description = description_from(read.data, read.execution_vt)?;
-                if description.status.is_terminal() {
-                    self.forget_dispatch(&key);
-                }
-                Ok(Some(description))
-            }
-            PollOutcome::Empty => Ok(None),
+            .map_err(|error| map_activity_not_found(error, &key))?;
+        let description = description_from(read.data, read.execution_vt, read.state_size_bytes)?;
+        if description.status.is_terminal() {
+            self.forget_dispatch(&key);
         }
+        Ok(description)
     }
 
-    /// Long-poll for the terminal outcome (`PollActivityExecution`, which
-    /// "long-polls for activity outcome" — `chasm/lib/activity/frontend.go @
-    /// v1.31.0`). Blocks across VT advances until the activity reaches a terminal
-    /// status, then returns its description. If the long-poll budget elapses before
-    /// a terminal status is reached, returns the current (non-terminal) description
-    /// so the caller re-polls — mirroring the workflow long-poll "empty then
-    /// resubmit" contract.
+    /// Resolve once the activity has closed, whatever else happens to it before
+    /// (`PollActivityExecution`, `chasm/lib/activity/handler.go:275-285 @ v1.32.0`).
+    /// The caller ends the wait by dropping it.
     pub async fn poll_outcome(&self, key: ExecutionKey) -> EdgeResult<ActivityDescription> {
-        self.ensure_enabled()?;
-        loop {
-            let current = self.describe(key.clone()).await?;
-            if current.status.is_terminal() {
-                return Ok(current);
-            }
-            match self.poll(key.clone(), current.execution_vt).await? {
-                // Advanced to a terminal status: done.
-                Some(advanced) if advanced.status.is_terminal() => return Ok(advanced),
-                // Advanced but still running (e.g. Scheduled → Started): keep waiting.
-                Some(_) => continue,
-                // Budget elapsed without a terminal status; let the caller re-poll.
-                None => return Ok(current),
-            }
+        let mut seen = self.describe(key.clone()).await?;
+        while !seen.status.is_terminal() {
+            seen = self.poll(key.clone(), seen.execution_vt).await?;
         }
+        Ok(seen)
     }
 
-    /// Request cancellation of an activity (Requirement 11.8), mirroring v1.31.0's
-    /// `handleCancellationRequested` (`chasm/lib/activity/activity.go:395-440`):
-    /// - already `CANCEL_REQUESTED`: a different `request_id` is `FailedPrecondition`
-    ///   ("cancellation already requested with request ID `<id>`"); the same id is an
-    ///   idempotent no-op.
-    /// - otherwise mark cancel-requested (storing request_id/reason); and if the
-    ///   activity was still `SCHEDULED` (no worker holds it), cancel it immediately
-    ///   (Scheduled → CancelRequested → Canceled).
+    /// Request cancellation of an activity (Requirement 11.8), deciding as
+    /// `handleCancellationRequested` does
+    /// (`chasm/lib/activity/activity.go:947-999 @ v1.32.0`):
     ///
-    /// The status read and the transition are two commits, not one: a benign
-    /// TOCTOU window the single-client conformance path never exercises. The
-    /// dedup/immediate-cancel decision is correctness-critical and cited above.
+    /// - The request the activity already recorded succeeds again, whatever the
+    ///   activity's status is by now. A client repeats a call whose answer it never
+    ///   got, and the activity can close in between.
+    /// - Any other request is `FailedPrecondition` on a closed activity, and on one
+    ///   whose cancellation was requested before. An empty `request_id` names no
+    ///   request, so it is never taken for a repeat of one with an ID.
+    /// - Otherwise the request is recorded. An activity that no worker holds closes
+    ///   in the same commit, with the request's reason as the canceled details.
     pub async fn request_cancel(
         &self,
         key: ExecutionKey,
@@ -920,43 +1017,58 @@ impl ActivityBridge {
         request_id: String,
         reason: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        let description = self.describe(key.clone()).await?;
-        if description.status == ActivityStatus::CancelRequested {
-            if description.cancel_request_id != request_id {
-                return Err(EdgeError::FailedPrecondition(format!(
+        self.client_command(&key, |activity, ctx| {
+            let state = activity
+                .activity_state()
+                .ok_or(ChasmError::ExecutionNotFound)?;
+            let status = state.status();
+            let requested = status == ActivityStatus::CancelRequested;
+            // Release 0.9.1 recorded the request and closed the activity in two
+            // commits. If the second one failed, no worker can pick the activity up
+            // any more, and the client's repeat is what closes it.
+            let half_canceled = requested && state.started_time_nanos == 0;
+            // That release also recorded requests without an ID. No client can name
+            // such a request again, so any later one stands for it.
+            let nameless = requested && state.cancel_request_id.is_empty();
+            if nameless || (!request_id.is_empty() && state.cancel_request_id == request_id) {
+                if !half_canceled {
+                    return Ok(None);
+                }
+            } else if status.is_terminal() {
+                // The variants carry the names that v1.32.0's enum prints.
+                return Err(ChasmError::FailedPrecondition(format!(
+                    "activity is in terminal state {status:?}"
+                )));
+            } else if requested {
+                return Err(ChasmError::FailedPrecondition(format!(
                     "cancellation already requested with request ID {}",
-                    description.cancel_request_id
+                    state.cancel_request_id
                 )));
             }
-            return Ok(());
-        }
-        let was_scheduled = description.status == ActivityStatus::Scheduled;
-        self.apply_event(
-            key.clone(),
-            ActivityEvent::CancelRequested {
-                identity,
-                request_id,
-                reason,
-            },
-        )
-        .await?;
-        if was_scheduled {
-            self.apply_event(
-                key,
-                ActivityEvent::Canceled {
-                    details: Vec::new(),
+            activity.apply(
+                ActivityEvent::CancelRequested {
+                    identity: identity.clone(),
+                    request_id: request_id.clone(),
+                    reason: reason.clone(),
                 },
-            )
-            .await?;
-        }
+                ctx,
+            )?;
+            if status == ActivityStatus::Scheduled || half_canceled {
+                let details = text_details(&reason);
+                activity.apply(ActivityEvent::Canceled { details }, ctx)?;
+            }
+            Ok(Some(()))
+        })
+        .await?;
         Ok(())
     }
 
-    /// Terminate an activity (Requirement 11.8), mirroring v1.31.0's `Terminate`
-    /// (`chasm/lib/activity/activity.go:359-381`): an already-`TERMINATED` activity
-    /// with a different `request_id` is `FailedPrecondition` ("already terminated
-    /// with request ID `<id>`"); the same id is an idempotent no-op.
+    /// Terminate an activity (Requirement 11.8), deciding as `Terminate` does
+    /// (`chasm/lib/activity/activity.go:694-720 @ v1.32.0`): the request that
+    /// terminated the activity succeeds again, and any other request on a closed
+    /// activity is `FailedPrecondition`. Only a termination is compared by its ID.
+    /// An activity closed in another way gives the state machine's own refusal
+    /// (`chasm/statemachine.go:14,71 @ v1.32.0`).
     pub async fn terminate(
         &self,
         key: ExecutionKey,
@@ -964,26 +1076,50 @@ impl ActivityBridge {
         request_id: String,
         identity: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        let description = self.describe(key.clone()).await?;
-        if description.status == ActivityStatus::Terminated {
-            if description.terminate_request_id != request_id {
-                return Err(EdgeError::FailedPrecondition(format!(
-                    "already terminated with request ID {}",
-                    description.terminate_request_id
-                )));
-            }
-            return Ok(());
+        let terminated = self
+            .client_command(&key, |activity, ctx| {
+                let state = activity
+                    .activity_state()
+                    .ok_or(ChasmError::ExecutionNotFound)?;
+                let status = state.status();
+                if status == ActivityStatus::Terminated {
+                    if state.terminate_request_id == request_id {
+                        return Ok(None);
+                    }
+                    return Err(ChasmError::FailedPrecondition(format!(
+                        "already terminated with request ID {}",
+                        state.terminate_request_id
+                    )));
+                }
+                if status.is_terminal() {
+                    return Err(ChasmError::FailedPrecondition(format!(
+                        "invalid transition from {status:?}"
+                    )));
+                }
+                let labels = (state.task_queue.clone(), state.activity_type.clone());
+                activity.apply(
+                    ActivityEvent::Terminated {
+                        reason: reason.clone(),
+                        identity: identity.clone(),
+                        request_id: request_id.clone(),
+                    },
+                    ctx,
+                )?;
+                Ok(Some(labels))
+            })
+            .await?;
+        self.record_terminated(&key, terminated).await;
+        Ok(())
+    }
+
+    /// Count a committed termination, given the activity's task queue and type.
+    async fn record_terminated(&self, key: &ExecutionKey, terminated: Option<(String, String)>) {
+        if let Some((queue, activity)) = terminated
+            && let Some(namespace) = self.metric_namespace(key).await
+        {
+            tokeira_runtime::ActivityMetrics::standalone(&namespace, &queue, &activity)
+                .terminated();
         }
-        self.apply_event(
-            key,
-            ActivityEvent::Terminated {
-                reason,
-                identity,
-                request_id,
-            },
-        )
-        .await
     }
 
     /// Resolve the current run for `activity_id` in `namespace_id` — the run a bare-id
@@ -1004,22 +1140,123 @@ impl ActivityBridge {
             .map(|current| current.run_id))
     }
 
-    /// Delete an activity execution's node subtree (Requirement 11.8).
+    /// Delete an activity execution, its visibility record first. A missing activity
+    /// is `NotFound`. An open one is terminated before that, so whoever waits for it
+    /// gets its outcome or `NotFound` (`chasm/lib/activity/handler.go:296-317`,
+    /// `service/history/chasm_engine.go:583-611 @ v1.32.0`).
+    ///
+    /// v1.32.0 commits the termination together with a task that deletes later.
+    /// Here they are two commits. If the second one fails, so does the call, and its
+    /// repeat finds a closed activity and deletes it.
     pub async fn delete(&self, key: ExecutionKey) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        // A missing activity is a NotFound, not a silent no-op: confirm the activity
-        // exists before deleting so DeleteActivityExecution mirrors v1.31.0
-        // (`chasm/lib/activity/frontend.go @ v1.31.0`).
-        self.engine
-            .read_component(&key)
-            .await
-            .map_err(|e| map_activity_not_found(e, &key))?;
+        let terminated = self
+            .client_command(&key, |activity, ctx| {
+                let state = activity
+                    .activity_state()
+                    .ok_or(ChasmError::ExecutionNotFound)?;
+                if state.status().is_terminal() {
+                    return Ok(None);
+                }
+                let labels = (state.task_queue.clone(), state.activity_type.clone());
+                activity.apply(
+                    ActivityEvent::Terminated {
+                        reason: "Delete activity execution".to_owned(),
+                        identity: String::new(),
+                        request_id: String::new(),
+                    },
+                    ctx,
+                )?;
+                Ok(Some(labels))
+            })
+            .await?;
+        if terminated.is_some() {
+            self.record_terminated(&key, terminated).await;
+            // The commit woke the calls that poll this activity. Let them begin to read
+            // its outcome before the delete begins. A poll that still comes too late
+            // gets `NotFound` at once, as it does when v1.32.0's delete task wins.
+            tokio::task::yield_now().await;
+        }
+        // In v1.32.0 the task that deletes and those that send the callbacks run side by
+        // side. A callback that has read the activity goes out once, and its result is
+        // kept nowhere. One that comes too late, or is due again later, is lost
+        // (chasm/lib/callback/tasks.go:118-150,
+        // service/history/transfer_queue_task_executor_base.go:213-289 @ v1.32.0). It is
+        // the same here, but a callback that can go out at once gets the time to read:
+        // a Nexus operation whose callback is lost waits until its own timeout.
+        if let Some(callbacks) = &self.callback_sender {
+            callbacks.taken_up(&key).await;
+        }
         self.engine
             .delete_execution(&key)
             .await
             .map_err(map_chasm_err)?;
         self.forget_dispatch(&key);
         Ok(())
+    }
+
+    /// Delete the executions of a namespace that is being deleted, open and closed and
+    /// of every archetype, and say how many this pass has deleted. The switch for
+    /// standalone activities doesn't matter: one from before it was turned off goes too.
+    ///
+    /// Each execution goes at once. An open one isn't terminated first, and nothing
+    /// waits for a callback: one that hasn't been sent is lost with its execution. It is
+    /// the same in v1.32.0, which removes what it has stored of the execution and starts
+    /// no task (`service/worker/deletenamespace/deleteexecutions/activities.go:189-215`,
+    /// `service/history/api/forcedeleteworkflowexecution/api.go`,
+    /// `common/dynamicconfig/constants.go:1175 @ v1.32.0`).
+    ///
+    /// One that can't be deleted doesn't keep the others, but the pass then fails, so
+    /// the namespace stays until it is gone. Once `stopping` is cancelled no further one
+    /// is begun, and the answer comes early.
+    pub async fn delete_namespace(
+        &self,
+        namespace_id: NamespaceId,
+        stopping: &CancellationToken,
+    ) -> anyhow::Result<usize> {
+        let namespace_id = namespace_id.0.to_string();
+        let (mut deleted, mut failure) = (0, None);
+        let mut after: Option<ExecutionKey> = None;
+        loop {
+            let listing =
+                self.engine
+                    .namespace_executions(&namespace_id, after.as_ref(), DELETION_PAGE);
+            let Some(page) = stopping.run_until_cancelled(listing).await else {
+                return Ok(deleted);
+            };
+            let page = page?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.clone());
+            for key in &page {
+                // Only between two executions: a write that was cut off could still
+                // commit after this node has given up its claim on the store.
+                if stopping.is_cancelled() {
+                    return Ok(deleted);
+                }
+                match self.engine.delete_execution(key).await {
+                    Ok(()) => {
+                        self.forget_dispatch(key);
+                        deleted += 1;
+                    }
+                    Err(error) => {
+                        // The caller only knows the namespace.
+                        tracing::warn!(
+                            %error,
+                            namespace_id,
+                            business_id = %key.business_id,
+                            run_id = %key.run_id,
+                            "an execution could not be deleted, and its namespace stays until it is"
+                        );
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+        }
+        match failure {
+            Some(error) => Err(error.into()),
+            None => Ok(deleted),
+        }
     }
 
     /// Worker-facing: record that a worker started the activity attempt. Used by
@@ -1034,11 +1271,18 @@ impl ActivityBridge {
         self.apply_event(
             key,
             ActivityEvent::Started {
+                sdk_name: None,
+                sdk_version: None,
                 started_time_nanos,
                 identity,
             },
         )
         .await
+    }
+
+    /// Compare future dispatch times with the same clock that scheduled them.
+    pub(crate) fn now(&self) -> i64 {
+        self.engine.now()
     }
 
     /// Worker-facing: record successful completion.
@@ -1057,7 +1301,7 @@ impl ActivityBridge {
     /// full encoded `Failure` proto so the describe outcome round-trips it exactly;
     /// `last_heartbeat_details` is the encoded `Payloads` of the worker's last
     /// heartbeat (empty when none), recorded so describe echoes them on
-    /// `info.heartbeat_details` (`statemachine.go:220 @ v1.31.0`).
+    /// `info.heartbeat_details` (`activity.go:629-632 @ v1.32.0`).
     pub async fn record_failed(
         &self,
         key: ExecutionKey,
@@ -1067,44 +1311,20 @@ impl ActivityBridge {
         identity: String,
     ) -> EdgeResult<()> {
         self.ensure_enabled()?;
-        let reference = self.activity_ref(key);
-        let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
-        // The retry-vs-terminal decision is made INSIDE the fenced closure so it runs
-        // against the committed live state and re-runs on a conflict. A worker failure
-        // is retryable iff it carries an `ApplicationFailureInfo` that is not marked
-        // non-retryable and whose type is not in the policy's non-retryable list
-        // (`HandleFailed @ v1.31.0`); a retryable failure then defers to the pure
-        // `retry_decision` (`shouldRetry`), honouring `NextRetryDelay` as the
-        // override interval. Non-retryable, or no retry budget, goes terminal.
-        let (_, committed) = typed
-            .update(&reference, move |activity, ctx| {
-                let state = activity.activity_state().cloned().unwrap_or_default();
-                let now = ctx.now_unix_nanos();
-                let (retryable, override_nanos) =
-                    classify_worker_failure(&failure_payload, &state.retry_policy);
-                let event = match retryable.then(|| retry_decision(&state, now, override_nanos)) {
-                    Some(RetryOutcome::Reschedule(interval)) => ActivityEvent::Rescheduled {
-                        failure: failure.clone(),
-                        identity: identity.clone(),
-                        last_heartbeat_details: last_heartbeat_details.clone(),
-                        interval_nanos: interval,
-                    },
-                    // Not retryable, or retryable but out of attempts/budget: terminal.
-                    _ => ActivityEvent::Failed {
-                        failure: failure.clone(),
-                        failure_payload: failure_payload.clone(),
-                        identity: identity.clone(),
-                        last_heartbeat_details: last_heartbeat_details.clone(),
-                    },
-                };
-                activity.apply(event, ctx)
-            })
-            .await
-            .map_err(map_chasm_err)?;
-        if committed.closed {
-            self.forget_dispatch(&reference.execution_key);
-        }
-        Ok(())
+        // The key names an execution this bridge holds, not a caller's text,
+        // so the run ID check that by-ID calls make does not apply.
+        let token = self
+            .run_token(&key.namespace_id, &key.business_id, &key.run_id)
+            .await?;
+        self.respond_activity_task_failed(
+            &token,
+            &key.namespace_id,
+            failure,
+            failure_payload,
+            (!last_heartbeat_details.is_empty()).then_some(last_heartbeat_details),
+            identity,
+        )
+        .await
     }
 
     /// Worker-facing: record a heartbeat for the attempt named by `task_token`,
@@ -1112,7 +1332,7 @@ impl ActivityBridge {
     /// (`RecordActivityTaskHeartbeat.cancel_requested`). The details are recorded
     /// onto the activity status-preservingly so a later describe (and, once retry
     /// re-dispatch lands, the next attempt) observes them. The token is validated
-    /// exactly like the terminal responses (`validate_token`): a stale token on a
+    /// inside the same fenced update as the terminal responses: a stale token on a
     /// completed/superseded activity is `NotFound "activity not found for ID: <id>"`,
     /// and a cross-namespace token is the same `InvalidArgument` the responds use.
     pub async fn record_heartbeat(
@@ -1121,17 +1341,28 @@ impl ActivityBridge {
         request_namespace_id: &str,
         details: Vec<u8>,
     ) -> EdgeResult<bool> {
-        self.ensure_enabled()?;
-        let token = ActivityTaskToken::decode(task_token)?;
-        self.validate_token(&token, request_namespace_id).await?;
-        let key = token.execution_key();
-        self.apply_event(key.clone(), ActivityEvent::Heartbeat { details })
-            .await?;
-        // cancel_requested reflects a pending RequestCancelActivityExecution: the
-        // activity is in CANCEL_REQUESTED until the worker acknowledges
-        // (`standalone_activity_test.go:4406`).
-        let description = self.describe(key).await?;
-        Ok(description.status == ActivityStatus::CancelRequested)
+        self.record_heartbeat_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
+            details,
+        )
+        .await
+    }
+
+    /// Return the cancellation flag from the same update that accepts the heartbeat
+    /// (chasm/lib/activity/activity.go:1714-1741 @ v1.32.0).
+    pub(crate) async fn record_heartbeat_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        details: Vec<u8>,
+    ) -> EdgeResult<bool> {
+        self.worker_update(token, request_namespace_id, |_, _| {
+            ActivityEvent::Heartbeat {
+                details: details.clone(),
+            }
+        })
+        .await
     }
 
     /// Worker poll: hand the next dispatched attempt on `task_queue` to a worker,
@@ -1148,6 +1379,24 @@ impl ActivityBridge {
         task_queue: &str,
         worker_identity: &str,
         admitted: Option<&DeploymentVersionTarget>,
+    ) -> EdgeResult<Option<PolledActivityTask>> {
+        self.poll_activity_task_with_headers(
+            task_queue,
+            worker_identity,
+            admitted,
+            &http::HeaderMap::new(),
+        )
+        .await
+    }
+
+    /// Both immediate and waiting polls must record the SDK on the fenced pickup
+    /// (chasm/lib/activity/statemachine.go:148-151 @ v1.32.0).
+    pub(crate) async fn poll_activity_task_with_headers(
+        &self,
+        task_queue: &str,
+        worker_identity: &str,
+        admitted: Option<&DeploymentVersionTarget>,
+        headers: &http::HeaderMap,
     ) -> EdgeResult<Option<PolledActivityTask>> {
         self.ensure_enabled()?;
         let queue = self
@@ -1179,9 +1428,7 @@ impl ActivityBridge {
                 Ok(state) => state,
                 Err(error) => {
                     queue.retry_pickup(task_queue, entry);
-                    return Err(EdgeError::Internal(format!(
-                        "decode activity state: {error}"
-                    )));
+                    return Err(EdgeError::history_data_loss(&error));
                 }
             };
             // Only dispatch the exact attempt the task was scheduled for, and only
@@ -1196,25 +1443,46 @@ impl ActivityBridge {
             // pickup even if the worker never responds (the start-to-close timer
             // then fences the lost attempt).
             let started_at = self.engine.now();
+            let header = |key: &str| {
+                headers
+                    .get(key)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_owned)
+            };
             if let Err(error) = self
-                .record_started(entry.key.clone(), started_at, worker_identity.to_owned())
+                .apply_event(
+                    entry.key.clone(),
+                    ActivityEvent::Started {
+                        started_time_nanos: started_at,
+                        identity: worker_identity.to_owned(),
+                        sdk_name: header("client-name"),
+                        sdk_version: header("client-version"),
+                    },
+                )
                 .await
             {
                 queue.retry_pickup(task_queue, entry);
                 return Err(error);
             }
-            // The token carries the attempt (== stamp here) as the fence and the
-            // activity archetype id in the embedded component ref, so it round-trips
-            // through the SDK / Temporal's tasktoken serializer (see ActivityTaskToken).
+            let wait = started_at
+                .saturating_sub(state.attempt_scheduled_time_nanos)
+                .max(0);
+            if let Some(name) = self.metric_namespace(&entry.key).await {
+                tokeira_runtime::record_activity_pickup(
+                    &name,
+                    &state.task_queue,
+                    std::time::Duration::from_nanos(wait as u64),
+                );
+            }
             let task_token = ActivityTaskToken::encode(
-                &entry.key.namespace_id,
-                &entry.key.business_id,
-                &entry.key.run_id,
+                &entry.key,
                 state.attempt,
+                state.stamp,
                 self.archetype_id,
                 state.version_target.clone(),
-            )?;
+            );
             return Ok(Some(PolledActivityTask {
+                retry_policy: state.retry_policy,
                 version_target: state.version_target,
                 task_token,
                 activity_id: state.activity_id,
@@ -1228,7 +1496,7 @@ impl ActivityBridge {
                 scheduled_time_nanos: state.scheduled_time_nanos,
                 attempt_scheduled_time_nanos: state.attempt_scheduled_time_nanos,
                 // The pickup time this poll just recorded (state was read pre-start,
-                // so use the value handed to record_started, not state).
+                // so use the time passed into the transition).
                 started_time_nanos: started_at,
                 priority: state.priority,
                 header: state.header,
@@ -1242,7 +1510,7 @@ impl ActivityBridge {
     ///
     /// The shared activity poll may cancel this wait, but never a pickup. Rechecking
     /// after registration closes the empty-check/enqueue race, including a queue's
-    /// first dispatch. Delayed retries wake only at their CHASM release time.
+    /// first dispatch. Both start delay and retry backoff use the CHASM clock.
     pub(crate) async fn wait_for_pollable_activity(
         &self,
         task_queue: &str,
@@ -1287,32 +1555,58 @@ impl ActivityBridge {
         result: Vec<u8>,
         identity: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        let token = ActivityTaskToken::decode(task_token)?;
-        self.validate_token(&token, request_namespace_id).await?;
-        self.record_completed(token.execution_key(), result, identity)
-            .await
+        self.respond_activity_task_completed_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
+            result,
+            identity,
+        )
+        .await
+    }
+
+    /// Only a by-ID reply (attempt zero) may complete an activity before pickup
+    /// (chasm/lib/activity/activity.go:590-592,2046-2054 @ v1.32.0).
+    pub(crate) async fn respond_activity_task_completed_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        result: Vec<u8>,
+        identity: String,
+    ) -> EdgeResult<()> {
+        self.worker_update(token, request_namespace_id, |_, _| {
+            if token.attempt == 0 {
+                ActivityEvent::CompletedById {
+                    result: result.clone(),
+                    identity: identity.clone(),
+                }
+            } else {
+                ActivityEvent::Completed {
+                    result: result.clone(),
+                    identity: identity.clone(),
+                }
+            }
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Worker-facing: fail the activity attempt named by `task_token`. `failure` is
     /// the message; `failure_payload` is the full encoded `Failure` proto (so the
     /// describe outcome round-trips the structured failure, not just the message);
     /// `last_heartbeat_details` is the encoded `Payloads` of the worker's last
-    /// heartbeat (empty when none).
+    /// heartbeat. A present empty message counts as a checkpoint.
     pub async fn respond_activity_task_failed(
         &self,
         task_token: &[u8],
         request_namespace_id: &str,
         failure: String,
         failure_payload: Vec<u8>,
-        last_heartbeat_details: Vec<u8>,
+        last_heartbeat_details: Option<Vec<u8>>,
         identity: String,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        let token = ActivityTaskToken::decode(task_token)?;
-        self.validate_token(&token, request_namespace_id).await?;
-        self.record_failed(
-            token.execution_key(),
+        self.respond_activity_task_failed_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
             failure,
             failure_payload,
             last_heartbeat_details,
@@ -1321,46 +1615,101 @@ impl ActivityBridge {
         .await
     }
 
-    /// Worker-facing: acknowledge cancellation of the activity attempt named by
-    /// `task_token`. Like completed/failed, the worker echoes the dispatch token;
-    /// it is validated before the terminal transition (`HandleCanceled` validates
-    /// the same token and applies `TransitionCanceled`, `chasm/lib/activity/
-    /// activity.go:330 @ v1.31.0`). The transition is legal only from
-    /// `CANCEL_REQUESTED` (`statemachine.go:307 @ v1.31.0`); a token naming any
-    /// other live state surfaces the engine's illegal-transition error, and a stale
-    /// or cross-namespace token is rejected by `validate_token` first.
+    /// Even empty details count as a heartbeat when the field is present
+    /// (chasm/lib/activity/activity.go:629-635 @ v1.32.0).
+    pub(crate) async fn respond_activity_task_failed_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        failure: String,
+        failure_payload: Vec<u8>,
+        last_heartbeat_details: Option<Vec<u8>>,
+        identity: String,
+    ) -> EdgeResult<()> {
+        // Classify the full failure against the committed attempt before
+        // truncating what a retry retains (chasm/lib/activity/activity.go:626-653,1374-1378 @ v1.32.0).
+        self.worker_update(token, request_namespace_id, |state, now| {
+            let (retryable, override_nanos) =
+                classify_worker_failure(&failure_payload, &state.retry_policy);
+            // Cancellation wins over a non-retryable failure, which itself
+            // wins over an exhausted budget (chasm/lib/activity/activity.go:1430-1441 @ v1.32.0).
+            let decision = if retryable || state.status() == ActivityStatus::CancelRequested {
+                retry_decision(state, now, override_nanos)
+            } else {
+                RetryOutcome::Terminal(tokeira_proto::enums::RetryState::NonRetryableFailure)
+            };
+            match decision {
+                RetryOutcome::Reschedule(interval) => {
+                    let retained = tokeira_runtime::retained_activity_failure(
+                        tokeira_types::Payload::new(failure_payload.clone()),
+                    );
+                    // The message is stored separately too. Keep it in sync
+                    // without decoding the common, unchanged payload again.
+                    let message = if retained.data == failure_payload {
+                        failure.clone()
+                    } else {
+                        tokeira_proto::conversions::common::payload_to_failure(&retained).message
+                    };
+                    ActivityEvent::Rescheduled {
+                        failure_payload: retained.data,
+                        failure: message,
+                        identity: identity.clone(),
+                        last_heartbeat_details: last_heartbeat_details.clone(),
+                        interval_nanos: interval,
+                    }
+                }
+                RetryOutcome::Terminal(retry_state) => ActivityEvent::Failed {
+                    retry_state,
+                    failure: failure.clone(),
+                    failure_payload: failure_payload.clone(),
+                    identity: identity.clone(),
+                    last_heartbeat_details: last_heartbeat_details.clone(),
+                },
+            }
+        })
+        .await
+        .map(|_| ())
+    }
+
+    /// Acknowledgment requires an outstanding cancellation on the issuing attempt.
     pub async fn respond_activity_task_canceled(
         &self,
         task_token: &[u8],
         request_namespace_id: &str,
         details: Vec<u8>,
     ) -> EdgeResult<()> {
-        self.ensure_enabled()?;
-        let token = ActivityTaskToken::decode(task_token)?;
-        self.validate_token(&token, request_namespace_id).await?;
-        self.apply_event(token.execution_key(), ActivityEvent::Canceled { details })
-            .await
+        self.respond_activity_task_canceled_decoded(
+            &ActivityTaskToken::decode(task_token)?,
+            request_namespace_id,
+            details,
+        )
+        .await
     }
 
-    /// Synthesize the worker token a `RespondActivityTask*ById` request implies.
-    ///
-    /// v1.31.0's by-id handlers do not carry a worker token; for a standalone
-    /// activity (empty workflow id) the frontend builds a `ChasmComponentRef` for
-    /// `(namespace, activity_id, run_id)`, wraps it in a task token whose attempt is
-    /// fixed at `1`, and routes that synthesized token through the normal
-    /// `RespondActivityTaskCompleted`/`Failed`/`Canceled` path
-    /// (`service/frontend/workflow_handler.go:1671-1702 @ v1.31.0`). We mirror that
-    /// exactly so the by-id and by-token paths share one validation/record path.
-    ///
-    /// Two deliberate consequences of matching v1.31.0:
-    /// - The attempt is hardcoded `1`, so by-id only addresses the first attempt;
-    ///   once a retry advances the live attempt the synthesized token is fenced
-    ///   stale by `validate_token` (this is Temporal's behaviour, not a tokeira
-    ///   limitation).
-    /// - tokeira addresses executions by explicit key, so a bare (empty) run id is
-    ///   resolved to the current run here, where Temporal defers that to the engine
-    ///   when it deserializes the ref. A missing current run is the same
-    ///   `NotFound "activity not found for ID: <id>"` the token path returns.
+    /// Only the attempt with a pending cancellation can acknowledge it
+    /// (chasm/lib/activity/activity.go:670-675 @ v1.32.0).
+    pub(crate) async fn respond_activity_task_canceled_decoded(
+        &self,
+        token: &ActivityTaskToken,
+        request_namespace_id: &str,
+        details: Vec<u8>,
+    ) -> EdgeResult<()> {
+        self.worker_update(token, request_namespace_id, |_, _| {
+            ActivityEvent::Canceled {
+                details: details.clone(),
+            }
+        })
+        .await
+        .map(|_| ())
+    }
+
+    // The zero sentinel leaves the live attempt to the fenced mutation.
+    // service/frontend/workflow_handler.go:1549,1747,1958,2162 and
+    // chasm/lib/activity/activity.go:76,2046-2061 @ v1.32.0.
+    //
+    // The frontend puts the run ID in the token unchecked; history validates
+    // it as it loads the execution (service/history/handler.go:277,404,455,506;
+    // service/history/chasm_engine.go:1179-1230 @ v1.32.0).
     async fn by_id_token(
         &self,
         namespace_id: &str,
@@ -1368,6 +1717,22 @@ impl ActivityBridge {
         run_id: &str,
     ) -> EdgeResult<Vec<u8>> {
         self.ensure_enabled()?;
+        let run_id = if run_id.is_empty() {
+            String::new()
+        } else {
+            standalone_run_id(run_id)?
+        };
+        self.run_token(namespace_id, activity_id, &run_id).await
+    }
+
+    /// The by-ID task token for `run_id` as given, or for the activity's
+    /// current run when it is empty.
+    async fn run_token(
+        &self,
+        namespace_id: &str,
+        activity_id: &str,
+        run_id: &str,
+    ) -> EdgeResult<Vec<u8>> {
         let resolved_run = if run_id.is_empty() {
             self.current_run(namespace_id, activity_id)
                 .await?
@@ -1377,20 +1742,17 @@ impl ActivityBridge {
         } else {
             run_id.to_owned()
         };
-        ActivityTaskToken::encode(
-            namespace_id,
-            activity_id,
-            &resolved_run,
-            1,
+        let key = ExecutionKey::new(namespace_id, activity_id, resolved_run);
+        Ok(ActivityTaskToken::encode(
+            &key,
+            0,
+            0,
             self.archetype_id,
             None,
-        )
+        ))
     }
 
-    /// Complete a standalone activity addressed by id (the `RespondActivityTask
-    /// CompletedById` path). Synthesizes the by-id token and reuses the by-token
-    /// completion path; see `by_id_token` for the v1.31.0
-    /// fidelity notes.
+    /// By-ID completion can supply a result even before the first pickup.
     pub async fn complete_by_id(
         &self,
         namespace_id: &str,
@@ -1408,7 +1770,7 @@ impl ActivityBridge {
     /// ById` path). `failure` is the message; `failure_payload` is the full encoded
     /// `Failure` proto so the describe outcome round-trips the structured failure;
     /// `last_heartbeat_details` is the encoded `Payloads` of the worker's last
-    /// heartbeat (empty when none).
+    /// heartbeat. Omit it to preserve prior progress.
     pub async fn fail_by_id(
         &self,
         namespace_id: &str,
@@ -1416,7 +1778,7 @@ impl ActivityBridge {
         run_id: &str,
         failure: String,
         failure_payload: Vec<u8>,
-        last_heartbeat_details: Vec<u8>,
+        last_heartbeat_details: Option<Vec<u8>>,
         identity: String,
     ) -> EdgeResult<()> {
         let token = self.by_id_token(namespace_id, activity_id, run_id).await?;
@@ -1448,7 +1810,7 @@ impl ActivityBridge {
     /// Record a heartbeat for a standalone activity addressed by id (the
     /// `RecordActivityTaskHeartbeatById` path), returning `cancel_requested`.
     /// Synthesizes the by-id token and reuses the by-token heartbeat path; see
-    /// `by_id_token` for the v1.31.0 fidelity notes.
+    /// `by_id_token` for the v1.32.0 fidelity notes.
     pub async fn heartbeat_by_id(
         &self,
         namespace_id: &str,
@@ -1462,13 +1824,13 @@ impl ActivityBridge {
 
     /// Encode the describe long-poll token: a serialized `ComponentRef` to the
     /// activity root carrying the execution key and the current execution VT — the
-    /// shape `ctx.Ref(a)` produces in v1.31.0 (`chasm/lib/activity/activity.go:723`).
+    /// shape `ctx.Ref(a)` produces in v1.32.0 (`chasm/lib/activity/activity.go:1916`).
     /// The embedded VT is the point a follow-on long-poll resumes waiting from; the
     /// embedded key is what [`decode_describe_token`](Self::decode_describe_token)
     /// validates the request against. This is deliberately NOT a bare
     /// `VersionedTransition`: a bare clock cannot be validated against the requested
     /// execution, which is what `LongPollTokenFromWrongExecution` /
-    /// `LongPollTokenFromDifferentNamespace` require (`standalone_activity_test.go:4068,4108`).
+    /// `LongPollTokenFromDifferentNamespace` require (`activity_standalone_test.go:4417,4457`).
     pub fn encode_describe_token(
         &self,
         key: &ExecutionKey,
@@ -1492,7 +1854,7 @@ impl ActivityBridge {
     /// Decode and validate a describe long-poll token against the requested
     /// execution, returning the execution VT to resume the wait from. Mirrors the
     /// two `chasm.ExecutionStateChanged` failure modes
-    /// (`chasm/lib/activity/handler.go:147-150 @ v1.31.0`):
+    /// (`chasm/lib/activity/handler.go:225-228 @ v1.32.0`):
     /// - bytes that are not a well-formed `ComponentRef` → `InvalidArgument
     ///   "invalid long poll token"` (`ErrMalformedComponentRef`);
     /// - a ref whose execution key names a different execution than the request →
@@ -1514,81 +1876,90 @@ impl ActivityBridge {
         Ok(reference.execution_versioned_transition)
     }
 
-    /// Validate a worker response token before applying it — shared by
-    /// `RespondActivityTaskCompleted`/`Failed`/`Canceled` (token validation,
-    /// `validateActivityTaskToken`, `chasm/lib/activity/activity.go:782 @ v1.31.0`):
-    ///
-    /// - a token whose namespace differs from the request's is rejected
-    ///   `InvalidArgument` ("Operation requested with a token from a different
-    ///   namespace.");
-    /// - a token whose *component ref* namespace differs from the request's — a
-    ///   tampered or cross-namespace ref that slipped past the first check — is
-    ///   rejected `InvalidArgument` ("token does not match namespace");
-    /// - a token naming a superseded attempt (a retry advanced the live attempt), a
-    ///   terminal activity (the attempt already resolved), or a missing execution is
-    ///   rejected `NotFound "activity not found for ID: <id>"` — the active attempt
-    ///   the token named no longer exists.
-    async fn validate_token(
+    // The attempt can change after admission. Recheck the decoded token's attempt and
+    // stamp on every CAS retry (chasm/lib/activity/activity.go:2040-2076 @ v1.32.0).
+    async fn worker_update(
         &self,
         token: &ActivityTaskToken,
-        request_namespace_id: &str,
-    ) -> EdgeResult<()> {
-        // Check 1 — the namespace-validator interceptor: the request namespace must
-        // match the token's top-level namespace (`errTaskTokenNamespaceMismatch`,
-        // `common/rpc/interceptor/namespace_validator.go:354 @ v1.31.0`).
-        if token.namespace_id != request_namespace_id {
-            return Err(EdgeError::BadRequest(
-                "Operation requested with a token from a different namespace.".to_owned(),
-            ));
-        }
-        // Check 2 — `validateActivityTaskToken`: the request namespace must also
-        // match the *component ref's* namespace. This is what catches a token whose
-        // ref was swapped to another namespace while the top-level namespace still
-        // matches (`MismatchedTokenComponentRef`, `activity.go:804 @ v1.31.0`).
-        if token.ref_namespace_id != request_namespace_id {
+        namespace: &str,
+        event: impl Fn(&ActivityState, i64) -> ActivityEvent,
+    ) -> EdgeResult<bool> {
+        token.check_namespace(namespace)?;
+        self.ensure_enabled()?;
+        if token.ref_namespace_id != namespace {
             return Err(EdgeError::BadRequest(
                 "token does not match namespace".to_owned(),
             ));
         }
-        let not_found =
-            || EdgeError::NotFound(format!("activity not found for ID: {}", token.activity_id));
-        let snapshot = match self.engine.read_component(&token.execution_key()).await {
-            Ok(snapshot) => snapshot,
-            Err(ChasmError::ExecutionNotFound) => {
-                self.forget_dispatch(&token.execution_key());
-                return Err(not_found());
+        let key = token.execution_key();
+        let reference = self.activity_ref(key.clone());
+        let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
+        let (cancel_requested, committed) = typed.update(&reference, |activity, ctx| {
+            let state = activity.activity_state().ok_or(ChasmError::ExecutionNotFound)?;
+            if state.status().is_terminal()
+                || (token.attempt != 0 && state.attempt != token.attempt)
+                || (token.stamp != 0 && state.stamp != 0 && token.stamp != state.stamp)
+                || token.version_target.as_ref().is_some_and(|target| Some(target) != state.version_target.as_ref())
+            {
+                return Err(ChasmError::ExecutionNotFound);
             }
-            Err(error) => return Err(map_chasm_err(error)),
-        };
-        let bytes = snapshot.data.ok_or_else(not_found)?;
-        let state = ActivityState::decode(bytes.as_slice())
-            .map_err(|e| EdgeError::Internal(format!("decode activity state: {e}")))?;
-        // Attempt fence (`token.Attempt != LastAttempt.Count`, `activity.go:790`): a
-        // retry advanced the live attempt, or the activity is terminal, so the
-        // attempt the token named is no longer live. tokeira's `attempt` and `stamp`
-        // move together, so this is the same fence the dispatch/timers use.
-        if state.status().is_terminal() {
-            self.forget_dispatch(&token.execution_key());
+            let event = event(state, ctx.now_unix_nanos());
+            let cancel_requested = state.status() == ActivityStatus::CancelRequested;
+            if !matches!(state.status(), ActivityStatus::Started | ActivityStatus::CancelRequested)
+                && !matches!(event, ActivityEvent::CompletedById { .. })
+            {
+                return Err(ChasmError::ExecutionNotFound);
+            }
+            // A valid token alone cannot authorize worker cancellation
+            // (chasm/lib/activity/activity.go:670-675 and service/history/consts/const.go:49 @ v1.32.0).
+            if matches!(event, ActivityEvent::Canceled { .. }) && !cancel_requested {
+                return Err(ChasmError::Validation("unable to mark activity as canceled without activity being request canceled first".into()));
+            }
+            activity.apply(event, ctx)?;
+            Ok(cancel_requested)
+        }).await.map_err(|error| match error {
+            ChasmError::ExecutionClosed => map_activity_not_found(ChasmError::ExecutionNotFound, &key),
+            other => map_activity_not_found(other, &key),
+        })?;
+        if committed.closed {
+            self.forget_dispatch(&key);
         }
-        if state.attempt != token.attempt || state.status().is_terminal() {
-            return Err(not_found());
-        }
-        // A present extension must describe the run that issued it. Legacy and
-        // by-id tokens omit it; scoped callers are independently provenance-fenced.
-        if token
-            .version_target
-            .as_ref()
-            .is_some_and(|target| Some(target) != state.version_target.as_ref())
-        {
-            return Err(not_found());
-        }
-        Ok(())
+        Ok(cancel_requested)
     }
 
     fn forget_dispatch(&self, key: &ExecutionKey) {
         if let Some(executor) = &self.dispatch_executor {
             executor.queue().forget(key);
         }
+    }
+
+    /// Decide a client's command on the live state and apply it in one fenced
+    /// commit. `None` answers the call without a commit.
+    async fn client_command<R>(
+        &self,
+        key: &ExecutionKey,
+        decide: impl Fn(
+            &mut ActivityExecution,
+            &mut dyn tokeira_chasm::MutableContext,
+        ) -> Result<Option<R>, ChasmError>,
+    ) -> EdgeResult<Option<R>> {
+        self.ensure_enabled()?;
+        let reference = self.activity_ref(key.clone());
+        let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
+        let mut result = typed.update_if(&reference, &decide).await;
+        if matches!(result, Err(ChasmError::ExecutionClosed)) {
+            // The activity closed after the read, and the engine refuses the write
+            // before it compares versions. The closed state holds the answer, and it
+            // no longer changes, so deciding once more is enough.
+            result = typed.update_if(&reference, &decide).await;
+        }
+        let applied = result.map_err(|error| map_activity_not_found(error, key))?;
+        Ok(applied.map(|(returned, committed)| {
+            if committed.closed {
+                self.forget_dispatch(key);
+            }
+            returned
+        }))
     }
 
     /// Drive one activity event through a fenced transition.
@@ -1598,7 +1969,7 @@ impl ActivityBridge {
         let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
         // `update` reads the live state by execution key; the closure is the only
         // place the event is applied, and it may re-run on a fenced conflict.
-        let (_, committed) = typed
+        let ((), committed) = typed
             .update(&reference, move |activity, ctx| {
                 activity.apply(event.clone(), ctx)
             })
@@ -1629,7 +2000,7 @@ impl ActivityBridge {
             Ok(snapshot) => match snapshot.data {
                 Some(bytes) => {
                     let state = ActivityState::decode(bytes.as_slice())
-                        .map_err(|e| EdgeError::Internal(format!("decode activity state: {e}")))?;
+                        .map_err(|e| EdgeError::history_data_loss(&e))?;
                     if state.status().is_terminal() {
                         self.forget_dispatch(key);
                     }
@@ -1654,10 +2025,10 @@ impl ActivityBridge {
     ///
     /// - schedule-to-start / schedule-to-close → `TimedOut` directly (these never
     ///   retry — `activity_tasks.go` `scheduleToStart`/`scheduleToClose` `Execute @
-    ///   v1.31.0` apply `TransitionTimedOut`);
+    ///   v1.32.0` apply `TransitionTimedOut`);
     /// - start-to-close / heartbeat → `tryReschedule` first, falling back to
     ///   `TimedOut` when no retry is possible (`startToClose`/`heartbeat` `Execute @
-    ///   v1.31.0`).
+    ///   v1.32.0`).
     ///
     /// The decision is recomputed inside the closure against committed state, so a
     /// timeout that is no longer due (a heartbeat raced in, the attempt advanced) is a
@@ -1675,7 +2046,7 @@ impl ActivityBridge {
 
         let reference = self.activity_ref(key.clone());
         let typed = TypedEngine::<ActivityExecution>::new(self.engine.clone());
-        let (_, committed) = typed
+        let (timeout, committed) = typed
             .update(&reference, move |activity, ctx| {
                 let state = activity.activity_state().cloned().unwrap_or_default();
                 let now = ctx.now_unix_nanos();
@@ -1687,13 +2058,32 @@ impl ActivityBridge {
                 // Re-derive against committed state; a raced advance makes this a
                 // no-op (validate-then-drop) rather than a wrong timeout.
                 let Some(timeout_type) = due_timeout(&state, now) else {
-                    return Ok(());
+                    return Ok(None);
                 };
                 let event = timeout_event(&state, timeout_type, now);
-                activity.apply(event, ctx)
+                let terminal_age = matches!(event, ActivityEvent::TimedOut { .. }).then(|| {
+                    std::time::Duration::from_nanos(
+                        now.saturating_sub(state.scheduled_time_nanos).max(0) as u64,
+                    )
+                });
+                activity.apply(event, ctx)?;
+                Ok(Some((state, timeout_type, terminal_age)))
             })
             .await
             .map_err(map_chasm_err)?;
+        // Only the successful CAS contributes. Callback work can keep a
+        // terminal activity's root open, so committed.closed is not the test
+        // (chasm/lib/activity/activity_tasks.go:205-220,293-302 @ v1.32.0).
+        if let Some((state, kind, age)) = timeout
+            && let Some(namespace) = self.metric_namespace(key).await
+        {
+            tokeira_runtime::ActivityMetrics::standalone(
+                &namespace,
+                &state.task_queue,
+                &state.activity_type,
+            )
+            .timed_out(kind.as_str(), age);
+        }
         if committed.closed {
             self.forget_dispatch(&reference.execution_key);
         }
@@ -1708,9 +2098,14 @@ impl ActivityBridge {
     }
 }
 
-/// Return the normalized standalone-activity retry policy that v1.31.0 persists and
-/// exposes through Describe. Tokeira uses the release defaults as constants rather
-/// than dynamic configuration (`chasm/lib/activity/frontend.go:362-419 @ v1.31.0`).
+/// The retry policy of an activity that a component starts, with its gaps filled. For no
+/// policy it is the default one, which Describe also shows for an execution without one.
+/// Tokeira uses the release defaults as constants rather than dynamic configuration
+/// (`common/retrypolicy/retry_policy.go:74-100 @ v1.32.0`).
+///
+/// Nothing checks such a policy. So the default maximum saturates here. A client's start
+/// lets the product wrap and then refuses a negative one, and unchecked that one would
+/// retry at once, without end (`crate::grpc::translate::standalone_activity_options`).
 pub(crate) fn defaulted_retry_policy(
     policy: Option<&tokeira_proto::common::RetryPolicy>,
 ) -> tokeira_proto::common::RetryPolicy {
@@ -1781,6 +2176,7 @@ pub(crate) async fn start_activity(
     config: &ActivityConfig,
     max_id_length: usize,
     start_limit: Option<&StartLimit>,
+    shared_forms: SharedForms,
     req: StartActivity,
 ) -> EdgeResult<StartActivityOutcome> {
     let normalized = validate_and_normalize(&ActivityRequest {
@@ -1797,6 +2193,16 @@ pub(crate) async fn start_activity(
         max_id_length,
     })
     .map_err(map_chasm_err)?;
+    // 0.9.1 waits for the delay, but counts the schedule-to-close timeout from
+    // the request (`crates/tokeira-chasm-activity/src/timeouts.rs @ v0.9.1`).
+    // On a node of 0.9.1, and on every node once one has written the activity
+    // back without its delay, the timeout is short by the delay. One that isn't
+    // longer than the delay is over before the activity could start. Checked
+    // here, next to the write, so that no start misses it.
+    if shared_forms == SharedForms::Previous && req.start_delay_nanos.is_some_and(|delay| delay > 0)
+    {
+        return Err(UpgradeNotFinished.into());
+    }
 
     let key = ExecutionKey::new(
         req.namespace_id.clone(),
@@ -1804,6 +2210,7 @@ pub(crate) async fn start_activity(
         req.run_id.clone(),
     );
     let state = ActivityState {
+        start_delay_nanos: req.start_delay_nanos,
         version_target: req.version_target,
         activity_id: req.activity_id,
         activity_type: req.activity_type,
@@ -1827,6 +2234,34 @@ pub(crate) async fn start_activity(
 
     let typed = TypedEngine::<ActivityExecution>::new(engine.clone());
     let request_id = req.request_id.clone().unwrap_or_default();
+    // The per-request limit cannot bound accumulated links across starts
+    // (common/dynamicconfig/constants.go:1110-1119 @ v1.32.0).
+    const MAX_LINKS: i64 = 2_000;
+    #[cfg(feature = "conformance")]
+    let limit = crate::conformance::overrides::reads()
+        .get_i64("chasm.maxLinksPerComponent")
+        .unwrap_or(MAX_LINKS);
+    #[cfg(not(feature = "conformance"))]
+    let limit = MAX_LINKS;
+    let attach = |activity: &mut ActivityExecution,
+                  ctx: &mut dyn tokeira_chasm::MutableContext,
+                  creating: bool| {
+        let callbacks = (creating || req.attach_callbacks) && !req.callbacks.is_empty();
+        if callbacks {
+            activity.apply(
+                ActivityEvent::CallbacksAttached {
+                    request_id: request_id.clone(),
+                    callbacks: req.callbacks.clone(),
+                    max_callbacks: config.max_callbacks_per_execution,
+                },
+                ctx,
+            )?;
+        }
+        let links = (creating || req.attach_links)
+            && activity.attach_links(&request_id, &req.links, limit)?;
+        Ok::<_, ChasmError>(callbacks || links)
+    };
+    let create = &attach;
     // The CHASM engine runs the initializer only once the business-id policy has
     // decided to create the execution, and before anything is written, so the
     // start limit is asked there. A fenced create re-runs the initializer, and
@@ -1835,8 +2270,8 @@ pub(crate) async fn start_activity(
     let admitted = AtomicBool::new(start_limit.is_none());
     let refused = AtomicBool::new(false);
     let (admitted, refused) = (&admitted, &refused);
-    // Both pinned handlers schedule inside StartExecution, not in a later commit
-    // (`chasm/lib/activity/handler.go @ v1.31.0` and `@ v1.32.0`). An attach
+    // The handler schedules inside StartExecution, not in a later commit
+    // (`chasm/lib/activity/handler.go @ v1.32.0`). An attach
     // rejection aborts creation; idempotent starts never reapply this initializer.
     let outcome = typed
         .start_with(
@@ -1854,16 +2289,7 @@ pub(crate) async fn start_activity(
                     }
                     admitted.store(true, Ordering::Relaxed);
                 }
-                if !req.callbacks.is_empty() {
-                    activity.apply(
-                        ActivityEvent::CallbacksAttached {
-                            request_id: request_id.clone(),
-                            callbacks: req.callbacks.clone(),
-                            max_callbacks: config.max_callbacks_per_execution,
-                        },
-                        ctx,
-                    )?;
-                }
+                create(activity, ctx, true)?;
                 activity.apply(ActivityEvent::Scheduled, ctx)
             },
         )
@@ -1875,6 +2301,25 @@ pub(crate) async fn start_activity(
                 map_chasm_err(error)
             }
         })?;
+    // Apply conflict options to the resolved run, even if a different run
+    // becomes current during this call. Recheck request id and capacity on
+    // each fenced retry (chasm/lib/activity/handler.go:133-164 @ v1.32.0).
+    if !outcome.created
+        && ((req.attach_links && !req.links.is_empty())
+            || (req.attach_callbacks && !req.callbacks.is_empty()))
+    {
+        typed
+            .update_if(&outcome.reference, |activity, ctx| {
+                Ok(attach(activity, ctx, false)?.then_some(()))
+            })
+            .await
+            .map_err(|error| match error {
+                ChasmError::ExecutionClosed => {
+                    EdgeError::FailedPrecondition("cannot attach links to a closed activity".into())
+                }
+                other => map_chasm_err(other),
+            })?;
+    }
     Ok(StartActivityOutcome {
         reference: outcome.reference,
         started: outcome.created,
@@ -1892,13 +2337,26 @@ fn activity_and_callback_deadline(state: &ActivityState) -> Option<i64> {
 fn description_from(
     data: Option<Vec<u8>>,
     execution_vt: VersionedTransition,
+    state_size_bytes: i64,
 ) -> EdgeResult<ActivityDescription> {
     let bytes =
         data.ok_or_else(|| EdgeError::NotFound("activity execution not found".to_owned()))?;
-    let state = ActivityState::decode(bytes.as_slice())
-        .map_err(|e| EdgeError::Internal(format!("decode activity state: {e}")))?;
+    let state =
+        ActivityState::decode(bytes.as_slice()).map_err(|e| EdgeError::history_data_loss(&e))?;
     Ok(ActivityDescription {
+        state_size_bytes,
+        total_heartbeat_count: state.total_heartbeat_count,
         status: state.status(),
+        execution_time_nanos: state.first_dispatch_nanos(),
+        links: state
+            .request_links
+            .into_iter()
+            .flat_map(|entry| entry.links)
+            .collect(),
+        start_delay_nanos: state.start_delay_nanos,
+        sdk_name: state.sdk_name.unwrap_or_default(),
+        sdk_version: state.sdk_version.unwrap_or_default(),
+        retry_state: state.retry_state.unwrap_or_default(),
         callbacks: state.callbacks,
         attempt: state.attempt,
         activity_type: state.activity_type,
@@ -1907,6 +2365,7 @@ fn description_from(
         result: state.result,
         failure: state.failure,
         failure_payload: state.failure_payload,
+        attempt_failure_payload: state.attempt_failure_payload,
         schedule_to_close_nanos: state.schedule_to_close_nanos,
         schedule_to_start_nanos: state.schedule_to_start_nanos,
         start_to_close_nanos: state.start_to_close_nanos,
@@ -1934,12 +2393,37 @@ fn description_from(
     })
 }
 
-/// Map a [`ChasmError`] to the edge's [`EdgeError`] (which the gRPC layer maps to a
-/// `tonic::Status`).
-/// Map an engine error for an activity lookup, rendering a missing activity as the
-/// v1.31.0 NotFound message that names the activity id ("activity not found for ID:
-/// <id>", `chasm/lib/activity/frontend.go @ v1.31.0`). Other errors fall through to
-/// [`map_chasm_err`].
+/// Encode a client's text as the one payload that `payload.EncodeString` makes
+/// (`common/payload/payload.go:20-24 @ v1.32.0`), so an SDK decodes it as a string.
+/// Go's JSON also escapes the characters that serde_json leaves alone below
+/// (`encoding/json/encode.go` in Go 1.26.8), and the outcome must be the same bytes.
+/// Empty text still gives a payload.
+fn text_details(text: &str) -> Vec<u8> {
+    let mut data = serde_json::Value::from(text).to_string();
+    for (plain, escaped) in [
+        ('&', "\\u0026"),
+        ('<', "\\u003c"),
+        ('>', "\\u003e"),
+        ('\u{2028}', "\\u2028"),
+        ('\u{2029}', "\\u2029"),
+    ] {
+        if data.contains(plain) {
+            data = data.replace(plain, escaped);
+        }
+    }
+    Payloads {
+        payloads: vec![Payload {
+            metadata: [("encoding".to_owned(), b"json/plain".to_vec())].into(),
+            data: data.into_bytes(),
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec()
+}
+
+/// Both by-ID and polled tokens refer to the activity by business ID. CHASM
+/// names that ID even for a missing attempt inside the update
+/// (service/history/chasm_engine.go:520-528,1335-1355 @ v1.32.0).
 fn map_activity_not_found(error: ChasmError, key: &ExecutionKey) -> EdgeError {
     match error {
         ChasmError::ExecutionNotFound => {
@@ -1963,7 +2447,7 @@ fn map_chasm_err(error: ChasmError) -> EdgeError {
         // Surface the targeted release's typed ActivityExecutionAlreadyStarted: the
         // edge encodes code AlreadyExists + the ActivityExecutionAlreadyStartedFailure
         // detail (RunId/StartRequestId) so the SDK's ErrorAs recovers it
-        // (`chasm/lib/activity/handler.go:91 @ v1.31.0`).
+        // (`chasm/lib/activity/handler.go:117 @ v1.32.0`).
         ChasmError::BusinessIdAlreadyStarted {
             run_id,
             request_id,
@@ -1983,54 +2467,68 @@ fn map_chasm_err(error: ChasmError) -> EdgeError {
         ChasmError::StaleReference => {
             EdgeError::FailedPrecondition("stale activity reference".to_owned())
         }
-        ChasmError::RetriesExhausted { attempts } => EdgeError::Internal(format!(
-            "activity transition retries exhausted after {attempts} conflicts"
-        )),
-        ChasmError::Internal(message) => EdgeError::Internal(message),
+        // v1.32.0 answers a failed write condition with UNAVAILABLE
+        // (service/history/chasm_engine.go:1314-1325 @ v1.32.0).
+        ChasmError::RetriesExhausted { .. } | ChasmError::StoreConflict(_) => {
+            tracing::warn!(%error, "a standalone activity's call met a conflict in all of its tries");
+            EdgeError::ServiceUnavailable(CONFLICTS_EXHAUSTED.to_owned())
+        }
+        // The engine classifies decode failures before erasing their types.
+        // Other internal failures can name a run too and must stay masked.
+        ChasmError::Internal(message) => {
+            crate::workflow_service::masked_internal_error(&message, "standalone activity")
+        }
+        ChasmError::Unavailable(message) => EdgeError::ServiceUnavailable(message),
+        ChasmError::StoreUnavailable(message) => EdgeError::StoreUnavailable(message),
+        ChasmError::StoreAtCapacity => EdgeError::PersistenceLimitExceeded,
         // `ChasmError` is `#[non_exhaustive]`; surface any future variant safely.
         other => EdgeError::Internal(format!("unexpected chasm error: {other}")),
     }
 }
 
-/// Classify a worker-reported failure for retry, returning `(retryable,
-/// override_nanos)`. Mirrors the retryability test in `HandleFailed @ v1.31.0`: a
-/// failure is retryable only if it carries an `ApplicationFailureInfo` that is not
-/// `non_retryable` and whose `type` is not in the policy's `non_retryable_error_types`.
-/// `override_nanos` is the failure's `NextRetryDelay` (0 when unset), which overrides
-/// the exponential interval. Decoding the failure and the retry policy is the edge's
-/// job (the pure crate stays proto-free), so this lives here.
+/// Standalone failures use the outer failure kind, including synthetic
+/// failures accepted by ID. A wrapper does not inherit its cause's decision
+/// (chasm/lib/activity/activity.go:626-643 and
+/// common/retrypolicy/retry_policy.go:21-63 @ v1.32.0).
 fn classify_worker_failure(failure_payload: &[u8], retry_policy_bytes: &[u8]) -> (bool, i64) {
-    use tokeira_proto::failure::{Failure, failure::FailureInfo};
-    if failure_payload.is_empty() {
-        // No structured failure → only ApplicationFailureInfo retries, so terminal.
-        return (false, 0);
-    }
     let Ok(failure) = Failure::decode(failure_payload) else {
         return (false, 0);
     };
-    let Some(FailureInfo::ApplicationFailureInfo(app)) = failure.failure_info else {
-        // Timeout/cancellation/etc. failures are not application-retryable here.
-        return (false, 0);
+    let excluded = |name: &str| {
+        tokeira_proto::common::RetryPolicy::decode(retry_policy_bytes)
+            .is_ok_and(|policy| policy.non_retryable_error_types.iter().any(|t| t == name))
     };
-    if app.non_retryable {
-        return (false, 0);
+    match failure.failure_info {
+        Some(FailureInfo::TerminatedFailureInfo(_) | FailureInfo::CanceledFailureInfo(_)) => {
+            (false, 0)
+        }
+        Some(FailureInfo::TimeoutFailureInfo(info)) => {
+            let name = match info.timeout_type() {
+                TimeoutType::StartToClose => "TemporalTimeout:StartToClose",
+                TimeoutType::Heartbeat => "TemporalTimeout:Heartbeat",
+                _ => return (false, 0),
+            };
+            (!excluded(name), 0)
+        }
+        Some(FailureInfo::ServerFailureInfo(info)) => (!info.non_retryable, 0),
+        Some(FailureInfo::ApplicationFailureInfo(info)) => {
+            if info.non_retryable || excluded(&info.r#type) {
+                return (false, 0);
+            }
+            let delay = info
+                .next_retry_delay
+                .map(|d| {
+                    d.seconds
+                        .saturating_mul(1_000_000_000)
+                        .saturating_add(i64::from(d.nanos))
+                })
+                .unwrap_or_default();
+            (true, delay)
+        }
+        // A nil failure decodes as an empty proto, with the same default
+        // decision as an unknown failure or a wrapper.
+        _ => (true, 0),
     }
-    // An empty policy blob decodes to an empty `RetryPolicy` (no excluded types).
-    let excluded = tokeira_proto::common::RetryPolicy::decode(retry_policy_bytes)
-        .map(|p| p.non_retryable_error_types)
-        .unwrap_or_default();
-    if excluded.iter().any(|t| t == &app.r#type) {
-        return (false, 0);
-    }
-    let override_nanos = app
-        .next_retry_delay
-        .map(|d| {
-            d.seconds
-                .saturating_mul(1_000_000_000)
-                .saturating_add(i64::from(d.nanos))
-        })
-        .unwrap_or(0);
-    (true, override_nanos)
 }
 
 /// The bridge is the runtime sweeper's [`TimeoutEvaluator`]: it owns the activity
@@ -2092,8 +2590,30 @@ mod tests {
     }
 
     mod extension_properties;
+    mod worker_failure;
     use super::*;
     use tokeira_chasm::{Library, Registry};
+
+    #[test]
+    fn a_damaged_activity_fails_the_call_without_naming_the_run() {
+        let error = description_from(Some(vec![0xff]), VersionedTransition::default(), 1)
+            .expect_err("truncated activity");
+        let status = tonic::Status::from(error);
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert_eq!(status.message(), "internal history service error");
+    }
+
+    #[test]
+    fn a_transition_that_lost_every_try_is_unavailable() {
+        for error in [
+            ChasmError::RetriesExhausted { attempts: 16 },
+            ChasmError::StoreConflict("load execution: run-7".to_owned()),
+        ] {
+            let status = tonic::Status::from(map_chasm_err(error));
+            assert_eq!(status.code(), tonic::Code::Unavailable);
+            assert_eq!(status.message(), CONFLICTS_EXHAUSTED);
+        }
+    }
 
     #[test]
     fn dispatch_queue_dedupes_until_forget_and_preserves_failed_pickups() {
@@ -2127,8 +2647,13 @@ mod tests {
     }
 
     use tokeira_chasm_activity::ActivityLibrary;
+    use tokeira_projection::{
+        CountActivityExecutionsRequest, InMemoryVisibilityStore, ListActivityExecutionsRequest,
+        VisibilityApi, VisibilityQueryService, VisibilitySink as ProjStoreSink,
+    };
     use tokeira_runtime::chasm::{
         ChasmEngineConfig, CollectingDispatchSink, CollectingVisibilitySink, DispatchMultiplexer,
+        ProjectionVisibilitySink,
     };
     use tokeira_storage::{
         ChasmNodeRepository, InMemoryChasmNodeStore,
@@ -2185,7 +2710,6 @@ mod tests {
             )
             .await
             .unwrap()
-            .unwrap()
             .unwrap();
             assert_eq!(result.status, ActivityStatus::TimedOut);
             assert!(
@@ -2214,6 +2738,10 @@ mod tests {
 
     fn start_request() -> StartActivity {
         StartActivity {
+            links: Vec::new(),
+            attach_links: false,
+            attach_callbacks: false,
+            start_delay_nanos: None,
             callbacks: Vec::new(),
             version_target: None,
             namespace_id: uuid::Uuid::new_v4().to_string(),
@@ -2251,6 +2779,10 @@ mod tests {
         policy: BusinessIdPolicy,
     ) -> StartActivity {
         StartActivity {
+            links: Vec::new(),
+            attach_links: false,
+            attach_callbacks: false,
+            start_delay_nanos: None,
             callbacks: Vec::new(),
             version_target: None,
             namespace_id: namespace_id.to_owned(),
@@ -2281,8 +2813,8 @@ mod tests {
     // Feature: activity-executions-first-class, task 1.3 (conflict policy, live run):
     // Fail rejects a second Start with AlreadyStarted naming the current run; the
     // same request id is idempotent; UseExisting returns the live run without
-    // creating one. Ground truth: chasm_engine.go:1014-1045 + standalone_activity_test.go
-    // TestIDConflictPolicy @ v1.31.0.
+    // creating one. Ground truth: chasm_engine.go:1021-1052 + activity_standalone_test.go
+    // TestIDConflictPolicy @ v1.32.0.
     #[tokio::test]
     async fn conflict_policy_against_live_run() {
         use tokeira_chasm::{BusinessIdConflictPolicy, BusinessIdReusePolicy};
@@ -2510,7 +3042,10 @@ mod tests {
                 assert!(answer.expect("the call holds its place").started, "{lost}");
             } else {
                 let error = answer.expect_err("the last attempt is lost too");
-                assert!(matches!(error, EdgeError::Internal(_)), "got {error:?}");
+                assert!(
+                    matches!(error, EdgeError::ServiceUnavailable(_)),
+                    "got {error:?}"
+                );
             }
             let next = start("act-next").await.expect_err("no place is left");
             assert!(
@@ -2522,7 +3057,7 @@ mod tests {
 
     // Feature: activity-executions-first-class, task 1.3 (reuse policy, terminal run):
     // against a completed run, RejectDuplicate rejects while AllowDuplicate creates a
-    // fresh run. Ground truth: chasm_engine.go:1063-1090 + TestIDReusePolicy @ v1.31.0.
+    // fresh run. Ground truth: chasm_engine.go:1070-1097 + TestIDReusePolicy @ v1.32.0.
     #[tokio::test]
     async fn reuse_policy_against_terminal_run() {
         use tokeira_chasm::{BusinessIdConflictPolicy, BusinessIdReusePolicy};
@@ -2600,6 +3135,41 @@ mod tests {
     }
 
     #[cfg(feature = "conformance")]
+    proptest::proptest! {
+        // Feature: v132-standalone-activities, Property 10: the switch under overrides
+        // Each read sees the last set since a clear or the configured value.
+        #[test]
+        fn standalone_switch_under_overrides(operations in proptest::collection::vec(0u8..4, 1..80)) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
+                let _guard = CONFORMANCE_OVERRIDE_TEST_LOCK.lock().await;
+                crate::conformance::overrides::install_registry_reads();
+                let overrides = tokeira_conformance::overrides();
+                for configured in [true, false] {
+                    let activity = bridge(configured);
+                    overrides.clear(STANDALONE_ACTIVITIES_KEY);
+                    let mut expected = configured;
+                    assert_eq!(activity.is_enabled(), expected);
+                    for &operation in &operations {
+                        match operation {
+                            0 | 1 => {
+                                expected = operation == 1;
+                                overrides.set(STANDALONE_ACTIVITIES_KEY, tokeira_conformance::OverrideValue::Bool(expected)).unwrap();
+                            }
+                            2 => {
+                                overrides.clear(STANDALONE_ACTIVITIES_KEY);
+                                expected = configured;
+                            }
+                            _ => {}
+                        }
+                        assert_eq!(activity.is_enabled(), expected);
+                    }
+                    overrides.clear(STANDALONE_ACTIVITIES_KEY);
+                }
+            });
+        }
+    }
+
+    #[cfg(feature = "conformance")]
     #[tokio::test]
     async fn conformance_overrides_control_activity_policy_live() {
         let _override_guard = CONFORMANCE_OVERRIDE_TEST_LOCK.lock().await;
@@ -2612,7 +3182,7 @@ mod tests {
         assert!(!bridge.is_enabled());
         assert_eq!(
             bridge.long_poll_timeout(),
-            std::time::Duration::from_secs(20)
+            std::time::Duration::from_secs(29)
         );
         assert_eq!(bridge.long_poll_buffer(), std::time::Duration::from_secs(1));
 
@@ -2662,20 +3232,12 @@ mod tests {
         assert_eq!(described.attempt, 1);
     }
 
-    #[tokio::test]
-    async fn start_indexes_activity_for_count_by_activity_id() {
-        // Repro for TestCountActivityExecutions/CountByActivityId: a started activity
-        // must be queryable by `ActivityId = '<id>'` (the chasm business-id alias,
-        // `WithBusinessIDAlias("ActivityId")`, `chasm/lib/activity/library.go:66 @
-        // v1.31.0`). Wires the engine's post-commit ProjectionVisibilitySink to the
-        // same Arc-shared InMemoryVisibilityStore a VisibilityQueryService reads,
-        // mirroring the tokeirad bootstrap (apps/tokeirad/src/lib.rs).
-        use tokeira_projection::{
-            CountActivityExecutionsRequest, InMemoryVisibilityStore, VisibilityApi,
-            VisibilityQueryService, VisibilitySink as ProjStoreSink,
-        };
-        use tokeira_runtime::chasm::ProjectionVisibilitySink;
-
+    /// A bridge whose engine publishes to the store that the returned query service
+    /// reads, as in the tokeirad bootstrap (apps/tokeirad/src/lib.rs).
+    fn listed_bridge() -> (
+        ActivityBridge,
+        VisibilityQueryService<InMemoryVisibilityStore>,
+    ) {
         let store = InMemoryVisibilityStore::default();
         let chasm_sink = Arc::new(ProjectionVisibilitySink::new(
             Arc::new(ProjStoreSink::new(store.clone())),
@@ -2698,21 +3260,82 @@ mod tests {
             },
             1000,
         );
+        (bridge, VisibilityQueryService::new(store))
+    }
 
+    // DeleteActivityExecution removes the visibility record too, whether the activity
+    // is running or closed (service/history/visibility_queue_task_executor.go:319 @
+    // v1.32.0).
+    #[tokio::test]
+    async fn a_deleted_activity_leaves_lists_and_counts() {
+        let (bridge, query) = listed_bridge();
+        let namespace = uuid::Uuid::new_v4().to_string();
+        let mut keys = Vec::new();
+        for id in ["running", "closed", "kept"] {
+            let start = start_with(&namespace, id, id, BusinessIdPolicy::default());
+            keys.push(key_of(&start));
+            bridge.start(start).await.expect("start");
+        }
+        let worker = || "worker-1".to_owned();
+        let closed = &keys[1];
+        bridge
+            .record_started(closed.clone(), SEC, worker())
+            .await
+            .expect("started");
+        bridge
+            .record_completed(closed.clone(), Vec::new(), worker())
+            .await
+            .expect("completed");
+
+        let shown = async || {
+            let list = ListActivityExecutionsRequest {
+                namespace: namespace.clone(),
+                query: None,
+                page_size: 10,
+                next_page_token: None,
+            };
+            let count = CountActivityExecutionsRequest {
+                namespace: namespace.clone(),
+                query: None,
+            };
+            let archetype = bridge.archetype_id();
+            let list = query.list_activities(archetype, list).await.expect("list");
+            let count = query
+                .count_activities(archetype, count)
+                .await
+                .expect("count");
+            (list.executions.len(), count.total_count)
+        };
+        assert_eq!(shown().await, (3, 3));
+        bridge.delete(keys[0].clone()).await.expect("delete");
+        assert_eq!(shown().await, (2, 2));
+        bridge.delete(keys[1].clone()).await.expect("delete");
+        assert_eq!(shown().await, (1, 1));
+        assert!(matches!(
+            bridge.delete(keys[1].clone()).await,
+            Err(EdgeError::NotFound(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn start_indexes_activity_for_count_by_activity_id() {
+        // Repro for TestCountActivityExecutions/CountByActivityId: a started activity
+        // must be queryable by `ActivityId = '<id>'` (the chasm business-id alias,
+        // `WithBusinessIDAlias("ActivityId")`, `chasm/lib/activity/library.go:67 @
+        // v1.32.0`).
+        let (bridge, query) = listed_bridge();
         let namespace_id = uuid::Uuid::new_v4().to_string();
         let mut req = start_request();
         req.namespace_id = namespace_id.clone();
         req.activity_id = "count-act".to_owned();
         bridge.start(req).await.expect("start");
 
-        let query = VisibilityQueryService::new(store.clone());
         let resp = query
             .count_activities(
                 bridge.archetype_id(),
                 CountActivityExecutionsRequest {
                     namespace: namespace_id,
                     query: Some("ActivityId = 'count-act'".to_owned()),
-                    group_by: None,
                 },
             )
             .await
@@ -2729,8 +3352,8 @@ mod tests {
         // round-trip returns the embedded VT; a token for a different execution is
         // rejected "long poll token does not match execution", and malformed bytes
         // are rejected "invalid long poll token" — the two
-        // `chasm.ExecutionStateChanged` failure modes (handler.go:147-150 @ v1.31.0,
-        // standalone_activity_test.go:4068/4108/4029).
+        // `chasm.ExecutionStateChanged` failure modes (handler.go:225-228 @ v1.32.0,
+        // activity_standalone_test.go:4417/4457/4378).
         let bridge = bridge(true);
         let key = ExecutionKey::new(
             uuid::Uuid::new_v4().to_string(),
@@ -2767,11 +3390,12 @@ mod tests {
     #[tokio::test]
     async fn fail_with_heartbeat_details_is_echoed_on_describe() {
         // RespondActivityTaskFailed.LastHeartbeatDetails is recorded onto the activity
-        // and echoed on info.heartbeat_details (statemachine.go:220 / activity.go:215
-        // @ v1.31.0; standalone_activity_test.go:4908). A fail without details leaves
+        // and echoed on info.heartbeat_details (activity.go:629-632,338
+        // @ v1.32.0; activity_standalone_test.go:9825). A fail without details leaves
         // the field empty (the `details != nil` guard).
         let bridge = bridge(true);
-        let req = start_request();
+        let mut req = start_request();
+        req.maximum_attempts = 1;
         let key = key_of(&req);
         bridge.start(req).await.expect("start");
         bridge
@@ -2836,7 +3460,7 @@ mod tests {
     async fn start_carries_describe_echo_fields() {
         // The Start request's header / retry policy / priority / search attributes /
         // user metadata are stored opaque and returned verbatim by describe (Req 5):
-        // DescribeActivityExecution must echo them (standalone_activity_test.go:3122).
+        // DescribeActivityExecution must echo them (activity_standalone_test.go:4100).
         let bridge = bridge(true);
         let mut req = start_request();
         req.header = vec![1, 2, 3];
@@ -2915,12 +3539,11 @@ mod tests {
             .await
             .expect("started");
         let polled = bridge.poll(key.clone(), since).await.expect("poll");
-        assert!(polled.is_some());
-        assert_eq!(polled.unwrap().status, ActivityStatus::Started);
+        assert_eq!(polled.status, ActivityStatus::Started);
 
         bridge.delete(key.clone()).await.expect("delete");
         // Describe and a repeat delete on the now-missing activity both surface the
-        // v1.31.0 NotFound message that names the activity id (map_activity_not_found),
+        // v1.32.0 NotFound message that names the activity id (map_activity_not_found),
         // and a delete on a missing activity is a NotFound, not a silent no-op.
         let describe_err = bridge.describe(key.clone()).await.unwrap_err();
         assert!(
@@ -2989,6 +3612,99 @@ mod tests {
             1000,
         )
         .with_dispatch_executor(executor)
+    }
+
+    #[tokio::test]
+    async fn worker_tokens_fence_the_stamp_with_and_without_a_target() {
+        for target in [
+            None,
+            Some(DeploymentVersionTarget {
+                deployment_name: "payments".into(),
+                build_id: "v1".into(),
+            }),
+        ] {
+            let bridge = worker_bridge();
+            let mut req = start_request();
+            req.version_target = target.clone();
+            let key = key_of(&req);
+            let queue = req.task_queue.clone();
+            bridge.start(req).await.unwrap();
+            let task = bridge
+                .poll_activity_task(&queue, "worker", target.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+            let mut wire = ProtoTaskToken::decode(task.task_token.as_slice()).unwrap();
+            assert_eq!(wire.version_target, target);
+            assert_eq!(wire.stamp, 1);
+            wire.stamp += 1;
+            let error = bridge
+                .respond_activity_task_completed(
+                    &wire.encode_to_vec(),
+                    &key.namespace_id,
+                    vec![],
+                    "worker".into(),
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(error, EdgeError::NotFound(message)
+                if message == format!("activity not found for ID: {}", key.business_id)));
+            bridge
+                .respond_activity_task_completed(
+                    &task.task_token,
+                    &key.namespace_id,
+                    vec![],
+                    "worker".into(),
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_accepts_an_unstamped_token_from_an_older_poll() {
+        let bridge = worker_bridge();
+        let req = start_request();
+        let key = key_of(&req);
+        let queue = req.task_queue.clone();
+        bridge.start(req).await.unwrap();
+        let task = bridge
+            .poll_activity_task(&queue, "worker", None)
+            .await
+            .unwrap()
+            .unwrap();
+        let legacy = task.task_token.strip_suffix(b"\x80\xb5\x18\x01").unwrap();
+        assert_eq!(ActivityTaskToken::decode(legacy).unwrap().stamp, 0);
+        bridge
+            .respond_activity_task_completed(legacy, &key.namespace_id, vec![], "worker".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            bridge.describe(key).await.unwrap().status,
+            ActivityStatus::Completed
+        );
+    }
+
+    #[test]
+    fn frozen_targeted_token_keeps_its_target_and_skips_unknown_fields() {
+        let old = b"\x0a\x01n\x1a\x01r\x28\x01\x32\x01a\x72\x0b\x0a\x01n\x12\x01a\x1a\x01r\x20\x01\x7a\x06\x0a\x01d\x12\x01b";
+        let key = ExecutionKey::new("n", "a", "r");
+        let target = Some(DeploymentVersionTarget {
+            deployment_name: "d".into(),
+            build_id: "b".into(),
+        });
+        let legacy = ActivityTaskToken::decode(old).unwrap();
+        assert_eq!(legacy.execution_key(), key);
+        assert_eq!(legacy.version_target, target);
+        assert_eq!(legacy.attempt, 1);
+        assert_eq!(legacy.stamp, 0);
+        let mut new = ActivityTaskToken::encode(&key, 1, 7, 1, target.clone());
+        assert_eq!(new, [old.as_slice(), b"\x80\xb5\x18\x07"].concat());
+        new.extend_from_slice(b"\x88\xb5\x18\x01");
+        let decoded = ActivityTaskToken::decode(&new).unwrap();
+        assert_eq!(decoded.execution_key(), key);
+        assert_eq!(decoded.version_target, target);
+        assert_eq!(decoded.stamp, 7);
     }
 
     #[tokio::test]
@@ -3064,7 +3780,7 @@ mod tests {
             .await
             .expect("terminate");
         // A response to a terminal activity is rejected NotFound — the attempt the
-        // token named no longer exists (token validation, v1.31.0).
+        // token named no longer exists (token validation, v1.32.0).
         let err = bridge
             .respond_activity_task_completed(
                 &task.task_token,
@@ -3092,8 +3808,8 @@ mod tests {
     #[tokio::test]
     async fn worker_heartbeat_records_details_and_reports_cancel_requested() {
         // RecordActivityTaskHeartbeat records details (status-preserving) and reports
-        // cancel_requested once a cancel is pending (standalone_activity_test.go:4387,
-        // 4406). Poll to Started, heartbeat (false + details echoed), request cancel,
+        // cancel_requested once a cancel is pending (activity_standalone_test.go:5644,
+        // 5663). Poll to Started, heartbeat (false + details echoed), request cancel,
         // heartbeat again (true).
         let bridge = worker_bridge();
         let req = start_request();
@@ -3145,8 +3861,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_while_scheduled_is_immediate() {
         // A cancel on a still-SCHEDULED activity (no worker holds it) drives it
-        // straight to CANCELED (`handleCancellationRequested` immediate-cancel,
-        // activity.go:413-430 @ v1.31.0; standalone_activity_test.go:1627).
+        // straight to CANCELED (chasm/lib/activity/activity.go:979-997 @ v1.32.0).
         let bridge = bridge(true);
         let req = start_request();
         let key = key_of(&req);
@@ -3169,9 +3884,9 @@ mod tests {
     #[tokio::test]
     async fn cancel_request_id_dedup() {
         // Repeated cancel: same request_id is an idempotent no-op; a different one is
-        // FailedPrecondition (activity.go:402-409 @ v1.31.0;
-        // standalone_activity_test.go:1345). Poll to Started so the first cancel marks
-        // CANCEL_REQUESTED rather than cancelling immediately.
+        // FailedPrecondition (chasm/lib/activity/activity.go:954-967 @ v1.32.0). Poll to
+        // Started so the first cancel marks CANCEL_REQUESTED rather than cancelling
+        // immediately.
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3220,8 +3935,7 @@ mod tests {
     #[tokio::test]
     async fn terminate_request_id_dedup() {
         // Repeated terminate: same request_id is an idempotent no-op; a different one
-        // is FailedPrecondition (activity.go:359-370 @ v1.31.0;
-        // standalone_activity_test.go:1983).
+        // is FailedPrecondition (chasm/lib/activity/activity.go:698-709 @ v1.32.0).
         let bridge = bridge(true);
         let req = start_request();
         let key = key_of(&req);
@@ -3263,7 +3977,7 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_by_id_records_details_on_current_run() {
         // RecordActivityTaskHeartbeatById resolves the run by id (attempt-1 token) and
-        // records details, returning cancel_requested (standalone_activity_test.go:4716).
+        // records details, returning cancel_requested (activity_standalone_test.go:6102).
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3295,7 +4009,7 @@ mod tests {
     #[tokio::test]
     async fn polled_task_carries_timeouts_and_times() {
         // The dispatched task echoes the started activity's timeouts and times so the
-        // worker can honor them (standalone_activity_test.go:322-329).
+        // worker can honor them (activity_standalone_test.go:524-531).
         let bridge = worker_bridge();
         let mut req = start_request();
         req.start_to_close_nanos = 7 * SEC;
@@ -3325,7 +4039,7 @@ mod tests {
     #[tokio::test]
     async fn worker_heartbeat_on_terminal_activity_is_not_found() {
         // A heartbeat with a stale token (the activity already completed) is the same
-        // NotFound the terminal responses give (standalone_activity_test.go:4179).
+        // NotFound the terminal responses give (activity_standalone_test.go:5379).
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3359,8 +4073,8 @@ mod tests {
     #[tokio::test]
     async fn worker_respond_canceled_acknowledges_cancel_request() {
         // RespondActivityTaskCanceled drives CANCEL_REQUESTED → CANCELED
-        // (`TransitionCanceled`, legal only from CANCEL_REQUESTED, `statemachine.go:307
-        // @ v1.31.0`): poll to Started, request cancel, then the worker acknowledges.
+        // (`TransitionCanceled`, legal only from CANCEL_REQUESTED, `statemachine.go:355
+        // @ v1.32.0`): poll to Started, request cancel, then the worker acknowledges.
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3394,9 +4108,9 @@ mod tests {
 
     #[tokio::test]
     async fn worker_respond_canceled_with_stale_token_is_rejected() {
-        // The cancel respond path shares `validate_token`: a token for an attempt
+        // The cancel respond path shares `worker_update`: a token for an attempt
         // that already resolved (here, completed) is NotFound — the attempt the
-        // token named no longer exists (`TestCancel/StaleToken @ v1.31.0`).
+        // token named no longer exists (`TestCancel/StaleToken @ v1.32.0`).
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3425,11 +4139,46 @@ mod tests {
         assert!(matches!(err, EdgeError::NotFound(_)));
     }
 
+    async fn assert_worker_namespace_refusal(
+        bridge: &ActivityBridge,
+        token: &[u8],
+        namespace: &str,
+        expected: &str,
+    ) {
+        for error in [
+            bridge
+                .respond_activity_task_completed(token, namespace, vec![1], "worker-1".into())
+                .await
+                .unwrap_err(),
+            bridge
+                .respond_activity_task_failed(
+                    token,
+                    namespace,
+                    "failed".into(),
+                    vec![],
+                    None,
+                    "worker-1".into(),
+                )
+                .await
+                .unwrap_err(),
+            bridge
+                .respond_activity_task_canceled(token, namespace, vec![])
+                .await
+                .unwrap_err(),
+            bridge
+                .record_heartbeat(token, namespace, vec![])
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, EdgeError::BadRequest(message) if message == expected),
+                "{error:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn worker_respond_token_from_other_namespace_is_rejected() {
-        // A token whose namespace differs from the request's is rejected before any
-        // state change, mirroring the namespace-validator interceptor's
-        // `errTaskTokenNamespaceMismatch` (`MismatchedTokenNamespace @ v1.31.0`).
         let bridge = worker_bridge();
         let req = start_request();
         let task_queue = req.task_queue.clone();
@@ -3441,34 +4190,19 @@ mod tests {
             .expect("poll")
             .expect("a queued task");
 
-        let err = bridge
-            .respond_activity_task_completed(
-                &task.task_token,
-                "some-other-namespace",
-                vec![1],
-                "worker-1".to_owned(),
-            )
-            .await
-            .unwrap_err();
-        match err {
-            EdgeError::BadRequest(message) => {
-                assert_eq!(
-                    message,
-                    "Operation requested with a token from a different namespace."
-                );
-            }
-            other => panic!("expected BadRequest, got {other:?}"),
-        }
+        // The outer namespace check precedes the component lookup
+        // (common/rpc/interceptor/namespace_validator.go:39,355-363 @ v1.32.0).
+        assert_worker_namespace_refusal(
+            &bridge,
+            &task.task_token,
+            "some-other-namespace",
+            "Operation requested with a token from a different namespace.",
+        )
+        .await;
     }
 
     #[tokio::test]
     async fn worker_token_component_ref_tamper_is_rejected() {
-        // Wire-compatibility proof + `MismatchedTokenComponentRef @ v1.31.0`: the
-        // issued token decodes as a `tokenspb.Task` carrying a `ChasmComponentRef`
-        // (so the corpus's `tasktoken.Serializer` round-trip works). Swapping the
-        // ref's namespace while leaving the top-level namespace intact passes the
-        // interceptor check but fails `validateActivityTaskToken` ->
-        // InvalidArgument "token does not match namespace".
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -3481,7 +4215,6 @@ mod tests {
             .expect("poll")
             .expect("a queued task");
 
-        // The token is a real tokenspb.Task with a populated component_ref.
         let mut wire = ProtoTaskToken::decode(task.task_token.as_slice()).expect("decode Task");
         assert_eq!(wire.namespace_id, key.namespace_id);
         let mut component_ref =
@@ -3489,27 +4222,19 @@ mod tests {
         assert_eq!(component_ref.namespace_id, key.namespace_id);
         assert_eq!(component_ref.business_id, key.business_id);
 
-        // Tamper only the ref's namespace, re-serialize, and respond in the original
-        // namespace (so check 1 passes, check 2 fires).
+        // Keep the outer namespace intact to reach the independent component check
+        // (chasm/lib/activity/activity.go:2064-2074 @ v1.32.0).
         component_ref.namespace_id = "tampered-namespace".to_owned();
         wire.component_ref = component_ref.encode_to_vec();
         let tampered = wire.encode_to_vec();
 
-        let err = bridge
-            .respond_activity_task_completed(
-                &tampered,
-                &key.namespace_id,
-                vec![1],
-                "worker-1".to_owned(),
-            )
-            .await
-            .unwrap_err();
-        match err {
-            EdgeError::BadRequest(message) => {
-                assert_eq!(message, "token does not match namespace");
-            }
-            other => panic!("expected BadRequest, got {other:?}"),
-        }
+        assert_worker_namespace_refusal(
+            &bridge,
+            &tampered,
+            &key.namespace_id,
+            "token does not match namespace",
+        )
+        .await;
     }
 }
 

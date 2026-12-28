@@ -8,20 +8,21 @@ Complete schedule transport field accounting and preserve existing schedule life
 
 - [ ] 1. Classify schedule fields
   - [ ] 1.1 Add field accounting tests in `crates/tokeira-edge/src/translate/schedule.rs`
-    - Cover fields listed in `UNSUPPORTED_FIELDS.md`.
+    - Cover the fields in the requirements' Schedule Field Policy.
     - _Requirements: 1.1, 1.2, 2.1, 2.2, 2.3_
 
 - [ ] 2. Preserve schedule spec fields
   - [ ] 2.1 Preserve authored schedule representation where required
     - Extend `ScheduleState` only with serializable deterministic data.
     - _Requirements: 1.1, 1.2, 1.3_
-  - [ ] 2.2 Ensure patch/update preserve unselected fields
+  - [ ] 2.2 Ensure an update replaces the definition and a patch leaves the rest of it alone
     - _Requirements: 1.4_
 
 - [ ] 3. Preserve schedule action metadata
   - [ ] 3.1 Apply start-field policy to `NewWorkflowExecutionInfo`
-    - Headers, user metadata, and versioning override are stored and threaded into scheduled workflow starts.
-    - _Requirements: 2.1, 2.2, 2.3, 2.4_
+    - Headers and user metadata are stored and threaded into scheduled workflow starts. The versioning override is stored and described only.
+    - The rest of the action is described as criterion 2.5 says, and each start checks the retry policy.
+    - _Requirements: 2.1, 2.2, 2.3, 2.4, 2.5, 2.6_
 
 - [ ] 4. Preserve lifecycle semantics
   - [ ] 4.1 Verify create/describe/update/patch/delete/list/count handlers

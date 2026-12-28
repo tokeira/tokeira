@@ -1,9 +1,9 @@
-//! Fault seams for crash exploration; every ordinary operation reaches the memory store.
+//! Fault seams for crash exploration; every ordinary operation reaches the supplied store.
 
 use anyhow::{Result, bail};
 use async_trait::async_trait;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     ops::Deref,
     sync::{
         Arc, Mutex,
@@ -11,22 +11,43 @@ use std::{
     },
 };
 use time::OffsetDateTime;
-use tokeira_kernel::{HistoryEvent, LoadedRun, Transition};
+use tokeira_kernel::{HistoryEvent, HistoryEventKind, LoadedRun, Transition};
 use tokeira_storage::{
     ActivityDispatchIdentity, BacklogEntry, BacklogPersistError, CommitResult, DeleteRunRequest,
     DeleteRunResult, DispatchableActivityTask, DispatchableWorkflowTask, DueActivityDispatch,
-    DueTimer, InMemoryStore, PairCommitResult, PlacementPage, RecoveryCursor, RecoveryPage,
-    RequestRecord, RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, TransitionAuditRecord,
+    DueTimer, InMemoryStore, PairCommitResult, RecoveryCursor, RecoveryPage, RequestRecord,
+    RunBulkWrite, RunHistoryStats, RunRepository, StaleTimer, TransitionAuditRecord,
     WorkflowDiscoveryRange, WorkflowDispatchPage, WorkflowDispatchPosition, WriteFence,
+    codec::{self, BlobFormatError},
+    previous_release::codec as previous_codec,
 };
 use tokeira_types::{
-    ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, WorkflowId,
+    ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardId, TransitionSeq,
+    WorkflowId,
 };
 
+/// What becomes of one commit that carries a request ID.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RequestFault {
+    /// The store fails before it writes anything.
+    Refuse,
+    /// The store commits, and the caller sees an error.
+    LoseReply,
+    /// The home's lease was lost before the write.
+    NotOwner,
+}
+
+pub(crate) type Repository = TestRepository<InMemoryStore>;
+
 #[derive(Debug, Default)]
-pub(super) struct Repository {
-    pub(super) inner: InMemoryStore,
+pub(crate) struct TestRepository<R> {
+    pub(crate) inner: R,
+    #[cfg(feature = "dsql-integration")]
+    pub(crate) destination_gate: Mutex<Option<DestinationGate>>,
+    #[cfg(feature = "dsql-integration")]
+    pub(crate) point_reads: Mutex<Vec<(RunKey, i64)>>,
     pub(super) refuse_pair: AtomicBool,
+    pub(super) single_event_reads: AtomicUsize,
     pub(super) child_pair_calls: AtomicUsize,
     pub(super) hold_child_pair: AtomicBool,
     pub(super) child_pair_entered: tokio::sync::Notify,
@@ -35,10 +56,12 @@ pub(super) struct Repository {
     pub(super) fail_reset: AtomicBool,
     pub(super) lose_publication_reply: AtomicBool,
     pub(super) lose_outbound_reply: AtomicU8,
-    pub(super) fail_outbound_before: AtomicU8,
+    pub(crate) fail_outbound_before: AtomicU8,
     pub(super) lose_child_seed_reply: AtomicBool,
     pub(super) lose_retirement: AtomicU8,
     pub(super) lose_expansion: AtomicU8,
+    pub(super) missed_probe: Mutex<Option<RunKey>>,
+    pub(crate) hold_discovery: AtomicBool,
     pub(super) hold_child_releases: AtomicBool,
     pub(super) reconcile_calls: AtomicUsize,
     pub(super) source_transition_before_outcome: Mutex<Option<Transition>>,
@@ -46,17 +69,216 @@ pub(super) struct Repository {
     pub(super) metadata_before_commit: Mutex<VecDeque<Transition>>,
     pub(super) metadata_commit_calls: AtomicUsize,
     pub(super) transition_before_destination: Mutex<Option<Transition>>,
+    /// The next load of this run finds nothing.
+    pub(crate) missed_load: Mutex<Option<RunKey>>,
+    /// These commit right after the next load of this run.
+    pub(crate) after_load: Mutex<Option<(RunKey, Vec<Transition>)>>,
+    /// The state of this run is damaged, for the reads that outbound work makes.
+    pub(super) damaged: Mutex<Option<RunKey>>,
+    /// What this node can't read, as one of 0.9.1.
+    pub(crate) older_reader: Mutex<OlderReader>,
+    /// Each write that this node has made to a run, with the lease that admitted
+    /// it. Work that another run sent has the lease of its sender besides.
+    pub(crate) writes: Mutex<Vec<(RunKey, Vec<WriteFence>)>>,
+    /// Applied in order to the next commits that carry a request ID.
+    /// `None` lets one through.
+    pub(crate) request_faults: Mutex<VecDeque<Option<RequestFault>>>,
+    /// Every request ID that reached a commit, and when it did.
+    pub(crate) requests: Mutex<Vec<(RequestId, tokio::time::Instant)>>,
+    /// How many of the next lookups of a run get no answer.
+    pub(crate) silent_lookups: AtomicUsize,
 }
 
-impl Deref for Repository {
-    type Target = InMemoryStore;
+/// How a node of 0.9.1 meets what this release has written.
+#[derive(Debug, Default)]
+pub(crate) enum OlderReader {
+    /// It reads everything.
+    #[default]
+    Everything,
+    /// It reads these workflows only as far as they are given here.
+    UpTo(BTreeMap<WorkflowId, ReadableUpTo>),
+    /// 0.9.1's own decoders say what it reads, and what an event says to it.
+    Decoders,
+}
+
+/// The last transition whose state, and the last event, that 0.9.1 can read of
+/// a run. `None` stands for all.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ReadableUpTo {
+    pub(crate) state: Option<TransitionSeq>,
+    pub(crate) event: Option<i64>,
+}
+
+/// The error of 0.9.1's decoder for an envelope that it doesn't know.
+fn unknown_to_0_9_1(kind: &'static str, run_key: RunKey, observed: u32) -> anyhow::Error {
+    BlobFormatError {
+        kind,
+        run_key,
+        observed,
+    }
+    .into()
+}
+
+impl<R: RunRepository + 'static> TestRepository<R> {
+    /// A run's state as this node's release reads it.
+    fn readable_state(&self, loaded: LoadedRun) -> Result<LoadedRun> {
+        let LoadedRun::Existing(state) = &loaded else {
+            return Ok(loaded);
+        };
+        match &*self.older_reader.lock().unwrap() {
+            OlderReader::Everything => {}
+            OlderReader::UpTo(limits) => {
+                let limit = limits.get(&state.workflow_id).and_then(|limit| limit.state);
+                if limit.is_some_and(|limit| state.transition_seq > limit) {
+                    // The next envelope after the one that 0.9.1 writes.
+                    let observed = previous_codec::WORKFLOW_STATE_ENVELOPE_VERSION + 1;
+                    let kind = "workflow_hot.state_data";
+                    return Err(unknown_to_0_9_1(kind, state.run_key, observed));
+                }
+            }
+            OlderReader::Decoders => {
+                let stored = codec::encode_workflow_state(state)?;
+                previous_codec::decode_workflow_state(state.run_key, &stored)?;
+            }
+        }
+        Ok(loaded)
+    }
+
+    /// Events of a run as this node's release reads them.
+    async fn readable_events(
+        &self,
+        run: RunKey,
+        events: Vec<HistoryEvent>,
+    ) -> Result<Vec<HistoryEvent>> {
+        if matches!(*self.older_reader.lock().unwrap(), OlderReader::Everything) {
+            return Ok(events);
+        }
+        let identity = self.inner.load_run_identity(run).await?;
+        if let OlderReader::UpTo(limits) = &*self.older_reader.lock().unwrap() {
+            let limit = identity.and_then(|(_, workflow)| limits.get(&workflow)?.event);
+            if limit.is_some_and(|limit| events.iter().any(|event| event.event_id > limit)) {
+                let observed = previous_codec::HISTORY_BATCH_ENVELOPE_VERSION + 1;
+                return Err(unknown_to_0_9_1("history_batch.events_data", run, observed));
+            }
+            return Ok(events);
+        }
+        let mut read = Vec::new();
+        for event in events {
+            // A batch is stored as one value, so one event can hide its
+            // neighbours.
+            let batch = self.inner.read_history_batch(run, event.event_id).await?;
+            let stored = codec::encode_history_events(&batch)?;
+            let older = previous_codec::decode_history_events(run, &stored)?;
+            let bytes = previous_codec::encode_history_events(&older)?;
+            let seen = codec::decode_history_events(run, &bytes)?;
+            read.extend(
+                seen.into_iter()
+                    .filter(|seen| seen.event_id == event.event_id),
+            );
+        }
+        Ok(read)
+    }
+
+    fn wrote(&self, run: RunKey, leases: Vec<WriteFence>) {
+        self.writes.lock().unwrap().push((run, leases));
+    }
+}
+
+impl Repository {
+    pub(crate) fn over(inner: InMemoryStore) -> Self {
+        Self {
+            inner,
+            ..Self::default()
+        }
+    }
+}
+
+impl<R> TestRepository<R> {
+    fn take_request_fault(&self, transition: &Transition) -> Option<RequestFault> {
+        let recorded = transition.request_dedupe_ops.first();
+        // A cancel keeps no request record: the ID is only in the event that it writes.
+        let cancelled = || {
+            transition
+                .history_events
+                .iter()
+                .find_map(|event| match &event.kind {
+                    HistoryEventKind::WorkflowExecutionCancelRequested { request_id, .. } => {
+                        Some(RequestId(request_id.clone()))
+                    }
+                    _ => None,
+                })
+        };
+        let request = recorded
+            .map(|op| op.request_id.clone())
+            .or_else(cancelled)?;
+        self.requests
+            .lock()
+            .unwrap()
+            .push((request, tokio::time::Instant::now()));
+        self.request_faults.lock().unwrap().pop_front().flatten()
+    }
+}
+
+#[cfg(feature = "dsql-integration")]
+#[derive(Debug)]
+pub(crate) struct DestinationGate {
+    pub(crate) entered: tokio::sync::oneshot::Sender<tokeira_storage::DeliveryGuard>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+impl<R> TestRepository<R> {
+    /// A repository whose pending rows only an explicit drive can take.
+    pub(crate) fn held(inner: R) -> Self {
+        Self {
+            inner,
+            hold_discovery: AtomicBool::new(true),
+            #[cfg(feature = "dsql-integration")]
+            destination_gate: Default::default(),
+            #[cfg(feature = "dsql-integration")]
+            point_reads: Default::default(),
+            refuse_pair: Default::default(),
+            single_event_reads: Default::default(),
+            child_pair_calls: Default::default(),
+            hold_child_pair: Default::default(),
+            child_pair_entered: Default::default(),
+            child_pair_release: Default::default(),
+            contender_pair: Default::default(),
+            fail_reset: Default::default(),
+            lose_publication_reply: Default::default(),
+            lose_outbound_reply: Default::default(),
+            fail_outbound_before: Default::default(),
+            lose_child_seed_reply: Default::default(),
+            lose_retirement: Default::default(),
+            lose_expansion: Default::default(),
+            missed_probe: Default::default(),
+            hold_child_releases: Default::default(),
+            reconcile_calls: Default::default(),
+            source_transition_before_outcome: Default::default(),
+            outbound_committed: Default::default(),
+            metadata_before_commit: Default::default(),
+            metadata_commit_calls: Default::default(),
+            transition_before_destination: Default::default(),
+            missed_load: Default::default(),
+            after_load: Default::default(),
+            damaged: Default::default(),
+            older_reader: Default::default(),
+            writes: Default::default(),
+            request_faults: Default::default(),
+            requests: Default::default(),
+            silent_lookups: Default::default(),
+        }
+    }
+}
+
+impl<R> Deref for TestRepository<R> {
+    type Target = R;
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
 }
 
 #[async_trait]
-impl RunRepository for Repository {
+impl<R: RunRepository + 'static> RunRepository for TestRepository<R> {
     async fn read_published_preparations(
         &self,
         home: tokeira_types::ShardId,
@@ -138,6 +360,9 @@ impl RunRepository for Repository {
     ) -> anyhow::Result<
         tokeira_storage::OutboundPage<tokeira_kernel::OperationKey, tokeira_storage::OperationRow>,
     > {
+        if self.hold_discovery.load(Ordering::SeqCst) {
+            bail!("discovery held by test");
+        }
         self.inner
             .read_operation_page(home, kind, bound, after, limit)
             .await
@@ -154,6 +379,9 @@ impl RunRepository for Repository {
             tokeira_storage::IntentDescriptor,
         >,
     > {
+        if self.hold_discovery.load(Ordering::SeqCst) {
+            bail!("discovery held by test");
+        }
         self.inner.read_intent_page(home, bound, after, limit).await
     }
     async fn load_intent(
@@ -203,7 +431,19 @@ impl RunRepository for Repository {
         &self,
         run: tokeira_types::RunKey,
     ) -> anyhow::Result<tokeira_kernel::LoadedRun> {
-        self.inner.load_outbound_source(run).await
+        if self
+            .missed_probe
+            .lock()
+            .unwrap()
+            .take_if(|key| *key == run)
+            .is_some()
+        {
+            return Ok(LoadedRun::Absent);
+        }
+        if *self.damaged.lock().unwrap() == Some(run) {
+            return codec::decode_workflow_state(run, &[]).map(LoadedRun::Existing);
+        }
+        self.readable_state(self.inner.load_outbound_source(run).await?)
     }
 
     async fn commit_outbound_transition(
@@ -257,6 +497,14 @@ impl RunRepository for Repository {
             }
         }
         if guard.operation().is_some_and(|op| op.key.source_run != run) {
+            #[cfg(feature = "dsql-integration")]
+            {
+                let gate = self.destination_gate.lock().unwrap().take();
+                if let Some(gate) = gate {
+                    gate.entered.send(guard).unwrap();
+                    gate.resume.await?;
+                }
+            }
             let concurrent = self.transition_before_destination.lock().unwrap().take();
             if let Some(concurrent) = concurrent {
                 assert!(matches!(
@@ -267,10 +515,14 @@ impl RunRepository for Repository {
                 ));
             }
         }
+        let leases = vec![fence.clone(), source_fence.clone()];
         let result = self
             .inner
             .commit_outbound_transition(run, transition, guard, source_fence, fence)
             .await?;
+        if matches!(result, CommitResult::Applied { .. }) {
+            self.wrote(run, leases);
+        }
         self.outbound_committed.notify_one();
         if bit != 0 && self.lose_outbound_reply.fetch_and(!bit, Ordering::SeqCst) & bit != 0 {
             bail!("injected lost outbound commit reply");
@@ -355,49 +607,32 @@ impl RunRepository for Repository {
         transition: Transition,
         fence: WriteFence,
     ) -> Result<CommitResult> {
-        self.inner
+        let leases = vec![fence.clone()];
+        let fault = self.take_request_fault(&transition);
+        match fault {
+            Some(RequestFault::Refuse) => bail!("injected storage failure"),
+            Some(RequestFault::NotOwner) => {
+                return Err(
+                    crate::NotShardOwner::local(home, tokeira_types::ShardEpoch::ZERO).into(),
+                );
+            }
+            Some(RequestFault::LoseReply) | None => {}
+        }
+        let result = self
+            .inner
             .commit_transition_for_bundle(run_key, home, transition, fence)
-            .await
-    }
-
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> anyhow::Result<()> {
-        self.inner.ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> anyhow::Result<tokeira_storage::outbound_upgrade::OutboundUpgradeStatus> {
-        self.inner.outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<tokeira_types::RunKey>,
-    ) -> anyhow::Result<Option<tokeira_kernel::WorkflowState>> {
-        self.inner.read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeProgress>,
-        next: tokeira_storage::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
+            .await?;
+        if matches!(result, CommitResult::Applied { .. }) {
+            self.wrote(run_key, leases);
+        }
+        if fault == Some(RequestFault::LoseReply) {
+            bail!("injected lost commit reply");
+        }
+        Ok(result)
     }
 
     fn recovery_is_empty(&self) -> bool {
         self.inner.recovery_is_empty()
-    }
-
-    async fn prepare_placement_page(&self) -> Result<PlacementPage> {
-        self.inner.prepare_placement_page().await
     }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
@@ -412,16 +647,63 @@ impl RunRepository for Repository {
         self.inner.find_latest_run(namespace_id, workflow_id).await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<tokeira_storage::RunLookup>> {
+        let left = |left: usize| left.checked_sub(1);
+        let silent = &self.silent_lookups;
+        if (silent.try_update(Ordering::SeqCst, Ordering::SeqCst, left)).is_ok() {
+            std::future::pending::<()>().await;
+        }
+        self.inner
+            .lookup_run(namespace_id, workflow_id, run_id)
+            .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         self.inner.list_runs_for_namespace(namespace_id).await
     }
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
-        self.inner.load_run(run_key).await
+        if self
+            .missed_load
+            .lock()
+            .unwrap()
+            .take_if(|key| *key == run_key)
+            .is_some()
+        {
+            return Ok(LoadedRun::Absent);
+        }
+        let loaded = self.readable_state(self.inner.load_run(run_key).await?)?;
+        let later = self
+            .after_load
+            .lock()
+            .unwrap()
+            .take_if(|(key, _)| *key == run_key);
+        for transition in later.into_iter().flat_map(|(_, transitions)| transitions) {
+            let run = transition.next_state.run_key;
+            let result = self
+                .inner
+                .commit_transition(run, transition, WriteFence::Unfenced)
+                .await?;
+            assert!(matches!(result, CommitResult::Applied { .. }));
+        }
+        Ok(loaded)
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
     }
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
-        self.inner.load_run_with_stats(run_key).await
+        let (loaded, stats) = self.inner.load_run_with_stats(run_key).await?;
+        Ok((self.readable_state(loaded)?, stats))
     }
 
     async fn read_history(
@@ -430,9 +712,22 @@ impl RunRepository for Repository {
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
-        self.inner
+        if limit == 1 {
+            self.single_event_reads.fetch_add(1, Ordering::SeqCst);
+        }
+        let events = self
+            .inner
             .read_history(run_key, after_event_id, limit)
-            .await
+            .await?;
+        self.readable_events(run_key, events).await
+    }
+
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.inner.history_event_sequence(run_key, event_id).await
     }
 
     async fn read_history_event(
@@ -440,7 +735,22 @@ impl RunRepository for Repository {
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
-        self.inner.read_history_event(run_key, event_id).await
+        self.single_event_reads.fetch_add(1, Ordering::SeqCst);
+        #[cfg(feature = "dsql-integration")]
+        self.point_reads.lock().unwrap().push((run_key, event_id));
+        let event = self.inner.read_history_event(run_key, event_id).await?;
+        let mut read = self
+            .readable_events(run_key, event.into_iter().collect())
+            .await?;
+        Ok(read.pop())
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.inner.read_history_batch(run_key, event_id).await
     }
 
     async fn lookup_request_dedupe(
@@ -481,10 +791,14 @@ impl RunRepository for Repository {
                 ));
             }
         }
+        let leases = vec![fence.clone()];
         let result = self
             .inner
             .commit_transition(run_key, transition, fence)
             .await?;
+        if matches!(result, CommitResult::Applied { .. }) {
+            self.wrote(run_key, leases);
+        }
         if seed_write && self.lose_child_seed_reply.swap(false, Ordering::SeqCst) {
             bail!("injected lost child seed commit reply");
         }

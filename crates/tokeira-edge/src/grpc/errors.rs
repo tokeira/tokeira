@@ -1,4 +1,5 @@
 use prost::Message as _;
+use tokeira_build_info::TEMPORAL_SERVER_COMPAT;
 use tokeira_proto::{
     conversions::ProtoConversionError,
     public::temporal::api::{
@@ -6,7 +7,9 @@ use tokeira_proto::{
             NamespaceState as ProtoNamespaceState, ResourceExhaustedCause, ResourceExhaustedScope,
         },
         errordetails::v1::{
-            NamespaceAlreadyExistsFailure, NamespaceInvalidStateFailure, PermissionDeniedFailure,
+            ClientVersionNotSupportedFailure, NamespaceAlreadyExistsFailure,
+            NamespaceInvalidStateFailure, PermissionDeniedFailure, ResourceExhaustedFailure,
+            ServerVersionNotSupportedFailure,
         },
     },
 };
@@ -17,7 +20,11 @@ use tonic::{
 
 use tokeira_storage::NamespaceState;
 
-use crate::errors::{EdgeError, namespace_invalid_state_message};
+use super::resource_exhausted::{CAUSE_HEADER, SCOPE_HEADER, SYSTEM_SCOPE};
+use crate::{
+    errors::{EdgeError, namespace_invalid_state_message},
+    routing::SHARD_UNAVAILABLE,
+};
 
 impl From<EdgeError> for Status {
     fn from(err: EdgeError) -> Self {
@@ -32,6 +39,7 @@ impl From<EdgeError> for Status {
                 ResourceExhaustedScope::Namespace,
                 message,
             ),
+            EdgeError::Aborted(message) => Status::aborted(message),
             EdgeError::WorkflowClosing => workflow_closing_status(),
             error @ EdgeError::WorkflowBusy => {
                 busy_workflow_resource_exhausted_status(error.to_string())
@@ -77,6 +85,8 @@ impl From<EdgeError> for Status {
                 state,
                 allowed,
             } => namespace_invalid_state_status(namespace, state, allowed),
+            error @ (EdgeError::ClientVersionNotSupported { .. }
+            | EdgeError::ServerVersionNotSupported { .. }) => version_not_supported_status(error),
             error @ EdgeError::NamespaceAlreadyExists(_) => {
                 namespace_already_exists_status(error.to_string())
             }
@@ -84,10 +94,10 @@ impl From<EdgeError> for Status {
                 namespace: _,
                 workflow_id,
             } => {
-                // v1.31.0's current-execution lookup rewrites any missing-
+                // v1.32.0's current-execution lookup rewrites any missing-
                 // workflow NotFound to this exact message — workflow id only,
                 // no namespace, no run id (`GetCurrentExecution`,
-                // common/persistence/execution_manager.go:855-859 @ v1.31.0).
+                // common/persistence/execution_manager.go:897-901 @ v1.32.0).
                 Status::not_found(format!("workflow not found for ID: {workflow_id}"))
             }
             EdgeError::ActivityNotFound {
@@ -102,15 +112,28 @@ impl From<EdgeError> for Status {
             } => workflow_already_started_status(
                 format!("{namespace}/{workflow_id} already started as {run_id}"),
                 run_id,
+                String::new(),
+                String::new(),
             ),
-            EdgeError::WorkflowStartRejected { message, run_id } => {
-                workflow_already_started_status(message, run_id)
-            }
+            EdgeError::WorkflowStartRejected {
+                message,
+                run_id,
+                first_execution_run_id,
+                start_request_id,
+            } => workflow_already_started_status(
+                message,
+                run_id,
+                first_execution_run_id,
+                start_request_id,
+            ),
             EdgeError::BatchOperationAlreadyExists { namespace, job_id } => {
                 Status::already_exists(format!("{namespace}/{job_id}"))
             }
-            EdgeError::BatchOperationNotFound { namespace, job_id } => {
-                Status::not_found(format!("{namespace}/{job_id}"))
+            // A batch is a workflow in v1.32.0, and this is what looking for one that
+            // isn't there answers
+            // (common/persistence/execution_manager.go:898-901 @ v1.32.0).
+            EdgeError::BatchOperationNotFound { job_id, .. } => {
+                Status::not_found(format!("workflow not found for ID: {job_id}"))
             }
             // The shape of `ErrNamespaceCountLimitServerBusy`
             // (`common/rpc/interceptor/concurrent_request_limit.go @ v1.32.0`, the same at
@@ -122,19 +145,22 @@ impl From<EdgeError> for Status {
                 ResourceExhaustedScope::Namespace,
                 error.to_string(),
             ),
-            EdgeError::RemoteRouteUnsupported { target } => Status::unavailable(format!(
-                "request routed to remote target `{target}` but forwarding is not wired yet"
-            )),
-            EdgeError::ServiceUnavailable(message) => Status::unavailable(message),
+            // The caller retries, and reaches the owner by its own route. The
+            // owner's address stays in this process.
+            EdgeError::RemoteRouteUnsupported { .. } => Status::unavailable(SHARD_UNAVAILABLE),
+            EdgeError::ServiceUnavailable(message) | EdgeError::StoreUnavailable(message) => {
+                Status::unavailable(message)
+            }
             EdgeError::NotShardOwner {
                 bundle_id,
                 current_epoch,
                 current_owner_node_id,
             } => {
-                let mut status = Status::aborted(format!(
-                    "not shard owner for bundle {:?} at epoch {:?}",
-                    bundle_id, current_epoch
-                ));
+                // History answers its frontend with ABORTED here, and v1.32.0's
+                // frontend turns that into UNAVAILABLE for the client
+                // (common/rpc/interceptor/frontend_service_error.go:39-44
+                // @ v1.32.0). The metadata names the home for an operator.
+                let mut status = Status::unavailable(SHARD_UNAVAILABLE);
                 insert_metadata_value(
                     &mut status,
                     "tokeira-bundle-id",
@@ -205,11 +231,11 @@ fn namespace_state_to_proto(state: NamespaceState) -> i32 {
     }) as i32
 }
 
-/// Build v1.31.0's refusal of a call the namespace's state does not accept:
+/// Build v1.32.0's refusal of a call the namespace's state does not accept:
 /// `FailedPrecondition` with the state, the allowed states, and a typed
 /// `NamespaceInvalidStateFailure` naming all three
-/// (`common/rpc/interceptor/namespace_validator.go:359-379 @ v1.31.0`;
-/// `serviceerror/namespace_invalid_state.go:25-62 @ go.temporal.io/api v1.62.8`).
+/// (`common/rpc/interceptor/namespace_validator.go:366-386 @ v1.32.0`;
+/// `serviceerror/namespace_invalid_state.go:25-62 @ go.temporal.io/api v1.63.5`).
 pub(crate) fn namespace_invalid_state_status(
     namespace: String,
     state: NamespaceState,
@@ -242,10 +268,56 @@ pub(crate) fn namespace_invalid_state_status(
     )
 }
 
-/// Build v1.31.0's refusal of a registration that names an existing namespace:
+/// Build v1.32.0's refusal of a client or server version: `FailedPrecondition` with
+/// a typed detail that repeats the versions
+/// (`serviceerror/client_version_not_supported.go:46-62`,
+/// `serviceerror/server_version_not_supported.go:37-50 @ go.temporal.io/api v1.63.5`).
+fn version_not_supported_status(error: EdgeError) -> Status {
+    let message = error.to_string();
+    let (kind, value) = match error {
+        EdgeError::ClientVersionNotSupported {
+            version,
+            name,
+            supported,
+        } => (
+            "ClientVersionNotSupportedFailure",
+            ClientVersionNotSupportedFailure {
+                client_version: version,
+                client_name: name,
+                supported_versions: supported.to_owned(),
+            }
+            .encode_to_vec(),
+        ),
+        EdgeError::ServerVersionNotSupported { supported } => (
+            "ServerVersionNotSupportedFailure",
+            ServerVersionNotSupportedFailure {
+                server_version: TEMPORAL_SERVER_COMPAT.to_owned(),
+                client_supported_server_versions: supported,
+            }
+            .encode_to_vec(),
+        ),
+        _ => return Status::failed_precondition(message),
+    };
+    let rpc_status = RpcStatus {
+        code: Code::FailedPrecondition as i32,
+        message: message.clone(),
+        details: vec![ProtoAny {
+            type_url: format!("type.googleapis.com/temporal.api.errordetails.v1.{kind}"),
+            value,
+        }],
+    };
+    Status::with_details_and_metadata(
+        Code::FailedPrecondition,
+        message,
+        rpc_status.encode_to_vec().into(),
+        MetadataMap::new(),
+    )
+}
+
+/// Build v1.32.0's refusal of a registration that names an existing namespace:
 /// `AlreadyExists` with a typed, empty `NamespaceAlreadyExistsFailure`
-/// (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`;
-/// `serviceerror/namespace_already_exists.go:28-49 @ go.temporal.io/api v1.62.8`).
+/// (`service/frontend/namespace_handler.go:121-127 @ v1.32.0`;
+/// `serviceerror/namespace_already_exists.go:28-49 @ go.temporal.io/api v1.63.5`).
 pub(crate) fn namespace_already_exists_status(message: String) -> Status {
     let detail = ProtoAny {
         type_url: "type.googleapis.com/temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure"
@@ -265,29 +337,9 @@ pub(crate) fn namespace_already_exists_status(message: String) -> Status {
     )
 }
 
-/// Build the typed `WorkflowExecutionAlreadyStarted` gRPC status.
-///
-/// v1.31.0 returns an id-conflict (`WORKFLOW_ID_CONFLICT_POLICY_FAIL` / a non-reusable
-/// id-reuse policy) as code `AlreadyExists` carrying a `WorkflowExecutionAlreadyStartedFailure`
-/// detail (`go.temporal.io/api serviceerror/workflow_execution_already_started.go`). The
-/// client reconstructs the typed `serviceerror.WorkflowExecutionAlreadyStarted` by reading the
-/// `google.rpc.Status` from the `grpc-status-details-bin` trailer and matching code ==
-/// AlreadyExists AND the first detail's type (`serviceerror/convert.go`). That typed error is
-/// what lets a Nexus `WorkflowRunOperation` handler surface a `WorkflowExecutionAlreadyStarted`
-/// application error to the caller (`TestNexusAsyncOperationWithMultipleCallers`); a bare
-/// `AlreadyExists` would reconstruct as a generic error and lose the type. See
-/// [`activity_already_started_status`] for the hand-encoded `Status`/`Any` wrapper rationale.
-///
-/// `start_request_id` is left empty: the `WorkflowAlreadyStarted` edge error does not carry
-/// it, and SDK type reconstruction keys on the detail's *type*, not its fields.
-/// Build v1.31.0's `consts.ErrWorkflowClosing` gRPC status: code
-/// RESOURCE_EXHAUSTED carrying a `ResourceExhaustedFailure` detail with cause
-/// BUSY_WORKFLOW and scope NAMESPACE (consts/const.go:62-67 @ v1.31.0). The Go
-/// SDK reconstructs `serviceerror.ResourceExhausted` — including the Cause the
-/// corpus asserts — from the `google.rpc.Status` detail in the trailer.
-/// Build v1.31.0's `serviceerror.WorkflowNotReady` status: FAILED_PRECONDITION
+/// Build v1.32.0's `serviceerror.WorkflowNotReady` status: FAILED_PRECONDITION
 /// with an empty `WorkflowNotReadyFailure` detail so the SDK reconstructs the
-/// typed error (`serviceerror/workflow_not_ready.go` @ go.temporal.io/api v1.62).
+/// typed error (`serviceerror/workflow_not_ready.go` @ go.temporal.io/api v1.63.5).
 fn workflow_not_ready_status(message: String) -> Status {
     use prost::Message as _;
     use tokeira_proto::public::temporal::api::errordetails::v1::WorkflowNotReadyFailure;
@@ -310,9 +362,9 @@ fn workflow_not_ready_status(message: String) -> Status {
     )
 }
 
-/// Build v1.31.0's `serviceerror.QueryFailed` status: INVALID_ARGUMENT with a
+/// Build v1.32.0's `serviceerror.QueryFailed` status: INVALID_ARGUMENT with a
 /// `QueryFailedFailure` detail carrying the worker's structured failure
-/// (`serviceerror/query_failed.go` @ go.temporal.io/api v1.62).
+/// (`serviceerror/query_failed.go` @ go.temporal.io/api v1.63.5).
 fn query_failed_status(message: String, failure: Option<tokeira_types::Payload>) -> Status {
     use prost::Message as _;
     use tokeira_proto::public::temporal::api::errordetails::v1::QueryFailedFailure;
@@ -340,6 +392,11 @@ fn query_failed_status(message: String, failure: Option<tokeira_types::Payload>)
     )
 }
 
+/// Build v1.32.0's `consts.ErrWorkflowClosing` gRPC status: code
+/// RESOURCE_EXHAUSTED carrying a `ResourceExhaustedFailure` detail with cause
+/// BUSY_WORKFLOW and scope NAMESPACE (consts/const.go:62-67 @ v1.32.0). The Go
+/// SDK reconstructs `serviceerror.ResourceExhausted` — including the Cause the
+/// corpus asserts — from the `google.rpc.Status` detail in the trailer.
 fn workflow_closing_status() -> Status {
     busy_workflow_resource_exhausted_status(
         "workflow operation can not be applied because workflow is closing".to_owned(),
@@ -348,11 +405,30 @@ fn workflow_closing_status() -> Status {
 
 /// Build a RESOURCE_EXHAUSTED status carrying a `ResourceExhaustedFailure`
 /// detail with cause BUSY_WORKFLOW and scope NAMESPACE — the shape shared by
-/// v1.31.0's `ErrWorkflowClosing` and `ErrConsistentQueryBufferExceeded`
-/// (consts/const.go:62-77 @ v1.31.0).
+/// v1.32.0's `ErrWorkflowClosing` and `ErrConsistentQueryBufferExceeded`
+/// (consts/const.go:62-77 @ v1.32.0).
 fn busy_workflow_resource_exhausted_status(message: String) -> Status {
     resource_exhausted_status(
         ResourceExhaustedCause::BusyWorkflow,
+        ResourceExhaustedScope::Namespace,
+        message,
+    )
+}
+
+/// The answer to a worker deployment call that can succeed later, whatever kept it from
+/// succeeding now (`ErrTooManyRequests`, service/worker/workerdeployment/util.go:106 and
+/// client.go:1649-1664 @ v1.32.0).
+pub(super) fn deployment_busy_status(deployment_name: &str) -> Status {
+    busy_workflow_resource_exhausted_status(format!(
+        "too many requests issued to Worker Deployment '{deployment_name}'. Please try again later"
+    ))
+}
+
+/// Deployment, version and task queue limits all have namespace scope.
+/// service/worker/workerdeployment/client.go:383-404,1531-1534 @ v1.32.0
+pub(super) fn deployment_limit_status(message: String) -> Status {
+    resource_exhausted_status(
+        ResourceExhaustedCause::WorkerDeploymentLimits,
         ResourceExhaustedScope::Namespace,
         message,
     )
@@ -367,9 +443,6 @@ fn resource_exhausted_status(
     scope: ResourceExhaustedScope,
     message: String,
 ) -> Status {
-    use prost::Message as _;
-    use tokeira_proto::public::temporal::api::errordetails::v1::ResourceExhaustedFailure;
-
     let failure = ResourceExhaustedFailure {
         cause: cause as i32,
         scope: scope as i32,
@@ -384,20 +457,64 @@ fn resource_exhausted_status(
         message: message.clone(),
         details: vec![detail],
     };
+    // The frontend calls Go's String() on both enums. Prost's as_str_name()
+    // gives the longer proto identifiers. Keep the mapping exhaustive so a
+    // new cause requires checking its public spelling.
+    // common/rpc/interceptor/frontend_service_error.go:16-20,45-49 @ v1.32.0
+    // enums/v1/failed_cause.pb.go:566-596,644-656 in go.temporal.io/api v1.63.5
+    let cause = match cause {
+        ResourceExhaustedCause::Unspecified => "Unspecified",
+        ResourceExhaustedCause::RpsLimit => "RpsLimit",
+        ResourceExhaustedCause::ConcurrentLimit => "ConcurrentLimit",
+        ResourceExhaustedCause::SystemOverloaded => "SystemOverloaded",
+        ResourceExhaustedCause::PersistenceLimit => "PersistenceLimit",
+        ResourceExhaustedCause::BusyWorkflow => "BusyWorkflow",
+        ResourceExhaustedCause::ApsLimit => "ApsLimit",
+        ResourceExhaustedCause::PersistenceStorageLimit => "PersistenceStorageLimit",
+        ResourceExhaustedCause::CircuitBreakerOpen => "CircuitBreakerOpen",
+        ResourceExhaustedCause::OpsLimit => "OpsLimit",
+        ResourceExhaustedCause::WorkerDeploymentLimits => "WorkerDeploymentLimits",
+    };
+    let scope = match scope {
+        ResourceExhaustedScope::Unspecified => "Unspecified",
+        ResourceExhaustedScope::Namespace => "Namespace",
+        ResourceExhaustedScope::System => SYSTEM_SCOPE,
+    };
+    let mut metadata = MetadataMap::new();
+    metadata.insert(CAUSE_HEADER, MetadataValue::from_static(cause));
+    metadata.insert(SCOPE_HEADER, MetadataValue::from_static(scope));
     Status::with_details_and_metadata(
         Code::ResourceExhausted,
         message,
         rpc_status.encode_to_vec().into(),
-        MetadataMap::new(),
+        metadata,
     )
 }
 
-pub(crate) fn workflow_already_started_status(message: String, run_id: String) -> Status {
+/// Build the typed `WorkflowExecutionAlreadyStarted` gRPC status.
+///
+/// v1.32.0 returns an id-conflict (`WORKFLOW_ID_CONFLICT_POLICY_FAIL` / a non-reusable
+/// id-reuse policy) as code `AlreadyExists` carrying a `WorkflowExecutionAlreadyStartedFailure`
+/// detail (`go.temporal.io/api serviceerror/workflow_execution_already_started.go`). The
+/// client reconstructs the typed `serviceerror.WorkflowExecutionAlreadyStarted` by reading the
+/// `google.rpc.Status` from the `grpc-status-details-bin` trailer and matching code ==
+/// AlreadyExists AND the first detail's type (`serviceerror/convert.go`). That typed error is
+/// what lets a Nexus `WorkflowRunOperation` handler surface a `WorkflowExecutionAlreadyStarted`
+/// application error to the caller (`TestNexusAsyncOperationWithMultipleCallers`); a bare
+/// `AlreadyExists` would reconstruct as a generic error and lose the type. See
+/// [`activity_already_started_status`] for the hand-encoded `Status`/`Any` wrapper rationale.
+pub(crate) fn workflow_already_started_status(
+    message: String,
+    run_id: String,
+    first_execution_run_id: String,
+    start_request_id: String,
+) -> Status {
     use prost::Message as _;
     use tokeira_proto::public::temporal::api::errordetails::v1::WorkflowExecutionAlreadyStartedFailure;
 
     let failure = WorkflowExecutionAlreadyStartedFailure {
-        start_request_id: String::new(),
+        first_execution_run_id,
+        start_request_id,
         run_id,
     };
     let detail = ProtoAny {
@@ -461,15 +578,15 @@ fn activity_already_started_status(
     )
 }
 
-/// Build v1.31.0's stock-default rejection for the deprecated Worker
+/// Build v1.32.0's stock-default rejection for the deprecated Worker
 /// Versioning v0.1 (Version Set-based) data APIs. The gate
 /// (`frontend.workerVersioningDataAPIs`) defaults to **false**
-/// (`common/dynamicconfig/constants.go:1054-1058` @ v1.31.0), so an
+/// (`common/dynamicconfig/constants.go:1159-1163` @ v1.32.0), so an
 /// out-of-the-box server refuses `UpdateWorkerBuildIdCompatibility` and
 /// `GetWorkerBuildIdCompatibility` with this exact PermissionDenied — checked
 /// first within the handler, before any request-field validation
-/// (`service/frontend/workflow_handler.go:5330-5391`,
-/// `service/frontend/errors.go:131`; upstream's namespace-validator
+/// (`service/frontend/workflow_handler.go:5522-5583`,
+/// `service/frontend/errors.go:112`; upstream's namespace-validator
 /// interceptor still runs ahead of the handler, a layer tokeira does not
 /// model). tokeira has no dynamic config, so the gate is permanently off and
 /// this rejection *is* the conformant behaviour.
@@ -479,15 +596,15 @@ pub(crate) fn worker_versioning_v1_disabled_status() -> Status {
     )
 }
 
-/// Build v1.31.0's stock-default rejection for the deprecated Worker
+/// Build v1.32.0's stock-default rejection for the deprecated Worker
 /// Versioning v0.2 (Rules-based) APIs. The rules gate
 /// (`frontend.workerVersioningRuleAPIs`) defaults to **false**
-/// (`common/dynamicconfig/constants.go:1064-1068` @ v1.31.0), refusing
+/// (`common/dynamicconfig/constants.go:1169-1173` @ v1.32.0), refusing
 /// `UpdateWorkerVersioningRules` / `GetWorkerVersioningRules` with this exact
 /// PermissionDenied before any request-field validation.
 /// `GetWorkerTaskReachability` is gated by the **v0.1 data flag** but returns
 /// this **v0.2 message** — a deliberate upstream cross-wiring
-/// (`service/frontend/workflow_handler.go:5491-5493`); with both gates
+/// (`service/frontend/workflow_handler.go:5683-5685`); with both gates
 /// permanently off in tokeira the observable result is this same status.
 pub(crate) fn worker_versioning_v2_disabled_status() -> Status {
     worker_versioning_disabled_status(
@@ -497,7 +614,7 @@ pub(crate) fn worker_versioning_v2_disabled_status() -> Status {
 
 /// PERMISSION_DENIED carrying a `PermissionDeniedFailure` detail with an empty
 /// `reason`, matching `serviceerror.NewPermissionDenied(message, "")`
-/// (`go.temporal.io/api serviceerror/permission_denied.go` @ v1.62.8) so SDK
+/// (`go.temporal.io/api serviceerror/permission_denied.go` @ v1.63.5) so SDK
 /// clients reconstruct the typed `serviceerror.PermissionDenied` from the
 /// `grpc-status-details-bin` trailer.
 fn worker_versioning_disabled_status(message: &'static str) -> Status {
@@ -568,14 +685,52 @@ fn insert_metadata_value(status: &mut Status, key: &'static str, value: &str) {
     }
 }
 
+/// Preserve the status of frontend checks even when translation delays a
+/// refusal until earlier checks have run.
 pub fn proto_conversion_status(err: ProtoConversionError) -> Status {
-    Status::invalid_argument(err.to_string())
+    match err {
+        ProtoConversionError::Unimplemented(message) => Status::unimplemented(message),
+        ProtoConversionError::Internal(message) => Status::internal(message),
+        other => Status::invalid_argument(other.to_string()),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::grpc::runtime_adapter::registry_error_to_edge;
+    use tokeira_runtime::RegistryError;
     use tonic::Code;
+
+    #[test]
+    fn deployment_limit_reports_namespace_scope_and_worker_deployment_cause() {
+        let status: Status =
+            registry_error_to_edge(RegistryError::DeploymentLimitReached(100)).into();
+        assert_eq!(status.code(), Code::ResourceExhausted);
+        assert_eq!(
+            status.message(),
+            "reached maximum deployments in namespace (100)"
+        );
+        let rpc = RpcStatus::decode(status.details()).unwrap();
+        assert_eq!(rpc.message, status.message());
+        assert_eq!(rpc.details.len(), 1);
+        let detail = &rpc.details[0];
+        assert_eq!(
+            detail.type_url,
+            "type.googleapis.com/temporal.api.errordetails.v1.ResourceExhaustedFailure"
+        );
+        let failure = ResourceExhaustedFailure::decode(detail.value.as_slice()).unwrap();
+        assert_eq!(
+            failure.cause,
+            ResourceExhaustedCause::WorkerDeploymentLimits as i32
+        );
+        assert_eq!(failure.scope, ResourceExhaustedScope::Namespace as i32);
+        assert_eq!(
+            status.metadata().get(CAUSE_HEADER).unwrap(),
+            "WorkerDeploymentLimits"
+        );
+        assert_eq!(status.metadata().get(SCOPE_HEADER).unwrap(), "Namespace");
+    }
 
     #[test]
     fn edge_errors_map_to_expected_grpc_codes() {
@@ -667,7 +822,7 @@ mod tests {
                     current_epoch: tokeira_types::ShardEpoch(7),
                     current_owner_node_id: None,
                 },
-                Code::Aborted,
+                Code::Unavailable,
             ),
             (
                 EdgeError::FailedPrecondition("workflow is already paused".to_string()),
@@ -682,9 +837,9 @@ mod tests {
         }
     }
 
-    /// An update to a paused workflow answers v1.31.0's plain FailedPrecondition,
+    /// An update to a paused workflow answers v1.32.0's plain FailedPrecondition,
     /// and one to a workflow whose task keeps failing its WorkflowNotReady, with
-    /// the typed detail (`updateworkflow/api.go:128-143 @ v1.31.0`).
+    /// the typed detail (`updateworkflow/api.go:128-143 @ v1.32.0`).
     #[test]
     fn update_refusals_answer_as_v1_31_0_does() {
         let paused = Status::from(EdgeError::from(anyhow::Error::from(
@@ -738,6 +893,40 @@ mod tests {
         }
     }
 
+    /// A lost shard, a run routed elsewhere and a run with no known owner get one
+    /// answer, and it names no node.
+    #[test]
+    fn every_unavailable_shard_gives_one_retryable_answer() {
+        for error in [
+            EdgeError::NotShardOwner {
+                bundle_id: tokeira_types::ShardId(4),
+                current_epoch: tokeira_types::ShardEpoch(11),
+                current_owner_node_id: Some(tokeira_types::IncarnationId::new()),
+            },
+            EdgeError::RemoteRouteUnsupported {
+                target: "10.0.0.7:7233".to_string(),
+            },
+            EdgeError::ServiceUnavailable(SHARD_UNAVAILABLE.to_string()),
+        ] {
+            assert_eq!(
+                error.status_code(),
+                http::StatusCode::SERVICE_UNAVAILABLE,
+                "{error}"
+            );
+            assert_eq!(
+                crate::workflow_service::grpc_error_code(&error),
+                "unavailable",
+                "{error}"
+            );
+            let status = Status::from(error);
+            assert_eq!(status.code(), Code::Unavailable);
+            assert_eq!(
+                status.message(),
+                "shard unavailable, please backoff and retry"
+            );
+        }
+    }
+
     #[test]
     fn not_shard_owner_status_carries_routing_hints() {
         let status: Status = EdgeError::NotShardOwner {
@@ -747,12 +936,34 @@ mod tests {
         }
         .into();
 
-        assert_eq!(status.code(), Code::Aborted);
+        assert_eq!(status.code(), Code::Unavailable);
+        assert_eq!(
+            status.message(),
+            "shard unavailable, please backoff and retry"
+        );
         assert_eq!(status.metadata().get("tokeira-bundle-id").unwrap(), "4");
         assert_eq!(
             status.metadata().get("tokeira-current-epoch").unwrap(),
             "11"
         );
+    }
+
+    #[test]
+    fn callers_waiting_while_the_shard_leaves_are_told_to_ask_again() {
+        for (error, message) in [
+            (
+                anyhow::Error::new(tokeira_runtime::UpdateAbortedByServer),
+                "workflow update was aborted",
+            ),
+            (
+                anyhow::Error::new(tokeira_runtime::BufferedQueryCleared),
+                "buffered query cleared, please retry",
+            ),
+        ] {
+            let status: Status = EdgeError::from(error).into();
+            assert_eq!(status.code(), Code::Unavailable, "{message}");
+            assert_eq!(status.message(), message);
+        }
     }
 
     #[test]
@@ -794,7 +1005,7 @@ mod tests {
 
         // `TestReturnUpdateInFlightLimitError` asserts the reconstructed
         // `serviceerror.ResourceExhausted`'s Cause and Scope
-        // (`tests/update_workflow_test.go:5806-5858 @ v1.31.0`).
+        // (`tests/update_workflow_test.go:5818-5870 @ v1.32.0`).
         let message = "limit on number of concurrent in-flight updates has been reached (1)";
         let status: Status = EdgeError::ConcurrentLimitExceeded(message.to_owned()).into();
         assert_eq!(status.code(), Code::ResourceExhausted);
@@ -812,6 +1023,13 @@ mod tests {
             ResourceExhaustedCause::ConcurrentLimit as i32
         );
         assert_eq!(failure.scope, ResourceExhaustedScope::Namespace as i32);
+        // The same cause and scope by name, for the response headers
+        // (`common/rpc/interceptor/frontend_service_error.go:45-49 @ v1.32.0`).
+        assert_eq!(
+            status.metadata().get(CAUSE_HEADER).unwrap(),
+            "ConcurrentLimit"
+        );
+        assert_eq!(status.metadata().get(SCOPE_HEADER).unwrap(), "Namespace");
     }
 
     #[test]
@@ -846,7 +1064,7 @@ mod tests {
 
     #[test]
     fn a_busy_run_answers_v1_31_0s_busy_workflow() {
-        // `ErrResourceExhaustedBusyWorkflow` (`service/history/consts/const.go @ v1.31.0`).
+        // `ErrResourceExhaustedBusyWorkflow` (`service/history/consts/const.go @ v1.32.0`).
         let error = EdgeError::from(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
         assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
         let status: Status = error.into();
@@ -863,7 +1081,7 @@ mod tests {
 
     #[test]
     fn an_overloaded_lane_answers_the_system_overloaded_shape() {
-        // The shape of `ErrCacheFull` (`common/cache/lru.go @ v1.31.0`).
+        // The shape of `ErrCacheFull` (`common/cache/lru.go @ v1.32.0`).
         let error = EdgeError::from(anyhow::Error::new(tokeira_runtime::LaneOverloaded));
         assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
         let status: Status = error.into();
@@ -910,7 +1128,7 @@ mod tests {
         };
 
         // `ErrPersistenceSystemLimitExceeded`
-        // (`common/persistence/persistence_rate_limited_clients.go:23-28 @ v1.31.0`).
+        // (`common/persistence/persistence_rate_limited_clients.go:23-28 @ v1.32.0`).
         let status: Status = EdgeError::PersistenceLimitExceeded.into();
         assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(status.message(), "System Persistence Max QPS Reached.");

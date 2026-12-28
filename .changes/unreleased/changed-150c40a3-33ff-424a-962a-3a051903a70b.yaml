@@ -1,0 +1,5 @@
+kind: changed
+body: The HTTP API limits each JSON response body to 64 MiB and returns HTTP 500 if rendering it would exceed the limit.
+time: 2026-12-16T02:03:54+00:00
+custom:
+    Slice: 150c40a3-33ff-424a-962a-3a051903a70b

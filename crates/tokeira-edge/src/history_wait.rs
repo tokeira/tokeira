@@ -37,12 +37,12 @@ type SubscriptionPause = (
 /// Retains each run's highest delivered history notification, including between
 /// subscribers. Notifications are hints: a poll must subscribe, then read history
 /// again before waiting so a commit before subscription cannot be lost
-/// (`service/history/api/get_workflow_util.go:133-147 @ v1.31.0`).
+/// (`service/history/api/get_workflow_util.go:130-144 @ v1.32.0`).
 ///
 /// The poll retains one receiver and one deadline across wakes. That deadline is
 /// twenty seconds from the first wait, or one second before the caller's deadline
-/// if sooner, floored at no wait (`get_workflow_util.go:192-194` and
-/// `common/contextutil/deadline.go @ v1.31.0`).
+/// if sooner, floored at no wait (`get_workflow_util.go:189-191` and
+/// `common/contextutil/deadline.go @ v1.32.0`).
 #[derive(Clone, Default)]
 pub struct HistoryWaitRegistry {
     #[cfg(test)]
@@ -406,42 +406,6 @@ where
         self.inner.recovery_is_empty()
     }
 
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> anyhow::Result<()> {
-        self.inner.ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> anyhow::Result<tokeira_storage::outbound_upgrade::OutboundUpgradeStatus> {
-        self.inner.outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<tokeira_types::RunKey>,
-    ) -> anyhow::Result<Option<tokeira_kernel::WorkflowState>> {
-        self.inner.read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeProgress>,
-        next: tokeira_storage::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> anyhow::Result<()> {
-        self.inner
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
-    }
-
-    async fn prepare_placement_page(&self) -> Result<tokeira_storage::PlacementPage> {
-        self.inner.prepare_placement_page().await
-    }
-
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
         self.inner.resolve_execution(execution).await
     }
@@ -454,12 +418,30 @@ where
         self.inner.find_latest_run(namespace_id, workflow_id).await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<tokeira_storage::RunLookup>> {
+        self.inner
+            .lookup_run(namespace_id, workflow_id, run_id)
+            .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         self.inner.list_runs_for_namespace(namespace_id).await
     }
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
         self.inner.load_run(run_key).await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
     }
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {
@@ -478,6 +460,14 @@ where
             .await
     }
 
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.inner.history_event_sequence(run_key, event_id).await
+    }
+
     async fn read_history_event(
         &self,
         run_key: RunKey,
@@ -486,6 +476,14 @@ where
         // Forwarded explicitly: the trait default would read through the general
         // history read instead of the store's one-batch lookup.
         self.inner.read_history_event(run_key, event_id).await
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.inner.read_history_batch(run_key, event_id).await
     }
 
     async fn read_attributed_history(
@@ -524,7 +522,7 @@ where
         // This adapter adds long-poll wakeups only. Delegating every authoritative read
         // is essential: falling back to RunRepository's compatibility default would
         // make Worker Deployment drainage report DRAINED while an open pinned run still
-        // exists (`GetVersionDrainageStatus`, client.go @ v1.31.0).
+        // exists (`GetVersionDrainageStatus`, client.go @ v1.32.0).
         self.inner
             .has_open_pinned_workflows(namespace_id, version)
             .await
@@ -944,6 +942,10 @@ impl<R> LeaseRepository for HistoryNotifyingRepository<R>
 where
     R: LeaseRepository + Send + Sync + 'static,
 {
+    async fn prepare_to_take(&self) -> Result<()> {
+        self.inner.prepare_to_take().await
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         self.inner.bundle_lease_duration()
     }
@@ -1138,7 +1140,7 @@ mod tests {
         let mut source = pinned_start_transition(namespace, &version);
         source.next_state.workflow_id = WorkflowId("parent".into());
         source.next_state.children.insert(
-            old.workflow_id.clone(),
+            1,
             tokeira_kernel::ChildWorkflowState {
                 child_workflow_id: old.workflow_id.clone(),
                 namespace_id: namespace,
@@ -1175,7 +1177,7 @@ mod tests {
         let last_new = successor.history_events.last().unwrap().event_id;
         let mut old_waiter = waits.receiver(old.run_key, old.last_event_id).await;
         let mut new_waiter = waits.receiver(new, 0).await;
-        let guard = tokeira_storage::DeliveryGuard::ChildStart {
+        let guard = tokeira_storage::DeliveryGuard::CurrentOperation {
             incarnation: row.incarnation,
             expected_current: Some(old.run_key),
         };
@@ -1360,35 +1362,6 @@ mod tests {
                 .await
                 .expect("read through wrapper")
         );
-    }
-
-    #[tokio::test]
-    async fn restored_store_placement_preparation_delegates_through_history_notifier() {
-        let original = Arc::new(InMemoryStore::default());
-        let repo =
-            HistoryNotifyingRepository::new(original.clone(), HistoryWaitRegistry::default());
-        seed_open_pinned_run(
-            &repo,
-            NamespaceId::new(),
-            &WorkerDeploymentVersionKey {
-                deployment_name: DeploymentName("deployment".into()),
-                build_id: BuildId("build".into()),
-            },
-        )
-        .await;
-        let restored =
-            Arc::new(InMemoryStore::from_snapshot(&original.snapshot().await.unwrap()).unwrap());
-        let repo =
-            HistoryNotifyingRepository::new(restored.clone(), HistoryWaitRegistry::default());
-        assert!(!restored.placement_ready());
-        assert!(!repo.placement_ready());
-        let progress = tokeira_storage::prepare_execution_placement(&repo)
-            .await
-            .unwrap();
-        assert!(progress.complete());
-        assert_eq!(progress.hot_examined, 1);
-        assert!(restored.placement_ready());
-        assert!(repo.placement_ready());
     }
 
     #[tokio::test]

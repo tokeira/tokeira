@@ -1,0 +1,5 @@
+kind: fixed
+body: A repeated DeleteNamespace with a longer delay now keeps that delay even if it arrives as the namespace is about to be removed. The namespace could go at once.
+time: 2026-12-26T20:24:00+00:00
+custom:
+    Slice: bcedf8f9-79f6-471b-a087-68952959a4b7

@@ -1,0 +1,5 @@
+kind: fixed
+body: A signal-with-start on the system Nexus endpoint that loses a race now returns the winning run even when that run has closed or was followed by another, as in v1.32.0.
+time: 2026-12-22T13:01:00+00:00
+custom:
+    Slice: 20958fcd-c2e2-480b-9de6-097ae95fd587

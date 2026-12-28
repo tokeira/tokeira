@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule backfills include matches less than one millisecond before the requested start and set a one-second timer between passes when the first range allows all overlaps.
+time: 2026-12-21T20:08:45+00:00
+custom:
+    Slice: 384a9ca8-f6ea-4e6a-ab59-d569d3d40d1c

@@ -12,16 +12,22 @@ use crate::manual::{ManualOptions, ManualStack, build_manual_stack_with_options}
 use anyhow::Result;
 use async_trait::async_trait;
 use prost::Message;
+use tokeira_kernel::{HistoryEventKind, WorkflowTaskFailedCause};
+use tokeira_projection::VisibilityStore as _;
 use tokeira_proto::{
     common,
-    operatorservice::operator_service_server::OperatorService as _,
-    public::temporal::api::{command::v1 as command, namespace::v1 as namespace},
+    enums::IndexedValueType,
+    operatorservice::{self, operator_service_server::OperatorService as _},
+    public::temporal::api::{
+        command::v1 as command, deployment::v1 as deployment, namespace::v1 as namespace,
+    },
     taskqueue,
     workflowservice::{self as api, workflow_service_server::WorkflowService as _},
 };
 use tokeira_runtime::test_clock::TestClock;
 use tokeira_storage::{
-    InMemoryStore, NamespaceRepository, RunRepository,
+    ChasmNodeRepository, InMemoryStore, NamespaceRepository, RunRepository, SharedForms,
+    SharedFormsHandle,
     test_hooks::{
         StoreCall, StoreCompletion, StoreDecision, StoreFault, StoreHook, TaskIdentity, TaskKey,
     },
@@ -280,6 +286,144 @@ async fn namespace_startup_refuses_failed_repository_enumeration() {
         .await;
 }
 
+/// Only an attribute that exists makes its removal wait.
+pub(super) fn paid_attribute() -> operatorservice::AddSearchAttributesRequest {
+    operatorservice::AddSearchAttributesRequest {
+        namespace: "default".into(),
+        search_attributes: [("Paid".into(), IndexedValueType::Bool as i32)].into(),
+    }
+}
+
+// Three of the calls that wait for the end of an upgrade.
+
+pub(super) fn attribute_removal() -> operatorservice::RemoveSearchAttributesRequest {
+    operatorservice::RemoveSearchAttributesRequest {
+        namespace: "default".into(),
+        search_attributes: vec!["Paid".into()],
+    }
+}
+
+pub(super) fn delayed_activity() -> api::StartActivityExecutionRequest {
+    let seconds = |seconds| Some(prost_types::Duration { seconds, nanos: 0 });
+    api::StartActivityExecutionRequest {
+        namespace: "default".into(),
+        activity_id: "delayed".into(),
+        request_id: "start".into(),
+        activity_type: Some(common::ActivityType {
+            name: "report".into(),
+        }),
+        task_queue: Some(taskqueue::TaskQueue {
+            name: "reports".into(),
+            ..Default::default()
+        }),
+        start_to_close_timeout: seconds(300),
+        start_delay: seconds(1),
+        ..Default::default()
+    }
+}
+
+pub(super) fn deprecation() -> api::DeprecateNamespaceRequest {
+    api::DeprecateNamespaceRequest {
+        namespace: "default".into(),
+        ..Default::default()
+    }
+}
+
+/// A service that the engine built without the store's handle would accept its
+/// call at once.
+#[tokio::test(start_paused = true)]
+async fn every_service_of_a_node_waits_for_the_end_of_the_upgrade() -> Result<()> {
+    let forms = SharedFormsHandle::new(SharedForms::Previous);
+    let store = InMemoryStore::default().with_shared_forms(forms.clone());
+    let stack = build_manual_stack_with_options(
+        Arc::new(TestClock::new()),
+        Arc::new(SeededIdentities::new(1)),
+        ManualOptions {
+            store: Some(store),
+            standalone_activities: true,
+            ..ManualOptions::default()
+        },
+    )
+    .await?;
+    let node = &stack;
+    node.operator
+        .add_search_attributes(Request::new(paid_attribute()))
+        .await?;
+    let start = || {
+        let request = Request::new(delayed_activity());
+        async move { node.workflow.start_activity_execution(request).await.err() }
+    };
+    let remove = || {
+        let request = Request::new(attribute_removal());
+        async move { node.operator.remove_search_attributes(request).await.err() }
+    };
+    let deprecate = || {
+        let request = Request::new(deprecation());
+        async move { node.workflow.deprecate_namespace(request).await.err() }
+    };
+    let version = Some(deployment::WorkerDeploymentVersion {
+        deployment_name: "reports".into(),
+        build_id: "1".into(),
+    });
+    node.workflow
+        .create_worker_deployment(Request::new(api::CreateWorkerDeploymentRequest {
+            namespace: "default".into(),
+            deployment_name: "reports".into(),
+            ..Default::default()
+        }))
+        .await?;
+    node.workflow
+        .create_worker_deployment_version(Request::new(api::CreateWorkerDeploymentVersionRequest {
+            namespace: "default".into(),
+            deployment_version: version.clone(),
+            ..Default::default()
+        }))
+        .await?;
+    let annotate = || {
+        let note = common::Payload {
+            metadata: [("codec".into(), vec![0xff])].into(),
+            ..Default::default()
+        };
+        let request = Request::new(api::UpdateWorkerDeploymentVersionMetadataRequest {
+            namespace: "default".into(),
+            deployment_version: version.clone(),
+            upsert_entries: [("note".into(), note)].into(),
+            ..Default::default()
+        });
+        async move {
+            let answer = node
+                .workflow
+                .update_worker_deployment_version_metadata(request);
+            answer.await.err()
+        }
+    };
+    for refused in [
+        start().await,
+        remove().await,
+        deprecate().await,
+        annotate().await,
+    ] {
+        let refused = refused.expect("the call waits");
+        assert_eq!(refused.code(), Code::Unavailable);
+        assert_eq!(
+            refused.message(),
+            "the upgrade isn't finished, please retry later"
+        );
+    }
+    forms.finish();
+    // Deprecating the namespace comes last: it may take no new work then.
+    for refused in [
+        annotate().await,
+        start().await,
+        remove().await,
+        deprecate().await,
+    ] {
+        assert!(refused.is_none(), "{refused:?}");
+    }
+    node.tasks.cancel_and_join().await;
+    Ok(())
+}
+
 async fn register(stack: &ManualStack, store: &InMemoryStore, name: &str) -> Result<NamespaceId> {
     stack
         .workflow
@@ -381,12 +525,20 @@ impl BackgroundNode {
 }
 
 async fn background_node(store: &InMemoryStore, clock: Arc<TestClock>) -> Result<BackgroundNode> {
+    background_node_with(store, clock, super::ChasmExtensions::default()).await
+}
+
+async fn background_node_with(
+    store: &InMemoryStore,
+    clock: Arc<TestClock>,
+    extensions: super::ChasmExtensions,
+) -> Result<BackgroundNode> {
     match super::build_in_memory_stack(
         super::StackTransport::Embedded,
         Arc::new(super::TokeiraConfig::default()),
         store.clone(),
         false,
-        super::ChasmExtensions::default(),
+        extensions,
         None,
         clock,
     )
@@ -462,6 +614,10 @@ async fn namespace_restart_during_delay_retains_the_committed_deadline() -> Resu
         store.load_namespace_by_id(id).await?.unwrap().deletion,
         marked.deletion
     );
+    // It waits for the other nodes too, counted from when it takes the deletion up.
+    for _ in 0..1_000 {
+        tokio::task::yield_now().await;
+    }
     tokio::time::advance(std::time::Duration::from_secs(19)).await;
     assert!(store.load_namespace_by_id(id).await?.is_some());
     tokio::time::advance(std::time::Duration::from_secs(1)).await;
@@ -507,6 +663,140 @@ async fn namespace_two_stacks_resume_reclaim_without_touching_other_namespaces()
     Ok(())
 }
 
+/// Standalone activities go with their namespace, as in v1.32.0
+/// (`service/worker/deletenamespace/deleteexecutions/activities.go:146-215 @ v1.32.0`):
+/// on the server that is asked, and on one that takes a deletion over.
+#[tokio::test(start_paused = true)]
+async fn a_deleted_namespace_takes_its_standalone_activities_with_it() -> Result<()> {
+    for taken_over in [false, true] {
+        let clock = Arc::new(TestClock::new());
+        let store = InMemoryStore::default();
+        let (activities, visibility) = crate::chasm_extensions::ActivityStores::default();
+        let stack = build_manual_stack_with_options(
+            clock.clone(),
+            Arc::new(SeededIdentities::new(42)),
+            ManualOptions {
+                store: Some(store.clone()),
+                standalone_activities: true,
+                activity_stores: Some((activities.clone(), visibility.clone())),
+                ..ManualOptions::default()
+            },
+        )
+        .await?;
+        let id = register(&stack, &store, "leaving").await?;
+        for namespace in ["leaving", "default"] {
+            let request = api::StartActivityExecutionRequest {
+                namespace: namespace.into(),
+                start_delay: None,
+                ..delayed_activity()
+            };
+            let start = stack
+                .workflow
+                .start_activity_execution(Request::new(request));
+            assert!(start.await?.into_inner().started);
+        }
+        let visible = |id| {
+            let visibility = visibility.clone();
+            async move {
+                let all = Default::default();
+                let count = visibility.count_executions(id, &all, None).await?;
+                anyhow::Ok(count.total_count)
+            }
+        };
+        assert_eq!(visible(id).await?, 1);
+
+        let mut background = None;
+        if taken_over {
+            let mut marked = store.load_namespace_by_id(id).await?.unwrap();
+            marked.state = tokeira_storage::NamespaceState::Deleted;
+            marked.deletion = Some(tokeira_storage::NamespaceDeletion {
+                delay: time::Duration::seconds(30),
+                remove_after: None,
+            });
+            let revision = marked.revision;
+            store.replace_namespace(marked, revision).await?;
+            stack.tasks.cancel_and_join().await;
+            let extensions = crate::ChasmExtensions {
+                test_storage: Some((activities.clone(), visibility.clone())),
+                ..Default::default()
+            };
+            background = Some(background_node_with(&store, clock, extensions).await?);
+        } else {
+            delete(&stack, "leaving", 30).await?;
+        }
+        // The time until the record's removal is counted from here.
+        deletion_progress(&store, id).await?;
+        let left = activities.scan_executions().await?;
+        assert_eq!(left.len(), 1, "taken over: {taken_over}");
+        let default = tokeira_types::DEFAULT_NAMESPACE_ID;
+        assert_eq!(left[0].0.namespace_id, default.0.to_string());
+        assert_eq!(visible(id).await?, 0);
+        assert_eq!(visible(default).await?, 1);
+
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        removed(&store, id).await?;
+        match background {
+            Some(node) => node.stop().await,
+            None => stack.tasks.cancel_and_join().await,
+        }
+    }
+    Ok(())
+}
+
+/// The other node knows the namespace and never reads it again, as a node that isn't
+/// due to yet (`service/worker/deletenamespace/reclaimresources/workflow.go:160-172
+/// @ v1.32.0`).
+#[tokio::test(start_paused = true)]
+async fn what_another_node_starts_just_after_a_deletion_goes_too() -> Result<()> {
+    let clock = Arc::new(TestClock::new());
+    let store = InMemoryStore::default();
+    let (activities, visibility) = crate::chasm_extensions::ActivityStores::default();
+    let node = |seed| {
+        build_manual_stack_with_options(
+            clock.clone(),
+            Arc::new(SeededIdentities::new(seed)),
+            ManualOptions {
+                store: Some(store.clone()),
+                standalone_activities: true,
+                activity_stores: Some((activities.clone(), visibility.clone())),
+                ..ManualOptions::default()
+            },
+        )
+    };
+    let (asked, other) = (node(43).await?, node(44).await?);
+    let id = register(&asked, &store, "leaving").await?;
+    start(&other, "leaving", "before").await?;
+    delete(&asked, "leaving", 0).await?;
+    deletion_progress(&store, id).await?;
+    assert!(store.list_runs_for_namespace(id).await?.is_empty());
+
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    start(&other, "leaving", "after").await?;
+    let activity = api::StartActivityExecutionRequest {
+        namespace: "leaving".into(),
+        start_delay: None,
+        ..delayed_activity()
+    };
+    let started = other
+        .workflow
+        .start_activity_execution(Request::new(activity))
+        .await?;
+    assert!(started.into_inner().started);
+    assert_eq!(store.list_runs_for_namespace(id).await?.len(), 1);
+    assert_eq!(activities.scan_executions().await?.len(), 1);
+
+    tokio::time::advance(std::time::Duration::from_secs(4)).await;
+    removed(&store, id).await?;
+    assert!(store.list_runs_for_namespace(id).await?.is_empty());
+    assert!(activities.scan_executions().await?.is_empty());
+    let all = Default::default();
+    let visible = visibility.count_executions(id, &all, None).await?;
+    assert_eq!(visible.total_count, 0);
+    asked.tasks.cancel_and_join().await;
+    other.tasks.cancel_and_join().await;
+    Ok(())
+}
+
 #[tokio::test(start_paused = true)]
 async fn namespace_manual_startup_does_not_resume_a_deletion() -> Result<()> {
     let store = InMemoryStore::default();
@@ -534,8 +824,8 @@ async fn namespace_manual_startup_does_not_resume_a_deletion() -> Result<()> {
 /// An update stores the deleted state and starts nothing: a restart with
 /// background work leaves the namespace and its runs in place, and only a
 /// `DeleteNamespace` reclaims them
-/// (`service/frontend/namespace_handler.go:434-440`;
-/// `service/worker/deletenamespace/workflow.go:140-188 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:472-478`;
+/// `service/worker/deletenamespace/workflow.go:140-188 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
 async fn namespace_marked_deleted_by_an_update_keeps_its_runs_across_a_restart() -> Result<()> {
     let clock = Arc::new(TestClock::new());
@@ -579,7 +869,7 @@ async fn namespace_marked_deleted_by_an_update_keeps_its_runs_across_a_restart()
     assert!(deleted.name.starts_with("marked-deleted-"));
     assert!(deleted.deletion.is_some());
     deletion_progress(&store, id).await?;
-    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    tokio::time::advance(std::time::Duration::from_secs(4)).await;
     removed(&store, id).await?;
     assert!(store.list_runs_for_namespace(id).await?.is_empty());
     stack.tasks.cancel_and_join().await;
@@ -638,7 +928,7 @@ async fn namespace_startup_preserves_an_existing_default_record_id() -> Result<(
     let store = InMemoryStore::default();
     let original = node(&store, 28, None).await?;
     let mut record = store.load_namespace("default").await?.unwrap();
-    store.delete_namespace(record.namespace_id).await?;
+    store.delete_namespace(&record).await?;
     record.namespace_id = NamespaceId::new();
     record.description = "existing record".into();
     let record = store.create_namespace(record).await?;
@@ -781,7 +1071,8 @@ enum TargetCommand {
 }
 
 impl TargetCommand {
-    // Namespace names remain part of the v1.31.0 command contract.
+    // Lookup still uses the deprecated namespace name before comparing IDs
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:982-993,1156-1172,1271-1282 @ v1.32.0).
     #[allow(deprecated)]
     fn wire(self, namespace: &str) -> command::Command {
         let (command_type, attributes) = match self {
@@ -832,25 +1123,29 @@ impl TargetCommand {
         }
     }
 
-    fn recorded_id(self, event: &tokeira_kernel::HistoryEventKind) -> Option<NamespaceId> {
+    fn failure_cause(self) -> WorkflowTaskFailedCause {
+        match self {
+            Self::Child => WorkflowTaskFailedCause::BadStartChildExecutionAttributes,
+            Self::Signal => WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+            Self::Cancel => {
+                WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes
+            }
+        }
+    }
+
+    fn recorded_id(self, event: &HistoryEventKind) -> Option<NamespaceId> {
         match (self, event) {
             (
                 Self::Child,
-                tokeira_kernel::HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 {
-                    namespace_id,
-                    ..
-                },
+                HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { namespace_id, .. },
             )
             | (
                 Self::Signal,
-                tokeira_kernel::HistoryEventKind::SignalExternalWorkflowExecutionInitiated {
-                    namespace_id,
-                    ..
-                },
+                HistoryEventKind::SignalExternalWorkflowExecutionInitiated { namespace_id, .. },
             )
             | (
                 Self::Cancel,
-                tokeira_kernel::HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
+                HistoryEventKind::RequestCancelExternalWorkflowExecutionInitiated {
                     namespace_id,
                     ..
                 },
@@ -861,31 +1156,32 @@ impl TargetCommand {
 }
 
 async fn command_target_binding(command: TargetCommand) -> Result<()> {
-    for target in ["other", "source", "", "unknown"] {
+    for target in ["unknown", "other", "source", ""] {
         let store = InMemoryStore::default();
         let stack = node(&store, 32, None).await?;
         let source = register(&stack, &store, "source").await?;
         let other = register(&stack, &store, "other").await?;
         start(&stack, "source", "parent").await?;
-        let task = stack
-            .workflow
-            .poll_workflow_task_queue(worker_poll(api::PollWorkflowTaskQueueRequest {
-                namespace: "source".into(),
-                task_queue: Some(taskqueue::TaskQueue {
-                    name: "queue".into(),
+        let poll = || {
+            stack.workflow.poll_workflow_task_queue(worker_poll(
+                api::PollWorkflowTaskQueueRequest {
+                    namespace: "source".into(),
+                    task_queue: Some(taskqueue::TaskQueue {
+                        name: "queue".into(),
+                        ..Default::default()
+                    }),
+                    identity: "worker".into(),
                     ..Default::default()
-                }),
-                identity: "worker".into(),
-                ..Default::default()
-            }))
-            .await?
-            .into_inner();
+                },
+            ))
+        };
+        let task = poll().await?.into_inner();
         assert!(!task.task_token.is_empty());
         let key = store.list_runs_for_namespace(source).await?[0];
         let before = store.load_run(key).await?;
         let history = store.read_history(key, 0, 100).await?;
         let mut commands = Vec::new();
-        if target == "unknown" {
+        if matches!(target, "unknown" | "other") {
             commands.push(command::Command {
                 command_type: tokeira_proto::enums::CommandType::StartTimer as i32,
                 attributes: Some(command::command::Attributes::StartTimerCommandAttributes(
@@ -901,33 +1197,63 @@ async fn command_target_binding(command: TargetCommand) -> Result<()> {
             });
         }
         commands.push(command.wire(target));
-        let result = stack
-            .workflow
-            .respond_workflow_task_completed(Request::new(
+        let complete = |task_token| {
+            stack.workflow.respond_workflow_task_completed(Request::new(
                 api::RespondWorkflowTaskCompletedRequest {
                     namespace: "source".into(),
-                    task_token: task.task_token,
+                    task_token,
                     identity: "worker".into(),
-                    commands,
+                    commands: commands.clone(),
                     ..Default::default()
                 },
             ))
-            .await;
+        };
+        let result = complete(task.task_token).await;
         if target == "unknown" {
             assert_eq!(result.unwrap_err().code(), Code::NotFound);
             assert_eq!(store.load_run(key).await?, before);
             assert_eq!(store.read_history(key, 0, 100).await?, history);
             assert!(store.list_runs_for_namespace(other).await?.is_empty());
+        } else if target == "other" {
+            let cause = command.failure_cause();
+            let message = format!(
+                "{}: cross namespace commands are not allowed",
+                cause.as_str()
+            );
+            let status = result.unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+            // The first attempt records only the failure. The transient retry writes
+            // nothing, even for commands before the refusal
+            // (service/history/api/respondworkflowtaskcompleted/api.go:486-512
+            // and service/history/workflow/workflow_task_state_machine.go:930-943 @ v1.32.0).
+            let failed = store.read_history(key, 0, 100).await?;
+            assert_eq!(failed.len(), history.len() + 1);
+            assert!(failed.starts_with(&history));
+            assert!(matches!(
+                &failed.last().unwrap().kind,
+                HistoryEventKind::WorkflowTaskFailed { failure_cause, .. } if *failure_cause == cause
+            ));
+            assert!(store.list_runs_for_namespace(other).await?.is_empty());
+
+            let retry = poll().await?.into_inner();
+            assert_eq!(retry.attempt, 2);
+            let before_retry = store.load_run(key).await?;
+            let status = complete(retry.task_token).await.unwrap_err();
+            assert_eq!(status.code(), Code::InvalidArgument);
+            assert_eq!(status.message(), message);
+            assert_eq!(store.load_run(key).await?, before_retry);
+            assert_eq!(store.read_history(key, 0, 100).await?, failed);
+            assert!(store.list_runs_for_namespace(other).await?.is_empty());
         } else {
             result?;
-            let expected = if target == "other" { other } else { source };
             let recorded: Vec<_> = store
                 .read_history(key, 0, 100)
                 .await?
                 .iter()
                 .filter_map(|event| command.recorded_id(&event.kind))
                 .collect();
-            assert_eq!(recorded, vec![expected], "target {target:?}");
+            assert_eq!(recorded, vec![source], "target {target:?}");
         }
         stack.tasks.cancel_and_join().await;
     }

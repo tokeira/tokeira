@@ -102,10 +102,10 @@ fn signal_request(request_id: &str) -> SignalRequest {
 }
 
 /// With a history of exactly the count limit and a scheduled workflow task, a
-/// signal succeeds, since v1.31.0 numbers it only when it finishes the write;
+/// signal succeeds, since v1.32.0 numbers it only when it finishes the write;
 /// the next signal finds one event too many and terminates the run, as in
-/// v1.31.0's `TestTerminateWorkflowCausedByHistoryCountLimit`
-/// (`tests/sizelimit_test.go:40-224 @ v1.31.0`).
+/// v1.32.0's `TestTerminateWorkflowCausedByHistoryCountLimit`
+/// (`tests/sizelimit_test.go:40-224 @ v1.32.0`).
 #[tokio::test]
 async fn the_history_count_terminates_the_run_one_write_after_the_limit() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -144,6 +144,7 @@ async fn the_history_count_terminates_the_run_one_write_after_the_limit() -> Res
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -234,6 +235,7 @@ async fn projection_accumulator_growth_breach_terminates_through_the_lane() -> R
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -308,7 +310,7 @@ fn schedule_activity(index: usize, input_size: usize) -> WorkflowCommand {
 /// A workflow task's completion whose history batch passes 4 MiB on its own
 /// terminates the run: the completing task is force-closed and the run
 /// terminated with the error as details
-/// (`respondworkflowtaskcompleted/api.go:645-674 @ v1.31.0`).
+/// (`respondworkflowtaskcompleted/api.go:681-710 @ v1.32.0`).
 #[tokio::test]
 async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -363,6 +365,7 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await
@@ -475,6 +478,7 @@ async fn run_with_activity(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -491,6 +495,8 @@ async fn seed_history_size_over_the_limit(store: &InMemoryStore, run_key: RunKey
     next.transition_seq = state.transition_seq.next();
     next.last_event_id = state.last_event_id + 1;
     let event = HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: next.last_event_id,
         happened_at: OffsetDateTime::now_utc(),
         kind: HistoryEventKind::WorkflowExecutionSignaled {
@@ -517,6 +523,7 @@ async fn seed_history_size_over_the_limit(store: &InMemoryStore, run_key: RunKey
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -545,8 +552,8 @@ async fn assert_terminated_for_history_size(store: &InMemoryStore, run_key: RunK
 }
 
 /// An activity start refused for a growth limit terminates the run through its
-/// lane, and the poll goes on without the task, as v1.31.0's matching does
-/// (`service/matching/matching_engine.go:982, 1060-1069 @ v1.31.0`).
+/// lane, and the poll goes on without the task, as v1.32.0's matching does
+/// (`service/matching/matching_engine.go:1010, 1092-1101 @ v1.32.0`).
 #[tokio::test]
 async fn an_activity_start_over_a_limit_terminates_the_run_and_the_poll_goes_on() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());

@@ -91,6 +91,10 @@ pub enum ValueType {
     Text,
     /// Duration-valued setting.
     Duration,
+    /// A duration or a JSON list of task-queue constraints and durations.
+    /// Shared test clusters wrap the scalar with the test namespace
+    /// (`tests/testcore/test_env.go:529-553,614-623 @ v1.32.0`).
+    TaskQueueDuration,
     /// Structured setting transported as JSON text.
     Json,
 }
@@ -144,7 +148,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     // The HTTP gateway consults the global Host allow-list before body decode
     // on every annotated request (`allowedHostsMiddleware`,
-    // service/frontend/http_api_server.go @ v1.31.0).
+    // service/frontend/http_api_server.go @ v1.32.0).
     KeySpec {
         key: "frontend.httpAllowedHosts",
         value_type: ValueType::Json,
@@ -158,7 +162,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // Task-token namespace mismatch validation is a frontend admission rule
-    // read after authorization, matching the v1.31.0 interceptor gate.
+    // read after authorization, matching the v1.32.0 interceptor gate.
     KeySpec {
         key: "frontend.enableTokenNamespaceEnforcement",
         value_type: ValueType::Bool,
@@ -180,16 +184,16 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // Workflow-task admission consults this namespace policy before invoking
-    // the pure notification transition. v1.31.0 defaults it true
-    // (`common/dynamicconfig/constants.go:931-935 @ v1.31.0`).
+    // the pure notification transition. v1.32.0 defaults it true
+    // (`common/dynamicconfig/constants.go:1020-1024 @ v1.32.0`).
     KeySpec {
         key: "system.enableSendTargetVersionChanged",
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
     // Workflow-rule CRUD and evaluation are namespace frontend policy. The
-    // v1.31.0 corpus enables the otherwise-false gate in suite setup
-    // (`service/frontend/workflow_handler.go:6985-7088 @ v1.31.0`).
+    // v1.32.0 corpus enables the otherwise-false gate in suite setup
+    // (`service/frontend/workflow_handler.go:7259-7362 @ v1.32.0`).
     KeySpec {
         key: "frontend.workflowRulesAPIsEnabled",
         value_type: ValueType::Bool,
@@ -197,10 +201,22 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     // Standalone-activity admission is a namespace-scoped frontend policy read
     // live on every activity RPC (`Config.Enabled(namespace)` in
-    // `chasm/lib/activity/frontend.go @ v1.31.0`). The conformance corpus turns
+    // `chasm/lib/activity/frontend.go @ v1.32.0`). The conformance corpus turns
     // it on in suite setup while the production default remains false.
     KeySpec {
         key: "activity.enableStandalone",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
+    // The fork supplies one constrained scalar per test. Keep these reads
+    // live so cleanup restores the production defaults for the next call.
+    KeySpec {
+        key: "chasm.maxLinksPerComponent",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "metrics.breakdownByTaskQueue",
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
@@ -217,7 +233,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // ListActivityExecutions caps each request at this namespace policy
-    // (`chasm/lib/activity/config.go @ v1.31.0`).
+    // (`chasm/lib/activity/config.go @ v1.32.0`).
     KeySpec {
         key: "frontend.visibilityMaxPageSize",
         value_type: ValueType::Int,
@@ -232,10 +248,10 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // WFT completion admission resolves these namespace-scoped policy values
-    // in the runtime immediately before invoking the pure kernel. v1.31.0
+    // in the runtime immediately before invoking the pure kernel. v1.32.0
     // defaults every limit to 2000; non-positive values disable that limit
     // (`common/dynamicconfig/constants.go` and
-    // `respondworkflowtaskcompleted/workflow_size_checker.go @ v1.31.0`).
+    // `respondworkflowtaskcompleted/workflow_size_checker.go @ v1.32.0`).
     KeySpec {
         key: "limit.numPendingChildExecutions.error",
         value_type: ValueType::Int,
@@ -257,24 +273,31 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // The pending Nexus operation limit, resolved with the limits above for a
-    // workflow task's commands (`workflow-task-command-limits`). v1.31.0
+    // workflow task's commands (`workflow-task-command-limits`). v1.32.0
     // defaults it to 30 and has no disabled value
-    // (`components/nexusoperations/config.go:36-43 @ v1.31.0`).
+    // (`components/nexusoperations/config.go:36-43 @ v1.32.0`).
     KeySpec {
         key: "component.nexusoperations.limit.operation.concurrency",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
-    // Schedule starts are paced at a live runtime consult site. v1.31.0 owns
+    // Schedule starts are paced at a live runtime consult site. v1.32.0 owns
     // this as a namespace-scoped scheduler-worker rate
-    // (`service/worker/scheduler/fx.go:116-133 @ v1.31.0`).
+    // (`service/worker/scheduler/fx.go:128-145 @ v1.32.0`).
     KeySpec {
         key: "worker.schedulerNamespaceStartWorkflowRPS",
         value_type: ValueType::Double,
         disposition: Disposition::Wired,
     },
+    // The scheduler reads this global integer before searching, including
+    // specs compiled before an override (service/worker/scheduler/spec.go:304-311 @ v1.32.0).
+    KeySpec {
+        key: "scheduler.specMaxIterations",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
     // Shutdown poll cancellation is a matching/runtime liveness policy. The
-    // v1.31.0 default is false; the task-queue corpus enables it per test.
+    // v1.32.0 default is false; the task-queue corpus enables it per test.
     KeySpec {
         key: "frontend.enableCancelWorkerPollsOnShutdown",
         value_type: ValueType::Bool,
@@ -286,7 +309,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // These three switches are read live by the runtime delivery-mode provider.
-    // Production remains pinned to v1.31.0's defaults; only conformance builds
+    // Production remains pinned to v1.32.0's defaults; only conformance builds
     // link this registry.
     KeySpec {
         key: "matching.useNewMatcher",
@@ -303,12 +326,29 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
-    // Worker Deployment admission and drainage are runtime-registry policy. The
-    // v1.31.0 corpus overrides these limits/intervals to exercise boundary and
-    // lifecycle behavior without changing the production defaults
-    // (`common/dynamicconfig/constants.go:492-503,1380-1396 @ v1.31.0`).
+    KeySpec {
+        key: "matching.longPollExpirationInterval",
+        value_type: ValueType::TaskQueueDuration,
+        disposition: Disposition::Wired,
+    },
+    // The versioning suite needs room for many deployments in one namespace.
+    // Deployment tests also vary version and task queue limits, shorten poller
+    // history and speed up drainage checks. These overrides let the registry
+    // exercise admission, eviction and drainage with production defaults intact.
+    // tests/versioning_3_test.go:75-77,4538-4542 and
+    // tests/worker_deployment_test.go:53-55,286-290,1785-1786 @ v1.32.0
+    KeySpec {
+        key: "matching.maxDeployments",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
     KeySpec {
         key: "matching.maxVersionsInDeployment",
+        value_type: ValueType::Int,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "matching.maxVersionsInTaskQueue",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
@@ -332,18 +372,10 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Duration,
         disposition: Disposition::Wired,
     },
-    // Pinned-override admission caches both membership outcomes, and successful
-    // pinned operations deduplicate version reactivation. These are runtime
-    // registry policies in Tokeira rather than Temporal history/matching service
-    // objects (`version_membership_cache.go` and
-    // `version_reactivation_signal_cache.go @ v1.31.0`).
+    // Both membership answers expire. The separate reactivation switch controls
+    // the post-commit move to draining (common/dynamicconfig/constants.go:3260-3266 @ v1.32.0).
     KeySpec {
         key: "history.versionMembershipCacheTTL",
-        value_type: ValueType::Duration,
-        disposition: Disposition::Wired,
-    },
-    KeySpec {
-        key: "history.versionReactivationSignalCacheTTL",
         value_type: ValueType::Duration,
         disposition: Disposition::Wired,
     },
@@ -352,9 +384,9 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
-    // Callback limits are frontend admission policy, read live before a start is
-    // translated into runtime state (`validateWorkflowCompletionCallbacks`,
-    // service/frontend/workflow_handler.go:6300-6350 @ v1.31.0).
+    // The frontend and history share the execution cap. The HSM workflow
+    // limit does not govern start admission (service/frontend/fx.go:906-912
+    // and service/history/configs/config.go:511-512 @ v1.32.0).
     KeySpec {
         key: "frontend.callbackURLMaxLength",
         value_type: ValueType::Int,
@@ -366,15 +398,30 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     KeySpec {
-        key: "system.maxCallbacksPerWorkflow",
+        key: "history.enableSignalWithStartFromWorkflow",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "component.nexusoperations.callback.endpoint.template",
+        value_type: ValueType::Text,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "nexusoperation.callback.endpoint.template",
+        value_type: ValueType::Text,
+        disposition: Disposition::Wired,
+    },
+    KeySpec {
+        key: "callback.maxPerExecution",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
     // Temporal models callback address policy as a namespace-scoped typed
-    // setting. The conformance bridge transports the Go rule slice as JSON;
+    // setting. The conformance bridge transports the ordered rules as JSON;
     // tokeira-edge owns its schema and wildcard semantics.
     KeySpec {
-        key: "component.callbacks.allowedAddresses",
+        key: "callback.allowedAddresses",
         value_type: ValueType::Json,
         disposition: Disposition::Wired,
     },
@@ -406,7 +453,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     // Payload limits checked when a request arrives (`payload-admission-limits`),
     // read through the edge's `grpc/payload_limits.rs` accessors, and on a
     // workflow task's commands (`workflow-task-command-limits`), resolved by the
-    // runtime for the kernel. Production builds compile v1.31.0's values; only
+    // runtime for the kernel. Production builds compile v1.32.0's values; only
     // this harness overrides them, so its tests that shrink a limit can run.
     KeySpec {
         key: "limit.blobSize.error",
@@ -445,7 +492,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     // A run's growth limits (`run-growth-limits`), resolved by the runtime for
     // each commit it makes, and the stored activity failure limit. Production
-    // builds compile v1.31.0's values; only this harness overrides them. The
+    // builds compile v1.32.0's values; only this harness overrides them. The
     // warn values are consulted too, for the logs above them.
     KeySpec {
         key: "limit.historySize.error",
@@ -487,7 +534,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
-    // Continue-as-new advice thresholds. Pinned v1.31.0 constants in the
+    // Continue-as-new advice thresholds. Pinned v1.32.0 constants in the
     // runtime, consulted once per workflow-task start through
     // `tokeira_runtime::continue_as_new_advice_policy` (continue-as-new-advice,
     // Requirement 3.3).
@@ -509,6 +556,21 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
+    // Recording is part of the signal's fenced runtime transition. The stock
+    // default remains false (common/dynamicconfig/constants.go:3224-3231 @ v1.32.0).
+    KeySpec {
+        key: "history.enableCHASMSignalBacklinks",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
+    // Pause admission reads this namespace gate on every pause call, before any
+    // request validation; the stock default is false and unpause is ungated
+    // (service/frontend/workflow_handler.go:7547-7603 @ v1.32.0).
+    KeySpec {
+        key: "frontend.WorkflowPauseEnabled",
+        value_type: ValueType::Bool,
+        disposition: Disposition::Wired,
+    },
     KeySpec {
         key: "history.maxTotalUpdates.suggestContinueAsNewThreshold",
         value_type: ValueType::Double,
@@ -525,7 +587,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
 ///
 /// Matching is ASCII-case-insensitive. Temporal dynamic-config keys are
 /// case-insensitive and the fork delivers `setting.Key()` lowercased
-/// (`common/dynamicconfig/key.go` `Key.String()` @ v1.31.0), while this table
+/// (`common/dynamicconfig/key.go` `Key.String()` @ v1.32.0), while this table
 /// spells the keys in the canonical mixed case of `constants.go`. Both spellings
 /// therefore resolve to the same [`KeySpec`], whose `key` is the canonical
 /// storage identity every consult site reads back under.
@@ -598,7 +660,11 @@ impl ConformanceOverrides {
             Disposition::Wired => {}
         }
         let got = value.value_type();
-        if got != spec.value_type {
+        let matches_type = match spec.value_type {
+            ValueType::TaskQueueDuration => matches!(got, ValueType::Duration | ValueType::Json),
+            expected => got == expected,
+        };
+        if !matches_type {
             return Err(OverrideError::TypeMismatch {
                 key: key.to_string(),
                 expected: spec.value_type,
@@ -724,7 +790,7 @@ mod tests {
 
     const REPORTED_PROBLEMS_KEY: &str =
         "system.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute";
-    const CALLBACK_ALLOWED_ADDRESSES_KEY: &str = "component.callbacks.allowedAddresses";
+    const CALLBACK_ALLOWED_ADDRESSES_KEY: &str = "callback.allowedAddresses";
     const STANDALONE_ACTIVITIES_KEY: &str = "activity.enableStandalone";
     const AUTH_BOOL_KEYS: &[&str] = &[
         "frontend.enablePrincipalPropagation",
@@ -733,7 +799,9 @@ mod tests {
         "system.enableCrossNamespaceCommands",
     ];
     const WORKER_DEPLOYMENT_KEYS: &[(&str, ValueType)] = &[
+        ("matching.maxDeployments", ValueType::Int),
         ("matching.maxVersionsInDeployment", ValueType::Int),
+        ("matching.maxVersionsInTaskQueue", ValueType::Int),
         ("matching.maxTaskQueuesInDeploymentVersion", ValueType::Int),
         ("matching.PollerHistoryTTL", ValueType::Duration),
         (
@@ -745,10 +813,6 @@ mod tests {
             ValueType::Duration,
         ),
         ("history.versionMembershipCacheTTL", ValueType::Duration),
-        (
-            "history.versionReactivationSignalCacheTTL",
-            ValueType::Duration,
-        ),
         ("history.enableVersionReactivationSignals", ValueType::Bool),
     ];
     const PENDING_COMMAND_LIMIT_KEYS: &[&str] = &[
@@ -771,6 +835,22 @@ mod tests {
                 spec.key
             );
         }
+        for (key, value_type) in [
+            ("callback.allowedAddresses", ValueType::Json),
+            ("history.enableSignalWithStartFromWorkflow", ValueType::Bool),
+            (
+                "component.nexusoperations.callback.endpoint.template",
+                ValueType::Text,
+            ),
+            ("nexusoperation.callback.endpoint.template", ValueType::Text),
+            ("callback.maxPerExecution", ValueType::Int),
+        ] {
+            let spec = classification(key).expect("callback override classified");
+            assert_eq!(spec.disposition, Disposition::Wired);
+            assert_eq!(spec.value_type, value_type);
+        }
+        assert!(classification("component.callbacks.allowedAddresses").is_none());
+        assert!(classification("system.maxCallbacksPerWorkflow").is_none());
         let reported = classification(REPORTED_PROBLEMS_KEY).expect("reported-problems classified");
         assert_eq!(reported.disposition, Disposition::Wired);
         assert_eq!(reported.value_type, ValueType::Int);
@@ -821,6 +901,25 @@ mod tests {
     }
 
     #[test]
+    fn standalone_limits_and_metrics_use_the_fork_scalar_types() {
+        let overrides = ConformanceOverrides::default();
+        overrides
+            .set("chasm.maxlinkspercomponent", OverrideValue::Int(2))
+            .unwrap();
+        overrides
+            .set("metrics.breakdownbytaskqueue", OverrideValue::Bool(false))
+            .unwrap();
+        assert_eq!(overrides.get_i64("chasm.maxLinksPerComponent"), Some(2));
+        assert_eq!(
+            overrides.get_bool("metrics.breakdownByTaskQueue"),
+            Some(false)
+        );
+        overrides.reset();
+        assert_eq!(overrides.get_i64("chasm.maxLinksPerComponent"), None);
+        assert_eq!(overrides.get_bool("metrics.breakdownByTaskQueue"), None);
+    }
+
+    #[test]
     fn authorization_bool_keys_follow_registry_lifecycle() {
         // Feature: authorization-foundation, Property 7: all four live auth
         // gates share the same typed set/clear/reset semantics (Requirement 9).
@@ -843,6 +942,33 @@ mod tests {
         for key in AUTH_BOOL_KEYS {
             assert_eq!(overrides.get_bool(key), None);
         }
+    }
+
+    #[test]
+    fn task_poll_duration_accepts_scalar_and_constrained_values() {
+        let registry = ConformanceOverrides::default();
+        let key = "matching.longPollExpirationInterval";
+        let timeout = Duration::from_secs(10);
+        registry
+            .set(
+                "matching.longpollexpirationinterval",
+                OverrideValue::Duration(timeout),
+            )
+            .unwrap();
+        assert_eq!(registry.get_duration(key), Some(timeout));
+        assert!(matches!(
+            registry.set(key, OverrideValue::Int(10)),
+            Err(OverrideError::TypeMismatch { .. })
+        ));
+        assert_eq!(registry.get_duration(key), Some(timeout));
+        let scoped = r#"[{"Constraints":{"Namespace":"ns"},"Value":10000000000}]"#;
+        registry
+            .set(key, OverrideValue::Json(scoped.into()))
+            .unwrap();
+        assert_eq!(registry.get_duration(key), None);
+        assert_eq!(registry.get_json(key).as_deref(), Some(scoped));
+        registry.clear(key);
+        assert_eq!(registry.get_json(key), None);
     }
 
     #[test]
@@ -984,6 +1110,9 @@ mod tests {
             ValueType::Bool => overrides.get_bool(spec.key).is_some(),
             ValueType::Text => overrides.get_str(spec.key).is_some(),
             ValueType::Duration => overrides.get_duration(spec.key).is_some(),
+            ValueType::TaskQueueDuration => {
+                overrides.get_duration(spec.key).is_some() || overrides.get_json(spec.key).is_some()
+            }
             ValueType::Json => overrides.get_json(spec.key).is_some(),
         })
     }
@@ -1099,7 +1228,13 @@ mod tests {
                         prop_assert!(matches!(result, Err(OverrideError::NotEnforced(_))));
                     }
                     Disposition::Wired => {
-                        if value.value_type() == spec.value_type {
+                        let accepted = match spec.value_type {
+                            ValueType::TaskQueueDuration => {
+                                matches!(value, OverrideValue::Duration(_) | OverrideValue::Json(_))
+                            }
+                            _ => value.value_type() == spec.value_type,
+                        };
+                        if accepted {
                             prop_assert!(result.is_ok());
                         } else {
                             prop_assert!(

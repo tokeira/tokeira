@@ -1,0 +1,5 @@
+kind: fixed
+body: Task queue describes report each selected version separately and split unversioned backlog by priority between current and ramping versions.
+time: 2026-12-13T14:25:19+00:00
+custom:
+    Slice: 00495df3-bbde-4086-a907-882b4d29e4f4

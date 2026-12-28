@@ -56,6 +56,8 @@ fn plan(
     now: OffsetDateTime,
 ) -> Option<SuccessorPlan> {
     let started = Box::new(SuccessorStartedEvent {
+        workflow_execution_timeout: state.workflow_execution_timeout,
+        workflow_run_timeout: state.workflow_run_timeout,
         input,
         versioning_info: version,
         cron_schedule: Some("* * * * *".into()),
@@ -72,7 +74,11 @@ fn plan(
         backoff: Duration::seconds(2),
     };
     Some(match kind {
-        0 => SuccessorPlan::ContinueAsNew { links: Vec::new() },
+        0 => SuccessorPlan::ContinueAsNew {
+            links: Vec::new(),
+            recorded_expiration: None,
+            zero_execution_timeout: false,
+        },
         1 | 3 => SuccessorPlan::Retry {
             started,
             timing,
@@ -98,6 +104,60 @@ fn policy() -> RetryPolicy {
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
+
+    // Feature: v132-worker-deployments, Property 17
+    // Successor selection depends on the close path and replay restores exactly that selection.
+    #[test]
+    fn legacy_build_selection_survives_rebuild(
+        kind in 0u8..5, requested in any::<bool>(), opted_in in any::<bool>(),
+        assigned in any::<bool>(), originally_inherited in any::<bool>(), modern in any::<bool>()
+    ) {
+        let now = OffsetDateTime::UNIX_EPOCH + Duration::seconds(20);
+        let mut state = sample_state(RunKey::new());
+        state.started_at = now;
+        state.retry_policy = Some(policy());
+        state.build_id = assigned.then(|| tokeira_types::BuildId("latest".into()));
+        let stamp = tokeira_kernel::WorkerVersionStamp { build_id: "source".into(), use_versioning: opted_in };
+        state.versioning_info = Some(WorkflowVersioningInfo {
+            behavior: if modern { VersioningBehavior::AutoUpgrade } else { VersioningBehavior::Unspecified },
+            most_recent_worker_version_stamp: Some(stamp.clone()),
+            ..Default::default()
+        });
+        let mut transition = closing(&state, kind);
+        if let HistoryEventKind::WorkflowExecutionContinuedAsNew { inherit_build_id, .. } = &mut transition.history_events[0].kind {
+            *inherit_build_id = requested;
+        }
+        let mut plan = plan(&state, kind, Payloads::default(), None, now).unwrap();
+        if let SuccessorPlan::Retry { started, .. } | SuccessorPlan::Cron { started, .. } = &mut plan {
+            started.inherited_build_id = originally_inherited.then(|| tokeira_types::BuildId("original".into()));
+        }
+        let start = build_successor_start(&transition, Some(&plan), now).unwrap().unwrap();
+        let context = tokeira_kernel::ReplayContext {
+            run_key: start.run_key, namespace_id: start.namespace_id, workflow_id: start.workflow_id.clone(),
+            run_id: start.run_id, deployment: None, build_id: Some(tokeira_types::BuildId("later".into())),
+            parent_run_key: None, parent_workflow_id: None, first_run_started_at: start.first_run_started_at,
+        };
+        let applied = tokeira_kernel::BasicKernel.apply(LoadedRun::Absent, Command::Start(start)).unwrap();
+        let event = &applied.history_events[0].kind;
+        let expected_id = if kind == 0 {
+            (requested && !modern && assigned).then_some("latest")
+        } else {
+            originally_inherited.then_some("original")
+        };
+        let expected_stamp = (opted_in && !modern && !assigned && (matches!(kind, 1 | 3) || (kind == 0 && requested))).then_some(&stamp);
+        prop_assert_eq!(event.inherited_build_id().map(|id| id.0.as_str()), expected_id);
+        prop_assert_eq!(event.source_version_stamp(), expected_stamp);
+        let read = crate::successor::started_event_inputs(&applied.history_events[0]).unwrap();
+        prop_assert_eq!(read.inherited_build_id.as_ref(), event.inherited_build_id());
+        let replayed = tokeira_kernel::BasicKernel.replay_history_prefix(context, &applied.history_events).unwrap();
+        for run in [&applied.next_state, &replayed] {
+            prop_assert_eq!(run.assigned_build_id(), event.inherited_build_id());
+            prop_assert_eq!(run.inherited_build_id.as_ref(), event.inherited_build_id());
+            prop_assert_eq!(run.versioning_info.as_ref().and_then(|info| info.most_recent_worker_version_stamp.as_ref()), expected_stamp);
+            let directive = crate::WorkflowOfferDirective::from_state(run);
+            prop_assert_eq!(directive.assigned_build_id.as_ref().map(|id| id.0.as_str()), expected_id.or(expected_stamp.map(|_| "source")));
+        }
+    }
 
     // Feature: outbound-dispatch-recovery, Property 17: Unaffected semantics and pure transitions are preserved.
     #[test]
@@ -147,6 +207,7 @@ proptest! {
         Runtime::new().unwrap().block_on(async {
             let mut state = sample_state(RunKey::new());
             state.started_at = OffsetDateTime::UNIX_EPOCH + Duration::seconds(20);
+            state.workflow_execution_timeout = Some(Duration::minutes(30));
             state.retry_policy = Some(policy());
             let transition = closing(&state, kind);
             let kernel = FrozenClose(transition.clone());
@@ -160,6 +221,7 @@ proptest! {
                     started.search_attributes = SearchAttributes([("key".into(), tokeira_types::SearchAttrValue::Int(7))].into());
                 }
                 SuccessorPlan::ContinueAsNew { links: original, .. } => *original = links.clone(),
+                SuccessorPlan::RefusedContinueAsNew(_) => unreachable!("fixture only builds accepted successors"),
             }
             let repo = MockRepo::new(LoadedRun::Existing(state.clone()), vec![CommitBehavior::Applied]);
             repo.state.lock().await.pair_behaviors = std::iter::repeat_n(PairBehavior::Conflict, conflicts).chain([match outcome { 0 => PairBehavior::Applied, 1 => PairBehavior::SizeRefused, 2 => PairBehavior::Duplicate, _ => PairBehavior::Error }]).collect();
@@ -257,6 +319,34 @@ proptest! {
     }
 }
 
+/// 0.9.1 stored no first run for a child, nor for a run that it reset from one. The next run
+/// is its own original run, so if it doesn't name the chain's first run, no row does.
+#[test]
+fn the_run_after_a_reset_child_names_the_first_run_of_its_chain() {
+    let mut state = sample_state(RunKey::new());
+    state.retry_policy = Some(policy());
+    let first = RunId::new();
+    for (stored, original, expected) in [
+        (Some(first), Some(state.run_id), first),
+        (Some(first), Some(RunId::new()), first),
+        (None, Some(first), first),
+        (None, Some(state.run_id), state.run_id),
+        (None, None, state.run_id),
+    ] {
+        state.first_execution_run_id = stored;
+        state.original_execution_run_id = original;
+        for kind in 0..5 {
+            let plan = plan(&state, kind, Payloads::default(), None, state.started_at);
+            let start =
+                build_successor_start(&closing(&state, kind), plan.as_ref(), state.started_at)
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(start.first_execution_run_id, Some(expected), "kind {kind}");
+            assert_eq!(start.original_execution_run_id, None, "kind {kind}");
+        }
+    }
+}
+
 struct FrozenClose(Transition);
 impl Kernel for FrozenClose {
     fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject> {
@@ -302,6 +392,7 @@ async fn rejected_replacement_leaves_incumbent_uncommitted() {
         &mut LaneCache::new(&LaneConfig::default()),
         &mut None,
         &SystemClock,
+        None,
     )
     .await;
     assert!(result.is_err());

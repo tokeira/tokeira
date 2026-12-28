@@ -1,6 +1,6 @@
 //! The `ActivityExecution` root component and the `activity` library.
 //!
-//! Ground truth: `chasm/lib/activity/{activity.go,library.go} @ v1.31.0`. The
+//! Ground truth: `chasm/lib/activity/{activity.go,library.go} @ v1.32.0`. The
 //! component registers under library `activity` with archetype FQN
 //! `"activity.activity"` (Requirement 11.1), maps its status to a lifecycle
 //! (Requirement 11.3), and contributes the `ActivityType` / `ExecutionStatus` /
@@ -20,7 +20,7 @@ use tokeira_chasm::{
 use tokeira_chasm_derive::Component;
 
 use crate::{
-    state::{ActivityState, ActivityStatus, lifecycle_of},
+    state::{ActivityState, ActivityStatus, lifecycle_for_start, lifecycle_of},
     statemachine::{self, ActivityEvent},
     tasks::{
         CALLBACK_RETRY_TASK_ID, CallbackRetryHandler, DELIVER_CALLBACK_TASK_ID, DISPATCH_TASK_ID,
@@ -67,6 +67,49 @@ impl ActivityExecution {
             .unwrap_or(ActivityStatus::Unspecified)
     }
 
+    /// Append a validated start's links at most once. A retry of a committed
+    /// attachment succeeds even after close or a reduction in the limit
+    /// (chasm/lib/activity/activity.go:498-522 @ v1.32.0).
+    /// Returns false when the caller can discard the transaction.
+    pub fn attach_links(
+        &mut self,
+        request_id: &str,
+        links: &[Vec<u8>],
+        limit: i64,
+    ) -> Result<bool, ChasmError> {
+        let state = self.state.value_mut().ok_or_else(|| {
+            ChasmError::Internal("activity state node not materialized".to_owned())
+        })?;
+        if links.is_empty()
+            || state
+                .request_links
+                .iter()
+                .any(|entry| entry.request_id == request_id)
+        {
+            return Ok(false);
+        }
+        if state.status().is_terminal() {
+            return Err(ChasmError::FailedPrecondition(
+                "cannot attach links to a closed activity".to_owned(),
+            ));
+        }
+        let existing: usize = state
+            .request_links
+            .iter()
+            .map(|entry| entry.links.len())
+            .sum();
+        if (existing + links.len()) as i64 > limit {
+            return Err(ChasmError::FailedPrecondition(format!(
+                "cannot attach more than {limit} links to an activity ({existing} links already attached)"
+            )));
+        }
+        state.request_links.push(crate::state::RequestLinks {
+            request_id: request_id.to_owned(),
+            links: links.to_vec(),
+        });
+        Ok(true)
+    }
+
     /// Apply an [`ActivityEvent`] to the activity, scheduling resulting tasks via
     /// `ctx`. Delegates to the stamp-fenced [`statemachine::apply`]
     /// (Requirement 11.4–11.7).
@@ -87,9 +130,16 @@ impl Lifecycle for ActivityExecution {
         // CHASM rebuild scans only Running roots, unlike upstream's persisted
         // callback queues. Keep terminal activities reachable until delivery
         // settles. An endpoint that never answers retains Running lifecycle under
-        // the executor's 1-hour backoff cap; public activity status remains terminal.
+        // the executor's 1-hour backoff cap; public activity status remains terminal,
+        // and so does the lifecycle that a start with the same id goes by.
         self.activity_state()
             .map(lifecycle_of)
+            .unwrap_or(LifecycleState::Running)
+    }
+
+    fn lifecycle_for_start(&self, _ctx: &dyn Context) -> LifecycleState {
+        self.activity_state()
+            .map(lifecycle_for_start)
             .unwrap_or(LifecycleState::Running)
     }
 }
@@ -155,13 +205,16 @@ impl VisibilityContributor for ActivityExecution {
             // generic `execution_type`/`task_queue` columns the edge exposes under
             // those SA names (design "Record shape"). Caller-supplied custom search
             // attributes remain EAV rows and must be decoded into the projection
-            // snapshot so List/Count can query them (`activity.go @ v1.31.0`).
+            // snapshot so List/Count can query them (`activity.go @ v1.32.0`).
             status_keyword: api_status_name(status).to_owned(),
             lifecycle_state: lifecycle_of(state),
             execution_type: (!state.activity_type.is_empty()).then(|| state.activity_type.clone()),
             task_queue: (!state.task_queue.is_empty()).then(|| state.task_queue.clone()),
             start_time_unix_nanos: (state.scheduled_time_nanos != 0)
                 .then_some(state.scheduled_time_nanos),
+            // List and repair must agree even after a retry moves the attempt time
+            // (chasm/lib/activity/activity.go:2249-2255 @ v1.32.0).
+            execution_time_unix_nanos: Some(state.first_dispatch_nanos()),
             // Sourced from persisted state (recorded on the terminal transition) so
             // the snapshot is fully recomputable from node state — the repair
             // scanner's precondition (Req 10.11).
@@ -213,9 +266,9 @@ fn execution_status_name(status: ActivityStatus) -> &'static str {
 /// so list/count filtering by `ExecutionStatus` matches Temporal's semantics
 /// (Requirement 10.5; `reference/DECISION-visibility-status-keyword.md`).
 ///
-/// Ground-truth: `chasm/lib/activity/activity.go:932 @ v1.31.0` stores
+/// Ground-truth: `chasm/lib/activity/activity.go:2252 @ v1.32.0` stores
 /// `InternalStatusToAPIStatus(status).String()`, where `InternalStatusToAPIStatus`
-/// (`activity.go:594 @ v1.31.0`) collapses `SCHEDULED`/`STARTED`/`CANCEL_REQUESTED`
+/// (`activity.go:1753 @ v1.32.0`) collapses `SCHEDULED`/`STARTED`/`CANCEL_REQUESTED`
 /// → `RUNNING` and passes the terminal statuses through. Querying `ExecutionStatus =
 /// Running` must therefore match a scheduled or started activity.
 fn api_status_name(status: ActivityStatus) -> &'static str {
@@ -274,6 +327,22 @@ impl Library for ActivityLibrary {
 mod tests {
     use super::*;
     use tokeira_chasm::{Component as _, Registry};
+
+    #[test]
+    fn closed_execution_accepts_only_prior_link_requests() {
+        let mut execution = ActivityExecution::new(ActivityState::default());
+        let links = [vec![1], vec![1]];
+        assert!(execution.attach_links("first", &links, 2).unwrap());
+        assert!(execution.attach_links("second", &links, 2).is_err());
+        let mut state = execution.activity_state().unwrap().clone();
+        state.set_status(ActivityStatus::Completed);
+        let mut closed = ActivityExecution::new(state.clone());
+        assert!(!closed.attach_links("first", &links, 1).unwrap());
+        assert!(
+            matches!(closed.attach_links("second",&links,4), Err(ChasmError::FailedPrecondition(reason)) if reason == "cannot attach links to a closed activity")
+        );
+        assert_eq!(closed.activity_state(), Some(&state));
+    }
 
     #[test]
     fn registers_under_activity_archetype() {
@@ -354,6 +423,7 @@ mod tests {
             activity_type: "PaymentActivity".to_owned(),
             task_queue: "payments".to_owned(),
             scheduled_time_nanos: 42,
+            start_delay_nanos: Some(8),
             ..ActivityState::default()
         };
         state.set_status(ActivityStatus::Completed);
@@ -366,6 +436,7 @@ mod tests {
         assert_eq!(snap.execution_type.as_deref(), Some("PaymentActivity"));
         assert_eq!(snap.task_queue.as_deref(), Some("payments"));
         assert_eq!(snap.start_time_unix_nanos, Some(42));
+        assert_eq!(snap.execution_time_unix_nanos, Some(50));
         assert_eq!(snap.close_time_unix_nanos, None);
         assert!(snap.search_attributes.0.is_empty());
     }
@@ -399,7 +470,7 @@ mod tests {
     #[test]
     fn visibility_status_keyword_collapses_to_api_status() {
         // The index stores the collapsed API status so `ExecutionStatus = Running`
-        // matches scheduled/started/cancel-requested activities (v1.31.0
+        // matches scheduled/started/cancel-requested activities (v1.32.0
         // InternalStatusToAPIStatus; reference/DECISION-visibility-status-keyword.md).
         for (internal, expected) in [
             (ActivityStatus::Scheduled, "Running"),

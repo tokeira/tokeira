@@ -239,7 +239,7 @@ proptest! {
     #[test]
     fn interrupted_activity_stage_never_publishes(count in 1001usize..1010, stop in 1usize..3) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
+        runtime.block_on(Box::pin(async {
             let store = InMemoryStore::default();
             let events = scheduled_activity_events(count);
             let chunks = events.chunks(400).map(<[_]>::to_vec).collect();
@@ -263,14 +263,14 @@ proptest! {
             store.purge_run(run).await.unwrap();
             prop_assert!(!store.inner.lock().await.activity_dispatch.keys().any(|(key, _)| *key == run));
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: activity-dispatch, Property 3: staged publication replaces orphan slots before visibility.
     #[test]
     fn staged_activity_publication_removes_orphan_prefix(orphan_count in 65usize..140, wanted_count in 1usize..8, collision in any::<bool>()) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        runtime.block_on(async {
+        runtime.block_on(Box::pin(async {
             let store = InMemoryStore::default();
             let (base, fork) = crate::bulk_write_tests::commit_base(&store, vec![scheduled_activity_events(wanted_count)]).await;
             let run_id = RunId::new();
@@ -311,7 +311,7 @@ proptest! {
                 for total in &inner.modeled_transactions { prop_assert!(total.rows <= crate::write_budget::MAX_ROWS_PER_TRANSACTION); }
             }
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: activity-dispatch, Property 2

@@ -1,0 +1,5 @@
+kind: fixed
+body: A schedule in a time zone that the server doesn't know takes no scheduled actions and says so on describe, as the default scheduler does. Before, it ran in UTC.
+time: 2026-12-24T12:05:25+00:00
+custom:
+    Slice: 2625a0cb-88a1-4b10-9edd-c438568942d1

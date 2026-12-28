@@ -1,0 +1,5 @@
+kind: fixed
+body: Repeated cancel and terminate calls on a standalone activity get Temporal 1.32's answers, and a cancel before pickup keeps its reason as details.
+time: 2026-12-25T22:26:00+00:00
+custom:
+    Slice: 0a119e21-0b87-49c2-86e2-2f063e71c4a2

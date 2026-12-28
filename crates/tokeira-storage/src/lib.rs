@@ -23,9 +23,11 @@
 pub mod activity_dispatch;
 #[cfg(test)]
 mod activity_dispatch_tests;
+pub mod answer;
 pub mod api;
 #[cfg(test)]
 mod atomic_successors_test_support;
+pub mod batch_operation;
 #[cfg(test)]
 mod bug_condition_exploration_tests;
 #[cfg(test)]
@@ -42,30 +44,42 @@ mod growth;
 mod history_event_tests;
 #[cfg(test)]
 mod large_value_tests;
+pub mod lease;
 #[cfg(test)]
 mod lease_fence_tests;
+#[cfg(test)]
+mod lease_model;
 pub mod memory;
 pub mod metrics;
 pub mod namespace;
+pub mod nexus_endpoint;
+mod outage;
 pub mod outbound;
 pub mod outbound_upgrade;
 pub mod placement_upgrade;
 #[cfg(test)]
-mod placement_upgrade_tests;
-#[cfg(test)]
 mod preservation_property_tests;
+#[cfg(any(test, feature = "test-support"))]
+pub mod previous_release;
 #[cfg(test)]
 mod projection_accumulator_oracle;
 pub mod read_probe;
 #[cfg(test)]
 mod read_work;
+pub mod record_lease;
 pub mod recovery_index;
+pub mod reported_problems;
+pub mod schedule;
 pub mod schema_contract;
+pub mod shared_forms;
 pub mod signals;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_hooks;
+pub mod upgrade_view;
 
 mod hint;
+#[cfg(test)]
+mod key_size_tests;
 #[cfg(test)]
 mod update_refusals_tests;
 pub mod value_parts;
@@ -77,14 +91,20 @@ pub mod write_budget;
 
 pub use activity_dispatch::*;
 pub use api::*;
+pub use batch_operation::*;
 pub use chasm::*;
 pub use memory::*;
 pub use metrics::*;
 pub use namespace::*;
+pub use nexus_endpoint::*;
+pub use outage::is_store_outage;
 pub use outbound::*;
 pub use placement_upgrade::*;
+pub use record_lease::*;
 pub use recovery_index::*;
+pub use shared_forms::*;
 pub use signals::StorageSignals;
+pub use upgrade_view::*;
 pub use worker_compute::*;
 pub use workflow_dispatch::*;
 
@@ -93,3 +113,11 @@ pub use legacy_workflow_backlog::{LEGACY_WORKFLOW_KEYS, WorkflowBacklogDisposal}
 
 #[cfg(test)]
 mod child_replacement_test_support;
+
+// Test scenarios retain entire transitions and run images across awaits.
+// Build the box in a separate frame so even debug builds release the
+// constructor's temporary storage before polling the scenario.
+#[cfg(test)]
+fn pin_case<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+    Box::pin(make())
+}

@@ -1,0 +1,5 @@
+kind: fixed
+body: A task poll that discards a stale task waits again for a fresh wait and jitter, bounded by the caller's deadline.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: 4085a1a3-1cc8-4319-a33e-5701a65d9f15

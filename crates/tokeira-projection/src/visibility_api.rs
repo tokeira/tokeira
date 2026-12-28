@@ -5,6 +5,8 @@
 //! these types). The trait and DTOs live here in `tokeira-projection` because
 //! projection is the authoritative owner of visibility state.
 
+use std::collections::HashMap;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use time::OffsetDateTime;
@@ -26,7 +28,7 @@ pub struct WorkflowExecutionSummary {
     pub status: ExecutionStatus,
     pub start_time: Option<OffsetDateTime>,
     /// Scheduled first-workflow-task time (`start_time + FirstWorkflowTaskBackoff`);
-    /// distinct from `start_time` for cron/delayed/retry starts (v1.31.0
+    /// distinct from `start_time` for cron/delayed/retry starts (v1.32.0
     /// `WorkflowExecutionInfo.execution_time`).
     pub execution_time: Option<OffsetDateTime>,
     pub close_time: Option<OffsetDateTime>,
@@ -60,11 +62,13 @@ pub struct GroupCount {
     pub count: i64,
 }
 
+/// The workflow query includes any grouping clause, just as on the wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CountWorkflowExecutionsRequest {
+    /// Namespace whose registry resolves the query.
     pub namespace: String,
+    /// An absent query still selects the default division.
     pub query: Option<String>,
-    pub group_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +94,8 @@ pub struct ActivityExecutionSummary {
     pub task_queue: String,
     pub status_keyword: String,
     pub schedule_time: Option<OffsetDateTime>,
+    /// First dispatch time from visibility, absent on rows written without it.
+    pub execution_time: Option<OffsetDateTime>,
     pub close_time: Option<OffsetDateTime>,
     pub state_transition_count: i64,
     pub state_size_bytes: i64,
@@ -111,11 +117,13 @@ pub struct ListActivityExecutionsResponse {
     pub next_page_token: Option<String>,
 }
 
+/// The activity query includes any grouping clause, just as on the wire.
 #[derive(Clone, Debug, PartialEq)]
 pub struct CountActivityExecutionsRequest {
+    /// Namespace whose registry resolves the query.
     pub namespace: String,
+    /// An absent query counts all activities in the forced archetype.
     pub query: Option<String>,
-    pub group_by: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -161,11 +169,22 @@ pub trait VisibilityApi: Send + Sync + 'static {
     /// Apply the durable deletion tombstone produced by authoritative storage.
     async fn apply_deletion(&self, tombstone: ProjectionRecord) -> Result<()>;
 
+    /// Active definitions in one namespace snapshot for Describe. A retired
+    /// key must leave the other keys visible, so admission's first missing
+    /// key response cannot serve this read. Only deployments without a
+    /// registry return `None`.
+    async fn registered_search_attributes(
+        &self,
+        _namespace_id: NamespaceId,
+    ) -> Result<Option<HashMap<String, SearchAttrType>>> {
+        Ok(None)
+    }
+
     /// Look up the type each of `keys` is registered with in the namespace, so
-    /// the edge can check the search attributes a request sets as v1.31.0 does:
+    /// the edge can check the search attributes a request sets as v1.32.0 does:
     /// an unregistered key is refused, and a value is decoded as its key's
-    /// registered type (`common/searchattribute/mapper.go:173-207`,
-    /// `common/searchattribute/validator.go:60-143 @ v1.31.0`).
+    /// registered type (`common/searchattribute/mapper.go:185-219`,
+    /// `common/searchattribute/validator.go:79-198 @ v1.32.0`).
     ///
     /// Only names the namespace registers belong in `keys`: predefined
     /// attributes seeded at registration and custom attributes. System

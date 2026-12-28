@@ -1,0 +1,5 @@
+kind: fixed
+body: An embedded engine that has ended, or whose start failed, no longer leaves idle tasks and its store in memory once the host has also dropped its endpoints.
+time: 2026-12-24T00:00:00+00:00
+custom:
+    Slice: 8eecedac-910c-4f12-a2aa-aa46b2ebe306

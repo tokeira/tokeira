@@ -15,20 +15,19 @@
 // The bootstrap facade wires many subsystems and accepts them as parameters.
 #![allow(clippy::too_many_arguments)]
 
-#[cfg(test)]
-use tokeira_edge::InMemoryNamespaceCache;
 use tokeira_storage::NamespaceRepository;
 
 use tokeira_kernel::deadline_after;
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet},
     convert::Infallible,
     future::Future,
+    io::Write as _,
     net::SocketAddr,
     num::NonZeroU32,
     path::{Path, PathBuf},
-    pin::Pin,
+    pin::{Pin, pin},
     sync::{
         Arc, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
@@ -36,7 +35,7 @@ use std::{
     time::{Duration as StdDuration, Instant, SystemTime},
 };
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, ensure};
 use async_trait::async_trait;
 use clap::Parser;
 use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
@@ -47,10 +46,9 @@ use hyper::{
 };
 use hyper_util::rt::TokioIo;
 use tokio::{
-    fs::{self, OpenOptions},
-    io::AsyncWriteExt as _,
-    net::TcpListener,
-    sync::{broadcast, mpsc, oneshot},
+    fs,
+    net::{TcpListener, TcpSocket},
+    sync::{Notify, Semaphore, broadcast, mpsc, oneshot},
     task::JoinHandle,
 };
 use tokio_stream::{StreamExt as _, wrappers::ReceiverStream};
@@ -60,6 +58,7 @@ use tonic_web::GrpcWebLayer;
 use tower_http::cors::CorsLayer;
 use tracing::{error, info};
 
+mod alone;
 #[cfg(feature = "chasm-extensions")]
 pub mod chasm;
 mod chasm_extensions;
@@ -71,6 +70,9 @@ use chasm_extensions::{
 #[cfg(feature = "chasm-extensions")]
 pub use chasm_extensions::{EngineBuilder, NodeBuilder};
 
+mod child_describe;
+#[cfg(test)]
+mod child_describe_tests;
 #[cfg(test)]
 mod client_class_tests;
 mod connection;
@@ -79,10 +81,15 @@ pub mod correlation_format;
 mod distributed_schema_live_tests;
 #[cfg(test)]
 mod embedded_dsql_tests;
+#[cfg(test)]
+mod engine_end_tests;
 #[doc(hidden)]
 pub mod harness;
 mod http_api_transport;
 mod listener;
+mod membership_stop;
+#[cfg(test)]
+mod membership_stop_tests;
 #[cfg(test)]
 mod namespace_tests;
 mod nexus_http_transport;
@@ -90,20 +97,49 @@ mod node_claim;
 mod node_stop;
 mod node_transport;
 pub mod observability;
+#[cfg(test)]
+mod one_way_move_tests;
 mod peer;
+#[cfg(any(test, feature = "previous-release-clients"))]
+#[doc(hidden)]
+pub mod previous_release;
+mod server_stop;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod single_node_claim_live_tests;
+mod stand_in;
 #[cfg(test)]
 mod start_admission_tests;
+#[cfg(test)]
+mod start_order_tests;
+mod start_stop;
+#[cfg(test)]
+mod start_stop_tests;
 mod storage_maintenance;
+mod successor;
+mod upgrade_readiness;
+#[doc(hidden)]
+pub use storage_maintenance::visibility_pass;
+pub use storage_maintenance::{
+    LiveWriterLeases, VisibilityCommand, embedded_maintenance_store, run_visibility_upgrade,
+    visibility_repair, visibility_status,
+};
 
 pub use listener::{EngineListenError, EngineListener, EngineListenerShutdownError};
 pub use node_transport::NodeTransport;
 
+use alone::{
+    AloneStart, OwnShards, OwnShardsStop, Part,
+    embedded::{LastSteps, release_shards},
+    error_text, tell_once,
+};
 use http_api_transport::HttpApiLayer;
+use membership_stop::{ForcedStop, MembershipStop};
 use nexus_http_transport::NexusHttpLayer;
 use node_stop::NodeStorage;
-use node_transport::ServedConnection;
+use node_transport::{AnswerDate, ServedConnection};
+use server_stop::{CallWaits, OpenCalls, REQUEST_DRAIN_TIMEOUT, ServerStop, Stopped};
+use stand_in::{ListenerRoutes, StandIn};
+use start_stop::{StoppedDuringStart, before_stop};
 use tokeira_auth::{
     Authorizer, ClaimMapper, DefaultAuthorizer, GrantRule, GrantRules, JwksKeyProvider,
     JwtAuthenticator, JwtIssuerProfile, MultiSourceClaimMapper, StsAuthenticator, WorkerScope,
@@ -116,24 +152,35 @@ pub use tokeira_config::{
     DsqlMigrationPolicy, EmbeddedEngineConfig, EmbeddedStorageConfig, SnapshotPolicyConfig,
     StartAdmission, TokeiraConfig,
 };
-pub use tokeira_storage::dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory};
+use upgrade_readiness::{NodeUpgrade, UpgradeParts, assume_no_shard_has_moved};
+// What `visibility_status` and `visibility_repair` give and take.
+pub use tokeira_projection::{
+    RepairedRun, UnresolvedRun, VisibilityRepair, VisibilityRepairAction, VisibilityStatus,
+};
+// Embedded hosts can match startup refusals without a storage dependency.
+pub use tokeira_storage::{
+    InMemoryStore, SnapshotError,
+    dsql::{SchemaIncompatibility, SchemaIncompatibilityCategory, StoreUpgradeRefusal},
+};
 
 use tokeira_edge::{
-    Authenticator, CacheBackedRouter, CallbackResponse, EdgeInterceptors, EdgeRoutingConfig,
-    HistoryNotifyingRepository, HistoryWaitRegistry, HttpApiCatalog, HttpApiPolicy,
-    InMemoryOperatorApi, InProcessGrpcService, LocalOnlyRouter, LongPollGate, NamespaceCache,
-    OperatorService, PendingQueryStore, PollerRegistry, RepositoryBackedNamespaceCache,
-    ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
-    WorkerComputeNamespaceCatalogAdapter, WorkflowExecutionDescription, WorkflowService,
+    Authenticator, CacheBackedRouter, CallbackResponse, CallbackStart, EdgeInterceptors,
+    EdgeRoutingConfig, HistoryNotifyingRepository, HistoryWaitRegistry, HttpApiCatalog,
+    HttpApiPolicy, InMemoryOperatorApi, InProcessDrainError, InProcessGrpcService, LocalOnlyRouter,
+    LongPollGate, NamespaceCache, OperatorService, PendingQueryStore, PollerRegistry,
+    RepositoryBackedNamespaceCache, ResolvedNamespace, RoutingCache, ScopedWorkerSessionRegistry,
+    WholeNamespace, WorkerComputeNamespaceCatalogAdapter, WorkflowExecutionDescription,
+    WorkflowService,
     conformance::{WireCoverageLayer, WireCoverageRecorder},
     grpc::{
-        admin_service::AdminServiceGrpc, operator_service::OperatorServiceGrpc,
+        admin_service::AdminServiceGrpc, deadline::CallDeadlineLayer,
+        operator_service::OperatorServiceGrpc, resource_exhausted::ResourceExhaustedHeadersLayer,
         runtime_adapter::RuntimeAdapter, workflow_service::WorkflowServiceGrpc,
     },
-    handle_nexus_callback,
+    handle_nexus_callback_with_start,
     nexus_http::MAX_NEXUS_PAYLOAD_BYTES,
     operator_service::{ClusterInfo, OperatorApi, SearchAttributeDefinition},
-    run_routing_subscription,
+    oversized_body, run_routing_subscription, unreadable_body,
     workflow_service::{ExecutionResolver, WorkflowRuntimeApi},
 };
 pub use tokeira_edge::{InProcessGrpcRequest, InProcessGrpcResponse};
@@ -273,7 +320,7 @@ async fn build_authorization_stack(
         principal_attribution: authorization.principal_attribution,
     })
 }
-use tokeira_kernel::{Link, LoadedRun};
+use tokeira_kernel::{HistoryEventKind, Link, LoadedRun, WorkflowState};
 use tokeira_managed_dsql::{
     AwsDsqlControlPlane, CanonicalClusterIdentity, ClusterAction, CreateOrRecoverRequest,
     DsqlControlPlane, LifecycleEnvironment, LocalClusterDescriptorStore, ManagedDsqlError,
@@ -287,58 +334,53 @@ use tokeira_observability::{
 use tokeira_projection::{
     DsqlVisibilityStore, InMemoryVisibilityStore, ProjectionSink, ProjectorHome,
     ProjectorSupervisor, SearchAttrType, VisibilityQueryService, VisibilitySink, VisibilityStore,
+    supervise_visibility_pass,
 };
 use tokeira_runtime::{
     ChannelDemandObservationSink, ChannelWorkerComputeReconcileSink,
-    CompletionCallbackScannerConfig, CompletionDeliveryOutcome, ConnectionHeadroom,
-    HttpNexusClient, HttpNexusCompletionClient, InMemoryNexusEndpointStore, MembershipConfig,
+    CompletionCallbackScannerConfig, CompletionContext, CompletionDeliveryOutcome,
+    ConnectionHeadroom, HttpNexusClient, HttpNexusCompletionClient, MembershipConfig,
     NEXUS_CALLBACK_PATH, NEXUS_OPERATION_STATE_HEADER, NEXUS_OPERATION_TOKEN_HEADER,
     NexusCompletion, NexusCompletionClient, NexusCompletionDeps, NexusCompletionRuntimeConfig,
-    NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore,
-    NexusNamespaceResolver, NexusWorkerComputeProvider, OBSERVATION_CHANNEL_CAPACITY,
-    RECONCILE_CHANNEL_CAPACITY, RepositoryBackedTaskQueueConfigStore, RuntimeConfig,
-    RuntimeShutdownHandle, ScheduleEngineConfig, ScheduleStore, SweepResult,
-    TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime, WorkerComputeControllerService,
-    WorkerComputeOutbox, WorkerComputeReconciler, WorkflowTaskReportedProblem,
-    nexus_payload_to_body, reported_problem_from_state, run_schedule_engine,
-    system_callback_post_url,
+    NexusContentHeaders, NexusEndpointRegistry, NexusEndpointStore, NexusNamespaceResolver,
+    NexusWorkerComputeProvider, OBSERVATION_CHANNEL_CAPACITY, RECONCILE_CHANNEL_CAPACITY,
+    RepositoryBackedTaskQueueConfigStore, RuntimeConfig, RuntimeShutdownHandle,
+    ScheduleEngineConfig, ScheduleStore, TEMPORAL_CALLBACK_TOKEN_HEADER, TokeiraRuntime,
+    WorkerComputeControllerService, WorkerComputeOutbox, WorkerComputeReconciler,
+    construction::RuntimeConstruction, nexus_completion_headers, nexus_content_headers,
+    nexus_content_type_header, nexus_payload_to_body, reported_problem_from_state,
+    run_schedule_engine, system_callback_post_url,
 };
 use tokeira_storage::{
-    ConnectionDirector, DbClass, InMemoryStore, InMemoryWorkerComputeRepository, LeaseOutcome,
-    LeaseRepository, PersistenceCapacityExhausted, ProjectionLog, RunRepository,
-    TaskQueueConfigRepository, WorkerComputeRepository, WorkerDeploymentRepository,
-    WorkerTaskProvenanceStore,
+    BatchOperationRepository, ConnectionDirector, ControlRepository, DbClass,
+    InMemoryWorkerComputeRepository, LeaseOutcome, LeaseRepository, PersistenceCapacityExhausted,
+    ProjectionLog, RunRepository, TaskQueueConfigRepository, WorkerComputeRepository,
+    WorkerDeploymentRepository, WorkerTaskProvenanceStore,
     dsql::{
         ConnectionControlLeaseRepository, ControlLeaseAcquireOutcome, ControlLeaseAcquireRequest,
-        ControlLeaseClusterIdentity, ControlLeaseError, DsqlAuthConfig, DsqlConnectionDirector,
-        DsqlCoordinationConfig, DsqlPermit, DsqlPoolConfig, DsqlStore, EXPIRED_TAKEOVER_QUIESCENCE,
-        EmbeddedDsqlPoolConfig, MigrationRunner, OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION,
-        OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
-        SchemaCompatibilityError, SchemaDecision, SchemaMigrationPolicy, WarmupDeadline,
+        ControlLeaseClusterIdentity, ControlLeaseError, ControlLeaseGuard, DsqlAuthConfig,
+        DsqlConnectionDirector, DsqlCoordinationConfig, DsqlPermit, DsqlPoolConfig, DsqlStore,
+        EMBEDDED_OWNER, EXPIRED_TAKEOVER_QUIESCENCE, EmbeddedDsqlPoolConfig, MigrationRunner,
+        OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION, OwnershipAdmissionGate, OwnershipClaim,
+        SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
+        SchemaCompatibilityContract, SchemaCompatibilityError, SchemaDecision,
+        SchemaMigrationPolicy, WarmupDeadline, check_store_upgrade,
     },
+    reported_problems::apply_reported_problem_search_attribute,
+    schedule::ScheduleRepository,
 };
 use tokeira_types::{
-    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, SearchAttrValue,
-    ShardEpoch, ShardId, WorkflowId,
+    ExecutionRef, IncarnationId, NamespaceId, NodeEndpoint, PlacementConfig, ShardId, WorkflowId,
 };
-
-/// Nexus-endpoint bootstrap target used by the dev startup path. Kept in the
-/// library so both the CLI wrapper and the `start_in_memory` facade build the
-/// same initial registry shape.
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub enum BootstrapNexusEndpointTarget {
-    External {
-        address: String,
-    },
-    Worker {
-        namespace_name: String,
-        task_queue: String,
-    },
-}
 
 struct VisibilityRegistryOperatorApi<V> {
     inner: InMemoryOperatorApi,
+    // Keep concurrent local adds and removals in the same order in the
+    // projection registry and the user catalog. A caller's gRPC deadline
+    // drops the handler future, releasing the guard or cancelling its wait
+    // because Tokio's Mutex::lock removes a cancelled waiter. Without a
+    // deadline this can wait indefinitely like any other DSQL call.
+    catalog_write: tokio::sync::Mutex<()>,
     visibility_store: V,
     declared_search_attributes: Vec<(String, SearchAttrType)>,
     namespaces: Arc<dyn NamespaceCache>,
@@ -352,6 +394,7 @@ impl<V> VisibilityRegistryOperatorApi<V> {
     ) -> Self {
         Self {
             inner,
+            catalog_write: tokio::sync::Mutex::new(()),
             visibility_store,
             declared_search_attributes: Vec::new(),
             namespaces,
@@ -377,7 +420,45 @@ where
         &self,
         namespace: Option<&str>,
     ) -> Result<Vec<SearchAttributeDefinition>> {
-        self.inner.list_search_attributes(namespace).await
+        let Some(namespace) = namespace else {
+            return self.inner.list_search_attributes(None).await;
+        };
+        // A different frontend can commit a removal. Use the same namespace
+        // index as query admission so a local cache cannot expose a retired name.
+        let ns = self
+            .namespaces
+            .get(namespace)
+            .await?
+            .with_context(|| format!("namespace {namespace} not found"))?;
+        let definitions = self
+            .visibility_store
+            .registered_attrs(ns.namespace_id)
+            .await?;
+        Ok(definitions
+            .into_iter()
+            .filter(|(name, _)| {
+                !tokeira_projection::STANDARD_SEARCH_ATTRIBUTES
+                    .iter()
+                    .any(|attr| attr.name == name)
+                    && !self
+                        .declared_search_attributes
+                        .iter()
+                        .any(|(declared, _)| declared == name)
+            })
+            .map(|(name, kind)| SearchAttributeDefinition {
+                name,
+                attr_type: match kind {
+                    SearchAttrType::Keyword => "keyword",
+                    SearchAttrType::KeywordList => "keyword_list",
+                    SearchAttrType::Int => "int",
+                    SearchAttrType::Bool => "bool",
+                    SearchAttrType::Double => "double",
+                    SearchAttrType::Datetime => "datetime",
+                    SearchAttrType::Text => "text",
+                }
+                .to_owned(),
+            })
+            .collect())
     }
 
     async fn upsert_search_attribute(
@@ -386,6 +467,7 @@ where
         attr: SearchAttributeDefinition,
     ) -> Result<()> {
         let attr_type = visibility_search_attr_type(&attr.attr_type)?;
+        let _write = self.catalog_write.lock().await;
         // OperatorService mutates the user-visible catalog, but projection is
         // the authority that makes a field queryable. Register first so a
         // successful AddSearchAttributes response cannot expose an attribute
@@ -404,9 +486,43 @@ where
         self.inner.upsert_search_attribute(namespace, attr).await
     }
 
-    async fn remove_search_attribute(&self, namespace: &str, attr_name: &str) -> Result<()> {
+    async fn has_custom_attribute(
+        &self,
+        _namespace: &str,
+        namespace_id: NamespaceId,
+        name: &str,
+    ) -> Result<bool> {
+        Ok(self
+            .visibility_store
+            .resolve_attr(namespace_id, name)
+            .await?
+            .is_some())
+    }
+
+    async fn remove_search_attributes(
+        &self,
+        namespace: &str,
+        namespace_id: NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        // CHASM declarations also occupy registry rows, but are owned by
+        // component libraries and never installed by an operator.
+        let custom = names
+            .iter()
+            .filter(|name| {
+                !self
+                    .declared_search_attributes
+                    .iter()
+                    .any(|(declared, _)| declared == *name)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let _write = self.catalog_write.lock().await;
+        self.visibility_store
+            .unregister_attrs(namespace_id, &custom)
+            .await?;
         self.inner
-            .remove_search_attribute(namespace, attr_name)
+            .remove_search_attributes(namespace, namespace_id, names)
             .await
     }
 
@@ -432,7 +548,7 @@ where
 }
 
 /// Resolves names through the namespace registry's immutable-ID index, including
-/// renamed deletion records (`service/frontend/workflow_handler.go:1222 @ v1.31.0`).
+/// renamed deletion records (`service/frontend/workflow_handler.go:1276 @ v1.32.0`).
 struct CacheNexusNamespaceResolver {
     namespaces: Arc<dyn NamespaceCache>,
 }
@@ -459,14 +575,6 @@ fn visibility_search_attr_type(value: &str) -> Result<SearchAttrType> {
         "text" => Ok(SearchAttrType::Text),
         other => Err(anyhow!("unsupported search attribute type `{other}`")),
     }
-}
-
-/// Companion to [`BootstrapNexusEndpointTarget`] carrying per-endpoint config
-/// during bootstrap.
-#[allow(dead_code)]
-#[derive(Clone, Debug)]
-pub struct BootstrapNexusEndpointConfig {
-    pub target: BootstrapNexusEndpointTarget,
 }
 
 /// A running Tokeira engine that binds no listener at startup.
@@ -564,6 +672,8 @@ pub enum SchemaStartupOutcome {
     Initialized,
     /// A verified older schema advanced to the target version.
     Migrated,
+    /// All required objects exist while the ledger remains at the previous version.
+    Prepared,
     /// Legacy compatibility metadata was backfilled without schema DDL.
     MetadataBackfilled,
 }
@@ -571,7 +681,8 @@ pub enum SchemaStartupOutcome {
 /// Redacted release/schema compatibility evidence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SchemaStartupReport {
-    /// Highest observed migration version after policy application.
+    /// Highest version in the ledger after policy application. For
+    /// [`SchemaStartupOutcome::Prepared`] this is below the target.
     pub observed_version: u32,
     /// Oldest schema version this release may read.
     pub minimum_supported_version: u32,
@@ -605,7 +716,8 @@ pub enum EmbeddedStartupPhase {
     ConnectionWarmup,
     /// Assess and apply the release-pinned schema policy.
     Schema,
-    /// Acquire the exclusive embedded owner claim.
+    /// Acquire the exclusive embedded owner claim or check for live writers
+    /// during maintenance without taking a claim.
     Ownership,
     /// Reconstruct runtime state and acquire self-assigned shard leases.
     RuntimeRestore,
@@ -624,11 +736,13 @@ impl std::fmt::Display for EmbeddedStartupPhase {
     }
 }
 
-/// Redacted failure from explicit embedded startup.
+/// Redacted failure from explicit embedded startup or DSQL maintenance admission.
 ///
-/// Lease contention, schema policy, and quiescence failures carry actionable
-/// diagnostics without a source chain. Other phase failures log their outermost
-/// cause once at error level after redaction. Hosts must allow for future variants.
+/// Lease contention, schema policy, a store of a later release or another cluster,
+/// maintenance and quiescence failures carry actionable diagnostics without a
+/// source chain. Other phase failures log their outermost cause once at error
+/// level after redaction, and why a claim couldn't be read or taken. Hosts must
+/// allow for future variants.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum EmbeddedEngineStartError {
@@ -677,7 +791,7 @@ pub enum EmbeddedEngineStartError {
         /// Database-time expiry; retry after release or expiry.
         expires_at: SystemTime,
     },
-    /// Validate-only policy found a schema behind this release's target and left it unchanged.
+    /// A read-only check found a schema behind this release's target.
     SchemaMigrationRequired {
         /// Observed version; zero means uninitialized.
         current_version: u32,
@@ -686,6 +800,30 @@ pub enum EmbeddedEngineStartError {
     },
     /// The stored schema is unsafe for this release; inspect the compatibility evidence.
     SchemaIncompatible(SchemaIncompatibility),
+    /// The schema is valid but the store cannot yet serve this release.
+    StoreUpgrade(StoreUpgradeRefusal),
+    /// A later release has written to the store, so only that one or a newer
+    /// one can serve it. Neither waiting nor another try changes that.
+    ///
+    /// A start or a preparation first finds the later release's migrations and
+    /// returns [`Self::SchemaIncompatible`]. This one is for a store that was
+    /// written to after that check, such as while
+    /// [`PreparedEngine::take_over`] waits.
+    NewerDataVersion {
+        /// The data version that the store's owner claim requires.
+        version: i32,
+    },
+    /// The store's claims name another cluster than the configured one, as in a
+    /// backup restored into a new cluster. Neither waiting nor another try
+    /// changes that.
+    ClusterIdentityMismatch,
+    /// [`Engine::prepare_successor`] found no cluster at the configured
+    /// descriptor path. It never creates one, because the engine to replace has one.
+    ManagedClusterMissing {
+        /// The configured path, where a descriptor is missing or names no
+        /// cluster yet.
+        descriptor_path: PathBuf,
+    },
     /// An expired owner was taken over, but the quiescence that follows would
     /// end after the startup deadline. The claim is left to expire rather than
     /// released, so a retry takes it over again and waits a full quiescence.
@@ -762,7 +900,24 @@ impl std::fmt::Display for EmbeddedEngineStartError {
                 target_version,
             } => write!(
                 formatter,
-                "schema migration required from V{current_version} to V{target_version}; validate-only policy left the schema unchanged; migrate with automatic policy before retrying"
+                "schema migration required from V{current_version} to V{target_version}. \
+                 The check left the schema unchanged. Start the engine once with automatic migration \
+                 (the default for managed DSQL, migration_policy = \"automatic\" for existing DSQL), \
+                 or run `tkr schema setup` with this release."
+            ),
+            Self::StoreUpgrade(reason) => reason.fmt(formatter),
+            Self::NewerDataVersion { version } => write!(
+                formatter,
+                "a later release has written to the store and requires data version {version}; start that release or a newer one"
+            ),
+            // The upgrade guide quotes the first part, which 0.9.1 logs too.
+            Self::ClusterIdentityMismatch => formatter.write_str(
+                "control lease cluster identity does not match the target cluster; correct the configured cluster, or follow the upgrade guide if this store was restored from another cluster's backup",
+            ),
+            Self::ManagedClusterMissing { descriptor_path } => write!(
+                formatter,
+                "the descriptor file {} is missing or names no cluster yet, so there is no engine to replace; correct storage.descriptor_path, or use Engine::start_with_embedded_config to create a cluster for a new store",
+                descriptor_path.display()
             ),
             Self::SchemaIncompatible(incompatibility) => {
                 // Ledger strings can contain arbitrary stored data. Name the
@@ -785,6 +940,13 @@ impl std::fmt::Display for EmbeddedEngineStartError {
                     || "uninitialized".to_owned(),
                     |version| format!("V{version}"),
                 );
+                if incompatibility.category == SchemaIncompatibilityCategory::BelowMinimum {
+                    return write!(
+                        formatter,
+                        "schema incompatible: observed {observed}, minimum V{}, category {category}. Serve the store once with Tokeira 0.9.1 first",
+                        incompatibility.minimum_supported_version
+                    );
+                }
                 write!(
                     formatter,
                     "schema incompatible: observed {observed}, allowed V{}..=V{}, target V{}, category {category}; use a compatible release or repair the schema before retrying",
@@ -829,7 +991,8 @@ impl From<tokeira_config::EmbeddedConfigError> for EmbeddedEngineStartError {
 /// Independent cleanup stage that failed during explicit shutdown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EmbeddedShutdownFailure {
-    /// In-process handlers did not drain by the deadline.
+    /// Calls were still open when their 5 seconds were over, in process or on a
+    /// listener. They were dropped, and their callers got `UNAVAILABLE`.
     RpcDrain,
     /// Runtime or engine-owned tasks did not join by the deadline.
     RuntimeTasks,
@@ -849,7 +1012,7 @@ impl EmbeddedShutdownFailure {
     /// How [`EmbeddedEngineShutdownError`]'s message names this stage.
     fn stage(self) -> &'static str {
         match self {
-            Self::RpcDrain => "in-process RPC drain",
+            Self::RpcDrain => "RPC drain",
             Self::RuntimeTasks => "background task join",
             Self::ShardRelease => "shard lease release",
             Self::OwnershipRelease => "embedded-owner claim release",
@@ -892,7 +1055,9 @@ impl EmbeddedEngineShutdownError {
 }
 
 type CleanupFuture = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
-type CleanupAction = Box<dyn FnOnce(Instant) -> CleanupFuture + Send>;
+// The host can listen for a handover through a shared engine reference,
+// and the takeover worker may have to run shutdown on another thread.
+type CleanupAction = Box<dyn FnOnce(Instant) -> CleanupFuture + Send + Sync>;
 
 #[derive(Debug)]
 struct EmbeddedOwnership {
@@ -910,6 +1075,7 @@ impl Drop for EmbeddedOwnership {
 
 struct EmbeddedShutdownCoordinator {
     service: InProcessGrpcService,
+    call_waits: CallWaits,
     runtime_tasks: RuntimeShutdownHandle,
     engine_tasks: RuntimeShutdownHandle,
     shard_cleanup: Option<CleanupAction>,
@@ -936,6 +1102,23 @@ struct EngineSnapshotPolicy {
     store: InMemoryStore,
     location: PathBuf,
     periodic_task: Option<JoinHandle<()>>,
+    /// Ends the writes of this policy, the periodic ones and the final one.
+    called_off: CancellationToken,
+}
+
+impl Drop for EngineSnapshotPolicy {
+    /// End the periodic task, and call off a write that is under way.
+    ///
+    /// A host can drop its engine or stop waiting for the shutdown, and open the
+    /// file with another engine right after. The end of the task alone would come
+    /// too late for that, because it waits until the runtime runs again.
+    fn drop(&mut self) {
+        // The task first, or it would report the write as failed.
+        if let Some(periodic) = &self.periodic_task {
+            periodic.abort();
+        }
+        self.called_off.cancel();
+    }
 }
 
 static SNAPSHOT_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -950,6 +1133,8 @@ impl EngineSnapshotPolicy {
         let location = config.location;
         let periodic_store = store.clone();
         let periodic_location = location.clone();
+        let called_off = CancellationToken::new();
+        let periodic_called_off = called_off.clone();
         // Anchor the cadence before spawning. A busy executor may not poll the
         // task immediately, but elapsed startup time still counts toward the
         // operator-configured interval.
@@ -966,7 +1151,13 @@ impl EngineSnapshotPolicy {
                     biased;
                     _ = cancel.cancelled() => break,
                     _ = interval.tick() => {
-                        if let Err(error) = persist_snapshot(&periodic_store, &periodic_location).await {
+                        if let Err(error) = persist_snapshot(
+                            &periodic_store,
+                            &periodic_location,
+                            &periodic_called_off,
+                        )
+                        .await
+                        {
                             error!(
                                 snapshot_path = %periodic_location.display(),
                                 error = %error,
@@ -981,6 +1172,7 @@ impl EngineSnapshotPolicy {
             store,
             location,
             periodic_task: Some(periodic_task),
+            called_off,
         }
     }
 }
@@ -991,6 +1183,9 @@ impl EngineSnapshotPolicy {
 /// fields carried by `temporalio-client::callback_based::GrpcRequest` and
 /// `GrpcSuccessResponse`, but the core endpoint does not expose the SDK's tonic
 /// generation in its public types.
+///
+/// A clone that the host keeps, also one inside an SDK client, keeps the memory
+/// of the engine after [`Engine::shutdown`], until it is dropped.
 #[derive(Clone, Debug)]
 pub struct TemporalEndpoint {
     service: InProcessGrpcService,
@@ -1071,7 +1266,8 @@ impl Engine {
     /// placement are daemon concerns, while this facade guarantees process-local
     /// ownership and no bound sockets.
     pub async fn start_with_config(config: TokeiraConfig) -> Result<Self> {
-        Self::start_in_memory_with_extensions(config, ChasmExtensions::default()).await
+        let extensions = ChasmExtensions::default();
+        on_heap(|| Self::start_in_memory_with_extensions(config, extensions)).await
     }
 
     async fn start_in_memory_with_extensions(
@@ -1088,6 +1284,7 @@ impl Engine {
         stack.engine_tasks.close_registration();
         let shutdown_coordinator = EmbeddedShutdownCoordinator {
             service: stack.service.clone(),
+            call_waits: stack.call_waits,
             runtime_tasks: stack.runtime_tasks,
             engine_tasks: stack.engine_tasks,
             shard_cleanup: stack.shard_cleanup,
@@ -1119,40 +1316,128 @@ impl Engine {
     /// Start a zero-listener engine from an explicit embedded storage decision.
     ///
     /// The legacy [`Self::start`] and [`Self::start_with_config`] methods remain
-    /// in-memory only. This is the sole engine boundary that may create or
-    /// recover managed Aurora DSQL infrastructure.
+    /// in-memory only. On DSQL this tries the owner claim once, returning
+    /// [`EmbeddedEngineStartError::OwnerLeaseHeld`] if it is busy. Use
+    /// [`Self::prepare_successor`] to wait and return before shard recovery.
+    ///
+    /// With managed DSQL and no descriptor at `descriptor_path`, this creates a
+    /// new cluster and serves its empty store. A mistyped path does so too.
+    ///
+    /// `startup_timeout_ms` limits everything that can fail. A start on DSQL that
+    /// fails, or whose time is over, before it records this release's migrations
+    /// leaves the store open to the release before. Recording them is its last
+    /// step that can fail, and may go on for 30 seconds longer than the limit.
+    /// If the store doesn't say by then whether they are recorded, the start
+    /// fails, and the log says that this isn't known.
+    ///
+    /// A start whose time is over leaves its claim on the cluster to expire,
+    /// because one of its statements may still commit. The next start, also one
+    /// of the release before, is refused for up to 60 seconds and then has to
+    /// wait for five minutes. The limit should therefore be well above that, or
+    /// each new try fails as well and leaves another claim.
+    ///
+    /// After the recording the host gets its engine as soon as each shard has
+    /// been tried once, or when the time is over. A shard that couldn't be
+    /// recovered is tried again every 5 seconds. Until it is, a call for it gets
+    /// `UNAVAILABLE`, which SDK clients try again. Only an engine that has lost
+    /// its claim on the cluster still fails to start.
     ///
     /// Failures distinguish held owner/migration leases, required migrations,
-    /// incompatible schemas, quiescence beyond the budget, and exhausted startup
-    /// deadlines. Other failures return [`EmbeddedEngineStartError::Phase`] and
-    /// log the outermost cause once at error level after redaction. No failed
-    /// start returns a service handle; hosts must handle future error variants.
+    /// incompatible schemas, such as that of a later release, required
+    /// maintenance, a store that a later release writes to during the start or
+    /// that belongs to another cluster, quiescence beyond the budget, and
+    /// exhausted startup deadlines. Other failures return
+    /// [`EmbeddedEngineStartError::Phase`] and log the outermost cause once at
+    /// error level after redaction. No failed start returns a service handle;
+    /// hosts must handle future error variants.
     pub async fn start_with_embedded_config(
         config: EmbeddedEngineConfig,
     ) -> Result<Self, EmbeddedEngineStartError> {
-        Self::start_with_extensions(config, ChasmExtensions::default()).await
+        on_heap(|| Self::start_with_extensions(config, ChasmExtensions::default())).await
     }
 
     async fn start_with_extensions(
         config: EmbeddedEngineConfig,
         extensions: ChasmExtensions,
     ) -> Result<Self, EmbeddedEngineStartError> {
-        if !matches!(config.storage, EmbeddedStorageConfig::InMemory)
-            && config.server.policy.snapshot.is_some()
-        {
-            return Err(startup_phase_failure(
-                EmbeddedStartupPhase::Configuration,
-                "snapshot policy cannot be combined with durable embedded storage",
-            ));
-        }
-        config.validate()?;
-        config.warn_retired_settings();
+        validate_embedded_start(&config)?;
         if matches!(config.storage, EmbeddedStorageConfig::InMemory) {
-            return Self::start_in_memory_with_extensions(config.server, extensions)
+            return on_heap(|| Self::start_in_memory_with_extensions(config.server, extensions))
                 .await
                 .map_err(embedded_stack_error);
         }
         start_embedded_dsql(config, extensions).await
+    }
+
+    /// Connect, warm the pool and prepare the schema while the current
+    /// engine serves. On a served store this takes no owner claim or shard
+    /// lease and records no migration. An empty store is initialized as at
+    /// ordinary startup. `startup_timeout_ms` bounds this call.
+    ///
+    /// Requires an existing DSQL cluster, and never creates one. With managed
+    /// DSQL, a missing or unfinished descriptor returns
+    /// [`EmbeddedEngineStartError::ManagedClusterMissing`] and stays as it is.
+    /// The server's `runtime.successor` setting is invalid here too. With
+    /// validate-only policy, missing migrations return
+    /// [`EmbeddedEngineStartError::SchemaMigrationRequired`].
+    ///
+    /// Shut the old engine down, log its error if there is one, and call
+    /// [`PreparedEngine::take_over`] in either case. Awaiting takeover
+    /// first can wait forever, as described there.
+    pub async fn prepare_successor(
+        config: EmbeddedEngineConfig,
+    ) -> Result<PreparedEngine, EmbeddedEngineStartError> {
+        on_heap(|| Self::prepare_with_extensions(config, ChasmExtensions::default())).await
+    }
+
+    async fn prepare_with_extensions(
+        config: EmbeddedEngineConfig,
+        extensions: ChasmExtensions,
+    ) -> Result<PreparedEngine, EmbeddedEngineStartError> {
+        validate_embedded_start(&config)?;
+        if matches!(config.storage, EmbeddedStorageConfig::InMemory) {
+            return Err(tokeira_config::EmbeddedConfigError::Validation(vec![
+                tokeira_config::EmbeddedValidationError {
+                    field: "storage".to_owned(),
+                    message:
+                        "Engine::prepare_successor requires a managed or existing DSQL cluster"
+                            .to_owned(),
+                },
+            ])
+            .into());
+        }
+        let deadline = Instant::now() + StdDuration::from_millis(config.startup_timeout_ms);
+        // The engine to replace has a cluster. A mistyped path must not
+        // make its host take over a new and empty store instead.
+        let may_create = false;
+        let ready =
+            on_heap(|| prepare_embedded_dsql(config, extensions, may_create, deadline)).await?;
+        Ok(PreparedEngine {
+            ready: Some(Box::new(ready)),
+            runtime: tokio::runtime::Handle::current(),
+        })
+    }
+
+    /// Wait for the id of a successor asking this engine to hand over.
+    /// Only requests seen on renewal while serving, after every shard has
+    /// been tried once, count. In memory this waits forever. Cancelling
+    /// and calling again is safe and can return the same pending request.
+    ///
+    /// The host controls its clients, so the engine keeps serving until
+    /// the host calls [`Self::shutdown`]. It never takes the claim back.
+    /// If no successor follows, start another engine.
+    ///
+    /// An engine that has lost its claim gets no more requests, and this
+    /// waits forever. The endpoint's `is_shutdown` tells the host about that.
+    pub async fn handover_requested(&self) -> String {
+        match self
+            .shutdown_coordinator
+            .as_ref()
+            .and_then(|c| c.ownership.as_ref())
+        {
+            Some(ownership) => ownership.claim.requested().await,
+            None => std::future::pending().await,
+        }
     }
 
     /// Return the complete redacted report for the startup that produced this engine.
@@ -1186,23 +1471,40 @@ impl Engine {
         self.endpoint.service_override()
     }
 
-    /// Stop accepting calls, cancel background work, and persist the final snapshot.
+    /// Stop accepting calls, let the open ones end, cancel background work, give
+    /// back what the engine holds of its store, and persist the final snapshot.
     ///
-    /// Attached listeners are stopped and joined first, after in-process
-    /// admission has closed and the runtime has been signalled but before the
-    /// in-process drain: from then on no network handler can be admitted, so
-    /// the coordinator's drain, task join, lease release, ownership release,
-    /// and storage close run in the same world they did before listeners
-    /// existed. A listener that does not join by the deadline is reported as
-    /// [`EmbeddedShutdownFailure::ListenerDrain`] and shutdown continues.
+    /// From the start, a call in process is refused with `UNAVAILABLE`, and an
+    /// attached listener takes no more connections. A call that only waits, such
+    /// as a worker's poll, is answered at once, as at the end of its own time.
+    /// Other open calls get 5 seconds. Any that are left then are dropped and
+    /// reported as [`EmbeddedShutdownFailure::RpcDrain`].
+    ///
+    /// Only after that is the background work cancelled, and only once that has
+    /// ended are the shard leases and the claim on the store released: whatever
+    /// could still write is gone by then. A listener that does not join by the
+    /// deadline is reported as [`EmbeddedShutdownFailure::ListenerDrain`]. All of
+    /// it has 30 seconds, and the final snapshot 30 more. A stage that fails
+    /// doesn't keep the later ones from running.
     ///
     /// When snapshot policy is disabled this retains the previous cancellation-only
     /// behaviour. A configured final snapshot failure is returned to the caller: a
     /// graceful shutdown must not silently claim durability it did not achieve.
+    ///
+    /// A host that stops waiting for this, or drops the engine instead, gets no
+    /// final snapshot. One that is still being written then is called off, unless
+    /// the disk is already putting it in its place.
+    ///
+    /// A write to a disk that hangs can outlast all of this. End the tokio runtime
+    /// with `Runtime::shutdown_timeout`: dropping it waits for that write without a
+    /// limit.
     pub async fn shutdown(mut self) -> Result<(), EmbeddedEngineShutdownError> {
         let deadline = Instant::now() + StdDuration::from_secs(30);
         let mut failures = Vec::new();
         if let Some(mut coordinator) = self.shutdown_coordinator.take() {
+            if !coordinator.end_calls(&self.listeners, deadline).await {
+                failures.push(EmbeddedShutdownFailure::RpcDrain);
+            }
             coordinator.begin_shutdown();
             self.listeners.stop_all(deadline, &mut failures).await;
             coordinator.shutdown(deadline, &mut failures).await;
@@ -1230,6 +1532,36 @@ impl Engine {
 }
 
 impl EmbeddedShutdownCoordinator {
+    /// Refuse new calls, answer the open ones that only wait, and give the
+    /// others [`REQUEST_DRAIN_TIMEOUT`], in process and on `listeners` alike.
+    /// Returns whether all of them have ended. Nothing is cancelled yet, so a
+    /// call that is committing gets its answer.
+    async fn end_calls(&self, listeners: &listener::ListenerRegistry, deadline: Instant) -> bool {
+        self.service.begin_shutdown();
+        listeners.stop_accepting();
+        let now = Instant::now();
+        let calls_end = deadline.min(now + REQUEST_DRAIN_TIMEOUT);
+        let _ = tokio::time::timeout(calls_end - now, self.call_waits.end()).await;
+        let (in_process, on_listeners) = tokio::join!(
+            self.service.drain(calls_end),
+            listeners.calls_left(calls_end)
+        );
+        let in_process = match in_process {
+            Ok(()) => 0,
+            Err(InProcessDrainError::DeadlineExceeded { in_flight }) => in_flight,
+        };
+        let open_calls = in_process + on_listeners;
+        if open_calls > 0 {
+            tracing::warn!(
+                open_calls,
+                waited = ?REQUEST_DRAIN_TIMEOUT,
+                "calls were still open at the end of the shutdown's wait for them; dropping them"
+            );
+        }
+        open_calls == 0
+    }
+
+    /// Refuse new calls, drop the open ones, and cancel the background work.
     fn begin_shutdown(&self) {
         self.service.begin_shutdown();
         self.engine_tasks.begin_shutdown();
@@ -1237,7 +1569,11 @@ impl EmbeddedShutdownCoordinator {
     }
 
     async fn shutdown(&mut self, deadline: Instant, failures: &mut Vec<EmbeddedShutdownFailure>) {
-        if self.service.drain(deadline).await.is_err() {
+        // Calls that were dropped still have to be gone: until its handler has
+        // ended, a call can write.
+        if self.service.drain(deadline).await.is_err()
+            && !failures.contains(&EmbeddedShutdownFailure::RpcDrain)
+        {
             failures.push(EmbeddedShutdownFailure::RpcDrain);
         }
         if self.engine_tasks.wait(deadline).await.is_err() {
@@ -1299,11 +1635,209 @@ impl EmbeddedShutdownCoordinator {
     }
 }
 
+fn validate_embedded_start(config: &EmbeddedEngineConfig) -> Result<(), EmbeddedEngineStartError> {
+    if !matches!(config.storage, EmbeddedStorageConfig::InMemory)
+        && config.server.policy.snapshot.is_some()
+    {
+        return Err(startup_phase_failure(
+            EmbeddedStartupPhase::Configuration,
+            "snapshot policy cannot be combined with durable embedded storage",
+        ));
+    }
+    config.validate()?;
+    config.warn_retired_settings();
+    Ok(())
+}
+
+/// A warmed DSQL store with no right to serve. Dropping this handle starts
+/// closing its connections in the background. Use [`Self::close`] to wait.
+#[must_use = "take over the store or close the prepared connections"]
+pub struct PreparedEngine {
+    // Exactly one of take_over, close or Drop owns the pool's shutdown.
+    ready: Option<Box<PreparedDsql>>,
+    runtime: tokio::runtime::Handle,
+}
+
+impl std::fmt::Debug for PreparedEngine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedEngine").finish_non_exhaustive()
+    }
+}
+
+impl Drop for PreparedEngine {
+    fn drop(&mut self) {
+        if let Some(ready) = self.ready.take() {
+            let director = ready.store.connection_director_arc();
+            self.runtime
+                .spawn(async move { start_stop::close_store(&director).await });
+        }
+    }
+}
+
+impl PreparedEngine {
+    /// Read both claims once. Returns the current holder's id, or `None`
+    /// if a take is worth trying. The answer reserves nothing and can
+    /// change before [`Self::take_over`]. An unanswered look is an error.
+    pub async fn holder(&self) -> Result<Option<String>, EmbeddedEngineStartError> {
+        let ready = self
+            .ready
+            .as_ref()
+            .expect("a borrowed preparation still owns its store");
+        let look = startup_phase(
+            Instant::now() + successor::LOOK_LIMIT,
+            EmbeddedStartupPhase::Ownership,
+            node_claim::look_at_claims(
+                &ready.store.connection_director_arc(),
+                &ConnectionControlLeaseRepository::new(),
+                EMBEDDED_OWNER,
+                &control_lease_identity(&ready.cluster),
+            ),
+        )
+        .await?;
+        Ok(match look {
+            tokeira_storage::dsql::ClaimsLook::Free => None,
+            tokeira_storage::dsql::ClaimsLook::Held { owner_id, .. } => Some(owner_id),
+        })
+    }
+
+    /// Withdraw without asking the holder to stop. Wait for the pool to
+    /// close and report any failure to close it.
+    pub async fn close(mut self) -> Result<()> {
+        let ready = self
+            .ready
+            .as_ref()
+            .expect("only one consumer of a preparation");
+        // Until the wait actually completes, Drop still owns cleanup.
+        let result = ready.store.connection_director_arc().shutdown().await;
+        self.ready.take();
+        result
+    }
+
+    /// Wait without a deadline for the previous owner to release the store.
+    /// An older holder that supports handover is asked to stop. A 0.9.1
+    /// holder must be shut down by its host first. So must one of the same
+    /// release, which is never asked, and one whose host doesn't act on
+    /// [`Engine::handover_requested`]. This waits for each of them forever.
+    ///
+    /// After acquisition, `startup_timeout_ms` starts afresh, excluding
+    /// the five minutes of quiescence after an expired claim. On failure
+    /// before recording, the build ends and gives back the claim so the
+    /// host can restart the previous release. An in-flight recording has
+    /// its own 30 seconds. If its outcome is unknown, or this fails because
+    /// the claim is lost, check the log before attempting a restart with
+    /// the previous release.
+    ///
+    /// Ending the build and giving everything back come on top of the limit.
+    /// That usually takes a moment, and nearly three minutes at most if the
+    /// store has stopped answering. The claim may then have to expire, which
+    /// takes up to 60 seconds, and the next engine waits five minutes more.
+    /// The same holds for a statement still running after 30 seconds, and if
+    /// the store answers neither of two attempts to take the claim.
+    ///
+    /// A store that a later release has written to returns
+    /// [`EmbeddedEngineStartError::NewerDataVersion`], also during the wait.
+    ///
+    /// Unlike [`Engine::start_with_embedded_config`], returns immediately
+    /// after recording. Reconnect clients to the returned engine. Each
+    /// shard answers as soon as recovered and returns `UNAVAILABLE` until then.
+    ///
+    /// Dropping the future stops the wait. Keep the runtime running for
+    /// cleanup. A take or recording already sent can still commit. The
+    /// worker finishes it and releases the claim or shuts down the finished
+    /// engine. During quiescence it must leave the claim to expire, so
+    /// another engine cannot skip the wait for the former owner's writes.
+    pub async fn take_over(mut self) -> Result<Engine, EmbeddedEngineStartError> {
+        let ready = self
+            .ready
+            .take()
+            .expect("only one consumer of a preparation");
+        let start = AloneStart::embedded_successor(
+            CancellationToken::new(),
+            control_lease_identity(&ready.cluster),
+        )
+        .prepared_in(ready.prepared_in);
+        run_take_over(start.clone(), async move {
+            on_heap(|| ready.take_over(&start)).await
+        })
+        .await
+    }
+}
+
+// A successful task can finish between the host's last poll and its drop.
+// Dropping a bare Engine in the JoinHandle would abandon its claim. Keep
+// responsibility for orderly shutdown until the host actually receives it.
+struct UndeliveredEngine {
+    engine: Option<Engine>,
+    // The host may drop the completed task outside a Tokio context.
+    runtime: tokio::runtime::Handle,
+}
+
+impl Drop for UndeliveredEngine {
+    fn drop(&mut self) {
+        if let Some(engine) = self.engine.take() {
+            self.runtime.spawn(async move {
+                if let Err(error) = engine.shutdown().await {
+                    tracing::warn!(%error, "the unclaimed embedded engine failed to shut down");
+                }
+            });
+        }
+    }
+}
+
+async fn run_take_over(
+    start: AloneStart,
+    work: impl Future<Output = Result<Engine, EmbeddedEngineStartError>> + Send + 'static,
+) -> Result<Engine, EmbeddedEngineStartError> {
+    // The host can drop this future at any await. Only the independent
+    // worker may own a take or recording whose answer is still outstanding.
+    let stop = start.stop().clone().drop_guard();
+    let mut delivery = tokio::spawn(async move {
+        work.await.map(|engine| UndeliveredEngine {
+            engine: Some(engine),
+            runtime: tokio::runtime::Handle::current(),
+        })
+    })
+    .await
+    .map_err(|error| startup_phase_failure(EmbeddedStartupPhase::RuntimeRestore, error))??;
+    stop.disarm();
+    Ok(delivery
+        .engine
+        .take()
+        .expect("the host receives its engine once"))
+}
+
+struct PreparedDsql {
+    server: Arc<TokeiraConfig>,
+    store: DsqlStore,
+    cluster: ResolvedCluster,
+    connection_endpoint: String,
+    storage_mode: EmbeddedStorageMode,
+    schema: SchemaStartupReport,
+    extensions: ChasmExtensions,
+    budget: StdDuration,
+    /// How long the preparation took, for the log. A host can let any time
+    /// pass before it goes on, and that is no part of the start.
+    prepared_in: StdDuration,
+}
+
 async fn start_embedded_dsql(
     config: EmbeddedEngineConfig,
     extensions: ChasmExtensions,
 ) -> Result<Engine, EmbeddedEngineStartError> {
     let deadline = Instant::now() + StdDuration::from_millis(config.startup_timeout_ms);
+    let may_create = true;
+    let ready = on_heap(|| prepare_embedded_dsql(config, extensions, may_create, deadline)).await?;
+    ready.start(deadline).await
+}
+
+async fn prepare_embedded_dsql(
+    config: EmbeddedEngineConfig,
+    extensions: ChasmExtensions,
+    may_create: bool,
+    deadline: Instant,
+) -> Result<PreparedDsql, EmbeddedEngineStartError> {
+    let began = Instant::now();
+    let budget = StdDuration::from_millis(config.startup_timeout_ms);
     let storage_mode = match &config.storage {
         EmbeddedStorageConfig::ManagedDsql(_) => EmbeddedStorageMode::ManagedDsql,
         EmbeddedStorageConfig::ExistingDsql(_) => EmbeddedStorageMode::ExistingDsql,
@@ -1317,7 +1851,7 @@ async fn start_embedded_dsql(
     let control = startup_infallible_phase(
         deadline,
         EmbeddedStartupPhase::ClusterResolution,
-        AwsDsqlControlPlane::from_region(region.clone()),
+        on_heap(|| AwsDsqlControlPlane::from_region(region.clone())),
     )
     .await?;
     let migration_policy = config
@@ -1334,6 +1868,7 @@ async fn start_embedded_dsql(
         config,
         control.clone(),
         SystemLifecycleEnvironment,
+        may_create,
         deadline,
         DsqlStore::connect_embedded,
     )
@@ -1369,6 +1904,7 @@ async fn start_embedded_dsql(
             director.clone(),
             &cluster,
             schema_migration_policy(migration_policy),
+            server.infrastructure.placement.shard_count,
             deadline,
         ),
     )
@@ -1381,79 +1917,229 @@ async fn start_embedded_dsql(
         }
     };
 
-    let (mut ownership, ownership_report) = match startup_phase(
-        deadline,
-        EmbeddedStartupPhase::Ownership,
-        acquire_embedded_ownership(director.clone(), &cluster, deadline),
-    )
-    .await
-    {
-        Ok(ownership) => ownership,
-        Err(error) => {
-            let _ = director.shutdown_with_deadline(deadline).await;
-            return Err(error);
-        }
-    };
-    if let Err(error) = director.install_ownership_gate(ownership.gate.clone()) {
-        rollback_embedded_dsql(&mut ownership, &director, deadline).await;
-        return Err(startup_phase_failure(
+    Ok(PreparedDsql {
+        server: Arc::new(server),
+        store: dsql_store,
+        cluster,
+        connection_endpoint,
+        storage_mode,
+        schema,
+        extensions,
+        budget,
+        prepared_in: began.elapsed(),
+    })
+}
+
+impl PreparedDsql {
+    async fn start(self, deadline: Instant) -> Result<Engine, EmbeddedEngineStartError> {
+        let director = self.store.connection_director_arc();
+        let start = AloneStart::default().prepared_in(self.prepared_in);
+        start.enter(Part::Claim);
+        let acquired = match startup_phase(
+            deadline,
             EmbeddedStartupPhase::Ownership,
-            error,
-        ));
-    }
-
-    if let Err(error) = startup_phase(
-        deadline,
-        EmbeddedStartupPhase::Ownership,
-        ownership.claim.wait_until_serving(),
-    )
-    .await
-    {
-        rollback_embedded_dsql(&mut ownership, &director, deadline).await;
-        return Err(error);
-    }
-
-    let stack =
-        match startup_infallible_phase(deadline, EmbeddedStartupPhase::RuntimeRestore, async {
-            tokio::select! {
-                biased;
-                _ = ownership.claim.lost() => Err(startup_phase_failure(
-                    EmbeddedStartupPhase::Ownership,
-                    "embedded ownership was lost during runtime restoration",
-                )),
-                result = build_dsql_stack(
-                    StackTransport::Embedded,
-                    Arc::new(server),
-                    dsql_store,
-                    connection_endpoint.clone(),
-                    extensions,
-                    None,
-                    tokeira_runtime::construction::RuntimeConstruction::default(),
-                ) => result.map_err(embedded_stack_error),
-            }
-        })
+            acquire_embedded_ownership(director.clone(), &self.cluster, deadline),
+        )
         .await
-        .and_then(|result| result)
         {
-            Ok(ConstructedStack::Embedded(stack)) => stack,
-            Ok(ConstructedStack::Network(_)) => {
-                rollback_embedded_dsql(&mut ownership, &director, deadline).await;
-                return Err(startup_phase_failure(
-                    EmbeddedStartupPhase::RuntimeRestore,
-                    "runtime construction returned a network stack for an embedded engine",
-                ));
-            }
+            Ok(ownership) => ownership,
             Err(error) => {
-                rollback_embedded_dsql(&mut ownership, &director, deadline).await;
+                let _ = director.shutdown_with_deadline(deadline).await;
                 return Err(error);
             }
         };
+        start.took(EMBEDDED_OWNER, acquired.quiescence_ends());
+        let report = acquired.report();
+        let proof = acquired.ownership();
+        let mut ownership = EmbeddedOwnership {
+            gate: acquired.gate(),
+            claim: acquired.start_listener(director.clone(), &start),
+        };
+        let gate = ownership.gate.clone();
+        match on_heap(|| self.build(&mut ownership.claim, gate, proof, &start, Some(deadline)))
+            .await
+        {
+            Ok(stack) => Ok(self.serve(stack, ownership, report)),
+            Err(error) => {
+                rollback_embedded_dsql(&mut ownership, &director, deadline).await;
+                Err(error)
+            }
+        }
+    }
 
-    // Registration checks the published phase too, so loss between recovery
-    // and this wiring cannot leave an endpoint serving without its claim.
-    ownership
-        .claim
-        .drain_on_loss(stack.background_cancel.clone());
+    async fn take_over(self, start: &AloneStart) -> Result<Engine, EmbeddedEngineStartError> {
+        let director = self.store.connection_director_arc();
+        let take = || async {
+            let Some(acquired) = node_claim::acquire(&director, true, start).await? else {
+                return Err(StoppedDuringStart {
+                    step: "taking the embedded owner claim",
+                }
+                .into());
+            };
+            let hold = (acquired.gate(), acquired.ownership(), acquired.report());
+            let claim = acquired.start_listener(director.clone(), start);
+            Ok((claim, hold))
+        };
+        let prepared = &self;
+        let build = |mut claim, (gate, proof, report): (OwnershipAdmissionGate, _, _)| async move {
+            let hold = gate.clone();
+            let built = on_heap(|| prepared.build(&mut claim, hold, proof, start, None)).await;
+            (
+                claim,
+                built
+                    .map(|stack| (stack, gate, report))
+                    .map_err(anyhow::Error::new),
+            )
+        };
+        // The host has no stand-in listener. It reconnects its clients
+        // after this call returns.
+        match successor::build_in_turn(Some(start), || std::future::ready(Ok(())), take, build)
+            .await
+        {
+            Ok((claim, (stack, gate, report))) => {
+                Ok(self.serve(stack, EmbeddedOwnership { claim, gate }, report))
+            }
+            Err(error) => {
+                // A failed build and its claim have both ended. The release
+                // needs a control connection, so only now can the pool close.
+                start_stop::close_store(&director).await;
+                Err(embedded_startup_error(
+                    EmbeddedStartupPhase::Ownership,
+                    error,
+                ))
+            }
+        }
+    }
+
+    async fn build(
+        &self,
+        claim: &mut node_claim::NodeClaim,
+        gate: OwnershipAdmissionGate,
+        proof: OwnershipClaim,
+        start: &AloneStart,
+        ordinary_deadline: Option<Instant>,
+    ) -> Result<EmbeddedStack, EmbeddedEngineStartError> {
+        let ownership = EmbeddedStartupPhase::Ownership;
+        let restore = EmbeddedStartupPhase::RuntimeRestore;
+        self.store
+            .connection_director_arc()
+            .install_ownership_gate(gate)
+            .map_err(|error| startup_phase_failure(ownership, error))?;
+        let deadline = if let Some(deadline) = ordinary_deadline {
+            startup_phase(deadline, ownership, claim.wait_until_serving()).await?;
+            deadline
+        } else {
+            deadline_after_quiescence(claim, start.stop(), self.budget)
+                .await
+                .map_err(|error| embedded_startup_error(ownership, error))?
+        };
+        start.enter(Part::Build);
+        // A repository accepts one fence. A second build after a race on
+        // the other claim needs new repositories on the same warm pool.
+        let store = self
+            .store
+            .with_new_parts()
+            .await
+            .map_err(embedded_stack_error)?;
+        store
+            .run_repository()
+            .set_ownership_claim(proof)
+            .map_err(|error| startup_phase_failure(ownership, error))?;
+        let build = |ending| {
+            on_heap(|| {
+                build_dsql_stack(
+                    StackTransport::Embedded,
+                    self.server.clone(),
+                    store,
+                    migrations_recorded(
+                        self.schema.observed_version,
+                        &MigrationRunner::compatibility_contract(),
+                    ),
+                    self.connection_endpoint.clone(),
+                    self.extensions.clone(),
+                    None,
+                    RuntimeConstruction::default(),
+                    ending,
+                    start.clone(),
+                )
+            })
+        };
+        let built = if ordinary_deadline.is_some() {
+            startup_infallible_phase(deadline, restore, async {
+                tokio::select! {
+                    biased;
+                    _ = claim.lost() => Err(startup_phase_failure(
+                        ownership, "embedded ownership was lost during runtime restoration",
+                    )),
+                    result = build(CancellationToken::new()) => result.map_err(embedded_stack_error),
+                }
+            }).await??
+        } else {
+            // Stop admission before dropping a build. A statement can
+            // still commit after its caller gives up its connection.
+            let stop = start.stop().child_token();
+            let mut building = std::pin::pin!(start_stop::build_under_claim(claim, &stop, build));
+            match tokio::time::timeout_at(deadline.into(), &mut building).await {
+                Ok(result) => result.map_err(embedded_stack_error)?,
+                Err(_) => {
+                    stop.cancel();
+                    let _ = building.await;
+                    return Err(EmbeddedEngineStartError::DeadlineExceeded { phase: restore });
+                }
+            }
+        };
+        let ConstructedStack::Embedded(mut stack) = built else {
+            return Err(startup_phase_failure(
+                restore,
+                "runtime construction returned a network stack for an embedded engine",
+            ));
+        };
+        finish_embedded_start(&mut stack, claim, deadline).await?;
+        Ok(stack)
+    }
+
+    fn serve(
+        self,
+        stack: EmbeddedStack,
+        ownership: EmbeddedOwnership,
+        report: OwnershipStartupReport,
+    ) -> Engine {
+        let director = self.store.connection_director_arc();
+        let report = EngineStartupReport {
+            storage_mode: self.storage_mode,
+            cluster: Some(cluster_startup_report(
+                &self.cluster,
+                &self.connection_endpoint,
+            )),
+            schema: Some(self.schema),
+            ownership: Some(report),
+        };
+        embedded_engine(stack, ownership, Some(director), report)
+    }
+}
+
+/// Wait until nothing of the previous owner can commit any more. Returns when
+/// the build of a takeover has to be done, which is `budget` later: the host's
+/// limit is for this engine's own work, and the wait can take five minutes.
+async fn deadline_after_quiescence(
+    claim: &mut node_claim::NodeClaim,
+    stop: &CancellationToken,
+    budget: StdDuration,
+) -> Result<Instant> {
+    let quiet = claim.wait_until_serving();
+    before_stop(stop, "waiting for the previous owner", quiet).await?;
+    // By the clock that the wait goes by, which a test can pause.
+    Ok(tokio::time::Instant::now().into_std() + budget)
+}
+
+async fn finish_embedded_start(
+    stack: &mut EmbeddedStack,
+    claim: &node_claim::NodeClaim,
+    deadline: Instant,
+) -> Result<(), EmbeddedEngineStartError> {
+    // Registration checks the published phase too, so loss between the
+    // build and this wiring cannot leave an endpoint without its claim.
+    claim.drain_on_loss(stack.background_cancel.clone());
     let service = stack.service.clone();
     let runtime_tasks = stack.runtime_tasks.clone();
     let cancel = stack.background_cancel.clone();
@@ -1462,19 +2148,34 @@ async fn start_embedded_dsql(
         service.begin_shutdown();
         runtime_tasks.begin_shutdown();
     });
+    if let Some(last_steps) = stack.last_steps.take() {
+        last_steps.run(deadline.into()).await?;
+    }
     stack.engine_tasks.close_registration();
-    let report = EngineStartupReport {
-        storage_mode,
-        cluster: Some(cluster_startup_report(&cluster, &connection_endpoint)),
-        schema: Some(schema),
-        ownership: Some(ownership_report),
-    };
+    // Keep a loss on the failure path that joins the build, releases
+    // whatever remains of the hold and closes the pool.
+    if stack.background_cancel.is_cancelled() {
+        return Err(startup_phase_failure(
+            EmbeddedStartupPhase::Ownership,
+            "embedded ownership was lost before startup completed",
+        ));
+    }
+    Ok(())
+}
+
+fn embedded_engine(
+    stack: EmbeddedStack,
+    ownership: EmbeddedOwnership,
+    director: Option<Arc<DsqlConnectionDirector>>,
+    report: EngineStartupReport,
+) -> Engine {
     let coordinator = EmbeddedShutdownCoordinator {
         service: stack.service.clone(),
+        call_waits: stack.call_waits,
         runtime_tasks: stack.runtime_tasks,
         engine_tasks: stack.engine_tasks,
         shard_cleanup: stack.shard_cleanup,
-        director: Some(director),
+        director,
         ownership: Some(ownership),
     };
     let engine = Engine {
@@ -1495,14 +2196,8 @@ async fn start_embedded_dsql(
         shutdown_coordinator: Some(coordinator),
         listeners: listener::ListenerRegistry::default(),
     };
-    if engine.background_cancel.is_cancelled() {
-        return Err(startup_phase_failure(
-            EmbeddedStartupPhase::Ownership,
-            "embedded ownership was lost before startup completed",
-        ));
-    }
     record_embedded_startup(&engine.startup_report);
-    Ok(engine)
+    engine
 }
 
 // Keep the AWS observation separate from the locator captured by the pool's
@@ -1523,6 +2218,7 @@ async fn connect_embedded_dsql<C, T, F, Fut, S>(
     config: EmbeddedEngineConfig,
     control: C,
     time: T,
+    may_create: bool,
     deadline: Instant,
     connect: F,
 ) -> Result<ConnectedEmbeddedDsql<S>, EmbeddedEngineStartError>
@@ -1540,17 +2236,28 @@ where
                 LocalClusterDescriptorStore::new(&managed.descriptor_path),
                 time.clone(),
             );
-            startup_phase(
-                deadline,
-                EmbeddedStartupPhase::ClusterResolution,
-                lifecycle.create_or_recover(
-                    CreateOrRecoverRequest {
+            startup_phase(deadline, EmbeddedStartupPhase::ClusterResolution, async {
+                if may_create {
+                    let request = CreateOrRecoverRequest {
                         region: managed.region.clone(),
                         tags: managed.tags.clone(),
-                    },
-                    lifecycle_deadline,
-                ),
-            )
+                    };
+                    return lifecycle
+                        .create_or_recover(request, lifecycle_deadline)
+                        .await
+                        .map_err(anyhow::Error::new);
+                }
+                let recovered = lifecycle.recover(&managed.region, lifecycle_deadline).await;
+                recovered.map_err(|error| match error {
+                    ManagedDsqlError::MissingDescriptor | ManagedDsqlError::DescriptorNotReady => {
+                        EmbeddedEngineStartError::ManagedClusterMissing {
+                            descriptor_path: managed.descriptor_path.clone(),
+                        }
+                        .into()
+                    }
+                    error => error.into(),
+                })
+            })
             .await?
         }
         EmbeddedStorageConfig::ExistingDsql(existing) => {
@@ -1628,7 +2335,7 @@ where
     let store = startup_phase(
         deadline,
         EmbeddedStartupPhase::ConnectionWarmup,
-        connect(auth, pool_config, WarmupDeadline::new(deadline)),
+        on_heap(|| connect(auth, pool_config, WarmupDeadline::new(deadline))),
     )
     .await?;
     Ok(ConnectedEmbeddedDsql {
@@ -1664,7 +2371,10 @@ fn storage_mode_label(mode: EmbeddedStorageMode) -> EmbeddedStorageModeLabel {
 fn schema_outcome_label(report: &EngineStartupReport) -> SchemaOutcomeLabel {
     match report.schema.as_ref().map(|schema| schema.outcome) {
         None => SchemaOutcomeLabel::NotApplicable,
-        Some(SchemaStartupOutcome::Compatible) => SchemaOutcomeLabel::Compatible,
+        // Prepared stores are readable without publishing a migration.
+        Some(SchemaStartupOutcome::Compatible | SchemaStartupOutcome::Prepared) => {
+            SchemaOutcomeLabel::Compatible
+        }
         Some(SchemaStartupOutcome::Initialized) => SchemaOutcomeLabel::Initialized,
         Some(SchemaStartupOutcome::Migrated) => SchemaOutcomeLabel::Migrated,
         Some(SchemaStartupOutcome::MetadataBackfilled) => SchemaOutcomeLabel::MetadataBackfilled,
@@ -1819,6 +2529,20 @@ fn schema_migration_policy(policy: DsqlMigrationPolicy) -> SchemaMigrationPolicy
     }
 }
 
+// The ledger can lag prepared objects. Use the assessed version even
+// when this start is about to advance it.
+fn assessed_version(decision: &SchemaDecision) -> u32 {
+    match decision {
+        SchemaDecision::Initialize { .. } => 0,
+        SchemaDecision::Migrate { from, .. } => *from,
+        SchemaDecision::Prepare { current, .. }
+        | SchemaDecision::Prepared { current }
+        | SchemaDecision::Compatible { current, .. }
+        | SchemaDecision::MigrationRequired { current, .. } => *current,
+        SchemaDecision::Reject(reason) => reason.observed_version.unwrap_or_default(),
+    }
+}
+
 fn embedded_schema_outcome(decision: &SchemaDecision) -> Result<SchemaStartupOutcome> {
     Ok(match decision {
         SchemaDecision::Compatible {
@@ -1829,6 +2553,9 @@ fn embedded_schema_outcome(decision: &SchemaDecision) -> Result<SchemaStartupOut
             legacy_backfill: true,
             ..
         } => SchemaStartupOutcome::MetadataBackfilled,
+        SchemaDecision::Prepare { .. } | SchemaDecision::Prepared { .. } => {
+            SchemaStartupOutcome::Prepared
+        }
         SchemaDecision::Initialize { .. } => SchemaStartupOutcome::Initialized,
         SchemaDecision::Migrate { .. } => SchemaStartupOutcome::Migrated,
         SchemaDecision::MigrationRequired { current, target } => {
@@ -1846,6 +2573,224 @@ fn embedded_schema_outcome(decision: &SchemaDecision) -> Result<SchemaStartupOut
     })
 }
 
+const SCHEMA_MIGRATION_CLAIM: &str = "schema-migration";
+
+fn preparation_lease_lost(error: &SchemaCompatibilityError) -> bool {
+    // Renewal and fence checks report loss directly. A conditional take can
+    // lose its fence through the repository. Schema release accepts takeover.
+    matches!(
+        error,
+        SchemaCompatibilityError::Fenced
+            | SchemaCompatibilityError::ControlLease(ControlLeaseError::Fenced)
+    )
+}
+
+async fn confirm_embedded_schema(
+    attempt: Result<SchemaStartupOutcome, SchemaCompatibilityError>,
+    assess: impl Future<Output = Result<SchemaDecision>>,
+) -> Result<(u32, SchemaStartupOutcome)> {
+    // Another holder may have finished even if our assessment, lease
+    // operation or note lost a race. We may have finished ourselves even if
+    // the connection was lost. Check once without issuing more DDL.
+    let outcome = match attempt {
+        Ok(outcome) => Ok(outcome),
+        Err(SchemaCompatibilityError::ControlLease(error @ ControlLeaseError::Busy { .. })) => {
+            Err(schema_migration_acquire_error(error))
+        }
+        Err(error)
+            if error.is_schema_conflict()
+                || preparation_lease_lost(&error)
+                || error.lost_connection() =>
+        {
+            Err(error.into())
+        }
+        Err(error) => return Err(error.into()),
+    };
+    match assess.await? {
+        SchemaDecision::Compatible { current, .. } => Ok((
+            current,
+            match outcome {
+                Err(_) | Ok(SchemaStartupOutcome::Prepared) => SchemaStartupOutcome::Compatible,
+                Ok(outcome) => outcome,
+            },
+        )),
+        SchemaDecision::Prepared { current } => Ok((current, SchemaStartupOutcome::Prepared)),
+        SchemaDecision::Reject(reason) => {
+            Err(EmbeddedEngineStartError::SchemaIncompatible(reason).into())
+        }
+        _ => Err(outcome
+            .err()
+            .unwrap_or_else(|| anyhow!("schema did not converge to a readable version"))),
+    }
+}
+
+// Contention can be resolved by a final read. Once we hold the claim,
+// even a failed migration needs a release and its error must survive.
+enum EmbeddedSchemaAttempt<C> {
+    Confirm(Result<SchemaStartupOutcome, SchemaCompatibilityError>),
+    Claimed {
+        claim: C,
+        applied: Result<SchemaStartupOutcome, SchemaCompatibilityError>,
+    },
+}
+
+fn embedded_upgrade_attempt<C>(
+    check: Result<Result<(), StoreUpgradeRefusal>, SchemaCompatibilityError>,
+) -> Result<Option<EmbeddedSchemaAttempt<C>>> {
+    // A transport or catalog error can leave us without a decision. A
+    // refusal is definitive and must end the start before any writes.
+    match check {
+        Err(error) => Ok(Some(EmbeddedSchemaAttempt::Confirm(Err(error)))),
+        Ok(Err(reason)) => Err(EmbeddedEngineStartError::StoreUpgrade(reason).into()),
+        Ok(Ok(())) => Ok(None),
+    }
+}
+
+// `DsqlPermit` is the only one outside the tests. The trait lets them script a
+// connection that is lost at a given step.
+trait EmbeddedSchemaPermit {
+    type Claim;
+
+    async fn attempt(
+        &mut self,
+        runner: &MigrationRunner,
+        contract: &SchemaCompatibilityContract,
+        cluster: &ResolvedCluster,
+        policy: SchemaMigrationPolicy,
+        shard_count: u32,
+        deadline: Instant,
+    ) -> Result<EmbeddedSchemaAttempt<Self::Claim>>;
+    async fn release(&mut self, claim: Self::Claim) -> Result<()>;
+    fn mark_bad(&mut self);
+    async fn validate(
+        &mut self,
+        runner: &MigrationRunner,
+        contract: &SchemaCompatibilityContract,
+    ) -> Result<SchemaDecision>;
+    async fn recheck(&mut self, version: u32, count: u32) -> Result<()>;
+}
+
+impl EmbeddedSchemaPermit for DsqlPermit {
+    type Claim = (
+        ConnectionControlLeaseRepository,
+        ControlLeaseGuard,
+        OwnershipAdmissionGate,
+    );
+
+    async fn attempt(
+        &mut self,
+        runner: &MigrationRunner,
+        contract: &SchemaCompatibilityContract,
+        cluster: &ResolvedCluster,
+        policy: SchemaMigrationPolicy,
+        shard_count: u32,
+        deadline: Instant,
+    ) -> Result<EmbeddedSchemaAttempt<Self::Claim>> {
+        let connection = self.connection()?;
+        let decision = match runner.assess_connection(connection, contract, policy).await {
+            Err(error) => return Ok(EmbeddedSchemaAttempt::Confirm(Err(error))),
+            Ok(decision) => decision,
+        };
+        let outcome = embedded_schema_outcome(&decision)?;
+        let check = check_store_upgrade(connection, assessed_version(&decision), shard_count).await;
+        if let Some(attempt) = embedded_upgrade_attempt(check)? {
+            return Ok(attempt);
+        }
+        if matches!(decision, SchemaDecision::Prepare { .. }) {
+            let result = runner
+                .prepare(connection)
+                .await
+                .map(|_| SchemaStartupOutcome::Prepared);
+            return Ok(EmbeddedSchemaAttempt::Confirm(result));
+        }
+        if matches!(
+            outcome,
+            SchemaStartupOutcome::Compatible | SchemaStartupOutcome::Prepared
+        ) {
+            return Ok(EmbeddedSchemaAttempt::Confirm(Ok(outcome)));
+        }
+
+        let leases = ConnectionControlLeaseRepository::new();
+        runner
+            .bootstrap_migration_coordination(connection, &decision)
+            .await?;
+        leases.bootstrap(connection).await?;
+        let mut guard = match leases
+            .acquire(
+                connection,
+                &ControlLeaseAcquireRequest {
+                    claim_name: SCHEMA_MIGRATION_CLAIM.to_owned(),
+                    holder_release: None,
+                    cluster: control_lease_identity(cluster),
+                    owner_id: format!("schema-{}", IncarnationId::new()),
+                    lease_duration: SCHEMA_MIGRATION_LEASE_DURATION,
+                    admission_margin: SCHEMA_MIGRATION_ADMISSION_MARGIN,
+                    acquire_deadline: deadline,
+                },
+            )
+            .await
+        {
+            Err(error @ ControlLeaseError::Busy { .. }) => {
+                return Ok(EmbeddedSchemaAttempt::Confirm(Err(
+                    SchemaCompatibilityError::ControlLease(error),
+                )));
+            }
+            Err(error) => return Err(schema_migration_acquire_error(error)),
+            Ok(guard) => guard,
+        };
+        let gate = OwnershipAdmissionGate::for_guard(&guard);
+        let applied = runner
+            .apply_decision(
+                connection,
+                &decision,
+                shard_count,
+                &leases,
+                &mut guard,
+                &gate,
+            )
+            .await
+            .map(|_| outcome);
+        Ok(EmbeddedSchemaAttempt::Claimed {
+            claim: (leases, guard, gate),
+            applied,
+        })
+    }
+
+    async fn release(&mut self, (leases, guard, gate): Self::Claim) -> Result<()> {
+        Ok(leases.release(self.connection()?, &guard, &gate).await?)
+    }
+
+    fn mark_bad(&mut self) {
+        DsqlPermit::mark_bad(self);
+    }
+
+    async fn validate(
+        &mut self,
+        runner: &MigrationRunner,
+        contract: &SchemaCompatibilityContract,
+    ) -> Result<SchemaDecision> {
+        Ok(runner
+            .assess_connection(
+                self.connection()?,
+                contract,
+                SchemaMigrationPolicy::ValidateOnly,
+            )
+            .await?)
+    }
+
+    async fn recheck(&mut self, version: u32, count: u32) -> Result<()> {
+        check_store_upgrade(self.connection()?, version, count)
+            .await?
+            .map_err(EmbeddedEngineStartError::StoreUpgrade)?;
+        Ok(())
+    }
+}
+
+/// Whether an operation didn't run because it got no connection.
+fn no_connection_free(error: &anyhow::Error) -> bool {
+    error.is::<PersistenceCapacityExhausted>()
+}
+
 /// The control connection of one step of an embedded start, waited for until
 /// the start's `deadline`: the start cannot go on without it.
 async fn startup_connection(
@@ -1859,7 +2804,7 @@ async fn startup_connection(
         .map_err(|error| {
             // The wait ended with the start's deadline, which is what the
             // host is told.
-            if error.is::<PersistenceCapacityExhausted>() {
+            if no_connection_free(&error) {
                 EmbeddedEngineStartError::DeadlineExceeded { phase }.into()
             } else {
                 error
@@ -1867,66 +2812,95 @@ async fn startup_connection(
         })
 }
 
+/// Where the schema step of an embedded start gets its connections. The node's
+/// director is the only one outside the tests.
+trait EmbeddedSchemaConnections {
+    type Permit: EmbeddedSchemaPermit;
+
+    /// A connection, waited for until `deadline`. The step asks again when it has
+    /// lost its own. What broke that one may have broken them all, and the pool
+    /// can take a while to connect again.
+    async fn connection(&self, deadline: Instant) -> Result<Self::Permit>;
+}
+
+impl EmbeddedSchemaConnections for Arc<DsqlConnectionDirector> {
+    type Permit = DsqlPermit;
+
+    async fn connection(&self, deadline: Instant) -> Result<DsqlPermit> {
+        startup_connection(self, deadline, EmbeddedStartupPhase::Schema).await
+    }
+}
+
 async fn apply_embedded_schema(
-    director: Arc<DsqlConnectionDirector>,
+    connections: impl EmbeddedSchemaConnections,
     cluster: &ResolvedCluster,
     policy: SchemaMigrationPolicy,
+    shard_count: u32,
     deadline: Instant,
 ) -> Result<SchemaStartupReport> {
     let runner = MigrationRunner::embedded();
     let contract = MigrationRunner::compatibility_contract();
-    let leases = ConnectionControlLeaseRepository::new();
-    let mut permit = startup_connection(&director, deadline, EmbeddedStartupPhase::Schema).await?;
-    let decision = runner
-        .assess_connection(permit.connection()?, &contract, policy)
-        .await?;
-    let outcome = embedded_schema_outcome(&decision)?;
-    if !matches!(outcome, SchemaStartupOutcome::Compatible) {
-        runner
-            .bootstrap_migration_coordination(permit.connection()?, &decision)
-            .await?;
-        leases.bootstrap(permit.connection()?).await?;
-        let mut migration_guard = leases
-            .acquire(
-                permit.connection()?,
-                &ControlLeaseAcquireRequest {
-                    claim_name: "schema-migration".to_owned(),
-                    cluster: control_lease_identity(cluster),
-                    owner_id: format!("schema-{}", IncarnationId::new()),
-                    lease_duration: SCHEMA_MIGRATION_LEASE_DURATION,
-                    admission_margin: SCHEMA_MIGRATION_ADMISSION_MARGIN,
-                    acquire_deadline: deadline,
-                },
-            )
-            .await
-            .map_err(schema_migration_acquire_error)?;
-        let migration_gate = OwnershipAdmissionGate::for_guard(&migration_guard);
-        let apply_result = runner
-            .apply_decision(
-                permit.connection()?,
-                &decision,
-                &leases,
-                &mut migration_guard,
-                &migration_gate,
-            )
-            .await;
-        let release_result = leases
-            .release(permit.connection()?, &migration_guard, &migration_gate)
-            .await;
-        apply_result?;
-        release_result?;
-    }
-    let final_decision = runner
-        .assess_connection(
-            permit.connection()?,
-            &contract,
-            SchemaMigrationPolicy::ValidateOnly,
-        )
-        .await?;
-    let observed_version = match final_decision {
-        SchemaDecision::Compatible { current, .. } => current,
-        _ => return Err(anyhow!("schema did not converge to a readable version")),
+    let mut permit = connections.connection(deadline).await?;
+    let mut lost = false;
+    let attempt = match permit
+        .attempt(&runner, &contract, cluster, policy, shard_count, deadline)
+        .await?
+    {
+        EmbeddedSchemaAttempt::Confirm(result) => {
+            if let Err(error) = &result
+                && error.lost_connection()
+            {
+                tracing::warn!(
+                    error = %error.with_causes(),
+                    "Lost the DSQL connection while checking or preparing the schema. Checking it \
+                     again on another."
+                );
+                permit.mark_bad();
+                lost = true;
+            }
+            result
+        }
+        EmbeddedSchemaAttempt::Claimed { claim, applied } => {
+            // Release only shortens the hold. Report its failure even if the
+            // migration failed, without masking the migration error.
+            if let Err(error) = permit.release(claim).await {
+                tracing::warn!(
+                    claim = SCHEMA_MIGRATION_CLAIM,
+                    max_hold_seconds = SCHEMA_MIGRATION_LEASE_DURATION.whole_seconds(),
+                    error = %format!("{error:#}"),
+                    "Failed to release the DSQL migration claim. It may remain held until expiry."
+                );
+                // The connection may have died during the release.
+                permit.mark_bad();
+                lost = true;
+            }
+            // A failed migration ends the start here, with its own error.
+            Ok(applied?)
+        }
     };
+    if lost {
+        // Give up its slot first so confirmation needs only one control permit.
+        drop(permit);
+        permit = connections.connection(deadline).await?;
+    }
+    let recheck = attempt.is_err();
+    let (observed_version, outcome) = confirm_embedded_schema(attempt, async {
+        let decision = permit.validate(&runner, &contract).await?;
+        // Confirmation can be the first successful assessment after
+        // connection loss. It must never turn a missed check into admission.
+        if recheck
+            && matches!(
+                decision,
+                SchemaDecision::Compatible { .. } | SchemaDecision::Prepared { .. }
+            )
+        {
+            permit
+                .recheck(assessed_version(&decision), shard_count)
+                .await?;
+        }
+        Ok(decision)
+    })
+    .await?;
     Ok(SchemaStartupReport {
         observed_version,
         minimum_supported_version: contract.minimum_supported_version,
@@ -1941,7 +2915,7 @@ async fn acquire_embedded_ownership(
     director: Arc<DsqlConnectionDirector>,
     cluster: &ResolvedCluster,
     deadline: Instant,
-) -> Result<(EmbeddedOwnership, OwnershipStartupReport)> {
+) -> Result<node_claim::AcquiredClaim> {
     let repository = ConnectionControlLeaseRepository::new();
     let mut permit =
         startup_connection(&director, deadline, EmbeddedStartupPhase::Ownership).await?;
@@ -1950,7 +2924,8 @@ async fn acquire_embedded_ownership(
         .acquire(
             permit.connection()?,
             &ControlLeaseAcquireRequest {
-                claim_name: "embedded-owner".to_owned(),
+                claim_name: EMBEDDED_OWNER.to_owned(),
+                holder_release: Some(tokeira_build_info::TOKEIRA_VERSION),
                 cluster: control_lease_identity(cluster),
                 owner_id: format!("engine-{}", IncarnationId::new()),
                 lease_duration: OWNER_LEASE_DURATION,
@@ -1963,26 +2938,13 @@ async fn acquire_embedded_ownership(
     // Return the acquisition's connection before the claim's own task starts:
     // its renewals need one, and they must not wait for this step to end.
     drop(permit);
-    let quiescence_deadline = guard.quiescence_deadline();
-    let report = OwnershipStartupReport {
-        outcome: guard.outcome(),
-        fence_token: guard.fence_token(),
-    };
-    let acquired = node_claim::AcquiredClaim::for_guard(repository, guard);
-    let gate = acquired.gate();
-    let mut ownership = EmbeddedOwnership {
-        claim: acquired.start(director),
-        gate,
-    };
-    if let Some(quiescence_deadline) = quiescence_deadline
-        && let Err(error) = check_owner_quiescence(quiescence_deadline, deadline)
-    {
-        // Hold abandons a stop during quiescence: releasing would let the next
-        // owner skip the wait for the previous holder's transactions.
-        let _ = ownership.claim.stop_and_wait().await;
-        return Err(error.into());
+    if let Some(until) = guard.quiescence_deadline() {
+        // An ordinary start whose budget cannot cover quiescence must
+        // neither renew nor release. A release would let the next owner
+        // skip the previous holder's outstanding transactions.
+        check_owner_quiescence(until, deadline)?;
     }
-    Ok((ownership, report))
+    Ok(node_claim::AcquiredClaim::for_guard(repository, guard))
 }
 
 fn schema_migration_acquire_error(error: ControlLeaseError) -> anyhow::Error {
@@ -2063,6 +3025,20 @@ async fn release_embedded_ownership(ownership: &mut EmbeddedOwnership) -> Result
     }
 }
 
+/// The future that `make` returns, in an allocation of its own.
+///
+/// An unoptimized build keeps room in a function's frame for each future that it
+/// awaits, often more than once, and in its own future as well. A start on DSQL
+/// goes through nine such functions, which together took nearly half of the 2 MiB
+/// that a host's test or spawned task usually has.
+///
+/// So a large step of a start is made in this function's frame, which is gone
+/// before the step is first polled. `Box::pin(step())` in the caller isn't enough:
+/// it makes the future in the caller's frame first.
+fn on_heap<F: Future>(make: impl FnOnce() -> F) -> Pin<Box<F>> {
+    Box::pin(make())
+}
+
 async fn startup_phase<T, E, F>(
     deadline: Instant,
     phase: EmbeddedStartupPhase,
@@ -2094,15 +3070,36 @@ fn embedded_startup_error(
         Err(error) => error,
     };
     if matches!(
-        error.downcast_ref::<ControlLeaseError>(),
-        Some(ControlLeaseError::DeadlineElapsed)
-    ) || matches!(
+        error.downcast_ref::<SnapshotError>(),
+        Some(SnapshotError::UnfinishedConversion)
+    ) {
+        return EmbeddedEngineStartError::StoreUpgrade(StoreUpgradeRefusal::Snapshot);
+    }
+    if matches!(
         error.downcast_ref::<ManagedDsqlError>(),
         Some(ManagedDsqlError::DeadlineExceeded)
     ) {
         return EmbeddedEngineStartError::DeadlineExceeded { phase };
     }
-    startup_phase_failure(phase, error)
+    // Only a host that has dropped its call stops a start, and it has what
+    // it asked for. Nobody receives this error.
+    if let Some(stopped) = error.downcast_ref::<StoppedDuringStart>() {
+        info!(phase = %phase, "the host stopped waiting for the engine: {stopped}");
+        return EmbeddedEngineStartError::Phase { phase };
+    }
+    match error.downcast_ref::<ControlLeaseError>() {
+        Some(ControlLeaseError::DeadlineElapsed) => {
+            EmbeddedEngineStartError::DeadlineExceeded { phase }
+        }
+        // Waiting changes neither of these two, so the host has to know them.
+        Some(ControlLeaseError::NewerDataVersion { version, .. }) => {
+            EmbeddedEngineStartError::NewerDataVersion { version: *version }
+        }
+        Some(ControlLeaseError::ClusterIdentityMismatch) => {
+            EmbeddedEngineStartError::ClusterIdentityMismatch
+        }
+        _ => startup_phase_failure(phase, successor::claim_error_text(&error)),
+    }
 }
 
 fn startup_phase_failure(
@@ -2133,30 +3130,61 @@ where
         .map_err(|_| EmbeddedEngineStartError::DeadlineExceeded { phase })
 }
 
+/// How long a stop waits for its snapshots. A write to a disk that hangs never
+/// ends, and without a limit neither would the process.
+///
+/// It is long because a disk that is only slow must not lose changes at a clean
+/// stop. An engine with a snapshot has no database to give back, so its whole
+/// stop still ends within the time that the guide tells operators to allow.
+const SNAPSHOT_FINISH_TIMEOUT: StdDuration = StdDuration::from_secs(30);
+
 /// Drain a cancelled snapshot policy: await its periodic task, then persist
-/// the final consistent cut.
+/// the final consistent cut, both within [`SNAPSHOT_FINISH_TIMEOUT`].
 ///
 /// Shared by the embedded facade and the listener-backed daemon so both
 /// serving modes end with the identical durability sequence. The caller must
 /// already have cancelled the policy's cancellation token.
+///
+/// A cut that isn't written in time is an error, like one that can't be written:
+/// what changed since the last snapshot is lost with the process. That last
+/// snapshot stays whole, because a new one replaces it only when it is complete.
+///
+/// Once this returns or is dropped, the policy is gone and its writes are called
+/// off, so the host can open the file with another engine. The one exception is a
+/// write that has got as far as its rename ([`replace_snapshot`]).
 async fn finish_snapshot_policy(mut policy: EngineSnapshotPolicy) -> Result<()> {
-    if let Some(task) = policy.periodic_task.take() {
-        task.await
-            .context("engine snapshot task panicked during shutdown")?;
-    }
-    // Background workers observe the same token. Yield once so
-    // cancellation-aware workers that are already runnable can leave their
-    // select loops before the final consistent cut and before the caller
-    // tears down its Tokio runtime.
-    tokio::task::yield_now().await;
-    persist_snapshot(&policy.store, &policy.location)
+    let finish = async {
+        // The policy keeps the handle, because its drop has to end a task that is
+        // still writing when the time is up.
+        if let Some(task) = policy.periodic_task.as_mut() {
+            task.await
+                .context("engine snapshot task panicked during shutdown")?;
+        }
+        // Background workers observe the same token. Yield once so
+        // cancellation-aware workers that are already runnable can leave their
+        // select loops before the final consistent cut and before the caller
+        // tears down its Tokio runtime.
+        tokio::task::yield_now().await;
+        persist_snapshot(&policy.store, &policy.location, &policy.called_off).await
+    };
+    let finished = tokio::time::timeout(SNAPSHOT_FINISH_TIMEOUT, finish)
         .await
-        .with_context(|| {
-            format!(
-                "failed to persist final engine snapshot to {}",
-                policy.location.display()
-            )
-        })
+        .unwrap_or_else(|_| {
+            tracing::warn!(
+                snapshot_path = %policy.location.display(),
+                limit = ?SNAPSHOT_FINISH_TIMEOUT,
+                "the final engine snapshot wasn't written in time; going on without it"
+            );
+            Err(anyhow!(
+                "it wasn't written within {SNAPSHOT_FINISH_TIMEOUT:?}"
+            ))
+        });
+    finished.with_context(|| {
+        format!(
+            "failed to persist final engine snapshot to {}",
+            policy.location.display()
+        )
+    })
 }
 
 async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore, bool)> {
@@ -2165,18 +3193,14 @@ async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore
     };
     match fs::read(&snapshot.location).await {
         Ok(bytes) => {
-            let store = InMemoryStore::from_snapshot(&bytes).with_context(|| {
-                format!(
-                    "failed to restore engine snapshot from {}",
-                    snapshot.location.display()
-                )
-            })?;
-            retire_snapshot_leases(&store).await.with_context(|| {
-                format!(
-                    "failed to retire prior embedded-engine leases from {}",
-                    snapshot.location.display()
-                )
-            })?;
+            let store = restore_maintenance_snapshot(&bytes)
+                .await
+                .with_context(|| {
+                    format!(
+                        "failed to restore engine snapshot from {}",
+                        snapshot.location.display()
+                    )
+                })?;
             info!(
                 snapshot_path = %snapshot.location.display(),
                 "restored engine snapshot"
@@ -2195,12 +3219,23 @@ async fn restore_snapshot_store(config: &TokeiraConfig) -> Result<(InMemoryStore
     }
 }
 
+// Snapshot owners have no expiry. Retire their leases on this private
+// copy before handing the restored store to the runtime.
+async fn restore_maintenance_snapshot(bytes: &[u8]) -> Result<InMemoryStore> {
+    let store = InMemoryStore::from_snapshot(bytes)?;
+    retire_snapshot_leases(&store).await?;
+    Ok(store)
+}
+
 async fn retire_snapshot_leases(store: &InMemoryStore) -> Result<()> {
     for lease in store
         .list_bundle_leases()
         .await
         .context("failed to list engine snapshot leases")?
     {
+        if lease.is_free() {
+            continue;
+        }
         let Some(owner) = lease.owner_node_id else {
             continue;
         };
@@ -2230,20 +3265,53 @@ async fn retire_snapshot_leases(store: &InMemoryStore) -> Result<()> {
     Ok(())
 }
 
-async fn persist_snapshot(store: &InMemoryStore, location: &Path) -> Result<()> {
+async fn persist_snapshot(
+    store: &InMemoryStore,
+    location: &Path,
+    called_off: &CancellationToken,
+) -> Result<()> {
     let bytes = store
         .snapshot()
         .await
         .context("failed to capture engine snapshot")?;
-    write_snapshot_atomically(location, &bytes).await
+    write_snapshot_atomically(location, bytes, called_off).await
 }
 
-async fn write_snapshot_atomically(location: &Path, bytes: &[u8]) -> Result<()> {
+/// Replace the snapshot at `location` by `bytes`, by all of them or none.
+///
+/// Once the write is `called_off`, it ends at its next step and removes its
+/// temporary file. If it went on, a write that a disk held up could later replace
+/// the newer snapshot of an engine that has opened the same file since. Only the
+/// rename at its end can't be called off ([`replace_snapshot`]).
+async fn write_snapshot_atomically(
+    location: &Path,
+    bytes: Vec<u8>,
+    called_off: &CancellationToken,
+) -> Result<()> {
+    let location = location.to_path_buf();
+    let called_off = called_off.clone();
+    // The clean-up too is done on the thread that the disk may hold up. Whoever
+    // calls the write off can't wait for the disk, and doesn't know how far the
+    // write has got.
+    tokio::task::spawn_blocking(move || replace_snapshot(&location, &bytes, &called_off))
+        .await
+        .context("the engine snapshot's write ended early")?
+}
+
+/// [`write_snapshot_atomically`] on a thread that may block.
+///
+/// The last look at `called_off` comes just before the rename. If the thread
+/// pauses between the two, or the disk hangs on the rename, this snapshot can still
+/// replace a newer one. Nothing can take a rename back.
+fn replace_snapshot(location: &Path, bytes: &[u8], called_off: &CancellationToken) -> Result<()> {
+    // Before anything is created: a hung disk can keep a write from beginning
+    // until long after it was called off.
+    ensure!(!called_off.is_cancelled(), "the write was called off");
     if let Some(parent) = location
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
     {
-        fs::create_dir_all(parent).await.with_context(|| {
+        std::fs::create_dir_all(parent).with_context(|| {
             format!(
                 "failed to create engine snapshot directory {}",
                 parent.display()
@@ -2259,45 +3327,52 @@ async fn write_snapshot_atomically(location: &Path, bytes: &[u8]) -> Result<()> 
     temporary_name.push(format!(".tmp-{}-{sequence}", std::process::id()));
     let temporary = PathBuf::from(temporary_name);
 
-    let write_result: Result<()> = async {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)
-            .await
+    let replaced = stage_snapshot(&temporary, bytes, called_off).and_then(|()| {
+        std::fs::rename(&temporary, location)
+            .with_context(|| format!("failed to replace engine snapshot {}", location.display()))
+    });
+    if replaced.is_err() {
+        // Cleanup is best-effort and intentionally targets only the unique
+        // staging file created above; the prior complete snapshot stays intact.
+        let _ = std::fs::remove_file(&temporary);
+    }
+    replaced
+}
+
+/// Write `bytes` to the `temporary` file, whole and on the disk, or fail. It also
+/// fails once the write has been `called_off`.
+fn stage_snapshot(temporary: &Path, bytes: &[u8], called_off: &CancellationToken) -> Result<()> {
+    // A write that is called off still finishes the step it is in, and a host that
+    // drops its runtime waits for that. So each piece goes to the disk by itself. A
+    // single flush at the end would be one step for the whole file: 0.8 s for 1 GiB
+    // on a disk that did a piece of this size in 0.03 s, in the same time overall.
+    // Smaller pieces hardly shortened a step there, and made the write slower.
+    const PIECE: usize = 16 << 20;
+    let mut file = std::fs::File::create(temporary).with_context(|| {
+        format!(
+            "failed to create temporary engine snapshot {}",
+            temporary.display()
+        )
+    })?;
+    for piece in bytes.chunks(PIECE) {
+        ensure!(!called_off.is_cancelled(), "the write was called off");
+        file.write_all(piece)
+            .and_then(|()| file.sync_data())
             .with_context(|| {
                 format!(
-                    "failed to create temporary engine snapshot {}",
+                    "failed to write temporary engine snapshot {}",
                     temporary.display()
                 )
             })?;
-        file.write_all(bytes).await.with_context(|| {
-            format!(
-                "failed to write temporary engine snapshot {}",
-                temporary.display()
-            )
-        })?;
-        file.sync_all().await.with_context(|| {
-            format!(
-                "failed to sync temporary engine snapshot {}",
-                temporary.display()
-            )
-        })?;
-        drop(file);
-        fs::rename(&temporary, location)
-            .await
-            .with_context(|| format!("failed to replace engine snapshot {}", location.display()))?;
-        Ok(())
     }
-    .await;
-
-    if write_result.is_err() {
-        // Cleanup is best-effort and intentionally targets only the unique
-        // staging file created above; the prior complete snapshot stays intact.
-        let _ = fs::remove_file(&temporary).await;
-    }
-    write_result
+    file.sync_all().with_context(|| {
+        format!(
+            "failed to sync temporary engine snapshot {}",
+            temporary.display()
+        )
+    })?;
+    ensure!(!called_off.is_cancelled(), "the write was called off");
+    Ok(())
 }
 
 fn embedded_config(mut config: TokeiraConfig) -> Result<TokeiraConfig> {
@@ -2327,18 +3402,21 @@ impl TemporalEndpoint {
         &self,
         request: InProcessGrpcRequest,
     ) -> Result<InProcessGrpcResponse, tonic::Status> {
-        tokio::select! {
-            biased;
-            _ = self.shutdown.cancelled() => {
-                Err(tonic::Status::unavailable("embedded Tokeira engine is shut down"))
-            }
-            response = self.service.call(request) => response,
+        if self.shutdown.is_cancelled() {
+            return Err(tonic::Status::unavailable(
+                "embedded Tokeira engine is shut down",
+            ));
         }
+        self.service
+            .call_until(request, self.shutdown.cancelled())
+            .await
     }
 
     /// Whether the engine that owns this endpoint has begun shutdown.
     pub fn is_shutdown(&self) -> bool {
-        self.shutdown.is_cancelled()
+        // An engine that shuts down refuses new calls first, and lets go of
+        // the open ones seconds later. One that is dropped does both at once.
+        !self.service.admits_calls() || self.shutdown.is_cancelled()
     }
 
     /// Build the Temporal Rust SDK callback service for this endpoint.
@@ -2377,6 +3455,10 @@ const EMBEDDED_NEXUS_CALLBACK_BASE: &str = "http://tokeira-engine.invalid";
 /// Completion client that keeps `temporal://system` callbacks inside the engine
 /// while retaining the normal HTTP client for explicitly external callback URLs.
 struct InProcessNexusCompletionClient {
+    // The routing marker must stay distinct from external URLs. Errors name
+    // the local frontend that would receive the POST over HTTP
+    // (components/callbacks/request.go:79-86 and common/nexus/routes.go:35 @ v1.32.0).
+    local_callback_url: String,
     runtime: RwLock<Option<Weak<dyn WorkflowRuntimeApi>>>,
     http: HttpNexusCompletionClient,
 }
@@ -2389,18 +3471,11 @@ impl std::fmt::Debug for InProcessNexusCompletionClient {
 }
 
 impl InProcessNexusCompletionClient {
-    #[cfg(any(test, feature = "test-support"))]
-    fn for_manual_stack() -> Self {
+    fn new(local_base: &str, http: HttpNexusCompletionClient) -> Self {
         Self {
             runtime: RwLock::new(None),
-            http: HttpNexusCompletionClient::for_manual_stack(),
-        }
-    }
-
-    fn new() -> Self {
-        Self {
-            runtime: RwLock::new(None),
-            http: HttpNexusCompletionClient::new(),
+            local_callback_url: system_callback_post_url(local_base),
+            http,
         }
     }
 
@@ -2424,13 +3499,49 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
         completion: NexusCompletion,
         links: &[Link],
     ) -> Result<CompletionDeliveryOutcome> {
+        let context = CompletionContext {
+            header: &BTreeMap::new(),
+            links,
+            start_time: None,
+            close_time: None,
+        };
+        self.complete_with_context(url, token, operation_token, completion, &context)
+            .await
+    }
+
+    async fn complete_with_context(
+        &self,
+        url: &str,
+        token: &str,
+        operation_token: &str,
+        completion: NexusCompletion,
+        context: &CompletionContext<'_>,
+    ) -> Result<CompletionDeliveryOutcome> {
         if url != system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE) {
             return self
                 .http
-                .complete_operation(url, token, operation_token, completion, links)
+                .complete_with_context(url, token, operation_token, completion, context)
                 .await;
         }
 
+        let state = completion.operation_state();
+        let (body, content) = match completion {
+            NexusCompletion::Succeeded(payloads) => nexus_payload_to_body(&payloads),
+            NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
+                (body, nexus_content_type_header(Some("application/json")))
+            }
+        };
+        let headers = match nexus_completion_headers(
+            &self.local_callback_url,
+            state,
+            token,
+            operation_token,
+            &content,
+            context,
+        ) {
+            Ok(headers) => headers,
+            Err(outcome) => return Ok(outcome),
+        };
         let runtime = self
             .runtime
             .read()
@@ -2442,31 +3553,35 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
             });
         };
 
-        let state = completion.operation_state();
-        let (body, content_type) = match completion {
-            NexusCompletion::Succeeded(payloads) => nexus_payload_to_body(&payloads),
-            NexusCompletion::Failed(body) | NexusCompletion::Canceled(body) => {
-                (body, Some("application/json".to_owned()))
+        // Read back what would have crossed HTTP, so the callback's own headers count here
+        // as they do on the listener.
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        let response = match callback_start(&headers) {
+            Ok(start) => {
+                handle_nexus_callback_with_start(
+                    runtime.as_ref(),
+                    header("user-agent"),
+                    header(TEMPORAL_CALLBACK_TOKEN_HEADER),
+                    header(NEXUS_OPERATION_TOKEN_HEADER),
+                    header(NEXUS_OPERATION_STATE_HEADER),
+                    &content_headers_after_http(nexus_content_headers(&headers)),
+                    &body,
+                    start,
+                )
+                .await
             }
+            Err(message) => CallbackResponse::bad_request(message),
         };
-        let response = handle_nexus_callback(
-            runtime.as_ref(),
-            Some(token),
-            Some(operation_token),
-            Some(state),
-            content_type.as_deref(),
-            &body,
-        )
-        .await;
         let detail = response
             .body
             .map(|body| String::from_utf8_lossy(&body).into_owned())
             .unwrap_or_else(|| format!("Nexus callback returned status {}", response.status));
         Ok(match response.status {
             200..=299 => CompletionDeliveryOutcome::Delivered,
-            400 | 401 | 403 | 404 | 409 | 501 => {
-                CompletionDeliveryOutcome::NonRetryableError { detail }
-            }
+            400 => CompletionDeliveryOutcome::NonRetryableError {
+                detail: format!("handler error (BAD_REQUEST): {detail}"),
+            },
+            401 | 403 | 404 | 409 | 501 => CompletionDeliveryOutcome::NonRetryableError { detail },
             _ => CompletionDeliveryOutcome::RetryableError { detail },
         })
     }
@@ -2475,9 +3590,9 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
 /// Handle returned by [`TokeiradHandle::start_in_memory`].
 ///
 /// Drop-safe: the inner server task receives a shutdown signal when the handle
-/// is dropped, after which the task completes on its own. For deterministic
-/// teardown (tests that want to assert a clean exit) call [`Self::shutdown`]
-/// explicitly.
+/// is dropped, after which the task completes on its own, once its open calls
+/// have ended. For deterministic teardown (tests that want to assert a clean
+/// exit) call [`Self::shutdown`] explicitly.
 ///
 /// The handle also exposes a [`log_sink`](Self::log_sink) that integration
 /// tests use to observe SDK-facing RPC activity (specifically the per-call
@@ -2487,14 +3602,17 @@ impl NexusCompletionClient for InProcessNexusCompletionClient {
 #[derive(Debug)]
 pub struct TokeiradHandle {
     bound_addr: SocketAddr,
-    shutdown_tx: Option<oneshot::Sender<()>>,
-    server_task: Option<JoinHandle<Result<()>>>,
+    /// The server and its stop. Dropping the stop ends the listener.
+    server: Option<(ServerStop, JoinHandle<Result<()>>)>,
     /// Cancellation token for background workers spawned by the facade.
     ///
     /// Kept alongside the server task so that dropping the handle cancels the
     /// membership client, routing subscription, projectors, and
     /// schedule engine in lockstep with the gRPC server shutdown.
     background_cancel: CancellationToken,
+    /// Gives this node's shards up before `background_cancel` ends the client
+    /// that holds them. Empty without a controller.
+    membership_stop: MembershipStop,
     log_broadcast: broadcast::Sender<LogEvent>,
     /// In-memory snapshot policy, when configured. The final consistent cut
     /// runs in [`Self::shutdown`]; a plain drop cancels only (an async write
@@ -2557,16 +3675,32 @@ impl TokeiradHandle {
             .context("invalid in-memory server config")?;
         let effective_config = Arc::new(config);
         let (
-            (server_task, bound_addr, shutdown_tx, background_cancel, log_broadcast, _recorder),
+            (
+                server_task,
+                bound_addr,
+                server_stop,
+                background_cancel,
+                log_broadcast,
+                _recorder,
+                membership_stop,
+                _upgrade,
+            ),
             snapshot_policy,
             // Storage in memory has nothing to give back.
             _node_storage,
-        ) = build_and_serve(addr, effective_config, extensions).await?;
+        ) = build_and_serve(
+            addr,
+            effective_config,
+            extensions,
+            // The caller ends the start by dropping it.
+            &AloneStart::default(),
+        )
+        .await?;
         Ok(Self {
             bound_addr,
-            shutdown_tx: Some(shutdown_tx),
-            server_task: Some(server_task),
+            server: Some((server_stop, server_task)),
             background_cancel,
+            membership_stop,
             log_broadcast,
             snapshot_policy,
         })
@@ -2610,6 +3744,10 @@ impl TokeiradHandle {
     /// one from its seed, because the controller orders nodes by id and so
     /// places bundles by it, and gives a restarted node a new one, as a
     /// restarted process gets.
+    ///
+    /// Every id that the node draws while it runs, a new run's for one, follows
+    /// from `node_id`. Two starts must therefore never share a `node_id`: on one
+    /// store they would hand out the same ids twice.
     pub async fn start_in_memory_with_transport(
         store: InMemoryStore,
         transport: NodeTransport,
@@ -2645,7 +3783,7 @@ impl TokeiradHandle {
             Some(_) => Some(peer::bootstrap(config.infrastructure.peer.as_ref())?),
             None => None,
         };
-        let stack = build_in_memory_stack(
+        let stack = build_in_memory_stack_with_construction(
             StackTransport::Provided { transport, node_id },
             Arc::new(config),
             store,
@@ -2653,15 +3791,18 @@ impl TokeiradHandle {
             ChasmExtensions::default(),
             peer,
             clock,
+            tokeira_runtime::construction::RuntimeConstruction::default().with_ids_of(node_id),
         )
         .await?;
         let ConstructedStack::Network((
             server_task,
             bound_addr,
-            shutdown_tx,
+            server_stop,
             background_cancel,
             log_broadcast,
             _recorder,
+            membership_stop,
+            _upgrade,
         )) = stack
         else {
             return Err(anyhow!(
@@ -2670,9 +3811,9 @@ impl TokeiradHandle {
         };
         Ok(Self {
             bound_addr,
-            shutdown_tx: Some(shutdown_tx),
-            server_task: Some(server_task),
+            server: Some((server_stop, server_task)),
             background_cancel,
+            membership_stop,
             log_broadcast,
             snapshot_policy: None,
         })
@@ -2689,17 +3830,19 @@ impl TokeiradHandle {
         self.log_broadcast.subscribe()
     }
 
-    /// Signal the server to shut down, wait for the task to exit, and persist
-    /// the final snapshot when a snapshot policy is configured.
+    /// Stop the server, as `tokeirad` stops on SIGTERM, and persist the final
+    /// snapshot when a snapshot policy is configured.
+    ///
+    /// Open polls are answered at once, as at the end of their own time. Other
+    /// open calls get 5 seconds. A node with a controller gives up its shards
+    /// meanwhile, so that the other nodes take them at once. Dropping the
+    /// handle instead leaves them silent until their leases lapse.
     pub async fn shutdown(mut self) -> Result<()> {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
-        self.background_cancel.cancel();
-        if let Some(task) = self.server_task.take() {
-            task.await
-                .context("tokeirad server task panicked")?
-                .context("tokeirad server task returned an error")?;
+        if let Some((stop, server)) = self.server.take() {
+            let membership = std::mem::take(&mut self.membership_stop);
+            stop.run(server, membership, None, &self.background_cancel)
+                .await
+                .server?;
         }
         match self.snapshot_policy.take() {
             Some(policy) => finish_snapshot_policy(policy).await,
@@ -2710,12 +3853,10 @@ impl TokeiradHandle {
 
 impl Drop for TokeiradHandle {
     fn drop(&mut self) {
-        if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.send(());
-        }
+        // This ends the listener too. The server task is not awaited here;
+        // callers who need deterministic teardown call `shutdown` explicitly.
+        // Tokio will reap the task.
         self.background_cancel.cancel();
-        // Server task is not awaited here; callers who need deterministic
-        // teardown call `shutdown` explicitly. Tokio will reap the task.
     }
 }
 
@@ -2804,10 +3945,11 @@ fn warn_retired_conn_lease_table(config: &TokeiraConfig) -> bool {
 ///
 /// Parses `TokeiraConfig` from the CLI arguments, handles `--dump-config`, and
 /// serves the gRPC stack on `infrastructure.network.grpc_addr` until ctrl-C
-/// or SIGTERM, then drains gracefully: in-flight requests finish, background
-/// work is cancelled, and before exit a DSQL node shuts its connections down,
-/// after releasing its owner claim if it runs without a controller, while an
-/// in-memory node with a snapshot policy persists the final consistent cut.
+/// or SIGTERM, then stops: open polls are answered at once, other requests in
+/// flight get 5 seconds, a node with a controller gives its shards back and one
+/// without its owner claim, and background work is cancelled. Before exit a DSQL
+/// node shuts its connections down, while an in-memory node with a snapshot
+/// policy persists the final consistent cut.
 pub async fn run_from_cli(cli: Cli) -> Result<()> {
     run_from_cli_with_extensions(cli, ChasmExtensions::default()).await
 }
@@ -2840,7 +3982,6 @@ async fn serve_from_cli(
                 println!("{}", peer::generate(&out)?);
                 Ok(())
             }
-            CliCommand::Storage { command } => storage_maintenance::run(command).await,
         };
     }
     if cli.version {
@@ -2885,45 +4026,190 @@ async fn serve_from_cli(
         })?;
     info!(config_source = %config_source, "loaded tokeirad configuration");
 
-    let (
-        (server_task, bound_addr, shutdown_tx, background_cancel, _log_broadcast, wire_recorder),
-        snapshot_policy,
-        node_storage,
-    ) = build_and_serve(addr, effective_config, extensions).await?;
-    readiness.mark_started();
-    info!("tokeirad gRPC server listening on {bound_addr}");
-    if let Some(listening) = listening {
-        // A caller that has stopped waiting doesn't stop the daemon.
-        let _ = listening.send(bound_addr);
-    }
-
     // Daemon-only signal handling. The embedded facade (`Engine`) deliberately
     // installs no handlers and no process observability: an embedded host owns
     // its process lifecycle, and a library that grabs SIGTERM would race the
     // host's own shutdown sequence. Only this served entrypoint reacts to
-    // ctrl-C/SIGTERM, and the reaction is the graceful drain: stop accepting
-    // connections via the listener's shutdown oneshot, await in-flight
-    // requests, cancel background work, give the node's DSQL claim and
-    // connections back, then take the final snapshot below. When the claim was
-    // lost, the claim's task started this drain, and the node exits with that
-    // error.
-    let (serve_result, storage_result) = node_stop::serve_until_stopped(
+    // ctrl-C/SIGTERM. It listens from before the start, because a start can
+    // take minutes and holds the cluster's claim for most of them.
+    let stop = start_stop::stop_on_signal();
+    let start = AloneStart::new(stop.clone());
+    let serving = serve_process(
+        addr,
+        effective_config,
+        extensions,
+        start,
+        &readiness,
+        listening,
+    );
+    // One signal covers the drain, the wait after a release and every later
+    // build as well as the first start.
+    start_stop::telling_a_stop(&readiness, &stop, serving).await
+}
+
+async fn serve_process(
+    addr: SocketAddr,
+    config: Arc<TokeiraConfig>,
+    extensions: ChasmExtensions,
+    mut start: AloneStart,
+    readiness: &observability::TokeiradReadiness,
+    mut listening: Option<oneshot::Sender<SocketAddr>>,
+) -> Result<()> {
+    let mut warm = None;
+    loop {
+        let telling = readiness.follow_start(&start);
+        let built = Box::pin(build_over_store(
+            addr,
+            config.clone(),
+            extensions.clone(),
+            &start,
+            &mut warm,
+        ))
+        .await;
+        let (stack, snapshot_policy, mut node_storage) = match built {
+            Ok(built) => built,
+            Err(error) => {
+                telling.abort();
+                let _ = telling.await;
+                if let Some(StoppedDuringStart { step }) = error.downcast_ref() {
+                    info!(step, "stopped during the start");
+                    return Ok(());
+                }
+                if let Some(holder) = error.downcast_ref::<successor::TakenOver>() {
+                    readiness.handed_over(&holder.0);
+                    // A busy take can leave a stand-in listening. Drop it
+                    // before waiting forever for a supervisor to stop us.
+                    let stop = start.stop().clone();
+                    drop(start);
+                    holder.idle(&stop).await;
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        let bound_addr = stack.1;
+        let serving = serve_stack(
+            &start,
+            readiness,
+            listening.take(),
+            stack,
+            &mut node_storage,
+        )
+        .await;
+        // A delayed shard report from this hold must never reach the next.
+        telling.abort();
+        let _ = telling.await;
+        if let Ok(Some(released)) = serving
+            && !start.stop().is_cancelled()
+        {
+            start = start.after_handover(
+                released,
+                bound_addr,
+                config.infrastructure.placement.shard_count,
+            );
+            continue;
+        }
+        if let Some(storage) = node_storage {
+            storage.close().await;
+        }
+        // The final consistent cut runs after the drain regardless of how the
+        // server exited, so an error exit still leaves the freshest snapshot. A
+        // snapshot failure must not mask the server's own exit status; it is
+        // surfaced only after that status is known good.
+        let snapshot_result = match snapshot_policy {
+            Some(policy) => finish_snapshot_policy(policy).await,
+            None => Ok(()),
+        };
+
+        serving?;
+        return snapshot_result;
+    }
+}
+
+async fn serve_stack(
+    start: &AloneStart,
+    readiness: &observability::TokeiradReadiness,
+    listening: Option<oneshot::Sender<SocketAddr>>,
+    stack: ServerStack,
+    node_storage: &mut Option<NodeStorage>,
+) -> Result<Option<tokio::time::Instant>> {
+    let stop = start.stop();
+    let (
         server_task,
-        shutdown_tx,
+        bound_addr,
+        server_stop,
         background_cancel,
-        node_storage,
-        node_stop::stop_signal(),
-    )
-    .await;
-    // The final consistent cut runs after the drain regardless of how the
-    // server exited, so an error exit still leaves the freshest snapshot. A
-    // snapshot failure must not mask the server's own exit status; it is
-    // surfaced only after that status is known good.
-    let snapshot_result = match snapshot_policy {
-        Some(policy) => finish_snapshot_policy(policy).await,
-        None => Ok(()),
+        _log_broadcast,
+        wire_recorder,
+        membership_stop,
+        upgrade,
+    ) = stack;
+    // A process that runs alone counts as started once each shard has been tried.
+    // Its server runs already, and a stop doesn't wait for that. All others have
+    // started by now.
+    let serving_ended = server_stop.begun();
+    let started = async {
+        start.every_shard_tried().await;
+        // A process that must end drains at once below. Nobody may call it ready
+        // in between.
+        let must_end =
+            stop.is_cancelled() || serving_ended.is_cancelled() || background_cancel.is_cancelled();
+        if !must_end {
+            readiness.mark_started(upgrade, background_cancel.clone());
+            readiness.tell_start(start);
+        }
+        info!("tokeirad gRPC server listening on {bound_addr}");
+        let _following = readiness.follow_stop(&membership_stop, background_cancel.clone());
+        if let Some(listening) = listening {
+            // A caller that has stopped waiting doesn't stop the daemon.
+            let _ = listening.send(bound_addr);
+        }
+        std::future::pending::<Infallible>().await
     };
 
+    // The same stop as during the start, also when it came at its very end. Or
+    // the server has stopped by itself: it failed, the node lost its claim on
+    // the store, or it found that it must not go on. The rest of the node ends
+    // the same way then, and a lost claim is the error that it exits with.
+    let requested = async {
+        match node_storage
+            .as_mut()
+            .and_then(|storage| storage.claim.as_mut())
+        {
+            Some(claim) => claim.requested().await,
+            None => std::future::pending().await,
+        }
+    };
+    let handover = tokio::select! {
+        // Announce a completed start, but let any reason to exit win
+        // over a simultaneous request.
+        biased;
+        never = started => match never {},
+        () = stop.cancelled() => None,
+        () = serving_ended.cancelled() => None,
+        owner = requested => Some(owner),
+    };
+    if let Some(owner) = &handover {
+        readiness.handed_over(owner);
+        info!("handing over to {owner}");
+    } else {
+        readiness.mark_stopping();
+        info!("draining tokeirad");
+    }
+    let (
+        Stopped {
+            server: serve_result,
+            claim: claim_result,
+        },
+        released,
+    ) = server_stop
+        .drain(
+            server_task,
+            membership_stop,
+            node_storage.as_mut(),
+            &background_cancel,
+        )
+        .await;
     // Tier-2 conformance evidence export. When the wire-coverage recorder is present (the
     // conformance flag was set), snapshot the observed `(wire_method, status_code)` set
     // after the server has stopped serving and write it as pretty JSON for the Rust report
@@ -2944,9 +4230,14 @@ async fn serve_from_cli(
     }
 
     serve_result?;
-    storage_result?;
-    snapshot_result?;
-    Ok(())
+    claim_result?;
+    if handover.is_some() && !stop.is_cancelled() {
+        // Cancelling the background token only asks the tasks to end. All
+        // must have joined before this director admits a different hold.
+        start.end_build().await?;
+        return Ok(Some(released));
+    }
+    Ok(None)
 }
 
 /// Snapshot the recorder and write the wire-coverage record to `path` as pretty JSON.
@@ -3045,20 +4336,63 @@ fn render_build_info(verbose: bool, json: bool) -> String {
 /// What [`build_and_serve`] hands back to the
 /// caller after the gRPC stack is spawned.
 ///
-/// The final element — the optional `Arc<WireCoverageRecorder>` — is the Tier-2
+/// The optional `Arc<WireCoverageRecorder>` is the Tier-2
 /// conformance recorder handle. It is `Some` only when the conformance flag is set (see
 /// [`wire_coverage_enabled`]); the caller snapshots it after the server task completes to
 /// export wire-coverage evidence. It is carried as a tuple element rather than threaded
 /// into [`TokeiradHandle`] because only the CLI entrypoint exports the evidence — the
 /// in-memory test facade ignores it.
+///
+/// Whoever ends the node runs the `ServerStop`. It takes the server's task, the
+/// `MembershipStop`, which gives up the node's shards, and the background token,
+/// and ends them in their order.
+///
+/// The `NodeUpgrade` is what the node's readiness goes by, for a node with a
+/// placement controller. Only the CLI entrypoint has a readiness endpoint, so
+/// the other callers drop it, and the node logs what it sees of an upgrade all
+/// the same.
 type ServerStack = (
     JoinHandle<Result<()>>,
     SocketAddr,
-    oneshot::Sender<()>,
+    ServerStop,
     CancellationToken,
     broadcast::Sender<LogEvent>,
     Option<Arc<WireCoverageRecorder>>,
+    MembershipStop,
+    Option<NodeUpgrade>,
 );
+
+// The embedded transport uses port zero and a wildcard listener does not
+// identify a reachable host. Neither is an address to advertise to operators.
+fn frontend_address(addr: SocketAddr) -> String {
+    if addr.ip().is_unspecified() || addr.port() == 0 {
+        String::new()
+    } else {
+        addr.to_string()
+    }
+}
+
+// Every cluster answer comes from the configuration that this node runs with. One
+// setting chooses the store for executions and for visibility, so it names both.
+fn operator_catalog(
+    config: &TokeiraConfig,
+    advertised_addr: SocketAddr,
+) -> Result<InMemoryOperatorApi> {
+    let infrastructure = &config.infrastructure;
+    Ok(InMemoryOperatorApi::new(
+        infrastructure.cluster_name.clone(),
+        tokeira_build_info::SERVER_VERSION,
+    )
+    .with_cluster_metadata(
+        i32::try_from(infrastructure.placement.shard_count)
+            .context("history shard count exceeds the Temporal API range")?,
+        frontend_address(advertised_addr),
+        match infrastructure.storage {
+            ConfigStorageKind::InMemory => "in-memory",
+            ConfigStorageKind::Dsql => "dsql",
+        },
+    ))
+}
 
 #[derive(Debug)]
 enum StackTransport {
@@ -3078,6 +4412,40 @@ enum StackTransport {
 type ServedIncoming =
     Pin<Box<dyn tokio_stream::Stream<Item = std::io::Result<ServedConnection>> + Send>>;
 
+/// Where a listener-backed node will get its connections, before it takes any.
+enum Accepting {
+    /// Its reserved address, to which nobody can connect yet.
+    Tcp(TcpSocket),
+    /// A successor's address, at which its stand-in answers, and the node's own
+    /// handle of the socket that listens there.
+    InPlaceOf(Arc<StandIn>, TcpListener),
+    /// The supplied network, which keeps them until the node takes them.
+    Pipes(mpsc::Receiver<tokio::io::DuplexStream>),
+}
+
+impl Accepting {
+    fn begin(self) -> std::io::Result<ServedIncoming> {
+        Ok(match self {
+            Self::Tcp(socket) => Box::pin(
+                connection::tcp_incoming(connection::listen(socket)?)
+                    .map(|accepted| accepted.map(ServedConnection::Tcp)),
+            ),
+            // This can't fail. A connection that comes in between waits in the
+            // socket's queue.
+            Self::InPlaceOf(stand_in, listener) => {
+                stand_in.leave();
+                Box::pin(
+                    connection::tcp_incoming(listener)
+                        .map(|accepted| accepted.map(ServedConnection::Tcp)),
+                )
+            }
+            Self::Pipes(pipes) => {
+                Box::pin(ReceiverStream::new(pipes).map(|pipe| Ok(ServedConnection::Pipe(pipe))))
+            }
+        })
+    }
+}
+
 #[derive(Debug)]
 enum ConstructedStack {
     Network(ServerStack),
@@ -3093,11 +4461,15 @@ struct EmbeddedStack {
     chasm_engine: Arc<tokeira_runtime::chasm::ChasmEngine>,
     registry: Arc<tokeira_chasm::Registry>,
     service: InProcessGrpcService,
+    call_waits: CallWaits,
     background_cancel: CancellationToken,
     log_broadcast: broadcast::Sender<LogEvent>,
     recovery_task: Option<JoinHandle<Result<()>>>,
     runtime_tasks: RuntimeShutdownHandle,
     engine_tasks: RuntimeShutdownHandle,
+    /// What an engine that takes its shards itself still has to do. Its tasks
+    /// end if this is dropped.
+    last_steps: Option<LastSteps>,
     shard_cleanup: Option<CleanupAction>,
 }
 
@@ -3133,13 +4505,6 @@ impl Drop for StackStartupGuard {
     }
 }
 
-#[derive(Clone, Debug)]
-struct SelfAssignedShardLease {
-    shard_id: ShardId,
-    owner: String,
-    epoch: ShardEpoch,
-}
-
 impl std::fmt::Debug for EmbeddedStack {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -3148,6 +4513,7 @@ impl std::fmt::Debug for EmbeddedStack {
             .field("background_cancel", &self.background_cancel)
             .field("runtime_tasks", &self.runtime_tasks)
             .field("engine_tasks", &self.engine_tasks)
+            .field("last_steps", &self.last_steps)
             .field("has_shard_cleanup", &self.shard_cleanup.is_some())
             .finish_non_exhaustive()
     }
@@ -3155,72 +4521,346 @@ impl std::fmt::Debug for EmbeddedStack {
 
 /// Default maximum identifier length for standalone-activity ids, mirroring
 /// Temporal's `MaxIDLengthLimit` default of `1000` (`common/dynamicconfig` @
-/// v1.31.0). Used to validate standalone-activity ids at the edge.
+/// v1.32.0). Used to validate standalone-activity ids at the edge.
 const DEFAULT_MAX_ID_LENGTH: usize = 1000;
 
-/// Refuse a migration policy a listener-backed distributed node doesn't
-/// honour, before it connects to anything.
+const SCHEMA_PREPARE_POLL_INTERVAL: StdDuration = StdDuration::from_secs(2);
+// Even successful DDL can invalidate a session's catalog, and any connection
+// can be lost. Bound the number of consecutive polls that end in such a way.
+const SCHEMA_PREPARE_FAILURE_LIMIT: u32 = 10;
+/// How long the schema check of a server's start waits for a connection. The
+/// next step of the start, the claim, goes on trying for as long.
 ///
-/// A distributed node never migrates the schema it shares with every other
-/// node: migrating stays the operator's explicit `tkr schema setup` (root
-/// `AGENTS.md` §4). So an absent or `validate_only` policy selects the startup
-/// check, and `automatic` is refused rather than quietly read as
-/// `validate_only`.
-fn refuse_distributed_migration_policy(config: &TokeiraConfig) -> Result<()> {
-    match config.infrastructure.dsql.migration_policy {
-        None | Some(DsqlMigrationPolicy::ValidateOnly) => Ok(()),
-        Some(DsqlMigrationPolicy::Automatic) => Err(anyhow!(
-            "infrastructure.dsql.migration_policy = \"automatic\" is not supported by \
-             listener-backed distributed DSQL: a distributed tokeirad never migrates the \
-             schema it shares with other nodes. Apply migrations with `tkr schema setup`, \
-             then set the policy to \"validate_only\" or remove it"
-        )),
+/// The connections of a killed process count as allocated until its entry has
+/// lapsed, half a minute or more after the kill, so a process that is started
+/// again at once can get its first one late. Giving up before that would only
+/// make the service wait for yet another start.
+const SCHEMA_CONNECTION_WAIT: StdDuration = node_claim::ACQUIRE_WINDOW;
+/// How long that wait has lasted when the log says so. Most starts have a
+/// connection at once.
+const SCHEMA_CONNECTION_WAIT_TOLD: StdDuration = StdDuration::from_secs(1);
+/// The steps of a start in which it can be stopped before it has a schema.
+const CHECKING_SCHEMA: &str = "checking the DSQL schema";
+const PREPARING_SCHEMA: &str = "preparing the DSQL schema";
+
+#[derive(Debug, PartialEq, Eq)]
+enum ListenerSchemaAction {
+    Admit(u32),
+    Prepare,
+}
+
+fn listener_schema_action(
+    decision: SchemaDecision,
+    policy: Option<DsqlMigrationPolicy>,
+) -> Result<ListenerSchemaAction> {
+    match decision {
+        SchemaDecision::Prepare { current, target } => {
+            if policy == Some(DsqlMigrationPolicy::ValidateOnly) {
+                return Err(anyhow!(
+                    "tokeirad refuses to start with infrastructure.dsql.migration_policy = \"validate_only\". \
+                     The served DSQL store at V{current} lacks migrations through V{target}. \
+                     Remove the setting or run `tkr schema setup` to prepare them while the older release keeps serving"
+                ));
+            }
+            Ok(ListenerSchemaAction::Prepare)
+        }
+        // Only an embedded engine or explicit setup may create a store.
+        SchemaDecision::Initialize { target } => {
+            distributed_schema_admission(SchemaDecision::MigrationRequired { current: 0, target })
+                .map(ListenerSchemaAction::Admit)
+        }
+        SchemaDecision::Migrate { from, to } => {
+            distributed_schema_admission(SchemaDecision::MigrationRequired {
+                current: from,
+                target: to,
+            })
+            .map(ListenerSchemaAction::Admit)
+        }
+        other => distributed_schema_admission(other).map(ListenerSchemaAction::Admit),
     }
 }
 
-/// Check a listener-backed distributed node's DSQL schema against its
-/// release's schema contract, without changing it, and refuse unless the
-/// release can run on it.
+/// Wait for a served store to be ready before taking ownership. A live
+/// holder needs no separate timeout because older nodes keep serving.
+/// A dead holder's lease expires after six minutes, allowing takeover.
+/// Returns whether this release's migrations were recorded already.
 ///
-/// The assessment is the embedded engine's (`apply_embedded_schema`) under the
-/// validate-only policy. It uses the runner over the compiled-in migrations,
-/// from which the release's contract is computed; the store's own runner reads
-/// a migrations directory. Its one connection comes from the store's
-/// coordinated reservoir, so the check keeps to DSQL's connection limits like
-/// every other read.
-async fn check_distributed_schema(dsql_store: &DsqlStore) -> Result<()> {
+/// A node that has no connection waits for one, for [`SCHEMA_CONNECTION_WAIT`] at
+/// a time, and then refuses to start.
+///
+/// `stop` ends each of these waits at once. This node's own preparation first
+/// finishes its step and releases its lease. The next start would otherwise wait
+/// for that lease to expire, and if this is the only node nothing would serve
+/// meanwhile.
+async fn prepare_listener_schema(
+    store: &DsqlStore,
+    policy: Option<DsqlMigrationPolicy>,
+    shard_count: u32,
+    stop: &CancellationToken,
+) -> Result<bool> {
     let contract = MigrationRunner::compatibility_contract();
-    let decision = {
-        let mut permit = dsql_store
-            .connection_director()
-            .acquire(DbClass::Control)
-            .await?;
-        MigrationRunner::embedded()
-            .assess_connection(
-                permit.connection()?,
-                &contract,
-                SchemaMigrationPolicy::ValidateOnly,
-            )
-            .await
-            .context("failed to read the DSQL schema's migration ledger")?
+    let runner = MigrationRunner::embedded();
+    let schema = ListenerSchema {
+        store,
+        runner,
+        contract: &contract,
+        policy,
+        shard_count,
+        owner: IncarnationId::new(),
     };
-    let current = distributed_schema_admission(decision)?;
+    let current = poll_listener_schema(schema, stop).await?;
     info!(
         schema_version = current,
         target_version = contract.target_version,
         maximum_readable_version = contract.maximum_readable_version,
         "DSQL schema check passed"
     );
+    Ok(migrations_recorded(current, &contract))
+}
+
+/// Whether a store that this release runs on, with this recorded version, is
+/// past the point where an older one could still start. A prepared store has a
+/// lower version than the target. A later release that this one can still read
+/// may have recorded a higher one.
+fn migrations_recorded(current: u32, contract: &SchemaCompatibilityContract) -> bool {
+    current >= contract.target_version
+}
+
+trait ListenerSchemaStore {
+    type Permit;
+    async fn acquire(&mut self) -> Result<Self::Permit>;
+    /// Read the schema and say what is to be done about it.
+    async fn assess(&mut self, permit: &mut Self::Permit) -> Result<ListenerSchemaAction>;
+    /// Prepare the schema. A cancelled `stop` ends that after the step under
+    /// way, and with the lease released.
+    async fn prepare(&mut self, permit: &mut Self::Permit, stop: &CancellationToken) -> Result<()>;
+    /// Give back a connection that was lost, so that nothing uses it again.
+    fn discard(&mut self, permit: Self::Permit);
+}
+
+struct ListenerSchema<'a> {
+    store: &'a DsqlStore,
+    runner: MigrationRunner,
+    contract: &'a SchemaCompatibilityContract,
+    policy: Option<DsqlMigrationPolicy>,
+    shard_count: u32,
+    /// Holds the lease on the preparation in every round of this start. A round
+    /// that lost its connection leaves the lease held, and the next one mustn't
+    /// wait for it.
+    owner: IncarnationId,
+}
+
+impl ListenerSchemaStore for ListenerSchema<'_> {
+    type Permit = DsqlPermit;
+
+    async fn acquire(&mut self) -> Result<DsqlPermit> {
+        let director = self.store.connection_director();
+        let deadline = tokio::time::Instant::now() + SCHEMA_CONNECTION_WAIT;
+        let mut waiting = pin!(director.acquire_control(deadline));
+        let soon = tokio::time::timeout(SCHEMA_CONNECTION_WAIT_TOLD, &mut waiting);
+        if let Ok(permit) = soon.await {
+            return permit;
+        }
+        info!(
+            limit_seconds = SCHEMA_CONNECTION_WAIT.as_secs(),
+            "waiting for a DSQL connection to check the schema"
+        );
+        waiting.await
+    }
+
+    async fn assess(&mut self, permit: &mut DsqlPermit) -> Result<ListenerSchemaAction> {
+        // Automatic distinguishes a served store from incomplete creation.
+        // The listener still checks its policy before any write.
+        let decision = self
+            .runner
+            .assess_connection(
+                permit.connection()?,
+                self.contract,
+                SchemaMigrationPolicy::Automatic,
+            )
+            .await
+            .context("failed to read the DSQL schema's migration ledger")?;
+        let version = assessed_version(&decision);
+        let action = listener_schema_action(decision, self.policy)?;
+        check_store_upgrade(permit.connection()?, version, self.shard_count).await??;
+        Ok(action)
+    }
+
+    async fn prepare(&mut self, permit: &mut DsqlPermit, stop: &CancellationToken) -> Result<()> {
+        self.runner
+            .prepare_until(permit.connection()?, self.owner, || stop.is_cancelled())
+            .await?;
+        Ok(())
+    }
+
+    fn discard(&mut self, mut permit: DsqlPermit) {
+        permit.mark_bad();
+    }
+}
+
+/// One look at the schema, and its preparation if that is this node's to do.
+///
+/// The connection is back when this returns. During a wait local work can use
+/// it, and the reservoir can check or rotate it.
+async fn look_at_listener_schema(
+    store: &mut impl ListenerSchemaStore,
+    stop: &CancellationToken,
+) -> Result<Option<u32>> {
+    let mut permit = before_stop(stop, CHECKING_SCHEMA, store.acquire()).await?;
+    let mut result = check_listener_schema(store, &mut permit, stop).await;
+    if check_failed(&result, SchemaCompatibilityError::is_schema_conflict) {
+        // Reassess on the session whose catalog DSQL just refreshed.
+        result = check_listener_schema(store, &mut permit, stop).await;
+    }
+    if check_failed(&result, SchemaCompatibilityError::lost_connection) {
+        store.discard(permit);
+    }
+    result
+}
+
+/// The version to serve on, or `None` once this node has prepared the schema.
+async fn check_listener_schema<S: ListenerSchemaStore>(
+    store: &mut S,
+    permit: &mut S::Permit,
+    stop: &CancellationToken,
+) -> Result<Option<u32>> {
+    match before_stop(stop, CHECKING_SCHEMA, store.assess(permit)).await? {
+        ListenerSchemaAction::Admit(version) => Ok(Some(version)),
+        ListenerSchemaAction::Prepare => {
+            let preparing = store.prepare(permit, stop);
+            start_stop::end_at_stop(stop, PREPARING_SCHEMA, preparing).await?;
+            Ok(None)
+        }
+    }
+}
+
+fn check_failed(
+    result: &Result<Option<u32>>,
+    because: fn(&SchemaCompatibilityError) -> bool,
+) -> bool {
+    result.as_ref().is_err_and(|error| {
+        error
+            .downcast_ref::<SchemaCompatibilityError>()
+            .is_some_and(because)
+    })
+}
+
+async fn poll_listener_schema(
+    mut store: impl ListenerSchemaStore,
+    stop: &CancellationToken,
+) -> Result<u32> {
+    let mut waiting_for = None;
+    let mut failures = 0;
+    loop {
+        let error = match look_at_listener_schema(&mut store, stop).await {
+            Ok(Some(version)) => return Ok(version),
+            Ok(None) => {
+                // Our preparation completed. Confirm it without a poll delay.
+                failures = 0;
+                continue;
+            }
+            Err(error) => error,
+        };
+        match error.downcast_ref::<SchemaCompatibilityError>() {
+            Some(cause) if cause.is_schema_conflict() => {
+                failures += 1;
+                if failures >= SCHEMA_PREPARE_FAILURE_LIMIT {
+                    return Err(error.context(
+                        "The DSQL schema check failed ten times in a row, the last time on a \
+                         conflict. Start the node again. If this repeats, check whether another \
+                         process is changing the schema.",
+                    ));
+                }
+                info!(failures, "waiting after a DSQL schema conflict");
+            }
+            // Nothing says how far the work on that connection got. Another
+            // look on another connection does.
+            Some(cause) if cause.lost_connection() => {
+                failures += 1;
+                if failures >= SCHEMA_PREPARE_FAILURE_LIMIT {
+                    return Err(error.context(
+                        "The DSQL schema check failed ten times in a row, the last time because \
+                         it lost its connection. Start the node again. If this repeats, check the \
+                         network between this node and the DSQL cluster.",
+                    ));
+                }
+                tracing::warn!(
+                    failures,
+                    error = %format!("{error:#}"),
+                    "the DSQL schema check has lost its connection; trying again on another"
+                );
+            }
+            // The wait for it was the long one already.
+            _ if no_connection_free(&error) => {
+                return Err(error.context(format!(
+                    "The DSQL schema check got no connection for {} seconds. Start the node \
+                     again. If this repeats, look in the log for the reason why none opened, and \
+                     check the network between this node and the DSQL cluster.",
+                    SCHEMA_CONNECTION_WAIT.as_secs()
+                )));
+            }
+            Some(cause) if preparation_lease_lost(cause) => {
+                failures = 0;
+                info!("lost the DSQL preparation lease, waiting to check the schema again");
+            }
+            Some(SchemaCompatibilityError::ControlLease(ControlLeaseError::Busy {
+                owner_id,
+                expires_at,
+            })) => {
+                failures = 0;
+                if waiting_for.as_ref() != Some(owner_id) {
+                    let remaining = (*expires_at - time::OffsetDateTime::now_utc())
+                        .whole_seconds()
+                        .max(0);
+                    info!(holder = %owner_id, seconds_left = remaining, "waiting for DSQL schema preparation");
+                    waiting_for = Some(owner_id.clone());
+                }
+            }
+            _ => return Err(error),
+        }
+        before_stop(stop, CHECKING_SCHEMA, async {
+            tokio::time::sleep(SCHEMA_PREPARE_POLL_INTERVAL).await;
+            Ok(())
+        })
+        .await?;
+    }
+}
+
+// Maintenance may inspect a prepared store but must never prepare one.
+async fn check_distributed_schema(store: &DsqlStore) -> Result<()> {
+    let decision =
+        assess_read_only_schema(store, &MigrationRunner::compatibility_contract()).await?;
+    distributed_schema_admission(decision)?;
     Ok(())
 }
 
-/// Admit a listener-backed distributed node only to a schema that a
-/// validate-only assessment found compatible, returning its version.
-/// Otherwise return the refusal the node exits with: what it found and what
-/// to do about it.
+// Both openers need the same read-only evidence. Each interprets it for
+// its caller so a host never receives a daemon's migration instructions.
+async fn assess_read_only_schema(
+    store: &DsqlStore,
+    contract: &SchemaCompatibilityContract,
+) -> Result<SchemaDecision> {
+    let mut permit = store
+        .connection_director()
+        .acquire(DbClass::Control)
+        .await?;
+    MigrationRunner::embedded()
+        .assess_connection(
+            permit.connection()?,
+            contract,
+            SchemaMigrationPolicy::ValidateOnly,
+        )
+        .await
+        .context("failed to read the DSQL schema's migration ledger")
+}
+
+/// Return the ledger version a previous release sees, even when all
+/// objects above it have already been prepared.
 fn distributed_schema_admission(decision: SchemaDecision) -> Result<u32> {
     match decision {
-        SchemaDecision::Compatible { current, .. } => Ok(current),
+        SchemaDecision::Compatible { current, .. } | SchemaDecision::Prepared { current } => {
+            Ok(current)
+        }
         SchemaDecision::MigrationRequired { current: 0, target } => Err(anyhow!(
             "tokeirad refuses to start: the DSQL database has no Tokeira schema. Apply this \
              release's migrations, through V{target}, with `tkr schema setup`, then start \
@@ -3237,8 +4877,7 @@ fn distributed_schema_admission(decision: SchemaDecision) -> Result<u32> {
                     "a later release migrated it; run that release or a later one"
                 }
                 SchemaIncompatibilityCategory::BelowMinimum => {
-                    "it is older than this release migrates from; upgrade it through an \
-                     earlier release first"
+                    "it is older than this release migrates from. Serve the store once with Tokeira 0.9.1 first"
                 }
                 _ => {
                     "its migration ledger doesn't match this release's migrations; find out \
@@ -3255,12 +4894,12 @@ fn distributed_schema_admission(decision: SchemaDecision) -> Result<u32> {
         }
         // An assessment under the validate-only policy never initializes or
         // migrates; only the automatic policy decides either.
-        decision @ (SchemaDecision::Initialize { .. } | SchemaDecision::Migrate { .. }) => {
-            Err(anyhow!(
-                "tokeirad refuses to start: a validate-only schema assessment decided \
+        decision @ (SchemaDecision::Initialize { .. }
+        | SchemaDecision::Migrate { .. }
+        | SchemaDecision::Prepare { .. }) => Err(anyhow!(
+            "tokeirad refuses to start: a validate-only schema assessment decided \
                  {decision:?}"
-            ))
-        }
+        )),
     }
 }
 
@@ -3269,10 +4908,17 @@ fn distributed_schema_admission(decision: SchemaDecision) -> Result<u32> {
 /// Storage selection is driven only by `infrastructure.storage`: endpoint
 /// presence alone is not treated as intent. This keeps failed DSQL writeback
 /// and explicit in-memory deployments from being conflated. A DSQL node checks
-/// its schema before it builds anything ([`check_distributed_schema`]), and a
-/// DSQL node without a controller then takes its cluster's single-node claim
-/// ([`take_node_claim`]). A DSQL node's claim and connections are returned for
-/// the caller to give back when the node stops ([`node_stop`]).
+/// or prepares its schema before it builds anything
+/// ([`prepare_listener_schema`]), and a DSQL node without a controller then
+/// takes its cluster's single-node claim ([`take_node_claim`]). A DSQL node's
+/// claim and connections are returned for the caller to give back when the node
+/// stops ([`node_stop`]).
+///
+/// The [stop](AloneStart::stop) of `start` ends the start at any point, with a
+/// [`StoppedDuringStart`]. A claim that the node held by then is released, or
+/// left to expire where a release would be too early. A start that is complete is
+/// returned even if the stop has come, for the caller to stop as any other.
+/// However a start fails, a DSQL node's connections are shut down last.
 ///
 /// Factored out so both the CLI entrypoint and the in-memory facade share one
 /// bootstrap path. Deliberately long and sequential: each block mirrors the
@@ -3283,11 +4929,29 @@ async fn build_and_serve(
     addr: SocketAddr,
     effective_config: Arc<TokeiraConfig>,
     extensions: ChasmExtensions,
+    start: &AloneStart,
 ) -> Result<(
     ServerStack,
     Option<EngineSnapshotPolicy>,
     Option<NodeStorage>,
 )> {
+    build_over_store(addr, effective_config, extensions, start, &mut None).await
+}
+
+/// A process running alone retains the prepared store between builds. The
+/// repositories used by a stack belong to that hold alone.
+async fn build_over_store(
+    addr: SocketAddr,
+    effective_config: Arc<TokeiraConfig>,
+    extensions: ChasmExtensions,
+    start: &AloneStart,
+    warm: &mut Option<DsqlStore>,
+) -> Result<(
+    ServerStack,
+    Option<EngineSnapshotPolicy>,
+    Option<NodeStorage>,
+)> {
+    let stop = start.stop();
     // This is the existing single-node ownership decision, shared with peer
     // bootstrap. Membership size never grants the no-peer exemption.
     let no_controller = effective_config
@@ -3310,20 +4974,29 @@ async fn build_and_serve(
             // facade's snapshot mechanism exactly: restore at boot, periodic
             // persistence, and a final cut at shutdown all operate on the one
             // in-memory store.
-            let (store, restored) = restore_snapshot_store(&effective_config).await?;
+            let (store, restored) = before_stop(
+                stop,
+                "restoring the snapshot",
+                restore_snapshot_store(&effective_config),
+            )
+            .await?;
             snapshot_inputs = effective_config
                 .policy
                 .snapshot
                 .clone()
                 .map(|config| (store.clone(), config));
-            build_in_memory_stack(
-                StackTransport::Network(addr),
-                effective_config,
-                store,
-                restored,
-                extensions,
-                peer,
-                system_clock(),
+            before_stop(
+                stop,
+                start_stop::BUILDING,
+                Box::pin(build_in_memory_stack(
+                    StackTransport::Network(addr),
+                    effective_config,
+                    store,
+                    restored,
+                    extensions,
+                    peer,
+                    system_clock(),
+                )),
             )
             .await
         }
@@ -3336,74 +5009,152 @@ async fn build_and_serve(
                      infrastructure.storage to \"memory\""
                 ));
             }
-            refuse_distributed_migration_policy(&effective_config)?;
             let auth = dsql_auth_config(&effective_config)?;
             let endpoint = auth.endpoint.clone();
-            let (pool_config, ddb_client) = dsql_pool_config(&effective_config, &auth).await?;
-            let dsql_store = DsqlStore::connect(auth, pool_config, ddb_client)
+            let (dsql_store, migrations_recorded) = if let Some(store) = warm.take() {
+                // Only a serving stack hands over. It already recorded its
+                // migrations, and another hold still has to pass the fence.
+                (store, true)
+            } else {
+                let (pool_config, ddb_client) = before_stop(
+                    stop,
+                    "reading its AWS configuration",
+                    dsql_pool_config(&effective_config, &auth),
+                )
+                .await?;
+                let connecting =
+                    DsqlStore::connect_until(auth, pool_config, ddb_client, stop.cancelled());
+                let dsql_store = start_stop::connect_store(stop, async {
+                    connecting
+                        .await
+                        .context("failed to connect DSQL storage backend")
+                })
+                .await?;
+                // From here on every way out but success closes the store, once
+                // nothing of this node needs a connection any more.
+                let director = dsql_store.connection_director_arc();
+                // The check runs before anything is built, so a refusal leaves no
+                // listener, runtime or shard lease behind. It looks at the stop
+                // itself, because the next start would wait for its lease on the
+                // schema's preparation.
+                let migrations_recorded = match prepare_listener_schema(
+                    &dsql_store,
+                    effective_config.infrastructure.dsql.migration_policy,
+                    effective_config.infrastructure.placement.shard_count,
+                    stop,
+                )
                 .await
-                .context("failed to connect DSQL storage backend")?;
-            // The check runs before anything is built, so a refusal leaves no
-            // listener, runtime or shard lease behind. Shutting the store down
-            // closes its connections and takes the node out of the connection
-            // ledger, where dropping it would leave its entry to lapse.
-            if let Err(refusal) = check_distributed_schema(&dsql_store).await {
-                if let Err(error) = dsql_store.shutdown().await {
-                    tracing::warn!(
-                        error = %format!("{error:#}"),
-                        "failed to shut DSQL storage down after refusing its schema"
-                    );
-                }
-                return Err(refusal);
-            }
+                {
+                    Ok(recorded) => recorded,
+                    Err(refusal) => {
+                        start_stop::close_store(&director).await;
+                        return Err(refusal);
+                    }
+                };
+                (dsql_store, migrations_recorded)
+            };
+            let director = dsql_store.connection_director_arc();
             // A node without a controller assigns itself every home and writes
             // unfenced, so it serves only while it holds the cluster's
             // single-node claim. Refusing the claim leaves nothing started, as
             // refusing the schema does.
-            let claim = if no_controller {
-                match take_node_claim(&dsql_store).await {
-                    Ok(claim) => Some(claim),
-                    Err(refusal) => {
-                        if let Err(error) = dsql_store.shutdown().await {
-                            tracing::warn!(
-                                error = %format!("{error:#}"),
-                                "failed to shut DSQL storage down after refusing to start"
-                            );
-                        }
-                        return Err(refusal);
+            if no_controller {
+                let successor = effective_config.runtime.successor || start.returning.is_some();
+                let shards = effective_config.infrastructure.placement.shard_count;
+                let listen = || start.listen(addr, shards);
+                let take = || async {
+                    // The build uses its store up, and a successor can come
+                    // back for another one.
+                    let store = dsql_store.with_new_parts().await?;
+                    let claim = take_node_claim(&store, successor, start).await?;
+                    Ok::<_, anyhow::Error>((claim, store))
+                };
+                let build = |mut claim: node_claim::NodeClaim, store| {
+                    let (config, endpoint) = (effective_config.clone(), endpoint.clone());
+                    let extensions = extensions.clone();
+                    let build = move |ending| {
+                        build_dsql_stack(
+                            StackTransport::Network(addr),
+                            config,
+                            store,
+                            migrations_recorded,
+                            endpoint,
+                            extensions,
+                            None,
+                            RuntimeConstruction::default(),
+                            ending,
+                            start.clone(),
+                        )
+                    };
+                    async move {
+                        let built = start_stop::build_under_claim(&mut claim, stop, build).await;
+                        (claim, built)
+                    }
+                };
+                let waiting = successor.then_some(start);
+                match successor::build_in_turn(waiting, listen, take, build).await {
+                    Ok((claim, stack)) => {
+                        *warm = Some(dsql_store);
+                        node_storage = Some(NodeStorage {
+                            director,
+                            claim: Some(claim),
+                        });
+                        Ok(stack)
+                    }
+                    Err(error) => {
+                        // Only now: the claim needed a connection for its release.
+                        let storage = NodeStorage {
+                            director,
+                            claim: None,
+                        };
+                        storage.close().await;
+                        Err(error)
                     }
                 }
             } else {
-                None
-            };
-            node_storage = Some(NodeStorage {
-                director: dsql_store.connection_director_arc(),
-                claim,
-            });
-            build_dsql_stack(
-                StackTransport::Network(addr),
-                effective_config,
-                dsql_store,
-                endpoint,
-                extensions,
-                peer,
-                tokeira_runtime::construction::RuntimeConstruction::default(),
-            )
-            .await
+                let building = Box::pin(build_dsql_stack(
+                    StackTransport::Network(addr),
+                    effective_config,
+                    dsql_store,
+                    migrations_recorded,
+                    endpoint,
+                    extensions,
+                    peer,
+                    RuntimeConstruction::default(),
+                    CancellationToken::new(),
+                    start.clone(),
+                ));
+                match before_stop(stop, start_stop::BUILDING, building).await {
+                    Ok(stack) => {
+                        node_storage = Some(NodeStorage {
+                            director,
+                            claim: None,
+                        });
+                        Ok(stack)
+                    }
+                    Err(error) => {
+                        // Its shards come only once it has registered, which is
+                        // the end of a start, so it leaves nothing but the store.
+                        start_stop::close_store(&director).await;
+                        Err(error)
+                    }
+                }
+            }
         }
     };
     let stack = match stack {
         Ok(ConstructedStack::Network(stack)) => stack,
         Ok(ConstructedStack::Embedded(_)) => {
-            give_storage_back_after_failed_start(node_storage).await;
+            if let Some(mut storage) = node_storage {
+                release_node_claim_after_failed_start(storage.claim.take()).await;
+                storage.close().await;
+            }
             return Err(anyhow!(
                 "network service construction returned an embedded stack"
             ));
         }
-        Err(error) => {
-            give_storage_back_after_failed_start(node_storage).await;
-            return Err(error);
-        }
+        // A DSQL node has given its storage back where the build failed.
+        Err(error) => return Err(error),
     };
     // A lost claim cancels the stack's background work, which also stops the
     // server: the node drains, and its caller exits with the claim's error.
@@ -3425,55 +5176,84 @@ async fn build_and_serve(
 /// after its schema check and before it builds anything (`single-node-claim`
 /// 2.1–2.5): acquire it, start renewing it, install its admission gate on the
 /// store's director, and wait out the quiescence after an expired holder. A
-/// claim another node holds is tried again for 80 s, then refused.
-async fn take_node_claim(dsql_store: &DsqlStore) -> Result<node_claim::NodeClaim> {
+/// claim another node holds is tried again for 80 s, then refused, and a
+/// `successor` waits for it. The process's stop ends both waits, and the node
+/// then no longer holds the claim, or leaves it to expire if it was waiting out
+/// the quiescence or the store doesn't answer. `start` tells what the node waits
+/// for.
+async fn take_node_claim(
+    dsql_store: &DsqlStore,
+    successor: bool,
+    start: &AloneStart,
+) -> Result<node_claim::NodeClaim> {
+    let stop = start.stop();
     let director = dsql_store.connection_director_arc();
-    let acquired = node_claim::acquire(&director).await?;
+    let Some(acquired) = node_claim::acquire(&director, successor, start).await? else {
+        let step = "taking the cluster's single-node claim";
+        return Err(StoppedDuringStart { step }.into());
+    };
+    let proof = acquired.ownership();
     let gate = acquired.gate();
-    let mut claim = acquired.start(director.clone());
+    let mut claim = acquired.start_listener(director.clone(), start);
     if let Err(error) = director.install_ownership_gate(gate) {
-        warn_of_a_claim_lost_at_start(claim.shut_down().await);
+        release_node_claim_after_failed_start(Some(claim)).await;
         return Err(error.context("failed to install the single-node claim's admission gate"));
     }
-    if let Err(error) = claim.wait_until_serving().await {
-        warn_of_a_claim_lost_at_start(claim.shut_down().await);
+    if let Err(error) = before_stop(
+        stop,
+        "waiting out the last transactions of the claim's previous holder",
+        claim.wait_until_serving(),
+    )
+    .await
+    {
+        release_node_claim_after_failed_start(Some(claim)).await;
+        return Err(error);
+    }
+    start.enter(Part::Build);
+    if let Err(error) = dsql_store.run_repository().set_ownership_claim(proof) {
+        release_node_claim_after_failed_start(Some(claim)).await;
         return Err(error);
     }
     Ok(claim)
 }
 
-/// Give a DSQL node's claim and connections back after a failed start. The
-/// claim is released as on a clean shutdown, unless an expired takeover's
-/// quiescence is still running, when it is left to expire (`single-node-claim`
-/// 2.8).
-async fn give_storage_back_after_failed_start(storage: Option<NodeStorage>) {
-    if let Some(storage) = storage {
-        warn_of_a_claim_lost_at_start(storage.shut_down().await);
-    }
-}
-
-/// The start already failed with an error of its own, so a claim found lost
-/// while the node gave it back is only logged.
-fn warn_of_a_claim_lost_at_start(stopped: Result<()>) {
-    if let Err(error) = stopped {
-        tracing::warn!(
-            error = %format!("{error:#}"),
-            "the single-node claim was lost while the node failed to start"
-        );
-    }
+/// Stop a node's claim after a failed start: it is released as on a clean
+/// shutdown, unless an expired takeover's quiescence is still running, when it
+/// is left to expire (`single-node-claim` 2.8). Returns whether the store has
+/// confirmed the release.
+async fn release_node_claim_after_failed_start(claim: Option<node_claim::NodeClaim>) -> bool {
+    let Some(mut claim) = claim else {
+        return false;
+    };
+    let error = match claim.stop_and_wait().await {
+        Ok(node_claim::Phase::Lost(loss)) => loss.into(),
+        Ok(phase) => return phase == node_claim::Phase::Released,
+        Err(error) => error,
+    };
+    tracing::warn!(
+        error = %format!("{error:#}"),
+        "the single-node claim was lost while the node failed to start"
+    );
+    false
 }
 
 async fn build_dsql_stack(
     transport: StackTransport,
     effective_config: Arc<TokeiraConfig>,
     dsql_store: DsqlStore,
+    migrations_recorded: bool,
     endpoint: String,
     extensions: ChasmExtensions,
     peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
-    construction: tokeira_runtime::construction::RuntimeConstruction,
+    construction: RuntimeConstruction,
+    ending: CancellationToken,
+    start: AloneStart,
 ) -> Result<ConstructedStack> {
     let (director, run_repository, projection_log, worker_deployment_repository, _migration_runner) =
         dsql_store.into_parts();
+    // Read before the stack below admits a call or writes a namespace, and
+    // shared by everything in it that writes data the release before reads.
+    let shared_forms = tokeira_storage::dsql::shared_forms_at_start(&director).await?;
     // Every repository and visibility surface shares this exact director. The
     // embedded caller retains another Arc solely for ordered pool shutdown;
     // no second pool or DynamoDB coordinator is constructed here.
@@ -3484,7 +5264,12 @@ async fn build_dsql_stack(
         director.clone(),
     ));
     let namespace_repository: Arc<dyn NamespaceRepository> = Arc::new(
-        tokeira_storage::dsql::DsqlNamespaceRepository::new(director.clone()),
+        tokeira_storage::dsql::DsqlNamespaceRepository::new(director.clone(), shared_forms.clone()),
+    );
+    // A release before this one neither reads nor writes these rows, so they need
+    // no form that both know and can be written while such nodes still serve.
+    let nexus_endpoints: Arc<dyn NexusEndpointStore> = Arc::new(
+        tokeira_storage::dsql::DsqlNexusEndpointStore::new(director.clone()),
     );
     let task_queue_config_repository: Arc<dyn TaskQueueConfigRepository> = Arc::new(
         tokeira_storage::dsql::DsqlTaskQueueConfigRepository::new(director.clone()),
@@ -3497,56 +5282,70 @@ async fn build_dsql_stack(
     let worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore> = Arc::new(
         tokeira_storage::dsql::DsqlWorkerTaskProvenanceStore::new(director.clone()),
     );
+    let batches: Arc<dyn BatchOperationRepository> = Arc::new(
+        tokeira_storage::dsql::DsqlBatchOperationRepository::new(director.clone()),
+    );
+    let schedules: Arc<dyn ScheduleRepository> = Arc::new(
+        tokeira_storage::dsql::DsqlScheduleRepository::new(director.clone()),
+    );
     // The tick loop reads the commit and permit measurements every DSQL
     // surface records through this director (`load-driven-admission`).
     let storage_signals = Some(director.signals());
-    let visibility_store = DsqlVisibilityStore::new(director);
-    // Before anything here can apply an image (the projectors, the CHASM visibility
-    // adapter, the visibility repair scanner), copy an earlier release's attribute
-    // index into its versioned layout. The listener-backed and embedded engines both
-    // build their stack here; a finished copy returns at once, and an interrupted one
-    // resumes from its stored position (`bounded-visibility-apply`).
-    visibility_store
-        .copy_legacy_attributes()
-        .await
-        .context("failed to copy the visibility attribute index")?;
+    let visibility_store = DsqlVisibilityStore::new(director.clone());
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> =
         Arc::new(worker_deployment_repository);
+    let run_repository = Arc::new(run_repository);
     let (visibility_queries, projection_sink, client_sink) = visibility_forms(visibility_store);
-    build_service_stack_with_storage(
-        transport,
-        effective_config,
-        Arc::new(run_repository),
-        worker_deployment_repository,
-        worker_compute_repository,
-        task_queue_config_repository,
-        namespace_repository,
-        worker_task_provenance,
-        projection_log,
-        visibility_queries,
-        projection_sink,
-        client_sink,
-        Some(endpoint),
-        chasm_node_repo,
-        false,
-        headroom,
-        storage_signals,
-        extensions,
-        peer,
-        // DSQL stores judge their deadlines on the host's clock.
-        system_clock(),
-        construction,
-    )
+    let visibility_pass = storage_maintenance::ServingPass {
+        visibility: projection_sink(),
+        director,
+        runs: run_repository.clone(),
+    };
+    on_heap(|| {
+        build_service_stack_with_storage(
+            transport,
+            effective_config,
+            run_repository.clone(),
+            run_repository,
+            migrations_recorded,
+            worker_deployment_repository,
+            worker_compute_repository,
+            task_queue_config_repository,
+            namespace_repository,
+            nexus_endpoints,
+            shared_forms,
+            worker_task_provenance,
+            batches,
+            schedules,
+            projection_log,
+            visibility_queries,
+            projection_sink,
+            client_sink,
+            Some(visibility_pass),
+            Some(endpoint),
+            chasm_node_repo,
+            false,
+            headroom,
+            storage_signals,
+            extensions,
+            peer,
+            // DSQL stores judge their deadlines on the host's clock.
+            system_clock(),
+            construction,
+            ending,
+            start,
+        )
+    })
     .await
 }
 
 /// The forms of a DSQL node's visibility store, one for each user: the queries,
-/// the projectors and the repair scan, and the rows that clients' activity
-/// calls write.
+/// the projectors, the repair scan and the visibility pass, and the rows that
+/// clients' activity calls write.
 ///
 /// A client waits for its query and for the row its activity's call writes. No
-/// client waits for the projectors or the scan: they share one background form,
-/// so that they share its stripes' locks.
+/// client waits for the projectors, the scan or the pass: they share one
+/// background form, so that they share its stripes' locks.
 fn visibility_forms(
     clients: DsqlVisibilityStore,
 ) -> (
@@ -3614,6 +5413,8 @@ async fn build_in_memory_stack_with_construction(
     clock: Arc<dyn Clock>,
     construction: tokeira_runtime::construction::RuntimeConstruction,
 ) -> Result<ConstructedStack> {
+    #[cfg(test)]
+    let clock = extensions.test_clock.clone().unwrap_or(clock);
     // Every handle on the store below is cloned from this one, so the store
     // judges its deadlines on the node's clock.
     let store = store
@@ -3628,6 +5429,11 @@ async fn build_in_memory_stack_with_construction(
         .clone()
         .unwrap_or((chasm_node_repo, visibility_store));
     let namespace_repository: Arc<dyn NamespaceRepository> = Arc::new(store.clone());
+    let nexus_endpoints: Arc<dyn NexusEndpointStore> = Arc::new(store.clone());
+    let control_repository: Arc<dyn ControlRepository> = Arc::new(store.clone());
+    let shared_forms = store.shared_forms().clone();
+    // A caller's store can be one that nodes of an older release still serve.
+    let migrations_recorded = store.upgrade_rows().await?.recorded;
     let worker_deployment_repository: Arc<dyn WorkerDeploymentRepository> = Arc::new(store.clone());
     let worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore> = Arc::new(store.clone());
     let worker_compute_repository = effective_config.policy.worker_compute.enabled.then(|| {
@@ -3638,21 +5444,29 @@ async fn build_in_memory_stack_with_construction(
     // no-hook fixtures retain the production repository type and forwarding cost.
     macro_rules! build {
         ($run_repository:expr, $deployments:expr, $compute:expr, $queues:expr,
-         $provenance:expr, $log:expr, $chasm:expr, $visibility:expr, $sink:expr,
-         $client_sink:expr) => {
+         $provenance:expr, $batches:expr, $schedules:expr, $log:expr, $chasm:expr,
+         $visibility:expr, $sink:expr, $client_sink:expr) => {
             build_service_stack_with_storage(
                 transport,
                 effective_config,
                 $run_repository,
+                control_repository,
+                migrations_recorded,
                 $deployments,
                 $compute,
                 $queues,
                 namespace_repository,
+                nexus_endpoints,
+                shared_forms,
                 $provenance,
+                $batches,
+                $schedules,
                 $log,
                 $visibility,
                 $sink,
                 $client_sink,
+                // It has matched Text in order from its first run.
+                None,
                 None,
                 $chasm,
                 recover_self_assigned_shard,
@@ -3666,11 +5480,19 @@ async fn build_in_memory_stack_with_construction(
                 peer,
                 clock,
                 construction,
+                // It waits for no other process, and dropping it is safe.
+                CancellationToken::new(),
+                AloneStart::default(),
             )
         };
     }
     #[cfg(any(test, feature = "test-support"))]
     if let Some(hook) = construction.store_hook().cloned() {
+        // The hooked store of the records that belong to no run: batches and schedules.
+        let records = tokeira_storage::test_hooks::repository::HookedRepository::new(
+            Arc::new(store.clone()),
+            hook.clone(),
+        );
         let repository =
             tokeira_storage::test_hooks::repository::HookedRepository::new(store, hook.clone());
         let chasm = Arc::new(
@@ -3698,20 +5520,22 @@ async fn build_in_memory_stack_with_construction(
             )
         };
         let client_sink = Arc::new(sink());
-        // Keep the additional monomorphization off the caller's stack; only
-        // an instrumented fixture pays for boxing this construction future.
-        return Box::pin(build!(
-            Arc::new(repository.clone()),
-            Arc::new(repository.clone()),
-            compute,
-            Arc::new(repository.clone()),
-            Arc::new(repository.clone()),
-            repository,
-            chasm,
-            queries,
-            sink,
-            client_sink
-        ))
+        return on_heap(|| {
+            build!(
+                Arc::new(repository.clone()),
+                Arc::new(repository.clone()),
+                compute,
+                Arc::new(repository.clone()),
+                Arc::new(repository.clone()),
+                Arc::new(records.clone()),
+                Arc::new(records),
+                repository,
+                chasm,
+                queries,
+                sink,
+                client_sink
+            )
+        })
         .await;
     }
     let sink = {
@@ -3719,18 +5543,22 @@ async fn build_in_memory_stack_with_construction(
         move || VisibilitySink::new(visibility_store.clone())
     };
     let client_sink = Arc::new(sink());
-    build!(
-        Arc::new(store.clone()),
-        worker_deployment_repository,
-        worker_compute_repository,
-        Arc::new(store.clone()),
-        worker_task_provenance,
-        store,
-        chasm_node_repo,
-        visibility_store,
-        sink,
-        client_sink
-    )
+    on_heap(|| {
+        build!(
+            Arc::new(store.clone()),
+            worker_deployment_repository,
+            worker_compute_repository,
+            Arc::new(store.clone()),
+            worker_task_provenance,
+            Arc::new(store.clone()),
+            Arc::new(store.clone()),
+            store,
+            chasm_node_repo,
+            visibility_store,
+            sink,
+            client_sink
+        )
+    })
     .await
 }
 
@@ -3741,6 +5569,10 @@ const VISIBILITY_REPAIR_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// Recovery cadence for disposable CHASM timers and dispatch state.
 const CHASM_REBUILD_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// How long after a callback was held back for its shard the next pass tries it
+/// again. The callbacks of workflows are looked at as often.
+const HELD_BACK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// Authorization evidence is derived from task deadlines, so cleanup needs no
 /// operator TTL. One bounded batch per tick keeps each cleanup short, so it soon
 /// gives its DSQL connection back however many rows have expired.
@@ -3748,13 +5580,32 @@ const WORKER_TASK_PROVENANCE_CLEANUP_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30);
 const WORKER_TASK_PROVENANCE_CLEANUP_BATCH: usize = 256;
 
+/// Wait until background work may begin, and return whether it may: not if the
+/// node stops first.
+///
+/// `begin` is one of the two latches that `build_service_stack_with_storage`
+/// opens. Work that writes to the store waits for the first, because an older
+/// process may still be serving on the store until then, and work that needs
+/// every shard for the second.
+async fn may_begin(begin: &CancellationToken, cancel: &CancellationToken) -> bool {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => false,
+        () = begin.cancelled() => true,
+    }
+}
+
 fn spawn_worker_task_provenance_cleanup(
     tasks: &RuntimeShutdownHandle,
     store: Arc<dyn WorkerTaskProvenanceStore>,
+    begin: CancellationToken,
     cancel: CancellationToken,
     clock: Arc<dyn Clock>,
 ) -> JoinHandle<()> {
     tasks.spawn(async move {
+        if !may_begin(&begin, &cancel).await {
+            return;
+        }
         let mut interval = tokio::time::interval(WORKER_TASK_PROVENANCE_CLEANUP_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -3813,16 +5664,20 @@ fn build_visibility_repair(
     tokeira_runtime::chasm::VisibilityRepairScanner::new(nodes, sink, rebuild, partition_count)
 }
 
-/// Run `scanner`'s repair pass immediately, then on an interval, until `cancel`
-/// fires. Cancellation also drops a pass under way: a pass visits every
+/// Run `scanner`'s repair pass once `begin` opens, then on an interval, until
+/// `cancel` fires. Cancellation also drops a pass under way: a pass visits every
 /// execution and can outlast the whole shutdown deadline, and each apply is
 /// version-keyed, so the next pass repairs whatever this one did not reach.
 fn spawn_visibility_repair_scanner(
     tasks: &RuntimeShutdownHandle,
     scanner: tokeira_runtime::chasm::VisibilityRepairScanner,
+    begin: CancellationToken,
     cancel: CancellationToken,
 ) {
     let _repair = tasks.spawn(async move {
+        if !may_begin(&begin, &cancel).await {
+            return;
+        }
         let mut interval = tokio::time::interval(VISIBILITY_REPAIR_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -3847,27 +5702,63 @@ async fn repair_visibility_once(scanner: &tokeira_runtime::chasm::VisibilityRepa
     }
 }
 
+/// Leaves every effect pending in its execution, where the next pass finds it.
+#[derive(Debug)]
+struct LeftPending;
+
+#[async_trait]
+impl tokeira_runtime::chasm::DispatchSink for LeftPending {
+    async fn dispatch(
+        &self,
+        _: &tokeira_chasm::ExecutionKey,
+        _: Vec<tokeira_chasm::DispatchableTask>,
+    ) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// Repeat the startup recovery pass so losing an in-memory delivery hint costs
 /// at most one scan interval. Shutdown cancels any in-flight derived scan.
+///
+/// With `undelivered`, the start's own pass has delivered nothing, and the
+/// first pass here does so as soon as that token fires.
+///
+/// `held_back` tells that callbacks were left in the store for a reason that is over
+/// or soon will be: they wait for a shard, which this doesn't see arrive, or their
+/// sender has room again. A pass a little later tries them again.
 fn spawn_outbox_rebuild(
     tasks: &RuntimeShutdownHandle,
     scanner: tokeira_runtime::chasm::OutboxRebuildScanner,
+    undelivered: Option<CancellationToken>,
+    held_back: Arc<Notify>,
     cancel: CancellationToken,
 ) {
     let _rebuild = tasks.spawn(async move {
+        let delivered = undelivered.is_none();
+        if let Some(begin) = undelivered
+            && !may_begin(&begin, &cancel).await
+        {
+            return;
+        }
         let mut interval = tokio::time::interval(CHASM_REBUILD_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Startup already ran the first pass before opening admission.
-        interval.tick().await;
+        if delivered {
+            // The first tick is due at once.
+            interval.tick().await;
+        }
         loop {
+            let held_back = async {
+                held_back.notified().await;
+                tokio::time::sleep(HELD_BACK_INTERVAL).await;
+            };
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = interval.tick() => {
-                    tokio::select! {
-                        _ = cancel.cancelled() => break,
-                        () = rebuild_outboxes_once(&scanner) => {}
-                    }
-                }
+                _ = interval.tick() => {}
+                () = held_back => {}
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => break,
+                () = rebuild_outboxes_once(&scanner) => {}
             }
         }
     });
@@ -3898,38 +5789,85 @@ const CHASM_TIMER_SWEEP_INTERVAL: std::time::Duration = std::time::Duration::fro
 /// (the activity bridge), then re-arms each execution to its state-derived next
 /// deadline. Runtime-only (clock + loop); all timeout/retry semantics are pure
 /// (`tokeira-chasm-activity`) behind the evaluator, so the kernel-purity and
-/// history-authority invariants hold. Runs until `cancel` fires. Gated on standalone
+/// history-authority invariants hold. Runs from when `begin` opens until `cancel`
+/// fires; a timer that fell due before that fires then. Gated on standalone
 /// activities or extension libraries being enabled; generic registered handlers
 /// drive extension timers while the activity evaluator keeps its existing path.
 fn spawn_chasm_timer_sweeper(
     tasks: &RuntimeShutdownHandle,
     sweeper: tokeira_runtime::chasm::ChasmTimerSweeper,
+    begin: CancellationToken,
     cancel: CancellationToken,
 ) {
     let _sweeper = tasks.spawn(async move {
-        sweeper.run(CHASM_TIMER_SWEEP_INTERVAL, cancel).await;
+        if may_begin(&begin, &cancel).await {
+            sweeper.run(CHASM_TIMER_SWEEP_INTERVAL, cancel).await;
+        }
     });
 }
 
-/// Build the services over one node's storage.
+async fn initial_routes<F: Future<Output = Result<()>>>(
+    mut subscribe: impl FnMut() -> F,
+) -> Result<()> {
+    // Keep one startup budget for every attempt. A controller can spend
+    // five seconds trying to read a fresh table before refusing, so a
+    // one-second pause leaves time to reach another controller.
+    let mut last = None;
+    let attempts = async {
+        loop {
+            match subscribe().await {
+                Ok(()) => return Ok(()),
+                Err(error) if error.is::<tokeira_edge::PlacementConfigurationMismatch>() => {
+                    return Err(error);
+                }
+                Err(error) => last = Some(error),
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), attempts)
+        .await
+        .unwrap_or_else(|_| {
+            Err(last.unwrap_or_else(|| anyhow!("controller did not answer")))
+                .context("timed out waiting for controller placement snapshot")
+        })
+}
+
+/// Build a node's or an engine's services on its store.
 ///
 /// Visibility comes in three handles, by who waits for what is done with it. Clients wait
 /// for `visibility_query_store`, their lists, counts and look-ups, and for `client_sink`,
 /// which writes the row of an activity or component within the call that changed it. No
 /// client waits for `projection_sink`, which the projectors and the repair scan use.
+///
+/// `ending` is cancelled when the start has to end although its future goes on
+/// being polled ([`start_stop::build_under_claim`]). The build then ends at its
+/// next wait for another process, and no later than before it serves.
+///
+/// A node that runs alone tells `start` how far it has got, and returns while it
+/// still takes its shards ([`alone`]).
 async fn build_service_stack_with_storage<R, L, S, V, F>(
     transport: StackTransport,
     effective_config: Arc<TokeiraConfig>,
     run_repository: Arc<R>,
+    control_repository: Arc<dyn ControlRepository>,
+    // Whether the start found this release's migrations recorded.
+    migrations_recorded: bool,
     worker_deployment_repository: Arc<dyn WorkerDeploymentRepository>,
     worker_compute_repository: Option<Arc<dyn WorkerComputeRepository>>,
     task_queue_config_repository: Arc<dyn TaskQueueConfigRepository>,
     namespace_repository: Arc<dyn NamespaceRepository>,
+    nexus_endpoints: Arc<dyn NexusEndpointStore>,
+    shared_forms: tokeira_storage::SharedFormsHandle,
     worker_task_provenance: Arc<dyn WorkerTaskProvenanceStore>,
+    batches: Arc<dyn BatchOperationRepository>,
+    schedules: Arc<dyn ScheduleRepository>,
     projection_log: L,
     visibility_query_store: V,
     projection_sink: F,
     client_sink: Arc<dyn ProjectionSink>,
+    // For a store whose runs an earlier release may have published.
+    visibility_pass: Option<storage_maintenance::ServingPass>,
     dsql_endpoint: Option<String>,
     chasm_node_repo: Arc<dyn tokeira_storage::ChasmNodeRepository>,
     recover_self_assigned_shard: bool,
@@ -3939,6 +5877,8 @@ async fn build_service_stack_with_storage<R, L, S, V, F>(
     peer: Option<tokeira_edge::grpc::workflow_offer::PeerOfferEndpoint>,
     clock: Arc<dyn Clock>,
     construction: tokeira_runtime::construction::RuntimeConstruction,
+    ending: CancellationToken,
+    start: AloneStart,
 ) -> Result<ConstructedStack>
 where
     R: LeaseRepository + RunRepository + 'static,
@@ -3953,9 +5893,6 @@ where
     let hint_gate = construction.hint_gate().cloned();
     let background = construction.background_enabled();
     let identities = construction.identities().clone();
-    // Construction spawns scanners and may seed an Active home. No runtime
-    // may exist until every physical legacy row has reached its execution home.
-    tokeira_storage::prepare_execution_placement(run_repository.as_ref()).await?;
     // Freeze declarations before constructing the operator wrapper, so later
     // namespaces receive the same set as startup. Stateful CHASM admission stays
     // in its existing block below, shared by both storage paths.
@@ -4024,7 +5961,7 @@ where
     // Keep the compatibility ID for an upgraded store unless a retained
     // tombstone already owns it. Reusing the name must never alias the runs
     // being reclaimed; ordinary registration also allocates a fresh UUID
-    // (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    // (`service/frontend/namespace_handler.go:190 @ v1.32.0`).
     if namespaces.load("default").await?.is_none() {
         let default_namespace = if namespaces
             .load_by_id(&default_namespace.namespace_id.0.to_string())
@@ -4038,7 +5975,7 @@ where
         namespaces.ensure_namespace(default_namespace).await?;
     }
     // The registry must include tombstones before serving. A failed enumeration
-    // aborts startup (`common/namespace/nsregistry/registry.go:223-227,542-553 @ v1.31.0`).
+    // aborts startup (`common/namespace/nsregistry/registry.go:236-240,558-569 @ v1.32.0`).
     namespaces
         .hydrate()
         .await
@@ -4048,26 +5985,21 @@ where
         .await?
         .context("default namespace missing after hydration")?
         .namespace_id;
-    // The Nexus endpoint store is the single source of truth shared by runtime
-    // dispatch resolution and the OperatorService endpoint-admin CRUD. Seeded empty;
-    // endpoints are created at runtime via `CreateNexusEndpoint`.
-    let nexus_store = build_nexus_endpoint_store_with_identities(
-        namespaces.as_ref(),
-        HashMap::<String, BootstrapNexusEndpointConfig>::new(),
-        identities.clone(),
-    )
-    .await?;
     #[cfg(any(test, feature = "test-support"))]
-    let nexus_store: Arc<dyn tokeira_runtime::NexusEndpointStore> = match store_hook.as_ref() {
+    let nexus_endpoints: Arc<dyn NexusEndpointStore> = match store_hook.as_ref() {
         Some(hook) => Arc::new(
             tokeira_runtime::nexus_store_hooks::HookedNexusEndpoints::new(
-                nexus_store,
+                nexus_endpoints,
                 hook.clone(),
             ),
         ),
-        None => nexus_store,
+        None => nexus_endpoints,
     };
-    let nexus_registry = NexusEndpointRegistry::new(nexus_store.clone());
+    // Everything on this node that names an endpoint shares this registry, the
+    // administration too. A second one would hear of a change made here only when
+    // its own view ends. Nothing is read from the store until a call names an
+    // endpoint, so the start doesn't wait for them, however many there are.
+    let nexus_registry = NexusEndpointRegistry::new(nexus_endpoints);
     let new_http = HttpNexusClient::new;
     #[cfg(any(test, feature = "test-support"))]
     let new_http: fn() -> HttpNexusClient = if background {
@@ -4075,11 +6007,11 @@ where
     } else {
         HttpNexusClient::for_manual_stack
     };
-    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> = Arc::new(new_http());
+    let nexus_http_client: Arc<dyn tokeira_runtime::NexusHttpClient> =
+        Arc::new(new_http().with_reason_phrase(nexus_http_transport::reason_phrase));
 
     // The runtime owns execution orchestration, scanners, brokers, and all
     // run-local in-memory coordination such as buffered consistent queries.
-    let schedule_store = Arc::new(ScheduleStore::default());
     let task_queue_config_store =
         RepositoryBackedTaskQueueConfigStore::new(task_queue_config_repository);
     #[cfg(feature = "test-support")]
@@ -4100,16 +6032,14 @@ where
         .controller_endpoint
     {
         let cache = Arc::new(RoutingCache::new(placement_config(&effective_config)));
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+        initial_routes(|| {
             tokeira_edge::subscribe_routing_once(
                 cache.clone(),
                 endpoint.clone(),
                 controller_connection.clone(),
-            ),
-        )
-        .await
-        .context("timed out waiting for controller placement snapshot")??;
+            )
+        })
+        .await?;
         Some(cache)
     } else {
         None
@@ -4128,28 +6058,35 @@ where
             .controller_endpoint
             .is_none();
 
+    // A process that shares its DSQL store with no other takes every shard by
+    // itself, once its start can no longer fail. A node without a controller
+    // reaches that point here, and an embedded engine after the build.
+    let takes_shards = !matches!(transport, StackTransport::Provided { .. })
+        && dsql_endpoint.is_some()
+        && effective_config
+            .infrastructure
+            .placement
+            .controller_endpoint
+            .is_none();
+    let runs_alone = takes_shards && matches!(transport, StackTransport::Network(_));
+
     let nexus_completion_cfg = effective_config.policy.nexus_completion.clone();
     let new_http_completion = HttpNexusCompletionClient::new;
-    let new_in_process_completion = InProcessNexusCompletionClient::new;
     #[cfg(any(test, feature = "test-support"))]
     let new_http_completion: fn() -> HttpNexusCompletionClient = if background {
         new_http_completion
     } else {
         HttpNexusCompletionClient::for_manual_stack
     };
-    #[cfg(any(test, feature = "test-support"))]
-    let new_in_process_completion: fn() -> InProcessNexusCompletionClient = if background {
-        new_in_process_completion
-    } else {
-        InProcessNexusCompletionClient::for_manual_stack
-    };
+    let new_http_completion =
+        || new_http_completion().with_reason_phrase(nexus_http_transport::reason_phrase);
     let (
-        nexus_callback_listener,
+        nexus_callback_socket,
         in_process_nexus_client,
         nexus_completion_client,
         resolved_system_callback_url,
     ): (
-        Option<TcpListener>,
+        Option<TcpSocket>,
         Option<Arc<InProcessNexusCompletionClient>>,
         Arc<dyn NexusCompletionClient>,
         String,
@@ -4157,15 +6094,15 @@ where
         StackTransport::Network(_) => {
             // Bind before runtime construction because the firing client's system
             // callback URL must contain the listener's actual ephemeral port.
-            let listener = TcpListener::bind(&nexus_completion_cfg.http_addr)
-                .await
-                .with_context(|| {
-                    format!(
-                        "failed to bind nexus completion listener on {}",
-                        nexus_completion_cfg.http_addr
-                    )
-                })?;
-            let callback_addr = listener
+            let addr = &nexus_completion_cfg.http_addr;
+            let reserved = if start.stand_in().is_some() {
+                connection::reserve_when_free(addr, &ending).await
+            } else {
+                connection::reserve(addr).await
+            };
+            let socket = reserved
+                .with_context(|| format!("failed to bind nexus completion listener on {addr}"))?;
+            let callback_addr = socket
                 .local_addr()
                 .context("failed to resolve bound nexus completion listener address")?;
             let callback_url = with_loopback_port(
@@ -4178,7 +6115,7 @@ where
                 "nexus completion callback listener bound"
             );
             (
-                Some(listener),
+                Some(socket),
                 None,
                 Arc::new(new_http_completion()),
                 callback_url,
@@ -4190,7 +6127,10 @@ where
         StackTransport::Embedded | StackTransport::Provided { .. } => {
             // A weak runtime attachment closes the system-callback loop without a
             // socket and without creating a runtime→client→runtime ownership cycle.
-            let client = Arc::new(new_in_process_completion());
+            let client = Arc::new(InProcessNexusCompletionClient::new(
+                &nexus_completion_cfg.system_callback_url,
+                new_http_completion(),
+            ));
             (
                 None,
                 Some(client.clone()),
@@ -4199,10 +6139,20 @@ where
             )
         }
     };
+    // A node of a fleet and a store in memory listen for completions at once: the
+    // runtime fires callbacks as soon as it holds a shard, and counts a refused
+    // connection as a failed attempt. A node that runs alone holds none before it
+    // has recorded this release's migrations, and serves nobody until then.
+    let (reserved_callback_socket, nexus_callback_listener) = match nexus_callback_socket {
+        Some(socket) if runs_alone => (Some(socket), None),
+        Some(socket) => (None, Some(listen_for_completions(socket)?)),
+        None => (None, None),
+    };
     let nexus_completion_deps = NexusCompletionDeps {
         client: nexus_completion_client,
         config: NexusCompletionRuntimeConfig {
             system_callback_url: resolved_system_callback_url,
+            callback_url_template: nexus_completion_cfg.callback_url_template,
             retry_initial_interval: time::Duration::milliseconds(
                 nexus_completion_cfg.retry_initial_interval_ms as i64,
             ),
@@ -4233,6 +6183,10 @@ where
     };
 
     let worker_compute_deployment_repository = worker_deployment_repository.clone();
+    let namespace_resolver: Arc<dyn NexusNamespaceResolver> =
+        Arc::new(CacheNexusNamespaceResolver {
+            namespaces: namespaces.clone(),
+        });
     let runtime = TokeiraRuntime::new_with_construction(
         repo.clone(),
         runtime_config.lane_count,
@@ -4253,9 +6207,7 @@ where
         // Namespace names for the publisher, resolved through the shared edge
         // namespace cache: the External-endpoint outbound Nexus metric's tag, and
         // the target namespace in external signal and cancel resolving events.
-        Some(Arc::new(CacheNexusNamespaceResolver {
-            namespaces: namespaces.clone(),
-        }) as Arc<dyn NexusNamespaceResolver>),
+        Some(namespace_resolver.clone()),
         clock.clone(),
         construction,
     )
@@ -4272,7 +6224,7 @@ where
             .compatibility
             .enable_activity_eager_execution,
     )
-    .with_worker_deployment_repository(worker_deployment_repository)
+    .with_worker_deployments(worker_deployment_repository, shared_forms.clone())
     .with_task_queue_config_store(task_queue_config_store.clone())
     .with_start_limit(start_limit.clone())
     .with_delivery_mode_provider(Arc::new(
@@ -4293,7 +6245,62 @@ where
         runtime_tasks.clone()
     };
     let mut startup_guard = StackStartupGuard::new(runtime_tasks.clone(), engine_tasks.clone());
+    // An embedded successor can also build twice on this pool if the
+    // other claim is held at recording. Join the first build before any
+    // task of its own could use the next hold's gate.
+    if runs_alone || start.embedded_successor.is_some() {
+        start.builds([engine_tasks.clone(), runtime_tasks.clone()]);
+    }
     let background_cancel = engine_tasks.cancellation_token();
+    // Everything that writes in the background waits for `recorded`, in a process
+    // that takes its shards itself. Until it has recorded this release's
+    // migrations, a process of an earlier release may be serving on the store,
+    // and both would time out the same activities. Loops that only read start at
+    // once, and so do the projectors, which work on homes that the node holds.
+    //
+    // The schedules, the look for abandoned batches and the resumed namespace
+    // deletions wait for `each_shard_tried`. They work on runs of any shard, and
+    // what they do for one that isn't recovered would only fail. They don't wait
+    // for longer: a shard that can't be recovered must not hold up the others. What
+    // a call creates meanwhile is worked at once.
+    //
+    // Both tokens fire once and for all. For a node with a controller they have
+    // fired from the beginning, because such a node shares the store with others
+    // at any time. So they have for a store in memory, which no other process
+    // uses.
+    let recorded = CancellationToken::new();
+    let each_shard_tried = CancellationToken::new();
+    if !takes_shards {
+        recorded.cancel();
+        each_shard_tried.cancel();
+    }
+    // A Nexus callback of this node to itself waits for the one shard that it needs.
+    // In a fleet the node may never get that shard, so nothing waits there. What comes
+    // while a shard moves is tried again.
+    let own_callbacks = runtime.completion_callback_tracking();
+    own_callbacks.hold_own_until(each_shard_tried.clone());
+    // A node in a fleet listens for completions long before it watches the upgrade
+    // (`NodeUpgrade::watch` below). Until it has this set it takes the upgrade for
+    // finished, and refuses for good what an older node could still get through.
+    let placement = &effective_config.infrastructure.placement;
+    if placement.controller_endpoint.is_some() {
+        let unmoved_shards = runtime.unmoved_shards();
+        assume_no_shard_has_moved(&shared_forms, &unmoved_shards, placement.shard_count);
+    }
+    let held_back = Arc::new(Notify::new());
+    // Fires once this process answers at its own callback address. A callback that is
+    // sent there before would fail, and a few of those stop the address for a minute.
+    let answers = CancellationToken::new();
+    // What works schedules and batches. A shutdown ends it before the runtime that
+    // applies what it decides, and a node with a listener ends it before its claim on
+    // the store too (`ServerStop::drain`), after which no lease can be given up.
+    let drivers = engine_tasks.part();
+    let schedule_store = Arc::new(ScheduleStore::new(
+        schedules,
+        node_id.to_string(),
+        background,
+        drivers.clone(),
+    ));
 
     let recovered_lease = if recover_self_assigned_shard {
         let shard_id = ShardId(0);
@@ -4305,25 +6312,6 @@ where
     } else {
         None
     };
-
-    if matches!(transport, StackTransport::Network(_))
-        && dsql_endpoint.is_some()
-        && effective_config
-            .infrastructure
-            .placement
-            .controller_endpoint
-            .is_none()
-    {
-        let _leases = self_assign_dsql_shards(
-            runtime.as_ref(),
-            repo.as_ref(),
-            effective_config.infrastructure.placement.shard_count,
-            &node_id,
-            &node_endpoint,
-            false,
-        )
-        .await?;
-    }
 
     let recovery_task = recovered_lease.map(|(shard_id, owner, epoch)| {
         let runtime = runtime.clone();
@@ -4366,6 +6354,7 @@ where
         let _worker_task_provenance_cleanup = spawn_worker_task_provenance_cleanup(
             &engine_tasks,
             worker_task_provenance.clone(),
+            recorded.clone(),
             background_cancel.clone(),
             clock.clone(),
         );
@@ -4381,6 +6370,19 @@ where
             let _start_limit_ticks = engine_tasks.track_join(ticks);
         }
     }
+    let worker_compute_reconciler = worker_compute_repository.as_ref().map(|controllers| {
+        let reconciler = WorkerComputeReconciler::new(
+            worker_compute_deployment_repository,
+            controllers.clone(),
+            nexus_registry.clone(),
+            node_id,
+        );
+        runtime
+            .deployment_registry()
+            .expect("Worker Deployment repository was installed above")
+            .set_worker_compute_reconciler(reconciler.clone());
+        reconciler
+    });
     let _worker_compute_service = if background && effective_config.policy.worker_compute.enabled {
         let controller_repository = worker_compute_repository
             .clone()
@@ -4413,14 +6415,11 @@ where
         let catalog = Arc::new(WorkerComputeNamespaceCatalogAdapter::new(
             namespaces.clone(),
         ));
-        let reconciler = WorkerComputeReconciler::new(
-            worker_compute_deployment_repository,
-            controller_repository.clone(),
-            node_id,
-        );
+        let reconciler =
+            worker_compute_reconciler.context("worker-compute enabled without a reconciler")?;
         let sampler = runtime.worker_compute_queue_sampler(controller_repository.clone(), node_id);
         let provider = Arc::new(NexusWorkerComputeProvider::new(
-            nexus_registry,
+            nexus_registry.clone(),
             nexus_http_client,
             runtime.nexus_task_broker(),
         ));
@@ -4445,7 +6444,13 @@ where
             reconcile_receiver,
         );
         let service_cancel = background_cancel.clone();
+        let begin = recorded.clone();
         Some(engine_tasks.spawn(async move {
+            // What it is told meanwhile stays in its channels. If they fill up,
+            // its first pass finds the rest.
+            if !may_begin(&begin, &service_cancel).await {
+                return;
+            }
             if let Err(error) = service.run(service_cancel).await {
                 tracing::warn!(?error, "worker-compute controller service exited");
             }
@@ -4454,36 +6459,6 @@ where
         None
     };
 
-    let membership_client = effective_config
-        .infrastructure
-        .placement
-        .controller_endpoint
-        .clone()
-        .map(|controller_endpoint| {
-            runtime.spawn_membership_client(
-                membership_config(
-                    &effective_config,
-                    node_id,
-                    node_endpoint.clone(),
-                    controller_endpoint,
-                ),
-                headroom,
-                controller_connection.clone(),
-                background_cancel.clone(),
-            )
-        });
-    if let Some(membership_client) = membership_client {
-        let _membership_client = engine_tasks.track_join(membership_client);
-    }
-    if background {
-        let schedule_engine = run_schedule_engine(
-            schedule_store.clone(),
-            runtime.clone(),
-            ScheduleEngineConfig::default(),
-            background_cancel.clone(),
-        );
-        let _schedule_engine = engine_tasks.track_join(schedule_engine);
-    }
     let authorization = build_authorization_stack(&effective_config, background).await?;
     let interceptors = EdgeInterceptors::configured(
         namespaces.clone(),
@@ -4491,14 +6466,24 @@ where
         authorization.principal_attribution,
     )
     .with_clock(clock.clone())
-    .with_identity_source(identities.clone());
-    #[cfg(any(test, feature = "test-support"))]
-    let interceptors = if background {
-        interceptors
-    } else {
-        interceptors.with_task_owner(engine_tasks.clone())
-    };
+    .with_identity_source(identities.clone())
+    // A deletion or a batch that a client began ends with this stack. The
+    // process can go on without it, or with the next one.
+    .with_task_owner(engine_tasks.clone());
     let interceptors = Arc::new(interceptors);
+    let mut peer_poll_records = None;
+    let mut batch_targets = None;
+    // The membership client starts last, but the routes may tell the node to
+    // stop before that. A client that starts then finds its stop raised, and one
+    // that never starts drops the guard.
+    let membership_stopping = CancellationToken::new();
+    let membership_ended = CancellationToken::new();
+    let membership_running = membership_ended.clone().drop_guard();
+    let membership_wait = membership_stop::longest_wait(repo.bundle_lease_duration());
+    // The listener doesn't outlive the node's background work.
+    let server_stopping = background_cancel.child_token();
+    let mut owners_of_callers = None;
+    let mut homes_of_nexus_queues = None;
     let router: Arc<dyn tokeira_edge::EdgeRouter> = if let Some(controller_endpoint) =
         effective_config
             .infrastructure
@@ -4517,8 +6502,15 @@ where
         };
         let subscription_cache = routing_cache.clone();
         let subscription_cancel = background_cancel.clone();
-        let routing_shutdown = runtime.shutdown_handle();
-        let routing_cancel = background_cancel.clone();
+        let forced_stop = ForcedStop {
+            drain: runtime.runtime_drain(),
+            server: server_stopping.clone(),
+            membership: membership_stopping.clone(),
+            membership_ended,
+            longest_wait: membership_wait,
+            runtime: runtime.shutdown_handle(),
+            background: background_cancel.clone(),
+        };
         let subscription_connection = controller_connection.clone();
         let _routing_subscription = engine_tasks.spawn(async move {
             if let Err(error) = run_routing_subscription(
@@ -4533,8 +6525,7 @@ where
                     ?error,
                     "routing placement became incompatible; stopping node"
                 );
-                routing_shutdown.begin_shutdown();
-                routing_cancel.cancel();
+                forced_stop.run().await;
             }
         });
         let mut workflow_starter =
@@ -4556,6 +6547,13 @@ where
                     routing_cache.clone(),
                     peer.clone(),
                 );
+            let mut remote_targets =
+                tokeira_edge::grpc::batch_delivery::RemoteBatchTargets::new(peer.clone());
+            let mut schedule_actions =
+                tokeira_edge::grpc::schedule_delivery::RemoteScheduleActions::new(
+                    routing_cache.clone(),
+                    peer.clone(),
+                );
             let mut offer_sink =
                 tokeira_edge::grpc::workflow_offer::delivery::PeerWorkflowOfferSink::new(
                     routing_cache.clone(),
@@ -4568,26 +6566,77 @@ where
                     controller_endpoint.clone(),
                     peer.clone(),
                 );
+            let mut poll_records = tokeira_edge::grpc::version_pollers::RemotePollRecords::new(
+                routing_cache.clone(),
+                node_id,
+                peer.clone(),
+            );
+            let mut nexus_completions =
+                tokeira_edge::grpc::nexus_completion::RemoteNexusCompletions::new(
+                    node_id,
+                    routing_cache.clone(),
+                    peer.clone(),
+                );
             if let Some(connector) = &peer_connector {
+                poll_records = poll_records.with_peer_connector(connector.clone());
+                nexus_completions = nexus_completions.with_peer_connector(connector.clone());
                 offer_sink = offer_sink.with_peer_connector(connector.clone());
                 activity_offer_sink = activity_offer_sink.with_peer_connector(connector.clone());
                 activity_starter = activity_starter.with_peer_connector(connector.clone());
                 outbound_delivery = outbound_delivery.with_peer_connector(connector.clone());
+                remote_targets = remote_targets.with_peer_connector(connector.clone());
+                schedule_actions = schedule_actions.with_peer_connector(connector.clone());
+            }
+            if let Some(connection) = &controller_connection {
+                offer_sink = offer_sink.with_controller_connection(connection.clone());
+                activity_offer_sink =
+                    activity_offer_sink.with_controller_connection(connection.clone());
             }
             runtime.set_workflow_offer_sink(Arc::new(offer_sink));
             runtime.set_activity_offer_sink(Arc::new(activity_offer_sink));
             runtime.set_activity_task_starter(Arc::new(activity_starter));
             runtime.set_outbound_delivery_transport(Arc::new(outbound_delivery));
+            let poll_records = Arc::new(poll_records);
+            if let Some(registry) = runtime.deployment_registry() {
+                registry.set_peer_poll_records(poll_records.clone());
+            }
+            peer_poll_records = Some(poll_records);
+            owners_of_callers = Some(nexus_completions);
+            homes_of_nexus_queues = Some((routing_cache.clone(), peer.clone()));
+            schedule_store.set_forwarder(Arc::new(schedule_actions));
+            batch_targets = Some(Arc::new(remote_targets));
         }
-        Arc::new(CacheBackedRouter::new(routing_cache, node_id))
+        let homes = runtime.clone();
+        Arc::new(CacheBackedRouter::new(
+            routing_cache,
+            node_id,
+            move |home| homes.holds_execution_home(home),
+        ))
     } else {
         Arc::new(LocalOnlyRouter)
     };
+    if background {
+        // Not before the store can reach the other nodes, nor before each shard has been
+        // tried. An automatic start whose catchup window is over has a single attempt.
+        let (schedules, runtime) = (schedule_store.clone(), runtime.clone());
+        let (begin, cancel) = (each_shard_tried.clone(), drivers.cancellation_token());
+        let _schedule_engine = drivers.spawn(async move {
+            // Also if the node stops first. The driver then drives nothing, but it is
+            // what gives up the schedules that calls have created meanwhile.
+            may_begin(&begin, &cancel).await;
+            let config = ScheduleEngineConfig::default();
+            run_schedule_engine(schedules, runtime, config, cancel).await
+        });
+    }
     let workflow_broker = runtime.broker();
     let buffered_queries = runtime.buffered_queries();
     let worker_registry = runtime.worker_registry();
     let nexus_task_broker = runtime.nexus_task_broker();
-    let runtime_adapter = Arc::new(RuntimeAdapter::new(runtime.clone()));
+    let mut runtime_adapter = RuntimeAdapter::new(runtime.clone());
+    if let Some(owners) = owners_of_callers {
+        runtime_adapter = runtime_adapter.with_nexus_completions(owners);
+    }
+    let runtime_adapter = Arc::new(runtime_adapter);
     let callback_runtime = runtime_adapter.clone() as Arc<dyn WorkflowRuntimeApi>;
     if let Some(client) = in_process_nexus_client {
         client.attach(&callback_runtime)?;
@@ -4595,7 +6644,13 @@ where
     if let Some(listener) = nexus_callback_listener {
         // Listener-backed and embedded completion both delegate to this same
         // `WorkflowRuntimeApi`; only the transport around the callback differs.
-        spawn_nexus_callback_server(listener, callback_runtime, background_cancel.clone());
+        spawn_nexus_callback_server(
+            listener,
+            callback_runtime.clone(),
+            start.clone(),
+            &engine_tasks,
+            runs_alone,
+        );
     }
     let resolver = Arc::new(StoreExecutionResolver::new(
         repo.clone(),
@@ -4618,9 +6673,10 @@ where
             .cap_poll_admission
             .and_then(NonZeroU32::new),
     );
+    let call_waits = CallWaits::new(long_polls.clone(), runtime.clone());
     let operator_api = Arc::new(
         VisibilityRegistryOperatorApi::new(
-            InMemoryOperatorApi::new("tokeira-local", tokeira_build_info::SERVER_VERSION),
+            operator_catalog(&effective_config, advertised_addr)?,
             operator_visibility_store,
             namespaces.clone(),
         )
@@ -4655,6 +6711,9 @@ where
         },
     };
     let mut projectors = Some(projectors);
+    #[cfg(test)]
+    let (visibility_pass, chasm_node_repo) =
+        one_way_move_tests::finish::attach(runtime.clone(), visibility_pass, chasm_node_repo);
     if background {
         let _projectors = engine_tasks.spawn(
             projectors
@@ -4662,6 +6721,17 @@ where
                 .expect("projector constructed once")
                 .run(background_cancel.clone()),
         );
+        if let Some(pass) = visibility_pass {
+            let runtime = runtime.clone();
+            let shared_forms = shared_forms.clone();
+            let _visibility_pass = engine_tasks.spawn(supervise_visibility_pass(
+                async move { shared_forms.wait_until_current().await },
+                // Partition 0 has its home on shard 0 for every number of shards.
+                move || runtime.partition_home(0).map(|home| home.cancel),
+                move |stop, pages| pass.run(stop, pages),
+                background_cancel.clone(),
+            ));
+        }
     }
     #[cfg(any(test, feature = "test-support"))]
     let mut manual_passes = if background {
@@ -4671,9 +6741,20 @@ where
             runtime.manual_passes(),
             projectors.take().expect("manual projector retained"),
             task_queue_config_store.clone(),
+            manual::SchedulePass {
+                store: schedule_store.clone(),
+                runtime: runtime.clone(),
+            },
             background_cancel.clone(),
         ))
     };
+
+    let mut batches = tokeira_edge::BatchHost::new(batches, node_id.to_string(), drivers.clone())
+        .with_start_limit(start_limit.clone());
+    if let Some(targets) = batch_targets {
+        batches = batches.with_forwarder(targets);
+    }
+    let batches = Arc::new(batches);
 
     let nexus_http_waiters = tokeira_edge::nexus_http::NexusHttpWaiterRegistry::default()
         .with_identity_source(identities.clone());
@@ -4691,19 +6772,31 @@ where
             buffered_queries,
             workflow_broker,
             nexus_task_broker.clone(),
-            long_polls,
+            long_polls.clone(),
             router,
             history_waits,
             worker_registry,
             runtime.heartbeat_store(),
-            schedule_store,
+            schedule_store.clone(),
             task_queue_config_store,
-            Arc::new(tokeira_runtime::BatchOperationStore::default()),
+            batches.clone(),
         )
+        .with_nexus_registry(nexus_registry.clone())
         .with_nexus_http_waiters(nexus_http_waiters.clone())
         .with_worker_task_provenance(worker_task_provenance)
         .with_scoped_worker_sessions(ScopedWorkerSessionRegistry::default())
+        .with_peer_poll_records(peer_poll_records)
         .with_worker_deployment_runtime(runtime_adapter);
+    if background {
+        let sweep = batches.sweep(workflow_service.clone(), drivers.cancellation_token());
+        let (begin, cancel) = (each_shard_tried.clone(), drivers.cancellation_token());
+        let _batch_sweep = drivers.spawn(async move {
+            // A batch that a call begins meanwhile hears of a stop by itself.
+            if may_begin(&begin, &cancel).await {
+                sweep.await;
+            }
+        });
+    }
     // The Nexus endpoint admin shares the dispatch store, gated through the operator
     // interceptor (create/update/delete = OperatorWrite, get/list = OperatorRead).
     // Limits come from config (raise, never hardcode); the namespace resolver backs
@@ -4720,7 +6813,7 @@ where
         }
     };
     let nexus_endpoint_admin = Arc::new(tokeira_edge::nexus_endpoint::NexusEndpointAdmin::new(
-        nexus_store.clone(),
+        nexus_registry.clone(),
         Arc::new(tokeira_edge::nexus_endpoint::CacheNamespaceResolver::new(
             namespaces.clone(),
         )),
@@ -4729,7 +6822,6 @@ where
     let dispatch_grpc = tokeira_edge::grpc::workflow_dispatch::WorkflowTaskDispatchGrpc::new(
         runtime.clone(),
         interceptors.clone(),
-        workflow_service.clone(),
     )
     .with_peer(peer.clone());
     let activity_dispatch_grpc =
@@ -4738,20 +6830,48 @@ where
             interceptors.clone(),
             peer.clone(),
         );
+    let nexus_completion_grpc = tokeira_edge::grpc::nexus_completion::NexusCompletionGrpc::new(
+        runtime.clone(),
+        peer.clone(),
+    );
+    let query_dispatch_grpc = tokeira_edge::grpc::nexus_dispatch::QueryDispatchGrpc::new(
+        runtime.clone(),
+        long_polls.clone(),
+        peer.clone(),
+    );
+    let nexus_dispatch_grpc = tokeira_edge::grpc::nexus_dispatch::NexusDispatchGrpc::new(
+        runtime.clone(),
+        nexus_http_waiters.clone(),
+        long_polls,
+        peer.clone(),
+    );
+    let batch_grpc = tokeira_edge::grpc::batch_delivery::BatchDeliveryGrpc::new(
+        workflow_service.clone(),
+        peer.clone(),
+    );
+    let schedule_grpc = tokeira_edge::grpc::schedule_delivery::ScheduleDeliveryGrpc::new(
+        schedule_store,
+        runtime.clone(),
+        peer.clone(),
+    );
     let outbound_grpc =
         tokeira_edge::grpc::outbound_delivery::OutboundDeliveryGrpc::new(runtime.clone(), peer);
-    let operator_service = OperatorService::new(operator_api, interceptors)
-        .with_nexus_endpoints(nexus_endpoint_admin)
-        .with_namespace_deletion(namespaces.clone(), Arc::new(workflow_service.clone()));
-    if background {
-        let operator = operator_service.clone();
-        let cancel = background_cancel.clone();
-        let _namespace_deletions = engine_tasks.spawn(async move {
-            if let Err(error) = operator.resume_namespace_deletions(cancel).await {
-                tracing::error!(%error, "namespace deletion recovery failed");
-            }
-        });
+    // The operator service owns this handle for the lifetime of the frontend.
+    // Publishers use a weak reference to avoid a runtime/service ownership cycle.
+    let workflows = Arc::new(workflow_service.clone());
+    if let Some((routes, peer)) = homes_of_nexus_queues {
+        let mut tasks = tokeira_edge::grpc::nexus_dispatch::PeerNexusTasks::new(
+            node_id, routes, peer, &workflows,
+        );
+        if let Some(connector) = &peer_connector {
+            tasks = tasks.with_peer_connector(connector.clone());
+        }
+        // The node takes no shard before its membership starts, which is later, so no
+        // operation is due and no home can be asked for before this.
+        runtime.join_nexus_fleet(Arc::new(tasks));
     }
+    nexus_registry
+        .attach_system(&(workflows.clone() as Arc<dyn tokeira_runtime::SystemNexusHandler>))?;
 
     let production_nexus_authorizer = authorization.nexus;
     let nexus_http_authorizer: Arc<dyn tokeira_edge::nexus_http::NexusHttpAuthorizer> =
@@ -4766,11 +6886,12 @@ where
     let nexus_http_layer = NexusHttpLayer::new(Arc::new(
         tokeira_edge::nexus_http::NexusHttpHandler::new(
             namespaces.clone(),
-            nexus_store,
+            nexus_registry,
             nexus_task_broker,
             nexus_http_waiters,
             nexus_http_authorizer,
         )
+        .with_completion_service(workflows.clone())
         .with_clock(clock.clone()),
     ));
     let http_api_layer = HttpApiLayer::new(
@@ -4789,25 +6910,16 @@ where
     // Wire the standalone-activity (CHASM) bridge onto the gRPC adapter: a CHASM
     // engine over the backend's node repository, an activity-library registry, and
     // a shared dispatch queue the engine routes committed dispatch tasks into and a
-    // worker poll drains. The enable gate is operator config — off by default, so an
-    // unconfigured server matches the `v1.31.0` baseline (RPCs answer
-    // `UNIMPLEMENTED`); enabling it is a declared deviation (`AGENTS §8`).
-    let (workflow_grpc, chasm_engine) = {
+    // worker poll drains. The enable gate is operator config, on by default as in
+    // `v1.32.0` (`chasm/lib/activity/config.go:11-15`); turned off, the RPCs answer
+    // `UNIMPLEMENTED`.
+    let (activity_bridge, chasm_engine) = {
         // Capture what the visibility repair scanner needs before the engine consumes
         // the node repo + registry: the activity id selects the legacy evaluator;
         // registered root adapters rebuild visibility for every archetype.
         let repair_archetype = registry.archetype_id(
             <tokeira_chasm_activity::ActivityExecution as tokeira_chasm::Component>::FQN,
         );
-        // Finish pointer migration before the CHASM engine can admit a start. The
-        // driver skips completed backfills and preserves any newer scoped pointer.
-        tokeira_storage::run_current_execution_backfill(
-            chasm_node_repo.as_ref(),
-            repair_archetype.context("activity CHASM archetype is not registered")?,
-            500,
-        )
-        .await
-        .context("failed to backfill CHASM current executions")?;
         check_registered_archetypes(&chasm_node_repo.distinct_archetypes().await?, &registry)
             .map_err(registry_start_error)?;
         let repair_nodes = chasm_node_repo.clone();
@@ -4837,6 +6949,12 @@ where
             let clock = clock.clone();
             Arc::new(move || i64::try_from(clock.now().unix_timestamp_nanos()).unwrap_or(i64::MAX))
         });
+        let callback_sender = tokeira_runtime::chasm::CallbackSender::new(
+            engine_tasks.clone(),
+            held_back.clone(),
+            chasm_clock.clone(),
+        )
+        .begin_with(answers.clone());
         chasm_engine = chasm_engine.with_clock(chasm_clock);
         #[cfg(feature = "test-support")]
         let chasm_engine = chasm_engine.with_hint_gate(hint_gate.clone());
@@ -4868,7 +6986,10 @@ where
                 DEFAULT_MAX_ID_LENGTH,
             )
             .with_dispatch_executor(dispatch_executor.clone())
-            .with_start_limit(start_limit.clone()),
+            .with_callback_sender(callback_sender.clone())
+            .with_namespace_resolver(namespace_resolver)
+            .with_start_limit(start_limit.clone())
+            .with_shared_forms(shared_forms.clone()),
         );
         // Weak engine handles break the ownership cycle. Register every role before
         // rebuild/serve; extension executors join the same multiplexer below.
@@ -4894,7 +7015,9 @@ where
                     chasm_nexus_client,
                     chasm_nexus_config,
                     namespaces.clone(),
-                ),
+                    callback_sender,
+                )
+                .hold_own_like(own_callbacks, held_back.clone()),
             ))
             .map_err(registry_start_error)?;
         for executor in extensions.executors {
@@ -4913,12 +7036,29 @@ where
             .await
             .map_err(seed_start_error)?;
         }
-        let rebuild = tokeira_runtime::chasm::OutboxRebuildScanner::new(
-            chasm_node_repo,
-            chasm_engine.clone(),
-            multiplexer.clone(),
-        );
-        let rebuild_stats = rebuild
+        // This pass may end the start, so it runs before the migrations are
+        // recorded. What it finds to deliver waits until they are, because its
+        // outcome is a write, and every node leaves the rows of finished runs to its
+        // next pass for the same reason. Where nothing has to be recorded, or a fleet
+        // records it later, the callbacks are only handed to their sender, which begins
+        // once this process answers. So no start waits for a receiver. A manual stack
+        // runs no pass of its own later.
+        let deliver_later = background && takes_shards;
+        let rebuild_with = |sink: Arc<dyn tokeira_runtime::chasm::DispatchSink>| {
+            tokeira_runtime::chasm::OutboxRebuildScanner::new(
+                chasm_node_repo.clone(),
+                chasm_engine.clone(),
+                sink,
+            )
+        };
+        let rebuild = rebuild_with(multiplexer.clone());
+        let first = if deliver_later {
+            rebuild_with(Arc::new(LeftPending))
+        } else {
+            rebuild_with(multiplexer.clone())
+        };
+        let rebuild_stats = first
+            .without_removals()
             .rebuild_once()
             .await
             .context("failed to rebuild CHASM outboxes before serving")?;
@@ -4952,10 +7092,17 @@ where
             None
         };
         if background {
-            spawn_outbox_rebuild(&engine_tasks, rebuild, background_cancel.clone());
-            spawn_visibility_repair_scanner(&engine_tasks, repair, background_cancel.clone());
+            spawn_outbox_rebuild(
+                &engine_tasks,
+                rebuild,
+                deliver_later.then(|| recorded.clone()),
+                held_back,
+                background_cancel.clone(),
+            );
+            let (begin, cancel) = (&recorded, &background_cancel);
+            spawn_visibility_repair_scanner(&engine_tasks, repair, begin.clone(), cancel.clone());
             if let Some(sweeper) = sweeper {
-                spawn_chasm_timer_sweeper(&engine_tasks, sweeper, background_cancel.clone());
+                spawn_chasm_timer_sweeper(&engine_tasks, sweeper, begin.clone(), cancel.clone());
             }
         } else {
             #[cfg(any(test, feature = "test-support"))]
@@ -4964,11 +7111,31 @@ where
                 .expect("manual passes retained")
                 .attach_chasm(rebuild, repair, sweeper);
         }
-        (
-            WorkflowServiceGrpc::new(workflow_service.clone()).with_chasm_activity(activity_bridge),
-            chasm_engine,
-        )
+        (activity_bridge, chasm_engine)
     };
+    let operator_service = OperatorService::new(operator_api, interceptors)
+        .with_shared_forms(shared_forms.clone())
+        .with_nexus_endpoints(nexus_endpoint_admin)
+        .with_namespace_deletion(
+            namespaces.clone(),
+            Arc::new(WholeNamespace {
+                runs: workflows,
+                components: activity_bridge.clone(),
+            }),
+        );
+    if background {
+        let operator = operator_service.clone();
+        let (begin, cancel) = (each_shard_tried.clone(), background_cancel.clone());
+        let _namespace_deletions = engine_tasks.spawn(async move {
+            if may_begin(&begin, &cancel).await
+                && let Err(error) = operator.resume_namespace_deletions(cancel).await
+            {
+                tracing::error!(%error, "namespace deletion recovery failed");
+            }
+        });
+    }
+    let workflow_grpc =
+        WorkflowServiceGrpc::new(workflow_service.clone()).with_chasm_activity(activity_bridge);
     let workflow_grpc = match &peer_connector {
         Some(connector) => workflow_grpc.with_peer_connector(connector.clone()),
         None => workflow_grpc,
@@ -4978,51 +7145,53 @@ where
     let admin_grpc = AdminServiceGrpc::new(workflow_service);
     let operator_grpc = OperatorServiceGrpc::new(operator_service);
 
-    // Embedded startup defers self-assignment until every other fallible stack
-    // construction step has completed. Admission is not opened until all
-    // configured leases are held, and the returned cleanup owns the exact
-    // `(shard, owner, epoch)` tuples needed for conditional release.
-    let shard_cleanup = if matches!(transport, StackTransport::Embedded)
-        && dsql_endpoint.is_some()
-        && effective_config
-            .infrastructure
-            .placement
-            .controller_endpoint
-            .is_none()
-    {
-        let leases = self_assign_dsql_shards(
-            runtime.as_ref(),
-            repo.as_ref(),
-            effective_config.infrastructure.placement.shard_count,
-            &node_id,
-            &node_endpoint,
-            true,
-        )
-        .await?;
-        Some(self_assigned_shard_cleanup(
-            runtime.clone(),
-            repo.clone(),
-            leases,
-        ))
-    } else {
-        None
-    };
+    // Not a step of this build, for a node any more than for an embedded engine:
+    // it comes after the migrations are recorded. The stop of a node ends the takes
+    // before its other work.
+    let takes = engine_tasks.part();
+    let own_shards = takes_shards.then(|| OwnShards {
+        runtime: runtime.clone(),
+        shards: effective_config.infrastructure.placement.shard_count,
+        start: start.clone(),
+        each_tried: each_shard_tried,
+        background: takes.cancellation_token(),
+        control: control_repository.clone(),
+        shared_forms: shared_forms.clone(),
+    });
 
-    match dsql_endpoint {
+    match &dsql_endpoint {
         Some(endpoint) => info!(%endpoint, "storage backend: dsql"),
         None => info!("storage backend: in-memory"),
     }
 
     let log_broadcast = broadcast::Sender::<LogEvent>::new(LOG_BROADCAST_CAPACITY);
     let network_connections = matches!(transport, StackTransport::Network(_));
-    let (incoming, bound_addr): (ServedIncoming, SocketAddr) = match transport {
+    let answer_clock = matches!(transport, StackTransport::Provided { .. }).then_some(clock);
+    let (accepting, bound_addr) = match transport {
         StackTransport::Embedded => {
-            startup_guard.disarm();
+            let shard_cleanup = own_shards
+                .as_ref()
+                .map(|own| release_shards(own.runtime.clone()));
+            // Everything of the engine's own that can fail is behind it. What is
+            // left has a time limit of its own, so the caller does it.
+            let last_steps = match own_shards {
+                Some(own) => Some(LastSteps::new(startup_guard, repo, recorded, own)),
+                None => {
+                    startup_guard.disarm();
+                    None
+                }
+            };
+            // An embedded engine completes its own operations in process.
+            answers.cancel();
             #[cfg(any(test, feature = "test-support"))]
             let manual = manual_passes.map(|passes| {
                 Box::new(manual::ManualStack {
                     workflow: workflow_grpc.clone(),
                     operator: operator_grpc.clone(),
+                    #[cfg(test)]
+                    visibility: chasm_extensions::VisibilityQueryStore(Arc::new(
+                        visibility_query_store.clone(),
+                    )),
                     passes,
                     tasks: manual::TaskOwner::new(runtime_tasks.clone()),
                     start_limit: start_limit.clone(),
@@ -5039,33 +7208,37 @@ where
                 chasm_engine,
                 registry,
                 service: InProcessGrpcService::new(workflow_grpc, operator_grpc, admin_grpc),
+                call_waits,
                 background_cancel,
                 log_broadcast,
                 recovery_task,
                 runtime_tasks,
                 engine_tasks,
+                last_steps,
                 shard_cleanup,
             }));
         }
         StackTransport::Network(addr) => {
-            let listener = TcpListener::bind(addr)
-                .await
-                .with_context(|| format!("failed to bind tokeirad gRPC listener on {addr}"))?;
-            let bound_addr = listener
-                .local_addr()
-                .context("failed to resolve bound local address for tokeirad gRPC listener")?;
-            let accepted = connection::tcp_incoming(listener)
-                .map(|accepted| accepted.map(ServedConnection::Tcp));
-            (Box::pin(accepted), bound_addr)
+            if let Some(stand_in) = start.stand_in() {
+                let listener = stand_in
+                    .listener()
+                    .with_context(|| format!("failed to share the listener on {addr}"))?;
+                let accepting = Accepting::InPlaceOf(Arc::clone(stand_in), listener);
+                (accepting, stand_in.addr())
+            } else {
+                let socket = connection::reserve(addr)
+                    .await
+                    .with_context(|| format!("failed to bind tokeirad gRPC listener on {addr}"))?;
+                let bound_addr = socket
+                    .local_addr()
+                    .context("failed to resolve bound local address for tokeirad gRPC listener")?;
+                (Accepting::Tcp(socket), bound_addr)
+            }
         }
         StackTransport::Provided {
             transport: provided,
             ..
-        } => {
-            let accepted =
-                ReceiverStream::new(provided.incoming).map(|pipe| Ok(ServedConnection::Pipe(pipe)));
-            (Box::pin(accepted), advertised_addr)
-        }
+        } => (Accepting::Pipes(provided.incoming), advertised_addr),
     };
 
     // Both reflection protocols are served: `v1alpha` is what the previous
@@ -5079,8 +7252,23 @@ where
         .register_encoded_file_descriptor_set(tokeira_proto::public::FILE_DESCRIPTOR_SET)
         .build_v1alpha()
         .context("failed to build gRPC reflection service")?;
+    let services = ListenerRoutes::default()
+        .with(workflow_grpc.into_service())
+        .with(operator_grpc.into_service())
+        .with(admin_grpc.into_service())
+        .with(dispatch_grpc.into_service())
+        .with(activity_dispatch_grpc.into_service())
+        .with(outbound_grpc.into_service())
+        .with(batch_grpc.into_service())
+        .with(schedule_grpc.into_service())
+        .with(nexus_completion_grpc.into_service())
+        .with(nexus_dispatch_grpc.into_service())
+        .with(query_dispatch_grpc.into_service())
+        .with(reflection_v1)
+        .with(reflection_v1alpha)
+        .finish();
 
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let open_calls = OpenCalls::new(CancellationToken::new(), "this node is stopping; try again");
 
     // Tier-2 functional conformance (see `.kiro/specs/temporal-functional-conformance`)
     // captures every served `(wire_method, status_code)` at the transport boundary. The
@@ -5100,14 +7288,120 @@ where
     });
     let server_recorder = wire_coverage_recorder.clone();
 
-    let server_cancel = background_cancel.clone();
+    // The node is complete, and what is left is to take shards and serve. The
+    // order matters: from here on this release's migrations can be recorded, by
+    // this start if the node runs alone, otherwise by the first take or, while
+    // older nodes serve the shards, by the watch over the upgrade. After that
+    // earlier releases can't start on the store. A start that fails must not
+    // have closed that way back, so a step that can fail belongs above. Below,
+    // four things can still end the start: the store, the loss of this node's
+    // claim on it, a stop, and another process on one of its addresses. A stop
+    // ends it in the recording or not at all, since nothing after that waits.
+    // The addresses are only reserved, and on Linux another process may bind and
+    // listen on them until this node listens (`SO_REUSEADDR`, socket(7)).
+    //
+    // A node that runs alone serves on neither before it has recorded. An
+    // earlier release may hold the store until then, and a completion that this
+    // node answered could be lost with a start that fails. Nor does it listen,
+    // unless it is a successor. That one's stand-in goes on refusing calls until
+    // the recording has succeeded, and then only the callback address can still
+    // turn out to be taken.
+    if runs_alone {
+        start.enter(Part::Record);
+        // A successor waits for an engine that holds the other claim too, but
+        // not here, with its own claim in its hands (`crate::successor`).
+        let waits =
+            (!effective_config.runtime.successor && start.returning.is_none()).then_some(&start);
+        prepare_self_assignment(waits, &ending, || repo.prepare_to_take()).await?;
+        start.recorded(effective_config.infrastructure.placement.shard_count);
+    }
+    let incoming = accepting
+        .begin()
+        .with_context(|| format!("failed to listen on {bound_addr}"))?;
+    if let Some(socket) = reserved_callback_socket {
+        spawn_nexus_callback_server(
+            listen_for_completions(socket)?,
+            callback_runtime,
+            start.clone(),
+            &engine_tasks,
+            runs_alone,
+        );
+    }
+    answers.cancel();
+    // Before the node registers, so its first look can be over when the first
+    // shard is offered. Nothing waits for that look.
+    let upgrade = effective_config
+        .infrastructure
+        .placement
+        .controller_endpoint
+        .is_some()
+        .then(|| {
+            let runtime = runtime.clone();
+            NodeUpgrade::watch(
+                &engine_tasks,
+                UpgradeParts {
+                    store: control_repository,
+                    leases: repo.clone(),
+                    shared_forms,
+                    unmoved_shards: runtime.unmoved_shards(),
+                    shards: effective_config.infrastructure.placement.shard_count,
+                    node_id,
+                    controllers: runtime.controller_release(),
+                    drain: runtime.runtime_drain(),
+                    serves_a_shard: Arc::new(move || !runtime.active_shards().is_empty()),
+                    recorded: migrations_recorded,
+                    stopping: membership_stopping.clone(),
+                },
+            )
+        });
+    // Last, because a controller offers shards as soon as the node registers.
+    let membership_stop = match effective_config
+        .infrastructure
+        .placement
+        .controller_endpoint
+        .clone()
+    {
+        Some(controller_endpoint) => {
+            let client = runtime.spawn_membership_client(
+                membership_config(
+                    &effective_config,
+                    node_id,
+                    node_endpoint.clone(),
+                    controller_endpoint,
+                ),
+                headroom,
+                controller_connection.clone(),
+                membership_stopping.clone(),
+                background_cancel.clone(),
+            );
+            let client = engine_tasks.track_join(client);
+            let running = engine_tasks.spawn(async move {
+                let _running = membership_running;
+                client.await.flatten()
+            });
+            MembershipStop::new(
+                membership_stopping,
+                running,
+                membership_wait,
+                runtime.clone(),
+            )
+        }
+        None => MembershipStop::default(),
+    };
+
+    let server_stop = ServerStop::new(
+        server_stopping.clone(),
+        call_waits,
+        open_calls.clone(),
+        drivers,
+        own_shards
+            .as_ref()
+            .map(|own| OwnShardsStop::new(takes.clone(), own.runtime.clone())),
+    );
     let server_task = tokio::spawn(async move {
-        let shutdown_signal = async move {
-            tokio::select! {
-                _ = shutdown_rx => {},
-                _ = server_cancel.cancelled() => {},
-            }
-        };
+        let shutdown_signal = server_stopping.clone().cancelled_owned();
+        // A server that fails ends the node as one that is stopped does.
+        let _ended = server_stopping.drop_guard();
 
         let server = if network_connections {
             connection::apply_client_limits(Server::builder(), connection::FRONTEND_HTTP2_LIMITS)
@@ -5116,6 +7410,9 @@ where
             // detect and no load balancer for the age limit to spread clients across.
             Server::builder()
         };
+        // Before every other layer, so that it dates their own answers too. It
+        // only passes calls on, so the deadline's timer still comes before tonic's.
+        let server = server.layer(AnswerDate(answer_clock));
 
         // The conformance layer changes the server's tower-stack type, so the flagged and
         // unflagged paths are distinct server builds rather than a conditionally-mutated
@@ -5124,37 +7421,33 @@ where
             Some(recorder) => {
                 server
                     .accept_http1(true)
+                    // Only `AnswerDate` is outside it, which passes a call on at once,
+                    // so its deadline is never later than tonic's own.
+                    .layer(CallDeadlineLayer)
+                    .layer(open_calls)
+                    .layer(ResourceExhaustedHeadersLayer)
                     .layer(nexus_http_layer.clone())
                     .layer(http_api_layer.clone())
                     .layer(CorsLayer::permissive())
                     .layer(GrpcWebLayer::new())
                     .layer(WireCoverageLayer::new(recorder))
-                    .add_service(workflow_grpc.into_service())
-                    .add_service(operator_grpc.into_service())
-                    .add_service(admin_grpc.into_service())
-                    .add_service(dispatch_grpc.into_service())
-                    .add_service(activity_dispatch_grpc.into_service())
-                    .add_service(outbound_grpc.into_service())
-                    .add_service(reflection_v1)
-                    .add_service(reflection_v1alpha)
+                    .add_routes(services)
                     .serve_with_incoming_shutdown(incoming, shutdown_signal)
                     .await
             }
             None => {
                 server
                     .accept_http1(true)
+                    // Only `AnswerDate` is outside it, which passes a call on at once,
+                    // so its deadline is never later than tonic's own.
+                    .layer(CallDeadlineLayer)
+                    .layer(open_calls)
+                    .layer(ResourceExhaustedHeadersLayer)
                     .layer(nexus_http_layer)
                     .layer(http_api_layer)
                     .layer(CorsLayer::permissive())
                     .layer(GrpcWebLayer::new())
-                    .add_service(workflow_grpc.into_service())
-                    .add_service(operator_grpc.into_service())
-                    .add_service(admin_grpc.into_service())
-                    .add_service(dispatch_grpc.into_service())
-                    .add_service(activity_dispatch_grpc.into_service())
-                    .add_service(outbound_grpc.into_service())
-                    .add_service(reflection_v1)
-                    .add_service(reflection_v1alpha)
+                    .add_routes(services)
                     .serve_with_incoming_shutdown(incoming, shutdown_signal)
                     .await
             }
@@ -5162,6 +7455,14 @@ where
         .with_context(|| format!("failed to serve gRPC transport on {bound_addr}"))?;
         Ok::<(), anyhow::Error>(())
     });
+
+    if let Some(own_shards) = own_shards {
+        info!("accepting calls; shards answer as they are recovered");
+        // Not before both addresses listen: a loop that fires a callback at this
+        // node's own address would count a refused connection as an attempt.
+        recorded.cancel();
+        let _takes = takes.spawn(own_shards.serve());
+    }
 
     // Harness-owned background work (the conformance dynamic-config control
     // listener, spec `.kiro/specs/conformance-config-override/`) spawns at the
@@ -5176,10 +7477,12 @@ where
     Ok(ConstructedStack::Network((
         server_task,
         bound_addr,
-        shutdown_tx,
+        server_stop,
         background_cancel,
         log_broadcast,
         wire_coverage_recorder,
+        membership_stop,
+        upgrade,
     )))
 }
 
@@ -5200,38 +7503,53 @@ fn with_loopback_port(base: &str, port: u16) -> String {
     }
 }
 
+/// Accept Nexus completions on the address reserved for them.
+fn listen_for_completions(socket: TcpSocket) -> Result<TcpListener> {
+    connection::listen(socket).context("failed to listen on the nexus completion address")
+}
+
 /// Serve the inbound `POST /nexus/callback` completion endpoint on `listener` until
-/// `cancel` fires. Each request is delegated to [`handle_nexus_callback`], which resolves
+/// the stack stops. Each request is delegated to [`nexus_callback_response`], which resolves
 /// the originator workflow's pending operation — the inbound half of the async-completion
 /// loopback the runtime's firing client drives.
+///
+/// A node that runs alone serves it while it still takes its shards, and a completion
+/// that needs one of them waits for it. `start` tells how far they have got.
 fn spawn_nexus_callback_server(
     listener: TcpListener,
     runtime: Arc<dyn WorkflowRuntimeApi>,
-    cancel: CancellationToken,
+    start: AloneStart,
+    tasks: &RuntimeShutdownHandle,
+    runs_alone: bool,
 ) {
-    tokio::spawn(async move {
+    let cancel = tasks.cancellation_token();
+    let early = EarlyCompletions::new(start, cancel.clone());
+    // Neither the accept loop nor a connection reading a partial body can
+    // be left holding an old runtime when the director gets a new gate.
+    let connections = tasks.clone();
+    let _listener = tasks.spawn(async move {
         let mut incoming = connection::tcp_incoming(listener);
         loop {
             let stream = tokio::select! {
                 _ = cancel.cancelled() => break,
                 accept = incoming.next() => match accept {
                     Some(Ok(stream)) => stream,
-                    Some(Err(error)) => {
-                        tracing::warn!(?error, "nexus callback listener accept failed");
-                        continue;
-                    }
+                    // `tcp_incoming` deals with these itself.
+                    Some(Err(_)) => continue,
                     None => break,
                 },
             };
             let io = TokioIo::new(stream);
             let runtime = runtime.clone();
+            let early = early.clone();
             let conn_cancel = cancel.clone();
-            tokio::spawn(async move {
+            let _connection = connections.spawn(async move {
                 let service = service_fn(move |request| {
                     let runtime = runtime.clone();
+                    let early = early.clone();
                     async move {
                         Ok::<_, Infallible>(
-                            nexus_callback_response(runtime.as_ref(), request).await,
+                            nexus_callback_response(runtime.as_ref(), &early, request).await,
                         )
                     }
                 });
@@ -5244,8 +7562,12 @@ fn spawn_nexus_callback_server(
                         }
                     }
                     _ = conn_cancel.cancelled() => {
-                        conn.as_mut().graceful_shutdown();
-                        let _ = conn.await;
+                        // A standalone server has already drained its
+                        // statements and released the claim at cancellation.
+                        if !runs_alone {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
                     }
                 }
             });
@@ -5258,17 +7580,17 @@ fn spawn_nexus_callback_server(
 enum BoundedBody {
     /// The body fit within the cap and was fully buffered.
     Collected(Bytes),
-    /// The body exceeded the cap; collection stopped early. Maps to `413`.
+    /// The body exceeded the cap; collection stopped early.
     TooLarge,
-    /// The underlying stream errored before completing. Maps to `400`.
+    /// The underlying stream errored before completing.
     ReadFailed(Box<dyn std::error::Error + Send + Sync>),
 }
 
 /// Buffer `body` into memory, refusing to accumulate more than `limit` bytes.
 ///
 /// [`Limited`] stops polling once the running total would exceed `limit` and surfaces a
-/// downcastable [`LengthLimitError`], letting the caller reject an oversized body with
-/// `413` *before* it is fully read — the bound that keeps the network-exposed
+/// downcastable [`LengthLimitError`], letting the caller reject an oversized body
+/// *before* it is fully read — the bound that keeps the network-exposed
 /// `/nexus/callback` listener from being an unauthenticated memory-exhaustion vector.
 async fn collect_bounded_body<B>(body: B, limit: usize) -> BoundedBody
 where
@@ -5285,8 +7607,10 @@ where
 /// Adapt a hyper request to the transport-agnostic edge handler. Non-`POST` requests and
 /// any path other than `/nexus/callback` are 404; the handler owns all other status
 /// mapping (decode failures → 400, accepted → 200, not-found/stale → 404, internal → 503).
+/// See [`EarlyCompletions`] for a request that comes before its shard is recovered.
 async fn nexus_callback_response(
     runtime: &dyn WorkflowRuntimeApi,
+    early: &EarlyCompletions,
     request: Request<Incoming>,
 ) -> Response<Full<Bytes>> {
     let (parts, body) = request.into_parts();
@@ -5295,17 +7619,36 @@ async fn nexus_callback_response(
         return nexus_response(StatusCode::NOT_FOUND, None);
     }
 
-    let header = |name: &str| {
-        parts
-            .headers
-            .get(name)
-            .and_then(|value| value.to_str().ok())
-            .map(str::to_owned)
-    };
-    let token = header(TEMPORAL_CALLBACK_TOKEN_HEADER);
-    let operation_token = header(NEXUS_OPERATION_TOKEN_HEADER);
+    let callback = completion_answer(runtime, early, &parts.headers, body).await;
+    let result = tokeira_edge::nexus_http::NexusHttpResponse::from(callback);
+    let status = StatusCode::from_u16(result.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut response = nexus_response(status, Some(result.body));
+    if status == StatusCode::BAD_REQUEST {
+        response.headers_mut().insert(
+            http::header::CONTENT_TYPE,
+            http::HeaderValue::from_static("application/json"),
+        );
+    }
+    response
+}
+
+async fn completion_answer(
+    runtime: &dyn WorkflowRuntimeApi,
+    early: &EarlyCompletions,
+    headers: &hyper::HeaderMap,
+    body: Incoming,
+) -> CallbackResponse {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
     let state = header(NEXUS_OPERATION_STATE_HEADER);
-    let content_type = header(hyper::header::CONTENT_TYPE.as_str());
+    let start = match callback_start(headers) {
+        Ok(start) => start,
+        Err(message) => return CallbackResponse::bad_request(message),
+    };
+    // A succeeded completion's result is read from every `Content-*` header,
+    // each value's bytes kept as payload metadata, as v1.32.0 keeps them
+    // (`common/nexus/nexusrpc/completion.go:297`,
+    // `common/nexus/payload_serializer.go:31-40, 92-97 @ v1.32.0`).
+    let content = nexus_content_headers(headers);
 
     // Bound the body before buffering it. This listener is network-exposed (default
     // bind is loopback, but operators may widen it) and reads the whole body *before*
@@ -5320,32 +7663,122 @@ async fn nexus_callback_response(
                 limit = MAX_NEXUS_PAYLOAD_BYTES,
                 "nexus callback body too large"
             );
-            return nexus_response(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                Some(b"request body too large".to_vec()),
-            );
+            return oversized_body(runtime, state);
         }
         BoundedBody::ReadFailed(error) => {
             tracing::debug!(?error, "failed to read nexus callback request body");
-            return nexus_response(
-                StatusCode::BAD_REQUEST,
-                Some(b"failed to read request body".to_vec()),
-            );
+            return unreadable_body(state);
         }
     };
 
-    let CallbackResponse { status, body } = handle_nexus_callback(
-        runtime,
-        token.as_deref(),
-        operation_token.as_deref(),
-        state.as_deref(),
-        content_type.as_deref(),
-        &body_bytes,
-    )
-    .await;
+    let resolve = || {
+        handle_nexus_callback_with_start(
+            runtime,
+            header("user-agent"),
+            header(TEMPORAL_CALLBACK_TOKEN_HEADER),
+            header(NEXUS_OPERATION_TOKEN_HEADER),
+            state,
+            &content,
+            &body_bytes,
+            start.clone(),
+        )
+    };
+    early.answer(resolve).await
+}
 
-    let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    nexus_response(status, body)
+/// How long a completion waits for the shards of a starting node. It ends in time
+/// for the sender to get an answer, also if the node then has to try once more.
+const LONGEST_WAIT_FOR_SHARDS: StdDuration =
+    tokeira_runtime::CALLBACK_ATTEMPT_TIMEOUT.saturating_sub(StdDuration::from_secs(10));
+
+/// How many completions wait for shards at once. Anyone can call the address, and each
+/// that waits keeps its request in memory, of up to [`MAX_NEXUS_PAYLOAD_BYTES`].
+const COMPLETIONS_THAT_WAIT: usize = 16;
+
+/// The completions that reach the callback address of a node that runs alone before
+/// their shard is recovered. They come from elsewhere, because the node holds its own
+/// callbacks back until then.
+///
+/// The handler looks a run up in the store before it asks who owns its shard. A run
+/// whose shard isn't active here therefore gets the 503, never a 404. The sender would
+/// count that as a failed attempt, so as long as the first take of a shard is still to
+/// end, the answer waits for the next shard that is recovered and is looked for again.
+///
+/// The wait holds a connection and the request, and no permit of the runtime. It ends
+/// with the 503 after [`LONGEST_WAIT_FOR_SHARDS`], when every shard has been tried, or
+/// when `cancel` ends the node. One completion more than [`COMPLETIONS_THAT_WAIT`] gets
+/// the 503 at once.
+#[derive(Clone, Debug)]
+struct EarlyCompletions {
+    start: AloneStart,
+    cancel: CancellationToken,
+    places: Arc<Semaphore>,
+}
+
+impl EarlyCompletions {
+    fn new(start: AloneStart, cancel: CancellationToken) -> Self {
+        Self {
+            start,
+            cancel,
+            places: Arc::new(Semaphore::new(COMPLETIONS_THAT_WAIT)),
+        }
+    }
+
+    /// Answer a completion with `resolve`, and again after each shard that is
+    /// recovered if it needed one that isn't.
+    async fn answer<F: Future<Output = CallbackResponse>>(
+        &self,
+        resolve: impl Fn() -> F,
+    ) -> CallbackResponse {
+        let mut stage = self.start.watch();
+        let give_up = tokio::time::sleep(LONGEST_WAIT_FOR_SHARDS);
+        tokio::pin!(give_up);
+        let mut place = None;
+        loop {
+            // Read before the try: a shard that is recovered during it must not
+            // leave the answer from before.
+            let (waits, answering) = {
+                let stage = stage.borrow();
+                (stage.shards_wait(), stage.answering())
+            };
+            let answer = resolve().await;
+            if !waits || answer.status != StatusCode::SERVICE_UNAVAILABLE.as_u16() {
+                return answer;
+            }
+            let has_moved =
+                |stage: &alone::Stage| !stage.shards_wait() || stage.answering() != answering;
+            if place.is_none() {
+                place = self.places.try_acquire().ok();
+            }
+            if place.is_none() && !has_moved(&stage.borrow()) {
+                return answer;
+            }
+            tokio::select! {
+                // The channel stays open, because `start` is a handle to it.
+                _ = stage.wait_for(has_moved) => {}
+                _ = self.cancel.cancelled() => return answer,
+                _ = &mut give_up => return answer,
+            }
+        }
+    }
+}
+
+/// What a completion's headers say about the start of its operation, or the message of the
+/// refusal, as on the namespaced route
+/// (common/nexus/nexusrpc/completion.go:236-255 @ v1.32.0).
+fn callback_start(headers: &hyper::HeaderMap) -> Result<CallbackStart, &'static str> {
+    // A value that isn't text is no time either.
+    let header = |name: &str| {
+        let value = headers.get(name)?;
+        Some(value.to_str().unwrap_or("?"))
+    };
+    let time = tokeira_runtime::completion_start_time(
+        header(tokeira_runtime::HEADER_OPERATION_START_TIME),
+        header(tokeira_runtime::HEADER_OPERATION_CLOSE_TIME),
+    )?;
+    let links = tokeira_runtime::parse_response_links(headers)
+        .map_err(|_| tokeira_edge::nexus_callback::INVALID_LINKS)?;
+    Ok(CallbackStart { links, time })
 }
 
 fn nexus_response(status: StatusCode, body: Option<Vec<u8>>) -> Response<Full<Bytes>> {
@@ -5418,294 +7851,171 @@ fn wire_coverage_out_path() -> PathBuf {
     }
 }
 
-/// Build the shared Nexus endpoint store, seeding any bootstrap-configured
-/// endpoints. The same store backs both runtime dispatch resolution (via
-/// [`NexusEndpointRegistry`]) and the OperatorService endpoint-admin CRUD, so a
-/// `CreateNexusEndpoint` at runtime is immediately resolvable for dispatch and a
-/// seeded endpoint is visible to admin reads. Worker targets resolve the namespace
-/// name to its id up front (failing if the namespace is unknown), storing both so
-/// reads echo the name and dispatch routes on the id.
-#[cfg(test)]
-async fn build_nexus_endpoint_store(
-    namespaces: &dyn NamespaceCache,
-    configs: HashMap<String, BootstrapNexusEndpointConfig>,
-) -> Result<Arc<InMemoryNexusEndpointStore>> {
-    build_nexus_endpoint_store_with_identities(
-        namespaces,
-        configs,
-        Arc::new(tokeira_types::RandomIdentities),
-    )
-    .await
-}
+/// The longest one attempt to record the migrations may take. An attempt to take
+/// the claim gets as long.
+///
+/// Nothing else ends an attempt whose connection has gone silent. DSQL
+/// connections have no time limit for a statement, and the claim isn't lost,
+/// because its renewals use other connections.
+const RECORDING_ATTEMPT_LIMIT: StdDuration = StdDuration::from_secs(30);
 
-async fn build_nexus_endpoint_store_with_identities(
-    namespaces: &dyn NamespaceCache,
-    configs: HashMap<String, BootstrapNexusEndpointConfig>,
-    identities: Arc<dyn tokeira_types::IdentitySource>,
-) -> Result<Arc<InMemoryNexusEndpointStore>> {
-    let store = Arc::new(InMemoryNexusEndpointStore::new().with_identity_source(identities));
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos() as i64)
-        .unwrap_or(0);
-    for (endpoint_name, config) in configs {
-        let target = match config.target {
-            BootstrapNexusEndpointTarget::External { address } => {
-                NexusEndpointSpecTarget::External { url: address }
-            }
-            BootstrapNexusEndpointTarget::Worker {
-                namespace_name,
-                task_queue,
-            } => {
-                let namespace = namespaces.get(&namespace_name).await?.ok_or_else(|| {
-                    anyhow!(
-                        "failed to register nexus worker endpoint `{endpoint_name}`: namespace `{namespace_name}` not found"
-                    )
-                })?;
-                NexusEndpointSpecTarget::Worker {
-                    namespace_name: namespace.name.clone(),
-                    namespace_id: namespace.namespace_id.0.to_string(),
-                    task_queue,
-                }
-            }
-        };
-        store
-            .create(
-                NexusEndpointSpec {
-                    name: endpoint_name.clone(),
-                    description: Vec::new(),
-                    target,
-                },
-                now,
-            )
-            .map_err(|e| anyhow!("failed to seed nexus endpoint `{endpoint_name}`: {e}"))?;
-    }
-    Ok(store)
-}
+/// How long after an error the recording is asked for again.
+const RECORD_AGAIN_AFTER: StdDuration = StdDuration::from_secs(1);
 
-async fn self_assign_dsql_shards<R>(
-    runtime: &TokeiraRuntime<R>,
-    lease_repository: &R,
-    shard_count: u32,
-    node_id: &IncarnationId,
-    node_endpoint: &NodeEndpoint,
-    require_all: bool,
-) -> Result<Vec<SelfAssignedShardLease>>
-where
-    R: LeaseRepository + RunRepository + 'static,
-{
-    // In single-node compose mode (no controller), any existing leases are stale
-    // by definition — there is no other node. Relinquish all existing leases first
-    // so try_acquire_bundle succeeds regardless of prior owner or expiry.
-    let existing_leases = lease_repository.list_bundle_leases().await?;
-    for lease in &existing_leases {
-        if let Some(owner) = &lease.owner_node_id {
-            let _ = lease_repository
-                .relinquish_bundle(lease.bundle_id, owner.clone(), lease.epoch)
-                .await;
-        }
-    }
-
-    let owner = node_id.to_string();
-    let outcomes = tokeira_runtime::bounded::run_bounded(
-        0..shard_count,
-        tokeira_runtime::SHARDS_RECOVERED_AT_ONCE,
-        |shard_index| {
-            self_assign_dsql_shard(
-                runtime,
-                lease_repository,
-                shard_index,
-                &owner,
-                node_endpoint,
-                require_all,
-            )
-        },
-    )
-    .await;
-    let mut acquired = Vec::new();
-    let mut recovered = SweepResult::default();
-    let mut failure = None;
-    for outcome in outcomes {
-        match outcome {
-            Ok(Some((lease, swept))) => {
-                recovered.workflow_tasks_republished += swept.workflow_tasks_republished;
-                recovered.activity_tasks_republished += swept.activity_tasks_republished;
-                recovered.due_timers_injected += swept.due_timers_injected;
-                recovered.activity_tracking_entries_reconstructed +=
-                    swept.activity_tracking_entries_reconstructed;
-                acquired.push(lease);
-            }
-            Ok(None) => {}
-            Err(error) => {
-                failure.get_or_insert(error);
-            }
-        }
-    }
-    // Only `require_all` fails a shard. The shards still recovering when one
-    // failed finished first, so every lease taken is in `acquired`.
-    if let Some(error) = failure {
-        rollback_self_assigned_shards(runtime, lease_repository, &acquired).await;
-        return Err(error);
-    }
-    info!(
-        acquired = acquired.len(),
-        shard_count,
-        workflow_tasks_republished = recovered.workflow_tasks_republished,
-        activity_tasks_republished = recovered.activity_tasks_republished,
-        due_timers_injected = recovered.due_timers_injected,
-        activity_tracking_entries_reconstructed = recovered.activity_tracking_entries_reconstructed,
-        "self-assigned and recovered DSQL shards (no controller)"
-    );
-    Ok(acquired)
-}
-
-/// Take one shard's lease and recover it, returning its lease and what its
-/// sweep rebuilt, or `None` when the shard is left unowned. With
-/// `require_all`, a shard that cannot be taken and recovered is an error
-/// instead; the caller then rolls back every shard taken.
-async fn self_assign_dsql_shard<R>(
-    runtime: &TokeiraRuntime<R>,
-    lease_repository: &R,
-    shard_index: u32,
-    owner: &str,
-    node_endpoint: &NodeEndpoint,
-    require_all: bool,
-) -> Result<Option<(SelfAssignedShardLease, SweepResult)>>
-where
-    R: LeaseRepository + RunRepository + 'static,
-{
-    let shard_id = ShardId(shard_index);
-    match lease_repository
-        .try_acquire_bundle(shard_id, owner.to_owned(), node_endpoint.as_authority())
-        .await
-    {
-        Ok(LeaseOutcome::Acquired { epoch } | LeaseOutcome::Renewed { epoch }) => {
-            // Being the only owner removes the need for a lease renewer,
-            // not for recovery: the previous process's offered workflow
-            // tasks and timeout tracking ended with it, so the shard is
-            // swept before it admits anything (runtime-sweeper-recovery
-            // Requirement 11.6).
-            match runtime.recover_self_assigned_shard(shard_id, epoch).await {
-                Ok(swept) => Ok(Some((
-                    SelfAssignedShardLease {
-                        shard_id,
-                        owner: owner.to_owned(),
-                        epoch,
-                    },
-                    swept,
-                ))),
-                Err(error) => {
-                    // The runtime has dropped the shard; release its lease.
-                    let _ = lease_repository
-                        .relinquish_bundle(shard_id, owner.to_owned(), epoch)
-                        .await;
-                    if require_all {
-                        return Err(error).context(format!(
-                            "failed to recover embedded DSQL shard {shard_index}"
-                        ));
-                    }
-                    tracing::warn!(
-                        shard_index,
-                        ?error,
-                        "failed to recover self-assigned shard; leaving it unowned"
-                    );
-                    Ok(None)
-                }
-            }
-        }
-        Ok(LeaseOutcome::Rejected {
-            current_owner,
-            current_epoch,
-        }) => {
-            if require_all {
-                return Err(anyhow!(
-                    "embedded DSQL shard {shard_index} is held by owner {current_owner} at epoch {}",
-                    current_epoch.0
-                ));
-            }
-            tracing::warn!(
-                shard_index,
-                %current_owner,
-                current_epoch = current_epoch.0,
-                "failed to self-assign shard: lease is held by another owner"
-            );
-            Ok(None)
-        }
-        Err(error) => {
-            if require_all {
-                return Err(error).context(format!(
-                    "failed to self-assign embedded DSQL shard {shard_index}"
-                ));
-            }
-            tracing::warn!(shard_index, ?error, "failed to self-assign shard");
-            Ok(None)
-        }
+/// Whether asking again can't change this answer to a recording: the store has
+/// said that it refuses it. An error of the connection isn't such an answer, and
+/// a conflict asks for the repeat.
+fn refuses_recording(error: &anyhow::Error) -> bool {
+    match error.downcast_ref::<SchemaCompatibilityError>() {
+        Some(error) => !error.lost_connection() && !error.is_schema_conflict(),
+        None => error.is::<EmbeddedEngineStartError>(),
     }
 }
 
-async fn rollback_self_assigned_shards<R>(
-    runtime: &TokeiraRuntime<R>,
-    lease_repository: &R,
-    leases: &[SelfAssignedShardLease],
-) where
-    R: LeaseRepository + RunRepository + 'static,
-{
-    for lease in leases.iter().rev() {
-        runtime.relinquish_shard(lease.shard_id).await;
-        let _ = lease_repository
-            .relinquish_bundle(lease.shard_id, lease.owner.clone(), lease.epoch)
-            .await;
-    }
-}
-
-fn self_assigned_shard_cleanup<R>(
-    runtime: Arc<TokeiraRuntime<R>>,
-    lease_repository: Arc<R>,
-    leases: Vec<SelfAssignedShardLease>,
-) -> CleanupAction
-where
-    R: LeaseRepository + RunRepository + 'static,
-{
-    Box::new(move |deadline| {
-        Box::pin(async move {
-            let mut first_error = None;
-            for lease in leases.into_iter().rev() {
-                runtime.relinquish_shard(lease.shard_id).await;
-                let now = Instant::now();
-                if now >= deadline {
-                    first_error.get_or_insert_with(|| {
-                        anyhow!("deadline elapsed while relinquishing embedded DSQL shards")
-                    });
-                    continue;
-                }
-                let release = tokio::time::timeout(
-                    deadline.saturating_duration_since(now),
-                    lease_repository.relinquish_bundle(lease.shard_id, lease.owner, lease.epoch),
-                )
-                .await;
-                match release {
-                    Ok(Ok(LeaseOutcome::Acquired { .. })) => {}
-                    Ok(Ok(outcome)) => {
-                        first_error.get_or_insert_with(|| {
-                            anyhow!("embedded DSQL shard release was fenced: {outcome:?}")
-                        });
-                    }
-                    Ok(Err(error)) => {
-                        first_error.get_or_insert(error);
-                    }
-                    Err(_) => {
-                        first_error.get_or_insert_with(|| {
-                            anyhow!("deadline elapsed while relinquishing embedded DSQL shard")
-                        });
-                    }
-                }
-            }
-            match first_error {
-                Some(error) => Err(error),
-                None => Ok(()),
-            }
+/// Record the store's prepared migrations, waiting for whoever may still write
+/// to it without knowing them. `alone` is told whom a node that runs alone waits
+/// for. An embedded engine and a successor give none, and don't wait here: they
+/// are refused at once.
+///
+/// Earlier releases can't start on the store once this returns. A start that
+/// assigns itself its shards therefore calls it only when nothing else of its
+/// own can still fail, so that a node that never served doesn't shut them out.
+///
+/// An attempt that isn't answered within [`RECORDING_ATTEMPT_LIMIT`] is given
+/// up, and the next one reads the store again on another connection. The one
+/// given up may still commit, which does no harm. It writes the row of this
+/// process's claim, so DSQL refuses its commit if the claim has been released
+/// or taken meanwhile. If it does commit, the next attempt finds the work done.
+///
+/// So does the one after an attempt that failed with anything but a refusal
+/// ([`refuses_recording`]). Its commit may have gone through as well, and a
+/// process that ended now could leave a store that no release before this one
+/// may serve. There is no limit here to how often it asks. The caller sets one:
+/// it ends the start when the process loses its claim, which a store that stays
+/// away brings about within 40 seconds, or at the time limit of an engine's
+/// host.
+///
+/// `ending` ends the wait at once, with a [`StoppedDuringStart`]. It lets an
+/// attempt go on up to its limit, because one that is answered leaves no doubt
+/// whether the migrations are recorded. A start that has recorded them ends as
+/// well.
+async fn prepare_self_assignment<F: Future<Output = Result<()>>>(
+    alone: Option<&AloneStart>,
+    ending: &CancellationToken,
+    mut attempt: impl FnMut() -> F,
+) -> Result<()> {
+    let recording = StoppedDuringStart {
+        step: "recording the DSQL schema",
+    };
+    let wait = |step: &'static str, duration: StdDuration| {
+        before_stop(ending, step, async move {
+            tokio::time::sleep(duration).await;
+            Ok(())
         })
-    })
+    };
+    let other_claim = "waiting for the other claim on the cluster";
+    // The independent claim task keeps renewing throughout this wait.
+    let mut waiting_since = tokio::time::Instant::now();
+    let mut waiting_for = None;
+    let mut told = BTreeSet::new();
+    loop {
+        if ending.is_cancelled() {
+            return Err(recording.into());
+        }
+        let began = tokio::time::Instant::now();
+        let Ok(attempted) = tokio::time::timeout(RECORDING_ATTEMPT_LIMIT, attempt()).await else {
+            tracing::warn!(
+                limit = ?RECORDING_ATTEMPT_LIMIT,
+                "the DSQL store didn't answer the recording of this release's migrations; unless \
+                 this process is stopping, it tries again and sees whether they are recorded"
+            );
+            // That time says nothing about another claim.
+            waiting_since += RECORDING_ATTEMPT_LIMIT;
+            continue;
+        };
+        let Err(error) = attempted else {
+            return if ending.is_cancelled() {
+                Err(recording.into())
+            } else {
+                Ok(())
+            };
+        };
+        let Some(SchemaCompatibilityError::ClaimHeld {
+            claim_name,
+            owner_id,
+            expires_at,
+            wait_until,
+            database_now,
+        }) = error.downcast_ref::<SchemaCompatibilityError>()
+        else {
+            if refuses_recording(&error) {
+                return Err(error);
+            }
+            let error = error_text(&error);
+            if tell_once(&mut told, &error) {
+                tracing::warn!(
+                    error,
+                    again_in = ?RECORD_AGAIN_AFTER,
+                    "recording this release's migrations failed, and they may be recorded all \
+                     the same; asking again"
+                );
+            }
+            wait(recording.step, RECORD_AGAIN_AFTER).await?;
+            // Nor does this time.
+            waiting_since += began.elapsed();
+            continue;
+        };
+        let Some(alone) = alone else {
+            return Err(EmbeddedEngineStartError::OwnerLeaseHeld {
+                owner_id: owner_id.clone(),
+                expires_at: (*wait_until).into(),
+            }
+            .into());
+        };
+        let expired = expires_at <= database_now;
+        if expired {
+            alone.waits_out(claim_name, *wait_until);
+        } else {
+            alone.waits_for(claim_name, owner_id);
+        }
+        let reason = (*claim_name, owner_id.clone(), expired);
+        if waiting_for.as_ref() != Some(&reason) {
+            if expired {
+                info!(
+                    claim = claim_name,
+                    holder = %owner_id,
+                    %wait_until,
+                    "a claim on this DSQL cluster lapsed without a release; waiting until its \
+                     holder's last transaction must have ended"
+                );
+            } else {
+                info!(
+                    claim = claim_name,
+                    holder = %owner_id,
+                    %expires_at,
+                    "another process holds a claim on this DSQL cluster; waiting for it"
+                );
+            }
+            waiting_for = Some(reason);
+        }
+        if expired {
+            // No live holder remains. The database clock determines the
+            // remaining lifetime of its last possible transaction.
+            let left = (*wait_until - *database_now).unsigned_abs();
+            wait(other_claim, left).await?;
+            alone.works();
+            // A live holder found after this wait took the claim during it. It
+            // gets as long as one found at the start.
+            waiting_since = tokio::time::Instant::now();
+        } else {
+            if waiting_since.elapsed() + node_claim::ACQUIRE_RETRY_INTERVAL
+                > node_claim::ACQUIRE_WINDOW
+            {
+                return Err(node_claim::refusal(owner_id, *expires_at));
+            }
+            wait(other_claim, node_claim::ACQUIRE_RETRY_INTERVAL).await?;
+        }
+    }
 }
 
 fn configured_node_endpoint(config: &TokeiraConfig, listen_addr: SocketAddr) -> NodeEndpoint {
@@ -5771,47 +8081,126 @@ impl ConnectionHeadroom for DsqlConnectionHeadroom {
 }
 
 /// Resolves each request name through the registry before looking up its runs
-/// (`service/frontend/workflow_handler.go:546,915 @ v1.31.0`). Names are mutable;
+/// (`service/frontend/workflow_handler.go:556,969 @ v1.32.0`). Names are mutable;
 /// repository keys always use the immutable ID from that record.
 struct StoreExecutionResolver<R> {
     repo: Arc<R>,
     namespaces: Arc<dyn NamespaceCache>,
 }
 
-impl<R> StoreExecutionResolver<R> {
-    fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
-        Self { repo, namespaces }
+struct DescribeTiming {
+    original_start_time: time::OffsetDateTime,
+    execution: Option<time::Duration>,
+    run: Option<time::Duration>,
+    execution_expiration: Option<time::OffsetDateTime>,
+    run_expiration: time::OffsetDateTime,
+}
+
+impl DescribeTiming {
+    fn from_state(
+        state: &WorkflowState,
+        execution: Option<time::Duration>,
+        run: Option<time::Duration>,
+        start: Option<&tokeira_kernel::HistoryEvent>,
+    ) -> Self {
+        // Describe reads live expirations. The first task's delay applies
+        // only to the original run window. Reset restarts both windows
+        // from its own clock without that delay
+        // (service/history/api/describeworkflow/api.go:145-146 and
+        // service/history/workflow/mutable_state_impl.go:3066-3084,9081-9097 @ v1.32.0).
+        let execution_expiration = state.execution_expiration(
+            start.and_then(|event| event.kind.recorded_execution_expiration()),
+        );
+        let run_expiration =
+            if let Some(limit) = state.workflow_run_timeout.filter(|d| d.is_positive()) {
+                let delay = if state.has_reset_deadlines() {
+                    time::Duration::ZERO
+                } else {
+                    state.workflow_start_delay.unwrap_or_default()
+                };
+                let end = deadline_after(state.started_at, limit.saturating_add(delay));
+                execution_expiration.map_or(end, |cap| end.min(cap))
+            } else {
+                // timestamppb.New(time.Time{}) is present at 0001-01-01 UTC.
+                time::OffsetDateTime::from_unix_timestamp(-62_135_596_800)
+                    .expect("Go zero time fits the protobuf timestamp range")
+            };
+        Self {
+            // Describe reports event 1 of the selected run, including the copied
+            // time on a reset (service/history/api/describeworkflow/api.go:101,147
+            // @ v1.32.0). Only fresh starts can use the state clock directly.
+            original_start_time: start.map_or(state.started_at, |event| event.happened_at),
+            execution,
+            run,
+            execution_expiration,
+            run_expiration,
+        }
     }
 }
 
-fn apply_reported_problem_search_attribute(
-    search_attributes: &mut tokeira_types::SearchAttributes,
-    problem: Option<WorkflowTaskReportedProblem>,
-) {
-    let Some(problem) = problem else {
-        return;
-    };
-    // v1.31.0 exposes exactly these two KeywordList elements, derived from the
-    // last NON-TRANSIENT WFT problem once AttemptsSinceLastSuccess reaches the
-    // configured threshold — a `Failed`-flavored pair or a `TimedOut` pair,
-    // per the persisted `LastWorkflowTaskFailure` oneof
-    // (`mutable_state_impl.go:6478-6491 @ v1.31.0`; the timed-out cause
-    // renders `TimeoutType.String()`, which is "StartToClose" for the only
-    // type v1.31.0 ever stores).
-    let entries = match &problem.problem {
-        tokeira_kernel::WorkflowTaskProblem::Failed(cause) => vec![
-            "category=WorkflowTaskFailed".to_string(),
-            format!("cause=WorkflowTaskFailedCause{}", cause.as_str()),
-        ],
-        tokeira_kernel::WorkflowTaskProblem::TimedOutStartToClose => vec![
-            "category=WorkflowTaskTimedOut".to_string(),
-            "cause=WorkflowTaskTimedOutCauseStartToClose".to_string(),
-        ],
-    };
-    search_attributes.0.insert(
-        "TemporalReportedProblems".to_string(),
-        SearchAttrValue::KeywordList(entries),
-    );
+impl<R: RunRepository> StoreExecutionResolver<R> {
+    fn new(repo: Arc<R>, namespaces: Arc<dyn NamespaceCache>) -> Self {
+        Self { repo, namespaces }
+    }
+
+    async fn describe_timing(&self, state: &WorkflowState) -> Result<DescribeTiming> {
+        // Describe copies both start fields, including present zeros
+        // (service/history/workflow/mutable_state_impl.go:3002-3003 and
+        // service/history/api/describeworkflow/api.go:111-112 @ v1.32.0).
+        // A fresh start with both limits has the exact event time in state.
+        // A reset overwrites both clocks, and a successor may carry an
+        // unrounded reset deadline. Share the one event lookup for all three
+        // fields, even after the predecessor has been deleted.
+        if let (Some(execution), Some(run)) =
+            (state.workflow_execution_timeout, state.workflow_run_timeout)
+            && state.first_run_started_at.is_none()
+        {
+            return Ok(DescribeTiming::from_state(
+                state,
+                Some(execution),
+                Some(run),
+                None,
+            ));
+        }
+
+        // Event 1 is immutable. Reading it by the selected run key keeps the
+        // result consistent even if a successor becomes current during the read.
+        let key = state.run_key;
+        let start = self
+            .repo
+            .read_history_event(key, 1)
+            .await
+            .with_context(|| format!("read start event for Describe of run {}", key.0))?
+            .ok_or_else(|| anyhow!("missing start event for run {}", key.0))?;
+        let execution = match &start.kind {
+            HistoryEventKind::WorkflowExecutionStarted {
+                workflow_execution_timeout,
+                ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV2 {
+                workflow_execution_timeout,
+                ..
+            }
+            | HistoryEventKind::WorkflowExecutionStartedV3 {
+                workflow_execution_timeout,
+                ..
+            } => *workflow_execution_timeout,
+            _ => return Err(anyhow!("event 1 is not a workflow start for run {}", key.0)),
+        };
+        // Match history on older starts. Only a positive execution limit can
+        // supply an omitted run limit
+        // (service/history/api/create_workflow_util.go:333-344,363-374 @ v1.32.0).
+        let run = start
+            .kind
+            .started_run_timeout()
+            .or(execution.filter(|d| d.is_positive()));
+        Ok(DescribeTiming::from_state(
+            state,
+            execution,
+            run,
+            Some(&start),
+        ))
+    }
 }
 
 #[async_trait]
@@ -5828,20 +8217,12 @@ where
             return Ok(None);
         };
         let namespace_id = namespace.namespace_id;
-        let result = self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id: None,
-            })
-            .await?;
-        if result.is_some() {
-            return Ok(result);
-        }
+        // The successor may already be reserved while its predecessor
+        // is still the latest readable description.
         self.repo
-            .find_latest_run(namespace_id, &WorkflowId(workflow_id.to_string()))
+            .lookup_run(namespace_id, &WorkflowId(workflow_id.to_string()), None)
             .await
+            .map(|lookup| lookup.map(|run| run.current()))
     }
 
     async fn describe_execution(
@@ -5850,54 +8231,70 @@ where
         workflow_id: &str,
         run_id: Option<tokeira_types::RunId>,
     ) -> Result<Option<WorkflowExecutionDescription>> {
+        Ok(self
+            .describe_execution_details(namespace, workflow_id, run_id)
+            .await?
+            .map(tokeira_edge::translate::ResolvedWorkflowExecution::into_description))
+    }
+
+    async fn describe_execution_details(
+        &self,
+        namespace: &str,
+        workflow_id: &str,
+        run_id: Option<tokeira_types::RunId>,
+    ) -> Result<Option<tokeira_edge::translate::ResolvedWorkflowExecution>> {
         let Some(namespace) = self.namespaces.get(namespace).await? else {
             return Ok(None);
         };
         let namespace_id = namespace.namespace_id;
-        let run_key = match self
-            .repo
-            .resolve_execution(&ExecutionRef {
-                namespace_id,
-                workflow_id: WorkflowId(workflow_id.to_string()),
-                run_id,
-            })
-            .await?
-        {
-            Some(rk) => rk,
-            None if run_id.is_none() => {
-                match self
-                    .repo
-                    .find_latest_run(namespace_id, &WorkflowId(workflow_id.to_string()))
-                    .await?
-                {
-                    Some(rk) => rk,
-                    None => return Ok(None),
-                }
+        let workflow_id = WorkflowId(workflow_id.to_string());
+        let selected = match run_id {
+            Some(_) => {
+                tokeira_runtime::resolve_published_run(
+                    self.repo.as_ref(),
+                    &ExecutionRef {
+                        namespace_id,
+                        workflow_id,
+                        run_id,
+                    },
+                )
+                .await?
             }
-            None => return Ok(None),
+            None => {
+                self.repo
+                    .find_latest_run(namespace_id, &workflow_id)
+                    .await?
+            }
+        };
+        let Some(run_key) = selected else {
+            return Ok(None);
         };
 
         let (loaded, stats) = self.repo.load_run_with_stats(run_key).await?;
         match loaded {
             LoadedRun::Existing(state) => {
-                // Describe surfaces history size and external-payload statistics
-                // (`describeworkflow/api.go:126,166 @ v1.31.0`). Both are
-                // state-maintained: the History Size is the statistic storage
-                // advances with every committed batch, the same number the
-                // continue-as-new advice and visibility read, and the payload
-                // statistics accumulate on the kernel state. No history read
-                // happens here (continue-as-new-advice, Requirements 7.1, 7.2).
+                // Only older closed runs need child history.
+                let pending_children =
+                    child_describe::pending_children(self.repo.as_ref(), &state).await?;
+                let timing = self.describe_timing(&state).await?;
+                // Only the fork retains the reset request. Successors can share
+                // its lineage but have a new start event of their own
+                // (service/history/api/describeworkflow/api.go:163-165 and
+                // service/history/workflow/mutable_state_impl.go:1110-1113,2929-2936 @ v1.32.0).
+                let last_reset_time = state.has_reset_deadlines().then_some(state.started_at);
+                // Use the same committed size as continue-as-new advice and
+                // visibility (service/history/api/describeworkflow/api.go:130 @ v1.32.0).
+                // Payload totals also come from the loaded state.
                 let history_size_bytes = stats.history_size_bytes;
                 let external_payload_count = state.external_payload_count;
                 let external_payload_size_bytes = state.external_payload_size_bytes;
-                // Derived straight from committed kernel state: the counter
-                // and problem identity live on the run, the threshold is read
-                // live at derive time (Tier 3.22 `DynamicConfigChanges`).
                 let reported_problem = reported_problem_from_state(&state);
                 let versioning_info = state.versioning_info.clone();
                 let most_recent_worker_version_stamp = versioning_info
                     .as_ref()
                     .and_then(|info| info.most_recent_worker_version_stamp.clone());
+                let assigned_build_id = state.assigned_build_id().cloned();
+                let first_run = state.first_run();
                 let pending_nexus_operations =
                     tokeira_edge::translate::describe_pending_nexus_operations(&state);
                 let mut search_attributes = state.search_attributes;
@@ -5912,57 +8309,17 @@ where
                         tokeira_types::SearchAttrValue::KeywordList(build_ids.clone()),
                     );
                 }
-                Ok(Some(WorkflowExecutionDescription {
-                    namespace: namespace.name.clone(),
-                    workflow_id: state.workflow_id.0,
-                    run_key: state.run_key,
-                    run_id: state.run_id,
-                    workflow_type: state.workflow_type.0,
-                    task_queue: state.task_queue.0.clone(),
-                    status: state.status,
-                    start_time: Some(state.started_at),
-                    close_time: state.closed_at,
-                    // v1.31.0 ExecutionTime = this run's StartTime + FirstWorkflowTaskBackoff
-                    // (mutable_state_impl.go:2859) — NOT the chain's first-run start. tokeira
-                    // carries that backoff (client start delay / workflow-retry backoff) as
-                    // `workflow_start_delay`; TestWorkflowRetry asserts start + backoff per attempt.
-                    execution_time: deadline_after(
-                        state.started_at,
-                        state.workflow_start_delay.unwrap_or_default(),
-                    ),
-                    execution_config: tokeira_edge::translate::ExecutionConfigDescription {
-                        task_queue: state.task_queue.0.clone(),
-                        workflow_execution_timeout: state.workflow_execution_timeout,
-                        workflow_run_timeout: state.workflow_run_timeout,
-                        default_workflow_task_timeout: state.workflow_task_timeout,
-                        // Describe returns start-event metadata verbatim, even after later
-                        // transitions (`describeworkflow/api.go:98-110 @ v1.31.0`). The kernel
-                        // summary is replayed from that event, so no history scan is needed here.
-                        user_metadata: state.user_metadata.map(|metadata| {
-                            tokeira_edge::translate::UserMetadata {
-                                summary: metadata.summary,
-                                details: metadata.details,
-                            }
-                        }),
-                    },
-                    history_length: state.last_event_id,
-                    history_size_bytes,
-                    state_transition_count: state.transition_seq.0 as i64,
-                    parent_namespace_id: state
-                        .parent_namespace_id
-                        .map(|namespace_id| namespace_id.0.to_string()),
-                    parent_workflow_id: state.parent_workflow_id.clone(),
-                    parent_run_id: state.parent_run_id,
-                    root_workflow_id: state.root_workflow_id.clone(),
-                    root_run_id: state.root_run_id,
-                    first_run_id: state.first_execution_run_id,
-                    memo: state.memo,
-                    search_attributes,
-                    pending_activities: state
-                        .activities
-                        .values()
-                        .map(
-                            |activity| tokeira_edge::translate::PendingActivityDescription {
+                // The legacy IDs are independent of execution versioning info
+                // (service/history/api/describeworkflow/api.go:136-141 @ v1.32.0).
+                let activities = state
+                    .activities
+                    .values()
+                    .map(|activity| {
+                        (
+                            tokeira_edge::translate::PendingActivityDescription {
+                                worker_versioning: activity.worker_versioning.clone(),
+                                current_attempt_scheduled_at: activity.current_attempt_scheduled_at,
+                                last_attempt_complete_time: activity.last_attempt_complete_time,
                                 activity_id: activity.activity_id.clone(),
                                 activity_type: activity.activity_type.clone(),
                                 is_started: activity.started_at.is_some(),
@@ -5982,7 +8339,7 @@ where
                                     // `LastWorkerIdentity = StartedIdentity`, falling
                                     // back to `RetryLastWorkerIdentity` when empty and
                                     // a retry policy exists (`GetPendingActivityInfo`,
-                                    // workflow/activity.go:159-166 @ v1.31.0).
+                                    // workflow/activity.go:150-157 @ v1.32.0).
                                     let started = activity
                                         .started_identity
                                         .clone()
@@ -6023,22 +8380,60 @@ where
                                     }),
                                 },
                             },
+                            activity.retry_expiration(),
                         )
-                        .collect(),
-                    pending_children: state
-                        .children
-                        .values()
-                        .map(|child| tokeira_edge::translate::PendingChildDescription {
-                            workflow_id: child.child_workflow_id.0.clone(),
-                            run_id: child
-                                .child_run_id
-                                .as_ref()
-                                .map(|run_id| run_id.0.to_string()),
-                            workflow_type: String::new(),
-                            initiated_event_id: child.initiated_event_id,
-                            parent_close_policy: child.parent_close_policy,
-                        })
-                        .collect(),
+                    })
+                    .collect();
+                let workflow = WorkflowExecutionDescription {
+                    assigned_build_id,
+                    inherited_build_id: state.inherited_build_id,
+                    namespace: namespace.name.clone(),
+                    workflow_id: state.workflow_id.0,
+                    run_key: state.run_key,
+                    run_id: state.run_id,
+                    workflow_type: state.workflow_type.0,
+                    task_queue: state.task_queue.0.clone(),
+                    status: state.status,
+                    start_time: Some(state.started_at),
+                    close_time: state.closed_at,
+                    // v1.32.0 ExecutionTime = this run's StartTime + FirstWorkflowTaskBackoff
+                    // (mutable_state_impl.go:3061) — NOT the chain's first-run start. tokeira
+                    // carries that backoff (client start delay / workflow-retry backoff) as
+                    // `workflow_start_delay`; TestWorkflowRetry asserts start + backoff per attempt.
+                    execution_time: deadline_after(
+                        state.started_at,
+                        state.workflow_start_delay.unwrap_or_default(),
+                    ),
+                    execution_config: tokeira_edge::translate::ExecutionConfigDescription {
+                        task_queue: state.task_queue.0.clone(),
+                        workflow_execution_timeout: timing.execution,
+                        workflow_run_timeout: timing.run,
+                        default_workflow_task_timeout: state.workflow_task_timeout,
+                        // Describe returns start-event metadata verbatim, even after later
+                        // transitions (`describeworkflow/api.go:102-114 @ v1.32.0`). The kernel
+                        // summary is replayed from that event, so no history scan is needed here.
+                        user_metadata: state.user_metadata.map(|metadata| {
+                            tokeira_edge::translate::UserMetadata {
+                                summary: metadata.summary,
+                                details: metadata.details,
+                            }
+                        }),
+                    },
+                    history_length: state.last_event_id,
+                    history_size_bytes,
+                    state_transition_count: state.transition_seq.0 as i64,
+                    parent_namespace_id: state
+                        .parent_namespace_id
+                        .map(|namespace_id| namespace_id.0.to_string()),
+                    parent_workflow_id: state.parent_workflow_id.clone(),
+                    parent_run_id: state.parent_run_id,
+                    root_workflow_id: state.root_workflow_id.clone(),
+                    root_run_id: state.root_run_id,
+                    first_run_id: Some(first_run),
+                    memo: state.memo,
+                    search_attributes,
+                    pending_activities: Vec::new(),
+                    pending_children,
                     pending_workflow_task: state.pending_workflow_task.as_ref().map(|task| {
                         tokeira_edge::translate::PendingWorkflowTaskDescription {
                             original_scheduled_at: task.original_scheduled_at,
@@ -6058,17 +8453,10 @@ where
                             rule_id: None,
                         }
                     }),
-                    execution_expiration_time: state.workflow_execution_timeout.map(|timeout| {
-                        deadline_after(
-                            state.first_run_started_at.unwrap_or(state.started_at),
-                            timeout,
-                        )
-                    }),
-                    run_expiration_time: state
-                        .workflow_run_timeout
-                        .map(|timeout| deadline_after(state.started_at, timeout)),
+                    execution_expiration_time: timing.execution_expiration,
+                    run_expiration_time: Some(timing.run_expiration),
                     cancel_requested: state.cancel_requested,
-                    original_start_time: state.first_run_started_at.unwrap_or(state.started_at),
+                    original_start_time: timing.original_start_time,
                     versioning_info: versioning_info
                         .filter(|info| info.has_execution_versioning_info()),
                     worker_deployment_name: state.worker_deployment_name.clone(),
@@ -6082,13 +8470,48 @@ where
                     auto_reset_points: state.auto_reset_points.clone(),
                     most_recent_worker_version_stamp,
                     request_id_infos: state.request_id_infos.clone(),
+                    reset_run_id: state.reset_run_id,
                     external_payload_count,
                     external_payload_size_bytes,
+                };
+                Ok(Some(tokeira_edge::translate::ResolvedWorkflowExecution {
+                    workflow,
+                    last_reset_time,
+                    activities,
                 }))
             }
             LoadedRun::Absent => Err(anyhow!("resolved run missing from storage: {:?}", run_key)),
         }
     }
+}
+
+/// The content headers a completion carries, as the callback handler reads
+/// them once they have crossed HTTP. v1.32.0 always delivers a completion over
+/// HTTP, so a payload's metadata names reach the handler lower-cased and its
+/// values without the spaces and tabs around them: Go's header writer trims
+/// each value, its reader trims it again, and the handler lower-cases the name
+/// (`Header.writeSubset`, `src/net/http/header.go:207`, and `readMIMEHeader`,
+/// `src/net/textproto/reader.go:162, 574` in Go 1.26.8;
+/// `prefixStrippedHTTPHeaderToNexusHeader`,
+/// `common/nexus/nexusrpc/api.go:53-63 @ v1.32.0`). The embedded hand-off skips
+/// the hop, so it applies the same two steps; a metadata key `Topic` arrives
+/// as `topic` either way.
+fn content_headers_after_http(content: NexusContentHeaders) -> NexusContentHeaders {
+    content
+        .into_iter()
+        .map(|(name, value)| {
+            let blank = |byte: &u8| matches!(byte, b' ' | b'\t');
+            let start = value
+                .iter()
+                .position(|byte| !blank(byte))
+                .unwrap_or(value.len());
+            let end = value
+                .iter()
+                .rposition(|byte| !blank(byte))
+                .map_or(start, |last| last + 1);
+            (name.to_ascii_lowercase(), value[start..end].to_vec())
+        })
+        .collect()
 }
 
 #[doc(hidden)]
@@ -6111,42 +8534,432 @@ mod tests {
     use proptest::prelude::*;
     use prost::Message as _;
     use tokeira_proto::workflowservice::StartWorkflowExecutionRequest;
+    use tokeira_runtime::WorkflowTaskReportedProblem;
+    use tokeira_types::{SearchAttrValue, ShardEpoch};
     use tracing_subscriber::layer::SubscriberExt as _;
-    // Endpoint target/config types are referenced only by the Nexus endpoint store
-    // tests below; importing them here (not at crate scope) keeps the lib build clean.
-    use tokeira_runtime::{EndpointTarget, NexusEndpointConfig};
 
-    // `bounded-visibility-apply`: the listener-backed and embedded engines both build
-    // their DSQL stack in `build_dsql_stack`, which copies the attribute index before it
-    // builds anything that can apply an image (the projectors, the CHASM visibility
-    // adapter and the visibility repair scanner all come from
-    // `build_service_stack_with_storage`).
-    #[test]
-    fn the_dsql_stack_copies_the_attribute_index_before_anything_applies_an_image() {
-        let source = include_str!("lib.rs");
-        assert_eq!(
-            source.matches("build_dsql_stack(\n").count(),
-            3,
-            "the definition, build_and_serve's DSQL branch and the embedded engine"
+    #[derive(Default)]
+    struct OperatorNamespaces(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl NamespaceCache for OperatorNamespaces {
+        async fn get(&self, name: &str) -> Result<Option<tokeira_edge::ResolvedNamespace>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((name == "default").then(tokeira_edge::ResolvedNamespace::default))
+        }
+
+        async fn list_all(&self) -> Result<Vec<tokeira_edge::ResolvedNamespace>> {
+            panic!("unexpected namespace scan")
+        }
+
+        async fn insert(&self, _: tokeira_edge::ResolvedNamespace) -> Result<()> {
+            panic!("unexpected namespace write")
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_aliases_remain_queryable_and_standard_fields_are_protected() -> Result<()> {
+        let store = InMemoryVisibilityStore::default();
+        let namespaces = Arc::new(OperatorNamespaces::default());
+        let api = Arc::new(VisibilityRegistryOperatorApi::new(
+            InMemoryOperatorApi::new("local", "test"),
+            store.clone(),
+            namespaces.clone(),
+        ));
+        let operator = OperatorService::new(
+            api.clone(),
+            Arc::new(EdgeInterceptors::permissive(namespaces.clone())),
         );
-        let start = source
-            .find("async fn build_dsql_stack(")
-            .expect("build_dsql_stack is defined");
-        let body = &source[start..];
-        let end = body[1..]
-            .find("\nasync fn ")
-            .map_or(body.len(), |end| end + 1);
-        let body = &body[..end];
-        let copy = body
-            .find(".copy_legacy_attributes()")
-            .expect("build_dsql_stack copies the attribute index");
-        let services = body
-            .find("build_service_stack_with_storage(")
-            .expect("build_dsql_stack builds the services");
+        let id = tokeira_types::DEFAULT_NAMESPACE_ID;
+        api.seed_predefined_search_attributes(id).await?;
+        let seeded = store.resolve_attr(id, "BuildIds").await?.unwrap();
+        assert!(store.resolve_attr(id, "WorkflowId").await?.is_none());
+        for (name, kind) in [
+            ("BuildIds", "keyword_list"),
+            ("WorkflowId", "keyword"),
+            ("TemporalLegacyAlias", "keyword"),
+        ] {
+            api.upsert_search_attribute(
+                "default",
+                SearchAttributeDefinition {
+                    name: name.into(),
+                    attr_type: kind.into(),
+                },
+            )
+            .await?;
+        }
+        let headers = http::HeaderMap::new();
+        let listed = operator
+            .list_search_attributes(&headers, Some("default"))
+            .await?;
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].name, "TemporalLegacyAlias");
+        tokeira_projection::compile_query(
+            Some("TemporalLegacyAlias = 'paid'"),
+            id,
+            &store,
+            tokeira_projection::QuerySurface::Workflow,
+        )
+        .await?;
+        operator
+            .remove_search_attributes(&headers, "default", vec!["TemporalLegacyAlias".into()])
+            .await?;
         assert!(
-            copy < services,
-            "the copy runs before the services are built"
+            api.list_search_attributes(Some("default"))
+                .await?
+                .is_empty()
         );
+        assert!(
+            store
+                .resolve_attr(id, "TemporalLegacyAlias")
+                .await?
+                .is_none()
+        );
+
+        for name in ["BuildIds", "WorkflowId"] {
+            namespaces.0.store(0, std::sync::atomic::Ordering::Relaxed);
+            let err = operator
+                .remove_search_attributes(&headers, "default", vec![name.into()])
+                .await
+                .unwrap_err();
+            assert!(matches!(err, tokeira_edge::EdgeError::BadRequest(message)
+                if message == format!("Unable to remove non-custom search attributes: {name}.")));
+            assert_eq!(
+                namespaces.0.load(std::sync::atomic::Ordering::Relaxed),
+                1,
+                "only admission needs the namespace"
+            );
+        }
+        assert_eq!(
+            store.resolve_attr(id, "BuildIds").await?.unwrap().attr_id,
+            seeded.attr_id
+        );
+        Ok(())
+    }
+
+    /// Removing a component library's attribute changes nothing, so an upgrade
+    /// has no reason to hold the call back.
+    #[tokio::test]
+    async fn only_an_operators_attribute_makes_a_removal_wait() -> Result<()> {
+        let store = InMemoryVisibilityStore::default();
+        let namespaces = Arc::new(OperatorNamespaces::default());
+        let declared = vec![("Declared".to_owned(), SearchAttrType::Keyword)];
+        let api = Arc::new(
+            VisibilityRegistryOperatorApi::new(
+                InMemoryOperatorApi::new("local", "test"),
+                store.clone(),
+                namespaces.clone(),
+            )
+            .with_declared_search_attributes(declared),
+        );
+        let operator = OperatorService::new(
+            api.clone(),
+            Arc::new(EdgeInterceptors::permissive(namespaces)),
+        )
+        .with_shared_forms(tokeira_storage::SharedFormsHandle::new(
+            tokeira_storage::SharedForms::Previous,
+        ));
+        let id = tokeira_types::DEFAULT_NAMESPACE_ID;
+        api.seed_predefined_search_attributes(id).await?;
+        let paid = SearchAttributeDefinition {
+            name: "Paid".into(),
+            attr_type: "bool".into(),
+        };
+        api.upsert_search_attribute("default", paid).await?;
+        let headers = http::HeaderMap::new();
+        let remove = |names: &[&str]| {
+            let names = names.iter().map(|name| (*name).to_owned()).collect();
+            operator.remove_search_attributes(&headers, "default", names)
+        };
+        remove(&["Declared", "Unknown"]).await?;
+        assert!(matches!(
+            remove(&["Declared", "Paid"]).await,
+            Err(tokeira_edge::EdgeError::ServiceUnavailable(_))
+        ));
+        for name in ["Declared", "Paid"] {
+            assert!(store.resolve_attr(id, name).await?.is_some(), "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn loopback_callback_accepts_http_dates_and_rejects_invalid_times_and_links() {
+        let mut headers = hyper::HeaderMap::new();
+        assert_eq!(callback_start(&headers).unwrap().time, None);
+        for value in [
+            "",
+            "Thu, 01 Jan 1970 00:00:00 GMT",
+            "Thursday, 01-Jan-70 00:00:00 GMT",
+            "Thu Jan  1 00:00:00 1970",
+        ] {
+            headers.insert("nexus-operation-start-time", value.parse().unwrap());
+            assert_eq!(
+                callback_start(&headers).unwrap().time,
+                (!value.is_empty()).then_some(time::OffsetDateTime::UNIX_EPOCH)
+            );
+        }
+        for value in [
+            "",
+            "2026-01-02T03:04:05Z",
+            "2026-01-02T03:04:05.000000120Z",
+            "2026-01-02T03:04:05.12+01:00",
+        ] {
+            headers.insert("nexus-operation-close-time", value.parse().unwrap());
+            assert!(callback_start(&headers).is_ok(), "{value}");
+        }
+        // Each refusal goes ahead of the next (common/nexus/nexusrpc/completion.go:236-255
+        // @ v1.32.0).
+        let bad = || http::HeaderValue::from_bytes(b"bad \xe9").unwrap();
+        headers.insert("nexus-link", bad());
+        assert_eq!(
+            callback_start(&headers).unwrap_err(),
+            "failed to decode links from request headers"
+        );
+        headers.insert("nexus-operation-close-time", bad());
+        assert_eq!(
+            callback_start(&headers).unwrap_err(),
+            "failed to parse operation close time header"
+        );
+        headers.insert("nexus-operation-start-time", bad());
+        assert_eq!(
+            callback_start(&headers).unwrap_err(),
+            "failed to parse operation start time header"
+        );
+    }
+
+    // A completion handed over in process is read as one that crossed HTTP:
+    // metadata names lower-cased and the blanks around each value trimmed.
+    #[test]
+    fn an_embedded_completion_reads_its_content_as_after_http() {
+        let payload = tokeira_types::Payload {
+            data: b"body".to_vec(),
+            metadata: std::collections::BTreeMap::from([
+                ("encoding".to_owned(), b"unknown/nexus-content".to_vec()),
+                ("Topic".to_owned(), b" \tnews \t".to_vec()),
+            ]),
+            external_payloads: Vec::new(),
+        };
+        let (body, content) = nexus_payload_to_body(&tokeira_types::Payloads(vec![payload]));
+        let read =
+            tokeira_runtime::body_to_payloads(&body, &content_headers_after_http(content)).unwrap();
+        assert_eq!(
+            read.0[0].metadata,
+            std::collections::BTreeMap::from([
+                ("encoding".to_owned(), b"unknown/nexus-content".to_vec()),
+                ("topic".to_owned(), b"news".to_vec()),
+            ])
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn recording_waits_only_for_the_listener_and_uses_database_time() {
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
+        let refusal = |expired: bool| {
+            anyhow::Error::new(SchemaCompatibilityError::ClaimHeld {
+                claim_name: EMBEDDED_OWNER,
+                owner_id: "engine-holder".into(),
+                expires_at: if expired {
+                    now - time::Duration::MINUTE
+                } else {
+                    now + time::Duration::MINUTE
+                },
+                wait_until: now + time::Duration::minutes(if expired { 4 } else { 1 }),
+                database_now: now,
+            })
+        };
+        let start = tokio::time::Instant::now();
+        let ending = CancellationToken::new();
+        for expired in [true, false] {
+            let refused = || std::future::ready(Err(refusal(expired)));
+            let err = prepare_self_assignment(None, &ending, refused)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err.downcast_ref::<EmbeddedEngineStartError>(), Some(EmbeddedEngineStartError::OwnerLeaseHeld {owner_id,..}) if owner_id == "engine-holder")
+            );
+        }
+        assert!(start.elapsed().is_zero());
+        let alone = AloneStart::default();
+        let mut calls = 0;
+        let err = prepare_self_assignment(Some(&alone), &ending, || {
+            calls += 1;
+            std::future::ready(Err(refusal(false)))
+        })
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("engine-holder"));
+        assert_eq!(calls, 17);
+        assert_eq!(start.elapsed(), node_claim::ACQUIRE_WINDOW);
+        let start = tokio::time::Instant::now();
+        let mut failure = Some(refusal(true));
+        prepare_self_assignment(Some(&alone), &ending, || {
+            std::future::ready(failure.take().map_or(Ok(()), Err))
+        })
+        .await
+        .unwrap();
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(240));
+    }
+
+    /// Another process can take a claim while a start waits out the holder
+    /// before it. It gets as long as the first one did.
+    #[tokio::test(start_paused = true)]
+    async fn a_waiting_start_names_each_holder_once_and_gives_each_its_time() {
+        let log = tempfile::NamedTempFile::new().expect("a file for the log");
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_writer(log.reopen().expect("a second handle"))
+                .finish(),
+        );
+        let now = time::OffsetDateTime::UNIX_EPOCH + time::Duration::days(10);
+        let mut answers = [
+            vec![("first", 1); 3],
+            vec![("first", -1)],
+            vec![("second", 1); 16],
+        ]
+        .concat()
+        .into_iter();
+        let alone = AloneStart::default();
+        let mut stage = alone.watch();
+        let stages = tokio::spawn(async move {
+            let mut stages = Vec::new();
+            while stage.changed().await.is_ok() {
+                stages.push(stage.borrow_and_update().clone());
+            }
+            stages
+        });
+        let start = tokio::time::Instant::now();
+        prepare_self_assignment(Some(&alone), &CancellationToken::new(), || {
+            std::future::ready(answers.next().map_or(Ok(()), |(owner, minutes_left)| {
+                let expires_at = now + time::Duration::minutes(minutes_left);
+                Err(SchemaCompatibilityError::ClaimHeld {
+                    claim_name: EMBEDDED_OWNER,
+                    owner_id: owner.into(),
+                    expires_at,
+                    wait_until: expires_at.max(now + time::Duration::minutes(4)),
+                    database_now: now,
+                }
+                .into())
+            }))
+        })
+        .await
+        .expect("nobody holds the claim any more");
+        assert_eq!(
+            start.elapsed(),
+            StdDuration::from_secs(3 * 5 + 4 * 60 + 16 * 5)
+        );
+        // `/readyz` says the same.
+        drop(alone);
+        let held_by = |owner: &str| alone::Stage::WaitsForHolder {
+            claim: EMBEDDED_OWNER,
+            owner: owner.into(),
+        };
+        let until = now + time::Duration::minutes(4);
+        let waits_out = alone::Stage::WaitsOut {
+            claim: EMBEDDED_OWNER,
+            until,
+        };
+        assert_eq!(
+            stages.await.expect("no panic"),
+            [held_by("first"), waits_out, held_by("second")]
+        );
+
+        let log = std::fs::read_to_string(log.path()).expect("the log");
+        let lines = log.lines().collect::<Vec<_>>();
+        let [held, lapsed, held_again] = lines[..] else {
+            panic!("one line for each reason: {log}");
+        };
+        for (line, holder) in [(held, "first"), (lapsed, "first"), (held_again, "second")] {
+            assert!(line.contains(EMBEDDED_OWNER), "{line}");
+            assert!(line.contains(&format!("holder={holder}")), "{line}");
+        }
+        assert!(lapsed.contains("lapsed without a release"), "{lapsed}");
+    }
+
+    /// A store can't be had without a database, so this reads the code. The
+    /// release of the claim needs the store's connections, and closing the store
+    /// ends those. `build_in_turn` has released it before it returns an error.
+    #[test]
+    fn a_start_that_ends_closes_the_store_after_it_released_the_claim() {
+        let (startup, _) = include_str!("lib.rs")
+            .split_once("fn a_start_that_ends_closes_the_store_after_it_released_the_claim")
+            .expect("test boundary");
+        // Both successors share the wait. Check the failure arm in each
+        // caller so one path cannot satisfy the other's ordering check.
+        let (embedded, server) = startup
+            .split_once("async fn build_over_store(")
+            .expect("the server's start");
+        let (before, ended) = embedded
+            .split_once("match successor::build_in_turn(")
+            .expect("the embedded successor's build");
+        let (_, waiting) = before
+            .rsplit_once("async fn take_over(")
+            .expect("the takeover");
+        assert!(!waiting.contains("close_store"), "{waiting}");
+        let (ended, _) = ended
+            .split_once("async fn build(")
+            .expect("the end of takeover");
+        let (_, failed) = ended
+            .split_once("Err(error) =>")
+            .expect("a failed takeover");
+        assert!(failed.contains("start_stop::close_store(&director).await"));
+
+        let (before, ended) = server
+            .split_once("match successor::build_in_turn(")
+            .expect("the server's build");
+        let (ended, _) = ended.split_once("} else {").expect("a node of a fleet");
+        let (_, failed) = ended.split_once("Err(error) =>").expect("a failed start");
+        assert!(failed.contains("storage.close().await"));
+        let (_, under_claim) = before.rsplit_once("if no_controller {").expect("its claim");
+        assert!(!under_claim.contains("close_store"), "{under_claim}");
+    }
+
+    #[test]
+    fn both_engines_check_conversions_before_claiming_ownership() {
+        let source = include_str!("lib.rs");
+        let embedded = source
+            .split_once("impl EmbeddedSchemaPermit for DsqlPermit")
+            .unwrap()
+            .1
+            .split_once("async fn release(")
+            .unwrap()
+            .0;
+        let listener = source
+            .split_once("impl ListenerSchemaStore for ListenerSchema")
+            .unwrap()
+            .1
+            .split_once("async fn prepare(")
+            .unwrap()
+            .0;
+        for opener in [embedded, listener] {
+            let (assessment, _) = opener
+                .split_once("check_store_upgrade(")
+                .expect("check before preparation");
+            assert!(assessment.contains(".assess_connection("));
+            assert!(!assessment.contains(".prepare("));
+            assert!(!assessment.contains(".bootstrap("));
+        }
+        for (open, close, claim) in [
+            (
+                "let schema = match startup_phase(",
+                "director.shutdown_with_deadline",
+                "acquire_embedded_ownership(",
+            ),
+            (
+                "let migrations_recorded = match prepare_listener_schema(",
+                "start_stop::close_store",
+                "take_node_claim(",
+            ),
+        ] {
+            let before_claim = source
+                .split_once(open)
+                .unwrap()
+                .1
+                .split_once(claim)
+                .unwrap()
+                .0;
+            assert!(before_claim.contains(close) && before_claim.contains("return Err("));
+        }
     }
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6634,6 +9447,7 @@ mod tests {
                 execution_type: Some("Test".to_owned()),
                 task_queue: None,
                 start_time_unix_nanos: Some(1),
+                execution_time_unix_nanos: None,
                 close_time_unix_nanos: None,
                 search_attributes: Default::default(),
                 memo: Default::default(),
@@ -6646,7 +9460,9 @@ mod tests {
         let scanner = tokeira_runtime::chasm::VisibilityRepairScanner::new(nodes, sink, rebuild, 1);
         // As in the stack, the repair loop listens to its task group's own token.
         let tasks = RuntimeShutdownHandle::new();
-        spawn_visibility_repair_scanner(&tasks, scanner, tasks.cancellation_token());
+        let begin = CancellationToken::new();
+        begin.cancel();
+        spawn_visibility_repair_scanner(&tasks, scanner, begin, tasks.cancellation_token());
 
         tokio::time::timeout(StdDuration::from_secs(5), entered.notified())
             .await
@@ -6662,8 +9478,8 @@ mod tests {
     fn shutdown_error_names_each_failed_stage_in_order() {
         let error = EmbeddedEngineShutdownError {
             failures: vec![
-                EmbeddedShutdownFailure::ListenerDrain,
                 EmbeddedShutdownFailure::RpcDrain,
+                EmbeddedShutdownFailure::ListenerDrain,
                 EmbeddedShutdownFailure::RuntimeTasks,
                 EmbeddedShutdownFailure::ShardRelease,
                 EmbeddedShutdownFailure::OwnershipRelease,
@@ -6673,8 +9489,8 @@ mod tests {
         };
         assert_eq!(
             error.to_string(),
-            "embedded engine shutdown completed with 7 cleanup failure(s): listener stop, \
-             in-process RPC drain, background task join, shard lease release, \
+            "embedded engine shutdown completed with 7 cleanup failure(s): RPC drain, \
+             listener stop, background task join, shard lease release, \
              embedded-owner claim release, DSQL connection close, final snapshot"
         );
     }
@@ -6812,6 +9628,162 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::Unavailable);
     }
 
+    /// A periodic snapshot whose disk hangs. The final one would wait for it.
+    #[tokio::test(start_paused = true)]
+    async fn a_stop_goes_on_without_a_snapshot_that_hangs() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let location = directory.path().join("tokeirad.snapshot");
+        let periodic = tokio::spawn(std::future::pending());
+        let hangs = periodic.abort_handle();
+        let policy = EngineSnapshotPolicy {
+            store: InMemoryStore::default(),
+            location: location.clone(),
+            periodic_task: Some(periodic),
+            called_off: CancellationToken::new(),
+        };
+        let began = tokio::time::Instant::now();
+        let finishing = finish_snapshot_policy(policy);
+        let error = tokio::time::timeout(2 * SNAPSHOT_FINISH_TIMEOUT, finishing)
+            .await
+            .expect("the stop goes on")
+            .expect_err("nothing was written");
+        assert_eq!(began.elapsed(), SNAPSHOT_FINISH_TIMEOUT);
+        let error = format!("{error:#}");
+        assert!(error.contains(&location.display().to_string()), "{error}");
+        others_run().await;
+        assert!(hangs.is_finished(), "nothing is left of the policy");
+    }
+
+    /// What `directory` holds: the name and the content of each file.
+    fn files_in(directory: &Path) -> Vec<(String, Vec<u8>)> {
+        std::fs::read_dir(directory)
+            .expect("the directory")
+            .map(|entry| {
+                let path = entry.expect("an entry").path();
+                let name = path.file_name().expect("a name").to_string_lossy();
+                (name.into_owned(), std::fs::read(&path).expect("the file"))
+            })
+            .collect()
+    }
+
+    /// Let every task that can go on do so.
+    async fn others_run() {
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    /// The next engine on a file must not find its snapshot replaced by an older
+    /// one of the engine before it, whose write a disk held up. That goes for each
+    /// way in which a host can end an engine.
+    #[test]
+    fn a_snapshot_that_hung_at_the_stop_never_replaces_a_newer_one() {
+        const INTERVAL: StdDuration = StdDuration::from_secs(60);
+        const IMPATIENT: Option<StdDuration> = Some(StdDuration::from_secs(1));
+        const PATIENT: Option<StdDuration> = Some(StdDuration::from_secs(90));
+        let mut replaced = Vec::new();
+        // Whether a periodic write hangs or only the final one, and how long the
+        // host waits for the shutdown. Without that it drops the engine.
+        for (periodic_hangs, host_waits) in [
+            (true, None),
+            (true, IMPATIENT),
+            (true, PATIENT),
+            (false, IMPATIENT),
+            (false, PATIENT),
+        ] {
+            let directory = tempfile::tempdir().expect("a directory");
+            let location = directory.path().join("tokeirad.snapshot");
+            // One thread does all that this runtime asks of the disk. A job that
+            // doesn't end holds up every later one, as a disk does that hangs.
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .start_paused(true)
+                .max_blocking_threads(1)
+                .build()
+                .expect("a runtime");
+            let (disk_works, disk_hangs) = std::sync::mpsc::channel::<()>();
+            runtime.block_on(async {
+                let mut config = TokeiraConfig::default();
+                config.policy.snapshot = Some(SnapshotPolicyConfig {
+                    location: location.clone(),
+                    interval_ms: INTERVAL.as_millis() as u64,
+                });
+                let engine = Engine::start_with_config(config)
+                    .await
+                    .expect("the engine starts");
+                drop(tokio::task::spawn_blocking(move || disk_hangs.recv()));
+                if periodic_hangs {
+                    tokio::time::advance(INTERVAL).await;
+                }
+                others_run().await;
+                // This ends the periodic task, unless it is in the middle of a write.
+                engine.background_cancel.cancel();
+                others_run().await;
+                let policy = engine.snapshot_policy.as_ref().expect("a policy");
+                let periodic = policy.periodic_task.as_ref().expect("a periodic task");
+                assert_eq!(periodic.is_finished(), !periodic_hangs);
+
+                let Some(limit) = host_waits else {
+                    drop(engine);
+                    return;
+                };
+                let time_passes = async {
+                    for _ in 0..=limit.as_secs() {
+                        others_run().await;
+                        tokio::time::advance(StdDuration::from_secs(1)).await;
+                    }
+                };
+                let (ended, ()) =
+                    tokio::join!(tokio::time::timeout(limit, engine.shutdown()), time_passes);
+                assert_eq!(ended.is_ok(), host_waits == PATIENT);
+                if let Ok(ended) = ended {
+                    let error = ended.expect_err("nothing was written");
+                    assert_eq!(error.failures, [EmbeddedShutdownFailure::Snapshot]);
+                }
+            });
+            // The host does nothing more on that runtime, so none of its tasks gets
+            // a turn before the disk works again.
+            std::fs::write(&location, b"newer").expect("the next engine's snapshot");
+            drop(disk_works);
+            let (done, all_done) = std::sync::mpsc::channel();
+            drop(runtime.handle().spawn_blocking(move || done.send(())));
+            all_done.recv().expect("the disk does its jobs in turn");
+            let files = files_in(directory.path());
+            if files != [("tokeirad.snapshot".to_owned(), b"newer".to_vec())] {
+                replaced.push((periodic_hangs, host_waits, files));
+            }
+        }
+        assert!(replaced.is_empty(), "{replaced:?}");
+    }
+
+    #[test]
+    fn a_snapshot_that_is_called_off_changes_nothing() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let called_off = CancellationToken::new();
+        called_off.cancel();
+        let folder = directory.path().join("state");
+        replace_snapshot(&folder.join("tokeirad.snapshot"), b"after", &called_off)
+            .expect_err("the write was called off");
+        assert!(!folder.exists(), "it had not begun yet");
+        // Later it fails at its next step, also if there is nothing to write.
+        for bytes in [&b"after"[..], b""] {
+            stage_snapshot(&directory.path().join("temporary"), bytes, &called_off)
+                .expect_err("the write was called off");
+        }
+    }
+
+    #[test]
+    fn a_snapshot_that_fails_removes_its_temporary_file() {
+        let directory = tempfile::tempdir().expect("a directory");
+        // A file can't take the place of a folder that isn't empty.
+        let location = directory.path().join("tokeirad.snapshot");
+        std::fs::create_dir_all(location.join("in the way")).expect("a folder");
+        replace_snapshot(&location, b"after", &CancellationToken::new())
+            .expect_err("the last step fails");
+        let left = std::fs::read_dir(directory.path()).expect("the directory");
+        assert_eq!(left.count(), 1);
+    }
+
     #[tokio::test]
     async fn snapshot_policy_over_dsql_storage_is_rejected() {
         let mut config = TokeiraConfig::default();
@@ -6824,6 +9796,7 @@ mod tests {
             "127.0.0.1:0".parse().expect("loopback addr"),
             Arc::new(config),
             ChasmExtensions::default(),
+            &AloneStart::default(),
         )
         .await
         .expect_err("snapshot policy over DSQL must be rejected before any I/O");
@@ -6850,21 +9823,32 @@ mod tests {
                 "127.0.0.1:0".parse().expect("loopback addr"),
                 Arc::new(config),
                 ChasmExtensions::default(),
+                &AloneStart::default(),
             )
             .await
             .expect_err("no endpoint is configured");
             let message = format!("{error:#}");
-            // A start the policy lets through goes on to configure its DSQL
-            // connection, which needs the endpoint this configuration lacks.
-            let refused_by_policy = message.contains("migration_policy");
-            assert_eq!(
-                refused_by_policy,
-                policy == Some(DsqlMigrationPolicy::Automatic),
+            assert!(
+                message.contains("infrastructure.dsql.endpoint must be set"),
                 "{policy:?}: {message}"
             );
-            assert!(
-                refused_by_policy || message.contains("infrastructure.dsql.endpoint must be set"),
-                "{policy:?}: {message}"
+        }
+    }
+
+    #[test]
+    fn a_store_at_or_above_the_target_has_the_migrations_recorded() {
+        let contract = SchemaCompatibilityContract {
+            tokeira_release: "this".to_owned(),
+            minimum_supported_version: 80,
+            target_version: 82,
+            maximum_readable_version: 83,
+            migration_set_digest: String::new(),
+        };
+        for (current, recorded) in [(81, false), (82, true), (83, true)] {
+            assert_eq!(
+                migrations_recorded(current, &contract),
+                recorded,
+                "{current}"
             );
         }
     }
@@ -6921,7 +9905,7 @@ mod tests {
         );
         let message = refusal(reject(SchemaIncompatibilityCategory::BelowMinimum));
         assert!(
-            message.contains("older than this release migrates from"),
+            message.contains("Serve the store once with Tokeira 0.9.1 first"),
             "{message}"
         );
         let message = refusal(reject(SchemaIncompatibilityCategory::ChecksumMismatch {
@@ -7010,7 +9994,7 @@ mod tests {
             let decision = assess_schema_compatibility(
                 &contract,
                 &recognized,
-                &SchemaObservation { applied_migrations, compatibility: None },
+                &SchemaObservation { applied_migrations, ..Default::default() },
                 SchemaMigrationPolicy::ValidateOnly,
             );
 
@@ -7036,25 +10020,57 @@ mod tests {
         }
     }
 
-    /// A distributed node never migrates the schema it shares, so `automatic`
-    /// is refused before any I/O; nothing here names an endpoint, so a startup
-    /// that went on to connect would fail on that instead.
-    #[tokio::test]
-    async fn automatic_migration_policy_over_distributed_dsql_is_refused() {
-        let mut config = TokeiraConfig::default();
-        config.infrastructure.storage = ConfigStorageKind::Dsql;
-        config.infrastructure.dsql.migration_policy = Some(DsqlMigrationPolicy::Automatic);
-        let error = build_and_serve(
-            "127.0.0.1:0".parse().expect("loopback addr"),
-            Arc::new(config),
-            ChasmExtensions::default(),
-        )
-        .await
-        .expect_err("automatic must be refused before any I/O");
-        let message = format!("{error:#}");
-        assert!(
-            message.contains("\"automatic\"") && message.contains("tkr schema setup"),
-            "the refusal must name the policy and the way to migrate: {message}"
+    #[test]
+    fn a_listener_prepares_only_served_stores_with_permission() {
+        for policy in [
+            None,
+            Some(DsqlMigrationPolicy::Automatic),
+            Some(DsqlMigrationPolicy::ValidateOnly),
+        ] {
+            for empty in [
+                SchemaDecision::Initialize { target: 9 },
+                SchemaDecision::Migrate { from: 8, to: 9 },
+            ] {
+                let error = listener_schema_action(empty, policy).unwrap_err();
+                assert!(error.to_string().contains("tkr schema setup"));
+            }
+            let missing = listener_schema_action(
+                SchemaDecision::Prepare {
+                    current: 8,
+                    target: 9,
+                },
+                policy,
+            );
+            if policy == Some(DsqlMigrationPolicy::ValidateOnly) {
+                let message = missing.unwrap_err().to_string();
+                for text in [
+                    "migration_policy",
+                    "validate_only",
+                    "Remove the setting",
+                    "tkr schema setup",
+                    "older release keeps serving",
+                ] {
+                    assert!(message.contains(text), "{message}");
+                }
+            } else {
+                assert_eq!(missing.unwrap(), ListenerSchemaAction::Prepare);
+            }
+            for decision in [
+                SchemaDecision::Prepared { current: 8 },
+                SchemaDecision::Compatible {
+                    current: 9,
+                    legacy_backfill: true,
+                },
+            ] {
+                assert!(matches!(
+                    listener_schema_action(decision, policy),
+                    Ok(ListenerSchemaAction::Admit(_))
+                ));
+            }
+        }
+        assert_eq!(
+            embedded_schema_outcome(&SchemaDecision::Prepared { current: 8 }).unwrap(),
+            SchemaStartupOutcome::Prepared
         );
     }
 
@@ -7082,6 +10098,8 @@ mod tests {
         // by a test running in another process, and the canary would then
         // reach that test's server.
         config.infrastructure.network.grpc_addr = "127.0.0.1:0".to_string();
+        // Other daemon tests can already own the default metrics port.
+        config.infrastructure.network.metrics_addr = "127.0.0.1:0".to_string();
         // Loopback-ephemeral Nexus completion listener, exactly as the
         // in-memory facade configures it, so parallel tests never collide.
         config.policy.nexus_completion.http_addr = "127.0.0.1:0".to_string();
@@ -7250,9 +10268,14 @@ mod tests {
         let refused = stack.service.call(start("after-the-deadline")).await;
         stack.background_cancel.cancel();
         let status = refused.expect_err("the owner admitted a write after its lease deadline");
-        assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
+        assert_eq!(status.code(), tonic::Code::Unavailable, "{status:?}");
+        assert_eq!(
+            status.message(),
+            "shard unavailable, please backoff and retry",
+            "{status:?}"
+        );
         assert!(
-            status.message().contains("not shard owner"),
+            status.metadata().contains_key("tokeira-bundle-id"),
             "the refusal names the lapsed ownership: {status:?}"
         );
     }
@@ -7277,8 +10300,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn embedded_callback_rejects_invalid_metadata_before_local_delivery() {
+        let target = system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE);
+        let payload = tokeira_types::Payload {
+            metadata: [
+                ("encoding".into(), b"unknown/nexus-content".to_vec()),
+                ("bad name".into(), b"value".to_vec()),
+            ]
+            .into(),
+            data: vec![],
+            external_payloads: vec![],
+        };
+        let outcome = InProcessNexusCompletionClient::new(
+            "http://127.0.0.1:7253",
+            HttpNexusCompletionClient::new(),
+        )
+        .complete_operation(
+            &target,
+            "token",
+            "operation",
+            NexusCompletion::Succeeded(tokeira_types::Payloads(vec![payload])),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(outcome, CompletionDeliveryOutcome::RetryableError { detail }
+            if detail == r#"Post "http://127.0.0.1:7253/nexus/callback": net/http: invalid header field name "Content-bad name""#)
+        );
+    }
+
+    #[tokio::test]
     async fn embedded_system_nexus_callback_never_falls_through_to_http() {
-        let client = InProcessNexusCompletionClient::new();
+        let client = InProcessNexusCompletionClient::new(
+            "http://127.0.0.1:7253",
+            HttpNexusCompletionClient::new(),
+        );
         let target = system_callback_post_url(EMBEDDED_NEXUS_CALLBACK_BASE);
         let outcome = client
             .complete_operation(
@@ -7352,7 +10409,7 @@ mod tests {
     }
 
     #[test]
-    fn reported_problem_search_attribute_has_exact_v131_keyword_list() {
+    fn reported_problem_search_attribute_has_exact_keyword_list() {
         let mut search_attributes = tokeira_types::SearchAttributes::default();
         apply_reported_problem_search_attribute(
             &mut search_attributes,
@@ -7375,9 +10432,6 @@ mod tests {
 
     #[test]
     fn reported_problem_search_attribute_renders_timeout_category() {
-        // A timeout-first sequence reports the TimedOut pair — v1.31.0 renders
-        // `TimeoutType.String()` for the only stored type
-        // (`mutable_state_impl.go:6486-6491 @ v1.31.0`).
         let mut search_attributes = tokeira_types::SearchAttributes::default();
         apply_reported_problem_search_attribute(
             &mut search_attributes,
@@ -7396,10 +10450,10 @@ mod tests {
         );
     }
 
-    fn self_assigning_runtime(
-        store: Arc<InMemoryStore>,
+    pub(super) fn self_assigning_runtime<R: RunRepository + 'static>(
+        store: Arc<R>,
         shard_count: u32,
-    ) -> Arc<TokeiraRuntime<InMemoryStore>> {
+    ) -> Arc<TokeiraRuntime<R>> {
         Arc::new(TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
             store,
             2,
@@ -7420,7 +10474,15 @@ mod tests {
         ))
     }
 
-    fn boot_start_request(
+    async fn take_every_shard(runtime: &Arc<TokeiraRuntime<InMemoryStore>>, shard_count: u32) {
+        let start = AloneStart::default();
+        start.recorded(shard_count);
+        let (tried, background) = (CancellationToken::new(), CancellationToken::new());
+        let all = alone::take_every_shard(runtime.clone(), shard_count, start, tried, background);
+        assert!(all.await, "every shard is recovered");
+    }
+
+    pub(super) fn boot_start_request(
         namespace_id: tokeira_types::NamespaceId,
         index: usize,
     ) -> tokeira_kernel::StartRequest {
@@ -7486,29 +10548,35 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn self_assigned_dsql_boot_recovers_every_shard_before_admission() -> Result<()> {
+    async fn retirement_and_self_assignment_skip_a_released_lease() -> Result<()> {
+        let store = Arc::new(InMemoryStore::with_shard_count(1));
+        let owner = IncarnationId::new().to_string();
+        store
+            .try_acquire_bundle(ShardId(0), owner.clone(), "127.0.0.1:7233".into())
+            .await?;
+        store
+            .relinquish_bundle(ShardId(0), owner, ShardEpoch(1))
+            .await?;
+        retire_snapshot_leases(&store).await?;
+        assert_eq!(store.list_bundle_leases().await?[0].epoch, ShardEpoch(2));
+        let runtime = self_assigning_runtime(Arc::clone(&store), 1);
+        take_every_shard(&runtime, 1).await;
+        assert_eq!(store.list_bundle_leases().await?[0].epoch, ShardEpoch(3));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_process_alone_offers_again_what_the_last_one_offered() -> Result<()> {
         // A single node without a controller takes every shard's lease at
         // boot. It must also sweep each shard: the previous process's offered
         // workflow tasks ended with it (runtime-sweeper-recovery
         // Requirement 11.6).
         let shard_count = 2;
         let store = Arc::new(InMemoryStore::with_shard_count(shard_count));
-        let endpoint = NodeEndpoint {
-            host: "127.0.0.1".to_owned(),
-            port: 7233,
-        };
         let namespace_id = tokeira_types::NamespaceId::new();
 
         let previous = self_assigning_runtime(Arc::clone(&store), shard_count);
-        self_assign_dsql_shards(
-            previous.as_ref(),
-            store.as_ref(),
-            shard_count,
-            &IncarnationId::new(),
-            &endpoint,
-            true,
-        )
-        .await?;
+        take_every_shard(&previous, shard_count).await;
         let mut started = Vec::new();
         let mut shards = std::collections::BTreeSet::new();
         // The namespace ID is random, so eight runs alone land on one shard in
@@ -7534,16 +10602,7 @@ mod tests {
         assert_eq!(shards.len(), 2, "the seeded runs span both shards");
 
         let restarted = self_assigning_runtime(Arc::clone(&store), shard_count);
-        let leases = self_assign_dsql_shards(
-            restarted.as_ref(),
-            store.as_ref(),
-            shard_count,
-            &IncarnationId::new(),
-            &endpoint,
-            true,
-        )
-        .await?;
-        assert_eq!(leases.len(), 2);
+        take_every_shard(&restarted, shard_count).await;
         let mut active = restarted.active_shards();
         active.sort();
         assert_eq!(active, vec![ShardId(0), ShardId(1)]);
@@ -7573,90 +10632,32 @@ mod tests {
         Ok(())
     }
 
-    #[tokio::test]
-    async fn self_assigned_boot_recovers_more_shards_than_it_runs_at_once() -> Result<()> {
-        let shard_count = u32::try_from(tokeira_runtime::SHARDS_RECOVERED_AT_ONCE.get() * 2 + 3)?;
-        let store = Arc::new(InMemoryStore::with_shard_count(shard_count));
-        let runtime = self_assigning_runtime(Arc::clone(&store), shard_count);
-        let leases = self_assign_dsql_shards(
-            runtime.as_ref(),
-            store.as_ref(),
-            shard_count,
-            &IncarnationId::new(),
-            &NodeEndpoint {
-                host: "127.0.0.1".to_owned(),
-                port: 7233,
-            },
-            true,
-        )
-        .await?;
-        let mut leased: Vec<_> = leases.iter().map(|lease| lease.shard_id).collect();
-        leased.sort();
-        let mut active = runtime.active_shards();
-        active.sort();
-        let every: Vec<_> = (0..shard_count).map(ShardId).collect();
-        assert_eq!(leased, every);
-        assert_eq!(active, every);
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn build_nexus_endpoint_store_resolves_worker_namespace_names() {
-        let cache = InMemoryNamespaceCache::new();
-        let namespace = ResolvedNamespace::active("payments");
-        let namespace_id = namespace.namespace_id;
-        cache.insert(namespace).await.expect("namespace insert");
-
-        let store = build_nexus_endpoint_store(
-            &cache,
-            HashMap::from([(
-                "payments-endpoint".to_string(),
-                BootstrapNexusEndpointConfig {
-                    target: BootstrapNexusEndpointTarget::Worker {
-                        namespace_name: "payments".to_string(),
-                        task_queue: "nexus-q".to_string(),
-                    },
-                },
-            )]),
-        )
-        .await
-        .expect("store should build");
-
-        let registry = NexusEndpointRegistry::new(store);
-        let config = registry.resolve("payments-endpoint").expect("endpoint");
-        assert_eq!(
-            config,
-            NexusEndpointConfig {
-                target: EndpointTarget::Worker {
-                    namespace_id,
-                    task_queue: tokeira_types::TaskQueueName("nexus-q".to_string()),
-                },
+    #[tokio::test(start_paused = true)]
+    async fn a_controller_can_refuse_the_first_routing_table_during_startup() {
+        let start = tokio::time::Instant::now();
+        let mut calls = 0;
+        initial_routes(|| {
+            calls += 1;
+            let first = calls == 1;
+            async move {
+                if first {
+                    tokio::time::advance(std::time::Duration::from_secs(5)).await;
+                    anyhow::bail!("no recent placement snapshot");
+                }
+                Ok(())
             }
-        );
-    }
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, 2);
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(6));
 
-    #[tokio::test]
-    async fn build_nexus_endpoint_store_rejects_unknown_worker_namespace() {
-        let cache = InMemoryNamespaceCache::new();
-
-        let result = build_nexus_endpoint_store(
-            &cache,
-            HashMap::from([(
-                "payments-endpoint".to_string(),
-                BootstrapNexusEndpointConfig {
-                    target: BootstrapNexusEndpointTarget::Worker {
-                        namespace_name: "missing".to_string(),
-                        task_queue: "nexus-q".to_string(),
-                    },
-                },
-            )]),
-        )
-        .await;
-
-        assert!(result.is_err(), "missing namespace should fail");
-        let error = result.expect_err("error");
-
-        assert!(error.to_string().contains("namespace `missing` not found"));
+        let start = tokio::time::Instant::now();
+        let error = initial_routes(|| std::future::ready(Err(anyhow!("still unavailable"))))
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("still unavailable"));
+        assert_eq!(start.elapsed(), std::time::Duration::from_secs(10));
     }
 
     #[test]

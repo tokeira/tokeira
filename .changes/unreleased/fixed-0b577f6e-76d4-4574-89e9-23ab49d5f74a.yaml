@@ -1,0 +1,5 @@
+kind: fixed
+body: A Nexus completion can reach any node of a fleet. A node without the caller's shard asks the shard's owner and passes its answer on.
+time: 2026-12-23T14:30:39+00:00
+custom:
+    Slice: 0b577f6e-76d4-4574-89e9-23ab49d5f74a

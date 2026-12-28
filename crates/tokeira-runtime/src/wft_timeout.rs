@@ -318,7 +318,7 @@ impl WftTimeoutTrackingState {
 
     /// Drop every entry for a shard on handoff; the new owner rebuilds them from
     /// durable state during its sweep. Also disarms this shard's precise
-    /// speculative timers (re-derived on the new owner's sweep, F2).
+    /// speculative timers (see [`crate::speculative_timer`] for the new owner's).
     pub fn remove_all_for_shard(&self, shard_id: ShardId) {
         self.inner
             .lock()
@@ -575,7 +575,7 @@ fn wft_timeout_due_at(entry: &WftTimeoutEntry) -> OffsetDateTime {
 
 // Temporal moves its timer gate to the next fire time and advances it when an
 // earlier task arrives (service/history/queues/queue_scheduled.go:159-224,269 @
-// v1.31.0). Publish the selected wake under the installation lock so either the
+// v1.32.0). Publish the selected wake under the installation lock so either the
 // planner sees an insert or the insert notifies it. An overdue revision newer
 // than the scan's starting revision needs an immediate pass; older overdue
 // revisions retain the retry interval, so failed submissions cannot spin. Keep

@@ -32,6 +32,7 @@ async fn dropped_nexus_wake_leaves_work_for_the_next_poll() {
             7,
             NexusWorkflowAttempt::default(),
             NexusTaskRequest::CancelOperation {
+                endpoint: "endpoint".into(),
                 service: "service".into(),
                 operation: "cancel".into(),
                 operation_id: "operation".into(),

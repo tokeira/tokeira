@@ -26,14 +26,15 @@ use time::Duration;
 ///
 /// See `docs/architecture/020-kernel.md` for how the kernel
 /// applies retry decisions during history replay.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RetryPolicy {
     /// Base delay before the first retry.
     pub initial_interval: Duration,
     /// Multiplier applied to the interval after each attempt.
     ///
     /// A coefficient of `1.0` produces fixed-interval retries;
-    /// values above `1.0` produce exponential backoff.
+    /// values above `1.0` produce exponential backoff. A client can
+    /// send an infinite one, or one that is not a number.
     pub backoff_coefficient: f64,
     /// Upper bound on the computed delay. `None` means no cap.
     pub maximum_interval: Option<Duration>,
@@ -48,4 +49,58 @@ pub struct RetryPolicy {
     /// the kernel skips retry and transitions directly to
     /// `Failed`.
     pub non_retryable_error_types: Vec<String>,
+}
+
+/// Two coefficients that are not a number are equal. A derived comparison would find such
+/// a policy unequal to itself. A start whose answer was lost is answered again only if the
+/// activity still equals the one that started, so its worker would never get the task.
+impl PartialEq for RetryPolicy {
+    fn eq(&self, other: &Self) -> bool {
+        // Named one by one, so that a new field can't be left out.
+        let Self {
+            initial_interval,
+            backoff_coefficient,
+            maximum_interval,
+            maximum_attempts,
+            non_retryable_error_types,
+        } = self;
+        *initial_interval == other.initial_interval
+            && (*backoff_coefficient == other.backoff_coefficient
+                || backoff_coefficient.is_nan() && other.backoff_coefficient.is_nan())
+            && *maximum_interval == other.maximum_interval
+            && *maximum_attempts == other.maximum_attempts
+            && *non_retryable_error_types == other.non_retryable_error_types
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_policy_equals_itself_and_no_policy_that_differs_in_a_field() {
+        for backoff_coefficient in [2.0, f64::INFINITY, f64::NAN] {
+            let policy = RetryPolicy {
+                initial_interval: Duration::seconds(1),
+                backoff_coefficient,
+                maximum_interval: Some(Duration::seconds(100)),
+                maximum_attempts: 3,
+                non_retryable_error_types: vec!["fatal".into()],
+            };
+            assert_eq!(policy, policy.clone());
+            let changes: [fn(&mut RetryPolicy); 5] = [
+                |policy| policy.initial_interval = Duration::seconds(2),
+                |policy| policy.backoff_coefficient = 1.0,
+                |policy| policy.maximum_interval = None,
+                |policy| policy.maximum_attempts = 0,
+                |policy| policy.non_retryable_error_types.clear(),
+            ];
+            for change in changes {
+                let mut other = policy.clone();
+                change(&mut other);
+                assert_ne!(policy, other);
+                assert_ne!(other, policy);
+            }
+        }
+    }
 }

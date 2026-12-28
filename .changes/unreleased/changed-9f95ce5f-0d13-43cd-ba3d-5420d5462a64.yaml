@@ -1,0 +1,5 @@
+kind: changed
+body: On clock-change days, schedule calendars and workflow cron run repeated times only on the first occurrence and move skipped times forward by the size of the gap.
+time: 2026-12-18T19:37:55+00:00
+custom:
+    Slice: 9f95ce5f-0d13-43cd-ba3d-5420d5462a64

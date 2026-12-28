@@ -12,6 +12,22 @@ use tokeira_types::{ShardEpoch, ShardId};
 
 #[async_trait]
 impl<R: LeaseRepository> LeaseRepository for HookedRepository<R> {
+    async fn prepare_to_take(&self) -> Result<()> {
+        let call = self.call(
+            "LeaseRepository",
+            "prepare_to_take",
+            StoreAccess::Write(vec![WriteDomain::Leases]),
+            vec![named("repository", "leases")],
+        )?;
+        self.invoke(
+            call,
+            self.inner.prepare_to_take(),
+            outcomes::applied,
+            |fault| faults::lease(fault, "prepare_to_take"),
+        )
+        .await
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         let call = self
             .call(

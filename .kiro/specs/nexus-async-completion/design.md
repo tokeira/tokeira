@@ -15,17 +15,14 @@ never resolves and the caller blocks until schedule-to-close timeout.
 The design closes that loop along the path v1.31.0 uses, adapted to tokeira's single-cluster,
 gRPC-broker Nexus transport:
 
-1. **Outbound attachment** — when tokeira dispatches a Nexus `StartOperation` it sends a callback URL
-   and a `Temporal-Callback-Token` so the handler side attaches a completion callback to its backing
-   workflow. The URL is a **concrete `http(s)://…/nexus/callback` address** (tokeira's own inbound
-   listener), not the `temporal://system` sentinel: the Worker handler POSTs the eventual outcome
-   itself, and a Worker SDK rejects a non-HTTP callback scheme ("unknown scheme: temporal://system").
-   This is the `UseSystemCallbackURL = false` shape (the callback-URL-template mode,
-   `components/nexusoperations/executors.go:122-160 @ v1.31.0`) — tokeira delivers Worker completions
-   over HTTP to its own listener rather than via the SDK's system-callback internal route, so it
-   resolves the address up front from `NexusCompletionConfig.system_callback_url`. The
-   `temporal://system` sentinel remains the *stored* callback URL for an in-cluster handler **workflow**
-   (resolved to the same listener at fire time, item 2).
+1. **Outbound attachment** — a worker handler receives `temporal://system` as its
+   `StartOperation` callback URL and the completion token in the
+   `Temporal-Callback-Token` callback header
+   (`components/nexusoperations/executors.go:124-141, 258-265 @ v1.32.0`).
+   For example, a handler can attach that URL and header to its backing workflow.
+   When the workflow closes, Tokeira resolves the URL to its local completion listener
+   and uses the token to find the caller's operation
+   (`chasm/lib/callback/request.go:98-102, 116-118 @ v1.32.0`).
 2. **Handler-close firing** — when a tokeira workflow that carries a Nexus completion callback reaches
    a chain-terminal close, the runtime fires the callback: it builds the outcome from the workflow's
    terminal event and, for an in-cluster (`temporal://system`) callback, delivers it **in-process** to
@@ -225,8 +222,7 @@ round-trip (the *poll/respond* token) is unchanged.
 
   **tokeira scope — completion-handler metric tests are a deliberate deviation, out of public scope.**
   The corpus completion-handler *metric* tests (`TestNexusOperationAsyncCompletion`,
-  `TestNexusOperationAsyncFailure`, `TestNexusOperationAsyncCompletionErrors`) decode/mutate/re-encode the
-  callback token with Temporal's `CallbackTokenGenerator` and assert on
+  `TestNexusOperationAsyncCompletionErrors`) decode/mutate/re-encode the callback token with Temporal's `CallbackTokenGenerator` and assert on
   `StateMachineRef.MachineInitialVersionedTransition` staleness — i.e. they assert Temporal's **internal**
   `NexusOperationCompletion` proto token wire format and the per-run state-machine staleness model that
   tokeira **deliberately does not adopt** (opaque versioned token + op-fencing as the staleness analogue,
@@ -265,9 +261,10 @@ round-trip (the *poll/respond* token) is unchanged.
 The POST body/headers follow the Nexus completion wire shape v1.31.0's `CompletionHTTPClient`/
 `completionHandler` use: `Nexus-Operation-State` ∈ {`succeeded`,`failed`,`canceled`};
 `Temporal-Callback-Token` header; succeeded → result `Payload` body with the payload serializer
-content-type; failed/canceled → a Nexus `Failure` body (the originator decodes it back to a kernel
-failure payload, reusing the `RespondNexusTaskFailed` failure conversion already in
-`translate/nexus.rs`). Links (the workflow-event start link from `GetNexusCompletion`) are carried as
+content-type; failed/canceled → a Nexus `Failure` body, which the originator decodes back to a kernel
+failure payload. A node of 0.9.1 has a body of its own instead. The
+[Nexus design](../v132-nexus/design.md) says which body goes out when, and that either is read.
+Links (the workflow-event start link from `GetNexusCompletion`) are carried as
 `Nexus-Link` headers; link delivery is best-effort (non-essential to resolution), matching v1.31.0.
 
 ### 6. Durable callback lifecycle (`tokeira-kernel` + a runtime scanner)

@@ -8,9 +8,9 @@
 //! substrate), the derive macro, and value/wire types. It contains **no engine
 //! internals** (Requirement 1.4); the runtime engine drives it.
 //!
-//! Ground truth: Temporal `v1.31.0`
+//! Ground truth: Temporal `v1.32.0`
 //! (`chasm/lib/activity/{activity.go,statemachine.go,validator.go,frontend.go,
-//! config.go,library.go} @ v1.31.0`), per `AGENTS §8`. Where the design's sketch
+//! config.go,library.go} @ v1.32.0`), per `AGENTS §8`. Where the design's sketch
 //! and the targeted release differ, the release wins and the deviation is noted at
 //! the call site.
 //! Callback attachment and delivery bookkeeping track `chasm/lib/callback` and
@@ -46,6 +46,8 @@ pub mod backoff;
 pub mod callbacks;
 pub mod component;
 pub mod config;
+#[cfg(test)]
+mod previous_release;
 pub mod retry;
 pub mod state;
 pub mod statemachine;
@@ -63,7 +65,7 @@ pub use config::ActivityConfig;
 pub use retry::{RetryOutcome, retry_decision};
 pub use state::{
     ActivityCallback, ActivityState, ActivityStatus, InternalTarget, NexusTarget,
-    activity_callback, lifecycle_for, lifecycle_of,
+    activity_callback, lifecycle_for, lifecycle_for_start, lifecycle_of,
 };
 pub use statemachine::{ActivityEvent, TimeoutType, legal_target};
 pub use tasks::{

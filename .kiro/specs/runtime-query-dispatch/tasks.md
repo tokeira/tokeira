@@ -2,7 +2,7 @@
 
 ## Overview
 
-Add a read-only query dispatch mechanism to `tokeira-runtime`. The runtime creates a `QueryTask` with a oneshot response channel, publishes it to a dedicated query tier on the broker, and awaits the worker's response with a configurable timeout. Queries bypass the kernel entirely — no history events, no transitions, no dispatch ops. All changes are confined to `tokeira-runtime`.
+The runtime sends a read-only query to a worker and waits for the answer within the caller’s budget. Evaluating the query changes nothing. A separate guarded command can clear a missing or unresponsive worker’s affinity without adding a history event.
 
 ## Tasks
 
@@ -19,23 +19,23 @@ Add a read-only query dispatch mechanism to `tokeira-runtime`. The runtime creat
 
 - [x] 2. Add query channel to the broker
   - [x] 2.1 Extend `BrokerState` with query fields
-    - Add `query_ready: HashMap<QueueKey, VecDeque<QueryTask>>` to `BrokerState`
+    - Keep offers in `BrokerState.query_ready`, indexed by queue and offer ID
     - Add `query_waiter_counts: HashMap<QueueKey, usize>` to `BrokerState`
-    - Add `query_wake: Arc<Notify>` to `InMemoryBroker` (separate from the existing `wake` used for workflow tasks)
+    - Use each queue’s notification for both workflow tasks and queries
     - No dedup set for queries — each query is unique
     - No timestamps on query tasks — no grace window
     - _Requirements: 3.4, 6.4, 7.2, 7.3_
   - [x] 2.2 Implement `publish_query_task` on `InMemoryBroker`
     - Push `QueryTask` into `query_ready` keyed by `task.queue`
     - No dedup check — every query is published
-    - Wake query waiters via `query_wake` (NOT the workflow-task `wake`)
+    - Wake polls on the normal queue and the selected sticky queue
     - _Requirements: 3.4, 6.4, 7.2_
   - [x] 2.3 Implement `poll_query_task` on `InMemoryBroker`
     - Accept `queue: &QueueKey`, `worker: &WorkerIdentity`, `wait_for: Duration`
     - Return `Option<QueryTask>` (not `Result` — no fallible path needed)
     - Prefer sticky-matched tasks: scan `query_ready` for entries where `sticky_preferred == Some(worker)`, take first match
     - If no sticky match, take front of queue where `sticky_preferred.is_none()` — do NOT take tasks with a non-matching `sticky_preferred` (skip them, they stay in the queue for the matching worker)
-    - Long-poll with `query_wake` + `timeout`, track `query_waiter_counts`
+    - Use the queue notification and deadline, and track `query_waiter_counts`
     - _Requirements: 3.4, 3.5, 6.4_
 
 - [x] 3. Checkpoint — Verify broker changes compile and existing tests pass
@@ -44,21 +44,22 @@ Add a read-only query dispatch mechanism to `tokeira-runtime`. The runtime creat
 - [x] 4. Implement `query_workflow` on `TokeiraRuntime`
   - [x] 4.1 Add the `query_workflow` method
     - Signature: `pub async fn query_workflow(&self, execution: ExecutionRef, query_type: String, query_args: Payloads, timeout: Duration) -> Result<QueryResult>`
-    - Step 1: `self.repo.resolve_execution(&execution)` → `RunKey`, return `anyhow!("execution not found")` if `None`
+    - Step 1: `self.repo.lookup_run(namespace_id, &workflow_id, run_id)` → `RunKey` of the named run or, without a `run_id`, of the latest run, open or closed; return `KernelRejected(Reject::MissingRun)` if `None`
     - Step 2: `self.repo.load_run(run_key)` → match on `LoadedRun::Existing(state)`, error if `Absent`
     - Step 3: Build `QueueKey` from `state.namespace_id`, `state.task_queue`, `TaskKind::Workflow`, `state.deployment`, `state.build_id`
-    - Step 4: Read `state.sticky` — if `Some(affinity)` and `affinity.expires_at > OffsetDateTime::now_utc()`, set `sticky_preferred = Some(affinity.worker_identity)`, else `None`
+    - Step 4: Read `state.sticky`. If `Some(affinity)`, set `sticky_preferred = Some(affinity.worker_identity)` for a first offer that lasts for `affinity.schedule_to_start_timeout`, at most one minute, from now, else `None`
     - Step 5: Create `oneshot::channel::<QueryResult>()`
-    - Step 6: Build `QueryTask` and call `self.broker.publish_query_task(task)`
-    - Step 7: `tokio::time::timeout(timeout, rx).await` — map `Ok(Ok(result))` → `Ok(result)`, `Ok(Err(_))` → channel-closed error, `Err(_)` → timeout error
-    - Do NOT submit any `Command` to lanes. Do NOT modify run state.
-    - Do NOT reject queries to closed executions — dispatch regardless of `ExecutionStatus`
+    - Step 6: Build `QueryTask` and call `self.broker.offer_query(task, listing, sticky, hold)`. The offer it returns withdraws the task when it is dropped
+    - Step 7: Return the worker result or timeout. If a claim drops its sender, retry normal delivery within the remaining time.
+    - Keep evaluation outside the kernel. Submit a separate guarded reset only for a missing worker or an expired sticky window.
+    - DONE. The lane rechecks the completed task and affinity on the running execution at each attempt. Normal delivery proceeds alongside the reset.
+    - Do NOT reject a query because its execution is closed, except by the caller's reject condition and for a run that closed before any of its workflow tasks had completed
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 2.1, 2.2, 2.3, 3.1, 3.2, 3.3, 4.3, 4.4, 4.5, 5.1, 5.2, 5.5, 8.1, 8.3_
 
 - [x] 5. Property tests for query dispatch
-  - [x] 5.1 Write property test: query dispatch does not modify run state
-    - **Property 1: Query dispatch produces no transitions**
-    - Generate random run state, dispatch a query, assert `transition_seq` and `last_event_id` are unchanged, no `Command` was submitted to any lane, no history events appended
+  - [x] 5.1 Verify query evaluation and cache reset separately
+    - **Property 1: Query evaluation leaves the workflow unchanged**
+    - DONE. The evaluation test measures `transition_seq` and `last_event_id` without a pending cache reset. Separate tests check that a reset leaves history intact and preserves a newer affinity.
     - **Validates: Requirements 1.4, 1.5, 5.3, 7.1**
   - [x] 5.2 Write property test: QueryTask carries correct metadata
     - **Property 2: QueryTask carries correct metadata from run state**
@@ -66,7 +67,7 @@ Add a read-only query dispatch mechanism to `tokeira-runtime`. The runtime creat
     - **Validates: Requirements 2.1, 2.2**
   - [x] 5.3 Write property test: sticky affinity correctly reflected
     - **Property 3: Sticky affinity is correctly reflected on QueryTask**
-    - Generate random `StickyAffinity` with `expires_at` in the future or past (or `None`), dispatch query, assert `sticky_preferred` is `Some(worker)` only when affinity is active and not expired
+    - Complete a workflow task with sticky attributes, dispatch a query, assert that the sticky worker's poll gets it and that `sticky_preferred` is `Some(worker)`
     - **Validates: Requirements 3.1, 3.2, 3.3**
   - [x] 5.4 Write property test: query result round-trip
     - **Property 4: Query result round-trip**
@@ -74,7 +75,7 @@ Add a read-only query dispatch mechanism to `tokeira-runtime`. The runtime creat
     - **Validates: Requirements 4.3, 4.4, 4.5**
   - [x] 5.5 Write property test: timeout enforcement
     - **Property 5: Timeout enforcement**
-    - Generate random short timeout durations, dispatch query with no worker responding, assert timeout error is returned within a bounded window
+    - Check a short deadline with a recent poll and no reply. Check an immediate refusal without a recent poll.
     - **Validates: Requirements 5.1, 5.2, 8.2**
   - [x] 5.6 Write property test: concurrent queries independent
     - **Property 6: Concurrent queries are independent**
@@ -86,7 +87,7 @@ Add a read-only query dispatch mechanism to `tokeira-runtime`. The runtime creat
     - **Validates: Requirements 6.4, 7.2**
   - [x] 5.8 Write property test: queries to closed executions not rejected
     - **Property 8: Queries to closed executions are not rejected at dispatch**
-    - Generate random terminal `ExecutionStatus` values, create a run with that status, dispatch query using an `ExecutionRef` with explicit `run_id`, assert no error at dispatch level (query task is published). Note: querying by workflow_id alone without `run_id` will fail at resolution for closed runs — this is expected per the storage contract.
+    - Generate random terminal `ExecutionStatus` values, create a run with that status, dispatch query using an `ExecutionRef` with explicit `run_id`, assert no error at dispatch level (query task is published)
     - **Validates: Requirements 8.1, 8.3, 8.4**
 
 - [x] 6. Checkpoint — Verify all property tests pass
@@ -97,11 +98,19 @@ Add a read-only query dispatch mechanism to `tokeira-runtime`. The runtime creat
     - Start runtime with in-memory repo, start a workflow, dispatch a query
     - Spawn a task that polls `poll_query_task`, evaluates the query (returns a canned `QueryResult::Completed`), sends result through the oneshot channel
     - Assert caller receives the expected `QueryResult`
-    - Test the timeout path: dispatch a query with no worker polling, assert timeout error
+    - Check that a recent poll leaves the caller its full deadline.
     - _Requirements: 4.1, 4.2, 4.3, 4.4, 5.1, 5.2_
 
 - [x] 8. Final checkpoint
   - Ensure all tests pass, ask the user if questions arise.
+
+- [x] 9. Enforce independent query windows and finish permanent claim errors
+  - _Requirements: 1.5, 3.5, 5.1–5.7, 8.2_
+  - DONE. Tests cover caller and worker deadlines, queue observations, retryable reads and permanent failures.
+
+- [x] 10. Distinguish deletion in the query buffer from deletion at matching
+  - _Requirements: 5.6–5.9_
+  - DONE. Tests check both IDs after batch deletion and on either side of the admission recheck. Direct offers cover both queue homes and a deletion before a new offer. Shutdown keeps its retryable answer.
 
 ## Notes
 

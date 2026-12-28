@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeSchedule now leaves out a scheduled workflow whose run has closed, as v1.32.0 does, instead of listing it as running until the next scheduler tick.
+time: 2026-12-12T15:00:14+00:00
+custom:
+    Slice: f5172c69-34de-4707-b624-64d7c7f8263d

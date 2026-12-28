@@ -1,0 +1,5 @@
+kind: fixed
+body: A start that loses its DSQL connection while it checks or prepares the schema looks again on another connection. It no longer fails when the work was already done.
+time: 2026-12-23T16:48:15+00:00
+custom:
+    Slice: 852c1287-be21-4c83-a8b9-417be3608f90

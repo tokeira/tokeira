@@ -26,10 +26,10 @@
 //!
 //! Every observable behaviour — field semantics, error code/message mapping,
 //! defaulting, validation, lifecycle ordering — is pinned to the targeted Temporal
-//! release (`TEMPORAL_SERVER_COMPAT`, currently `v1.31.0`; `AGENTS §8`). Where a
+//! release (`TEMPORAL_SERVER_COMPAT`, currently `v1.32.0`; `AGENTS §8`). Where a
 //! handler reproduces Temporal behaviour it cites the verifying source inline
 //! (a proto path, or a server source path + tag). A handler whose justification is
-//! "it makes the test pass" rather than "v1.31.0 does X, verified at `<path>@tag`"
+//! "it makes the test pass" rather than "v1.32.0 does X, verified at `<path>@tag`"
 //! is incomplete. Wire shape is ground-truthed against `proto/upstream/`, never the
 //! generated artifacts under `target/`.
 //!
@@ -53,7 +53,7 @@
 //! errors become gRPC status codes (`BadRequest → InvalidArgument`,
 //! `NotFound → NotFound`, `AlreadyExists → AlreadyExists`,
 //! `FailedPrecondition → FailedPrecondition`, …). Keeping that mapping in one place
-//! is what lets handlers carry the exact v1.31.0 message in the error and trust the
+//! is what lets handlers carry the exact v1.32.0 message in the error and trust the
 //! code is assigned consistently.
 //!
 //! ## Cross-cutting contracts a reader must respect
@@ -82,11 +82,11 @@
 //!   engine in `tokeira-runtime`, not the workflow lane model.
 //!   [`chasm_activity::ActivityBridge`] is the thin seam that translates the
 //!   `*ActivityExecution` RPCs to CHASM engine calls; it owns no activity semantics
-//!   (those are in `tokeira-chasm-activity`). Gated off by default — ahead of the
-//!   v1.31.0 baseline (`AGENTS`).
+//!   (those are in `tokeira-chasm-activity`). Enabled by default
+//!   (chasm/lib/activity/config.go:11-15 @ v1.32.0).
 //! - **Nexus endpoints** — [`nexus_endpoint`] is the OperatorService endpoint-admin
-//!   registry CRUD; it reads/writes the neutral `NexusEndpointStore` that runtime
-//!   dispatch also resolves against. Endpoint *operation execution* / task transport
+//!   registry CRUD; it reads and writes the stored endpoints that runtime dispatch
+//!   on every node resolves against. Endpoint *operation execution* / task transport
 //!   is a separate, larger surface owned elsewhere.
 //! - **Projection** — visibility list/count/describe read models come from
 //!   `tokeira-projection`; the edge re-exposes them but does not own them.
@@ -102,16 +102,17 @@
 //! - [`operator_service`] / [`nexus_endpoint`] — OperatorService: search-attribute
 //!   admin, cluster info, and Nexus endpoint CRUD.
 //! - [`chasm_activity`] — the standalone-activity bridge over the CHASM engine.
-//! - [`batch_engine`] — the edge-side driver loop for batch operations (visibility
-//!   discovery + per-execution fan-out; the runtime owns persisted progress).
+//! - [`batch_engine`] — batch operations: one node at a time works each, page by page,
+//!   from a record in the store that every node can read.
 //! - [`translate`] — edge DTOs and proto↔domain conversion (`to_internal` /
 //!   `from_internal` / `nexus` / `schedule` / `history_serializer`).
 //! - [`errors`] — [`errors::EdgeError`], the edge's failure vocabulary.
 //! - [`interceptors`] — the authz/observability seam (`begin`, [`interceptors::Action`]).
+//! - `client_version` — which client versions the server takes calls from.
 //! - [`long_poll`] / [`history_wait`] — long-poll admission and wait primitives.
 //! - [`routing`] / [`routing_cache`] — shard-ownership-aware request forwarding.
 //! - [`namespace_cache`] — name↔id resolution and namespace metadata.
-//! - [`pending_queries`] / [`poller_registry`] — consistent-query completion and
+//! - [`pending_queries`] / [`poller_registry`] — query-task completion and
 //!   per-task-queue poller bookkeeping.
 //! - [`request_id`] — canonical request-id extraction/generation.
 //! - [`conformance`] — Tier-2 functional-conformance data models (the report shapes
@@ -137,9 +138,9 @@
 pub mod batch_engine;
 pub mod chasm_activity;
 pub mod chasm_executors;
+mod client_version;
 pub mod conformance;
 pub mod errors;
-mod go_quote;
 pub mod grpc;
 pub mod health_service;
 pub mod history_wait;
@@ -162,9 +163,12 @@ pub mod scoped_worker_session;
 mod search_attribute_admission;
 #[cfg(any(test, feature = "test-support"))]
 pub mod store_hooks;
+mod task_reachability;
 mod task_token;
+mod text_admission;
 pub mod translate;
 mod worker_inventory;
+mod workflow_pause;
 pub mod workflow_rules;
 pub mod workflow_service;
 

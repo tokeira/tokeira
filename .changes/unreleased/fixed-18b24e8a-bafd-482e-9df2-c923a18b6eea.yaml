@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule triggers keep their requested times and run in the same overlap decision as due starts, even when another patch arrives.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: 18b24e8a-bafd-482e-9df2-c923a18b6eea

@@ -1,0 +1,5 @@
+kind: fixed
+body: GetWorkflowExecutionHistory now shows the activity build flag and each task start's worker version stamp and redirect counter, as in v1.32.0.
+time: 2026-12-16T20:31:19+00:00
+custom:
+    Slice: d765f0a8-ae40-4a7c-ad70-b81752d2d789

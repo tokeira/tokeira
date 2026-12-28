@@ -33,6 +33,9 @@ use tokio::sync::{Mutex, OnceCell};
 
 use super::ledger::Refusal;
 
+#[cfg(test)]
+mod tls_tests;
+
 /// The front of every connection's `application_name`, which names Tokeira and
 /// its release to the cluster. Database Insights attributes load and plans by
 /// `application_name`, so an operator can tell Tokeira's statements from every
@@ -41,7 +44,7 @@ use super::ledger::Refusal;
 /// The connector sets `application_name` itself, after any value in the
 /// options, to `{ormPrefix}:aurora-dsql-rust-sqlx/{its version}`; its
 /// `ormPrefix` parameter is the one place a client name goes
-/// (aurora-dsql-sqlx-connector 0.2.2, `src/util.rs`, `build_application_name`).
+/// (aurora-dsql-sqlx-connector 0.2.3, `src/util.rs`, `build_application_name`).
 pub const APPLICATION_NAME_PREFIX: &str = concat!("tokeira/", env!("CARGO_PKG_VERSION"));
 
 /// The longest one connection attempt may take, from loading credentials to the
@@ -243,7 +246,7 @@ impl ConnectionFactoryError {
     /// A refusal is recognised by its SQLSTATE before the error's type is
     /// looked at: the connector reports a refusal during the startup handshake
     /// as a connection error, with the server's error response inside it
-    /// (aurora-dsql-sqlx-connector 0.2.2, `src/connection.rs`).
+    /// (aurora-dsql-sqlx-connector 0.2.3, `src/connection.rs`).
     pub fn from_dsql_error(error: DsqlError) -> Self {
         // The SQLSTATE leads the message, so an operator (and a log query)
         // can tell a rate refusal from a full cluster without parsing the
@@ -260,7 +263,7 @@ impl ConnectionFactoryError {
             DsqlError::ConnectionError(error) => Self::Connection(error.to_string()),
             DsqlError::DatabaseError(error) => Self::Database(error.to_string()),
             // Compiler-required: DsqlError is #[non_exhaustive] (connector
-            // 0.2.2, src/error.rs). At our exact =0.2.2 pin and feature set no
+            // 0.2.3, src/error.rs). At our exact =0.2.3 pin and feature set no
             // value can reach this arm. A connector pin move is a reviewed
             // dependency change whose review must revisit this mapping.
             error => Self::Connection(error.to_string()),
@@ -460,7 +463,7 @@ mod tests {
                 .all(|byte| byte.is_ascii_alphanumeric() || b"./-_".contains(&byte)),
             "{APPLICATION_NAME_PREFIX}"
         );
-        let connector_name = ":aurora-dsql-rust-sqlx/0.2.2";
+        let connector_name = ":aurora-dsql-rust-sqlx/0.2.3";
         assert!(APPLICATION_NAME_PREFIX.len() + connector_name.len() <= 63);
         assert!(ConnectionFactory::new("example.dsql.us-east-1.on.aws", "us-east-1").is_ok());
     }

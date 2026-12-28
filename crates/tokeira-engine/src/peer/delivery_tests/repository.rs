@@ -6,12 +6,19 @@ use std::{
     collections::BTreeMap,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 use time::OffsetDateTime;
+use tokeira_edge::{HistoryNotifyingRepository, HistoryWaitRegistry};
 use tokeira_kernel::{HistoryEvent, LoadedRun, Transition, WorkflowState};
-use tokeira_storage::*;
+use tokeira_storage::{
+    test_hooks::{
+        StoreCall, StoreCompletion, StoreDecision, StoreHook,
+        repository::{HookedRepository, StoreHookError},
+    },
+    *,
+};
 use tokeira_types::{
     ExecutionRef, NamespaceId, QueueKey, RequestId, RunId, RunKey, ShardEpoch, ShardId, WorkflowId,
     WorkflowRuleRecord,
@@ -50,8 +57,36 @@ struct CommitPause {
 }
 
 #[derive(Debug)]
-pub(in crate::peer) struct Repository<R: ?Sized> {
-    pub(in crate::peer) inner: Arc<R>,
+struct PreparationPause {
+    entered: Option<oneshot::Sender<()>>,
+    /// Shared, because an attempt can be given up while it is held.
+    resume: Arc<tokio::sync::Mutex<oneshot::Receiver<()>>>,
+}
+
+/// A call that a node makes while it takes one shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TakeCall {
+    Release,
+    Acquire,
+    /// The first page of a recovery.
+    Recover,
+}
+
+/// Which calls of takes are to go wrong, and which there have been. The store
+/// itself can fail one that has to do with a lease.
+#[derive(Debug, Default)]
+struct TakeScript {
+    /// How many of the next recoveries fail.
+    failing_recoveries: BTreeMap<ShardId, usize>,
+    held: BTreeMap<(TakeCall, ShardId), watch::Sender<bool>>,
+    made: Vec<(TakeCall, ShardId, tokio::time::Instant)>,
+    released: Vec<(ShardId, String, ShardEpoch)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Repository<R: ?Sized> {
+    pub(crate) inner: Arc<R>,
+    takes: Mutex<TakeScript>,
     pub(in crate::peer) normal: Gate,
     pub(in crate::peer) sticky: Gate,
     pub(in crate::peer) activity: Gate,
@@ -67,11 +102,23 @@ pub(in crate::peer) struct Repository<R: ?Sized> {
     pub(in crate::peer) loads: AtomicUsize,
     pub(in crate::peer) start_loads: AtomicUsize,
     commit: Mutex<Option<CommitPause>>,
+    pub(crate) preparations: AtomicUsize,
+    preparation: Mutex<Option<PreparationPause>>,
+    /// See [`Self::refuse_as_held_by`].
+    refusal: Mutex<Option<anyhow::Error>>,
+    awaited_load: Mutex<Option<(RunKey, oneshot::Sender<()>)>>,
+    /// How often others get to run before a run is read or committed, and after
+    /// its commit, so that a test can step something in between.
+    pub(crate) turns: AtomicUsize,
+    /// Refuse every read and commit of a run, as a node does that has closed its
+    /// store.
+    pub(crate) closed: AtomicBool,
 }
 impl<R> Repository<R> {
-    pub(in crate::peer) fn new(inner: Arc<R>) -> Self {
+    pub(crate) fn new(inner: Arc<R>) -> Self {
         Self {
             inner,
+            takes: Mutex::default(),
             normal: Gate::new(),
             sticky: Gate::new(),
             activity: Gate::new(),
@@ -87,12 +134,15 @@ impl<R> Repository<R> {
             loads: AtomicUsize::new(0),
             start_loads: AtomicUsize::new(0),
             commit: Mutex::new(None),
+            preparations: AtomicUsize::new(0),
+            preparation: Mutex::new(None),
+            refusal: Mutex::new(None),
+            awaited_load: Mutex::new(None),
+            turns: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         }
     }
-    pub(in crate::peer) fn pause_commit(
-        &self,
-        run: RunKey,
-    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+    pub(crate) fn pause_commit(&self, run: RunKey) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (entered, arrived) = oneshot::channel();
         let (resume, wait) = oneshot::channel();
         *self.commit.lock().unwrap() = Some(CommitPause {
@@ -103,6 +153,70 @@ impl<R> Repository<R> {
         (arrived, resume)
     }
 
+    /// Hold the next `prepare_to_take`: the first half tells when it has been
+    /// asked for, and it goes on once the second is used. If it is given up
+    /// before that, the one after it is held.
+    pub(crate) fn pause_preparation(&self) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        let (entered, arrived) = oneshot::channel();
+        let (resume, wait) = oneshot::channel();
+        *self.preparation.lock().unwrap() = Some(PreparationPause {
+            entered: Some(entered),
+            resume: Arc::new(tokio::sync::Mutex::new(wait)),
+        });
+        (arrived, resume)
+    }
+
+    /// Refuse the next `prepare_to_take`, because `engine` holds the claim of the
+    /// embedded engines.
+    pub(crate) fn refuse_as_held_by(&self, engine: &str) {
+        let now = OffsetDateTime::now_utc();
+        let held = dsql::SchemaCompatibilityError::ClaimHeld {
+            claim_name: dsql::EMBEDDED_OWNER,
+            owner_id: engine.to_owned(),
+            expires_at: now + time::Duration::MINUTE,
+            wait_until: now + time::Duration::MINUTE,
+            database_now: now,
+        };
+        *self.refusal.lock().unwrap() = Some(held.into());
+    }
+
+    /// Fail the next `times` recoveries of `shard`.
+    pub(crate) fn fail_recoveries(&self, shard: ShardId, times: usize) {
+        let mut takes = self.takes.lock().unwrap();
+        takes.failing_recoveries.insert(shard, times);
+    }
+
+    /// Hold every such call for `shard` until the answer is sent `true`.
+    pub(crate) fn hold_takes(&self, call: TakeCall, shard: ShardId) -> watch::Sender<bool> {
+        let open = watch::Sender::new(false);
+        let mut takes = self.takes.lock().unwrap();
+        takes.held.insert((call, shard), open.clone());
+        open
+    }
+
+    /// The shards for which there has been such a call, with the time of each.
+    pub(crate) fn takes(&self, call: TakeCall) -> Vec<(ShardId, tokio::time::Instant)> {
+        let takes = self.takes.lock().unwrap();
+        let made = takes.made.iter().filter(|(made, ..)| *made == call);
+        made.map(|(_, shard, at)| (*shard, *at)).collect()
+    }
+
+    /// Whose lease of `shard` each release was to end, and at which epoch.
+    pub(crate) fn released(&self, shard: ShardId) -> Vec<(String, ShardEpoch)> {
+        let takes = self.takes.lock().unwrap();
+        let released = takes.released.iter().filter(|(of, ..)| *of == shard);
+        released
+            .map(|(_, owner, epoch)| (owner.clone(), *epoch))
+            .collect()
+    }
+
+    /// Tells when `run` has next been read.
+    pub(crate) fn next_load(&self, run: RunKey) -> oneshot::Receiver<()> {
+        let (loaded, arrived) = oneshot::channel();
+        *self.awaited_load.lock().unwrap() = Some((run, loaded));
+        arrived
+    }
+
     // Drain an in-flight renewal before moving the durable lease. Holding this
     // guard delays loss observation, never the store's epoch check on writes.
     pub(in crate::peer) async fn pause_renewals(&self) -> tokio::sync::RwLockWriteGuard<'_, ()> {
@@ -110,7 +224,45 @@ impl<R> Repository<R> {
     }
 }
 impl<R: ?Sized> Repository<R> {
-    async fn before_commit(&self, run: RunKey) {
+    async fn take_call(&self, call: TakeCall, shard: ShardId) {
+        let held = {
+            let mut takes = self.takes.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            takes.made.push((call, shard, now));
+            takes.held.get(&(call, shard)).cloned()
+        };
+        if let Some(open) = held {
+            open.subscribe().wait_for(|open| *open).await.unwrap();
+        }
+    }
+
+    fn recovery_fails(&self, shard: ShardId) -> bool {
+        let mut takes = self.takes.lock().unwrap();
+        match takes.failing_recoveries.get_mut(&shard) {
+            Some(times) if *times > 0 => {
+                *times -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    async fn let_others_run(&self) {
+        for _ in 0..self.turns.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn reach_store(&self) -> Result<()> {
+        self.let_others_run().await;
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(StorageClosed.into());
+        }
+        Ok(())
+    }
+
+    async fn before_commit(&self, run: RunKey) -> Result<()> {
+        self.reach_store().await?;
         let pause = {
             let mut slot = self.commit.lock().unwrap();
             if slot.as_ref().is_some_and(|pause| pause.run == run) {
@@ -123,6 +275,7 @@ impl<R: ?Sized> Repository<R> {
             pause.entered.send(()).unwrap();
             pause.resume.await.unwrap();
         }
+        Ok(())
     }
 }
 
@@ -287,45 +440,12 @@ where
             .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
             .await
     }
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
-    }
     fn recovery_is_empty(&self) -> bool {
         self.inner.recovery_is_empty()
     }
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        self.inner.ensure_outbound_prepared().await
-    }
-    async fn outbound_upgrade_status(
-        &self,
-    ) -> Result<tokeira_storage::outbound_upgrade::OutboundUpgradeStatus> {
-        self.inner.outbound_upgrade_status().await
-    }
-    async fn read_outbound_upgrade_run(
-        &self,
-        after: Option<RunKey>,
-    ) -> Result<Option<WorkflowState>> {
-        self.inner.read_outbound_upgrade_run(after).await
-    }
-    async fn commit_outbound_upgrade_page(
-        &self,
-        expected: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeProgress>,
-        next: tokeira_storage::outbound_upgrade::OutboundUpgradeProgress,
-        write: Option<tokeira_storage::outbound_upgrade::OutboundUpgradeWrite>,
-    ) -> Result<()> {
-        self.inner
-            .commit_outbound_upgrade_page(expected, next, write)
-            .await
-    }
-
-    async fn prepare_placement_page(&self) -> Result<tokeira_storage::PlacementPage> {
-        self.inner.prepare_placement_page().await
-    }
 
     async fn resolve_execution(&self, execution: &ExecutionRef) -> Result<Option<RunKey>> {
+        self.reach_store().await?;
         self.inner.resolve_execution(execution).await
     }
 
@@ -334,7 +454,20 @@ where
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>> {
+        self.reach_store().await?;
         self.inner.find_latest_run(namespace_id, workflow_id).await
+    }
+
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<tokeira_storage::RunLookup>> {
+        self.reach_store().await?;
+        self.inner
+            .lookup_run(namespace_id, workflow_id, run_id)
+            .await
     }
 
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
@@ -346,7 +479,23 @@ where
         if START_READS.try_with(|()| ()).is_ok() {
             self.start_loads.fetch_add(1, Ordering::SeqCst);
         }
-        self.inner.load_run(run_key).await
+        self.reach_store().await?;
+        let run = self.inner.load_run(run_key).await;
+        let mut awaited = self.awaited_load.lock().unwrap();
+        if awaited.as_ref().is_some_and(|(run, _)| *run == run_key)
+            && let Some((_, loaded)) = awaited.take()
+        {
+            // The test may have stopped waiting.
+            let _ = loaded.send(());
+        }
+        run
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
     }
 
     async fn validate_activity_start_observation(
@@ -367,6 +516,7 @@ where
         if START_READS.try_with(|()| ()).is_ok() {
             self.start_loads.fetch_add(1, Ordering::SeqCst);
         }
+        self.reach_store().await?;
         self.inner.load_run_with_stats(run_key).await
     }
 
@@ -376,9 +526,19 @@ where
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<HistoryEvent>> {
+        self.reach_store().await?;
         self.inner
             .read_history(run_key, after_event_id, limit)
             .await
+    }
+
+    async fn history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<tokeira_types::TransitionSeq>> {
+        self.history_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.history_event_sequence(run_key, event_id).await
     }
 
     async fn read_history_event(
@@ -388,6 +548,15 @@ where
     ) -> Result<Option<HistoryEvent>> {
         self.history_reads.fetch_add(1, Ordering::SeqCst);
         self.inner.read_history_event(run_key, event_id).await
+    }
+
+    async fn read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.history_reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.read_history_batch(run_key, event_id).await
     }
 
     async fn read_attributed_history(
@@ -465,7 +634,7 @@ where
         transition: Transition,
         fence: WriteFence,
     ) -> Result<CommitResult> {
-        self.before_commit(run_key).await;
+        self.before_commit(run_key).await?;
         if self
             .conflicts
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -483,6 +652,7 @@ where
             .inner
             .commit_transition(run_key, transition, fence)
             .await;
+        self.let_others_run().await;
         if START_READS.try_with(|()| ()).is_ok()
             && result
                 .as_ref()
@@ -505,7 +675,7 @@ where
         transition: Transition,
         fence: WriteFence,
     ) -> Result<CommitResult> {
-        self.before_commit(run_key).await;
+        self.before_commit(run_key).await?;
         if self
             .conflicts
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
@@ -523,6 +693,7 @@ where
             .inner
             .commit_transition_for_bundle(run_key, execution_home_bundle, transition, fence)
             .await;
+        self.let_others_run().await;
         if START_READS.try_with(|()| ()).is_ok()
             && result
                 .as_ref()
@@ -754,6 +925,10 @@ where
         cursor: Option<&RecoveryCursor>,
         limit: usize,
     ) -> Result<RecoveryPage> {
+        if cursor.is_none() {
+            self.take_call(TakeCall::Recover, shard_id).await;
+            anyhow::ensure!(!self.recovery_fails(shard_id), "the runs can't be read");
+        }
         self.inner
             .list_recovery_candidates_for_shard(shard_id, cursor, limit)
             .await
@@ -797,6 +972,27 @@ impl<T> LeaseRepository for Repository<T>
 where
     T: LeaseRepository + ?Sized,
 {
+    async fn prepare_to_take(&self) -> Result<()> {
+        self.preparations.fetch_add(1, Ordering::SeqCst);
+        let pause = {
+            let mut slot = self.preparation.lock().unwrap();
+            slot.as_mut()
+                .map(|pause| (pause.entered.take(), Arc::clone(&pause.resume)))
+        };
+        if let Some((entered, resume)) = pause {
+            if let Some(entered) = entered {
+                entered.send(()).unwrap();
+            }
+            let mut resume = resume.lock().await;
+            (&mut *resume).await.unwrap();
+            self.preparation.lock().unwrap().take();
+        }
+        if let Some(refusal) = self.refusal.lock().unwrap().take() {
+            return Err(refusal);
+        }
+        self.inner.prepare_to_take().await
+    }
+
     fn bundle_lease_duration(&self) -> Option<time::Duration> {
         match self.lease_seconds.load(Ordering::SeqCst) {
             0 => self.inner.bundle_lease_duration(),
@@ -810,6 +1006,7 @@ where
         owner: String,
         node_endpoint: String,
     ) -> Result<LeaseOutcome> {
+        self.take_call(TakeCall::Acquire, bundle).await;
         self.inner
             .try_acquire_bundle(bundle, owner, node_endpoint)
             .await
@@ -839,6 +1036,40 @@ where
         owner: String,
         epoch: ShardEpoch,
     ) -> Result<LeaseOutcome> {
+        let released = (bundle, owner.clone(), epoch);
+        self.takes.lock().unwrap().released.push(released);
+        self.take_call(TakeCall::Release, bundle).await;
         self.inner.relinquish_bundle(bundle, owner, epoch).await
     }
+}
+
+#[derive(Debug)]
+struct RequireTask;
+
+#[async_trait]
+impl StoreHook for RequireTask {
+    async fn before(&self, _: &StoreCall) -> StoreDecision {
+        unreachable!()
+    }
+    fn after(&self, _: &StoreCall, _: &StoreCompletion) {
+        unreachable!()
+    }
+    fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {
+        unreachable!()
+    }
+}
+
+#[tokio::test]
+async fn prepare_to_take_reaches_the_inner_repository_through_every_wrapper() {
+    let inner = HookedRepository::new(InMemoryStore::default(), Arc::new(RequireTask));
+    let notifier = HistoryNotifyingRepository::new(Arc::new(inner), HistoryWaitRegistry::default());
+    let repo = Arc::new(Repository::new(Arc::new(notifier)));
+    let error = LeaseRepository::prepare_to_take(&repo).await.unwrap_err();
+    assert!(matches!(
+        error.downcast_ref::<StoreHookError>(),
+        Some(StoreHookError::MissingTask {
+            method: "prepare_to_take",
+            ..
+        })
+    ));
 }

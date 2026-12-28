@@ -1,10 +1,7 @@
 //! CHASM fences are observed outside both the execution and pointer locks.
 //!
-//! The backend's internal legacy fallback and multi-row transactions remain one
-//! operation. No receipt is obtained by a second, potentially stale store read.
-//! Outside the two fenced node writes, DSQL propagates SQLx errors unchanged:
-//! dsql/chasm_node.rs:308,738,775,832,839–890,957,981. These reads therefore
-//! accept only timeouts; backfill, markers and deletion accept all write faults.
+//! A multi-row transaction remains one operation. Only fenced writes
+//! and deletes translate serialization conflicts into node conflicts.
 
 use super::{
     super::{StoreAccess, StoreOutcome, WriteDomain},
@@ -18,7 +15,7 @@ use crate::{
 use anyhow::Result;
 use async_trait::async_trait;
 use std::sync::Arc;
-use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState};
+use tokeira_chasm::{ChasmNode, ExecutionKey, LifecycleState, VersionedTransition};
 
 #[async_trait]
 impl<R: ChasmNodeRepository + ?Sized> ChasmNodeRepository for HookedRepository<Arc<R>> {
@@ -113,21 +110,6 @@ impl<R: ChasmNodeRepository + ?Sized> ChasmNodeRepository for HookedRepository<A
         )
         .await
     }
-    async fn backfill_current_executions(&self, archetype_id: u32, batch: usize) -> Result<usize> {
-        let call = self.call(
-            "ChasmNodeRepository",
-            "backfill_current_executions",
-            StoreAccess::Write(vec![WriteDomain::RunState]),
-            vec![named("chasm-archetype", archetype_id)],
-        )?;
-        self.invoke(
-            call,
-            self.inner.backfill_current_executions(archetype_id, batch),
-            |count| outcomes::changed(&(*count > 0)),
-            faults::raw,
-        )
-        .await
-    }
     async fn distinct_archetypes(&self) -> Result<Vec<(u32, u64)>> {
         let call = self.call(
             "ChasmNodeRepository",
@@ -138,36 +120,6 @@ impl<R: ChasmNodeRepository + ?Sized> ChasmNodeRepository for HookedRepository<A
         self.invoke(
             call,
             self.inner.distinct_archetypes(),
-            outcomes::applied,
-            faults::raw,
-        )
-        .await
-    }
-    async fn backfill_marker_set(&self, name: &str) -> Result<bool> {
-        let call = self.call(
-            "ChasmNodeRepository",
-            "backfill_marker_set",
-            StoreAccess::Read,
-            vec![named("chasm-backfill-marker", name)],
-        )?;
-        self.invoke(
-            call,
-            self.inner.backfill_marker_set(name),
-            outcomes::applied,
-            faults::raw,
-        )
-        .await
-    }
-    async fn set_backfill_marker(&self, name: &str) -> Result<()> {
-        let call = self.call(
-            "ChasmNodeRepository",
-            "set_backfill_marker",
-            StoreAccess::Write(vec![WriteDomain::RunState]),
-            vec![named("chasm-backfill-marker", name)],
-        )?;
-        self.invoke(
-            call,
-            self.inner.set_backfill_marker(name),
             outcomes::applied,
             faults::raw,
         )
@@ -207,7 +159,11 @@ impl<R: ChasmNodeRepository + ?Sized> ChasmNodeRepository for HookedRepository<A
         )
         .await
     }
-    async fn delete_execution(&self, key: &ExecutionKey) -> Result<()> {
+    async fn delete_execution(
+        &self,
+        key: &ExecutionKey,
+        root: Option<VersionedTransition>,
+    ) -> Result<NodePersistOutcome> {
         let call = self.call(
             "ChasmNodeRepository",
             "delete_execution",
@@ -216,7 +172,22 @@ impl<R: ChasmNodeRepository + ?Sized> ChasmNodeRepository for HookedRepository<A
         )?;
         self.invoke(
             call,
-            self.inner.delete_execution(key),
+            self.inner.delete_execution(key, root),
+            node_outcome,
+            faults::node,
+        )
+        .await
+    }
+    async fn forget_replaced_execution(&self, key: &ExecutionKey, archetype_id: u32) -> Result<()> {
+        let call = self.call(
+            "ChasmNodeRepository",
+            "forget_replaced_execution",
+            StoreAccess::Write(vec![WriteDomain::RunState]),
+            execution_key(key),
+        )?;
+        self.invoke(
+            call,
+            self.inner.forget_replaced_execution(key, archetype_id),
             outcomes::applied,
             faults::raw,
         )
@@ -232,6 +203,26 @@ impl<R: ChasmNodeRepository + ?Sized> ChasmNodeRepository for HookedRepository<A
         self.invoke(
             call,
             self.inner.scan_executions(),
+            outcomes::applied,
+            faults::raw,
+        )
+        .await
+    }
+    async fn namespace_executions(
+        &self,
+        namespace_id: &str,
+        after: Option<&ExecutionKey>,
+        limit: usize,
+    ) -> Result<Vec<ExecutionKey>> {
+        let call = self.call(
+            "ChasmNodeRepository",
+            "namespace_executions",
+            StoreAccess::Read,
+            vec![named("chasm-namespace", namespace_id)],
+        )?;
+        self.invoke(
+            call,
+            self.inner.namespace_executions(namespace_id, after, limit),
             outcomes::applied,
             faults::raw,
         )

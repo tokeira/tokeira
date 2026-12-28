@@ -1,16 +1,17 @@
-//! Temporal v1.31.0's limits on a run's growth, through the in-process gRPC
-//! endpoint on the in-memory store, at v1.31.0's values
+//! Temporal v1.32.0's limits on a run's growth, through the in-process gRPC
+//! endpoint on the in-memory store, at v1.32.0's values
 //! (`run-growth-limits`, Property 2).
 //!
 //! A write that finds the run's History Size over 50 MiB, or would leave its
 //! state over 8 MiB, writes nothing and terminates the run as stored: a
 //! started workflow task is force-closed, the buffered events are flushed, and
 //! the run is terminated by `history-service`; the caller gets
-//! `InvalidArgument` (`service/history/workflow/context.go:1002-1155 @
-//! v1.31.0`). A workflow task's completion over the 4 MiB history batch
+//! `InvalidArgument` (`service/history/workflow/context.go:1288-1445 @
+//! v1.32.0`). A workflow task's completion over the 4 MiB history batch
 //! terminates the run the same way, with the error as details
-//! (`service/history/api/respondworkflowtaskcompleted/api.go:645-674 @
-//! v1.31.0`). A retried activity's failure is stored cut to 4 KiB.
+//! (`service/history/api/respondworkflowtaskcompleted/api.go:681-710 @
+//! v1.32.0`). A retry gives an oversized failure's cause all 4 KiB
+//! (`service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`).
 
 use std::collections::BTreeMap;
 
@@ -109,7 +110,7 @@ fn payloads(size: usize) -> Payloads {
     }
 }
 
-/// The largest payloads under v1.31.0's 2 MiB blob limit, with room for the
+/// The largest payloads under v1.32.0's 2 MiB blob limit, with room for the
 /// encoding.
 fn largest_payloads() -> Payloads {
     payloads(2 * MIB - 64)
@@ -264,16 +265,18 @@ async fn history(endpoint: &TemporalEndpoint, name: &str) -> Result<Vec<HistoryE
     }
 }
 
-fn schedule_activity(index: usize, input: Payloads, retry: bool) -> Command {
+fn schedule_activity(name: &str, index: usize, input: Payloads, retry: bool) -> Command {
     Command {
         command_type: CommandType::ScheduleActivityTask as i32,
         user_metadata: None,
+        event_group_markers: Vec::new(),
         attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(
             ScheduleActivityTaskCommandAttributes {
                 activity_id: format!("activity-{index}"),
                 activity_type: Some(ActivityType {
                     name: "work".to_owned(),
                 }),
+                task_queue: task_queue(name),
                 start_to_close_timeout: Some(prost_types::Duration {
                     seconds: 60,
                     nanos: 0,
@@ -318,7 +321,7 @@ fn event_type(event: &HistoryEvent) -> EventType {
     EventType::try_from(event.event_type).unwrap_or(EventType::Unspecified)
 }
 
-/// v1.31.0's force-close of the started task by `history-service`.
+/// v1.32.0's force-close of the started task by `history-service`.
 fn check_force_close(event: &HistoryEvent) -> Result<()> {
     let Some(EventAttributes::WorkflowTaskFailedEventAttributes(failed)) = &event.attributes else {
         anyhow::bail!("expected WorkflowTaskFailed, got {:?}", event_type(event));
@@ -336,7 +339,7 @@ fn check_force_close(event: &HistoryEvent) -> Result<()> {
     Ok(())
 }
 
-/// v1.31.0's termination by `history-service`.
+/// v1.32.0's termination by `history-service`.
 fn check_termination(event: &HistoryEvent, reason: &str) -> Result<Option<Payloads>> {
     let Some(EventAttributes::WorkflowExecutionTerminatedEventAttributes(terminated)) =
         &event.attributes
@@ -412,7 +415,7 @@ async fn the_state_size_limit_force_closes_flushes_and_terminates() -> Result<()
     start(&endpoint, name).await?;
     let first = poll(&endpoint, name).await?;
     let commands = (0..5)
-        .map(|index| schedule_activity(index, payloads(8), false))
+        .map(|index| schedule_activity(name, index, payloads(8), false))
         .collect();
     complete(&endpoint, first.task_token, commands)
         .await
@@ -494,7 +497,7 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
         .await
         .context("buffer a signal")?;
     let commands = (0..2)
-        .map(|index| schedule_activity(index, payloads(6 * MIB / 5), false))
+        .map(|index| schedule_activity(name, index, payloads(6 * MIB / 5), false))
         .collect();
     let status = complete(&endpoint, task.task_token, commands)
         .await
@@ -505,7 +508,7 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
     let size: usize = message
         .strip_prefix("transaction size of ")
         .and_then(|rest| rest.strip_suffix(" bytes exceeds limit of 4194304 bytes"))
-        .context("v1.31.0's message")?
+        .context("v1.32.0's message")?
         .parse()?;
     ensure!(size > TRANSACTION_SIZE_LIMIT, "size {size}");
 
@@ -543,10 +546,8 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
     Ok(())
 }
 
-/// A failure over 4 KiB that the activity retries after is stored as a server
-/// failure whose cause is the worker's failure cut to 4 KiB.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_retried_activity_s_failure_is_stored_cut_to_the_limit() -> Result<()> {
+async fn a_retried_activity_gives_its_failure_cause_the_full_limit() -> Result<()> {
     let engine = Engine::start().await?;
     let endpoint = engine.endpoint();
     let name = "activity-failure";
@@ -555,7 +556,7 @@ async fn a_retried_activity_s_failure_is_stored_cut_to_the_limit() -> Result<()>
     complete(
         &endpoint,
         task.task_token,
-        vec![schedule_activity(0, payloads(8), true)],
+        vec![schedule_activity(name, 0, payloads(8), true)],
     )
     .await
     .context("schedule the activity")?;
@@ -607,13 +608,10 @@ async fn a_retried_activity_s_failure_is_stored_cut_to_the_limit() -> Result<()>
         stored.failure_info
     );
     let cause = stored.cause.context("cause")?;
-    ensure!(
-        cause.message.len() < failure.message.len()
-            && cause.message.len() <= STORED_FAILURE_LIMIT
-            && failure.message.starts_with(&cause.message),
-        "cause of {} bytes",
-        cause.message.len()
-    );
+    // Only the nine-byte type, its overhead and the application information
+    // precede the message (common/failure/failure.go:57-85 @ v1.32.0).
+    assert_eq!(cause.failure_info, failure.failure_info);
+    assert_eq!(cause.message, "m".repeat(STORED_FAILURE_LIMIT - 9 - 4 - 8));
     engine.shutdown().await?;
     Ok(())
 }

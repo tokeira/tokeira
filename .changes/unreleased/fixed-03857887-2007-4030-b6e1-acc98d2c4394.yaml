@@ -1,0 +1,5 @@
+kind: fixed
+body: Recent schedule actions report when the workflow start succeeded, including time spent waiting for a start permit.
+time: 2026-12-19T15:37:41+00:00
+custom:
+    Slice: 03857887-2007-4030-b6e1-acc98d2c4394

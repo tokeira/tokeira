@@ -1,0 +1,5 @@
+kind: changed
+body: Nodes serve while a background pass restores the missing Text values of a DSQL store from 0.9.x. Until it ends, Text matches as in 0.9.1.
+time: 2026-12-16T15:57:38+00:00
+custom:
+    Slice: c8fd96cb-ad4f-47ff-8137-18d434357dd7

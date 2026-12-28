@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules retry a start, cancel or terminate that fails, with one request ID, so a brief storage failure no longer loses a start.
+time: 2026-12-21T23:21:30+00:00
+custom:
+    Slice: a6c9475e-e05b-4359-b5eb-37a1df49d979

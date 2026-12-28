@@ -152,6 +152,10 @@ pub fn recovery_entries(state: &WorkflowState) -> RecoveryEntries {
             })
         }),
         sticky_deadline: state.pending_workflow_task.as_ref().and_then(|task| {
+            // A speculative task counts for nothing without the request of its
+            // update, which went with the last owner's memory. A repeated
+            // request brings the task back, and the commit that admits it arms
+            // the task's own timer (`tokeira_runtime::speculative_timer`).
             if !open
                 || task.task_type != WorkflowTaskType::Normal
                 || task.started_event_id.is_some()
@@ -245,6 +249,36 @@ pub struct RecoveryPage {
     pub next: Option<RecoveryCursor>,
 }
 
+/// The state in the row of `run_key` that a walk has read, or `None` if the run was
+/// deleted since.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+pub(crate) fn row_state(
+    run_key: RunKey,
+    state_data: anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<Option<WorkflowState>> {
+    state_data?
+        .map(|bytes| crate::codec::decode_workflow_state(run_key, &bytes))
+        .transpose()
+}
+
+/// One row of a recovery page, without a state when there is none to recover: the
+/// run was deleted since, its data is damaged or a newer release wrote it.
+///
+/// A run that this release can't read must not cost the home's other runs their
+/// owner. The next owner that can read it recovers it. `reported` has the runs that the
+/// operator knows of: the worker-compute sampler reads the same pages in every pass.
+#[cfg(any(test, feature = "dsql", feature = "test-support"))]
+pub(crate) fn recovery_state(
+    reported: &crate::codec::ReportedRuns,
+    run_key: RunKey,
+    state_data: anyhow::Result<Option<Vec<u8>>>,
+) -> anyhow::Result<(RunKey, Option<WorkflowState>)> {
+    match row_state(run_key, state_data) {
+        Err(error) if reported.skip(run_key, "shard recovery", &error) => Ok((run_key, None)),
+        state => Ok((run_key, state?)),
+    }
+}
+
 /// Read one page of a listing that serves legacy rows before flagged rows.
 ///
 /// `fetch(phase, after, limit)` reads up to `limit` rows of one phase in
@@ -315,6 +349,7 @@ mod tests {
     fn sample_state(run_key: RunKey) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -346,11 +381,14 @@ mod tests {
                 attempt: 1,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             }),
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -378,11 +416,13 @@ mod tests {
             activities: Default::default(),
             timers: Default::default(),
             children: Default::default(),
+            closed_children_for_describe: None,
             pending_external_signals: Default::default(),
             pending_external_cancels: Default::default(),
             pending_updates: Default::default(),
             admitted_updates: Default::default(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: Default::default(),
             versioning_info: None,
@@ -422,9 +462,11 @@ mod tests {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: activity_id.to_owned(),
             activity_type: "activity-type".to_owned(),
@@ -444,6 +486,7 @@ mod tests {
             start_to_close_timeout: Some(Duration::seconds(20)),
             heartbeat_timeout: Some(Duration::seconds(5)),
             scheduled_at: fixed_now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(fixed_now() + Duration::seconds(3)),
             started_at: Some(fixed_now() + Duration::seconds(4)),
             started_event_id: Some(6),
@@ -455,6 +498,7 @@ mod tests {
 
     fn nexus_operation(operation_id: &str, with_timeout: bool) -> PendingNexusOperation {
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: operation_id.to_owned(),
             scheduled_event_id: 42,
             endpoint: "endpoint".to_owned(),
@@ -467,6 +511,7 @@ mod tests {
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),
@@ -501,6 +546,19 @@ mod tests {
             }),
             ..WorkflowVersioningInfo::default()
         });
+    }
+
+    /// Recovery would otherwise repair and track the run that the state names.
+    #[test]
+    fn a_state_of_another_run_is_passed_over() {
+        let state = sample_state(RunKey::new());
+        let bytes = crate::codec::encode_workflow_state(&state).unwrap();
+        let reported = crate::codec::ReportedRuns::default();
+        let own = recovery_state(&reported, state.run_key, Ok(Some(bytes.clone()))).unwrap();
+        assert_eq!(own, (state.run_key, Some(state)));
+        let row = RunKey::new();
+        let other = recovery_state(&reported, row, Ok(Some(bytes))).unwrap();
+        assert_eq!(other, (row, None));
     }
 
     #[test]
@@ -638,6 +696,15 @@ mod tests {
             .pending_nexus_operations
             .insert("later".to_owned(), later);
 
+        let mut stopped = nexus_operation("stopped", true);
+        stopped.delivery_stopped = true;
+        state
+            .pending_nexus_operations
+            .insert("stopped".to_owned(), stopped);
+        assert_eq!(
+            recovery_entries(&state).nexus_timeouts[0].operation_id,
+            "stopped"
+        );
         let deliveries = reconstructible_nexus_deliveries(&state, fixed_now());
 
         assert_eq!(deliveries.len(), 1);

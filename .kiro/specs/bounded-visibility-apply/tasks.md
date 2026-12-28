@@ -7,7 +7,7 @@ First, show the defect with live tests that fail on the current code. Then:
 - write each image's cells at its version and flip the run's row to it;
 - clean up below the version, and match queries to it;
 - read values once;
-- copy the old index at startup;
+- copy the old index, which only the releases from 0.7.0 to 0.9.1 do;
 - align the specs and documentation, and prove it all on an ephemeral cluster.
 
 ## Tasks
@@ -50,21 +50,41 @@ First, show the defect with live tests that fail on the current code. Then:
 - [x] 5. Read the component hydration and the used-versions seed from the value table at the row's version
   - _Requirements: 2.5, 2.7_
 
-- [x] 6. The copy
+- [x] 6. The copy, which later releases don't have
+  - The two records below are about the code up to 0.9.1 and about a command that was never released. `online-upgrades`
+    retires both: its task 9.1 removes the copy, and its group 7 restores Text values and ordered words while nodes
+    serve.
   - [x] 6.1 Add the copy: the progress row read `FOR UPDATE`, pages of runs from the stored position, each run's old
     rows at its version and one value per attribute, at most 2,500 rows a transaction with the position written in it,
     completion, and conflicted transactions run again
     - _Requirements: 2.6_
-  - [x] 6.2 Call it inside `build_dsql_stack`, before the services that apply images, so both engines copy before
-    anything applies an image
-    - _Requirements: 2.6_
+  - [x] 6.2 Run visibility maintenance with every writer stopped.
+    - DONE. The daemon plans and applies the copy, Text recovery and ordered-word rebuild
+      with independent progress. Embedded and listener-backed startup check completion
+      before ownership. Fixtures cover released layouts, interruptions and refusals.
+    - DONE. Recovery republishes newer activity roots, checks internal tokens and
+      guards batches against publication changes. Extension components use stored
+      originals. Tests cover bounded samples, digest coverage and retries after restart.
+    - DONE. `maintenance_refusals_reach_the_host_without_database_details` checks
+      the redacted instructions, including outbound recovery before visibility review.
+      `maintenance_redacts_connection_and_probe_failures` checks that the host
+      sees only the failed phase for connection, schema and lease read errors.
+      `maintenance_snapshot_errors_downcast_through_the_engine_api` checks
+      typed refusals for corrupt, unsupported and padded snapshots.
+    - DONE. The operations examples compile against the public engine API.
+      `interrupted_snapshot_reports_outbound_recovery_before_runtime_start`
+      checks the startup refusal, blocked apply with an owned lease, recovery
+      on a private copy and restart. `maintenance_checks_schema_before_leases_and_refuses_live_writers`
+      checks the order and types of the maintenance refusals.
+    - _Requirements: 2.6, 2.7_
 
 - [x] 7. Write property tests for Properties 1 to 5
   - **Property 1: Any image within the limits applies**
   - **Property 2: A query matches one image**
   - **Property 3: Cleanup never touches the current image**
   - **Property 4: Values read as before**
-  - **Property 5: The copy keeps every answer**
+  - **Property 5: What the copy left is completed, and nothing is invented** (its test is that of Property 14 of
+    `online-upgrades`)
   - **Validates: Requirements 2.1-2.7**
 
 - [x] 8. Write the unit tests listed in the design
@@ -76,9 +96,9 @@ First, show the defect with live tests that fail on the current code. Then:
 - [x] 10. Run the live tests, the `EXPLAIN` checks and the negative controls on an ephemeral cluster
   - _Requirements: 2.1-2.7_
 
-- [x] 11. Add a `fixed` fragment saying that a run whose search attributes need thousands of index rows now appears in
-  List and Count; and a `changed` fragment saying that the first start after upgrading copies the visibility attribute
-  index before serving, which takes longer the more attributes the cluster holds
+- [x] 11. Document the visibility upgrade.
+  - DONE. The operations page describes the background pass, its status, each reason why a run
+    can't be restored, and the repair of single runs, from an embedded host too.
   - _Requirements: 2.1, 2.6_
 
 - [x] 12. Checkpoint:

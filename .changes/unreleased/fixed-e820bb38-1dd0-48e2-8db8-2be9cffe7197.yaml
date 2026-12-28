@@ -1,0 +1,5 @@
+kind: fixed
+body: An update's accepted history event records the request as admitted, and its completed event records the worker's identity, as in v1.32.0.
+time: 2026-12-10T00:35:55+00:00
+custom:
+    Slice: e820bb38-1dd0-48e2-8db8-2be9cffe7197

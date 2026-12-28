@@ -64,9 +64,11 @@ stamped and judged on host clocks only, or never judged at all:
   `update_time`, which are reported and never judged.
 - Cron schedule validation at the edge, and log throttling for run growth.
 
-The placement controller stamps node heartbeats with `std::time::Instant`.
-Nothing judges them yet: no caller expires a node's grace period, so they can
-stay on the host's clock until something does.
+The placement controller judges liveness on tokio's clock, not this crate's.
+It stamps node heartbeats with `tokio::time::Instant` and suspects a node by
+the time elapsed since its last one. It judges a lease lapsed by how long it
+has watched the lease row go unrenewed, and never compares the expiry that the
+owning node wrote with a clock of its own.
 
 ## It does not own
 

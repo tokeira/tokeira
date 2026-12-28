@@ -1,0 +1,5 @@
+kind: fixed
+body: On DSQL, Nexus operations scheduled before the upgrade finishes wait for missing endpoints until you recreate them or the operations time out. Describe shows them as blocked.
+time: 2026-12-25T22:55:19+00:00
+custom:
+    Slice: f6e2371d-bacd-466d-9a8f-eb5df724c326

@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus starts, cancels and callbacks follow redirects as Temporal does. A 307 or 308 no longer sends an operation's input, result or callback token to another address.
+time: 2026-12-27T11:16:23+00:00
+custom:
+    Slice: 0e20e613-d9a9-4733-850c-6da608eb7e0e

@@ -1,0 +1,5 @@
+kind: fixed
+body: A Worker Deployment Version that is polled for Nexus tasks only, on any node, can no longer be deleted.
+time: 2026-12-22T12:45:00+00:00
+custom:
+    Slice: 9ad686c2-9b39-4f00-9649-010561435463

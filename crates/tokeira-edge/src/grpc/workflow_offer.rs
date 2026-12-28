@@ -10,7 +10,10 @@ use std::{
     fmt,
     future::Future,
     pin::Pin,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll},
     time::Duration,
 };
@@ -42,8 +45,39 @@ pub const OFFER_TIMEOUT: Duration = Duration::from_millis(500);
 pub const OFFER_PATH: &str = "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/OfferWorkflowTask";
 /// Reference-only delivery has a separate credential purpose and handler budget.
 pub const OUTBOUND_PATH: &str = "/tokeira.internal.runtime.v1.OutboundDelivery/Deliver";
-/// Fixed end-to-end budget, including bounded authoritative recipe reads.
+/// Default peer budget including authoritative reads. System Nexus supplies
+/// its own gRPC deadline, bounded by the history request timeout.
 pub const OUTBOUND_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Batch targets applied at one time. Unlike the other purposes, a call over this
+/// number waits.
+const BATCH_HANDLERS: usize = 64;
+
+/// Starts, cancels and terminates of schedules on other nodes that are made at one time. A
+/// call over this number waits too, so many schedules that fire together can't fill the
+/// node that owns the workflows.
+const SCHEDULE_HANDLERS: usize = 64;
+
+/// What a peer asks for with an ordinary authorization header. Each purpose has
+/// its own handler slots even where two methods share a credential.
+#[derive(Clone, Copy, Debug)]
+enum PeerPurpose {
+    Offer,
+    Outbound,
+    NexusCompletion,
+    NexusDispatch,
+    QueryDispatch,
+    Batch,
+    Schedule,
+}
+
+fn dispatch_purpose(path: &str) -> Option<PeerPurpose> {
+    match path {
+        super::nexus_dispatch::PATH => Some(PeerPurpose::NexusDispatch),
+        super::nexus_dispatch::QUERY_PATH => Some(PeerPurpose::QueryDispatch),
+        _ => None,
+    }
+}
 
 /// Validated bootstrap capability. Construction is restricted to peer startup.
 pub struct PeerOfferEndpoint {
@@ -54,6 +88,11 @@ pub struct PeerOfferEndpoint {
     handlers: Arc<Semaphore>,
     outbound_handlers: Arc<Semaphore>,
     activity_start_handlers: Arc<Semaphore>,
+    nexus_completion_handlers: Arc<Semaphore>,
+    nexus_dispatch_handlers: Arc<Semaphore>,
+    query_dispatch_handlers: Arc<Semaphore>,
+    batch_handlers: Arc<Semaphore>,
+    schedule_handlers: Arc<Semaphore>,
 }
 
 impl fmt::Debug for PeerOfferEndpoint {
@@ -72,6 +111,17 @@ impl PeerOfferEndpoint {
             handlers: Arc::new(Semaphore::new(MAX_OFFER_HANDLERS)),
             outbound_handlers: Arc::new(Semaphore::new(32)),
             activity_start_handlers: Arc::new(Semaphore::new(32)),
+            nexus_completion_handlers: Arc::new(Semaphore::new(
+                super::nexus_completion::COMPLETIONS_AT_ONCE,
+            )),
+            nexus_dispatch_handlers: Arc::new(Semaphore::new(
+                super::nexus_dispatch::DISPATCHES_AT_ONCE,
+            )),
+            query_dispatch_handlers: Arc::new(Semaphore::new(
+                super::nexus_dispatch::DISPATCHES_AT_ONCE,
+            )),
+            batch_handlers: Arc::new(Semaphore::new(BATCH_HANDLERS)),
+            schedule_handlers: Arc::new(Semaphore::new(SCHEDULE_HANDLERS)),
         }
     }
 
@@ -94,20 +144,30 @@ impl PeerOfferEndpoint {
     }
 
     fn enter(&self, headers: &HeaderMap, now: u64) -> Result<OwnedSemaphorePermit, Status> {
-        self.enter_purpose(headers, now, false)
+        self.enter_purpose(headers, now, PeerPurpose::Offer)
     }
 
     fn enter_purpose(
         &self,
         headers: &HeaderMap,
         now: u64,
-        outbound: bool,
+        purpose: PeerPurpose,
     ) -> Result<OwnedSemaphorePermit, Status> {
         let permit = self
-            .handlers_for(outbound)
+            .handlers_for(purpose)
             .clone()
             .try_acquire_owned()
             .map_err(|_| Status::resource_exhausted("offer handler limit exceeded"))?;
+        self.authenticate(headers, now, purpose)?;
+        Ok(permit)
+    }
+
+    fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        now: u64,
+        purpose: PeerPurpose,
+    ) -> Result<(), Status> {
         // Count every header value, not only the first authorization value. This
         // bounds attacker-supplied metadata before JWT parsing/allocation.
         let bytes = headers.iter().try_fold(0usize, |total, (name, value)| {
@@ -126,13 +186,17 @@ impl PeerOfferEndpoint {
         if values.next().is_some() {
             return Err(Status::unauthenticated("ambiguous peer authentication"));
         }
-        if outbound {
-            self.verifier.verify_outbound_at(value, now)
-        } else {
-            self.verifier.verify_at(value, now)
+        match purpose {
+            PeerPurpose::Offer => self.verifier.verify_at(value, now),
+            PeerPurpose::Outbound => self.verifier.verify_outbound_at(value, now),
+            PeerPurpose::NexusCompletion => self.verifier.verify_nexus_completion_at(value, now),
+            PeerPurpose::NexusDispatch | PeerPurpose::QueryDispatch => {
+                self.verifier.verify_nexus_dispatch_at(value, now)
+            }
+            PeerPurpose::Batch => self.verifier.verify_batch_at(value, now),
+            PeerPurpose::Schedule => self.verifier.verify_schedule_at(value, now),
         }
-        .map_err(peer_status)?;
-        Ok(permit)
+        .map_err(peer_status)
     }
 
     fn enter_activity_start(
@@ -173,11 +237,20 @@ impl PeerOfferEndpoint {
         Ok(permit)
     }
 
-    fn handlers_for(&self, outbound: bool) -> &Arc<Semaphore> {
-        if outbound {
-            &self.outbound_handlers
-        } else {
-            &self.handlers
+    #[cfg(test)]
+    pub(super) fn dispatch_handlers(&self, path: &str) -> &Semaphore {
+        self.handlers_for(dispatch_purpose(path).unwrap())
+    }
+
+    fn handlers_for(&self, purpose: PeerPurpose) -> &Arc<Semaphore> {
+        match purpose {
+            PeerPurpose::Offer => &self.handlers,
+            PeerPurpose::Outbound => &self.outbound_handlers,
+            PeerPurpose::NexusCompletion => &self.nexus_completion_handlers,
+            PeerPurpose::NexusDispatch => &self.nexus_dispatch_handlers,
+            PeerPurpose::QueryDispatch => &self.query_dispatch_handlers,
+            PeerPurpose::Batch => &self.batch_handlers,
+            PeerPurpose::Schedule => &self.schedule_handlers,
         }
     }
 }
@@ -190,6 +263,29 @@ fn peer_status(error: PeerError) -> Status {
         }
         _ => Status::unauthenticated("invalid peer authentication"),
     }
+}
+
+/// A longer peer timeout is provisional until the receiver decodes a
+/// system reference. The header alone must never extend a gate slot.
+#[derive(Clone, Debug, Default)]
+pub(super) struct OutboundBudget(Arc<AtomicBool>);
+
+impl OutboundBudget {
+    /// Only the decoded phase can authorize the longer history call.
+    pub(super) fn admit(extensions: &http::Extensions, phase: tokeira_runtime::DeliveryPhase) {
+        if phase.system_call_id().is_some()
+            && let Some(budget) = extensions.get::<Self>()
+        {
+            budget.0.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+/// A caller's right to be handled.
+enum Slot {
+    Taken(OwnedSemaphorePermit),
+    /// The caller waits for one, within its deadline. It is authenticated already.
+    Awaited(Arc<Semaphore>),
 }
 
 /// A service wrapper that removes the new route in no-peer modes and bounds
@@ -224,37 +320,102 @@ where
         self.inner.poll_ready(cx)
     }
 
-    fn call(&mut self, request: Request<B>) -> Self::Future {
+    fn call(&mut self, mut request: Request<B>) -> Self::Future {
         let activity_offer = request.uri().path() == super::activity_dispatch::offer::OFFER_PATH;
         let offer = request.uri().path() == OFFER_PATH;
         let outbound = request.uri().path() == OUTBOUND_PATH;
         let activity_start = request.uri().path() == super::activity_dispatch::START_PATH;
-        if !offer && !activity_offer && !outbound && !activity_start {
+        // Another node's question about a version's queues, or its news of a poller that
+        // has stopped or of new routing, has an offer's credentials, deadline and share
+        // of the handlers.
+        let queues = [
+            super::version_pollers::FIND_PATH,
+            super::version_stats::READ_PATH,
+            super::sticky_release::RELEASE_PATH,
+            super::routing_notice::FOLLOW_PATH,
+        ]
+        .contains(&request.uri().path());
+        let completion = request.uri().path() == super::nexus_completion::PATH;
+        let dispatch = dispatch_purpose(request.uri().path());
+        // A caller of these waits for a slot. A refusal would use up one of its attempts, and
+        // it has nothing better to do.
+        let patient = match request.uri().path() {
+            super::batch_delivery::BATCH_PATH => {
+                Some((PeerPurpose::Batch, super::batch_delivery::BATCH_TIMEOUT))
+            }
+            super::schedule_delivery::SCHEDULE_PATH => {
+                let longest = super::schedule_delivery::SCHEDULE_TIMEOUT;
+                Some((PeerPurpose::Schedule, longest))
+            }
+            _ => None,
+        };
+        if !offer
+            && !activity_offer
+            && !outbound
+            && !activity_start
+            && !queues
+            && !completion
+            && dispatch.is_none()
+            && patient.is_none()
+        {
             return Box::pin(self.inner.call(request));
         }
-        let deadline = tokio::time::Instant::now()
+        let start = tokio::time::Instant::now();
+        let mut extension = None;
+        let deadline = start
             + if activity_start {
                 Duration::from_secs(10)
             } else if outbound {
-                OUTBOUND_TIMEOUT
+                let requested =
+                    super::deadline::grpc_timeout(request.headers()).unwrap_or(OUTBOUND_TIMEOUT);
+                if requested > OUTBOUND_TIMEOUT {
+                    let budget = OutboundBudget::default();
+                    request.extensions_mut().insert(budget.clone());
+                    // Both ceilings include authentication and decoding. A peer
+                    // cannot restart the clock when it reveals the phase
+                    // (components/nexusoperations/config.go:15-19 @ v1.32.0).
+                    let cap = tokeira_runtime::nexus::NEXUS_REQUEST_TIMEOUT.unsigned_abs();
+                    extension = Some((budget, start + requested.min(cap)));
+                }
+                requested.min(OUTBOUND_TIMEOUT)
+            } else if completion {
+                super::nexus_completion::ANSWER_TIMEOUT
+            } else if dispatch.is_some() {
+                // The call lasts as long as the sender waits for a worker's answer.
+                super::deadline::grpc_timeout(request.headers())
+                    .unwrap_or_default()
+                    .min(super::nexus_dispatch::LONGEST_CALL)
+            } else if let Some((_, longest)) = patient {
+                super::deadline::grpc_timeout(request.headers())
+                    .map_or(longest, |requested| requested.min(longest))
             } else {
                 OFFER_TIMEOUT
             };
         let entered = match self.peer.as_ref().map(|peer| (peer, peer.unix_seconds())) {
             None => Err(Status::unimplemented("unknown method")),
             Some((peer, Ok(now))) => {
+                let headers = request.headers();
                 if activity_start {
-                    peer.enter_activity_start(request.headers(), now)
+                    peer.enter_activity_start(headers, now).map(Slot::Taken)
                 } else if outbound {
-                    peer.enter_purpose(request.headers(), now, true)
+                    peer.enter_purpose(headers, now, PeerPurpose::Outbound)
+                        .map(Slot::Taken)
+                } else if completion {
+                    peer.enter_purpose(headers, now, PeerPurpose::NexusCompletion)
+                        .map(Slot::Taken)
+                } else if let Some(purpose) = dispatch {
+                    peer.enter_purpose(headers, now, purpose).map(Slot::Taken)
+                } else if let Some((purpose, _)) = patient {
+                    peer.authenticate(headers, now, purpose)
+                        .map(|()| Slot::Awaited(peer.handlers_for(purpose).clone()))
                 } else {
-                    peer.enter(request.headers(), now)
+                    peer.enter(headers, now).map(Slot::Taken)
                 }
             }
             _ => Err(Status::unavailable("peer clock unavailable")),
         };
-        let permit = match entered {
-            Ok(permit) => permit,
+        let slot = match entered {
+            Ok(slot) => slot,
             Err(status) => {
                 if offer {
                     record_failure(&status);
@@ -264,15 +425,47 @@ where
                 return Box::pin(async move { Ok(status.into_http()) });
             }
         };
+        // The generated server reads and decodes the request when this is first polled,
+        // so a caller that waits for a slot costs no more than its headers.
         let response = self.inner.call(request);
         Box::pin(async move {
-            let _permit = permit;
-            match tokio::time::timeout_at(deadline, response).await {
+            let permit = match slot {
+                Slot::Taken(permit) => permit,
+                Slot::Awaited(handlers) => {
+                    match tokio::time::timeout_at(deadline, handlers.acquire_owned()).await {
+                        Ok(permit) => permit.expect("the handler slots are never closed"),
+                        Err(_) => {
+                            let status = Status::deadline_exceeded("no handler slot became free");
+                            return Ok(status.into_http());
+                        }
+                    }
+                }
+            };
+            tokio::pin!(response);
+            let mut result = if matches!(patient, Some((PeerPurpose::Batch, _))) {
+                // A deadline ends the RPC even if its deletion is committing.
+                // Share this place with the deletion so another target cannot
+                // take it while the first is still working on the run.
+                let target = tokeira_runtime::scope_batch_target(permit, &mut response);
+                tokio::time::timeout_at(deadline, target).await
+            } else {
+                tokio::time::timeout_at(deadline, &mut response).await
+            };
+            if result.is_err()
+                && let Some((budget, extended)) = extension
+                && budget.0.load(Ordering::Relaxed)
+            {
+                result = tokio::time::timeout_at(extended, response).await;
+            }
+            match result {
+                // A Nexus task that is too large stays too large. Its sender mustn't take
+                // that for a lack of room and send it every second.
                 Ok(Ok(result))
-                    if result
-                        .headers()
-                        .get("grpc-status")
-                        .is_some_and(|value| value == "11") =>
+                    if dispatch.is_none()
+                        && result
+                            .headers()
+                            .get("grpc-status")
+                            .is_some_and(|value| value == "11") =>
                 {
                     // Tonic's pre-decode message cap reports OutOfRange. Offer
                     // overload uses ResourceExhausted; Start keeps its mapping.
@@ -338,10 +531,20 @@ where
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         let budget = match request.uri().path() {
-            OFFER_PATH | OUTBOUND_PATH | super::activity_dispatch::offer::OFFER_PATH => {
-                Some(MAX_OFFER_RESPONSE_BYTES)
-            }
+            OFFER_PATH
+            | OUTBOUND_PATH
+            | super::activity_dispatch::offer::OFFER_PATH
+            | super::version_pollers::FIND_PATH
+            | super::sticky_release::RELEASE_PATH
+            | super::routing_notice::FOLLOW_PATH
+            | super::nexus_completion::PATH
+            | super::batch_delivery::BATCH_PATH
+            | super::schedule_delivery::SCHEDULE_PATH => Some(MAX_OFFER_RESPONSE_BYTES),
+            super::version_stats::READ_PATH => Some(super::version_stats::MAX_RESPONSE_BYTES),
             super::activity_dispatch::START_PATH => Some(super::activity_dispatch::MAX_RESPONSE),
+            super::nexus_dispatch::PATH | super::nexus_dispatch::QUERY_PATH => {
+                Some(super::nexus_dispatch::MAX_MESSAGE)
+            }
             _ => None,
         };
         let response = self.0.call(request);
@@ -435,11 +638,10 @@ pub fn validate_request(value: &OfferWorkflowTaskRequest) -> Result<(), Status> 
         return Err(invalid());
     }
     let scheduled = timestamp(value.scheduled_at.as_ref())?;
-    if let Some(priority) = &value.priority
-        && (!priority.fairness_weight.is_finite() || priority.fairness_weight < 0.0)
-    {
-        return Err(invalid());
-    }
+    // No fairness weight is refused. A client can send one that is infinite or not a
+    // number, and v1.32.0 passes any between its nodes unchecked. The queue's order gives
+    // every weight a valid value (`effective_priority`). A refused task would wait for
+    // discovery, which 0.9.1 can't do for a weight that is not a number.
     match &value.sticky_origin {
         None if kind == OfferQueueKind::Sticky => return Err(invalid()),
         None => {}
@@ -495,11 +697,126 @@ mod tests {
     use proptest::prelude::*;
     use tokeira_auth::peer::PeerMaterial;
     use tokeira_proto::internal::runtime::{
-        OfferRouting, OfferVersionDirective, StartWorkflowTaskRequest, StartWorkflowTaskResponse,
+        FindPolledBuildsRequest, FindPolledBuildsResponse, FollowRoutingRequest,
+        FollowRoutingResponse, OfferRouting, OfferVersionDirective, ReadVersionQueuesRequest,
+        ReadVersionQueuesResponse, ReleaseStickyQueueRequest, ReleaseStickyQueueResponse,
+        StartWorkflowTaskRequest, StartWorkflowTaskResponse,
         workflow_task_dispatch_server::{WorkflowTaskDispatch, WorkflowTaskDispatchServer},
     };
+    use tokeira_runtime::{
+        DeleteWorkflowRequest, NoopNexusHttpClient, RuntimeShutdownHandle, TokeiraRuntime,
+        construction::RuntimeConstruction,
+    };
+    use tokeira_storage::{
+        InMemoryStore,
+        test_hooks::{
+            StoreCall, StoreCompletion, StoreDecision, StoreHook, TaskKey, in_task,
+            repository::HookedRepository,
+        },
+    };
+    use tokio::sync::Notify;
 
     struct WireFixture;
+
+    #[derive(Debug, Default)]
+    struct HeldRemoval {
+        entered: Notify,
+        release: Notify,
+    }
+
+    #[tonic::async_trait]
+    impl StoreHook for HeldRemoval {
+        async fn before(&self, call: &StoreCall) -> StoreDecision {
+            if call.method == "delete_run_for_bundle" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            StoreDecision::Apply
+        }
+
+        fn after(&self, _: &StoreCall, _: &StoreCompletion) {}
+
+        fn synchronous(&self, _: &StoreCall, _: &StoreCompletion) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn batch_gate_keeps_the_place_of_a_deletion_past_the_call_deadline() {
+        in_task(TaskKey::root("delete"), async {
+            let removal = Arc::new(HeldRemoval::default());
+            let repo = HookedRepository::new(InMemoryStore::default(), removal.clone());
+            let tasks = RuntimeShutdownHandle::manual();
+            let runtime = Arc::new(TokeiraRuntime::new_with_construction(
+                Arc::new(repo),
+                1,
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Default::default(),
+                Arc::new(NoopNexusHttpClient),
+                Default::default(),
+                1,
+                "owner".into(),
+                String::new(),
+                true,
+                None,
+                tokeira_clock::system_clock(),
+                RuntimeConstruction::manual(
+                    Arc::new(tokeira_types::RandomIdentities),
+                    tasks.clone(),
+                ),
+            ));
+            let start = crate::grpc::nexus_completion::tests::start_request();
+            let key = start.run_key;
+            let deletion = DeleteWorkflowRequest {
+                request: tokeira_types::RequestContext::unattributed(start.now),
+                now: start.now,
+                purge_inline: true,
+            };
+            runtime.start_workflow(start).await.unwrap();
+            let peer = Arc::new(endpoint());
+            let token = peer
+                .signer()
+                .batch_token_at(peer.unix_seconds().unwrap())
+                .unwrap();
+            let request = Request::builder()
+                .uri(crate::grpc::batch_delivery::BATCH_PATH)
+                .header("authorization", token.authorization())
+                .header("grpc-timeout", "1S")
+                .body(Body::empty())
+                .unwrap();
+            let handler = tower::service_fn(|_| {
+                let (runtime, deletion) = (runtime.clone(), deletion.clone());
+                async move {
+                    runtime.delete_workflow(key, deletion).await?;
+                    Ok::<_, anyhow::Error>(Response::new(Body::empty()))
+                }
+            });
+            let mut gate = OfferGate::new(handler, Some(peer.clone()));
+            let mut call = gate.call(request);
+            tokio::select! {
+                () = removal.entered.notified() => {}
+                result = &mut call => panic!("call ended before removal: {result:?}"),
+            }
+            assert_eq!(call.await.unwrap().headers()["grpc-status"], "4");
+            assert_eq!(peer.batch_handlers.available_permits(), BATCH_HANDLERS - 1);
+            removal.release.notify_one();
+            let _all = tokio::time::timeout(
+                Duration::from_secs(1),
+                peer.batch_handlers.acquire_many(BATCH_HANDLERS as u32),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tasks.begin_shutdown();
+            tasks
+                .wait(std::time::Instant::now() + Duration::from_secs(2))
+                .await
+                .unwrap();
+        })
+        .await;
+    }
 
     #[derive(Debug)]
     struct TokenClock(AtomicI64);
@@ -569,6 +886,34 @@ mod tests {
             Err(Status::unavailable("admission unavailable"))
         }
 
+        async fn find_polled_builds(
+            &self,
+            _: tonic::Request<FindPolledBuildsRequest>,
+        ) -> Result<tonic::Response<FindPolledBuildsResponse>, Status> {
+            Ok(tonic::Response::new(FindPolledBuildsResponse::default()))
+        }
+
+        async fn read_version_queues(
+            &self,
+            _: tonic::Request<ReadVersionQueuesRequest>,
+        ) -> Result<tonic::Response<ReadVersionQueuesResponse>, Status> {
+            Ok(tonic::Response::new(ReadVersionQueuesResponse::default()))
+        }
+
+        async fn release_sticky_queue(
+            &self,
+            _: tonic::Request<ReleaseStickyQueueRequest>,
+        ) -> Result<tonic::Response<ReleaseStickyQueueResponse>, Status> {
+            Ok(tonic::Response::new(ReleaseStickyQueueResponse {}))
+        }
+
+        async fn follow_routing(
+            &self,
+            _: tonic::Request<FollowRoutingRequest>,
+        ) -> Result<tonic::Response<FollowRoutingResponse>, Status> {
+            Ok(tonic::Response::new(FollowRoutingResponse {}))
+        }
+
         async fn start_workflow_task(
             &self,
             _: tonic::Request<StartWorkflowTaskRequest>,
@@ -600,7 +945,7 @@ mod tests {
 
     struct ReplyFixture(usize, bool);
 
-    struct PendingReply;
+    struct PendingReply(Option<tokeira_runtime::DeliveryPhase>);
 
     impl Service<Request<Body>> for PendingReply {
         type Response = Response<Body>;
@@ -611,8 +956,50 @@ mod tests {
             Poll::Ready(Ok(()))
         }
 
-        fn call(&mut self, _: Request<Body>) -> Self::Future {
+        fn call(&mut self, request: Request<Body>) -> Self::Future {
+            if let Some(phase) = self.0 {
+                OutboundBudget::admit(request.extensions(), phase);
+            }
             std::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn outbound_gate_honors_the_request_budget_with_a_server_cap() {
+        let peer = Arc::new(endpoint());
+        let authorization = peer
+            .signer()
+            .outbound_token_at(peer.unix_seconds().unwrap())
+            .unwrap();
+        let ordinary = Some(tokeira_runtime::DeliveryPhase::External);
+        let system = Some(tokeira_runtime::DeliveryPhase::SystemNexus {
+            call_id: Uuid::new_v4(),
+        });
+        for (phase, timeout, expected) in [
+            (None, Some("60S"), 5),
+            (ordinary, None, 5),
+            (ordinary, Some("3S"), 3),
+            (ordinary, Some("60S"), 5),
+            (system, None, 5),
+            (system, Some("bad"), 5),
+            (system, Some("3S"), 3),
+            (system, Some("7S"), 7),
+            (system, Some("60S"), 10),
+        ] {
+            let mut builder = Request::builder()
+                .uri(OUTBOUND_PATH)
+                .header("authorization", authorization.authorization());
+            if let Some(timeout) = timeout {
+                builder = builder.header("grpc-timeout", timeout);
+            }
+            let mut gate = OfferGate::new(PendingReply(phase), Some(peer.clone()));
+            let start = tokio::time::Instant::now();
+            let response = gate
+                .call(builder.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.headers()["grpc-status"], "4");
+            assert_eq!(start.elapsed(), Duration::from_secs(expected));
         }
     }
 
@@ -634,7 +1021,7 @@ mod tests {
                 .body(Body::empty())
                 .unwrap()
         };
-        let mut gate = OfferGate::new(PendingReply, Some(peer.clone()));
+        let mut gate = OfferGate::new(PendingReply(None), Some(peer.clone()));
         let mut active = (0..32).map(|_| gate.call(request())).collect::<Vec<_>>();
         assert_eq!(
             gate.call(request()).await.unwrap().headers()["grpc-status"],
@@ -812,6 +1199,44 @@ mod tests {
         )
     }
 
+    // A node full of other nodes' Nexus tasks still takes completions and deliveries.
+    #[test]
+    fn nexus_tasks_have_places_of_their_own() {
+        let endpoint = endpoint();
+        let signer = endpoint.signer();
+        let task = signer.nexus_dispatch_token_at(10_000).unwrap();
+        let completion = signer.nexus_completion_token_at(10_000).unwrap();
+        let delivery = signer.outbound_token_at(10_000).unwrap();
+        let enter = |credential: &tokeira_auth::peer::PeerToken, purpose| {
+            let mut headers = HeaderMap::new();
+            let credential = credential.authorization().parse().unwrap();
+            headers.insert(http::header::AUTHORIZATION, credential);
+            endpoint
+                .enter_purpose(&headers, 10_000, purpose)
+                .map(drop)
+                .map_err(|status| status.code())
+        };
+        let places = super::super::nexus_dispatch::DISPATCHES_AT_ONCE as u32;
+        let all = endpoint
+            .nexus_dispatch_handlers
+            .clone()
+            .try_acquire_many_owned(places)
+            .unwrap();
+        assert_eq!(
+            enter(&task, PeerPurpose::NexusDispatch),
+            Err(tonic::Code::ResourceExhausted)
+        );
+        assert_eq!(enter(&completion, PeerPurpose::NexusCompletion), Ok(()));
+        assert_eq!(enter(&delivery, PeerPurpose::Outbound), Ok(()));
+        drop(all);
+        assert_eq!(enter(&task, PeerPurpose::NexusDispatch), Ok(()));
+        assert_eq!(enter(&task, PeerPurpose::QueryDispatch), Ok(()));
+        assert!(enter(&completion, PeerPurpose::QueryDispatch).is_err());
+        assert!(enter(&completion, PeerPurpose::NexusDispatch).is_err());
+        assert!(enter(&task, PeerPurpose::NexusCompletion).is_err());
+        assert!(enter(&task, PeerPurpose::Outbound).is_err());
+    }
+
     // Feature: queue-home-delivery, Property 7
     // Unknown enums and malformed combinations never reach volatile admission.
     proptest! {
@@ -830,7 +1255,7 @@ mod tests {
             offer.insert("authorization", endpoint.signer().token_at(10_000).unwrap().authorization().parse().unwrap());
             prop_assert!(endpoint.enter(&offer, 10_000).is_ok());
             offer.insert("authorization", endpoint.signer().outbound_token_at(10_000).unwrap().authorization().parse().unwrap());
-            prop_assert!(endpoint.enter_purpose(&offer, 10_000, true).is_ok());
+            prop_assert!(endpoint.enter_purpose(&offer, 10_000, PeerPurpose::Outbound).is_ok());
             permits.truncate(32 - release);
             for _ in 0..release { permits.push(endpoint.enter_activity_start(&headers, 10_000).unwrap()); }
             drop(permits);
@@ -848,20 +1273,44 @@ mod tests {
             let mut outbound = HeaderMap::new();
             outbound.insert(http::header::AUTHORIZATION, endpoint.signer().outbound_token_at(10_000).unwrap().authorization().parse().unwrap());
             prop_assert!(endpoint.enter(&outbound, 10_000).is_err());
-            let mut permits = (0..32).map(|_| endpoint.enter_purpose(&outbound, 10_000, true).unwrap()).collect::<Vec<_>>();
-            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, true).unwrap_err().code(), tonic::Code::ResourceExhausted);
+            let mut permits = (0..32).map(|_| endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap()).collect::<Vec<_>>();
+            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap_err().code(), tonic::Code::ResourceExhausted);
             let mut offer = HeaderMap::new();
             offer.insert(http::header::AUTHORIZATION, endpoint.signer().token_at(10_000).unwrap().authorization().parse().unwrap());
             prop_assert!(endpoint.enter(&offer, 10_000).is_ok());
             permits.truncate(32 - release);
-            for _ in 0..release { permits.push(endpoint.enter_purpose(&outbound, 10_000, true).unwrap()); }
+            for _ in 0..release { permits.push(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap()); }
             drop(permits);
             let used: usize = outbound.iter().map(|(name, value)| name.as_str().len() + value.len()).sum();
             outbound.insert("padding", "x".repeat(MAX_AUTHORIZATION_BYTES - used - 7).parse().unwrap());
-            prop_assert!(endpoint.enter_purpose(&outbound, 10_000, true).is_ok());
+            prop_assert!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).is_ok());
             outbound.insert("padding", "x".repeat(MAX_AUTHORIZATION_BYTES - used - 6).parse().unwrap());
-            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, true).unwrap_err().code(), tonic::Code::ResourceExhausted);
+            prop_assert_eq!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).unwrap_err().code(), tonic::Code::ResourceExhausted);
         }
+
+        // Completions of other nodes have places of their own, and each one that is
+        // done makes room for another.
+        #[test]
+        fn completions_have_places_of_their_own(release in 1usize..=super::super::nexus_completion::COMPLETIONS_AT_ONCE) {
+            let endpoint = endpoint();
+            let headers = |credential: Result<tokeira_auth::peer::PeerToken, PeerError>| {
+                let mut headers = HeaderMap::new();
+                headers.insert(http::header::AUTHORIZATION, credential.unwrap().authorization().parse().unwrap());
+                headers
+            };
+            let completion = headers(endpoint.signer().nexus_completion_token_at(10_000));
+            let outbound = headers(endpoint.signer().outbound_token_at(10_000));
+            let enter = || endpoint.enter_purpose(&completion, 10_000, PeerPurpose::NexusCompletion);
+            prop_assert!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::NexusCompletion).is_err());
+            prop_assert!(endpoint.enter_purpose(&completion, 10_000, PeerPurpose::Outbound).is_err());
+            let mut places = (0..super::super::nexus_completion::COMPLETIONS_AT_ONCE).map(|_| enter().unwrap()).collect::<Vec<_>>();
+            prop_assert_eq!(enter().unwrap_err().code(), tonic::Code::ResourceExhausted);
+            prop_assert!(endpoint.enter_purpose(&outbound, 10_000, PeerPurpose::Outbound).is_ok());
+            places.truncate(places.len() - release);
+            for _ in 0..release { places.push(enter().unwrap()); }
+            prop_assert_eq!(enter().unwrap_err().code(), tonic::Code::ResourceExhausted);
+        }
+
         #[test]
         fn generated_wire_shapes(unknown in 4i32..i32::MAX, mutation in 0u8..9) {
             let mut value = request();

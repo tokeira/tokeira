@@ -2,13 +2,23 @@
 //! A small descriptor remains discoverable until local deadline reconstruction;
 //! manifest reclamation is paged, while compact request/generation proof stays.
 
+use sqlx::{FromRow, Row, postgres::PgRow};
+
 use super::*;
-use crate::{OutboundPage, ScanBound};
+use crate::{OutboundPage, ScanBound, dsql::run_repository::unreadable_rows::Scan};
 
 type TokenRow = (Uuid, Uuid, Uuid, Uuid, Vec<u8>, Uuid, Vec<u8>);
 
-fn token(row: TokenRow) -> Result<PreparationToken> {
-    let (id, generation, run, run_id, started_data, home, digest) = row;
+const PUBLISHED_RUNS: Scan<Uuid, PreparationToken> = Scan {
+    name: "published runs",
+    row: "run_preparation row",
+    run_column: "target_run_key",
+    place: |row| Ok(row.try_get("preparation_id")?),
+    decode: token,
+};
+
+fn token(row: PgRow) -> Result<PreparationToken> {
+    let (id, generation, run, run_id, started_data, home, digest) = TokenRow::from_row(&row)?;
     let (started_at, rest) = postcard::take_from_bytes(&started_data)?;
     ensure!(rest.is_empty(), "trailing publication clock data");
     Ok(PreparationToken {
@@ -25,6 +35,28 @@ fn token(row: TokenRow) -> Result<PreparationToken> {
 }
 
 impl DsqlRunRepository {
+    /// The published runs of `home`, after one place and up to another.
+    pub(in crate::dsql::run_repository) fn published_page_query(
+        home: ShardId,
+        after: Option<Uuid>,
+        through: Uuid,
+        limit: i64,
+    ) -> sqlx::QueryBuilder<sqlx::Postgres> {
+        let mut query = sqlx::QueryBuilder::new(
+            "SELECT preparation_id,generation,target_run_key,run_id,started_at_data,source_home,manifest_digest FROM run_preparation WHERE phase=4 AND source_home=",
+        );
+        query.push_bind(Self::shard_id_to_uuid(home));
+        if let Some(after) = after {
+            query.push(" AND preparation_id>").push_bind(after);
+        }
+        query
+            .push(" AND preparation_id<=")
+            .push_bind(through)
+            .push(" ORDER BY preparation_id LIMIT ")
+            .push_bind(limit);
+        query
+    }
+
     pub(in crate::dsql::run_repository) async fn do_published_preparations(
         &self,
         home: ShardId,
@@ -41,9 +73,9 @@ impl DsqlRunRepository {
                 .bind(Self::shard_id_to_uuid(home)).fetch_optional(&mut *tx).await?,
         };
         let rows = if let Some(through) = through {
-            sqlx::query_as::<_, TokenRow>("SELECT preparation_id,generation,target_run_key,run_id,started_at_data,source_home,manifest_digest FROM run_preparation WHERE source_home=$1 AND phase=4 AND preparation_id<=$2 AND ($3::uuid IS NULL OR preparation_id>$3) ORDER BY preparation_id LIMIT $4")
-                .bind(Self::shard_id_to_uuid(home)).bind(through).bind(after).bind(i64::try_from(limit)?)
-                .fetch_all(&mut *tx).await?.into_iter().map(token).collect::<Result<_>>()?
+            let query = |after, limit| Self::published_page_query(home, after, through, limit);
+            let page = self.filled_page(&mut tx, &PUBLISHED_RUNS, after, limit, query);
+            page.await?
         } else {
             Vec::new()
         };

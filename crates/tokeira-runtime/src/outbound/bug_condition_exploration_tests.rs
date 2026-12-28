@@ -30,9 +30,9 @@ use crate::{
     activity_timeout::ActivityTrackingState,
     lane::{DispatchPublisher, LaneHandle, spawn_lane},
     nexus::{
-        InMemoryNexusEndpointStore, NexusCancelResult, NexusCompletionDeps, NexusEndpointRegistry,
-        NexusEndpointSpec, NexusEndpointSpecTarget, NexusEndpointStore, NexusHttpClient,
-        NexusStartResult, NexusTimeoutTrackingState,
+        NexusCancelResult, NexusCompletionDeps, NexusCompletionRuntimeConfig,
+        NexusEndpointRegistry, NexusEndpointSpec, NexusEndpointSpecTarget, NexusHttpClient,
+        NexusNamespaceResolver, NexusStartCallback, NexusStartResult, NexusTimeoutTrackingState,
     },
     runtime::{RuntimeConfig, tests::sample_start_request},
     shard::ShardOwner,
@@ -92,6 +92,15 @@ struct NexusClient {
     cancels: AtomicUsize,
 }
 
+struct CallerNamespace;
+
+#[async_trait]
+impl NexusNamespaceResolver for CallerNamespace {
+    async fn name_for_id(&self, _: tokeira_types::NamespaceId) -> Result<Option<String>> {
+        Ok(Some("caller".into()))
+    }
+}
+
 #[async_trait]
 impl NexusHttpClient for NexusClient {
     async fn start_operation(
@@ -104,6 +113,21 @@ impl NexusHttpClient for NexusClient {
         _: Option<Duration>,
         _: &[KeyValue],
     ) -> Result<NexusStartResult> {
+        bail!("workflow dispatch requires a callback")
+    }
+
+    async fn start_with_callback(
+        &self,
+        _: &str,
+        _: &tokeira_kernel::PendingNexusOperation,
+        callback: &NexusStartCallback,
+        _timeouts: crate::NexusRequestOptions,
+        _: &[KeyValue],
+    ) -> Result<NexusStartResult> {
+        assert_eq!(
+            callback.url,
+            "https://frontend.example/namespaces/caller/nexus/callback"
+        );
         self.starts.fetch_add(1, Ordering::SeqCst);
         Ok(NexusStartResult::SyncCompleted {
             result: Payloads::default(),
@@ -117,6 +141,7 @@ impl NexusHttpClient for NexusClient {
         _: &str,
         _: &str,
         _: &str,
+        _timeouts: crate::NexusRequestOptions,
         _: &[KeyValue],
     ) -> Result<NexusCancelResult> {
         self.cancels.fetch_add(1, Ordering::SeqCst);
@@ -139,6 +164,7 @@ fn request(label: &str, seed: u64) -> StartRequest {
     request.run_id = RunId(uuid::Uuid::from_u128(
         u128::from(seed) * 8 + if label == "source" { 1 } else { 2 },
     ));
+    request.original_execution_run_id = Some(request.run_id);
     request.run_key = RunKey::derive(request.namespace_id, &request.workflow_id, request.run_id);
     request.task_queue = TaskQueueName(format!("outbound-{label}"));
     request.request.request_id.0 = format!("start-{label}-{seed}");
@@ -233,6 +259,7 @@ impl Fixture {
                 .submit(
                     start.run_key,
                     Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                        worker_version: None,
                         logical_seq: pending.logical_seq,
                         worker_identity: WorkerIdentity("exploration".into()),
                         request_id: format!("wft:{}:{}", start.run_id.0, pending.logical_seq.0),
@@ -243,6 +270,7 @@ impl Fixture {
                         polled_task_queue: start.task_queue.clone(),
                         now: start.now,
                         target_version_changed_enabled: false,
+                        target_revision_number: 0,
                         target_deployment_version: None,
                     }),
                 )
@@ -253,7 +281,11 @@ impl Fixture {
         let successor_plan = commands
             .iter()
             .any(|command| matches!(command, WorkflowCommand::ContinueAsNew { .. }))
-            .then(|| crate::successor::SuccessorPlan::ContinueAsNew { links: Vec::new() });
+            .then(|| crate::successor::SuccessorPlan::ContinueAsNew {
+                links: Vec::new(),
+                recorded_expiration: None,
+                zero_execution_timeout: false,
+            });
         applied(
             self.lane
                 .submit_with_successor(
@@ -284,6 +316,7 @@ impl Fixture {
                         delivered_update_ids: Vec::new(),
                         request: RequestContext::unattributed(start.now),
                         now: start.now,
+                        command_annotations: Default::default(),
                         command_sizes: Vec::new(),
                     }),
                     successor_plan,
@@ -295,6 +328,8 @@ impl Fixture {
 
     fn child_command(&self, bytes: Vec<u8>) -> WorkflowCommand {
         WorkflowCommand::StartChildWorkflow {
+            inherit_build_id: false,
+            versioning_override: None,
             child_workflow_id: self.target.workflow_id.clone(),
             namespace_id: self.target.namespace_id,
             namespace: None,
@@ -316,31 +351,81 @@ impl Fixture {
     }
 
     async fn restart(&self) -> TokeiraRuntime<Repository> {
-        self.restart_with_nexus(Arc::new(NexusClient::default()))
-            .await
+        let runtime = TokeiraRuntime::new_with_config(self.repo.clone(), RuntimeConfig::default());
+        Self::advance_after_restart(runtime).await
     }
 
     async fn restart_with_nexus(&self, client: Arc<NexusClient>) -> TokeiraRuntime<Repository> {
-        let endpoints = Arc::new(InMemoryNexusEndpointStore::new());
+        self.restart_target(
+            client,
+            NexusEndpointSpecTarget::External {
+                url: "https://nexus.example.test".into(),
+            },
+            tokeira_clock::system_clock(),
+        )
+        .await
+    }
+
+    async fn restart_target(
+        &self,
+        client: Arc<NexusClient>,
+        target: NexusEndpointSpecTarget,
+        clock: Arc<dyn tokeira_clock::Clock>,
+    ) -> TokeiraRuntime<Repository> {
+        Self::advance_after_restart(self.build_target(client, target, clock).await).await
+    }
+
+    async fn build_target(
+        &self,
+        client: Arc<NexusClient>,
+        target: NexusEndpointSpecTarget,
+        clock: Arc<dyn tokeira_clock::Clock>,
+    ) -> TokeiraRuntime<Repository> {
+        let endpoints = NexusEndpointRegistry::default();
         endpoints
             .create(
                 NexusEndpointSpec {
                     name: "exploration".into(),
                     description: Vec::new(),
-                    target: NexusEndpointSpecTarget::External {
-                        url: "https://nexus.example.test".into(),
-                    },
+                    target,
                 },
                 0,
             )
+            .await
             .unwrap();
-        let runtime = TokeiraRuntime::new_with_nexus_config(
+        let config = RuntimeConfig::default();
+        TokeiraRuntime::new_with_nexus_and_shards_and_endpoint(
             self.repo.clone(),
-            RuntimeConfig::default(),
-            NexusEndpointRegistry::new(endpoints),
+            config.lane_count,
+            config.lane,
+            config.timer_scanner,
+            config.workflow_timeout_scanner,
+            config.activity_timeout_scanner,
+            config.nexus_timeout_scanner,
+            endpoints,
             client,
-            NexusCompletionDeps::default(),
-        );
+            NexusCompletionDeps {
+                config: NexusCompletionRuntimeConfig {
+                    callback_url_template: Some(
+                        "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback"
+                            .into(),
+                    ),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            1,
+            "restart".into(),
+            "127.0.0.1:0".into(),
+            true,
+            Some(Arc::new(CallerNamespace)),
+            clock,
+        )
+    }
+
+    async fn advance_after_restart(
+        runtime: TokeiraRuntime<Repository>,
+    ) -> TokeiraRuntime<Repository> {
         runtime.ready().await.unwrap();
         // Advance the injected scheduler, never wall-clock sleeps. Each round
         // gives bounded scanners and their memory-store submissions an opportunity.
@@ -384,7 +469,11 @@ impl Fixture {
             *parent_close_policy = policy;
         }
         let parent = self.complete(&self.source, vec![command]).await;
-        let child = parent.children.get(&self.target.workflow_id).unwrap();
+        let child = parent
+            .children
+            .values()
+            .find(|entry| entry.child_workflow_id == self.target.workflow_id)
+            .unwrap();
         self.target.parent_run_key = Some(self.source.run_key);
         self.target.parent_run_id = Some(self.source.run_id);
         self.target.parent_workflow_id = Some(self.source.workflow_id.clone());
@@ -476,11 +565,13 @@ async fn child_fan_out_starts_every_child() -> Result<()> {
 // Feature: outbound-dispatch-recovery, Property 21: A close's outbound writes stay within budget
 #[test]
 fn obsolete_leftover_operation_reconciles_source() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = Fixture::new(0).await;
         let commands = (0..4)
             .map(
                 |i| WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: String::new(),
+                    child_workflow_only: false,
                     target_namespace_id: fixture.target.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId(format!("absent-{i}")),
@@ -503,6 +594,7 @@ fn obsolete_leftover_operation_reconciles_source() {
                 .submit(
                     fixture.source.run_key,
                     Command::Terminate(tokeira_kernel::TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "close with deferred deletions".into(),
                         details: None,
                         identity: String::new(),
@@ -549,18 +641,20 @@ fn obsolete_leftover_operation_reconciles_source() {
             .await
             .unwrap();
         assert_eq!(remaining.rows.len(), 2);
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn source_outcome_survives_unrelated_source_advance() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = Fixture::new(0).await;
         let before = fixture
             .complete(
                 &fixture.source,
                 vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: String::new(),
+                    child_workflow_only: false,
                     target_namespace_id: fixture.target.namespace_id,
                     target_namespace: None,
                     target_workflow_id: fixture.target.workflow_id.clone(),
@@ -603,7 +697,7 @@ fn source_outcome_survives_unrelated_source_advance() {
                 .is_empty()
         );
         assert_eq!(fixture.repo.reconcile_calls.load(Ordering::SeqCst), 0);
-    });
+    }));
 }
 
 fn sibling_transition(source: &WorkflowState) -> tokeira_kernel::Transition {
@@ -626,6 +720,239 @@ fn sibling_transition(source: &WorkflowState) -> tokeira_kernel::Transition {
             }),
         )
         .unwrap()
+}
+
+#[tokio::test]
+async fn zero_timeout_child_transfer_keeps_presence_without_deadlines() {
+    let fixture = Fixture::new(0).await;
+    let mut command = fixture.child_command(Vec::new());
+    let WorkflowCommand::StartChildWorkflow {
+        workflow_execution_timeout,
+        workflow_run_timeout,
+        ..
+    } = &mut command
+    else {
+        unreachable!()
+    };
+    *workflow_execution_timeout = Some(Duration::ZERO);
+    *workflow_run_timeout = Some(Duration::ZERO);
+    let before = fixture.complete(&fixture.source, vec![command]).await;
+    let row = tokeira_storage::derive_operations(&before, ShardId(0))
+        .unwrap()
+        .remove(0);
+    let initiated = row.incarnation.key.initiating_event;
+    let attempt = super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap();
+    fixture
+        .publisher()
+        .drive_outbound_operation(row, attempt, &fixture.owner)
+        .await
+        .unwrap();
+    let parent = state(&fixture.repo, before.run_key).await;
+    let seed = &parent.outbound.as_ref().unwrap().child_seeds[&initiated];
+    let key = RunKey::derive(
+        before.namespace_id,
+        &fixture.target.workflow_id,
+        seed.child_run_id,
+    );
+    let event = fixture
+        .repo
+        .read_history_event(key, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    let HistoryEventKind::WorkflowExecutionStartedV2 {
+        workflow_execution_timeout,
+        workflow_run_timeout,
+        ..
+    } = event.kind
+    else {
+        panic!("expected child start")
+    };
+    assert_eq!(
+        (workflow_execution_timeout, workflow_run_timeout),
+        (Some(Duration::ZERO), Some(Duration::ZERO))
+    );
+    let child = state(&fixture.repo, key).await;
+    assert_eq!(
+        (child.workflow_execution_timeout, child.workflow_run_timeout),
+        (None, None)
+    );
+}
+
+#[tokio::test]
+async fn legacy_child_uses_the_winning_transfer_assignment_or_stamp() {
+    for (assigned, explicit) in [(true, false), (false, false), (false, true)] {
+        let fixture = Fixture::new(0).await;
+        let mut command = fixture.child_command(Vec::new());
+        let WorkflowCommand::StartChildWorkflow {
+            inherit_build_id,
+            versioning_override,
+            task_queue,
+            ..
+        } = &mut command
+        else {
+            unreachable!()
+        };
+        *inherit_build_id = true;
+        *task_queue = fixture.source.task_queue.clone();
+        *versioning_override =
+            explicit.then_some(Ok(tokeira_kernel::VersioningOverride::AutoUpgrade));
+        let before = fixture.complete(&fixture.source, vec![command]).await;
+        let row = tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .remove(0);
+        let mut concurrent = sibling_transition(&before);
+        let stamp = tokeira_kernel::WorkerVersionStamp {
+            build_id: "stamp".into(),
+            use_versioning: true,
+        };
+        concurrent
+            .next_state
+            .versioning_info
+            .get_or_insert_default()
+            .most_recent_worker_version_stamp = Some(stamp.clone());
+        concurrent.next_state.build_id =
+            assigned.then(|| tokeira_types::BuildId("assigned".into()));
+        fixture
+            .repo
+            .metadata_before_commit
+            .lock()
+            .unwrap()
+            .push_back(concurrent);
+        let attempt = super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap();
+        fixture
+            .publisher()
+            .drive_outbound_operation(row.clone(), attempt, &fixture.owner)
+            .await
+            .unwrap();
+        let parent = state(&fixture.repo, before.run_key).await;
+        let initiated = row.incarnation.key.initiating_event;
+        let seed = &parent.outbound.as_ref().unwrap().child_seeds[&initiated];
+        let key = RunKey::derive(
+            before.namespace_id,
+            &fixture.target.workflow_id,
+            seed.child_run_id,
+        );
+        let event = fixture
+            .repo
+            .read_history_event(key, 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            event.kind.inherited_build_id().map(|id| id.0.as_str()),
+            assigned.then_some("assigned")
+        );
+        assert_eq!(
+            event.kind.source_version_stamp(),
+            (!assigned && !explicit).then_some(&stamp)
+        );
+        assert!(
+            fixture
+                .repo
+                .read_history_event(before.run_key, initiated)
+                .await
+                .unwrap()
+                .unwrap()
+                .kind
+                .inherit_build_id()
+        );
+    }
+}
+
+#[tokio::test]
+async fn child_membership_retries_startup_and_rechecks_a_reserved_seed() {
+    for lose_seed_reply in [false, true] {
+        let fixture = Fixture::new(0).await;
+        let mut command = fixture.child_command(Vec::new());
+        let WorkflowCommand::StartChildWorkflow {
+            versioning_override,
+            ..
+        } = &mut command
+        else {
+            unreachable!()
+        };
+        *versioning_override = Some(Ok(tokeira_kernel::VersioningOverride::OneTime {
+            target: tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: "b".into(),
+            },
+        }));
+        let before = fixture.complete(&fixture.source, vec![command]).await;
+        let row = tokeira_storage::derive_operations(&before, ShardId(0))
+            .unwrap()
+            .remove(0);
+        let slot = Arc::new(RwLock::new(None));
+        let publisher = fixture
+            .publisher()
+            .with_worker_deployment_registry(slot.clone());
+        let drive = || {
+            publisher.drive_outbound_operation(
+                row.clone(),
+                super::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap(),
+                &fixture.owner,
+            )
+        };
+        let error = drive().await.unwrap_err();
+        assert!(
+            error.to_string().contains("registry installation"),
+            "{error}"
+        );
+        assert_eq!(state(&fixture.repo, before.run_key).await, before);
+
+        if lose_seed_reply {
+            let registry = crate::DeploymentRegistry::new(
+                Arc::new(InMemoryStore::default()),
+                Default::default(),
+            );
+            registry
+                .register_polled_deployment(crate::RegisterPolledDeployment {
+                    namespace_id: fixture.target.namespace_id,
+                    deployment_name: tokeira_storage::DeploymentName("d".into()),
+                    build_id: tokeira_storage::BuildId("b".into()),
+                    task_queue: fixture.target.task_queue.0.clone(),
+                    task_queue_type: tokeira_storage::DeploymentTaskQueueType::Workflow,
+                    identity: "worker".into(),
+                })
+                .await
+                .unwrap();
+            *slot.write().unwrap() = Some(registry);
+            fixture
+                .repo
+                .lose_child_seed_reply
+                .store(true, Ordering::SeqCst);
+            assert!(
+                drive()
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("lost child seed")
+            );
+            let seeded = state(&fixture.repo, before.run_key).await;
+            assert!(
+                seeded
+                    .outbound
+                    .unwrap()
+                    .child_seeds
+                    .contains_key(&row.incarnation.key.initiating_event)
+            );
+        }
+        *slot.write().unwrap() = Some(crate::DeploymentRegistry::new(
+            Arc::new(InMemoryStore::default()),
+            Default::default(),
+        ));
+        drive().await.unwrap();
+        let after = state(&fixture.repo, before.run_key).await;
+        assert!(after.children.is_empty());
+        assert!(
+            tokeira_storage::derive_operations(&after, ShardId(0))
+                .unwrap()
+                .is_empty()
+        );
+        assert!(fixture.repo.read_history(before.run_key, before.last_event_id, 10).await.unwrap().iter().any(|event|
+            matches!(&event.kind, HistoryEventKind::StartChildWorkflowExecutionFailed {cause, ..} if cause == "INVALID_VERSIONING_OVERRIDE")
+        ));
+    }
 }
 
 async fn metadata_fixture(release: bool, retries: u32) -> Fixture {
@@ -652,7 +979,7 @@ async fn metadata_fixture(release: bool, retries: u32) -> Fixture {
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retries_sibling_commits_within_the_attempt() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         for release in [false, true] {
             let fixture = metadata_fixture(release, 2).await;
             let before = state(&fixture.repo, fixture.source.run_key).await;
@@ -685,7 +1012,7 @@ fn child_metadata_retries_sibling_commits_within_the_attempt() {
             if release {
                 assert!(after.outbound.as_ref().unwrap().child_releases.is_empty());
             } else {
-                let child = &after.children[&fixture.target.workflow_id];
+                let child = &after.children[&row.incarnation.key.initiating_event];
                 let seed = &after.outbound.as_ref().unwrap().child_seeds[&child.initiated_event_id];
                 assert_eq!(seed.root_workflow_id, Some(WorkflowId("fresh-root".into())));
                 assert!(child.started_event_id.is_some());
@@ -702,13 +1029,13 @@ fn child_metadata_retries_sibling_commits_within_the_attempt() {
             }
             assert_eq!(fixture.repo.reconcile_calls.load(Ordering::SeqCst), 0);
         }
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retry_refuses_a_resolved_operation_without_writing() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         for release in [false, true] {
             let fixture = metadata_fixture(release, 2).await;
             let before = state(&fixture.repo, fixture.source.run_key).await;
@@ -758,13 +1085,13 @@ fn child_metadata_retry_refuses_a_resolved_operation_without_writing() {
                 );
             }
         }
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retry_exhaustion_uses_the_lane_budget() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         for release in [false, true] {
             for retries in [0, 2] {
                 let fixture = metadata_fixture(release, retries).await;
@@ -815,13 +1142,13 @@ fn child_metadata_retry_exhaustion_uses_the_lane_budget() {
                 );
             }
         }
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn child_metadata_retry_adopts_the_committed_seed() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = metadata_fixture(false, 2).await;
         let before = state(&fixture.repo, fixture.source.run_key).await;
         let row = tokeira_storage::derive_operations(&before, ShardId(0))
@@ -865,16 +1192,16 @@ fn child_metadata_retry_adopts_the_committed_seed() {
             winning
         );
         assert_eq!(
-            after.children[&fixture.target.workflow_id].child_run_id,
+            after.children[&initiation].child_run_id,
             Some(winning.child_run_id)
         );
-    });
+    }));
 }
 
 // Feature: outbound-dispatch-recovery, Property 22: A source's unrelated commits don't void its deliveries.
 #[test]
 fn obsolete_destination_after_current_pointer_moves_does_not_reconcile() {
-    executor().block_on(async {
+    executor().block_on(Box::pin(async {
         let fixture = metadata_fixture(false, 2).await;
         let before = state(&fixture.repo, fixture.source.run_key).await;
         let row = tokeira_storage::derive_operations(&before, ShardId(0))
@@ -912,7 +1239,7 @@ fn obsolete_destination_after_current_pointer_moves_does_not_reconcile() {
             LoadedRun::Absent
         );
         assert_eq!(fixture.repo.reconcile_calls.load(Ordering::SeqCst), 0);
-    });
+    }));
 }
 
 fn check_external_delivery_survives_lost_publication(
@@ -934,6 +1261,8 @@ fn check_external_delivery_survives_lost_publication(
         );
         let command = if cancel {
             WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
+                child_workflow_only: false,
                 target_namespace_id: fixture.target.namespace_id,
                 target_namespace: None,
                 target_workflow_id: fixture.target.workflow_id.clone(),
@@ -942,6 +1271,7 @@ fn check_external_delivery_survives_lost_publication(
             }
         } else {
             WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id: fixture.target.namespace_id,
                 target_namespace: None,
                 target_workflow_id: fixture.target.workflow_id.clone(),
@@ -998,57 +1328,838 @@ fn check_external_delivery_survives_lost_publication(
     })
 }
 
+async fn nexus_before_restart(seed: u64, cancel: bool, timeout: Option<Duration>) -> Fixture {
+    let fixture = Fixture::new(seed).await;
+    let pending = fixture
+        .complete(
+            &fixture.source,
+            vec![WorkflowCommand::ScheduleNexusOperation {
+                operation_id: "operation".into(),
+                endpoint: "exploration".into(),
+                service: "service".into(),
+                operation: "operation".into(),
+                input: Payloads::default(),
+                schedule_to_close_timeout: None,
+                schedule_to_start_timeout: timeout.filter(|_| !cancel),
+                start_to_close_timeout: timeout.filter(|_| cancel),
+            }],
+        )
+        .await;
+    if cancel {
+        let scheduled_event_id = pending.pending_nexus_operations["operation"].scheduled_event_id;
+        applied(
+            fixture
+                .lane
+                .submit(
+                    fixture.source.run_key,
+                    Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                        expected_attempt: None,
+                        operation_id: "operation".into(),
+                        scheduled_event_id,
+                        resolution: NexusResolution::Started {
+                            operation_token: "token".into(),
+                            links: Vec::new(),
+                        },
+                        now: fixture.source.now,
+                    }),
+                )
+                .await
+                .unwrap(),
+        );
+        fixture
+            .complete(
+                &fixture.source,
+                vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
+            )
+            .await;
+    }
+    fixture.repo.single_event_reads.store(0, Ordering::SeqCst);
+    fixture
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaker_wait_preserves_attempt_and_deadline_or_recovers_once() {
+    for (cancel, expires) in [(false, true), (false, false), (true, false)] {
+        let fixture = nexus_before_restart(1, cancel, expires.then(|| Duration::seconds(10))).await;
+        let clock = Arc::new(WorkerClock(Mutex::new(fixture.source.now)));
+        let client = Arc::new(NexusClient::default());
+        let runtime = fixture
+            .build_target(
+                client.clone(),
+                NexusEndpointSpecTarget::External {
+                    url: "https://nexus.example.test".into(),
+                },
+                clock.clone(),
+            )
+            .await;
+        let broker = runtime.nexus_task_broker();
+        let key = crate::circuit_breaker::Destination::nexus(
+            fixture.source.namespace_id,
+            "exploration",
+            cancel,
+        );
+        for _ in 0..6 {
+            broker
+                .breakers
+                .admit(key.clone(), fixture.source.now)
+                .unwrap()
+                .finish(true, fixture.source.now);
+        }
+        let run = fixture.source.run_key;
+        let before = state(&fixture.repo, run).await;
+        let runtime = Fixture::advance_after_restart(runtime).await;
+        let held = state(&fixture.repo, run).await;
+        assert_eq!(
+            client.starts.load(Ordering::SeqCst) + client.cancels.load(Ordering::SeqCst),
+            0
+        );
+        assert_eq!(
+            held.pending_nexus_operations,
+            before.pending_nexus_operations
+        );
+        assert_eq!(held.last_event_id, before.last_event_id);
+        assert_eq!(fixture.repo.single_event_reads.load(Ordering::SeqCst), 0);
+        *clock.0.lock().unwrap() += Duration::seconds(if expires { 10 } else { 61 });
+        let _runtime = Fixture::advance_after_restart(runtime).await;
+        let after = state(&fixture.repo, run).await;
+        assert_eq!(
+            client.starts.load(Ordering::SeqCst),
+            usize::from(!expires && !cancel)
+        );
+        assert_eq!(client.cancels.load(Ordering::SeqCst), usize::from(cancel));
+        if !cancel {
+            assert!(after.pending_nexus_operations.is_empty());
+        }
+        assert_eq!(broker.breakers.blocked(&key), expires);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaker_holds_callback_paths_on_one_host_without_changing_the_attempt() {
+    let mut fixture = Fixture::new(1).await;
+    let run = fixture.target.run_key;
+    let ns = fixture.target.namespace_id;
+    fixture.target.completion_callbacks = vec![tokeira_kernel::CompletionCallback {
+        spec: tokeira_kernel::CallbackSpec::Nexus {
+            url: "https://example.test/second".into(),
+            header: Default::default(),
+        },
+        links: Vec::new(),
+        trigger: tokeira_kernel::CallbackTrigger::WorkflowClosed,
+        registration_time: None,
+        state: tokeira_kernel::CallbackState::Standby,
+        attempt: 0,
+        last_attempt_failure: None,
+        last_attempt_complete_time: None,
+        next_attempt_at: None,
+    }];
+    applied(
+        fixture
+            .lane
+            .submit(run, Command::Start(fixture.target.clone()))
+            .await
+            .unwrap(),
+    );
+    let before = fixture
+        .complete(
+            &fixture.target,
+            vec![WorkflowCommand::CompleteWorkflow {
+                result: Payloads::default(),
+            }],
+        )
+        .await;
+    let client = Arc::new(HeldCallbackClient::default());
+    let runtime = TokeiraRuntime::new_with_nexus_config(
+        fixture.repo.clone(),
+        RuntimeConfig::default(),
+        NexusEndpointRegistry::default(),
+        Arc::new(NexusClient::default()),
+        NexusCompletionDeps {
+            client: client.clone(),
+            ..Default::default()
+        },
+    );
+    let broker = runtime.nexus_task_broker();
+    let key = crate::circuit_breaker::Destination::callback(ns, "https://example.test/first");
+    let now = OffsetDateTime::now_utc();
+    for _ in 0..6 {
+        broker
+            .breakers
+            .admit(key.clone(), now)
+            .unwrap()
+            .finish(true, now);
+    }
+    let _runtime = Fixture::advance_after_restart(runtime).await;
+    assert!(client.calls.lock().unwrap().is_empty());
+    let held = state(&fixture.repo, run).await;
+    assert_eq!(held.completion_callbacks, before.completion_callbacks);
+    assert_eq!(
+        held.completion_callbacks[0].state,
+        tokeira_kernel::CallbackState::Scheduled
+    );
+    assert_eq!(held.last_event_id, before.last_event_id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn below_minimum_skips_the_scheduled_event_read_on_restart() {
+    for cancel in [false, true] {
+        let fixture = nexus_before_restart(1, cancel, Some(Duration::milliseconds(1400))).await;
+        let client = Arc::new(NexusClient::default());
+        let _restarted = fixture.restart_with_nexus(client.clone()).await;
+        let source = state(&fixture.repo, fixture.source.run_key).await;
+        if cancel {
+            assert_eq!(
+                source.pending_nexus_operations["operation"]
+                    .cancellation
+                    .as_ref()
+                    .unwrap()
+                    .state,
+                tokeira_kernel::NexusOperationCancellationState::Failed
+            );
+        } else {
+            assert!(source.pending_nexus_operations.is_empty());
+        }
+        assert_eq!(client.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(client.cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(fixture.repo.single_event_reads.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[tokio::test]
+async fn retryable_cancel_after_close_deadline_still_records_backoff() {
+    let fixture = nexus_before_restart(1, true, None).await;
+    let mut source = state(&fixture.repo, fixture.source.run_key).await;
+    let op = source
+        .pending_nexus_operations
+        .get_mut("operation")
+        .unwrap();
+    op.schedule_to_close_timeout = Some(Duration::seconds(2));
+    let now = op.scheduled_at + Duration::seconds(3);
+    let c = op.cancellation.as_ref().unwrap();
+    let failure = tokeira_proto::failure::Failure {
+        message: "temporarily unavailable".into(),
+        ..Default::default()
+    };
+    let request = tokeira_kernel::NexusCancellationAttemptedRequest {
+        operation_id: op.operation_id.clone(),
+        scheduled_event_id: op.scheduled_event_id,
+        requested_event_id: c.requested_event_id,
+        expected_attempt: c.attempt,
+        outcome: crate::cancellation_failure_outcome(
+            &tokeira_types::RandomIdentities,
+            op,
+            failure.clone(),
+            true,
+            now,
+        ),
+        now,
+    };
+    let transition = BasicKernel
+        .apply(
+            LoadedRun::Existing(source),
+            Command::NexusCancellationAttempted(request),
+        )
+        .unwrap();
+    assert!(transition.history_events.is_empty());
+    let saved = transition.next_state.pending_nexus_operations["operation"]
+        .cancellation
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        saved.state,
+        tokeira_kernel::NexusOperationCancellationState::BackingOff
+    );
+    assert!(
+        (Duration::milliseconds(800)..Duration::SECOND)
+            .contains(&(saved.next_attempt_at.unwrap() - now))
+    );
+    assert_eq!(
+        saved.last_attempt_failure,
+        Some(tokeira_proto::conversions::common::failure_to_payload(
+            &failure
+        ))
+    );
+    assert_eq!(saved.attempt, 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_worker_offer_balances_demand_once_with_or_without_poll() {
+    for poll in [false, true] {
+        let fixture = nexus_before_restart(1, true, None).await;
+        let source = state(&fixture.repo, fixture.source.run_key).await;
+        let row = tokeira_storage::derive_operations(&source, ShardId(0))
+            .unwrap()
+            .into_iter()
+            .find(|r| r.incarnation.key.kind == tokeira_kernel::OperationKind::NexusCancel)
+            .unwrap();
+        let attempt =
+            crate::outbound::driver::Attempt::capture(&fixture.owner, ShardId(0)).unwrap();
+        let delivery = crate::NexusDeliveryAuthority::new(
+            row.clone(),
+            attempt,
+            fixture.source.now,
+            std::time::Duration::from_secs(2),
+        );
+        let broker = crate::NexusTaskBroker::default();
+        let metrics = crate::WorkerComputeQueueMetrics::default();
+        broker.set_worker_compute_queue_metrics(metrics.clone());
+        let key = crate::NexusQueueKey::from_version(
+            source.namespace_id,
+            TaskQueueName("q".into()),
+            Some(&tokeira_kernel::WorkerDeploymentVersionRef {
+                deployment_name: "deployment".into(),
+                build_id: "build".into(),
+            }),
+        );
+        broker
+            .publish_recoverable_workflow(
+                crate::nexus::NexusDispatch::fixed(key.clone()),
+                source.run_key,
+                "operation".into(),
+                row.incarnation.key.initiating_event,
+                crate::NexusWorkflowAttempt {
+                    generation: 0,
+                    requested_event_id: Some(row.incarnation.requested_event),
+                },
+                crate::NexusTaskRequest::CancelOperation {
+                    endpoint: "endpoint".into(),
+                    service: "service".into(),
+                    operation: "operation".into(),
+                    operation_id: "operation".into(),
+                    operation_token: "token".into(),
+                },
+                delivery.clone(),
+                Default::default(),
+            )
+            .await;
+        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        if poll {
+            assert!(
+                broker
+                    .poll_versioned(key.clone(), std::time::Duration::ZERO)
+                    .await
+                    .is_none()
+            );
+        }
+        assert_eq!(
+            broker.workflow_delivery(&row).await.as_ref(),
+            Some(&delivery)
+        );
+        broker.retire_delivery(&delivery).await;
+        assert!(broker.workflow_delivery(&row).await.is_none());
+        assert_eq!(broker.route_counts().await, (0, 0));
+        let counts = *metrics.snapshot().values().next().unwrap();
+        assert_eq!((counts.adds, counts.removals, counts.dispatches), (1, 1, 0));
+    }
+}
+
+#[derive(Debug)]
+struct HistoryReadClock {
+    repo: Arc<Repository>,
+    now: OffsetDateTime,
+    cost: Duration,
+}
+
+impl tokeira_clock::Clock for HistoryReadClock {
+    fn now(&self) -> OffsetDateTime {
+        if self.repo.single_event_reads.load(Ordering::SeqCst) == 0 {
+            self.now
+        } else {
+            self.now + self.cost
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn history_read_can_exhaust_start_and_cancel_budgets() {
+    for cancel in [false, true] {
+        let fixture = nexus_before_restart(1, cancel, Some(Duration::seconds(2))).await;
+        let client = Arc::new(NexusClient::default());
+        let clock = Arc::new(HistoryReadClock {
+            repo: fixture.repo.clone(),
+            now: fixture.source.now,
+            cost: Duration::milliseconds(501),
+        });
+        let _runtime = fixture
+            .restart_target(
+                client.clone(),
+                NexusEndpointSpecTarget::External {
+                    url: "https://nexus.example.test".into(),
+                },
+                clock,
+            )
+            .await;
+        let source = state(&fixture.repo, fixture.source.run_key).await;
+        if cancel {
+            assert_eq!(
+                source.pending_nexus_operations["operation"]
+                    .cancellation
+                    .as_ref()
+                    .unwrap()
+                    .state,
+                tokeira_kernel::NexusOperationCancellationState::Failed
+            );
+        } else {
+            assert!(source.pending_nexus_operations.is_empty());
+        }
+        assert_eq!(fixture.repo.single_event_reads.load(Ordering::SeqCst), 1);
+        assert_eq!(client.starts.load(Ordering::SeqCst), 0);
+        assert_eq!(client.cancels.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[derive(Debug)]
+struct WorkerClock(Mutex<OffsetDateTime>);
+
+impl tokeira_clock::Clock for WorkerClock {
+    fn now(&self) -> OffsetDateTime {
+        *self.0.lock().unwrap()
+    }
+}
+
+impl Fixture {
+    async fn restart_worker(&self, clock: Arc<WorkerClock>) -> TokeiraRuntime<Repository> {
+        self.restart_target(
+            Arc::new(NexusClient::default()),
+            NexusEndpointSpecTarget::Worker {
+                namespace_name: "caller".into(),
+                namespace_id: self.source.namespace_id.0.to_string(),
+                task_queue: "worker".into(),
+            },
+            clock,
+        )
+        .await
+    }
+
+    fn run_timeout(&self) -> Command {
+        Command::WorkflowExecutionTimedOut(tokeira_kernel::WorkflowExecutionTimedOutRequest {
+            timeout_type: tokeira_kernel::WorkflowTimeoutType::RunTimeout,
+            retry_state: tokeira_kernel::RetryState::RetryPolicyNotSet,
+            new_execution_run_id: None,
+            now: self.source.now + Duration::seconds(8),
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn breaker_worker_probe_releases_on_loss_and_settles_only_once() {
+    for end in [
+        "run",
+        "operation",
+        "ownership",
+        "shutdown",
+        "expiry",
+        "malformed handler failure",
+        "success",
+    ] {
+        let fixture = nexus_before_restart(1, false, None).await;
+        let now = fixture.source.now;
+        let clock = Arc::new(WorkerClock(Mutex::new(now)));
+        let ns = fixture.source.namespace_id;
+        let runtime = fixture
+            .build_target(
+                Arc::new(NexusClient::default()),
+                NexusEndpointSpecTarget::Worker {
+                    namespace_name: "caller".into(),
+                    namespace_id: ns.0.to_string(),
+                    task_queue: "worker".into(),
+                },
+                clock.clone(),
+            )
+            .await;
+        let broker = runtime.nexus_task_broker();
+        let key = crate::circuit_breaker::Destination::nexus(ns, "exploration", false);
+        let then = now - Duration::seconds(61);
+        for _ in 0..6 {
+            broker
+                .breakers
+                .admit(key.clone(), then)
+                .unwrap()
+                .finish(true, then);
+        }
+        let mut runtime = Fixture::advance_after_restart(runtime).await;
+        let task = broker
+            .poll(
+                ns,
+                TaskQueueName("worker".into()),
+                std::time::Duration::ZERO,
+            )
+            .await
+            .unwrap();
+        let Some(crate::NexusTaskCorrelation::Workflow {
+            authority: Some(delivery),
+            ..
+        }) = broker.correlation(&task.token.task_id).await
+        else {
+            panic!("worker delivery")
+        };
+        assert!(broker.nexus_blocked(ns, "exploration", false));
+        assert!(!crate::NexusTaskBroker::default().nexus_blocked(ns, "exploration", false));
+        assert!(broker.breakers.admit(key.clone(), now).is_err());
+        let run = fixture.source.run_key;
+        match end {
+            "run" => {
+                applied(runtime.submit(run, fixture.run_timeout()).await.unwrap());
+            }
+            "operation" => {
+                applied(
+                    runtime
+                        .submit(
+                            run,
+                            Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                                expected_attempt: None,
+                                operation_id: "operation".into(),
+                                scheduled_event_id: delivery.row.incarnation.key.initiating_event,
+                                resolution: NexusResolution::TimedOut {
+                                    timeout_type: tokeira_kernel::NexusTimeoutType::ScheduleToClose,
+                                },
+                                now,
+                            }),
+                        )
+                        .await
+                        .unwrap(),
+                );
+            }
+            "ownership" => {
+                delivery.attempt.acquisition.cancel.cancel();
+                let _runtime = Fixture::advance_after_restart(runtime).await;
+            }
+            "shutdown" => {
+                runtime.shutdown_handle().begin_shutdown();
+                runtime.shutdown_nexus_timeout_scanner().await.unwrap();
+            }
+            "expiry" => {
+                *clock.0.lock().unwrap() += Duration::seconds(10);
+                let _runtime = Fixture::advance_after_restart(runtime).await;
+                assert!(
+                    broker
+                        .breakers
+                        .admit(key.clone(), now + Duration::seconds(11))
+                        .is_err()
+                );
+                let probe = broker
+                    .breakers
+                    .admit(key.clone(), now + Duration::seconds(70))
+                    .unwrap();
+                delivery.report_destination(false, now);
+                assert!(broker.breakers.blocked(&key));
+                probe.finish(false, now);
+                continue;
+            }
+            "malformed handler failure" => {
+                broker.consume(&task.token.task_id).await.unwrap();
+                delivery.report_destination(true, now);
+                assert!(
+                    !runtime
+                        .resolve_nexus_worker_result(
+                            delivery,
+                            crate::NexusWorkerResult::ConversionFailed("nested failure".into()),
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(broker.breakers.admit(key.clone(), now).is_err());
+                assert!(
+                    broker
+                        .breakers
+                        .admit(key, now + Duration::seconds(61))
+                        .is_ok()
+                );
+                continue;
+            }
+            "success" => {
+                broker.consume(&task.token.task_id).await.unwrap();
+                assert!(
+                    runtime
+                        .resolve_nexus_worker_result(
+                            delivery.clone(),
+                            crate::NexusWorkerResult::Start(NexusResolution::Completed {
+                                result: Payloads::default(),
+                                links: Vec::new()
+                            })
+                        )
+                        .await
+                        .unwrap()
+                );
+                assert!(!broker.breakers.blocked(&key));
+            }
+            _ => unreachable!(),
+        }
+        let probe = broker.breakers.admit(key.clone(), now).expect(end);
+        delivery.report_destination(true, now);
+        probe.finish(false, now);
+        assert!(!broker.breakers.blocked(&key));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn run_and_operation_timeouts_retire_only_unpolled_worker_routes() {
+    for operation_timer in [false, true] {
+        for poll in [false, true] {
+            let fixture =
+                nexus_before_restart(1, false, operation_timer.then(|| Duration::seconds(10)))
+                    .await;
+            let clock = Arc::new(WorkerClock(Mutex::new(fixture.source.now)));
+            let runtime = fixture.restart_worker(clock.clone()).await;
+            let broker = runtime.nexus_task_broker();
+            assert_eq!(broker.route_counts().await, (1, 1));
+            let task = if poll {
+                let task = broker
+                    .poll(
+                        fixture.source.namespace_id,
+                        TaskQueueName("worker".into()),
+                        std::time::Duration::ZERO,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(broker.route_counts().await, (1, 0));
+                Some(task)
+            } else {
+                None
+            };
+            let run = fixture.source.run_key;
+            let command = if operation_timer {
+                let state = state(&fixture.repo, run).await;
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    expected_attempt: None,
+                    operation_id: "operation".into(),
+                    scheduled_event_id: state.pending_nexus_operations["operation"]
+                        .scheduled_event_id,
+                    resolution: NexusResolution::TimedOut {
+                        timeout_type: tokeira_kernel::NexusTimeoutType::ScheduleToStart,
+                    },
+                    now: fixture.source.now + Duration::seconds(10),
+                })
+            } else {
+                fixture.run_timeout()
+            };
+            let saved = applied(runtime.submit(run, command).await.unwrap());
+            assert!(saved.pending_nexus_operations.is_empty());
+            assert_eq!(saved.is_open(), operation_timer);
+            assert_eq!(broker.route_counts().await, (usize::from(poll), 0));
+            *clock.0.lock().unwrap() += Duration::seconds(20);
+            tokio::time::advance(std::time::Duration::from_secs(20)).await;
+            let runtime = Fixture::advance_after_restart(runtime).await;
+            // The driver has seen by now that the row is gone, so the next sweep drops
+            // the route.
+            *clock.0.lock().unwrap() += Duration::seconds(1);
+            let _runtime = Fixture::advance_after_restart(runtime).await;
+            assert_eq!(broker.route_counts().await, (0, 0));
+            if let Some(task) = task {
+                assert!(broker.consume(&task.token.task_id).await.is_none());
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_close_notification_sweeps_worker_routes_without_a_new_publish() {
+    for poll in [false, true] {
+        let fixture = nexus_before_restart(1, false, None).await;
+        let clock = Arc::new(WorkerClock(Mutex::new(fixture.source.now)));
+        let runtime = fixture.restart_worker(clock.clone()).await;
+        let broker = runtime.nexus_task_broker();
+        if poll {
+            broker
+                .poll(
+                    fixture.source.namespace_id,
+                    TaskQueueName("worker".into()),
+                    std::time::Duration::ZERO,
+                )
+                .await
+                .unwrap();
+        }
+        let run = fixture.source.run_key;
+        let closed = BasicKernel
+            .apply(
+                fixture.repo.load_run(run).await.unwrap(),
+                fixture.run_timeout(),
+            )
+            .unwrap();
+        applied(
+            fixture
+                .repo
+                .inner
+                .commit_transition(run, closed, tokeira_storage::WriteFence::Unfenced)
+                .await
+                .unwrap(),
+        );
+        assert_eq!(broker.route_counts().await, (1, usize::from(!poll)));
+        *clock.0.lock().unwrap() += Duration::seconds(20);
+        tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        let runtime = Fixture::advance_after_restart(runtime).await;
+        // The driver has seen by now that the row is gone, so the next sweep drops the
+        // route.
+        *clock.0.lock().unwrap() += Duration::seconds(1);
+        let _runtime = Fixture::advance_after_restart(runtime).await;
+        assert_eq!(broker.route_counts().await, (0, 0));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn worker_expiry_losing_to_a_new_incarnation_retires_only_the_old_delivery() {
+    let fixture = nexus_before_restart(1, false, None).await;
+    let clock = Arc::new(WorkerClock(Mutex::new(fixture.source.now)));
+    let runtime = fixture.restart_worker(clock).await;
+    let broker = runtime.nexus_task_broker();
+    let run = fixture.source.run_key;
+    let source = state(&fixture.repo, run).await;
+    let scheduled_event_id = source.pending_nexus_operations["operation"].scheduled_event_id;
+    let competing = BasicKernel
+        .apply(
+            LoadedRun::Existing(source),
+            Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                operation_id: "operation".into(),
+                scheduled_event_id,
+                expected_attempt: Some(0),
+                resolution: NexusResolution::AttemptFailed {
+                    completed_at: fixture.source.now,
+                    failure: Payload {
+                        data: b"winner".to_vec(),
+                        metadata: Default::default(),
+                        external_payloads: Vec::new(),
+                    },
+                    next_attempt_at: fixture.source.now + Duration::minutes(1),
+                },
+                now: fixture.source.now,
+            }),
+        )
+        .unwrap();
+    *fixture
+        .repo
+        .source_transition_before_outcome
+        .lock()
+        .unwrap() = Some(competing);
+    assert_eq!(broker.route_counts().await, (1, 1));
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    let _runtime = Fixture::advance_after_restart(runtime).await;
+    let source = state(&fixture.repo, run).await;
+    let pending = &source.pending_nexus_operations["operation"];
+    assert_eq!(pending.attempt, 1);
+    assert_eq!(
+        pending.last_attempt_failure.as_ref().unwrap().data,
+        b"winner"
+    );
+    assert_eq!(broker.route_counts().await, (0, 0));
+}
+
+#[tokio::test(start_paused = true)]
+async fn unpolled_worker_backs_off_after_one_read_per_attempt() {
+    assert_worker_timeout(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn polled_worker_without_a_reply_records_an_upstream_timeout() {
+    assert_worker_timeout(true).await;
+}
+
+async fn assert_worker_timeout(poll: bool) {
+    for cancel in [false, true] {
+        let recorder = metrics_util::debugging::DebuggingRecorder::new();
+        let _metrics = metrics::set_default_local_recorder(&recorder);
+        let fixture = nexus_before_restart(1, cancel, None).await;
+        let ns = fixture.source.namespace_id;
+        let clock = Arc::new(WorkerClock(Mutex::new(fixture.source.now)));
+        let runtime = fixture.restart_worker(clock.clone()).await;
+        let broker = runtime.nexus_task_broker();
+        assert_eq!(broker.route_counts().await, (1, 1));
+        assert_eq!(fixture.repo.single_event_reads.load(Ordering::SeqCst), 1);
+        let task = if poll {
+            Some(
+                broker
+                    .poll(
+                        ns,
+                        TaskQueueName("worker".into()),
+                        std::time::Duration::ZERO,
+                    )
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        let deadline = fixture.source.now + Duration::seconds(9);
+        *clock.0.lock().unwrap() = deadline + Duration::milliseconds(750);
+        tokio::time::advance(std::time::Duration::from_secs(9)).await;
+        assert!(
+            broker
+                .poll(
+                    ns,
+                    TaskQueueName("worker".into()),
+                    std::time::Duration::ZERO
+                )
+                .await
+                .is_none()
+        );
+        if let Some(task) = task {
+            assert!(broker.consume(&task.token.task_id).await.is_none());
+        }
+        let _runtime = Fixture::advance_after_restart(runtime).await;
+        let source = state(&fixture.repo, fixture.source.run_key).await;
+        let op = &source.pending_nexus_operations["operation"];
+        let (attempt, failure, next) = if cancel {
+            let c = op.cancellation.as_ref().unwrap();
+            assert_eq!(
+                c.state,
+                tokeira_kernel::NexusOperationCancellationState::BackingOff
+            );
+            assert_eq!(c.last_attempt_complete_time, Some(deadline));
+            (c.attempt, &c.last_attempt_failure, c.next_attempt_at)
+        } else {
+            assert!(!op.started);
+            assert_eq!(op.last_attempt_complete_time, Some(deadline));
+            (op.attempt, &op.last_attempt_failure, op.next_attempt_at)
+        };
+        assert_eq!(attempt, 1);
+        assert!(
+            (Duration::milliseconds(800)..Duration::SECOND).contains(&(next.unwrap() - deadline))
+        );
+        let failure =
+            tokeira_proto::conversions::common::payload_to_failure(failure.as_ref().unwrap());
+        assert_eq!(failure.message, "upstream timeout");
+        assert!(failure.cause.is_none());
+        assert!(
+            matches!(failure.failure_info, Some(tokeira_proto::failure::failure::FailureInfo::NexusHandlerFailureInfo(info))
+            if info.r#type == "UPSTREAM_TIMEOUT" && info.retry_behavior == 0)
+        );
+        assert_eq!(
+            fixture.repo.single_event_reads.load(Ordering::SeqCst),
+            attempt as usize
+        );
+        let method = if cancel {
+            "CancelOperation"
+        } else {
+            "StartOperation"
+        };
+        assert!(
+            recorder
+                .snapshotter()
+                .snapshot()
+                .into_vec()
+                .iter()
+                .any(|(key, _, _, value)| {
+                    let labels = key
+                        .key()
+                        .labels()
+                        .map(|l| (l.key(), l.value()))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    key.key().name() == crate::metrics::NEXUS_OUTBOUND_REQUESTS_TOTAL
+                        && labels["outcome"] == "handler-error:UPSTREAM_TIMEOUT"
+                        && labels["method"] == method
+                        && labels["failure_source"] == "worker"
+                        && *value == metrics_util::debugging::DebugValue::Counter(1)
+                })
+        );
+    }
+}
+
 fn check_untimed_nexus_survives_lost_publication(
     seed: u64,
     cancel: bool,
     cuts: u8,
 ) -> proptest::test_runner::TestCaseResult {
     executor().block_on(async {
-        let fixture = Fixture::new(seed).await;
-        let pending = fixture
-            .complete(
-                &fixture.source,
-                vec![WorkflowCommand::ScheduleNexusOperation {
-                    operation_id: "operation".into(),
-                    endpoint: "exploration".into(),
-                    service: "service".into(),
-                    operation: "operation".into(),
-                    input: Payloads::default(),
-                    schedule_to_close_timeout: None,
-                    schedule_to_start_timeout: None,
-                    start_to_close_timeout: None,
-                }],
-            )
-            .await;
-        if cancel {
-            let scheduled_event_id =
-                pending.pending_nexus_operations["operation"].scheduled_event_id;
-            applied(
-                fixture
-                    .lane
-                    .submit(
-                        fixture.source.run_key,
-                        Command::NexusOperationResolved(NexusOperationResolvedRequest {
-                            expected_attempt: None,
-                            operation_id: "operation".into(),
-                            scheduled_event_id,
-                            resolution: NexusResolution::Started {
-                                operation_token: "token".into(),
-                                links: Vec::new(),
-                            },
-                            now: fixture.source.now,
-                        }),
-                    )
-                    .await
-                    .unwrap(),
-            );
-            fixture
-                .complete(
-                    &fixture.source,
-                    vec![WorkflowCommand::CancelNexusOperation { scheduled_event_id }],
-                )
-                .await;
-        }
+        let fixture = nexus_before_restart(seed, cancel, None).await;
         let client = Arc::new(NexusClient::default());
         let bit = if cancel { 128 } else { 64 };
         fixture
@@ -1065,6 +2176,10 @@ fn check_untimed_nexus_survives_lost_publication(
         } else {
             client.starts.load(Ordering::SeqCst)
         };
+        prop_assert_eq!(
+            fixture.repo.single_event_reads.load(Ordering::SeqCst),
+            attempts
+        );
         prop_assert!(
             attempts > 0,
             "untimed Nexus first attempt was lost (cancel={})",
@@ -1237,7 +2352,9 @@ fn check_refused_reset_leaves_all_participants_unchanged(
                     new_run_id: RunId(uuid::Uuid::from_u128(u128::from(seed) * 8 + 4)),
                     reapply_exclude_signal: false,
                     reapply_exclude_update: false,
-                    post_reset_versioning_overrides: Vec::new(),
+                    reapply_exclude_nexus: false,
+                    reapply_exclude_all: false,
+                    post_reset_options: Vec::new(),
                     expected_current_run_key: None,
                     reason: "exploration".into(),
                     request: RequestContext::unattributed(fixture.source.now),
@@ -1270,7 +2387,7 @@ proptest! {
     fn close_batch_survives_restarts_and_lost_replies(
         seed in any::<u64>(), count in 8usize..15, cuts in 0u8..4,
     ) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture
                 .repo
@@ -1423,6 +2540,7 @@ proptest! {
                             .submit(
                                 child.run_key,
                                 Command::Terminate(tokeira_kernel::TerminateRequest {
+                                    first_execution_run_id: None,
                                     reason: "settle canceled child".into(),
                                     details: None,
                                     identity: "test".into(),
@@ -1463,13 +2581,13 @@ proptest! {
                 .await
                 .unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement.
     #[test]
     fn request_cancel_releases_child_after_parent_close(seed in any::<u64>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.create_confirmed_child_with_owed_release(ParentClosePolicy::RequestCancel)
                 .await;
@@ -1493,18 +2611,19 @@ proptest! {
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
                 .await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement.
     #[test]
     fn release_intent_after_cancel_retires(seed in any::<u64>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.repo.hold_child_releases.store(true, Ordering::SeqCst);
             fixture.create_confirmed_child_with_owed_release(ParentClosePolicy::Abandon).await;
             let canceled = applied(fixture.lane.submit(fixture.target.run_key,
                 Command::Cancel(tokeira_kernel::CancelRequest {
+                    first_execution_run_id: None,
                     reason: "client cancels before parent close".into(), external_initiator: None,
                     external_initiated_event_id: 0, links: Vec::new(),
                     request: RequestContext::unattributed(fixture.target.now),
@@ -1537,13 +2656,13 @@ proptest! {
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
                 .await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement.
     #[test]
     fn abandon_release_survives_parent_deletion(seed in any::<u64>(), open in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.create_confirmed_child_with_owed_release(ParentClosePolicy::Abandon).await;
             if !open {
@@ -1585,6 +2704,7 @@ proptest! {
             let closed = tokeira_kernel::Kernel::apply(&BasicKernel,
                 fixture.repo.load_run(fixture.target.run_key).await.unwrap(),
                 Command::Terminate(tokeira_kernel::TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "settle future child result".into(), details: None,
                     identity: "fixture".into(), links: Vec::new(),
                     request: RequestContext::unattributed(fixture.target.now),
@@ -1602,13 +2722,13 @@ proptest! {
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5))
                 .await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 9: Callback recovery preservation.
     #[test]
     fn callback_recovery_preserves_payload_deadline_and_one_attempt_authority(seed in any::<u64>(), bytes in proptest::collection::vec(any::<u8>(), 0..256), phase in 0u8..5, failed in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.target.completion_callbacks = vec![tokeira_kernel::CompletionCallback {
                 spec: tokeira_kernel::CallbackSpec::Nexus { url: "https://callback.example.test".into(), header: Default::default() },
@@ -1647,9 +2767,9 @@ proptest! {
             let due = phase <= 1;
             prop_assert_eq!(client.calls.lock().unwrap().len(), usize::from(due), "repeated scans must not overlap a pending callback HTTP attempt");
             if due {
-                let expected = if failed { crate::nexus::NexusCompletion::Failed(crate::nexus::NexusCompletionFailureBody {
-                    message: "operation failed".into(), failure: payload,
-                }.encode()) } else { crate::nexus::NexusCompletion::Succeeded(Payloads(vec![payload])) };
+                let expected = if failed { crate::nexus::NexusCompletion::Failed(crate::completion_failure_body(
+                    "operation failed", &payload, "", false,
+                )) } else { crate::nexus::NexusCompletion::Succeeded(Payloads(vec![payload])) };
                 prop_assert_eq!(client.calls.lock().unwrap()[0].clone(), expected);
                 client.release.notify_one();
                 for _ in 0..128 { tokio::task::yield_now().await; }
@@ -1662,13 +2782,13 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
     #[test]
     fn child_start_survives_lost_publication(seed in any::<u64>(), bytes in proptest::collection::vec(any::<u8>(), 0..64), lost_replies in 0u8..16) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             let pending = fixture.complete(&fixture.source, vec![fixture.child_command(bytes.clone())]).await;
             assert_eq!(pending.children.len(), 1);
@@ -1683,7 +2803,8 @@ proptest! {
             prop_assert!(child.is_some(), "committed child initiation was lost after restart");
             let LoadedRun::Existing(child) = fixture.repo.load_run(child.unwrap()).await.unwrap() else { panic!("created child missing"); };
             let LoadedRun::Existing(parent) = fixture.repo.load_run(fixture.source.run_key).await.unwrap() else { panic!("parent missing"); };
-            let initiation = pending.children[&fixture.target.workflow_id].initiated_event_id;
+            let (&initiation, entry) = pending.children.first_key_value().unwrap();
+            prop_assert_eq!(&entry.child_workflow_id, &fixture.target.workflow_id);
             let selected = &parent.outbound.as_ref().unwrap().child_seeds[&initiation];
             prop_assert_eq!(selected.child_run_id, child.run_id);
             prop_assert!(child.outbound.as_ref().unwrap().child_gate.as_ref().unwrap().released);
@@ -1695,7 +2816,7 @@ proptest! {
             prop_assert_eq!(starts.len(), 1);
             prop_assert_eq!(starts[0], &Payloads(vec![Payload::new(bytes)]));
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -1713,10 +2834,10 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 6: Child start precedes execution exactly once
     #[test]
     fn child_confirmation_is_idempotent(seed in any::<u64>(), copies in 2usize..5) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             let pending = fixture.complete(&fixture.source, vec![fixture.child_command(Vec::new())]).await;
-            let child = pending.children.get(&fixture.target.workflow_id).unwrap();
+            let child = pending.children.values().find(|entry| entry.child_workflow_id == fixture.target.workflow_id).unwrap();
             let confirmed = ChildStartConfirmedRequest {
                 child_workflow_id: fixture.target.workflow_id.clone(),
                 initiated_event_id: child.initiated_event_id,
@@ -1730,7 +2851,7 @@ proptest! {
             let count = history.iter().filter(|event| matches!(event.kind, HistoryEventKind::ChildWorkflowExecutionStarted { .. })).count();
             prop_assert_eq!(count, 1, "duplicate child confirmation authored duplicate history");
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -1754,7 +2875,7 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 10: Parent-close actions stay within the child chain.
     #[test]
     fn parent_close_checks_first_run_parent_and_initiation(seed in any::<u64>(), policy in 0u8..3, lineage in 0u8..5, lost_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             let policy = match policy { 0 => ParentClosePolicy::Abandon, 1 => ParentClosePolicy::RequestCancel, _ => ParentClosePolicy::Terminate };
             fixture.create_confirmed_child_with_policy(policy).await;
@@ -1764,8 +2885,11 @@ proptest! {
                 fixture.target.run_id = RunId::new();
                 fixture.target.run_key = RunKey::derive(fixture.target.namespace_id, &fixture.target.workflow_id, fixture.target.run_id);
                 fixture.target.request.request_id.0 = "next-child".into();
-                fixture.target.first_execution_run_id = Some(if lineage == 2 { RunId::new() } else { first });
-                fixture.target.continued_execution_run_id = Some(first);
+                // A run of another chain names no run of this one.
+                let before = if lineage == 2 { RunId::new() } else { first };
+                fixture.target.first_execution_run_id = Some(before);
+                fixture.target.continued_execution_run_id = Some(before);
+                fixture.target.original_execution_run_id = Some(fixture.target.run_id);
                 if lineage == 3 { fixture.target.parent_run_key = Some(RunKey::new()); fixture.target.parent_run_id = Some(RunId::new()); }
                 if lineage == 4 { fixture.target.parent_initiated_event_id += 1; }
                 applied(fixture.lane.submit(fixture.target.run_key, Command::Start(fixture.target.clone())).await.unwrap());
@@ -1783,7 +2907,7 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -1795,14 +2919,16 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 6: Child start precedes execution exactly once
     #[test]
     fn child_first_task_waits_for_parent_confirmation(seed in any::<u64>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             let parent = fixture.complete(&fixture.source, vec![fixture.child_command(Vec::new())]).await;
             fixture.target.parent_run_key = Some(fixture.source.run_key);
             fixture.target.parent_run_id = Some(fixture.source.run_id);
             fixture.target.parent_workflow_id = Some(fixture.source.workflow_id.clone());
             fixture.target.parent_namespace_id = Some(fixture.source.namespace_id);
-            fixture.target.parent_initiated_event_id = parent.children[&fixture.target.workflow_id].initiated_event_id;
+            let (&id, entry) = parent.children.first_key_value().unwrap();
+            prop_assert_eq!(&entry.child_workflow_id, &fixture.target.workflow_id);
+            fixture.target.parent_initiated_event_id = id;
             applied(fixture.lane.submit(fixture.target.run_key, Command::Start(fixture.target.clone())).await.unwrap());
             let tasks = fixture.repo.list_dispatchable_workflow_tasks(&tokeira_types::QueueKey {
                 namespace_id: fixture.target.namespace_id,
@@ -1813,13 +2939,13 @@ proptest! {
             }, 100).await.unwrap();
             prop_assert!(tasks.is_empty(), "child first task became runnable before parent recorded its start");
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 12: Reset publication is all or nothing
     #[test]
     fn complete_reset_is_visible_and_retry_uses_published_identity(seed in any::<u64>(), distinct in any::<bool>(), lost_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             fixture.complete(&fixture.source, if distinct { vec![WorkflowCommand::CompleteWorkflow { result: Payloads::default() }] } else { Vec::new() }).await;
             let mut current = fixture.source.clone();
@@ -1837,8 +2963,8 @@ proptest! {
             context.request_id.0 = format!("reset-request-{seed}");
             let reset = tokeira_kernel::ResetRequest {
                 fork_event_id: 4, new_run_id: RunId(uuid::Uuid::from_u128(u128::from(seed) * 8 + 4)),
-                reapply_exclude_signal: false, reapply_exclude_update: false,
-                post_reset_versioning_overrides: Vec::new(), expected_current_run_key: None,
+                reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false,
+                post_reset_options:Vec::new(), expected_current_run_key: None,
                 reason: "reset".into(), request: context, now: OffsetDateTime::now_utc(),
             };
             fixture.repo.lose_publication_reply.store(lost_reply, Ordering::SeqCst);
@@ -1862,13 +2988,13 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 13: Reset retry preserves request and semantic order.
     #[test]
     fn reset_reconnects_child_and_retains_deleted_redirect_until_result(seed in any::<u64>(), delete_base in any::<bool>(), lost_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let mut fixture = Fixture::new(seed).await;
             fixture.create_confirmed_child().await;
             fixture.complete(&fixture.source, Vec::new()).await;
@@ -1878,8 +3004,8 @@ proptest! {
             let mut context = RequestContext::unattributed(fixture.source.now);
             context.request_id.0 = format!("reset-child-{seed}");
             let reset = tokeira_kernel::ResetRequest {
-                fork_event_id, new_run_id: RunId::new(), reapply_exclude_signal: false, reapply_exclude_update: false,
-                post_reset_versioning_overrides: Vec::new(), expected_current_run_key: None,
+                fork_event_id, new_run_id: RunId::new(), reapply_exclude_signal: false, reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false,
+                post_reset_options:Vec::new(), expected_current_run_key: None,
                 reason: "reset child lineage".into(), request: context, now: OffsetDateTime::now_utc(),
             };
             let execution = ExecutionRef { namespace_id: fixture.source.namespace_id, workflow_id: fixture.source.workflow_id.clone(), run_id: Some(fixture.source.run_id) };
@@ -1889,7 +3015,7 @@ proptest! {
             let published = runtime.reset_workflow(execution, reset.clone()).await.unwrap();
             prop_assert_eq!(published.successor_run_id, reset.new_run_id);
             let parent = state(&fixture.repo, published.successor_run_key).await;
-            prop_assert_eq!(parent.children[&fixture.target.workflow_id].child_run_id, Some(fixture.target.run_id));
+            prop_assert_eq!(parent.children[&fixture.target.parent_initiated_event_id].child_run_id, Some(fixture.target.run_id));
             prop_assert!(state(&fixture.repo, fixture.target.run_key).await.is_open());
             if delete_base {
                 let base = state(&fixture.repo, fixture.source.run_key).await;
@@ -1917,7 +3043,7 @@ proptest! {
             let shutdown = runtime.shutdown_handle(); shutdown.begin_shutdown(); drop(runtime);
             shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(5)).await.unwrap();
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
@@ -1935,13 +3061,14 @@ proptest! {
     // Feature: outbound-dispatch-recovery, Property 20: End-to-end crash refinement
     #[test]
     fn oversized_successor_survives_lost_separate_start(seed in any::<u64>(), lose_publish_reply in any::<bool>()) {
-        executor().block_on(async {
+        executor().block_on(Box::pin(async {
             let fixture = Fixture::new(seed).await;
             let successor = RunId(uuid::Uuid::from_u128(u128::from(seed) * 8 + 5));
             let key = RunKey::derive(fixture.source.namespace_id, &fixture.source.workflow_id, successor);
             fixture.repo.refuse_pair.store(true, Ordering::SeqCst);
             fixture.repo.lose_publication_reply.store(lose_publish_reply, Ordering::SeqCst);
             fixture.complete(&fixture.source, vec![WorkflowCommand::ContinueAsNew {
+                inherit_build_id: false,
                 new_run_id: successor, workflow_type: fixture.source.workflow_type.clone(),
                 task_queue: fixture.source.task_queue.clone(), input: Payloads::default(),
                 memo: Memo::default(), search_attributes: SearchAttributes::default(),
@@ -1957,7 +3084,7 @@ proptest! {
             prop_assert!(restarted.workflow_timeout_tracking().snapshot().iter().any(|entry| entry.run_key == key),
                 "lost publication reply must not lose successor deadlines after intent retirement");
             Ok(())
-        })?;
+        }))?;
     }
 }
 

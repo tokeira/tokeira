@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule jitter uses the namespace, schedule ID and nominal time to select whole milliseconds as Temporal does, including when sizing the initial memo.
+time: 2026-12-18T00:33:23+00:00
+custom:
+    Slice: a2939da3-e572-43ae-a236-709817244c08

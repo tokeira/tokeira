@@ -1,0 +1,5 @@
+kind: fixed
+body: A worker sees the time that is left of a Nexus request over HTTP in the request-timeout and operation-timeout headers, as in v1.32.0, instead of the caller's values.
+time: 2026-12-23T19:14:38+00:00
+custom:
+    Slice: cbcfc312-c433-4523-b45e-fbfb10277290

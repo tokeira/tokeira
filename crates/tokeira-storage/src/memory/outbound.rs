@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     DeliveryGuard, IntentKey, IntentRetirement, OperationRow, OutboundPage, RecoveryError,
-    ScanBound,
+    ScanBound, api::current_run_refuses,
 };
 use tokeira_kernel::{OperationKey, OperationKind};
 
@@ -267,12 +267,12 @@ impl InMemoryStore {
                 workflow_key.1.clone(),
                 op.request_id.0.clone(),
             );
-            // Request-id dedupe is scoped to the RUN, mirroring v1.31.0 where
+            // Request-id dedupe is scoped to the RUN, mirroring v1.32.0 where
             // request ids live in the run's mutable state: a request id reused
             // against a NEW run (e.g. signal-with-start after the prior run
             // closed) is fresh, not a duplicate
             // (`pendingSignalRequestedIDs` / `request_id_infos` are per-run,
-            // mutable_state_impl.go:2361-2398 @ v1.31.0; start-retry dedup is
+            // mutable_state_impl.go:2511-2568 @ v1.32.0; start-retry dedup is
             // the conflict-resolution layer's job, not this table's).
             if store
                 .request_dedupe
@@ -293,10 +293,14 @@ impl InMemoryStore {
             match store.conflict_policy {
                 CurrentExecutionConflictPolicy::Reject
                 | CurrentExecutionConflictPolicy::AllowAfterClose => {
-                    if let Some(existing_run) = store.current_open.get(&workflow_key)
-                        && *existing_run != run_key
+                    if let Some(existing_run) = store.current_execution.get(&workflow_key)
                         && let Some(existing_state) = store.runs.get(existing_run)
-                        && existing_state.status.is_open()
+                        && current_run_refuses(
+                            transition.current_run_seen,
+                            run_key,
+                            *existing_run,
+                            existing_state.status.is_open(),
+                        )
                     {
                         storage_metrics::record_commit_transition_duration(
                             namespace.clone(),
@@ -305,12 +309,13 @@ impl InMemoryStore {
                         );
                         storage_metrics::record_storage_operation("commit_transition", "conflict");
                         // Report the current-execution collision (not deny): the
-                        // runtime resolves it by the request's
-                        // WorkflowIdConflictPolicy. Distinct from a transient
-                        // `Conflict` so the lane does not OCC-retry it.
+                        // runtime applies the request's ID and policies to that
+                        // run. Distinct from a transient `Conflict` so the lane
+                        // does not OCC-retry it. A reserved successor was refused
+                        // for above, before this comparison.
                         return Ok(CommitResult::CurrentExecutionConflict {
                             existing_run_key: *existing_run,
-                            existing_status: existing_state.status,
+                            existing_open: existing_state.status.is_open(),
                             request_ids: existing_state
                                 .request_id_infos
                                 .iter()
@@ -381,7 +386,7 @@ pub(super) fn validate_guard(
     target: &tokeira_kernel::WorkflowState,
 ) -> Result<()> {
     store.check_fence(source_fence)?;
-    if let DeliveryGuard::ChildStart {
+    if let DeliveryGuard::CurrentOperation {
         expected_current, ..
     }
     | DeliveryGuard::CurrentIntent {
@@ -397,7 +402,7 @@ pub(super) fn validate_guard(
     }
     match guard {
         DeliveryGuard::Operation { incarnation }
-        | DeliveryGuard::ChildStart { incarnation, .. } => {
+        | DeliveryGuard::CurrentOperation { incarnation, .. } => {
             let Some(source) = store.runs.get(&incarnation.key.source_run) else {
                 return Err(RecoveryError::Obsolete.into());
             };
@@ -434,7 +439,7 @@ pub(super) fn model_writes(
     let mut model = TransactionModel::default();
     model.delete(deletes);
     for row in intents {
-        let bytes = postcard::to_allocvec(&(1_u32, &row.payload))?;
+        let bytes = crate::outbound::intent_codec::encode(&row.payload)?;
         let parts = crate::value_parts::split(&bytes);
         model.write(&[
             parts.first.len(),

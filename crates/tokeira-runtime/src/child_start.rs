@@ -1,11 +1,8 @@
-//! Retries for a child workflow's start and for its confirmation to the parent.
+//! Test-only model of retry and confirmation with scripted lane replies.
 //!
-//! v1.31.0's transfer queue retries `processStartChildExecution` until it reaches a
-//! definitive outcome, and records a failed child start only for an existing workflow or a
-//! missing namespace (`service/history/transfer_queue_active_task_executor.go:1032-1074 @
-//! v1.31.0`). The publisher drives a child start through [`start_child`] and its
-//! confirmation through [`confirm_child_start`], reaching lanes and storage through
-//! [`ChildStartIo`] (`runtime-child-workflows` Requirements 1.5, 1.7 and 7).
+//! Production retries belong to the outbound driver. Its child publisher
+//! rechecks the committed initiation and seed on each attempt, so this
+//! model's in-process backoff cannot hold a parent or authorize a start.
 
 use std::time::Duration;
 
@@ -15,9 +12,9 @@ use tokeira_types::{RunKey, WorkflowId};
 
 use crate::lane::KernelRejected;
 
-/// v1.31.0's `CreateTaskReschedulePolicy`: the first retry waits 1 s, each later one 1.1
-/// times longer, up to 3 minutes, with no expiry (`common/util.go:69-71, 225-230 @
-/// v1.31.0`).
+/// v1.32.0's `CreateTaskReschedulePolicy`: the first retry waits 1 s, each later one 1.1
+/// times longer, up to 3 minutes, with no expiry (`common/util.go:69-71, 251-256 @
+/// v1.32.0`).
 #[derive(Clone, Debug)]
 pub(crate) struct TaskRescheduleBackoff {
     next: Duration,
@@ -215,7 +212,7 @@ mod tests {
 
     use proptest::prelude::*;
     use tokeira_kernel::ParentClosePolicy;
-    use tokeira_types::{ExecutionStatus, NamespaceId, RunId, WorkflowType};
+    use tokeira_types::{NamespaceId, RunId, WorkflowType};
 
     use super::*;
 
@@ -275,9 +272,7 @@ mod tests {
     fn undecided() -> impl Strategy<Value = Submitted> {
         prop_oneof![
             Just(Submitted::Failed("storage unavailable".to_string())),
-            Just(Submitted::Failed(
-                "conflict: not owner of execution-home shard".to_string()
-            )),
+            Just(Submitted::Failed("not shard owner for bundle".to_string())),
             Just(Submitted::Failed("lane OCC retry exhausted".to_string())),
             Just(Submitted::Rejected("kernel rejected command".to_string())),
         ]
@@ -322,15 +317,23 @@ mod tests {
         assert_eq!(
             Submitted::from_result(Ok(CommitResult::CurrentExecutionConflict {
                 existing_run_key: incumbent,
-                existing_status: ExecutionStatus::Running,
+                existing_open: true,
                 request_ids: Vec::new(),
             })),
             Submitted::CurrentExecution(incumbent)
         );
         assert!(matches!(
             Submitted::from_result(Ok(CommitResult::Conflict {
-                reason: "not owner of execution-home shard".to_string(),
+                reason: "the run changed".to_string(),
             })),
+            Submitted::Failed(_)
+        ));
+        assert!(matches!(
+            Submitted::from_result(Err(crate::NotShardOwner::local(
+                tokeira_types::ShardId(0),
+                tokeira_types::ShardEpoch::ZERO,
+            )
+            .into())),
             Submitted::Failed(_)
         ));
         assert_eq!(

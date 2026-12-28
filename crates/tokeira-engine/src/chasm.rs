@@ -56,7 +56,7 @@
 //! | [`StartActivityTask::user_metadata`] | `temporal.api.sdk.v1.UserMetadata`; empty means absent |
 //! | [`TaskOutcome::Completed`] `payload` | `temporal.api.common.v1.Payloads` — the activity result |
 //! | [`TaskOutcome::Failed`] `failure` | `temporal.api.failure.v1.Failure` |
-//! | [`TaskOutcome::Canceled`] `details` | `temporal.api.common.v1.Payloads` — the worker's cancellation details |
+//! | [`TaskOutcome::Canceled`] `details` | `temporal.api.common.v1.Payloads` — the worker's cancellation details, or the cancel request's reason where no worker held the activity |
 //! | [`TaskOutcome::TimedOut`] `timeout_type` | the numeric `temporal.api.enums.v1.TimeoutType` |
 //!
 //! A library's own task payloads are its own affair: [`Task::encode`] and

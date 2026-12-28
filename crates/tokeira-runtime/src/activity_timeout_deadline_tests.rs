@@ -25,7 +25,7 @@ fn entry(now: OffsetDateTime) -> ActivityTrackingEntry {
 
 #[test]
 fn due_time_matches_each_inclusive_timeout_and_later_heartbeat() {
-    // service/history/queues/queue_scheduled.go:298-300; common/constants.go:46 @ v1.31.0.
+    // service/history/queues/queue_scheduled.go:298-300; common/constants.go:52 @ v1.32.0.
     let now = OffsetDateTime::UNIX_EPOCH;
     for kind in 0..4 {
         for heartbeat_offset in [-5, 0, 5] {
@@ -194,7 +194,7 @@ async fn future_insert_during_scan_is_quiet_but_overdue_is_not_lost() {
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
     // Feature: runtime-activity-timeouts, Property 17
-    // A wake includes equality at millisecond precision (service/history/queues/queue_scheduled.go:298-300 @ v1.31.0).
+    // A wake includes equality at millisecond precision (service/history/queues/queue_scheduled.go:298-300 @ v1.32.0).
     #[test]
     fn sleep_is_bounded_by_interval_and_active_future_deadlines(offsets in prop::collection::vec(1i64..100_000, 0..30), interval_ms in 1u64..100_000) {
         let now = OffsetDateTime::UNIX_EPOCH;
@@ -231,7 +231,7 @@ fn evaluation_uses_reloaded_attempt_anchors() {
                 "cached anchors must not authorize a timeout for the reloaded attempt"
             );
             assert_eq!(
-                // service/history/queues/queue_scheduled.go:298-300 @ v1.31.0.
+                // service/history/queues/queue_scheduled.go:298-300 @ v1.32.0.
                 evaluate_activity_timeout(&cached, &activity, base + Duration::seconds(60)),
                 Some(if started {
                     TimeoutViolation::Heartbeat
@@ -255,13 +255,13 @@ fn evaluation_uses_reloaded_attempt_anchors() {
                 cached.last_heartbeat_at = Some(base + Duration::seconds(58));
                 activity.last_heartbeat_at = Some(base + Duration::seconds(59));
                 assert_eq!(
-                    // service/history/queues/queue_scheduled.go:298-300 @ v1.31.0.
+                    // service/history/queues/queue_scheduled.go:298-300 @ v1.32.0.
                     evaluate_activity_timeout(&cached, &activity, base + Duration::seconds(69)),
                     Some(TimeoutViolation::Heartbeat)
                 );
                 cached.last_heartbeat_at = Some(base + Duration::seconds(60));
                 assert_eq!(
-                    // Equal deadlines use enum order (service/history/workflow/timer_sequence.go:394-425 @ v1.31.0).
+                    // Equal deadlines use enum order (service/history/workflow/timer_sequence.go:481-512 @ v1.32.0).
                     evaluate_activity_timeout(&cached, &activity, base + Duration::seconds(70)),
                     Some(TimeoutViolation::StartToClose)
                 );
@@ -297,7 +297,7 @@ fn reload_replaces_superseded_attempt_cache() {
     );
     assert_eq!(
         activity_timeout_due_at(&cached),
-        // service/history/queues/queue_scheduled.go:298-300 @ v1.31.0.
+        // service/history/queues/queue_scheduled.go:298-300 @ v1.32.0.
         Some(base + Duration::seconds(25))
     );
     activity.started_at = Some(base + Duration::seconds(21));
@@ -342,7 +342,7 @@ fn reload_replaces_superseded_attempt_cache() {
 }
 
 fn model_timeout_case(kind: usize, started: bool, heartbeat_offset: i64, delta: i64) {
-    // service/history/workflow/timer_sequence.go:229-359; service/history/queues/queue_scheduled.go:280-300 @ v1.31.0.
+    // service/history/workflow/timer_sequence.go:292-446; service/history/queues/queue_scheduled.go:280-300 @ v1.32.0.
     let epoch = OffsetDateTime::UNIX_EPOCH;
     let mut activity = sample_activity();
     activity.current_attempt_scheduled_at = Some(epoch);
@@ -413,7 +413,7 @@ fn model_timeout_equal_deadline() {
 
 #[test]
 fn model_timeout_same_millisecond() {
-    // service/history/queues/queue_scheduled.go:298-300 @ v1.31.0.
+    // service/history/queues/queue_scheduled.go:298-300 @ v1.32.0.
     let mut activity = sample_activity();
     activity.started_at = Some(OffsetDateTime::UNIX_EPOCH + Duration::nanoseconds(1));
     activity.started_event_id = Some(2);
@@ -439,7 +439,7 @@ fn model_timeout_same_millisecond() {
 
 #[test]
 fn model_timeout_earliest_deadline() {
-    // service/history/workflow/timer_sequence.go:393-425 @ v1.31.0.
+    // service/history/workflow/timer_sequence.go:480-512 @ v1.32.0.
     let mut activity = sample_activity();
     activity.started_at = Some(OffsetDateTime::UNIX_EPOCH);
     activity.started_event_id = Some(2);
@@ -467,7 +467,7 @@ fn model_timeout_earliest_deadline() {
 
 #[test]
 fn model_timeout_equal_deadlines_order() {
-    // service/history/workflow/timer_sequence.go:417-425 @ v1.31.0.
+    // service/history/workflow/timer_sequence.go:504-512 @ v1.32.0.
     let mut activity = sample_activity();
     activity.started_at = Some(OffsetDateTime::UNIX_EPOCH);
     activity.started_event_id = Some(2);
@@ -504,7 +504,7 @@ proptest! {
 
 #[test]
 fn timeout_precision_floors_pre_epoch_deadlines() {
-    // service/history/queues/queue_scheduled.go:298-300 and common/constants.go:46 @ v1.31.0.
+    // service/history/queues/queue_scheduled.go:298-300 and common/constants.go:52 @ v1.32.0.
     let mut activity = sample_activity();
     activity.started_at = Some(OffsetDateTime::UNIX_EPOCH - Duration::milliseconds(2));
     activity.start_to_close_timeout = Some(Duration::nanoseconds(1_999_999));

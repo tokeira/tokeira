@@ -1,0 +1,5 @@
+kind: fixed
+body: Child starts and continue-as-new check mappings before timeouts. Negative backoff coefficients or attempt limits, retry interval overflow and invalid child priority fail the task.
+time: 2026-12-18T18:10:14+00:00
+custom:
+    Slice: cb9c11fb-92ea-41bc-b205-018a131c6837

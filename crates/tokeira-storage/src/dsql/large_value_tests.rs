@@ -158,6 +158,57 @@ fn dsql_deleting_images_removes_their_parts() {
     result.unwrap();
 }
 
+// An image ends with the exact bytes of metadata that isn't text. They must come
+// back from the row and from its parts.
+#[tokio::test]
+async fn dsql_an_image_with_binary_metadata_reads_back() -> Result<()> {
+    let Some((pool, store)) = connect().await? else {
+        return Ok(());
+    };
+    for len in [1, 2 * PART_BYTES] {
+        let run = RunKey::new();
+        let mut start = fresh_transition(run);
+        let mut payload = Payload::new(noise(len, 3));
+        payload
+            .metadata
+            .insert("binary".to_owned(), vec![0xff, 0xfe]);
+        start.next_state.memo.0.insert("large".to_owned(), payload);
+        let memo = start.next_state.memo.clone();
+        let CommitResult::Applied { new_state } = store
+            .run_repository()
+            .commit_transition(run, start, WriteFence::Unfenced)
+            .await?
+        else {
+            anyhow::bail!("the image commits")
+        };
+        ensure!(new_state.memo == memo, "the commit keeps the memo");
+        let LoadedRun::Existing(loaded) = store.run_repository().load_run(run).await? else {
+            anyhow::bail!("the run loads")
+        };
+        ensure!(loaded.memo == memo, "the state holds the exact metadata");
+        let (partition, fanout) = image_partition(&pool, run).await?;
+        let key = ProjectionImageKey {
+            run_key: run,
+            transition_seq: new_state.transition_seq,
+        };
+        let page = store
+            .projection_log()
+            .read_page(partition, fanout, None, 1_000)
+            .await?;
+        store
+            .projection_log()
+            .delete_images(partition, fanout, &[key])
+            .await?;
+        forget_visibility_run(&pool, run).await?;
+        let image = page.images.iter().find(|image| image.run_key == run);
+        ensure!(
+            image.is_some_and(|image| image.context.memo == memo),
+            "the image holds the exact metadata"
+        );
+    }
+    store.shutdown().await
+}
+
 // Feature: large-value-parts, Property 3: A stored value reads back whole
 #[tokio::test]
 async fn dsql_a_split_image_seeds_the_legacy_accumulator() -> Result<()> {
@@ -248,7 +299,10 @@ async fn connect() -> Result<Option<(PgPool, DsqlStore)>> {
         },
     )
     .await?;
-    store.migration_runner().apply(&pool).await?;
+    store
+        .migration_runner()
+        .apply(&pool, DsqlPoolConfig::default().shard_count)
+        .await?;
     Ok(Some((pool, store)))
 }
 
@@ -579,7 +633,7 @@ fn dsql_a_node_leaves_only_its_own_parts() {
                         root = rewrite(&repo, &key, root, data).await?;
                         assert_root_stored_exactly(&pool, &key, &root).await?;
                     }
-                    repo.delete_execution(&key).await
+                    repo.delete_execution(&key, None).await.map(drop)
                 })
                 .map_err(|error| TestCaseError::fail(format!("{error:?}")))
         },
@@ -648,7 +702,7 @@ async fn dsql_deleting_an_execution_removes_its_parts() -> Result<()> {
         count_rows(&pool, COUNT_PARTS_SQL, &key).await? == expected_parts,
         "the execution's nodes hold {expected_parts} parts after their first"
     );
-    repo.delete_execution(&key).await?;
+    repo.delete_execution(&key, None).await?;
     ensure!(
         count_rows(&pool, COUNT_NODES_SQL, &key).await? == 0,
         "a node remains"
@@ -695,7 +749,7 @@ async fn dsql_a_load_held_before_its_parts_reads_one_version() -> Result<()> {
         "the load read {} bytes that are neither version of the data",
         data.len()
     );
-    repo.delete_execution(&key).await?;
+    repo.delete_execution(&key, None).await?;
     store.shutdown().await?;
     Ok(())
 }

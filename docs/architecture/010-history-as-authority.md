@@ -213,7 +213,7 @@ A projection sink may lag, but it should only observe a prefix of committed tran
 Duplicate suppression happens at two levels:
 
 - **request layer**: request IDs / update IDs / signal IDs,
-- **task layer**: task tokens with run key, logical task sequence, attempt, started event ID, and owner epoch.
+- **task layer**: task tokens with run key, logical task sequence, attempt, and started event ID.
 
 This is important because optimistic retry is expected under Aurora DSQL’s concurrency model.[^dsql-migration]
 

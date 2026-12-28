@@ -59,7 +59,7 @@ The authoritative specifications are [040-delivery-broker](../../../docs/archite
 
 1. WHEN a workflow task is published to the Broker and no Sync_Match occurs, THE Broker SHALL record the current timestamp alongside the task in the Live_Ready_Tier (sticky_ready or general_ready).
 2. WHEN an activity task is published to the Activity_Broker and no Sync_Match occurs, THE Activity_Broker SHALL record the current timestamp alongside the task in the Live_Ready_Tier.
-3. WHEN a sticky workflow task is promoted from the sticky tier to the general tier (due to sticky expiry or non-matching poller), THE Broker SHALL preserve the original entry timestamp from when the task first entered the Live_Ready_Tier.
+3. WHEN a sticky workflow task is promoted from the sticky tier to the general tier (due to sticky expiry or non-matching poller), THE Broker SHALL preserve the original entry timestamp from when the task first entered the Live_Ready_Tier. (Replaced by [workflow-dispatch](../workflow-dispatch/requirements.md#requirement-7-recoverable-sticky-dispatch) Requirement 7: a sticky affinity has no expiry, and the timeout of the pending task puts a new task on the normal queue.)
 4. THE entry timestamp SHALL be derived from a monotonic or wall-clock source consistent with the Grace_Window comparison logic.
 
 ---

@@ -1,0 +1,5 @@
+kind: fixed
+body: A reset reapplies each accepted update with its whole request, as in v1.32.0.
+time: 2026-12-10T00:35:55+00:00
+custom:
+    Slice: febe35d3-66e7-4c95-8970-7f40e74634a7

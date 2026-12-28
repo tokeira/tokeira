@@ -1,0 +1,5 @@
+kind: fixed
+body: When a workflow continues as new, omitted timeouts carry over. The execution timeout limits the run, and the run timeout and 120-second maximum limit each workflow task.
+time: 2026-12-16T01:04:39+00:00
+custom:
+    Slice: ae1507ce-a611-40ed-b529-0c1efa9f796d

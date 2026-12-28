@@ -17,7 +17,7 @@ use std::collections::BTreeMap;
 #[cfg(feature = "test-support")]
 use tokeira_storage::test_hooks::{TaskIdentity, TaskKey, activity::TaskActivity, current_task};
 use tokio::task::JoinHandle;
-use tokio_util::{sync::CancellationToken, task::TaskTracker};
+use tokio_util::{either::Either, sync::CancellationToken, task::TaskTracker};
 
 /// Cloneable cancellation and join boundary for runtime-owned tasks.
 #[derive(Clone, Debug)]
@@ -29,6 +29,8 @@ pub struct RuntimeShutdownHandle {
 struct RuntimeShutdownInner {
     cancel: CancellationToken,
     tracker: TaskTracker,
+    /// The tasks of the group that this one is a part of. See [`RuntimeShutdownHandle::part`].
+    whole: Option<TaskTracker>,
     component_cancellations: Mutex<Vec<CancellationToken>>,
     #[cfg(feature = "test-support")]
     manual: bool,
@@ -45,10 +47,35 @@ struct RuntimeShutdownInner {
 impl RuntimeShutdownHandle {
     /// Create an open tracker that accepts startup tasks until shutdown begins.
     pub fn new() -> Self {
+        Self::with(CancellationToken::new(), None)
+    }
+
+    /// A part of this group, which can end before the rest of it.
+    ///
+    /// Its tasks belong to both. The end of the whole group ends them too, and waits for
+    /// them. [`Self::begin_shutdown`] and [`Self::wait`] of the part concern it alone. A
+    /// part has no parts of its own.
+    ///
+    /// The tasks of a group that a fixture drives by hand all end together, so there this
+    /// is the group itself.
+    pub fn part(&self) -> Self {
+        if self.is_manual() {
+            return self.clone();
+        }
+        debug_assert!(
+            self.inner.whole.is_none(),
+            "the whole group doesn't know the tasks of a part's part"
+        );
+        let whole = self.inner.tracker.clone();
+        Self::with(self.inner.cancel.child_token(), Some(whole))
+    }
+
+    fn with(cancel: CancellationToken, whole: Option<TaskTracker>) -> Self {
         Self {
             inner: Arc::new(RuntimeShutdownInner {
-                cancel: CancellationToken::new(),
+                cancel,
                 tracker: TaskTracker::new(),
+                whole,
                 component_cancellations: Mutex::new(Vec::new()),
                 #[cfg(feature = "test-support")]
                 manual: false,
@@ -175,7 +202,11 @@ impl RuntimeShutdownHandle {
 
     /// Keep child work in the join boundary even when a parent JoinSet unwinds.
     pub(crate) fn tracked<F: Future>(&self, future: F) -> impl Future<Output = F::Output> + use<F> {
-        self.inner.tracker.track_future(future)
+        let tracked = self.inner.tracker.track_future(future);
+        match &self.inner.whole {
+            Some(whole) => Either::Left(whole.track_future(tracked)),
+            None => Either::Right(tracked),
+        }
     }
 
     /// Carry identity into a child retained by an existing component JoinSet.
@@ -233,7 +264,23 @@ impl RuntimeShutdownHandle {
             }
             return task;
         }
-        self.inner.tracker.spawn(future)
+        tokio::spawn(self.tracked(future))
+    }
+
+    /// Run work that a call or a commit leaves behind, and that may be dropped
+    /// at any point, once the runtime ends. The end of the runtime then waits
+    /// only until it is gone.
+    ///
+    /// Not for a write to the store. One that nobody waits for can still commit,
+    /// and by then the next owner may have the shard.
+    pub(crate) fn spawn_until_shutdown<F>(&self, future: F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
+        let stopping = self.cancellation_token();
+        drop(self.spawn(async move {
+            stopping.run_until_cancelled(future).await;
+        }));
     }
 
     /// Register a child whose result is consumed by a stateful pass.
@@ -267,19 +314,6 @@ impl RuntimeShutdownHandle {
             return task;
         }
         tasks.spawn(self.tracked(future))
-    }
-
-    /// Own a previously detached request-side task only in manual construction.
-    pub(crate) fn spawn_request<F>(&self, future: F) -> JoinHandle<F::Output>
-    where
-        F: Future + Send + 'static,
-        F::Output: Send + 'static,
-    {
-        if self.is_manual() {
-            self.spawn(future)
-        } else {
-            tokio::spawn(future)
-        }
     }
 
     /// Adopt a task that an existing component constructor already spawned.
@@ -459,6 +493,30 @@ mod tests {
             shutdown.wait(Instant::now()).await,
             Err(RuntimeShutdownError::DeadlineExceeded { remaining_tasks: 1 })
         );
+    }
+
+    #[tokio::test]
+    async fn a_part_ends_before_the_rest_and_with_it() {
+        let soon = || Instant::now() + std::time::Duration::from_secs(1);
+        let until_cancelled = |group: &RuntimeShutdownHandle| {
+            drop(group.spawn(group.cancellation_token().cancelled_owned()));
+        };
+        let whole = RuntimeShutdownHandle::new();
+        let (first, second) = (whole.part(), whole.part());
+        for group in [&whole, &first, &second] {
+            until_cancelled(group);
+        }
+        assert_eq!(whole.remaining_tasks(), 3);
+
+        first.begin_shutdown();
+        first.wait(soon()).await.expect("the part ends by itself");
+        assert_eq!(whole.remaining_tasks(), 2);
+        assert!(!whole.cancellation_token().is_cancelled());
+        assert!(!second.cancellation_token().is_cancelled());
+
+        whole.begin_shutdown();
+        whole.wait(soon()).await.expect("the other part ends too");
+        assert_eq!(second.remaining_tasks(), 0);
     }
 }
 

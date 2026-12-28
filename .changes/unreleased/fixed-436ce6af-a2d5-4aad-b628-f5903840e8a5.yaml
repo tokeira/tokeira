@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeTaskQueue now lists the workers that poll a Nexus task queue, in both modes and by deployment version, as v1.32.0 does.
+time: 2026-12-21T00:00:00+00:00
+custom:
+    Slice: 436ce6af-a2d5-4aad-b628-f5903840e8a5

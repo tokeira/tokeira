@@ -1,0 +1,5 @@
+kind: fixed
+body: WorkflowService and OperatorService authorize each call under its own method name before returning request errors or feature refusals.
+time: 2026-12-22T00:09:10+00:00
+custom:
+    Slice: e309640e-4f32-47c6-91a4-c5802b06d346

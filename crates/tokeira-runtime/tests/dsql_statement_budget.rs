@@ -7,7 +7,7 @@
 //! statements of an owning node, and the plan of every distinct statement. Runs
 //! on an operator-owned ephemeral cluster; no connection occurs unless
 //! `TOKEIRA_DSQL_TEST_DATABASE_URL` is set. The test migrates the database and
-//! prepares eight homes, so it belongs on a database of its own
+//! acquires eight homes, so it belongs on a database of its own
 //! (`docs/testing/dsql-live-suites.md`).
 //!
 //! **Counting.** SQLx reports each statement it executes as a `sqlx::query`
@@ -650,6 +650,7 @@ impl Lifecycle {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: OffsetDateTime::now_utc(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
             .await?;
@@ -1055,10 +1056,9 @@ async fn dsql_statement_budget_of_a_workflow_lifecycle() -> Result<()> {
             ConnectionDirector::acquire(store.connection_director(), DbClass::Maintenance).await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, SHARD_COUNT)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
 
@@ -1375,10 +1375,9 @@ async fn lifecycles_at(
             ConnectionDirector::acquire(store.connection_director(), DbClass::Maintenance).await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, SHARD_COUNT)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     // Connections a refill adds go on top of the ready stack, so the warm-up
     // starts only once the reservoir is full.

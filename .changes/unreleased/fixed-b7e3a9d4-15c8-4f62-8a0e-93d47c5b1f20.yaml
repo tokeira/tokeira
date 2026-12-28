@@ -1,0 +1,5 @@
+kind: fixed
+body: PatchSchedule answers NOT_FOUND for a schedule that does not exist. It answered INVALID_ARGUMENT.
+time: 2026-12-22T03:00:00+00:00
+custom:
+    Slice: b7e3a9d4-15c8-4f62-8a0e-93d47c5b1f20

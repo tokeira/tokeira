@@ -1,0 +1,5 @@
+kind: fixed
+body: Nodes preserve unreadable deployment data and return retryable errors for later stored forms and exhausted DSQL reads during upgrades.
+time: 2026-12-25T22:07:54+00:00
+custom:
+    Slice: fcffdcfc-84f9-43f0-add2-d95fc29b7bf5

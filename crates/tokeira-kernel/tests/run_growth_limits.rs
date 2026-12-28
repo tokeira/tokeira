@@ -1,4 +1,4 @@
-//! `run-growth-limits`: the kernel marks the events Temporal v1.31.0 numbers
+//! `run-growth-limits`: the kernel marks the events Temporal v1.32.0 numbers
 //! only when it finishes a write, which the history count check leaves out,
 //! and force-closes a started workflow task when its buffered events pass the
 //! count or size limit, whichever kind of event buffered.
@@ -53,6 +53,7 @@ fn open_state() -> WorkflowState {
     let now = now();
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -77,6 +78,8 @@ fn open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -104,11 +107,13 @@ fn open_state() -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -140,6 +145,7 @@ fn pending_task(
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(30),
         scheduled_event_id,
@@ -213,6 +219,7 @@ fn completion(state: &WorkflowState, commands: Vec<WorkflowCommand>) -> Command 
         worker_deployment_name: None,
         sticky: None,
         commands,
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
         eager_activities: Default::default(),
         inline_workflow_task: None,
@@ -254,6 +261,8 @@ fn start_activity(state: WorkflowState, index: usize) -> Transition {
                 activity_id: format!("activity-{index}"),
                 identity: WorkerIdentity("worker".into()),
                 principal: None,
+                deployment: None,
+                worker_version: None,
                 mode: ActivityStartMode::Poll,
                 now: now(),
             },
@@ -266,6 +275,7 @@ fn complete_activity(state: WorkflowState, index: usize, result: Payloads) -> Tr
         .apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: format!("activity-{index}"),
                 resolution: ActivityResolution::Completed { result },
                 worker_identity: Some(WorkerIdentity("worker".into())),
@@ -282,6 +292,7 @@ fn start_workflow_task(state: WorkflowState) -> Transition {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -290,6 +301,7 @@ fn start_workflow_task(state: WorkflowState) -> Transition {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -412,6 +424,7 @@ fn a_nexus_operation_result_schedules_its_task_at_close() {
     state.pending_nexus_operations.insert(
         "operation".into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: "operation".into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),
@@ -424,6 +437,7 @@ fn a_nexus_operation_result_schedules_its_task_at_close() {
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),

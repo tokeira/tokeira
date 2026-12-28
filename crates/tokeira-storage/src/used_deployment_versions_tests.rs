@@ -1,5 +1,5 @@
 //! A run's `TemporalUsedWorkerDeploymentVersions` list on the in-memory store, as
-//! v1.31.0 keeps it: only a recorded workflow task completion adds to it, a live one
+//! v1.32.0 keeps it: only a recorded workflow task completion adds to it, a live one
 //! trims it to the search-attribute value limit, and a reset replays the copied
 //! completions (`used-deployment-versions`).
 
@@ -74,12 +74,15 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
         attempt: 1,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
     });
     state.last_event_id = scheduled_event_id + 1;
     state.next_workflow_task_seq = logical_seq.next();
     let events = [
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: scheduled_event_id,
             happened_at: state.started_at,
             kind: HistoryEventKind::WorkflowTaskScheduled {
@@ -90,9 +93,13 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
             },
         },
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: scheduled_event_id + 1,
             happened_at: state.started_at,
             kind: HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 logical_seq,
                 scheduled_event_id,
                 attempt: 1,
@@ -103,6 +110,7 @@ pub(crate) fn with_started_task(mut state: WorkflowState) -> (WorkflowState, [Hi
                 suggest_continue_as_new_reasons: Vec::new(),
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         },
@@ -150,6 +158,7 @@ pub(crate) fn completion(
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(state.started_at),
         now: state.started_at,
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }
@@ -310,6 +319,7 @@ async fn long_list_is_trimmed_to_the_value_limit() {
 #[tokio::test]
 async fn a_closing_completion_lists_its_version_in_the_closing_image() {
     let continue_as_new = WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType("wf".into()),
         task_queue: TaskQueueName("queue".into()),
@@ -330,7 +340,7 @@ async fn a_closing_completion_lists_its_version_in_the_closing_image() {
     for command in [complete_workflow, continue_as_new] {
         let store = InMemoryStore::default();
         let key = RunKey::new();
-        let state = started_run(&store, key).await;
+        let state = Box::pin(started_run(&store, key)).await;
         let transition = complete_with(
             &state,
             Some(version("v1")),
@@ -383,7 +393,7 @@ proptest! {
     #[test]
     fn images_carry_the_list(writes in writes(), inherited in prop::option::of(0usize..4)) {
         let pool = ["v0", "v1", "v2", "v3"].map(version);
-        tokio::runtime::Runtime::new().unwrap().block_on(async {
+        tokio::runtime::Runtime::new().unwrap().block_on(Box::pin(async {
             let store = InMemoryStore::default();
             let key = RunKey::new();
             let mut start = fresh_transition(key);
@@ -415,6 +425,6 @@ proptest! {
                 prop_assert_eq!(image_list(&store, key).await, (!list.is_empty()).then_some(list));
             }
             Ok(())
-        })?;
+        }))?;
     }
 }

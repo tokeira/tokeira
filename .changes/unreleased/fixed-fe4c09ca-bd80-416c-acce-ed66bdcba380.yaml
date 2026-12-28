@@ -1,0 +1,5 @@
+kind: fixed
+body: ListWorkers and CountWorkers reject overly deep filters as malformed, including 996 comparisons joined by OR or 200 nested parentheses, without crashing the server.
+time: 2026-12-12T19:35:24+00:00
+custom:
+    Slice: fe4c09ca-bd80-416c-acce-ed66bdcba380

@@ -180,6 +180,15 @@ fn activity_dispatch_live_legacy_disposal() -> Result<()> {
 }
 
 #[test]
+fn activity_retry_expirations_live_round_trip() -> Result<()> {
+    let (runtime, fixture) = fixture()?;
+    runtime.block_on(contracts::retry_expiration_round_trip(
+        fixture.activity_repo(),
+    ));
+    runtime.block_on(fixture.store.shutdown())
+}
+
+#[test]
 fn activity_dispatch_live_atomic() -> Result<()> {
     let (runtime, fixture) = fixture()?;
     contracts::atomic_cases(fixture.activity_repo(), &runtime);

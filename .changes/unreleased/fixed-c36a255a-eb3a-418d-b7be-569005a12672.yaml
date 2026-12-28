@@ -1,0 +1,5 @@
+kind: fixed
+body: Finished batch operations are deleted after the namespace's retention, and all of a namespace's batches are deleted with it.
+time: 2026-12-22T01:00:00+00:00
+custom:
+    Slice: c36a255a-eb3a-418d-b7be-569005a12672

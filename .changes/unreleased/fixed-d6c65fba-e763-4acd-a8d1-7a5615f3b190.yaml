@@ -1,0 +1,5 @@
+kind: fixed
+body: A signal-with-start that loses a race to a run started with the same request ID now returns that run and never terminates or signals it again, as in v1.32.0.
+time: 2026-12-22T11:50:49+00:00
+custom:
+    Slice: d6c65fba-e763-4acd-a8d1-7a5615f3b190

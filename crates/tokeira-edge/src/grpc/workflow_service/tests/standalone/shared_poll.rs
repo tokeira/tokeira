@@ -9,6 +9,8 @@ struct SharedPollRuntime {
     available: Notify,
     polls: std::sync::atomic::AtomicUsize,
     start_barriers: Mutex<Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>>,
+    /// The queue's home has left, so that the runtime takes no new poll for it.
+    without_home: std::sync::atomic::AtomicBool,
 }
 
 impl SharedPollRuntime {
@@ -26,6 +28,10 @@ impl SharedPollRuntime {
         mut wake: Pin<Box<dyn Future<Output = ()> + Send + '_>>,
     ) -> Result<Option<tokeira_runtime::StartedActivityTask>> {
         self.polls.fetch_add(1, Ordering::SeqCst);
+        if self.without_home.load(Ordering::SeqCst) {
+            let (home, epoch) = (tokeira_types::ShardId(0), tokeira_types::ShardEpoch(1));
+            return Err(tokeira_runtime::NotShardOwner::local(home, epoch).into());
+        }
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
             let available = self.available.notified();
@@ -210,6 +216,92 @@ async fn shared_poll_seen_queue_workflow_arrival() {
     assert!(second.task_token.is_empty() && third.task_token.is_empty());
 }
 
+// The poll waits for standalone work and for workflow activities at once. The move of
+// its queue to another node ends both waits.
+#[tokio::test(start_paused = true)]
+async fn shared_poll_ends_when_its_queue_has_moved() {
+    let node = |id| tokeira_types::IncarnationId(Uuid::from_u128(id));
+    let owned_by = |owner| {
+        let mut snapshot = tokeira_types::RoutingSnapshot::new(tokeira_types::PlacementConfig {
+            shard_count: 1,
+            bundle_count: 1,
+            partition_count: 1,
+            hash_version: 1,
+        });
+        snapshot.node_endpoints.insert(
+            node(owner),
+            tokeira_types::NodeEndpoint {
+                host: "node.invalid".into(),
+                port: 7233,
+            },
+        );
+        snapshot.execution_bundle_owners.insert(
+            tokeira_types::ShardId(0),
+            tokeira_types::BundleOwner {
+                node_id: node(owner),
+                epoch: tokeira_types::ShardEpoch(1),
+            },
+        );
+        snapshot
+    };
+    let routes = Arc::new(crate::RoutingCache::new(owned_by(1).placement_config));
+    routes.replace_snapshot(owned_by(1));
+    let h = Harness::routed(
+        ActivityConfig {
+            enable_standalone: true,
+            ..Default::default()
+        },
+        Arc::new(EmptyVisibilityApi),
+        Arc::new(SharedPollRuntime::default()),
+        Arc::new(InMemoryChasmNodeStore::new()),
+        Arc::new(CollectingVisibilitySink::default()),
+        Arc::new(crate::CacheBackedRouter::new(
+            routes.clone(),
+            node(1),
+            |_| true,
+        )),
+    );
+    let mut poll = h.grpc.poll_activity_task_queue(request());
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_secs(5), &mut poll)
+            .await
+            .is_err(),
+        "the poll waits at its queue's home"
+    );
+
+    routes.replace_snapshot(owned_by(2));
+    let moved = tokio::time::Instant::now();
+    assert!(poll.await.unwrap().into_inner().task_token.is_empty());
+    assert!(moved.elapsed() < std::time::Duration::from_secs(1));
+}
+
+// Standalone work wakes the poll, but that work has been deleted. When the poll goes
+// on, its queue's home has left. A poll that comes only then hasn't waited at all.
+#[tokio::test(start_paused = true)]
+async fn shared_poll_that_has_waited_ends_empty_when_its_home_has_left() {
+    let runtime = Arc::new(SharedPollRuntime::default());
+    let h = fixture(runtime.clone());
+    let entered = tokio::time::Instant::now();
+    let poll = h.grpc.poll_activity_task_queue(request());
+    tokio::pin!(poll);
+    assert!(pending(poll.as_mut()).await);
+    let (id, run) = ("deleted", "00000000-0000-4000-8000-000000000004");
+    h.bridge.start(h.start_request(id, run)).await.unwrap();
+    // The bridge would take the queued dispatch away too.
+    let key = ExecutionKey::new(&h.namespace, id, run);
+    h.engine.delete_execution(&key).await.unwrap();
+    runtime.without_home.store(true, Ordering::SeqCst);
+    let answer = poll.await.unwrap().into_inner();
+    assert!(answer.task_token.is_empty());
+    assert_eq!(runtime.polls.load(Ordering::SeqCst), 2);
+
+    let refused = h.grpc.poll_activity_task_queue(request()).await;
+    let refused = refused.unwrap_err();
+    assert_eq!(refused.code(), tonic::Code::Unavailable);
+    assert_eq!(refused.message(), crate::routing::SHARD_UNAVAILABLE);
+    assert_eq!(entered.elapsed(), std::time::Duration::ZERO);
+}
+
 #[tokio::test(start_paused = true)]
 async fn shared_poll_restart_without_pending_dispatch() {
     let old = fixture(Arc::new(SharedPollRuntime::default()));
@@ -320,9 +412,11 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
     async fn poll_activity_task_until_woken<'a>(
         &'a self,
         _queue: tokeira_types::QueueKey,
+        _waits_unversioned: bool,
         _worker_identity: tokeira_types::WorkerIdentity,
         timeout: std::time::Duration,
         _caller_deadline: Option<tokio::time::Instant>,
+        _rewait: &'a (dyn Fn() -> std::time::Duration + Send + Sync),
         wake: Pin<Box<dyn Future<Output = ()> + Send + 'a>>,
     ) -> Result<Option<tokeira_runtime::StartedActivityTask>> {
         self.poll_with_wake(timeout, wake).await
@@ -388,6 +482,7 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
         _execution: tokeira_types::ExecutionRef,
         _query_type: String,
         _query_args: tokeira_types::Payloads,
+        _reject_condition: tokeira_proto::enums::QueryRejectCondition,
         _timeout: std::time::Duration,
     ) -> Result<tokeira_runtime::QueryResult> {
         unreachable!()
@@ -396,13 +491,12 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
     async fn update_workflow(
         &self,
         _execution: tokeira_types::ExecutionRef,
-        _update_id: String,
-        _update_name: String,
-        _input: tokeira_types::Payloads,
+        _update: tokeira_runtime::AdmittedUpdateRequest,
         _request: tokeira_types::RequestContext,
         _timeout: std::time::Duration,
         _wait_policy: tokeira_runtime::UpdateWaitPolicy,
         _request_bytes: u64,
+        _callbacks_without_request_id: bool,
     ) -> Result<tokeira_runtime::UpdateLifecycleSnapshot> {
         unreachable!()
     }
@@ -411,7 +505,7 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
         &self,
         _run_key: tokeira_types::RunKey,
         _include_sent: bool,
-    ) -> Result<Vec<tokeira_runtime::PendingUpdateTransport>> {
+    ) -> Result<Vec<tokeira_runtime::AdmittedUpdateRequest>> {
         Ok(Vec::new())
     }
 
@@ -427,7 +521,7 @@ impl WorkflowRuntimeApi for SharedPollRuntime {
         &self,
         _run_key: tokeira_types::RunKey,
         _update_id: String,
-    ) -> Result<Option<(String, tokeira_types::Payloads)>> {
+    ) -> Result<Option<tokeira_runtime::AdmittedUpdateRequest>> {
         Ok(None)
     }
 
@@ -511,6 +605,15 @@ impl tokeira_runtime::chasm::VisibilitySink for PickupBarrier {
         }
         Ok(())
     }
+
+    async fn delete(
+        &self,
+        _key: &ExecutionKey,
+        _archetype: u32,
+        _version: tokeira_chasm::VersionedTransition,
+    ) -> anyhow::Result<()> {
+        Ok(())
+    }
 }
 
 #[tokio::test(start_paused = true)]
@@ -588,7 +691,7 @@ async fn shared_poll_delayed_retry_waits_until_release() {
                 ..Default::default()
             }
             .encode_to_vec(),
-            Vec::new(),
+            None,
             "worker".into(),
         )
         .await
@@ -655,7 +758,10 @@ async fn shared_poll_unrelated_dispatches_keep_waiting_until_deadline() {
 async fn shared_poll_disabled_standalone_preserves_workflow_poll() {
     let runtime = Arc::new(SharedPollRuntime::default());
     let h = Harness::with_runtime_store(
-        ActivityConfig::default(),
+        ActivityConfig {
+            enable_standalone: false,
+            ..Default::default()
+        },
         Arc::new(EmptyVisibilityApi),
         runtime.clone(),
         Arc::new(InMemoryChasmNodeStore::new()),
@@ -791,6 +897,24 @@ async fn shared_poll_scoped_wait_serves_only_the_admitted_target() {
 
 #[tokio::test(start_paused = true)]
 async fn shared_poll_empty_queue_ends_at_deadline() {
+    assert_empty_poll_wait(crate::long_poll::TASK_POLL_TIMEOUT).await;
+}
+
+#[cfg(feature = "conformance")]
+#[tokio::test(start_paused = true)]
+async fn shared_poll_uses_the_matching_long_poll_override() {
+    crate::conformance::overrides::install_registry_reads();
+    let registry = tokeira_conformance::overrides();
+    let key = "matching.longPollExpirationInterval";
+    let timeout = std::time::Duration::from_secs(10);
+    registry
+        .set(key, tokeira_conformance::OverrideValue::Duration(timeout))
+        .unwrap();
+    assert_empty_poll_wait(timeout).await;
+    registry.clear(key);
+}
+
+async fn assert_empty_poll_wait(expected: std::time::Duration) {
     let runtime = Arc::new(SharedPollRuntime::default());
     let h = fixture(runtime.clone());
     let entered = tokio::time::Instant::now();
@@ -803,6 +927,6 @@ async fn shared_poll_empty_queue_ends_at_deadline() {
             .task_token
             .is_empty()
     );
-    assert_eq!(entered.elapsed(), crate::long_poll::TASK_POLL_TIMEOUT);
+    assert_eq!(entered.elapsed(), expected);
     assert_eq!(runtime.polls.load(Ordering::SeqCst), 1);
 }

@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeSchedule reports a state size of 0, and schedule queries read ScheduleNextActionTime and the two schedule counts as NULL, as the default scheduler does.
+time: 2026-12-17T21:54:01+00:00
+custom:
+    Slice: dc5731cb-fd16-4aae-87c4-b4d5e09ead40

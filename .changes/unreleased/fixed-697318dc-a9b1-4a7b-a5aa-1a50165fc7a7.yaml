@@ -1,0 +1,5 @@
+kind: fixed
+body: A failed scheduled start uses a remaining action and records nothing, a patch that pauses and unpauses moves the conflict token twice, and a zero token is not checked.
+time: 2026-12-17T21:54:04+00:00
+custom:
+    Slice: 697318dc-a9b1-4a7b-a5aa-1a50165fc7a7

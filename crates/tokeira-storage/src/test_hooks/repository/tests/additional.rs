@@ -55,12 +55,14 @@ fn deployment() -> StoredWorkerDeployment {
         namespace_id: namespace(),
         name: DeploymentName("deployment".into()),
         create_time: OffsetDateTime::UNIX_EPOCH,
+        queue_routing: Default::default(),
         routing_config: StoredRoutingConfig::default(),
         last_modifier_identity: "worker".into(),
         manager_identity: None,
         routing_config_update_state: RoutingConfigUpdateState::default(),
         versions: BTreeMap::new(),
         conflict_token: ConflictToken::default(),
+        public_conflict_token: None,
         create_request_ids: BTreeSet::from(["create".into()]),
     }
 }
@@ -470,8 +472,8 @@ async fn chasm_faults_keep_node_and_pointer_writes_atomic() {
                     repo.scan_current_executions(LifecycleState::Running, None, 10)
                 );
                 read_faults!(hook, repo.scan_executions());
+                read_faults!(hook, repo.namespace_executions("namespace", None, 10));
                 read_faults!(hook, repo.distinct_archetypes());
-                read_faults!(hook, repo.backfill_marker_set("complete"));
             }
         }
     })
@@ -479,55 +481,74 @@ async fn chasm_faults_keep_node_and_pointer_writes_atomic() {
 }
 
 #[tokio::test]
-async fn chasm_marker_delete_and_backfill_propagate_sqlx_faults() {
+async fn chasm_delete_propagates_sqlx_faults() {
     in_task(TaskKey::root("chasm-maintenance"), async {
-        for operation in ["marker", "delete", "backfill"] {
-            for fault in FAULTS {
-                let store = Arc::new(InMemoryChasmNodeStore::new());
-                let hook = Arc::new(Recorder::default());
-                let repo = HookedRepository::new(store.clone(), hook.clone());
+        for fault in FAULTS {
+            let store = Arc::new(InMemoryChasmNodeStore::new());
+            let hook = Arc::new(Recorder::default());
+            let repo = HookedRepository::new(store.clone(), hook.clone());
+            store
+                .persist_new_execution(&chasm_key(), 7, node_batch(), pointer(), None)
+                .await
+                .unwrap();
+            hook.fault(fault);
+            let result = repo.delete_execution(&chasm_key(), None).await;
+            if fault == StoreFault::SerializationConflict {
+                assert!(matches!(
+                    result.unwrap(),
+                    NodePersistOutcome::Conflict { .. }
+                ));
+            } else {
+                raw_failure(result, fault);
+            }
+            let applied = fault == StoreFault::AmbiguousAfterApply;
+            assert_eq!(
+                store.load_execution(&chasm_key()).await.unwrap().is_empty(),
+                applied
+            );
+            if applied {
+                assert!(
+                    store
+                        .current_run("namespace", 7, "business")
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+                repo.delete_execution(&chasm_key(), None).await.unwrap();
+            }
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn forgetting_a_replaced_run_propagates_sqlx_faults() {
+    in_task(TaskKey::root("chasm-replaced"), async {
+        for fault in FAULTS {
+            let store = Arc::new(InMemoryChasmNodeStore::new());
+            let hook = Arc::new(Recorder::default());
+            let repo = HookedRepository::new(store.clone(), hook.clone());
+            let mut open = node_batch();
+            open[0].node.metadata.lifecycle_state = Some(LifecycleState::Running);
+            let newer = ExecutionKey::new("namespace", "business", "newer");
+            for (key, replaces) in [(chasm_key(), None), (newer, Some(pointer()))] {
+                let nodes = open.clone();
+                let mut current = pointer();
+                current.run_id.clone_from(&key.run_id);
                 store
-                    .persist_new_execution(&chasm_key(), 7, node_batch(), pointer(), None)
+                    .persist_new_execution(&key, 7, nodes, current, replaces)
                     .await
                     .unwrap();
-                hook.fault(fault);
-                match operation {
-                    "marker" => raw_failure(repo.set_backfill_marker("complete").await, fault),
-                    "delete" => raw_failure(repo.delete_execution(&chasm_key()).await, fault),
-                    _ => {
-                        // No legacy rows are exposed by this fixture. A successful
-                        // empty batch has no applied write whose reply can be lost.
-                        let result = repo.backfill_current_executions(7, 10).await;
-                        if fault == StoreFault::AmbiguousAfterApply {
-                            assert_eq!(result.unwrap(), 0);
-                        } else {
-                            raw_failure(result, fault);
-                        }
-                    }
-                }
-                let applied = fault == StoreFault::AmbiguousAfterApply;
-                assert_eq!(
-                    store.backfill_marker_set("complete").await.unwrap(),
-                    operation == "marker" && applied
-                );
-                assert_eq!(
-                    store.load_execution(&chasm_key()).await.unwrap().is_empty(),
-                    operation == "delete" && applied
-                );
-                if applied && operation == "delete" {
-                    assert!(
-                        store
-                            .current_run("namespace", 7, "business")
-                            .await
-                            .unwrap()
-                            .is_none()
-                    );
-                    repo.delete_execution(&chasm_key()).await.unwrap();
-                }
-                if applied && operation == "marker" {
-                    repo.set_backfill_marker("complete").await.unwrap();
-                }
             }
+            hook.fault(fault);
+            let result = repo.forget_replaced_execution(&chasm_key(), 7).await;
+            assert!(result.is_err());
+            let rows = store
+                .scan_current_executions(LifecycleState::Running, None, 10)
+                .await
+                .unwrap();
+            let listed = rows.iter().any(|row| row.replaced);
+            assert_eq!(listed, fault != StoreFault::AmbiguousAfterApply);
         }
     })
     .await;

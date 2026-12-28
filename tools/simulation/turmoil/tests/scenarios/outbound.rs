@@ -76,7 +76,8 @@ fn link_down(
 fn child_across_homes(faults: impl IntoIterator<Item = Fault>) -> Trace {
     logs();
     let mut run = topology::cluster(seed()).expect("the cluster builds");
-    run.worker(workload::child_across_homes);
+    let store = run.store();
+    run.worker(|trace| workload::child_across_homes(trace, store));
     run.drive(faults).expect("the simulation runs to the end")
 }
 

@@ -142,10 +142,10 @@ fn projection_context(
                 && !version.deployment_name.is_empty()
                 && !version.build_id.is_empty()
             {
-                // v1.31.0 replaces any prior pinned reachability tag with the
+                // v1.32.0 replaces any prior pinned reachability tag with the
                 // effective pinned version and puts it first
                 // (`addBuildIdToLoadedSearchAttribute`,
-                // mutable_state_impl.go @ v1.31.0). This is visibility state,
+                // mutable_state_impl.go @ v1.32.0). This is visibility state,
                 // so deriving it here avoids mutating authoritative history.
                 build_ids.insert(
                     0,
@@ -156,7 +156,7 @@ fn projection_context(
                 // BuildIds is server-managed visibility state, not a user SA and
                 // not part of continue-as-new inheritance. Project it from the
                 // history-derived per-run summary (`updateBuildIdsAndDeploymentSearchAttributes`,
-                // mutable_state_impl.go @ v1.31.0).
+                // mutable_state_impl.go @ v1.32.0).
                 search_attributes.0.insert(
                     "BuildIds".to_owned(),
                     SearchAttrValue::KeywordList(build_ids),
@@ -168,12 +168,26 @@ fn projection_context(
             // WorkflowExecutionStarted attributes. Deriving them in the complete projection
             // image mirrors `addBuildIDAndDeploymentInfoToSearchAttributesWithNoVisibilityTask`
             // without leaking server-managed values into history
-            // (`service/history/workflow/mutable_state_impl.go:2870-2990,3767-3835 @ v1.31.0`).
+            // (`service/history/workflow/mutable_state_impl.go:3072-3192,4031-4099 @ v1.32.0`).
             let (deployment, version, behavior) = match info.versioning_override.as_ref() {
-                Some(VersioningOverride::Pinned { version }) => (
+                Some(
+                    VersioningOverride::Pinned { version }
+                    | VersioningOverride::OneTime { target: version },
+                ) => (
                     Some(version.deployment_name.as_str()),
                     Some(version),
                     Some("Pinned"),
+                ),
+                // The behavior attribute uses the target or the deprecated behavior
+                // (unset for an unknown pin), independent of effective routing
+                // (service/history/workflow/mutable_state_impl.go:9665-9702 @ v1.32.0).
+                Some(VersioningOverride::PinnedUnrecognised { .. }) => (
+                    info.deployment_version
+                        .as_ref()
+                        .map(|version| version.deployment_name.as_str())
+                        .or(state.worker_deployment_name.as_deref()),
+                    info.deployment_version.as_ref(),
+                    None,
                 ),
                 Some(VersioningOverride::AutoUpgrade) => (
                     info.deployment_version
@@ -228,7 +242,7 @@ fn projection_context(
                 // `deployment_version`; a start-time pinned override therefore
                 // cannot appear in the used-version index prematurely. Storage
                 // folds this observation into the preceding projection image
-                // above, matching v1.31.0's completion-side update.
+                // above, matching v1.32.0's completion-side update.
                 search_attributes.0.insert(
                     "TemporalUsedWorkerDeploymentVersions".to_owned(),
                     SearchAttrValue::KeywordList(vec![format!(
@@ -261,7 +275,7 @@ fn projection_context(
             // current workflow/activity pause state on every mutation; batch
             // activity operations discover targets through the same visibility
             // attribute (`buildTemporalPauseInfoEntries`,
-            // mutable_state_impl.go:6431-6475 @ v1.31.0).
+            // mutable_state_impl.go:6955-6999 @ v1.32.0).
             search_attributes.0.insert(
                 "TemporalPauseInfo".to_owned(),
                 SearchAttrValue::KeywordList(pause_entries),
@@ -298,8 +312,8 @@ fn projection_context(
         execution_status: state.status,
         start_time: state.started_at,
         update_time,
-        // v1.31.0 derives ExecutionTime from start plus first-WFT backoff
-        // (`mutable_state_impl.go:2859 @ v1.31.0`).
+        // v1.32.0 derives ExecutionTime from start plus first-WFT backoff
+        // (`mutable_state_impl.go:3061 @ v1.32.0`).
         execution_time: Some(state.started_at + state.workflow_start_delay.unwrap_or_default()),
         close_time: state.closed_at,
         history_length: state.last_event_id,

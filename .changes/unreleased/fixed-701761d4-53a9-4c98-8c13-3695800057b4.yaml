@@ -1,0 +1,5 @@
+kind: fixed
+body: An update that a worker rejects without a failure now returns an empty failure instead of an invented message, as in v1.32.0.
+time: 2026-12-22T13:03:00+00:00
+custom:
+    Slice: 701761d4-53a9-4c98-8c13-3695800057b4

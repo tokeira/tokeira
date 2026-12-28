@@ -196,7 +196,7 @@ The design deliberately avoids crate cycles. `tokeira-edge` and `tokeira-runtime
 
 #### Acceptance Criteria
 
-1. `shutdown_worker` SHALL resolve the supplied namespace through the namespace registry. It SHALL NOT reject an empty sticky task queue: v1.31.0 forwards that value to best-effort unload, and workers without a sticky cache legitimately send it (`service/frontend/workflow_handler.go:2959-3008 @ v1.31.0`).
+1. `shutdown_worker` SHALL resolve the supplied namespace through the namespace registry. It SHALL NOT reject an empty sticky task queue, because workers without a sticky cache legitimately send it (`service/frontend/workflow_handler.go:3006-3068 @ v1.32.0`).
 2. If `request.worker_heartbeat` is present, the handler SHALL decode it and call `HeartbeatStore::insert` before cancelling/unloading worker polls; a `WORKER_STATUS_SHUTDOWN` heartbeat therefore removes the worker rather than persisting a final queryable record.
 3. If final-heartbeat insertion fails, the handler SHALL log `warn!` and continue to `broker().deny_worker()`. Final heartbeat storage is best effort and must not block worker shutdown.
 4. If `request.worker_heartbeat` is absent, the handler SHALL perform no heartbeat-store interaction.
@@ -209,7 +209,7 @@ The design deliberately avoids crate cycles. `tokeira-edge` and `tokeira-runtime
 #### Acceptance Criteria
 
 1. `RecordWorkerHeartbeat` and `ShutdownWorker` SHALL NOT return `tonic::Code::Unimplemented` from any path introduced by this spec.
-2. `DescribeNamespace` and `GetSystemInfo` SHALL continue advertising `worker_heartbeats: true`.
+2. `DescribeNamespace` SHALL continue advertising `worker_heartbeats: true`. `GetSystemInfo` has no such field (`temporal/api/namespace/v1/message.proto`, `NamespaceInfo.Capabilities`).
 3. Response proto types and field numbering for `RecordWorkerHeartbeat` and `ShutdownWorker` SHALL NOT change.
 
 ---
@@ -275,7 +275,7 @@ The design deliberately avoids crate cycles. `tokeira-edge` and `tokeira-runtime
 3. An empty query SHALL match every worker in the namespace.
 4. Query field names SHALL be case-sensitive and support `WorkerInstanceKey`, `WorkerIdentity`, `HostName`, `TaskQueue`, `DeploymentName`, `BuildId`, `SdkName`, `SdkVersion`, `StartTime`, `HeartbeatTime`, and `WorkerStatus`; `Status` SHALL be accepted as the worker-status alias.
 5. String/status fields SHALL support `=`, `!=`, `STARTS_WITH`, `NOT STARTS_WITH`, `IS NULL`, and `IS NOT NULL`. Time fields SHALL support `=`, `!=`, `>`, `>=`, `<`, `<=`, `BETWEEN`, `NOT BETWEEN`, `IS NULL`, and `IS NOT NULL`. Boolean composition SHALL support `AND`, `OR`, and parentheses.
-6. Malformed queries, unknown fields, type-invalid values, leading `WHERE`/`SELECT`, and unsupported operators SHALL return `INVALID_ARGUMENT`, following `service/matching/workers/worker_query_engine.go @ v1.31.0`.
+6. A query that does not parse SHALL return `INVALID_ARGUMENT`. A query that parses but cannot be evaluated for a worker, for example because it names an unknown field, SHALL succeed, and that worker SHALL NOT match. The texts, the order of evaluation and a leading `WHERE` or `SELECT` are those of `v132-batch-operations-and-workers` Requirement 8 (`service/matching/workers/worker_query_engine.go:84-95, 150-205, 238-259`; `service/matching/workers/registry_impl.go:413-426 @ v1.32.0`).
 7. Pagination SHALL sort by `worker_instance_key`, use an opaque cursor naming the last returned key, resume at the first key strictly greater than that cursor even if the cursor worker was removed, and return a token only when more matches remain.
 8. `page_size == 0` with no page token SHALL return all matches without pagination. An invalid page token SHALL return `INVALID_ARGUMENT("invalid next_page_token")`.
 

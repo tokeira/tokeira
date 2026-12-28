@@ -31,7 +31,7 @@ async fn started_workflow() -> (Arc<Repo>, TokeiraRuntime<Repo>, QueueKey, RunKe
 }
 
 /// Schedules one activity and returns its queue.
-async fn scheduled_activity() -> (Arc<Repo>, TokeiraRuntime<Repo>, QueueKey) {
+pub(super) async fn scheduled_activity() -> (Arc<Repo>, TokeiraRuntime<Repo>, QueueKey) {
     let (repo, runtime, queue, _) = started_workflow().await;
     let first = runtime
         .poll_workflow_task(queue.clone(), WorkerIdentity("worker".into()), WAIT)
@@ -67,7 +67,14 @@ async fn activity_matched_as_the_wait_ends_still_starts() {
     let (repo, runtime, queue) = scheduled_activity().await;
     repo.slow(Point::Load, SLOW_START);
     let polled = runtime
-        .poll_activity_task_within(queue, WorkerIdentity("worker".into()), WAIT, None)
+        .poll_activity_task_within(
+            queue,
+            false,
+            WorkerIdentity("worker".into()),
+            WAIT,
+            None,
+            &super::fixed_poll_wait(WAIT),
+        )
         .await;
     let task = polled
         .expect("the start has its own budget past the wait")
@@ -83,9 +90,11 @@ async fn activity_start_never_runs_past_the_caller_deadline() {
     let polled = runtime
         .poll_activity_task_within(
             queue,
+            false,
             WorkerIdentity("worker".into()),
             WAIT,
             Some(caller_deadline),
+            &super::fixed_poll_wait(WAIT),
         )
         .await;
     assert!(
@@ -107,6 +116,8 @@ async fn workflow_task_matched_as_the_wait_ends_still_starts() {
             WorkerIdentity("worker".into()),
             WAIT,
             None,
+            &super::fixed_poll_wait(WAIT),
+            std::future::pending(),
         )
         .await;
     let Some(WorkflowActivation::WorkflowTask(task)) =
@@ -119,23 +130,33 @@ async fn workflow_task_matched_as_the_wait_ends_still_starts() {
 
 #[tokio::test(start_paused = true)]
 async fn workflow_task_start_never_runs_past_the_caller_deadline() {
-    let (repo, runtime, queue, _) = started_workflow().await;
+    let (repo, runtime, queue, run) = started_workflow().await;
     repo.slow(Point::StatsLoad, SLOW_START);
     let caller_deadline = tokio::time::Instant::now() + WAIT + WAIT / 2;
     let polled = runtime
         .poll_workflow_activation_within(
-            queue,
+            queue.clone(),
             None,
             false,
             WorkerIdentity("worker".into()),
             WAIT,
             Some(caller_deadline),
+            &super::fixed_poll_wait(WAIT),
+            std::future::pending(),
         )
         .await;
     assert!(
         matches!(polled, Ok(None)),
         "a start still running at the caller's deadline is abandoned"
     );
+    assert_eq!(tokio::time::Instant::now(), caller_deadline);
+
+    // It is as if the client had gone, so the next poll has the task at once.
+    let next = runtime
+        .poll_workflow_task(queue, WorkerIdentity("worker".into()), WAIT)
+        .await;
+    let next = next.unwrap().expect("the task waits for its lease to end");
+    assert_eq!(next.run_key, run);
     assert_eq!(tokio::time::Instant::now(), caller_deadline);
 }
 
@@ -145,11 +166,14 @@ async fn activity_empty_offer_wait_can_be_woken_without_a_claim() {
     queue.task_kind = TaskKind::Activity;
     let wake = tokio::sync::Notify::new();
     let entered = tokio::time::Instant::now();
+    let rewait = super::fixed_poll_wait(WAIT);
     let poll = runtime.poll_activity_task_until_woken(
         queue.clone(),
+        false,
         WorkerIdentity("worker".into()),
         WAIT,
         None,
+        &rewait,
         wake.notified(),
     );
     tokio::pin!(poll);
@@ -178,11 +202,14 @@ async fn activity_wake_during_start_keeps_the_acquired_offer() {
     let (repo, runtime, queue) = scheduled_activity().await;
     let (entered, release) = repo.pause(Point::Load);
     let wake = tokio::sync::Notify::new();
+    let rewait = super::fixed_poll_wait(WAIT);
     let poll = runtime.poll_activity_task_until_woken(
         queue.clone(),
+        false,
         WorkerIdentity("worker".into()),
         WAIT,
         None,
+        &rewait,
         wake.notified(),
     );
     let arrival = async {
@@ -198,5 +225,96 @@ async fn activity_wake_during_start_keeps_the_acquired_offer() {
             .await
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_workflow_poll_whose_queue_moves_still_answers_its_matched_task() {
+    let (repo, runtime, queue, run) = started_workflow().await;
+    let (entered, release) = repo.pause(Point::StatsLoad);
+    let moved = tokio::sync::Notify::new();
+    let rewait = super::fixed_poll_wait(WAIT);
+    let poll = runtime.poll_workflow_activation_within(
+        queue,
+        None,
+        false,
+        WorkerIdentity("worker".into()),
+        WAIT,
+        None,
+        &rewait,
+        moved.notified(),
+    );
+    let departure = async {
+        entered.await.unwrap();
+        moved.notify_one();
+        release.send(()).unwrap();
+    };
+    let (answer, ()) = tokio::join!(poll, departure);
+    assert!(matches!(
+        answer.unwrap(),
+        Some(WorkflowActivation::WorkflowTask(task)) if task.run_key == run
+    ));
+}
+
+// The poll can take one more task as its queue moves. When the run refuses that task,
+// the poll ends rather than waiting for a queue that gets no more tasks here.
+#[tokio::test(start_paused = true)]
+async fn a_workflow_poll_ends_when_its_queue_moves() {
+    let (_, runtime, queue, _) = started_workflow().await;
+    let worker = WorkerIdentity("worker".into());
+    let first = runtime
+        .poll_workflow_task(queue.clone(), worker.clone(), WAIT)
+        .await
+        .unwrap()
+        .unwrap();
+    let started_already = DispatchableWorkflowTask {
+        run_key: first.run_key,
+        logical_seq: first.token.logical_seq,
+        queue: queue.clone(),
+        sticky_preferred: None,
+        normal_queue: None,
+        sticky_deadline: None,
+        priority: None,
+        order: None,
+    };
+    let rewait = super::fixed_poll_wait(WAIT);
+    let entered = tokio::time::Instant::now();
+    // The poll sees the task or the move first, by chance. The rounds cover both.
+    for _ in 0..16 {
+        let moved = tokio::sync::Notify::new();
+        let poll = runtime.poll_workflow_activation_within(
+            queue.clone(),
+            None,
+            false,
+            worker.clone(),
+            WAIT,
+            None,
+            &rewait,
+            // Like the router's future, it panics when it is awaited again after its end.
+            async { moved.notified().await },
+        );
+        let departure = async {
+            moved.notify_one();
+            runtime
+                .broker
+                .publish_workflow_task(started_already.clone(), None)
+                .await;
+        };
+        let (answer, ()) = tokio::join!(poll, departure);
+        assert!(answer.unwrap().is_none());
+    }
+    assert!(
+        entered.elapsed() < WAIT,
+        "no poll waited for the end of its time"
+    );
+    let poll_success_rate = runtime
+        .delivery_metrics
+        .peek_snapshot()
+        .queues
+        .get(&queue)
+        .map_or(1.0, |metrics| metrics.poll_success_rate);
+    assert_eq!(
+        poll_success_rate, 1.0,
+        "a move is no poll that found no work"
     );
 }

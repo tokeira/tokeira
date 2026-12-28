@@ -30,6 +30,7 @@ enum ModelOperation {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ApplicationModelState {
     applied_prefix: u32,
+    finished_upgrade: bool,
     physically_completed: BTreeSet<u32>,
     compatibility_table_available: bool,
     compatibility_version: Option<u32>,
@@ -112,6 +113,8 @@ fn starting_state(applied_prefix: u32, metadata_seed: u32) -> ApplicationModelSt
     }
     ApplicationModelState {
         applied_prefix,
+        finished_upgrade: applied_prefix
+            == MigrationRunner::embedded_schema_contract().target_version,
         physically_completed,
         compatibility_table_available,
         compatibility_version,
@@ -159,6 +162,8 @@ fn apply_operation(
                 return Err(ModelFailure::InvalidOrdering);
             }
             state.applied_prefix = migration_version;
+            state.finished_upgrade =
+                migration_version == MigrationRunner::embedded_schema_contract().target_version;
         }
         ModelOperation::PersistCompatibility { schema_version } => {
             if !state.fence_owned {
@@ -231,6 +236,7 @@ fn observation(
             migration_set_digest: migration_set_digest(recognized, schema_version)
                 .expect("metadata version is a recognized prefix"),
         }),
+        ..Default::default()
     }
 }
 
@@ -292,6 +298,25 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
         (134, "workflow_hot_derived_kinds_seq"),
         (135, "namespace"),
         (136, "namespace_name"),
+        (137, "batch_operation"),
+        (138, "batch_operation_part"),
+        (139, "idx_batch_operation_running"),
+        (140, "schedule"),
+        (141, "idx_schedule_wake"),
+        (142, "schedule_value"),
+        (143, "idx_schedule_asked"),
+        (144, "store_upgrade"),
+        (145, "shard_lease_held_until"),
+        (146, "shard_lease_data_version"),
+        (147, "tokeira_control_lease_held_until"),
+        (148, "tokeira_control_lease_data_version"),
+        (149, "node_sighting"),
+        (150, "take_failure"),
+        (151, "visibility_unresolved"),
+        (152, "tokeira_control_lease_holder_release"),
+        (153, "tokeira_control_lease_handover_requested_by"),
+        (154, "tokeira_control_lease_handover_requested_at"),
+        (155, "nexus_endpoint"),
     ] {
         assert!(
             recognized
@@ -302,7 +327,8 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
     for current in [
         0, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89,
         90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 110, 119, 120, 126, 127, 128, 129, 130,
-        131, 132, 133, 134, 135, 136,
+        131, 132, 133, 134, 135, 136, 137, 138, 139, 140, 141, 142, 143, 144, 145, 146, 147, 148,
+        149, 150, 151, 152, 153, 154, 155,
     ] {
         let observed = observation(&recognized, current, (current > 0).then_some(current));
         for policy in [
@@ -310,24 +336,24 @@ fn startup_schema_contract_migrates_and_accepts_required_tables() {
             SchemaMigrationPolicy::ValidateOnly,
         ] {
             let expected = match (current, policy) {
-                (136, _) => SchemaDecision::Compatible {
-                    current: 136,
+                (155, _) => SchemaDecision::Compatible {
+                    current: 155,
                     legacy_backfill: false,
                 },
-                (0, SchemaMigrationPolicy::Automatic) => SchemaDecision::Initialize { target: 136 },
+                (0, SchemaMigrationPolicy::Automatic) => SchemaDecision::Initialize { target: 155 },
                 (_, SchemaMigrationPolicy::Automatic) => SchemaDecision::Migrate {
                     from: current,
-                    to: 136,
+                    to: 155,
                 },
                 (_, SchemaMigrationPolicy::ValidateOnly) => SchemaDecision::MigrationRequired {
                     current,
-                    target: 136,
+                    target: 155,
                 },
             };
             assert_eq!(
                 assess_schema_compatibility(&contract, &recognized, &observed, policy),
                 expected,
-                "Unconditional startup requires V136: current={current}, policy={policy:?}",
+                "Unconditional startup requires V155: current={current}, policy={policy:?}",
             );
         }
     }
@@ -393,6 +419,7 @@ proptest! {
 
         prop_assert_eq!(apply_operations(&mut state, &operations), Ok(()));
         prop_assert_eq!(state.applied_prefix, contract.target_version);
+        prop_assert!(state.finished_upgrade);
         prop_assert_eq!(
             state.physically_completed,
             (1..=contract.target_version).collect::<BTreeSet<_>>()
@@ -424,9 +451,11 @@ proptest! {
             apply_operations(&mut state, &operations[..crash_boundary]),
             Ok(())
         );
+        prop_assert_eq!(state.finished_upgrade, state.applied_prefix == contract.target_version);
         let recovery = recovery_plan(&state, contract.target_version);
         prop_assert_eq!(apply_operations(&mut state, &recovery), Ok(()));
         prop_assert_eq!(state.applied_prefix, contract.target_version);
+        prop_assert!(state.finished_upgrade);
         prop_assert_eq!(state.compatibility_version, Some(contract.target_version));
         prop_assert_eq!(
             state.compatibility_digest.as_deref(),
@@ -529,6 +558,9 @@ proptest! {
                         });
                     prop_assert!(bootstraps_compatibility);
                 }
+            }
+            SchemaDecision::Prepare { .. } | SchemaDecision::Prepared { .. } => {
+                prop_assert!(false, "an empty store cannot be prepared");
             }
             SchemaDecision::Reject(incompatibility) => {
                 prop_assert!(false, "valid generated observation rejected: {incompatibility:?}");

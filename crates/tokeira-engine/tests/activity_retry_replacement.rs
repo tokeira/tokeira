@@ -5,9 +5,9 @@
 //! activity fails on worker A, worker A shuts down (its private runtime dies)
 //! while the engine stays alive, and a replacement worker B polling the same
 //! task queue must receive the durably-prepared attempt 2 after its backoff.
-//! v1.31.0 delivers that retry through a durable ActivityRetryTimerTask whose
+//! v1.32.0 delivers that retry through a durable ActivityRetryTimerTask whose
 //! executor re-adds the task to matching's durable backlog
-//! (`timer_queue_active_task_executor.go:522-620 @ v1.31.0`), so a vanished
+//! (`timer_queue_active_task_executor.go:527-625 @ v1.32.0`), so a vanished
 //! worker can never strand it. The engine-side equivalent obligation is the
 //! backoff-delayed publish, which must therefore live on the engine-host
 //! runtime — never on the executor of whichever consumer drove the RPC.
@@ -137,6 +137,7 @@ fn schedule_activity_completion(
         task_token,
         identity: WORKER_IDENTITY.to_owned(),
         commands: vec![Command {
+            event_group_markers: Vec::new(),
             command_type: CommandType::ScheduleActivityTask as i32,
             user_metadata: None,
             attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(
@@ -582,6 +583,7 @@ async fn cancelled_poll_storms_cannot_strand_durable_retries() -> Result<()> {
             task_token: workflow_task.task_token,
             identity: WORKER_IDENTITY.to_owned(),
             commands: vec![Command {
+                event_group_markers: Vec::new(),
                 command_type: CommandType::ScheduleActivityTask as i32,
                 user_metadata: None,
                 attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(

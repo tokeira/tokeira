@@ -69,8 +69,9 @@ Field additions and new enum variants to bring `tokeira-kernel` in line with the
 
   - [x] 6.3 Update `apply_workflow_command` for `ScheduleActivity` in `tokeira/crates/tokeira-kernel/src/kernel.rs`
     - Destructure new timeout fields from `ScheduleActivity` variant
-    - Pass timeout fields through to `ActivityTaskScheduled` event, `ActivityState`, and `DispatchOp::EnqueueActivityTask`
-    - _Requirements: 5.1.5, 5.1.6, 5.2.2, 5.3.2, 5.4.2_
+    - DONE. Validate and normalize the timeouts before checking for a duplicate activity ID. Use the effective values for the event, state and queued dispatch.
+    - Commit subject — feat(conformance): complete Tier 9.44 client misc
+    - _Requirements: 5.1.5, 5.1.6, 5.1.7, 5.2.2, 5.3.2, 5.4.2_
 
 - [x] 7. Checkpoint — Ensure kernel logic compiles and existing behavior is preserved
   - Ensure `cargo check -p tokeira-kernel` passes. Ask the user if questions arise.
@@ -92,7 +93,7 @@ Field additions and new enum variants to bring `tokeira-kernel` in line with the
     - Each sub-strategy generates a `WorkflowState` in the right shape for its command variant, then generates a matching command
     - _Requirements: 6.1.2_
 
-- [x] 9. Implement property tests (Properties 1–3: targeted pass-through properties)
+- [x] 9. Implement properties 1–3 for start fields, activity outcomes and timeout validation
   - [x] 9.1 Write property test for Property 1: Start field pass-through
     - **Property 1: Start field pass-through**
     - Generate arbitrary `StartRequest` applied to `LoadedRun::Absent`, assert `next_state` timeout/retry/attempt fields match `StartRequest`, and `WorkflowExecutionStarted` event carries matching chain metadata, retry, timeout, and attempt fields
@@ -100,13 +101,15 @@ Field additions and new enum variants to bring `tokeira-kernel` in line with the
 
   - [x] 9.2 Write property test for Property 2: Activity resolution event matches variant
     - **Property 2: Activity resolution event matches resolution variant**
-    - Generate arbitrary open run with activity + arbitrary `ActivityResolution` variant, assert transition contains exactly one activity-terminal event matching the resolution variant and fields
+    - DONE. Generate a started activity, set its cancellation request for a canceled response, and check the matching terminal event.
+    - Commit subject — fix(runtime): match v1.31.0 workflow activity retries, timeouts and cancels
     - **Validates: Requirements 4.1.3, 4.1.4**
 
-  - [x] 9.3 Write property test for Property 3: ScheduleActivity timeout pass-through
-    - **Property 3: ScheduleActivity timeout pass-through**
-    - Generate arbitrary `ScheduleActivity` with timeout values in a `WorkflowTaskCompleted`, assert `ActivityTaskScheduled` event, `ActivityState`, and `DispatchOp::EnqueueActivityTask` all carry identical timeout fields
-    - **Validates: Requirements 5.1.5, 5.1.6, 5.2.2, 5.3.2, 5.4.2**
+  - [x] 9.3 Test activity timeout validation and normalization
+    - **Property 3: ScheduleActivity timeout validation and normalization**
+    - DONE. `property_3_schedule_activity_timeout_normalization` checks the missing timeout error and compares effective durations across history, state and dispatch.
+    - Commit subject — feat(conformance): complete Tier 9.44 client misc
+    - **Validates: Requirements 5.1.5, 5.1.6, 5.1.7, 5.2.2, 5.3.2, 5.4.2**
 
 - [x] 10. Implement property tests (Properties 4–10: universal invariants)
   - [x] 10.1 Write property test for Property 4: Event ID contiguity
@@ -126,7 +129,8 @@ Field additions and new enum variants to bring `tokeira-kernel` in line with the
 
   - [x] 10.4 Write property test for Property 7: Closed workflow no-schedule
     - **Property 7: Closed workflow no-schedule**
-    - For any transition where `next_state.status != Running`, assert no `EnqueueWorkflowTask`/`EnqueueActivityTask` in dispatch_ops, `pending_workflow_task` is `None`, and `closed_at` is `Some`
+    - DONE. Check dispatch, pending task and close time for terminal states only. A paused run remains open.
+    - Commit subject — feat: storage fidelity, runtime features 1-3, docs pass
     - **Validates: Requirements 6.4.1, 6.4.2, 6.4.3**
 
   - [x] 10.5 Write property test for Property 8: Last event ID consistency
@@ -141,7 +145,8 @@ Field additions and new enum variants to bring `tokeira-kernel` in line with the
 
   - [x] 10.7 Write property test for Property 10: Request dedup correctness
     - **Property 10: Request dedup correctness**
-    - For Start/Signal commands, assert exactly one `RequestDedupeOp`; for all other commands, assert empty `request_dedupe_ops`
+    - DONE. Check one request ID for each generated external request that records deduplication, and none for the generated internal cases, including ordinary completions.
+    - Commit subject — feat: kernel Feature 3 + crate reference docs
     - **Validates: Requirements 8.2.1, 8.2.2**
 
 - [x] 11. Create golden transition test helpers and success-path tests
@@ -154,13 +159,14 @@ Field additions and new enum variants to bring `tokeira-kernel` in line with the
     - Start from Absent (assert new timeout/retry fields) — _Requirement 7.1_
     - Signal with no pending WFT — _Requirement 7.2_
     - Signal with pending WFT — _Requirement 7.3_
-    - WorkflowTaskStarted with sticky — _Requirement 7.4_
+    - DONE. `workflow_task_started_with_sticky` verifies that a matching poll retains the queue and worker at attempt one. _Requirement 7.4_
+    - Commit subject — feat(conformance): complete Tier 9.44 client misc
     - WorkflowTaskCompleted with ScheduleActivity + StartTimer (assert timeout fields) — _Requirement 7.5_
     - WorkflowTaskCompleted with CompleteWorkflow — _Requirement 7.6_
     - WorkflowTaskCompleted with FailWorkflow — _Requirement 7.7_
     - ActivityResolved Completed — _Requirement 7.8_
     - ActivityResolved TimedOut (new variant) — _Requirement 7.8_
-    - ActivityResolved Canceled (new variant) — _Requirement 7.8_
+    - ActivityResolved Canceled after a request on a started activity — _Requirement 7.8_
     - TimerDue — _Requirement 7.9_
 
   - [x] 11.3 Write golden tests for rejection paths (15 tests)
@@ -174,11 +180,12 @@ Field additions and new enum variants to bring `tokeira-kernel` in line with the
     - WFT Completed not started → `WorkflowTaskNotStarted` — _Requirement 7.10.8_
     - WFT Completed seq mismatch → `WorkflowTaskSeqMismatch` — _Requirement 7.10.9_
     - WFT Completed token mismatch → `WorkflowTaskTokenMismatch` — _Requirement 7.10.10_
-    - ScheduleActivity duplicate → `DuplicateActivityId` — _Requirement 7.10.11_
-    - StartTimer duplicate → `DuplicateTimerId` — _Requirement 7.10.12_
+    - DONE. Duplicate activity and timer tests assert `InvalidCommandAttributes`, the respective causes `SCHEDULE_ACTIVITY_DUPLICATE_ID` and `START_TIMER_DUPLICATE_ID`, and the exact messages. _Requirements: 7.10.11, 7.10.12_
+    - Commit subject — Fail the task for refused commands and read run IDs as v1.32.0
     - ActivityResolved unknown → `UnknownActivity` — _Requirement 7.10.13_
     - TimerDue unknown → `UnknownTimer` — _Requirement 7.10.14_
-    - Commands after close → `CommandsAfterClose` — _Requirement 7.10.15_
+    - DONE. A direct kernel command after a close gives `CommandsAfterClose`. The wire sequence check returns before applying any commands. _Requirement 7.10.15_
+    - Commit subject — Answer completion refusals after the task matches
 
 - [x] 12. Final checkpoint — Ensure all tests pass
   - Run `cargo test -p tokeira-kernel` and ensure all tests pass. Ask the user if questions arise.

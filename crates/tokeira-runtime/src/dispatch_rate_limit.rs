@@ -104,7 +104,7 @@ where
     }
     let deadline = state.entry(key).or_insert(RateDeadline { rate, next: now });
     if deadline.rate.to_bits() != rate.to_bits() {
-        // v1.31.0 swaps the live limiter when config changes. Resetting the
+        // v1.32.0 swaps the live limiter when config changes. Resetting the
         // disposable deadline applies the new value immediately rather than
         // retaining debt from a superseded limiter.
         *deadline = RateDeadline { rate, next: now };

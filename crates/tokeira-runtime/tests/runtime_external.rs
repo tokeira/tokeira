@@ -53,6 +53,7 @@ async fn external_signal_delivery_signals_target_and_resolves_originator() -> Re
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id: namespace_id,
                 target_namespace: None,
                 target_workflow_id: target_id.clone(),
@@ -70,6 +71,7 @@ async fn external_signal_delivery_signals_target_and_resolves_originator() -> Re
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -136,6 +138,8 @@ async fn external_cancel_delivery_requests_cancel_on_target_and_resolves_origina
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
+                child_workflow_only: false,
                 target_namespace_id: namespace_id,
                 target_namespace: None,
                 target_workflow_id: target_id.clone(),
@@ -150,6 +154,7 @@ async fn external_cancel_delivery_requests_cancel_on_target_and_resolves_origina
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -219,6 +224,7 @@ async fn external_signal_cross_namespace_uses_target_namespace() -> Result<()> {
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id: target_ns,
                 target_namespace: None,
                 target_workflow_id: target_id.clone(),
@@ -236,6 +242,7 @@ async fn external_signal_cross_namespace_uses_target_namespace() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -292,6 +299,7 @@ async fn external_signal_not_found_delivers_failed_resolution() -> Result<()> {
             worker_deployment_name: None,
             sticky: None,
             commands: vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                child_workflow_only: false,
                 target_namespace_id: namespace_id,
                 target_namespace: None,
                 target_workflow_id: missing_target.clone(),
@@ -309,6 +317,7 @@ async fn external_signal_not_found_delivers_failed_resolution() -> Result<()> {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;

@@ -121,8 +121,10 @@ in-memory store writes rows from the transition's timer operations, so it needs 
 - **Linking:** add a `reset_run_id: Option<RunId>` field to the base run's execution info
   (base→new) and a `base_execution: Option<BaseExecutionInfo>` to the new run (new→base). Surface
   `ResetRunId`/`OriginalExecutionRunId` in Describe; **fix `first_run_id`** to trace the true first
-  run instead of self (translate.rs:7696). Reuse the existing `original_execution_run_id`
-  propagation (kernel.rs:447).
+  run instead of self (translate.rs:7696). The new run copies the base's
+  `WorkflowExecutionStarted`, and `replay_history_prefix` takes `original_execution_run_id` from
+  it, so the ID stays the same across resets. Every other start names the run itself
+  ([original run](../edge-history-parent-chain/requirements.md#requirement-2-workflowexecutionstarted--original_execution_run_id)).
 - **Persistence atomicity (new for tokeira storage):**
   - `base == current` → **2-run atomic** update (base/current mutation + new snapshot).
   - `base != current` → **3-run atomic** conflict-resolve (base `reset_run_id` link + new snapshot +

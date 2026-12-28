@@ -179,6 +179,7 @@ perform no evaluation. A failure ended by a missing retry policy, a requested ca
 | Missing spec/id, duplicate id, missing rule | Invalid rule request | `INVALID_ARGUMENT`, v1.31.0 message |
 | Rule count remains at maximum | Rule limit | `INVALID_ARGUMENT`, includes max |
 | Namespace missing | Namespace resolution error | Standard namespace status |
+| The database doesn't answer | `WorkflowRuleError::Storage` | `UNAVAILABLE`, as `1.32.0` passes on what its namespace store answers (`service/frontend/namespace_handler.go:703-880 @ v1.32.0`) |
 | Predicate parse/evaluation error | Non-match plus structured log | No RPC/transition error |
 | Trigger called | Target exception | `UNIMPLEMENTED`: `method TriggerWorkflowRule not supported` |
 

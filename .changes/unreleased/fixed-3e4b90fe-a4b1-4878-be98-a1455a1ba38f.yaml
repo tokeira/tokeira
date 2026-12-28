@@ -1,0 +1,5 @@
+kind: fixed
+body: Time-skipping polls, batch starts and Update-with-Start authorize the requested API before looking up the namespace, so a denial reveals no namespace information.
+time: 2026-12-13T16:52:32+00:00
+custom:
+    Slice: 3e4b90fe-a4b1-4878-be98-a1455a1ba38f

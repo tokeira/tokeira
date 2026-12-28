@@ -1,0 +1,5 @@
+kind: fixed
+body: Full workflow and activity pages return a token even at the end of the list. ListClosedWorkflowExecutions accepts the Canceled status filter.
+time: 2026-12-12T18:43:55+00:00
+custom:
+    Slice: e38aab2f-f581-4ce1-80fd-da097add42ac

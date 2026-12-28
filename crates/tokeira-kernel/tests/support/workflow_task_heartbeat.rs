@@ -302,6 +302,7 @@ fn heartbeat_failure_retry_is_fresh_but_history_only_transient_has_no_origin() {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: pending.logical_seq,
@@ -330,6 +331,8 @@ fn heartbeat_failure_retry_is_fresh_but_history_only_transient_has_no_origin() {
     events.extend(started.history_events);
     let pending = started.next_state.pending_workflow_task.unwrap();
     events.push(HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: events.last().unwrap().event_id + 1,
         happened_at: at,
         kind: HistoryEventKind::WorkflowTaskTimedOut {
@@ -392,6 +395,7 @@ fn start_at(state: WorkflowState, at: OffsetDateTime) -> WorkflowState {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 logical_seq: pending.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
                 request_id: "resume-start".into(),
@@ -400,6 +404,7 @@ fn start_at(state: WorkflowState, at: OffsetDateTime) -> WorkflowState {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: state.task_queue.clone(),
                 now: at,
@@ -417,6 +422,7 @@ fn fail_during_pause(
     let pending = state.pending_workflow_task.as_ref().unwrap();
     let command = match path {
         PausedTaskProblem::Failure => Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+            worker_version: None,
             logical_seq: pending.logical_seq,
             started_event_id: pending.started_event_id.unwrap(),
             failure_cause: WorkflowTaskFailedCause::NonDeterminismError,

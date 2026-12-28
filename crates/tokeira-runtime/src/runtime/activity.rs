@@ -10,9 +10,12 @@
 //!
 //! Invariants this slice upholds:
 //! - The broker and `activity_tracking` are delivery aids, never authority. A
-//!   task token is honoured only after its `(schedule_event_id, attempt,
-//!   shard_epoch)` identity is revalidated against durable state, so a stale
-//!   or replayed token cannot mutate a run.
+//!   task token is honoured only after its `(schedule_event_id, attempt)`
+//!   identity is revalidated against durable state, so a stale or replayed
+//!   token cannot mutate a run. The token's shard epoch takes no part in that:
+//!   the home may have moved since the task started, and the write is fenced by
+//!   the lease its owner holds now. A newer epoch than this node's shows only
+//!   that another node is the owner.
 //! - Retry transitions retain canonical eligibility; discovery reconstructs lost
 //!   offers. Start OCC retries retain their request UUID and original acquisition,
 //!   so neither retry nor lost replies can authorize a second start.
@@ -33,15 +36,22 @@ use tokeira_kernel::deadline_after;
 use super::*;
 use crate::{
     ActivityStartOutcome, ActivityTaskStartRequest,
+    activity_discovery::ActivityPollDemand,
     lane::{KernelRejected, LaneHandle},
-    runtime::workflow_task::{
-        ResolvedWorkflowTaskTarget, poller_deployment_version,
-        resolve_workflow_task_target_version, route_activity_task_queue,
+    runtime::{
+        routing_change::settle_activities,
+        workflow_task::{
+            ResolvedWorkflowTaskTarget, poller_deployment_version,
+            resolve_workflow_task_target_version,
+        },
     },
 };
-use tokeira_kernel::{ActivityStartMode, ActivityStartRequest, limits::RunLimitExceeded};
+use tokeira_kernel::{
+    ActivityStartMode, ActivityStartRequest, VersionTarget, limits::RunLimitExceeded,
+};
 use tokeira_observability::OutcomeLabel;
-use tokeira_types::{TaskKind, WorkerTaskClass, WorkerTaskOrigin};
+use tokeira_storage::ConflictsExhausted;
+use tokeira_types::{WorkerTaskClass, WorkerTaskOrigin};
 use tracing::Instrument as _;
 
 #[derive(Clone, Debug)]
@@ -65,7 +75,7 @@ pub(super) fn activity_start_response(
     // Matching builds a duplicate-start response from the scheduled event;
     // history's early same-request branch omits these fresh-only fields.
     // service/matching/matching_engine.go createPollActivityTaskQueueResponse
-    // and service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // and service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     StartedActivityTask {
         replayed,
         priority: merge_priority(state.priority.as_ref(), activity.priority.as_ref()),
@@ -132,38 +142,41 @@ pub(super) fn activity_start_response(
 
 /// Decide whether an activity-start poller should move the workflow deployment.
 ///
-/// Activity starts are stricter than workflow-task starts. Temporal v1.31.0
-/// allows independently-versioned activities, so a differing activity poller
-/// starts a workflow transition only when it is the same deployment the WFT
-/// would currently target, or when it is in that deployment and was dispatched
-/// at a revision strictly newer than the WFT target
-/// (`service/history/api/recordactivitytaskstarted/api.go:188, :283 @
-/// v1.31.0`). Equal revision is intentionally not enough: it represents a
-/// non-backlogged activity whose deployment choice should not pull the workflow
-/// away from its current effective deployment.
+/// A different activity build may be independent of this workflow. Only
+/// the workflow queue's target or a newer revision in that deployment can
+/// move the run (service/history/api/recordactivitytaskstarted/api.go:198-234 @ v1.32.0).
 fn transition_for_polled_activity_task(
     state: &WorkflowState,
     wft_target: &ResolvedWorkflowTaskTarget,
     queue: &QueueKey,
     dispatch_revision: i64,
-) -> Option<tokeira_kernel::WorkerDeploymentVersionRef> {
+) -> Option<VersionTarget> {
     if state.effective_behavior() == tokeira_kernel::VersioningBehavior::Pinned {
         return None;
     }
 
-    let poller_version = poller_deployment_version(queue)?;
-    if state.effective_deployment() == Some(&poller_version) {
+    let poller = poller_deployment_version(queue);
+    if state.effective_deployment() == poller.as_ref() {
         return None;
     }
 
-    let wft_version = wft_target.deployment_version.as_ref()?;
-    let same_deployment = poller_version.deployment_name == wft_version.deployment_name;
-    let ahead_of_wft_revision = dispatch_revision > wft_target.revision_number;
-    (poller_version == *wft_version || (same_deployment && ahead_of_wft_revision))
-        .then_some(poller_version)
+    // Two absent versions agree. A revision can override a different
+    // build only within the same named deployment.
+    let workflow = wft_target.deployment_version.as_ref();
+    let ahead = dispatch_revision > wft_target.revision_number
+        && poller
+            .as_ref()
+            .zip(workflow)
+            .is_some_and(|(worker, target)| worker.deployment_name == target.deployment_name);
+    (poller.as_ref() == workflow || ahead).then(|| VersionTarget::from_deployment(poller))
 }
 
-fn activity_start_rejected_by_in_flight_transition(state: &WorkflowState) -> bool {
+/// Whether the run is moving to another version. No activity of the run starts
+/// until a workflow task completes on that version; the completion then offers
+/// the pending activities again
+/// (service/history/api/recordactivitytaskstarted/api.go:198-240 and
+/// service/history/workflow/workflow_task_state_machine.go:1391-1405 @ v1.32.0).
+pub(crate) fn activity_start_rejected_by_in_flight_transition(state: &WorkflowState) -> bool {
     state
         .versioning_info
         .as_ref()
@@ -173,22 +186,22 @@ fn activity_start_rejected_by_in_flight_transition(state: &WorkflowState) -> boo
 
 /// Refuse to act on an activity of a closed run.
 ///
-/// A closed run keeps its pending activities in state, as v1.31.0 keeps their
-/// infos for Describe, so finding the activity proves nothing. Every v1.31.0
+/// A closed run keeps its pending activities in state, as v1.32.0 keeps their
+/// infos for Describe, so finding the activity proves nothing. Every v1.32.0
 /// activity API checks that the workflow is running before it looks at the
 /// activity and answers `ErrWorkflowCompleted` otherwise
 /// (recordactivitytaskheartbeat/api.go:51-53, respondactivitytaskcompleted/api.go:60,
 /// respondactivitytaskfailed/api.go:61, respondactivitytaskcanceled/api.go:59
-/// @ v1.31.0); the edge renders `RunClosed` as that error.
+/// @ v1.32.0); the edge renders `RunClosed` as that error.
 /// The attempt a worker's response answers: what its task token names, and
 /// that a worker started it.
 ///
 /// The response's lane checks this against the state the response will change,
-/// as v1.31.0 checks the token under the workflow lock
+/// as v1.32.0 checks the token under the workflow lock
 /// (`IsActivityTaskNotFoundForToken`, service/history/api/activity_util.go:58-79;
 /// service/history/api/respondactivitytaskcompleted/api.go:84-86;
 /// service/history/api/respondactivitytaskfailed/api.go:83-85;
-/// service/history/api/respondactivitytaskcanceled/api.go:81-83 @ v1.31.0).
+/// service/history/api/respondactivitytaskcanceled/api.go:81-83 @ v1.32.0).
 /// That function's version checks compare failover versions, which exist only
 /// for replication across clusters; Tokeira has none, so they have no
 /// counterpart here.
@@ -227,7 +240,7 @@ impl ActivityResponseCheck {
 }
 
 /// Whether `activity`'s current attempt is the started attempt a token names
-/// (service/history/api/activity_util.go:58-67 @ v1.31.0).
+/// (service/history/api/activity_util.go:58-67 @ v1.32.0).
 fn activity_answers_token(
     activity: &tokeira_kernel::ActivityState,
     schedule_event_id: i64,
@@ -263,7 +276,7 @@ fn ensure_run_open(state: &WorkflowState) -> Result<()> {
 
 /// Map the runtime's retry-exhaustion reason onto the wire `RetryState`
 /// carried by terminal activity resolutions (`nextBackoffInterval`,
-/// retry.go:96-110 @ v1.31.0).
+/// retry.go:95-109 @ v1.32.0).
 pub(crate) fn exhausted_reason_to_retry_state(reason: RetryExhaustedReason) -> RetryState {
     match reason {
         RetryExhaustedReason::NonRetryableFailure => RetryState::NonRetryableFailure,
@@ -299,7 +312,6 @@ pub(crate) enum ActivityRetryBackoff {
 /// tracking entry's flag, which only helps deliver a cancel to a heartbeat.
 pub(crate) fn activity_retry_decision(
     activity: &tokeira_kernel::ActivityState,
-    retry_policy: Option<&RetryPolicy>,
     failure: &crate::retry::ActivityFailure,
     now: OffsetDateTime,
 ) -> ActivityRetryDecision {
@@ -307,8 +319,8 @@ pub(crate) fn activity_retry_decision(
     // requested cancel → CANCEL_REQUESTED, then schedule-to-start and
     // schedule-to-close timeout failures → TIMEOUT, all before
     // retryability and the backoff
-    // (service/history/workflow/mutable_state_impl.go:6243-6266 @ v1.31.0).
-    let Some(policy) = retry_policy else {
+    // (service/history/workflow/mutable_state_impl.go:6770-6796 @ v1.32.0).
+    let Some(policy) = activity.retry_policy.as_ref() else {
         return ActivityRetryDecision::Terminal(RetryState::RetryPolicyNotSet);
     };
     if activity.cancel_requested {
@@ -317,13 +329,13 @@ pub(crate) fn activity_retry_decision(
     if failure.is_schedule_timeout() {
         return ActivityRetryDecision::Terminal(RetryState::Timeout);
     }
-    // Retry-expiration anchor: the FIRST schedule + schedule-to-close (the
-    // deadline spans the whole retry chain; `retry.go:109-111 @ v1.31.0`).
-    let expiration = activity
-        .schedule_to_close_timeout
-        .filter(|timeout| !timeout.is_zero())
-        .map(|timeout| deadline_after(activity.scheduled_at, timeout));
-    match evaluate_activity_retry(policy, activity.attempt, failure, now, expiration) {
+    match evaluate_activity_retry(
+        policy,
+        activity.attempt,
+        failure,
+        now,
+        activity.retry_expiration(),
+    ) {
         RetryDecision::Retry {
             next_attempt,
             backoff,
@@ -336,8 +348,8 @@ pub(crate) fn activity_retry_decision(
         } => ActivityRetryDecision::Terminal(RetryState::NonRetryableFailure),
         // Rules need storage and must see the reloaded attempt under OCC. Budget
         // exhaustion alone cannot end a retryable failure: pause precedes both
-        // budget checks (service/history/workflow/mutable_state_impl.go:6268-6317,
-        // service/history/workflow/retry.go:96-111 @ v1.31.0).
+        // budget checks (service/history/workflow/mutable_state_impl.go:6795-6841,
+        // service/history/workflow/retry.go:95-110 @ v1.32.0).
         RetryDecision::Exhausted { reason } => ActivityRetryDecision::Retry {
             next_attempt: activity.attempt.saturating_add(1),
             backoff: ActivityRetryBackoff::Exhausted(reason),
@@ -349,54 +361,47 @@ impl<R> TokeiraRuntime<R>
 where
     R: RunRepository + 'static,
 {
-    /// Re-evaluate unversioned activity backlog after a deployment version first
-    /// registers this activity task queue.
+    /// Have each activity that waits on `queue`'s task queue wait for the version
+    /// that its routing names now, if that routing has changed. This is
+    /// [`Self::reroute_waiting_workflow_tasks`] for activities, with the same
+    /// costs and the same rule for a change that a later one overtakes.
     ///
-    /// v1.31.0 reprocesses already-spooled tasks when deployment user data
-    /// changes, so an activity initially classified as independent can become
-    /// dependent on its pinned workflow version before dispatch
-    /// (`TestPinnedWorkflowWithLateActivityPoller`; task-queue user-data change
-    /// handling in `service/matching/task_queue_partition_manager.go @
-    /// v1.31.0`). Tokeira applies the observable behavior to its disposable
-    /// bounded live offers, re-deriving every candidate from
-    /// authoritative run and deployment state.
-    pub async fn reprocess_unversioned_activity_backlog(&self, target: &QueueKey) -> Result<()> {
-        self.activity_discovery
-            .wake_family(target, tokio::time::Instant::now());
+    /// The routing includes the versions that serve the queue: once a pinned
+    /// run's own version polls it, an activity that was independent belongs to
+    /// the pin (service/matching/task_queue_partition_manager.go:2156-2209,2460-2487
+    /// @ v1.32.0). A change also wakes discovery, for activities whose offers
+    /// have expired while no worker of their version polled.
+    pub async fn reroute_waiting_activities(&self, queue: &QueueKey) -> Result<()> {
         let Some(registry) = self.deployment_registry() else {
             return Ok(());
         };
-        let source = QueueKey {
-            namespace_id: target.namespace_id,
-            task_queue: target.task_queue.clone(),
-            task_kind: TaskKind::Activity,
-            deployment: None,
-            build_id: None,
-        };
-
-        let mut routes = std::collections::HashMap::new();
-        for task in self.activity_broker.unversioned_ready_tasks(target).await {
-            let LoadedRun::Existing(state) = self.repo.load_run(task.run_key).await? else {
-                continue;
-            };
-            let (queue, _) = route_activity_task_queue(
-                Some(&registry),
-                &state,
-                task.queue.clone(),
-                task.dispatch_revision,
-            )
+        let listing = registry
+            .routing_after_local_writes(queue.namespace_id)
             .await?;
-            if queue != source {
-                routes.insert(
-                    (task.run_key, task.activity_id.clone(), task.attempt),
-                    queue,
-                );
-            }
+        let name = &queue.task_queue.0;
+        let routing = || {
+            (
+                listing.activity_routing(name),
+                listing.activity_versions(name),
+            )
+        };
+        let Some(waiting) = self
+            .activity_broker
+            .waiting_under_old_routing(queue, listing.sequence(), routing)
+            .await
+        else {
+            return Ok(());
+        };
+        self.activity_discovery
+            .wake_family(queue, tokio::time::Instant::now());
+        if !waiting.is_empty() {
+            self.until_shutdown(settle_activities(
+                self.repo.clone(),
+                self.activity_broker.clone(),
+                waiting,
+                listing,
+            ));
         }
-        self.activity_broker
-            .reroute_unversioned_ready_tasks(target, &routes)
-            .await;
-
         Ok(())
     }
 
@@ -411,29 +416,49 @@ where
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
     ) -> Result<Option<StartedActivityTask>> {
-        self.poll_activity_task_within(queue, worker_identity, timeout_after, None)
-            .await
+        self.poll_activity_task_within(
+            queue,
+            false,
+            worker_identity,
+            timeout_after,
+            None,
+            &super::fixed_poll_wait(timeout_after),
+        )
+        .await
     }
 
     /// Long-poll for an activity task for up to `timeout_after`, then atomically
     /// mark it as started within the caller's deadline.
     ///
-    /// The wait and the start have separate budgets, as in v1.31.0: the wait ends
+    /// The wait and the start have separate budgets, as in v1.32.0: the wait ends
     /// at `timeout_after`, and a task matched before then gets
     /// `POLLED_TASK_START_BUDGET` to start, capped at `caller_deadline`. A start
-    /// that needs a fresh offer goes back to waiting only while the wait lasts.
+    /// that needs a fresh offer goes back to waiting for `rewait()`, which the
+    /// caller computes afresh each time, as v1.32.0's matching computes each
+    /// `pollTask`'s wait and jitter anew
+    /// (`service/matching/matching_engine.go:3036-3050 @ v1.32.0`).
+    ///
+    /// `queue` carries the worker's version, on which its tasks start. With
+    /// `waits_unversioned` the poll waits for the task queue's unversioned work all
+    /// the same, as it does on a sticky queue, which keeps no queue for a version
+    /// (`service/matching/task_queue_partition_manager.go:747-763` and
+    /// `common/tqid/task_queue_id.go:314 @ v1.32.0`).
     pub async fn poll_activity_task_within(
         &self,
         queue: QueueKey,
+        waits_unversioned: bool,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> tokio::time::Duration + Send + Sync),
     ) -> Result<Option<StartedActivityTask>> {
         self.poll_activity_task_until_woken(
             queue,
+            waits_unversioned,
             worker_identity,
             timeout_after,
             caller_deadline,
+            rewait,
             std::future::pending(),
         )
         .await
@@ -446,13 +471,24 @@ where
     pub async fn poll_activity_task_until_woken(
         &self,
         queue: QueueKey,
+        waits_unversioned: bool,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         caller_deadline: Option<tokio::time::Instant>,
+        rewait: &(dyn Fn() -> tokio::time::Duration + Send + Sync),
         wake: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Option<StartedActivityTask>> {
         tokio::pin!(wake);
-        let deadline = tokio::time::Instant::now() + timeout_after;
+        let mut waits_on = queue.clone();
+        if waits_unversioned {
+            waits_on.deployment = None;
+            waits_on.build_id = None;
+        }
+        let mut deadline = tokio::time::Instant::now() + timeout_after;
+        // One demand lasts as long as the poll. A new demand has discovery look at
+        // once, so a poll that gave its demand up after each refused start would
+        // be offered the refused activity again with no time in between.
+        let mut demand = None;
         loop {
             let now = tokio::time::Instant::now();
             if now >= deadline {
@@ -460,7 +496,8 @@ where
             }
             let Some(offer) = self
                 .poll_activity_task_offer_until_woken(
-                    queue.clone(),
+                    &mut demand,
+                    waits_on.clone(),
                     worker_identity.clone(),
                     deadline - now,
                     wake.as_mut(),
@@ -469,14 +506,19 @@ where
             else {
                 return Ok(None);
             };
+            let mut offered = offer.task.clone();
+            if waits_unversioned {
+                // The start takes the worker's version from here.
+                offered.queue = queue.clone();
+            }
             let request = ActivityTaskStartRequest {
-                offered: offer.task.clone(),
+                offered,
                 request_id: offer.request_id,
                 worker: worker_identity.clone(),
             };
-            // One budget covers every owner attempt, as v1.31.0 makes one
+            // One budget covers every owner attempt, as v1.32.0 makes one
             // RecordActivityTaskStarted call under it (`recordActivityTaskStarted`
-            // in `service/matching/matching_engine.go @ v1.31.0`). Bounding the start
+            // in `service/matching/matching_engine.go @ v1.32.0`). Bounding the start
             // by the wait instead would fail a task matched as the wait ends.
             let start_deadline =
                 super::polled_task_start_deadline(tokio::time::Instant::now(), caller_deadline);
@@ -515,8 +557,13 @@ where
             // Keep the offer lease through every ambiguous attempt. A replacement
             // poll must use a different request identity, never recover this one.
             drop(offer);
-            if let Some(task) = outcome.and_then(ActivityStartOutcome::into_task) {
-                return Ok(Some(task));
+            match outcome.map(ActivityStartOutcome::into_task) {
+                Some(Some(task)) => return Ok(Some(task)),
+                // The owner discarded the task, so the poll waits afresh.
+                Some(None) => deadline = tokio::time::Instant::now() + rewait(),
+                // Every owner attempt was ambiguous: the poll goes on within the
+                // wait it already had.
+                None => {}
             }
         }
     }
@@ -568,9 +615,15 @@ where
     /// Poll matching without committing the Started transition.
     ///
     /// The edge uses this narrow seam to evaluate namespace workflow rules at
-    /// the same "about to start" point as v1.31.0. The offer remains only a
+    /// the same "about to start" point as v1.32.0. The offer remains only a
     /// delivery premise; the subsequent start call still revalidates durable
     /// run state and commits atomically.
+    ///
+    /// Each call asks discovery to look at once, and withdraws the request when it
+    /// returns. A caller that polls again after a refused start must keep one
+    /// request for the whole poll, as [`Self::poll_activity_task_until_woken`]
+    /// does. Otherwise discovery offers the refused activity again with no time in
+    /// between.
     pub async fn poll_activity_task_offer(
         &self,
         queue: QueueKey,
@@ -578,6 +631,7 @@ where
         timeout_after: tokio::time::Duration,
     ) -> Result<Option<ActivityTaskOffer>> {
         self.poll_activity_task_offer_until_woken(
+            &mut None,
             queue,
             worker_identity,
             timeout_after,
@@ -586,22 +640,43 @@ where
         .await
     }
 
+    /// Wait for one offer. `demand` is the poll's standing request to discovery:
+    /// it moves to the queue's present home here, and ends when the caller drops it.
+    ///
+    /// The queue's home can leave this node after the edge has sent the poll here. A
+    /// poll that hasn't waited yet then gets [`crate::NotShardOwner`], and its worker
+    /// comes back. In v1.32.0 no poll meets a queue without a home, because each
+    /// matching node loads the queue that it is asked for, whoever owns it
+    /// (`service/matching/matching_engine.go:411-414 @ v1.32.0`). One that has waited
+    /// ends empty, as v1.32.0 ends the polls of a queue that it unloads
+    /// (`service/matching/pri_matcher.go:633-645 @ v1.32.0`).
     async fn poll_activity_task_offer_until_woken(
         &self,
+        demand: &mut Option<ActivityPollDemand>,
         queue: QueueKey,
         worker_identity: WorkerIdentity,
         timeout_after: tokio::time::Duration,
         wake: impl std::future::Future<Output = ()> + Send,
     ) -> Result<Option<ActivityTaskOffer>> {
         self.ready().await?;
-        let home =
-            crate::discovery::QueueHomeProvider::local_home(self.discovery.1.as_ref(), &queue)
-                .ok_or_else(|| anyhow::anyhow!("activity queue home is not active"))?;
-        let _demand = self.activity_discovery.register_poll(
-            queue.clone(),
-            home,
-            tokio::time::Instant::now(),
-        )?;
+        let homes = self.discovery.1.as_ref();
+        let registered = match crate::discovery::QueueHomeProvider::local_home(homes, &queue) {
+            Some(home) => self.activity_discovery.register_poll(
+                queue.clone(),
+                home,
+                tokio::time::Instant::now(),
+            ),
+            None => Err(homes.not_home(&queue).into()),
+        };
+        match registered {
+            // The new registration counts before the old one is released, so to
+            // discovery this is one poll that never went away.
+            Ok(registered) => *demand = Some(registered),
+            Err(error) if demand.is_some() && error.is::<crate::NotShardOwner>() => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
         // A wake ends the wait because other work became pollable, not because
         // the poll timed out, so it records neither outcome.
         let mut woken = false;
@@ -698,6 +773,7 @@ where
         };
         let rule_id = rule.id.clone();
         Ok(Some(Command::PauseActivity(PauseActivityRequest {
+            pause_request_id: String::new(),
             target: ActivityControlTarget::Id(activity.activity_id.clone()),
             identity: rule.created_by_identity.clone(),
             reason: rule.description.clone(),
@@ -741,7 +817,7 @@ where
         request: RequestContext,
     ) -> Result<CommitResult> {
         let activity_id = token.activity_id.clone();
-        let (_, _, home) = self
+        let (_, home) = self
             .validate_activity_token(&token)
             .await
             .inspect_err(|_| {
@@ -752,6 +828,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: crate::worker_stamp(),
                     activity_id,
                     resolution: ActivityResolution::Completed { result },
                     worker_identity,
@@ -864,12 +941,12 @@ where
     ///
     /// `last_heartbeat_details` are the progress a worker reports with the
     /// failure. A retry records them, and their time, as a heartbeat does
-    /// (respondactivitytaskfailed/api.go:87-94 @ v1.31.0); a terminal failure
+    /// (respondactivitytaskfailed/api.go:87-94 @ v1.32.0); a terminal failure
     /// removes the activity, so they have nowhere to go.
     /// `failure_classification` must describe the outer `failure`, including its
-    /// requested delay; causes never affect retryability (service/history/workflow/retry.go:56-68,115-151 @ v1.31.0).
-    /// `RespondActivityTaskFailedById` passes `None`: v1.31.0's frontend drops
-    /// them on that path (frontend/workflow_handler.go:1965-1969).
+    /// requested delay; causes never affect retryability (service/history/workflow/retry.go:55-67;
+    /// common/retrypolicy/retry_policy.go:27-64 @ v1.32.0). `RespondActivityTaskFailedById` passes
+    /// them as well (service/frontend/workflow_handler.go:2028-2033 @ v1.32.0).
     pub async fn fail_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -903,23 +980,17 @@ where
         worker_identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
-        let (activity, workflow_retry_policy, home) =
-            match self.validate_activity_token(&token).await {
-                Ok(validated) => validated,
-                Err(error) => {
-                    runtime_metrics::record_activity_task_failed(OutcomeLabel::Rejected);
-                    return Err(error);
-                }
-            };
+        let (activity, home) = match self.validate_activity_token(&token).await {
+            Ok(validated) => validated,
+            Err(error) => {
+                runtime_metrics::record_activity_task_failed(OutcomeLabel::Rejected);
+                return Err(error);
+            }
+        };
         let activity_id = token.activity_id.clone();
-        let retry_policy = activity.retry_policy.clone().or(workflow_retry_policy);
 
-        let decision = activity_retry_decision(
-            &activity,
-            retry_policy.as_ref(),
-            &failure_classification,
-            self.clock.now(),
-        );
+        let decision =
+            activity_retry_decision(&activity, &failure_classification, self.clock.now());
 
         let retry_state = match decision {
             ActivityRetryDecision::Retry {
@@ -954,7 +1025,7 @@ where
         };
         // Terminal failure: the resolution carries why retries stopped
         // (`RetryActivity` → `AddActivityTaskFailedEvent(..., retryState)`,
-        // respondactivitytaskfailed/api.go:105-118 @ v1.31.0). A cancel that
+        // respondactivitytaskfailed/api.go:105-118 @ v1.32.0). A cancel that
         // committed before the retry could ends the attempt the same way, with
         // the worker's failure, through the same fenced lane transition.
         let result = self
@@ -962,6 +1033,7 @@ where
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: crate::worker_stamp(),
                     activity_id,
                     resolution: ActivityResolution::Failed {
                         failure,
@@ -992,7 +1064,7 @@ where
     /// Resolve an activity as cancelled and notify the owning workflow.
     ///
     /// Rejects an unsolicited response against the fenced durable cancel bit,
-    /// before recording any history (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.31.0).
+    /// before recording any history (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.32.0).
     /// `details` are the worker-reported cancellation payloads recorded on the
     /// resolution. Like the other resolutions, the in-memory tracking entry is
     /// only removed once the kernel actually applies the transition (Applied or
@@ -1020,12 +1092,13 @@ where
         request: RequestContext,
     ) -> Result<CommitResult> {
         let activity_id = token.activity_id.clone();
-        let (_, _, home) = self.validate_activity_token(&token).await?;
+        let (_, home) = self.validate_activity_token(&token).await?;
         let result = self
             .submit_activity_response(
                 &token,
                 home,
                 ActivityResolvedRequest {
+                    worker_version: None,
                     activity_id,
                     resolution: ActivityResolution::Canceled { details },
                     worker_identity,
@@ -1050,7 +1123,7 @@ where
     /// The heartbeat persists progress on durable activity state without
     /// emitting history, matching Temporal's mutable activity-info update.
     /// Its response returns cancel, pause, and reset independently
-    /// (`recordactivitytaskheartbeat/api.go:103-105 @ v1.31.0`).
+    /// (`recordactivitytaskheartbeat/api.go:103-105 @ v1.32.0`).
     /// Volatile tracking remains responsible only for timeout and cooperative
     /// cancellation liveness.
     pub async fn record_activity_heartbeat(
@@ -1074,13 +1147,14 @@ where
         identity: Option<WorkerIdentity>,
     ) -> Result<ActivityHeartbeatOutcome> {
         self.ready().await?;
+        self.refuse_run_elsewhere(token.run_key).await?;
         let mut attempts = 0u32;
         loop {
             // Identity failures are the typed [`ActivityTaskNotFound`] —
-            // v1.31.0 heartbeats reject stale/unknown tokens AND
+            // v1.32.0 heartbeats reject stale/unknown tokens AND
             // not-yet-started activities with `ErrActivityTaskNotFound`
             // (recordactivitytaskheartbeat/api.go:73-75 +
-            // IsActivityTaskNotFoundForToken, activity_util.go:58 @ v1.31.0).
+            // IsActivityTaskNotFoundForToken, activity_util.go:58 @ v1.32.0).
             let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
                 return Err(ActivityTaskNotFound {
                     reason: "run not found for activity heartbeat",
@@ -1088,6 +1162,13 @@ where
                 }
                 .into());
             };
+            // Judged before the attempt, as for every reply
+            // ([`Self::validate_activity_token`]). The attempt below decides the
+            // heartbeat, as in v1.32.0
+            // (service/history/api/recordactivitytaskheartbeat/api.go:55-75 @
+            // v1.32.0), so one from before the home moved is recorded too. The
+            // lease fence below is this node's own.
+            self.ensure_home_answers(self.execution_home(&state), token.shard_epoch)?;
             ensure_run_open(&state)?;
             let Some(current) = state.activities.get(&token.activity_id).cloned() else {
                 return Err(ActivityTaskNotFound {
@@ -1117,16 +1198,13 @@ where
                 }
                 .into());
             }
-            if token.shard_epoch != self.shard_epoch_for_completion(&state).await? {
-                return Err(anyhow!("activity heartbeat shard epoch mismatch"));
-            }
 
             let mut next_state = state.clone();
             next_state.transition_seq = state.transition_seq.next();
             let mut next_activity = current;
             next_activity.heartbeat_details = details.clone();
             // `UpdateActivityProgress` records the time with the details
-            // (mutable_state_impl.go:1964-1966 @ v1.31.0). The same instant
+            // (mutable_state_impl.go:2109-2111 @ v1.32.0). The same instant
             // goes to volatile tracking below, so the deadline the owning node
             // evaluates and the one a new owner restores agree.
             let now = self.clock.now();
@@ -1134,7 +1212,7 @@ where
             // A heartbeat carrying a non-empty identity updates the retry
             // bookkeeping identity, Describe's `LastWorkerIdentity` fallback
             // (`ai.RetryLastWorkerIdentity = req.HeartbeatRequest.Identity`,
-            // recordactivitytaskheartbeat/api.go:79-81 @ v1.31.0; K3).
+            // recordactivitytaskheartbeat/api.go:79-81 @ v1.32.0; K3).
             if let Some(identity) = identity.clone().filter(|identity| !identity.0.is_empty()) {
                 next_activity.retry_last_worker_identity = Some(identity);
             }
@@ -1159,6 +1237,7 @@ where
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: Some(crate::run_growth::run_growth_limits()),
+                current_run_seen: None,
             };
 
             let (bundle, fence) = {
@@ -1196,7 +1275,7 @@ where
                     // durable state loaded above — the kernel's
                     // `cancel_requested` bit is the authority
                     // (`cancelRequested = ai.CancelRequested`,
-                    // recordactivitytaskheartbeat/api.go:83 @ v1.31.0; K4).
+                    // recordactivitytaskheartbeat/api.go:82 @ v1.32.0; K4).
                     let tracking_cancel = match &committed {
                         CommitResult::Applied { new_state } => new_state
                             .activities
@@ -1222,7 +1301,10 @@ where
                 }
                 CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                     if attempts >= self.config.max_occ_retries {
-                        return Err(anyhow!("activity heartbeat OCC exhausted"));
+                        return Err(ConflictsExhausted {
+                            write: "activity heartbeat",
+                        }
+                        .into());
                     }
                     attempts += 1;
                 }
@@ -1236,8 +1318,11 @@ where
     /// Used by RecordActivityTaskHeartbeatById / RespondActivityTask*ById,
     /// where the caller addresses the activity by `(run_key, activity_id)`
     /// instead of presenting a token. Stamps the token with the *live* shard
-    /// epoch so a token minted here is fenced identically to one handed out at
-    /// poll time. Fails with [`ActivityTokenResolutionError::RunClosed`] if the
+    /// epoch, as one handed out at poll time is. Fails with [`NotShardOwner`] in
+    /// [`ActivityTokenResolutionError::Runtime`] while another node holds the
+    /// run's home, whatever the state of the activity, since only the owner
+    /// answers for it. Fails with
+    /// [`ActivityTokenResolutionError::RunClosed`] if the
     /// run is closed, and otherwise with
     /// [`ActivityTokenResolutionError::ActivityNotStarted`] if the activity has
     /// no `started_event_id`, because a not-yet-started activity has no
@@ -1247,21 +1332,18 @@ where
         run_key: RunKey,
         activity_id: &str,
     ) -> std::result::Result<ActivityTaskToken, ActivityTokenResolutionError> {
-        let loaded = self
-            .repo
-            .load_run(run_key)
-            .await
-            .map_err(|error| ActivityTokenResolutionError::Runtime(error.to_string()))?;
-        let LoadedRun::Existing(state) = loaded else {
+        self.refuse_run_elsewhere(run_key).await?;
+        let LoadedRun::Existing(state) = self.repo.load_run(run_key).await? else {
             return Err(ActivityTokenResolutionError::RunNotFound { run_key });
         };
+        let shard_epoch = self.shard_epoch_for_completion(&state).await?;
         // Every by-id verb checks that the run is running before it resolves
         // the activity id, so a closed run answers `ErrWorkflowCompleted` even
         // when its activity is gone or never started
         // (recordactivitytaskheartbeat/api.go:51-53,
         // respondactivitytaskcompleted/api.go:60-61,
         // respondactivitytaskfailed/api.go:61-62,
-        // respondactivitytaskcanceled/api.go:59-60 @ v1.31.0).
+        // respondactivitytaskcanceled/api.go:59-60 @ v1.32.0).
         if !state.is_open() {
             return Err(ActivityTokenResolutionError::RunClosed { run_key });
         }
@@ -1277,10 +1359,6 @@ where
                 activity_id: activity_id.to_string(),
             });
         }
-        let shard_epoch = self
-            .shard_epoch_for_completion(&state)
-            .await
-            .map_err(|error| ActivityTokenResolutionError::Runtime(error.to_string()))?;
         Ok(ActivityTaskToken {
             run_key,
             activity_id: activity_id.to_string(),
@@ -1322,12 +1400,12 @@ where
 
     /// Complete the activity's current attempt, addressed by ID.
     ///
-    /// A response by ID names no attempt: v1.31.0 finds the activity by its ID
+    /// A response by ID names no attempt: v1.32.0 finds the activity by its ID
     /// under the workflow lock and skips the attempt comparison, so the
     /// response applies to whichever attempt is current when it is written,
     /// and a completion fabricates the start of an attempt no worker started
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/respondactivitytaskcompleted/api.go:84-110 @ v1.31.0`).
+    /// `service/history/api/respondactivitytaskcompleted/api.go:84-112 @ v1.32.0`).
     /// The token resolved here only carries the response to its lane; when a
     /// retry moves the attempt on first, the response resolves again.
     pub async fn complete_activity_task_by_id(
@@ -1393,14 +1471,23 @@ where
     /// Fail the activity's current attempt, addressed by ID. An attempt no
     /// worker started refuses the failure
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/respondactivitytaskfailed/api.go:83-85 @ v1.31.0`).
+    /// `service/history/api/respondactivitytaskfailed/api.go:83-85 @ v1.32.0`).
     /// Each resolution decides the retry from the attempt it resolved.
+    ///
+    /// `last_heartbeat_details` is the progress the worker reports with the
+    /// failure. It is recorded exactly as on the call by task token: v1.32.0's
+    /// frontend forwards it on both calls
+    /// (`service/frontend/workflow_handler.go:2028-2033 @ v1.32.0`) and history
+    /// saves it as the activity's progress
+    /// (`service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`).
+    #[allow(clippy::too_many_arguments)]
     pub async fn fail_activity_task_by_id(
         &self,
         run_key: RunKey,
         activity_id: &str,
         failure: Payload,
         failure_classification: crate::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         worker_identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
@@ -1410,6 +1497,7 @@ where
             activity_id,
             failure,
             failure_classification,
+            last_heartbeat_details,
             worker_identity,
             request,
         )
@@ -1424,20 +1512,19 @@ where
         activity_id: &str,
         failure: Payload,
         failure_classification: crate::retry::ActivityFailure,
+        last_heartbeat_details: Option<Payloads>,
         worker_identity: Option<WorkerIdentity>,
         request: RequestContext,
     ) -> Result<()> {
         let mut resolutions = 0u32;
         loop {
             let token = self.by_id_token(&mut held, run_key, activity_id).await?;
-            // v1.31.0's frontend drops `last_heartbeat_details` on the by-ID
-            // path (service/frontend/workflow_handler.go:1965-1969 @ v1.31.0).
             match self
                 .fail_activity_task(
                     token,
                     failure.clone(),
                     failure_classification.clone(),
-                    None,
+                    last_heartbeat_details.clone(),
                     worker_identity.clone(),
                     request.clone(),
                 )
@@ -1452,7 +1539,7 @@ where
     /// Cancel the activity's current attempt, addressed by ID. An attempt no
     /// worker started refuses the cancellation
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0`).
+    /// `service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.32.0`).
     pub async fn cancel_activity_task_by_id(
         &self,
         run_key: RunKey,
@@ -1502,7 +1589,7 @@ where
     /// Record a heartbeat for the activity's current attempt, addressed by ID.
     /// An attempt no worker started refuses the heartbeat
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/recordactivitytaskheartbeat/api.go:73-75 @ v1.31.0`).
+    /// `service/history/api/recordactivitytaskheartbeat/api.go:73-75 @ v1.32.0`).
     pub async fn record_activity_heartbeat_by_id(
         &self,
         run_key: RunKey,
@@ -1540,9 +1627,9 @@ where
     /// token for the (now started) activity.
     ///
     /// `RespondActivityTaskCompletedById` on an unstarted activity does not
-    /// reject: v1.31.0 adds a started event carrying the *completing
+    /// reject: v1.32.0 adds a started event carrying the *completing
     /// caller's* identity and then completes
-    /// (`respondactivitytaskcompleted/api.go:89-105 @ v1.31.0`; the
+    /// (`respondactivitytaskcompleted/api.go:89-107 @ v1.32.0`; the
     /// `isCompletedByID` escape in `IsActivityTaskNotFoundForToken`,
     /// activity_util.go:58-67). Only the completed-by-id verb gets this —
     /// failed/canceled/heartbeat pass a nil `isCompletedByID` and reject.
@@ -1617,7 +1704,7 @@ where
             // started, appended after a scheduled speculative task converts —
             // and passes the transition check. The fabricated start carries the
             // completing caller's identity (respondactivitytaskcompleted/api.go:96
-            // @ v1.31.0).
+            // @ v1.32.0).
             let mut transition = BasicKernel
                 .apply_activity_started(
                     LoadedRun::Existing(state.clone()),
@@ -1626,6 +1713,8 @@ where
                         activity_id: activity_id.to_string(),
                         identity: identity.clone(),
                         principal: request.principal.clone(),
+                        deployment: None,
+                        worker_version: None,
                         mode: ActivityStartMode::CompletedById,
                         now: self.clock.now(),
                     },
@@ -1675,7 +1764,10 @@ where
                 }
                 CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                     if attempts >= self.config.max_occ_retries {
-                        return Err(anyhow!("by-id force start OCC exhausted"));
+                        return Err(ConflictsExhausted {
+                            write: "by-id force start",
+                        }
+                        .into());
                     }
                     attempts += 1;
                 }
@@ -1690,12 +1782,33 @@ where
 
     /// Persist a worker outcome using the acquisition that published its task.
     /// A stale, expired or consumed incarnation is acknowledged without changing
-    /// history; a transient repository error leaves discovery responsible for retry.
+    /// history. A conversion error returns false until the stop commits.
+    /// Discovery retries a failed write under the original acquisition.
     pub async fn resolve_nexus_worker_result(
         &self,
         authority: crate::NexusDeliveryAuthority,
         result: crate::NexusWorkerResult,
     ) -> Result<bool> {
+        // Matching has consumed the route. The call outcome is independent
+        // of subsequent history conversion and OCC (components/nexusoperations/executors.go:339-343,797-801 @ v1.32.0).
+        let down = matches!(
+            &result,
+            crate::NexusWorkerResult::Start(tokeira_kernel::NexusResolution::AttemptFailed { .. })
+                | crate::NexusWorkerResult::Cancel(
+                    tokeira_kernel::NexusCancellationAttemptOutcome::RetryableFailure { .. }
+                )
+        );
+        authority.report_destination(down, self.clock.now());
+        // Count a consumed reply even during a temporary lease lapse.
+        // Only a valid acquisition can commit. On renewal the same
+        // acquisition retries the stop without calling the handler.
+        if let crate::NexusWorkerResult::ConversionFailed(error) = &result
+            && !authority
+                .attempt
+                .retry_nexus_conversion(self.identities.as_ref(), error)
+        {
+            return Ok(false);
+        }
         if !authority.active() {
             return Ok(false);
         }
@@ -1719,6 +1832,11 @@ where
             return Ok(false);
         };
         let command = match (row.incarnation.key.kind, result) {
+            (_, crate::NexusWorkerResult::ConversionFailed(_)) => Command::NexusDeliveryStopped {
+                operation_id: pending.operation_id.clone(),
+                incarnation: row.incarnation,
+                now: self.clock.now(),
+            },
             (
                 tokeira_kernel::OperationKind::NexusStart,
                 crate::NexusWorkerResult::Start(resolution),
@@ -1751,6 +1869,7 @@ where
                 state.run_key,
                 command,
                 crate::lane::OutboundSubmission {
+                    required_parent: None,
                     source_fence: authority.attempt.fence.clone(),
                     attempt: authority.attempt,
                     authority: tokeira_storage::DeliveryGuard::Operation {
@@ -1779,7 +1898,8 @@ where
     ///
     /// Returns `Ok(false)` when the kernel rejects the resolution as stale or
     /// otherwise already-applied. That lets the edge treat duplicate worker
-    /// completions as idempotent success.
+    /// completions as idempotent success. A [`NotShardOwner`] means that nothing is
+    /// written and the run's owner has yet to judge it.
     pub async fn resolve_nexus_operation(
         &self,
         run_key: RunKey,
@@ -1788,20 +1908,81 @@ where
         expected_attempt: Option<u32>,
         resolution: tokeira_kernel::NexusResolution,
     ) -> Result<bool> {
-        match self
-            .submit_for_owned_shard(
-                run_key,
-                Command::NexusOperationResolved(tokeira_kernel::NexusOperationResolvedRequest {
-                    expected_attempt,
-                    operation_id,
-                    scheduled_event_id,
-                    resolution,
-                    now: self.clock.now(),
-                }),
-            )
-            .await
+        // A reset can close the original run between a read and the lane
+        // commit. Retry only a callback rejected by that fence, never a stale
+        // attempt, timeout or mismatched request. The reset prefix preserves
+        // the request ID (operation_id) and scheduled event, both checked by
+        // the kernel again on the current run
+        // (components/nexusoperations/completion.go:199-217,238-247 @ v1.32.0).
+        let callback = match &resolution {
+            tokeira_kernel::NexusResolution::CompletionReceived {
+                namespace_id,
+                workflow_id,
+                ..
+            } if !operation_id.is_empty() => Some(namespace_id.zip(workflow_id.clone())),
+            _ => None,
+        };
+        let command =
+            Command::NexusOperationResolved(tokeira_kernel::NexusOperationResolvedRequest {
+                expected_attempt,
+                operation_id,
+                scheduled_event_id,
+                resolution,
+                now: self.clock.now(),
+            });
+        let retry = callback.map(|target| (target, command.clone()));
+        let mut result = self.submit_for_owned_shard(run_key, command).await;
+        if let Some((target, command)) = retry
+            && let Err(error) = &result
+            && let Some(KernelRejected(rejection)) = error.downcast_ref::<KernelRejected>()
         {
-            Ok(_) => Ok(true),
+            // A deleted original has no identity to recover from storage.
+            // A legacy token can follow a reset only while that run exists.
+            let identity = match rejection {
+                tokeira_kernel::Reject::MissingRun => target,
+                tokeira_kernel::Reject::RunClosed(_) => match target {
+                    Some(identity) => Some(identity),
+                    None => match self.repo.load_run(run_key).await? {
+                        LoadedRun::Existing(original) => {
+                            Some((original.namespace_id, original.workflow_id))
+                        }
+                        LoadedRun::Absent => None,
+                    },
+                },
+                _ => None,
+            };
+            if let Some((namespace_id, workflow_id)) = identity
+                && let Some(current) = self
+                    .repo
+                    .resolve_execution(&ExecutionRef {
+                        namespace_id,
+                        workflow_id,
+                        run_id: None,
+                    })
+                    .await?
+                && current != run_key
+            {
+                result = self.submit_for_owned_shard(current, command).await;
+            }
+        }
+        Self::nexus_answer_recorded(result)
+    }
+
+    /// What the sender of a Nexus answer hears once it has been through the lane of
+    /// its run: whether the run took it, or why the sender has to send it again.
+    fn nexus_answer_recorded(result: Result<CommitResult>) -> Result<bool> {
+        match result {
+            Ok(CommitResult::Applied { .. } | CommitResult::Duplicate) => Ok(true),
+            // The lane tries again after a conflict, and refuses an answer whose
+            // shard has left as [`NotShardOwner`]. A conflict here still means that
+            // nothing is written, and a sender that heard of success would never
+            // send the answer again.
+            Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. }) => {
+                Err(ConflictsExhausted {
+                    write: "Nexus answer",
+                }
+                .into())
+            }
             Err(error)
                 if error
                     .downcast_ref::<crate::lane::KernelRejected>()
@@ -1816,6 +1997,7 @@ where
     /// Record one worker-delivered Nexus cancellation attempt without resolving
     /// the parent operation. The kernel fences both the scheduled operation and
     /// cancel-request event; stale duplicate worker responses are idempotent success.
+    /// A [`NotShardOwner`] means that nothing is written.
     pub async fn record_nexus_cancellation_attempt(
         &self,
         run_key: RunKey,
@@ -1825,7 +2007,7 @@ where
         expected_attempt: u32,
         outcome: tokeira_kernel::NexusCancellationAttemptOutcome,
     ) -> Result<bool> {
-        match self
+        let result = self
             .submit_for_owned_shard(
                 run_key,
                 Command::NexusCancellationAttempted(
@@ -1839,18 +2021,8 @@ where
                     },
                 ),
             )
-            .await
-        {
-            Ok(_) => Ok(true),
-            Err(error)
-                if error
-                    .downcast_ref::<crate::lane::KernelRejected>()
-                    .is_some() =>
-            {
-                Ok(false)
-            }
-            Err(error) => Err(error),
-        }
+            .await;
+        Self::nexus_answer_recorded(result)
     }
 
     /// Atomically transition a polled activity task into the Started state,
@@ -1973,7 +2145,7 @@ where
                 // Temporal checks same-request identity before pause/stamp gates.
                 // Control edits can advance the current stamp after this start;
                 // only the receipt's consumed stamp binds the original request.
-                // service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+                // service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
                 let matching = state
                     .activity_start_receipts
                     .get(&task.activity_id)
@@ -2043,7 +2215,7 @@ where
             // an ephemeral broker offer may already be in flight. Recheck the
             // authoritative pause bits before starting so that stale offer is
             // consumed without defeating either workflow- or activity-level
-            // pause (`PauseActivity`, activity.go:263-284 @ v1.31.0).
+            // pause (`PauseActivity`, activity.go:254-277 @ v1.32.0).
             if state.status == ExecutionStatus::Paused || current.pause_info.is_some() {
                 return Ok(ActivityStartOutcome::Suppressed);
             }
@@ -2057,8 +2229,8 @@ where
             // and options updates (including a task-queue move or a lengthened
             // retry backoff) — bumps the stamp, so an offer published before the
             // change carries a stale stamp and must not start the activity. This
-            // is v1.31.0's `ObsoleteMatchingTask` stamp check
-            // (recordactivitytaskstarted/api.go @ v1.31.0).
+            // is v1.32.0's `ObsoleteMatchingTask` stamp check
+            // (recordactivitytaskstarted/api.go @ v1.32.0).
             if current.stamp != task.stamp {
                 return Ok(ActivityStartOutcome::Stale);
             }
@@ -2069,7 +2241,7 @@ where
             // Ordinary local and forwarded polls evaluate rules immediately
             // before Started. Completion-owned eager starts bypass this gate.
             // Reading durable rules here avoids the frontend admission race and mirrors
-            // `recordactivitytaskstarted/api.go:332-372 @ v1.31.0`. The
+            // `recordactivitytaskstarted/api.go:355-392 @ v1.32.0`. The
             // backoff interval is derived from durable state so a
             // `BackoffInterval` rule created after publication but before
             // start is still enforced.
@@ -2101,46 +2273,29 @@ where
                 return Ok(ActivityStartOutcome::Suppressed);
             }
 
-            // The activity poller is on an activity task queue, but the
-            // transition question is "where would the workflow task route now?"
-            // Temporal reads workflow-task routing when evaluating an activity
-            // start transition (`getDeploymentVersionAndRevisionNumberForWorkflowID`,
-            // recordactivitytaskstarted/api.go:283 @ v1.31.0).
-            let workflow_queue = QueueKey {
-                namespace_id: state.namespace_id,
-                task_queue: state.task_queue.clone(),
-                task_kind: TaskKind::Workflow,
-                // An unversioned run has no durable deployment family yet. In
-                // that case v1.31.0 still looks up the workflow queue's Current
-                // target using the polling activity worker's Deployment before
-                // deciding whether to start a transition and withhold the
-                // activity (`recordactivitytaskstarted/api.go:188-225 @
-                // v1.31.0`). The poller's version is only a registry lookup
-                // hint; the workflow task queue name remains authoritative.
-                deployment: state
-                    .deployment
-                    .clone()
-                    .or_else(|| task.queue.deployment.clone()),
-                build_id: state
-                    .build_id
-                    .clone()
-                    .or_else(|| task.queue.build_id.clone()),
-            };
-            let routing_config = self
-                .load_worker_deployment_routing_config(&state, &workflow_queue)
-                .await?;
-            let wft_target = resolve_workflow_task_target_version(&routing_config, &state);
-            if let Some(target) = transition_for_polled_activity_task(
-                &state,
-                &wft_target,
-                &task.queue,
-                task.dispatch_revision,
-            ) {
-                // Temporal v1.31.0 `recordactivitytaskstarted/api.go:188`
-                // rejects activity starts during/for deployment transitions.
-                // The matching mutable-state path starts the transition and
-                // requests `CreateWorkflowTask`; this kernel command applies
-                // the same transition and schedules a WFT when needed.
+            // Only a redirect of an unpinned activity can move its workflow.
+            // Compare with the workflow queue's winners, even if neither is
+            // in the polling worker's deployment. A pin or same-version poll
+            // needs no registry read.
+            // service/history/api/recordactivitytaskstarted/api.go:198-234,315-342 @ v1.32.0
+            if state.effective_behavior() != tokeira_kernel::VersioningBehavior::Pinned
+                && state.effective_deployment() != poller_deployment_version(&task.queue).as_ref()
+                && let Some(registry) = self.deployment_registry()
+                && let Some(target) = transition_for_polled_activity_task(
+                    &state,
+                    &resolve_workflow_task_target_version(
+                        &registry
+                            .workflow_task_routing_config(state.namespace_id, &state.task_queue.0)
+                            .await?,
+                        &state,
+                    ),
+                    &task.queue,
+                    task.dispatch_revision,
+                )
+            {
+                // Commit the transition before suppressing this offer. The
+                // workflow task completion will replace waiting deliveries.
+                // service/history/workflow/workflow_task_state_machine.go:1391-1405 @ v1.32.0
                 let command = Command::StartDeploymentTransition(
                     tokeira_kernel::StartDeploymentTransitionRequest {
                         target,
@@ -2170,7 +2325,7 @@ where
             // and passes the transition check. A retry-policy start stays
             // transient, with no event until the activity resolves. The polling
             // worker's identity becomes `started_identity`, Describe's primary
-            // `LastWorkerIdentity` source (workflow/activity.go:159 @ v1.31.0).
+            // `LastWorkerIdentity` source (workflow/activity.go:149 @ v1.32.0).
             let now = self.clock.now();
             let mut transition = BasicKernel
                 .apply_activity_started(
@@ -2180,6 +2335,12 @@ where
                         activity_id: task.activity_id.clone(),
                         identity: worker_identity.clone(),
                         principal: None,
+                        // The offer identifies the poller that took this attempt.
+                        // A fresh registry lookup can already point elsewhere
+                        // (service/history/api/recordactivitytaskstarted/api.go:187-193,260-264
+                        // and common/worker_versioning/worker_versioning.go:546-561 @ v1.32.0).
+                        deployment: poller_deployment_version(&task.queue),
+                        worker_version: crate::worker_stamp::poll_stamp(&task.queue),
                         mode: ActivityStartMode::Poll,
                         now,
                     },
@@ -2206,9 +2367,9 @@ where
                 .expect("the kernel keeps the activity it just started");
 
             // Every check that can refuse the start has passed, so a refused
-            // start reads nothing. The read precedes the commit, as v1.31.0 reads
+            // start reads nothing. The read precedes the commit, as v1.32.0 reads
             // the event before it records the start
-            // (`recordactivitytaskstarted/api.go:139-145, 242 @ v1.31.0`). The
+            // (`recordactivitytaskstarted/api.go:139-145, 261 @ v1.32.0`). The
             // event never changes, so a retry after a conflict keeps what the
             // first pass read.
             if scheduled.is_none() {
@@ -2300,9 +2461,9 @@ where
     /// When the read fails, or the history holds no such event, the start
     /// commits nothing: the task goes back to its queue, as when the start's
     /// commit retries run out, and the start answers the read's error, or an
-    /// internal error for the missing event, as v1.31.0 answers
-    /// `ErrMissingActivityScheduledEvent` (`mutable_state_impl.go:109-110,
-    /// 1476-1481 @ v1.31.0`; criterion 2.4).
+    /// internal error for the missing event, as v1.32.0 answers
+    /// `ErrMissingActivityScheduledEvent` (`mutable_state_impl.go:113-114,
+    /// 1609-1614 @ v1.32.0`; criterion 2.4).
     async fn read_scheduled_input(
         &self,
         task: &DispatchableActivityTask,
@@ -2348,35 +2509,50 @@ where
     /// Read what a worker's response needs before it reaches its lane, and
     /// refuse early a token that already cannot be honoured.
     ///
-    /// A token is honoured only if its `(schedule_event_id, attempt)` name the
-    /// live activity's current attempt, a worker started that attempt, AND its
-    /// `shard_epoch` matches the shard's current epoch. The epoch check rejects
-    /// completions from a worker that polled while this node owned the shard
-    /// but is reporting after ownership moved, so a stale owner cannot resolve
-    /// an activity on a shard it no longer owns. Returns the activity state
-    /// plus the workflow-level retry policy (the fallback when the activity
-    /// has no policy of its own) and the run's home.
+    /// A token is honoured if its `(schedule_event_id, attempt)` name the live
+    /// activity's current attempt and a worker started that attempt. Its
+    /// `shard_epoch` never decides that: the home may have moved since the
+    /// attempt started, and v1.32.0 accepts such a response from the shard's new
+    /// owner (service/history/api/respondactivitytaskcompleted/api.go:64-86,
+    /// service/history/api/activity_util.go:58-80 @ v1.32.0). A node that has
+    /// lost the home still changes nothing, because each write is fenced by
+    /// the lease that node believes it holds. Returns the activity state and
+    /// the run's home, which this node must hold.
     ///
     /// This read is not the fence for the attempt: a retry or reset can commit
     /// after it. The response's own write repeats the attempt check against
     /// the state it changes ([`ActivityResponseCheck`] in the lane, and the
     /// retry commit's reload). The read stays because the response needs the
-    /// home, the retry decision's inputs and the epoch check, and because a
-    /// missing run or activity is answered here as a missing task.
+    /// home and the retry decision's inputs, and because a missing run or
+    /// activity is answered here as a missing task.
     ///
     /// Identity failures (gone run/activity, stale `schedule_event_id` or
     /// `attempt`, an attempt no worker started) are the typed
-    /// [`ActivityTaskNotFound`] so the edge can surface v1.31.0's
+    /// [`ActivityTaskNotFound`] so the edge can surface v1.32.0's
     /// `ErrActivityTaskNotFound` (`RespondActivityTask*` /
     /// `RecordActivityTaskHeartbeat` all funnel token mismatches there via
-    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58-79 @ v1.31.0). The
-    /// epoch check stays an internal error: it is tokeira placement fencing,
-    /// not a Temporal-visible condition.
+    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58-79 @ v1.32.0).
+    ///
+    /// A home that another node holds is [`NotShardOwner`], which the worker
+    /// retries. It is judged before the identity, because only the owner answers
+    /// for a task, as v1.32.0's history node finds its shard before it loads the
+    /// run (service/history/handler.go:426 @ v1.32.0). A node whose lease was taken
+    /// without its knowing can pass that check, and its refusal is still the
+    /// owner's: the store is read after the reply arrived, so it holds the start
+    /// that gave out the token, and an attempt that has ended stays ended.
+    ///
+    /// A reset is the exception. It starts the activity again at attempt 1 under
+    /// the same scheduled event, so a late reply to the first attempt 1 also
+    /// names the new one. If the new one runs, the reply is taken for its reply,
+    /// as in v1.32.0, whose token check compares the same three values
+    /// (service/history/workflow/activity.go:319, 403,
+    /// service/history/api/activity_util.go:58-80 @ v1.32.0).
     async fn validate_activity_token(
         &self,
         token: &ActivityTaskToken,
-    ) -> Result<(tokeira_kernel::ActivityState, Option<RetryPolicy>, ShardId)> {
+    ) -> Result<(tokeira_kernel::ActivityState, ShardId)> {
         self.ready().await?;
+        self.refuse_run_elsewhere(token.run_key).await?;
         let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
             return Err(ActivityTaskNotFound {
                 reason: "run not found for activity token",
@@ -2384,6 +2560,8 @@ where
             }
             .into());
         };
+        let home = self.execution_home(&state);
+        self.ensure_home_answers(home, token.shard_epoch)?;
         ensure_run_open(&state)?;
         let Some(activity) = state.activities.get(&token.activity_id).cloned() else {
             return Err(ActivityTaskNotFound {
@@ -2393,14 +2571,7 @@ where
             .into());
         };
         activity_answers_token(&activity, token.schedule_event_id, token.attempt)?;
-        if token.shard_epoch != self.shard_epoch_for_completion(&state).await? {
-            return Err(anyhow!("activity shard epoch mismatch"));
-        }
-        Ok((
-            activity,
-            state.retry_policy.clone(),
-            self.execution_home(&state),
-        ))
+        Ok((activity, home))
     }
 
     /// Re-dispatch an activity at its next attempt after a retryable failure.
@@ -2569,8 +2740,8 @@ pub(crate) enum ActivityRetryOutcome {
 /// eligibility tracking evaluates rules and routes delivery at the deadline; discovery
 /// reconstructs offers. The timeout scanner uses the same transition when a
 /// fired attempt timeout is retryable (`RetryActivity` →
-/// `UpdateActivityInfoForRetries`, service/history/workflow/mutable_state_impl.go:6322-6333,
-/// service/history/workflow/activity.go:63-97 @ v1.31.0). The reload-and-recheck OCC loop guards against a concurrent
+/// `UpdateActivityInfoForRetries`, service/history/workflow/mutable_state_impl.go:6846-6857,
+/// service/history/workflow/activity.go:59-90 @ v1.32.0). The reload-and-recheck OCC loop guards against a concurrent
 /// resolution: if the target no longer matches the current `(attempt,
 /// schedule_event_id)` the retry is abandoned with an error, and a commit
 /// conflict is retried up to `max_occ_retries`.
@@ -2588,7 +2759,7 @@ where
     let run_key = target.run_key;
     let activity_id = target.activity_id;
     // The failure is stored cut to the stored activity failure limit, as
-    // v1.31.0 stores it, before anything reads it (`run-growth-limits`
+    // v1.32.0 stores it, before anything reads it (`run-growth-limits`
     // criterion 2.8).
     let failure = failure.map(|failure| {
         crate::run_growth::stored_activity_failure(
@@ -2624,7 +2795,7 @@ where
             // names. This reload is the transition's base, fenced by its
             // sequence, so the check holds for the state the retry changes
             // (service/history/api/respondactivitytaskfailed/api.go:83-85,
-            // service/history/api/activity_util.go:58-67 @ v1.31.0).
+            // service/history/api/activity_util.go:58-67 @ v1.32.0).
             activity_answers_token(
                 &current,
                 target.expected_schedule_event_id,
@@ -2639,7 +2810,7 @@ where
         // after the caller decided to retry. The caller then resolves this
         // attempt with its original failure kind, through its own terminal
         // fence, instead of advancing it (`RetryActivity` checks the cancel
-        // first, mutable_state_impl.go:6246-6248 @ v1.31.0).
+        // first, mutable_state_impl.go:6773-6775 @ v1.32.0).
         if current.cancel_requested {
             return Ok(ActivityRetryOutcome::CancelRequested);
         }
@@ -2650,8 +2821,8 @@ where
         // Worker failure first records completion time; the timeout caller does
         // not. Neither has advanced ScheduledTime or Attempt at this point
         // (service/history/api/respondactivitytaskfailed/api.go:104-105,
-        // service/history/timer_queue_active_task_executor.go:300-302,
-        // service/history/workflow/matcher/activity_evaluator.go:240-260 @ v1.31.0).
+        // service/history/timer_queue_active_task_executor.go:305-307,
+        // service/history/workflow/matcher/activity_evaluator.go:240-260 @ v1.32.0).
         if target.timeout.is_none() {
             next_activity.last_attempt_complete_time = Some(completed_at);
         }
@@ -2673,7 +2844,7 @@ where
         // budget can reach terminal resolution only after this reloaded state
         // proves no pause applies; that path writes nothing here and uses the
         // caller's original terminal fence, just as the cancellation recheck does
-        // (service/history/workflow/mutable_state_impl.go:6272-6319 @ v1.31.0).
+        // (service/history/workflow/mutable_state_impl.go:6799-6843 @ v1.32.0).
         let backoff = match backoff {
             ActivityRetryBackoff::Delay(delay) => delay,
             ActivityRetryBackoff::Exhausted(reason) if !paused => {
@@ -2694,48 +2865,47 @@ where
         // the last worker-reported completion, even if absent. BackoffInterval
         // rules and options updates read that separate durable anchor
         // (service/history/api/respondactivitytaskfailed/api.go:104,
-        // service/history/timer_queue_active_task_executor.go:302,
-        // service/history/workflow/activity.go:74,248 @ v1.31.0).
+        // service/history/timer_queue_active_task_executor.go:307,
+        // service/history/workflow/activity.go:70,239 @ v1.32.0).
         let dispatch_at = deadline_after(completed_at, backoff);
-        next_activity.current_attempt_scheduled_at = Some(dispatch_at);
+        // A pause suppresses dispatch via pause_info. Keep the last schedule
+        // for Describe until unpause supplies a new one
+        // (service/history/workflow/mutable_state_impl.go:6804-6818 @ v1.32.0).
+        if !paused {
+            next_activity.current_attempt_scheduled_at = Some(dispatch_at);
+        }
         // The failed attempt's failure is durable retry bookkeeping,
         // surfaced by Describe as LastFailure and by the next
         // ActivityTaskStarted's last_failure (`RetryLastFailure`,
-        // activity.go:82 @ v1.31.0).
+        // activity.go:75 @ v1.32.0).
         if let Some(failure) = failure.clone() {
             next_activity.last_failure = Some(failure);
         }
         // `ai.RetryLastWorkerIdentity = ai.StartedIdentity` — the FAILING
         // attempt's starter, not the request identity; `started_identity`
         // itself is deliberately NOT cleared
-        // (`UpdateActivityInfoForRetries`, activity.go:81 @ v1.31.0).
+        // (`UpdateActivityInfoForRetries`, activity.go:74 @ v1.32.0).
         next_activity.retry_last_worker_identity = next_activity.started_identity.clone();
         // A failure that carries heartbeat details records them as a
         // heartbeat does, before the retry applies any pending heartbeat reset
         // (`UpdateActivityProgress` ahead of `RetryActivity`,
-        // respondactivitytaskfailed/api.go:87-105 @ v1.31.0).
+        // respondactivitytaskfailed/api.go:87-105 @ v1.32.0).
         if let Some(details) = progress.clone() {
             next_activity.heartbeat_details = Some(details);
             next_activity.last_heartbeat_at = Some(completed_at);
         }
         // Reset-heartbeat applies to the NEXT instance, never destructively to
         // a still-running worker. Retry preparation is the point at which
-        // v1.31.0 clears those details and their time, then always consumes
+        // v1.32.0 clears those details and their time, then always consumes
         // both reset flags so a later retry cannot repeat the reset side
-        // effects (`UpdateActivityInfoForRetries`, activity.go:63-97 @
-        // v1.31.0). Without a reset, the retry keeps both.
+        // effects (`UpdateActivityInfoForRetries`, activity.go:59-90 @
+        // v1.32.0). Without a reset, the retry keeps both.
         if next_activity.reset_heartbeats {
             next_activity.heartbeat_details = None;
             next_activity.last_heartbeat_at = None;
         }
         next_activity.activity_reset = false;
         next_activity.reset_heartbeats = false;
-        // A paused park has no eligibility time; the unpause transition
-        // re-anchors it (service/history/workflow/mutable_state_impl.go:6278-6289 @
-        // v1.31.0).
-        if paused {
-            next_activity.current_attempt_scheduled_at = None;
-        }
         next_state
             .activities
             .insert(activity_id.to_string(), next_activity.clone());
@@ -2745,7 +2915,7 @@ where
         let dispatch_ops = match &dispatch_task {
             // A retryable failure advances and clears the running attempt, but
             // a paused activity is parked without a retry timer or dispatch
-            // (`RetryActivity`, mutable_state_impl.go:6278-6289 @ v1.31.0).
+            // (`RetryActivity`, mutable_state_impl.go:6805-6813 @ v1.32.0).
             None => SmallVec::new(),
             Some(task) => smallvec![DispatchOp::EnqueueActivityTask {
                 queue: task.queue.clone(),
@@ -2756,7 +2926,7 @@ where
                 stamp: task.stamp,
                 // The durable eligibility time: storage keeps the row from the
                 // commit but the delivery queries surface it only once due —
-                // the persisted analog of v1.31.0's retry timer firing time.
+                // the persisted analog of v1.32.0's retry timer firing time.
                 dispatch_at,
                 schedule_to_close_timeout: next_activity.schedule_to_close_timeout,
                 schedule_to_start_timeout: next_activity.schedule_to_start_timeout,
@@ -2777,6 +2947,7 @@ where
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: Some(crate::run_growth::run_growth_limits()),
+            current_run_seen: None,
         };
 
         // Same fence as start_activity_task (`bundle-lease-fence`).
@@ -2808,6 +2979,8 @@ where
             );
         }
         crate::outbound::driver::Attempt {
+            nexus_retry: None,
+            place: None,
             acquisition: acquisition.clone(),
             fence: fence.clone(),
         }
@@ -2849,7 +3022,10 @@ where
             }
             CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                 if attempts >= deps.max_occ_retries {
-                    return Err(anyhow!("activity retry OCC exhausted"));
+                    return Err(ConflictsExhausted {
+                        write: "activity retry",
+                    }
+                    .into());
                 }
                 attempts += 1;
             }
@@ -2858,12 +3034,8 @@ where
     }
 }
 
-/// Build the dispatchable envelope for an activity's current unstarted
-/// attempt exactly as the retry commit publishes it: queue coordinates from
-/// the activity with workflow-level fallback, the workflow's routing
-/// revision, the live stamp, the field-wise merged Priority, and no runtime
-/// delivery order. Shared by the retry commit and durable reconciliation so
-/// envelope construction cannot diverge between them.
+/// Retry and reconciliation must publish the same current attempt, including
+/// its build directive, stamp and priority. Delivery order is local to the broker.
 pub(crate) fn activity_dispatch_task(
     run_key: RunKey,
     state: &WorkflowState,
@@ -2871,16 +3043,7 @@ pub(crate) fn activity_dispatch_task(
 ) -> DispatchableActivityTask {
     DispatchableActivityTask {
         run_key,
-        queue: QueueKey {
-            namespace_id: state.namespace_id,
-            task_queue: activity.task_queue.clone(),
-            task_kind: tokeira_types::TaskKind::Activity,
-            deployment: activity
-                .deployment
-                .clone()
-                .or_else(|| state.deployment.clone()),
-            build_id: activity.build_id.clone().or_else(|| state.build_id.clone()),
-        },
+        queue: state.activity_dispatch_queue(activity),
         activity_id: activity.activity_id.clone(),
         schedule_event_id: activity.schedule_event_id,
         attempt: activity.attempt,
@@ -2919,17 +3082,17 @@ pub(crate) enum ActivityDispatchPreparation {
 
 /// The attempt's backoff interval, derived from durable state alone.
 ///
-/// `ScheduledTime - LastAttemptCompleteTime`, exactly how v1.31.0 evaluates
+/// `ScheduledTime - LastAttemptCompleteTime`, exactly how v1.32.0 evaluates
 /// `BackoffInterval` rules from mutable state; the first attempt is a
 /// recognized-but-absent value (every `BackoffInterval` predicate is a clean
 /// non-match, `compareBackoffInterval` returns `(false, nil)` before
 /// reading `LastAttemptCompleteTime`, service/history/workflow/matcher/activity_evaluator.go:245-253
-/// @ v1.31.0). NEVER substitute zero for `None`: `BackoffInterval = 0` would
+/// @ v1.32.0). NEVER substitute zero for `None`: `BackoffInterval = 0` would
 /// then incorrectly match. Later attempts measure whole seconds from the last
 /// worker failure, or the Unix epoch when no worker has reported a failure:
 /// a timeout preserves the completion timestamp, and nil `AsTime()` is the epoch
-/// (service/history/timer_queue_active_task_executor.go:302,
-/// service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+/// (service/history/timer_queue_active_task_executor.go:307,
+/// service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
 /// The same nil-to-epoch conversion applies to the scheduled timestamp. This
 /// matcher does not validate whether the activity has enough state to dispatch;
 /// the storage dispatch derivation checks that independently.
@@ -3018,8 +3181,10 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
         if dispatch_at > now {
             return Ok(Preparation::NotYetDispatchable);
         }
-        // Fired schedule deadlines belong to timeout processing; republishing
-        // would race the resolution that must terminally close the attempt.
+        // Republishing would race timeout processing. Use the live timer
+        // deadlines here, since the original retry limit only bounds backoff
+        // (service/history/workflow/timer_sequence.go:334-363 and
+        // service/history/workflow/mutable_state_impl.go:6831-6841 @ v1.32.0).
         if let Some(timeout) = current.schedule_to_close_timeout
             && !timeout.is_zero()
             && deadline_after(current.scheduled_at, timeout) <= now
@@ -3058,7 +3223,7 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
                 .await?;
             captured.validate(&deps.shard_owner)?;
             // The retry timer supplies matching at its due time
-            // (service/history/workflow/task_generator.go:567-577 @ v1.31.0).
+            // (service/history/workflow/task_generator.go:570-580 @ v1.32.0).
             // Discovery remains the durable backstop; broker deduplication
             // tolerates either path arriving first.
             if let Some(delivery) = &deps.delivery {
@@ -3084,8 +3249,12 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
         let mut next_state = state.clone();
         next_state.transition_seq = state.transition_seq.next();
         let mut next_activity = current;
+        // The pause fences the offer. Its unpause resolves the build afresh
+        // (service/history/transfer_queue_active_task_executor.go:276 @ v1.32.0).
         next_activity.stamp += 1;
-        next_activity.current_attempt_scheduled_at = None;
+        next_activity.worker_versioning.offered_build = None;
+        // The rule blocks publication without rescheduling the attempt
+        // (service/history/workflow/activity.go:245-275 @ v1.32.0).
         next_activity.pause_info = Some(pause_info_for_rule(rule, now));
         next_state
             .activities
@@ -3102,6 +3271,7 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: Some(crate::run_growth::run_growth_limits()),
+            current_run_seen: None,
         };
         captured.validate(&deps.shard_owner)?;
         let bundle = captured.acquisition.shard_id;
@@ -3131,7 +3301,10 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
             }
             CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. } => {
                 if attempts >= deps.max_occ_retries {
-                    return Err(anyhow!("workflow-rule retry-timer pause OCC exhausted"));
+                    return Err(ConflictsExhausted {
+                        write: "workflow-rule retry-timer pause",
+                    }
+                    .into());
                 }
                 attempts += 1;
             }
@@ -3141,7 +3314,7 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         collections::{BTreeMap, HashSet},
         sync::Arc,
@@ -3164,7 +3337,10 @@ mod tests {
         WorkflowRuleRecord, WorkflowRuleTrigger, WorkflowType,
     };
 
-    use crate::{RegisterPolledDeployment, SetCurrent};
+    use crate::{
+        RegisterPolledDeployment, SetCurrent,
+        runtime::{start_routing_tests::settle, workflow_task::route_activity_task_queue},
+    };
 
     use super::*;
 
@@ -3228,6 +3404,7 @@ mod tests {
     fn open_state(info: Option<WorkflowVersioningInfo>) -> WorkflowState {
         WorkflowState {
             activity_start_receipts: std::collections::BTreeMap::new(),
+            inherited_build_id: None,
             used_worker_deployment_versions: Some(Vec::new()),
             completed_update_count: 0,
             signal_count: 0,
@@ -3252,6 +3429,8 @@ mod tests {
             previous_started_event_id: 0,
             workflow_task_attempt: 1,
             workflow_task_attempts_since_last_success: 0,
+            workflow_task_build: None,
+            workflow_task_redirect_counter: 0,
             last_workflow_task_problem: None,
             sticky: None,
             pause_info: None,
@@ -3279,11 +3458,13 @@ mod tests {
             activities: BTreeMap::new(),
             timers: BTreeMap::new(),
             children: BTreeMap::new(),
+            closed_children_for_describe: None,
             pending_external_signals: BTreeMap::new(),
             pending_external_cancels: BTreeMap::new(),
             pending_updates: BTreeMap::new(),
             admitted_updates: HashSet::new(),
             history_admitted_updates: Default::default(),
+            held_update_callbacks: Default::default(),
             completed_updates: Default::default(),
             pending_nexus_operations: BTreeMap::new(),
             completion_callbacks: Vec::new(),
@@ -3333,7 +3514,10 @@ mod tests {
             behavior: VersioningBehavior::AutoUpgrade,
             deployment_version: Some(version_ref("deployment", "current")),
             versioning_override: Some(VersioningOverride::AutoUpgrade),
-            version_transition: Some(version_ref("deployment", "transition")),
+            version_transition: Some(VersionTarget::Deployment(version_ref(
+                "deployment",
+                "transition",
+            ))),
             revision_number: 10,
             continue_as_new_initial_versioning_behavior:
                 ContinueAsNewVersioningBehavior::Unspecified,
@@ -3367,7 +3551,7 @@ mod tests {
         }
     }
 
-    async fn register_activity_version(
+    pub(in crate::runtime) async fn register_activity_version(
         registry: &DeploymentRegistry,
         namespace_id: NamespaceId,
         deployment_name: &str,
@@ -3387,7 +3571,7 @@ mod tests {
             .expect("register activity worker deployment version");
     }
 
-    async fn set_current_activity_version(
+    pub(in crate::runtime) async fn set_current_activity_version(
         registry: &DeploymentRegistry,
         namespace_id: NamespaceId,
         deployment_name: &str,
@@ -3411,9 +3595,12 @@ mod tests {
     /// and header from.
     fn scheduled_event(activity: &tokeira_kernel::ActivityState) -> tokeira_kernel::HistoryEvent {
         tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: activity.schedule_event_id,
             happened_at: activity.scheduled_at,
             kind: HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 workflow_task_completed_event_id: activity.schedule_event_id - 1,
                 activity_id: activity.activity_id.clone(),
                 activity_type: activity.activity_type.clone(),
@@ -3435,7 +3622,18 @@ mod tests {
         repo: &InMemoryStore,
         details: Option<Payloads>,
     ) -> (WorkflowState, ActivityTaskToken, QueueKey) {
+        seed_started_with_policies(runtime, repo, details, Some(retry_policy()), None).await
+    }
+
+    async fn seed_started_with_policies(
+        runtime: &TokeiraRuntime<InMemoryStore>,
+        repo: &InMemoryStore,
+        details: Option<Payloads>,
+        policy: Option<RetryPolicy>,
+        workflow: Option<RetryPolicy>,
+    ) -> (WorkflowState, ActivityTaskToken, QueueKey) {
         let mut state = open_state(None);
+        state.retry_policy = workflow;
         let count = runtime.shard_owner.read().unwrap().shard_count();
         if count > 1 {
             let home = runtime.execution_home(&state);
@@ -3443,17 +3641,19 @@ mod tests {
         }
         let run_key = state.run_key;
         // Anchor at real time: the retry path measures the schedule-to-close
-        // retry-expiration against `OffsetDateTime::now_utc()` (retry.go:108-110
-        // @ v1.31.0), so a fixed-epoch anchor would classify every retry as
+        // retry-expiration against `OffsetDateTime::now_utc()` (retry.go:107-109
+        // @ v1.32.0), so a fixed-epoch anchor would classify every retry as
         // expired.
         let scheduled_at = OffsetDateTime::now_utc();
         let started_at = scheduled_at + Duration::seconds(1);
         let activity = tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".to_string(),
             activity_type: "activity-type".to_string(),
@@ -3464,12 +3664,13 @@ mod tests {
             retired_input: Default::default(),
             retired_header: Default::default(),
             attempt: 1,
-            retry_policy: Some(retry_policy()),
+            retry_policy: policy,
             schedule_to_close_timeout: Some(Duration::minutes(5)),
             schedule_to_start_timeout: Some(Duration::seconds(30)),
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(10)),
             scheduled_at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(scheduled_at),
             started_at: Some(started_at),
             started_event_id: Some(8),
@@ -3502,6 +3703,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
@@ -3571,9 +3773,11 @@ mod tests {
         let activity = tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".to_string(),
             activity_type: "activity-type".to_string(),
@@ -3590,6 +3794,7 @@ mod tests {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(10)),
             scheduled_at,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: Some(scheduled_at),
             started_at: None,
             started_event_id: None,
@@ -3653,6 +3858,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
@@ -3666,7 +3872,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn late_pinned_activity_poller_reprocesses_unversioned_ready_task() {
+    async fn a_legacy_activity_poll_records_an_independent_build() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (_, _, mut task) = seed_scheduled_activity(&runtime, &repo).await;
+        task.queue.build_id = Some(RuntimeBuildId("independent".into()));
+        runtime
+            .start_activity_task(
+                &task,
+                Uuid::new_v4(),
+                tokio::time::Instant::now(),
+                &WorkerIdentity("worker".into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let LoadedRun::Existing(run) = repo.load_run(task.run_key).await.unwrap() else {
+            panic!("missing run");
+        };
+        let worker = &run.activities[&task.activity_id].worker_versioning;
+        assert_eq!(
+            worker.assignment,
+            Some(tokeira_kernel::state::ActivityBuildAssignment::Independent(
+                RuntimeBuildId("independent".into())
+            ))
+        );
+        assert!(worker.last_deployment.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_late_poll_of_the_pin_takes_its_activity_from_unversioned_workers() {
         let repo = Arc::new(InMemoryStore::default());
         let runtime = TokeiraRuntime::new(
             repo.clone(),
@@ -3699,9 +3934,10 @@ mod tests {
             ..source.clone()
         };
         runtime
-            .reprocess_unversioned_activity_backlog(&target)
+            .reroute_waiting_activities(&target)
             .await
-            .expect("reprocess late activity membership");
+            .expect("reroute after a late activity membership");
+        settle().await;
 
         assert_eq!(
             runtime.activity_broker.backlog_stats(&source).await.count,
@@ -3736,7 +3972,10 @@ mod tests {
         let registry = runtime
             .deployment_registry()
             .expect("deployment registry configured");
-        let state = auto_upgrade_state("v1");
+        let mut state = auto_upgrade_state("v1");
+        // The run moved to v1 when the registry's first change made it current.
+        let info = state.versioning_info.as_mut().expect("a versioned run");
+        info.revision_number = 1;
         let namespace_id = state.namespace_id;
         for build_id in ["v1", "v2"] {
             register_activity_version(
@@ -3781,8 +4020,189 @@ mod tests {
         assert!(after_revision > before_revision);
     }
 
+    // A pinned activity belongs to its version's statistics only where that
+    // version polls. Elsewhere it is routed, and counted, as unpinned
+    // (service/matching/task_queue_partition_manager.go:2186-2239 @ v1.32.0).
     #[tokio::test]
-    async fn unversioned_run_uses_activity_poller_family_to_find_workflow_current() {
+    async fn a_pinned_activity_counts_for_its_version_only_where_it_polls() {
+        for pinned_version_polls in [false, true] {
+            for current in [None, Some("current")] {
+                let repo = Arc::new(InMemoryStore::default());
+                let registry = DeploymentRegistry::new(repo, Default::default());
+                let state = pinned_state();
+                let namespace_id = state.namespace_id;
+                let register = async |build_id| {
+                    register_activity_version(
+                        &registry,
+                        namespace_id,
+                        "deployment",
+                        build_id,
+                        "activity-task-queue",
+                    )
+                    .await;
+                };
+                if pinned_version_polls {
+                    register("pinned").await;
+                }
+                if let Some(current) = current {
+                    register(current).await;
+                    set_current_activity_version(&registry, namespace_id, "deployment", current)
+                        .await;
+                }
+                let source = QueueKey {
+                    namespace_id,
+                    ..activity_queue(None, None)
+                };
+                let (queue, dispatch_revision) =
+                    route_activity_task_queue(Some(&registry), &state, source, 0)
+                        .await
+                        .unwrap();
+                let broker = InMemoryActivityBroker::default();
+                let task = DispatchableActivityTask {
+                    run_key: state.run_key,
+                    queue: queue.clone(),
+                    activity_id: "activity".into(),
+                    schedule_event_id: 5,
+                    attempt: 1,
+                    stamp: 0,
+                    dispatch_revision,
+                    priority: None,
+                    order: None,
+                };
+                broker.publish_activity_task(task, None).await.unwrap();
+                let (polled, matched) = crate::scope_poll_match(
+                    None,
+                    broker.poll_activity_task(&queue, tokio::time::Duration::ZERO),
+                )
+                .await;
+                assert!(polled.unwrap().is_some());
+                let backlog = matched.unwrap().backlog;
+                let own = usize::from(pinned_version_polls);
+                assert_eq!(
+                    (backlog.default.total().0, backlog.own.total().0),
+                    (1 - own, own),
+                    "{queue:?}"
+                );
+            }
+        }
+    }
+
+    // A run that has just moved to v2 at revision 10 sends its activities to v2,
+    // although the activity queue has only heard of v1 at a lower revision.
+    // Another deployment's routing decides for itself, and an unversioned queue
+    // always uses the default workers
+    // (service/matching/task_queue_partition_manager.go:2214-2240,2355-2374 @ v1.32.0).
+    #[tokio::test]
+    async fn an_activity_keeps_the_version_of_a_run_that_is_ahead_of_its_queue() {
+        for (deployment, current, own_revision, expected) in [
+            ("deployment", Some("v1"), 10, (Some("v2"), 10)),
+            ("deployment", Some("v1"), 0, (Some("v1"), 1)),
+            ("other", Some("v1"), 10, (Some("v1"), 1)),
+            ("deployment", None, 10, (None, 0)),
+        ] {
+            let repo = Arc::new(InMemoryStore::default());
+            let registry = quiet_runtime(repo.clone())
+                .with_worker_deployment_repository(repo)
+                .deployment_registry()
+                .expect("deployment registry configured");
+            let mut state = auto_upgrade_state("v2");
+            let info = state.versioning_info.as_mut().expect("a versioned run");
+            info.revision_number = own_revision;
+            let queue = QueueKey {
+                namespace_id: state.namespace_id,
+                ..activity_queue(None, None)
+            };
+            let (namespace_id, name) = (state.namespace_id, &queue.task_queue.0);
+            register_activity_version(&registry, namespace_id, deployment, "v1", name).await;
+            if let Some(build) = current {
+                set_current_activity_version(&registry, namespace_id, deployment, build).await;
+            }
+            let (routed, revision) =
+                route_activity_task_queue(Some(&registry), &state, queue, own_revision)
+                    .await
+                    .expect("route the activity");
+            let build = routed.build_id.as_ref().map(|build| build.0.as_str());
+            assert_eq!(
+                (build, revision),
+                expected,
+                "{deployment} at {own_revision}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_activity_on_the_effective_deployment_never_requests_a_transition() {
+        for (state, name, build) in [
+            (open_state(None), None, None),
+            (auto_upgrade_state("v1"), Some("deployment"), Some("v1")),
+        ] {
+            let workflow = wft_target(name, build, 10, false);
+            let poller = activity_queue(name, build);
+            assert_eq!(
+                transition_for_polled_activity_task(&state, &workflow, &poller, 11),
+                None
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unversioned_activity_starts_one_transition_and_suppresses_repeated_offers() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = inputs_runtime(repo.clone()).with_worker_deployment_repository(repo.clone());
+        let (mut state, _, task) = seed_scheduled_activity_with_versioning(
+            &runtime,
+            &repo,
+            auto_upgrade_state("v1").versioning_info,
+        )
+        .await;
+        state.previous_started_event_id = 2;
+        state.last_event_id = task.schedule_event_id;
+        replace_activity_fixture(&repo, state).await;
+        let start = async || {
+            runtime
+                .start_forwarded_activity_task(ActivityTaskStartRequest {
+                    offered: task.clone(),
+                    request_id: Uuid::new_v4(),
+                    worker: WorkerIdentity("unversioned".into()),
+                })
+                .await
+                .unwrap()
+        };
+        assert!(matches!(start().await, ActivityStartOutcome::Suppressed));
+        let LoadedRun::Existing(after) = repo.load_run(task.run_key).await.unwrap() else {
+            panic!("run");
+        };
+        let info = after.versioning_info.as_ref().unwrap();
+        assert_eq!(info.version_transition, Some(VersionTarget::Unversioned));
+        assert_eq!(info.deployment_version.as_ref().unwrap().build_id, "v1");
+        assert_eq!(after.effective_deployment(), None);
+        assert!(after.pending_workflow_task.is_some());
+        assert!(
+            after.activities[&task.activity_id]
+                .started_event_id
+                .is_none()
+        );
+        assert!(after.activity_start_receipts.is_empty());
+        let restored = InMemoryStore::from_snapshot(&repo.snapshot().await.unwrap()).unwrap();
+        assert_eq!(
+            restored.load_run(task.run_key).await.unwrap(),
+            LoadedRun::Existing(after.clone())
+        );
+        assert!(matches!(start().await, ActivityStartOutcome::Suppressed));
+        let LoadedRun::Existing(retried) = repo.load_run(task.run_key).await.unwrap() else {
+            panic!("run");
+        };
+        assert_eq!(retried, after);
+    }
+
+    #[tokio::test]
+    async fn unversioned_run_transitions_only_when_its_workflow_queue_selects_the_activity_worker()
+    {
+        check_activity_redirect(false).await;
+        check_activity_redirect(true).await;
+    }
+
+    async fn check_activity_redirect(serves_workflow_queue: bool) {
         let repo = Arc::new(InMemoryStore::default());
         let runtime = TokeiraRuntime::new(
             repo.clone(),
@@ -3804,6 +4224,22 @@ mod tests {
             &source.task_queue.0,
         )
         .await;
+        // Activity membership alone makes this an independent activity.
+        // History checks the workflow queue even for an unversioned run.
+        // service/history/api/recordactivitytaskstarted/api.go:204-234,329-342 @ v1.32.0
+        if serves_workflow_queue {
+            registry
+                .register_polled_deployment(RegisterPolledDeployment {
+                    namespace_id: state.namespace_id,
+                    deployment_name: DeploymentName("deployment".into()),
+                    build_id: StoredBuildId("current".into()),
+                    task_queue: state.task_queue.0.clone(),
+                    task_queue_type: DeploymentTaskQueueType::Workflow,
+                    identity: "workflow-worker".into(),
+                })
+                .await
+                .unwrap();
+        }
         set_current_activity_version(&registry, state.namespace_id, "deployment", "current").await;
         task.queue.deployment = Some(DeploymentId("deployment".to_string()));
         task.queue.build_id = Some(RuntimeBuildId("current".to_string()));
@@ -3817,11 +4253,7 @@ mod tests {
             )
             .await
             .expect("activity poll should be evaluated");
-        assert!(
-            started.is_none(),
-            "the activity is withheld while the workflow transitions"
-        );
-
+        assert_eq!(started.is_none(), serves_workflow_queue);
         let LoadedRun::Existing(after) = repo.load_run(task.run_key).await.unwrap() else {
             panic!("seeded run should exist");
         };
@@ -3830,13 +4262,22 @@ mod tests {
                 .versioning_info
                 .as_ref()
                 .and_then(|info| info.version_transition.as_ref()),
-            Some(&version_ref("deployment", "current"))
+            serves_workflow_queue
+                .then(|| VersionTarget::Deployment(version_ref("deployment", "current")))
+                .as_ref()
         );
-        assert!(after.pending_workflow_task.is_some());
-        assert!(
+        assert_eq!(after.pending_workflow_task.is_some(), serves_workflow_queue);
+        let worker = &after.activities[&task.activity_id].worker_versioning;
+        assert_eq!(
+            worker.last_deployment,
+            (!serves_workflow_queue).then(|| version_ref("deployment", "current"))
+        );
+        assert!(worker.assignment.is_none());
+        assert_eq!(
             after.activities[&task.activity_id]
                 .started_event_id
-                .is_none()
+                .is_none(),
+            serves_workflow_queue
         );
     }
 
@@ -4106,7 +4547,7 @@ mod tests {
             let (state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
             // The rule matches the failed first attempt. A non-retryable
             // failure ends the activity before rules are evaluated
-            // (service/history/workflow/mutable_state_impl.go:6268-6275 @ v1.31.0).
+            // (service/history/workflow/mutable_state_impl.go:6795-6802 @ v1.32.0).
             repo.create_workflow_rule(
                 state.namespace_id,
                 pause_rule("retry-pause", "Attempts = 1"),
@@ -4141,7 +4582,10 @@ mod tests {
                         .and_then(|pause| pause.rule_id.as_deref()),
                     Some("retry-pause"),
                 );
-                assert!(retried.current_attempt_scheduled_at.is_none());
+                assert_eq!(
+                    retried.current_attempt_scheduled_at,
+                    state.activities[&token.activity_id].current_attempt_scheduled_at
+                );
             } else {
                 assert!(!after.activities.contains_key(&token.activity_id));
             }
@@ -4163,7 +4607,7 @@ mod tests {
                 replace_activity_fixture(&repo, state).await;
                 let now = OffsetDateTime::now_utc();
                 let request = |id: &str| RequestContext { request_id: RequestId(id.into()), ..RequestContext::unattributed(now) };
-                runtime.submit(task.run_key, Command::PauseActivity(tokeira_kernel::PauseActivityRequest {
+                runtime.submit(task.run_key, Command::PauseActivity(tokeira_kernel::PauseActivityRequest { pause_request_id: String::new(),
                     target: tokeira_kernel::ActivityControlTarget::Id(task.activity_id.clone()),
                     identity: "operator".into(), reason: "control fixture".into(), rule_id: None,
                     request: request("pause"), now,
@@ -4188,7 +4632,8 @@ mod tests {
                 let LoadedRun::Existing(after) = repo.load_run(task.run_key).await.unwrap() else { panic!("run"); };
                 let activity = &after.activities[&task.activity_id];
                 prop_assert_eq!(activity.pause_info.as_ref().and_then(|pause| pause.rule_id.as_deref()), Some("delayed-control"));
-                prop_assert!(activity.started_event_id.is_none() && activity.current_attempt_scheduled_at.is_none());
+                prop_assert!(activity.started_event_id.is_none());
+                prop_assert_eq!(activity.current_attempt_scheduled_at, Some(due));
                 prop_assert!(repo.list_all_dispatchable_activity_tasks(&queue, 10).await.unwrap().is_empty());
                 runtime.runtime_shutdown.begin_shutdown();
                 runtime.runtime_shutdown.wait(std::time::Instant::now() + std::time::Duration::from_secs(10)).await.unwrap();
@@ -4236,7 +4681,7 @@ mod tests {
 
         // Feature: activity-dispatch, Property 10
         // An epoch-based nonmatching prefix larger than one quantum cannot hide later eligibility obligations
-        // (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+        // (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
         #[test]
         fn activity_eligibility_absent_completion_prefix_is_bounded(prefix in 65usize..90, tail in 1usize..15) {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -4262,7 +4707,7 @@ mod tests {
                 }
                 repo.commit_transition(state.run_key, Transition { expected_seq, next_state: state.clone(), history_events: SmallVec::new(),
                     event_principals: SmallVec::new(), request_dedupe_ops: SmallVec::new(), activity_ops: SmallVec::new(), timer_ops: SmallVec::new(),
-                    dispatch_ops: SmallVec::new(), events_numbered_at_close: 0, workflow_task_heartbeat_timed_out: false, growth_limits: None }, WriteFence::Unfenced).await.unwrap();
+                    dispatch_ops: SmallVec::new(), events_numbered_at_close: 0, workflow_task_heartbeat_timed_out: false, growth_limits: None, current_run_seen: None }, WriteFence::Unfenced).await.unwrap();
                 runtime.activity_tracking.refresh_eligibility(&state, ShardId(0), runtime.clock.now());
                 repo.create_workflow_rule(state.namespace_id, pause_rule("bounded", "BackoffInterval = 2"), 10).await.unwrap();
                 let deps = runtime.activity_retry_deps();
@@ -4349,7 +4794,10 @@ mod tests {
                 .and_then(|pause| pause.rule_id.as_deref()),
             Some("during-backoff"),
         );
-        assert!(paused.current_attempt_scheduled_at.is_none());
+        assert_eq!(
+            paused.current_attempt_scheduled_at,
+            retried.activities[&token.activity_id].current_attempt_scheduled_at
+        );
         assert!(
             repo.list_all_dispatchable_activity_tasks(&queue, 10)
                 .await
@@ -4379,6 +4827,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(run_key, transition, WriteFence::Unfenced)
             .await
@@ -4447,6 +4896,81 @@ mod tests {
                 .await
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_free_activity_failure_ignores_workflow_retries() {
+        assert_policy_free_activity(false).await;
+    }
+
+    #[tokio::test]
+    async fn policy_free_activity_timeout_ignores_workflow_retries() {
+        assert_policy_free_activity(true).await;
+    }
+
+    async fn assert_policy_free_activity(timeout: bool) {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = quiet_runtime(repo.clone());
+        let (state, token, _) =
+            seed_started_with_policies(&runtime, &repo, None, None, Some(retry_policy())).await;
+        let run = token.run_key;
+        if timeout {
+            let activity = &state.activities[&token.activity_id];
+            let deps = runtime.activity_retry_deps();
+            deps.tracking
+                .insert(crate::activity_timeout::ActivityTrackingEntry {
+                    timeouts: None,
+                    run_key: run,
+                    shard_id: runtime.execution_home(&state),
+                    activity_id: token.activity_id,
+                    original_scheduled_at: activity.scheduled_at,
+                    last_dispatched_at: activity.scheduled_at,
+                    started_at: activity.started_at,
+                    last_heartbeat_at: None,
+                    cancel_requested: false,
+                });
+            crate::activity_timeout::scan_activity_timeouts_at(
+                &deps,
+                None,
+                &runtime.lanes,
+                runtime.lanes.len(),
+                &ActivityTimeoutScannerConfig::default(),
+                activity.scheduled_at + Duration::seconds(15),
+            )
+            .await;
+        } else {
+            runtime
+                .fail_activity_task(
+                    token,
+                    payload(b"retryable"),
+                    crate::retry::ActivityFailure::Other,
+                    None,
+                    None,
+                    response_request("fail"),
+                )
+                .await
+                .unwrap();
+        }
+        let events = history_kinds(&repo, run).await;
+        assert!(
+            events.iter().any(|event| matches!(
+                (timeout, event),
+                (
+                    true,
+                    HistoryEventKind::ActivityTaskTimedOut {
+                        retry_state: RetryState::RetryPolicyNotSet,
+                        ..
+                    }
+                ) | (
+                    false,
+                    HistoryEventKind::ActivityTaskFailed {
+                        retry_state: RetryState::RetryPolicyNotSet,
+                        ..
+                    }
+                )
+            )),
+            "timeout={timeout} {events:?}"
         );
     }
 
@@ -4547,12 +5071,12 @@ mod tests {
         assert_eq!(retried.attempt, 2);
         assert_eq!(retried.heartbeat_details, Some(details.clone()));
         // A retry without a heartbeat reset keeps the time
-        // (`UpdateActivityInfoForRetries`, activity.go:86-90 @ v1.31.0).
+        // (`UpdateActivityInfoForRetries`, activity.go:79-83 @ v1.32.0).
         assert_eq!(retried.last_heartbeat_at, heartbeat_at);
         assert!(retried.current_attempt_scheduled_at.is_some());
 
         // The retried attempt is published only after the 1s retry backoff
-        // (v1.31.0 dispatches retries on a retry timer, `activity.go:74` +
+        // (v1.32.0 dispatches retries on a retry timer, `activity.go:70` +
         // `GenerateActivityRetryTasks`), so the poll window must cover it.
         let started = runtime
             .poll_activity_task(
@@ -4736,12 +5260,13 @@ mod tests {
             TimerScannerConfig::default(),
             WorkflowTimeoutScannerConfig::default(),
         );
-        let (_state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
+        let (state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
         let now = OffsetDateTime::now_utc();
         runtime
             .pause_activities(
                 token.run_key,
                 tokeira_kernel::PauseActivityRequest {
+                    pause_request_id: String::new(),
                     target: ActivityControlTarget::Id(token.activity_id.clone()),
                     identity: "operator".to_string(),
                     reason: "investigate".to_string(),
@@ -4784,7 +5309,10 @@ mod tests {
         assert!(parked.pause_info.is_some());
         assert!(parked.started_at.is_none());
         assert!(parked.started_event_id.is_none());
-        assert!(parked.current_attempt_scheduled_at.is_none());
+        assert_eq!(
+            parked.current_attempt_scheduled_at,
+            state.activities[&token.activity_id].current_attempt_scheduled_at
+        );
     }
 
     #[tokio::test]
@@ -4908,6 +5436,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(token.run_key, transition, WriteFence::Unfenced)
             .await
@@ -4965,6 +5494,45 @@ mod tests {
         assert_eq!(tracked[0].last_heartbeat_at, persisted);
     }
 
+    // The failure by ID records the progress it carries, as the failure by task
+    // token does (`service/frontend/workflow_handler.go:2028-2033`;
+    // `service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`).
+    #[tokio::test]
+    async fn failure_by_id_with_heartbeat_details_records_progress_in_the_retry() {
+        let repo = Arc::new(InMemoryStore::default());
+        let runtime = TokeiraRuntime::new(
+            repo.clone(),
+            1,
+            LaneConfig::default(),
+            TimerScannerConfig::default(),
+            WorkflowTimeoutScannerConfig::default(),
+        );
+        let (_state, token, _queue) =
+            seed_started_activity(&runtime, &repo, Some(payloads(b"heartbeat"))).await;
+        let reported = payloads(b"throttled-progress");
+
+        runtime
+            .fail_activity_task_by_id(
+                token.run_key,
+                &token.activity_id,
+                payload(b"retryable"),
+                crate::retry::ActivityFailure::Other,
+                Some(reported.clone()),
+                None,
+                RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+            )
+            .await
+            .expect("retryable failure should re-dispatch activity");
+
+        let retried = seeded_activity(&repo, &token).await;
+        assert_eq!(retried.attempt, 2);
+        assert_eq!(retried.heartbeat_details, Some(reported));
+        assert_eq!(
+            retried.last_heartbeat_at,
+            retried.last_attempt_complete_time
+        );
+    }
+
     #[tokio::test]
     async fn failure_with_heartbeat_details_records_progress_in_the_retry() {
         let repo = Arc::new(InMemoryStore::default());
@@ -4992,7 +5560,7 @@ mod tests {
             .expect("retryable failure should re-dispatch activity");
 
         // The failure's details become the activity's progress, timed by the
-        // retry commit (respondactivitytaskfailed/api.go:87-94 @ v1.31.0).
+        // retry commit (respondactivitytaskfailed/api.go:87-94 @ v1.32.0).
         let retried = seeded_activity(&repo, &token).await;
         assert_eq!(retried.attempt, 2);
         assert_eq!(retried.heartbeat_details, Some(reported));
@@ -5051,7 +5619,7 @@ mod tests {
 
         // Progress is recorded first and the pending reset then clears it,
         // the order of `UpdateActivityProgress` and `RetryActivity`
-        // (respondactivitytaskfailed/api.go:87-105 @ v1.31.0).
+        // (respondactivitytaskfailed/api.go:87-105 @ v1.32.0).
         let retried = seeded_activity(&repo, &token).await;
         assert!(retried.heartbeat_details.is_none());
         assert!(retried.last_heartbeat_at.is_none());
@@ -5193,7 +5761,7 @@ mod tests {
                             &queue,
                             wft_revision,
                         ),
-                        Some(version_ref("deployment", "target"))
+                        Some(VersionTarget::Deployment(version_ref("deployment", "target")))
                     );
                 }
                 ActivityTransitionCase::NameAheadRevision => {
@@ -5209,7 +5777,7 @@ mod tests {
                             &queue,
                             wft_revision + 1,
                         ),
-                        Some(version_ref("deployment", "ahead"))
+                        Some(VersionTarget::Deployment(version_ref("deployment", "ahead")))
                     );
                 }
                 ActivityTransitionCase::EqualRevision => {
@@ -5272,9 +5840,11 @@ mod tests {
         tokeira_kernel::ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),
@@ -5293,6 +5863,7 @@ mod tests {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: now(),
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -5305,9 +5876,9 @@ mod tests {
 
     #[test]
     fn backoff_interval_is_absent_for_first_attempt_and_exact_for_retries() {
-        // v1.31.0 first-attempt semantics: recognized-but-absent, so every
+        // v1.32.0 first-attempt semantics: recognized-but-absent, so every
         // BackoffInterval predicate is a clean non-match — never zero
-        // (matcher/activity_evaluator.go:245-253 @ v1.31.0).
+        // (matcher/activity_evaluator.go:245-253 @ v1.32.0).
         let first = backoff_fixture_activity(1);
         assert_eq!(activity_backoff_interval_seconds(&first), None);
 
@@ -5317,7 +5888,7 @@ mod tests {
         assert_eq!(activity_backoff_interval_seconds(&retry), Some(5));
 
         // A nil completion timestamp reads as the Unix epoch, including after
-        // a timeout (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+        // a timeout (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
         let mut missing_completed = backoff_fixture_activity(2);
         missing_completed.current_attempt_scheduled_at = Some(now());
         assert_eq!(
@@ -5327,7 +5898,7 @@ mod tests {
         let mut missing_scheduled = backoff_fixture_activity(2);
         missing_scheduled.last_attempt_complete_time = Some(now());
         // Both timestamp operands use nil-safe AsTime(), so a nil ScheduledTime
-        // also means the epoch (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+        // also means the epoch (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
         assert_eq!(
             activity_backoff_interval_seconds(&missing_scheduled),
             Some(-now().unix_timestamp())
@@ -5401,6 +5972,7 @@ mod tests {
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -5573,6 +6145,7 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(zombie_run, zombie_transition, WriteFence::Unfenced)
             .await
@@ -5616,7 +6189,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execution_home_activity_heartbeat_and_completion_check_current_and_stale_epochs() {
+    async fn execution_home_accepts_activity_replies_from_any_epoch() {
         for (repair, reacquire) in [(false, false), (true, false), (false, true), (true, true)] {
             let repo = Arc::new(InMemoryStore::with_shard_count(8));
             let runtime =
@@ -5646,65 +6219,87 @@ mod tests {
                 owner.mark_active(other);
             }
             assert_eq!(token.shard_epoch, ShardEpoch(17));
-            let wrong_epoch = ActivityTaskToken {
-                shard_epoch: ShardEpoch(33),
-                ..token.clone()
-            };
-            assert!(
-                runtime
-                    .record_activity_heartbeat(wrong_epoch.clone(), None, None)
+            let token = if reacquire {
+                // Between two acquisitions the worker is told to send it again.
+                runtime.shard_owner.write().unwrap().remove(home);
+                let before = repo.snapshot().await.unwrap();
+                let error = runtime
+                    .record_activity_heartbeat(token.clone(), None, None)
                     .await
-                    .is_err()
+                    .unwrap_err();
+                assert!(
+                    error.is::<crate::errors::NotShardOwner>(),
+                    "a heartbeat without an owner: {error:?}"
+                );
+                let error = runtime
+                    .complete_activity_task(
+                        token.clone(),
+                        Payloads::default(),
+                        None,
+                        RequestContext::unattributed(OffsetDateTime::now_utc()),
+                    )
+                    .await
+                    .unwrap_err();
+                assert!(
+                    error.is::<crate::errors::NotShardOwner>(),
+                    "a completion without an owner: {error:?}"
+                );
+                assert_eq!(repo.snapshot().await.unwrap(), before);
+                let mut owner = runtime.shard_owner.write().unwrap();
+                owner.record_acquired(home, ShardEpoch(18));
+                owner.mark_active(home);
+                token
+            } else {
+                // An epoch this home never had: the activity's attempt decides.
+                ActivityTaskToken {
+                    shard_epoch: ShardEpoch(33),
+                    ..token
+                }
+            };
+            runtime
+                .record_activity_heartbeat(token.clone(), Some(payloads(b"later-heartbeat")), None)
+                .await
+                .unwrap();
+            let LoadedRun::Existing(recorded) = repo.load_run(token.run_key).await.unwrap() else {
+                panic!("run")
+            };
+            assert_eq!(
+                recorded.activities[&token.activity_id].heartbeat_details,
+                Some(payloads(b"later-heartbeat"))
             );
-            assert!(
+            let identity_requests = runtime
+                .pick_lane(token.run_key)
+                .identity_requests
+                .load(std::sync::atomic::Ordering::Relaxed);
+            assert!(matches!(
                 runtime
                     .complete_activity_task(
-                        wrong_epoch,
+                        token.clone(),
                         Payloads::default(),
                         None,
                         RequestContext::unattributed(OffsetDateTime::now_utc())
                     )
                     .await
-                    .is_err()
-            );
-            if reacquire {
-                {
-                    let mut owner = runtime.shard_owner.write().unwrap();
-                    owner.record_acquired(home, ShardEpoch(18));
-                    owner.mark_active(home);
-                }
-                let before = repo.snapshot().await.unwrap();
-                let error = runtime
-                    .record_activity_heartbeat(token, Some(payloads(b"stale-heartbeat")), None)
-                    .await
-                    .unwrap_err();
-                assert_eq!(error.to_string(), "activity heartbeat shard epoch mismatch");
-                assert_eq!(repo.snapshot().await.unwrap(), before);
-            } else {
-                let identity_requests = runtime
-                    .pick_lane(token.run_key)
+                    .unwrap(),
+                CommitResult::Applied { .. }
+            ));
+            assert_eq!(
+                runtime.lanes[0]
                     .identity_requests
-                    .load(std::sync::atomic::Ordering::Relaxed);
-                assert!(matches!(
-                    runtime
-                        .complete_activity_task(
-                            token,
-                            Payloads::default(),
-                            None,
-                            RequestContext::unattributed(OffsetDateTime::now_utc())
-                        )
-                        .await
-                        .unwrap(),
-                    CommitResult::Applied { .. }
-                ));
-                assert_eq!(
-                    runtime.lanes[0]
-                        .identity_requests
-                        .load(std::sync::atomic::Ordering::Relaxed),
-                    identity_requests,
-                    "completion already holds the execution home"
-                );
-            }
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                identity_requests,
+                "completion already holds the execution home"
+            );
+            let repeated = runtime
+                .complete_activity_task(
+                    token,
+                    Payloads::default(),
+                    None,
+                    RequestContext::unattributed(OffsetDateTime::now_utc()),
+                )
+                .await
+                .unwrap_err();
+            assert!(repeated.is::<ActivityTaskNotFound>(), "{repeated:?}");
             runtime.runtime_shutdown.begin_shutdown();
             runtime
                 .runtime_shutdown
@@ -5800,6 +6395,7 @@ mod tests {
                         .pause_activities(
                             state.run_key,
                             tokeira_kernel::PauseActivityRequest {
+                                pause_request_id: String::new(),
                                 target: ActivityControlTarget::Id(task.activity_id.clone()),
                                 identity: "operator".to_string(),
                                 reason: "refused".to_string(),
@@ -5861,6 +6457,7 @@ mod tests {
                             events_numbered_at_close: 0,
                             workflow_task_heartbeat_timed_out: false,
                             growth_limits: None,
+                            current_run_seen: None,
                         },
                         WriteFence::Unfenced,
                     )
@@ -6008,6 +6605,7 @@ mod tests {
                     events_numbered_at_close: 0,
                     workflow_task_heartbeat_timed_out: false,
                     growth_limits: None,
+                    current_run_seen: None,
                 },
                 WriteFence::Unfenced,
             )
@@ -6051,7 +6649,7 @@ mod tests {
                 prop_assert_eq!(after.transition_seq, if case == 5 { state.transition_seq } else { state.transition_seq.next() });
                 prop_assert_eq!(after.activity_start_receipts.len(), usize::from(started));
                 if case < 2 {
-                    prop_assert_eq!(after.versioning_info.as_ref().unwrap().version_transition.as_ref(), Some(&version_ref("deployment", if case == 0 { "current" } else { "other" })));
+                    prop_assert_eq!(after.versioning_info.as_ref().unwrap().version_transition.as_ref(), Some(&VersionTarget::Deployment(version_ref("deployment", if case == 0 { "current" } else { "other" }))));
                     prop_assert!(after.pending_workflow_task.is_some());
                 } else {
                     prop_assert_eq!(after.versioning_info.as_ref().unwrap().version_transition.as_ref(), state.versioning_info.as_ref().unwrap().version_transition.as_ref());
@@ -6273,7 +6871,7 @@ mod tests {
     }
 
     // A response to an attempt no worker started is a missing task, whatever
-    // the response (service/history/api/activity_util.go:58-67 @ v1.31.0).
+    // the response (service/history/api/activity_util.go:58-67 @ v1.32.0).
     #[tokio::test]
     async fn no_response_by_token_applies_to_an_unstarted_attempt() {
         let repo = Arc::new(InMemoryStore::default());
@@ -6305,9 +6903,9 @@ mod tests {
     }
 
     // A reset returns a running activity to attempt 1
-    // (service/history/workflow/activity.go:322-325 @ v1.31.0), so the token of
+    // (service/history/workflow/activity.go:315-320 @ v1.32.0), so the token of
     // the attempt that was running names another attempt
-    // (service/history/api/activity_util.go:68-70 @ v1.31.0).
+    // (service/history/api/activity_util.go:68-70 @ v1.32.0).
     #[tokio::test]
     async fn a_reset_running_attempts_token_cannot_complete_fail_or_cancel() {
         let repo = Arc::new(InMemoryStore::default());
@@ -6359,7 +6957,7 @@ mod tests {
     // The read before the lane is not the check: a retry can commit after it.
     // The lane refuses the response against the state it would change, even
     // when its cached image still shows the attempt the token names
-    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.31.0).
+    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.32.0).
     #[tokio::test]
     async fn a_response_read_before_a_retry_committed_is_refused_in_its_lane() {
         for resolution in ["completed", "failed", "canceled"] {
@@ -6369,7 +6967,7 @@ mod tests {
             // The lane now caches the image in which the first attempt runs.
             signal_through_the_lane(&runtime, token.run_key, "before").await;
 
-            let (_, _, home) = runtime
+            let (_, home) = runtime
                 .validate_activity_token(&token)
                 .await
                 .expect("the read before the lane accepts the running attempt");
@@ -6392,6 +6990,7 @@ mod tests {
                     &token,
                     home,
                     ActivityResolvedRequest {
+                        worker_version: None,
                         activity_id: token.activity_id.clone(),
                         resolution: match resolution {
                             "completed" => ActivityResolution::Completed {
@@ -6500,10 +7099,94 @@ mod tests {
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         };
         repo.commit_transition(token.run_key, transition, WriteFence::Unfenced)
             .await
             .expect("request the cancellation");
+    }
+
+    /// The edge asks the caller to send a request again only when it can tell
+    /// that conflicts alone stopped the write.
+    #[tokio::test]
+    async fn a_write_that_loses_every_try_says_that_conflicts_stopped_it() {
+        for call in ["signal", "heartbeat", "retry", "start by ID", "rule"] {
+            let repo = Arc::new(InMemoryStore::default());
+            let runtime = quiet_runtime(repo.clone());
+            let error = if call == "rule" {
+                let (state, _queue, task) = seed_scheduled_activity(&runtime, &repo).await;
+                let rule = pause_rule("pause", "Attempts >= 1");
+                repo.create_workflow_rule(state.namespace_id, rule, 10)
+                    .await
+                    .unwrap();
+                repo.inject_conflict(state.run_key, usize::MAX).await;
+                runtime.ready().await.unwrap();
+                let bundle = tokeira_types::ShardId(0);
+                evaluate_activity_eligibility(
+                    &runtime.activity_retry_deps(),
+                    &task,
+                    OffsetDateTime::now_utc(),
+                    &crate::outbound::driver::Attempt::capture(&runtime.shard_owner, bundle)
+                        .unwrap(),
+                    crate::activity_delivery::ActivityDeliverySource::Eligibility,
+                )
+                .await
+                .expect_err(call)
+            } else if call == "start by ID" {
+                let (state, _queue, task) = seed_scheduled_activity(&runtime, &repo).await;
+                repo.inject_conflict(state.run_key, usize::MAX).await;
+                runtime
+                    .force_start_activity_for_completion(
+                        state.run_key,
+                        &task.activity_id,
+                        WorkerIdentity("by-id".into()),
+                        response_request(call),
+                    )
+                    .await
+                    .expect_err(call)
+            } else {
+                let (_state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
+                repo.inject_conflict(token.run_key, usize::MAX).await;
+                match call {
+                    "signal" => runtime
+                        .submit_for_owned_shard(
+                            token.run_key,
+                            Command::Signal(tokeira_kernel::SignalRequest {
+                                signal_name: call.into(),
+                                input: Payloads::default(),
+                                header: None,
+                                links: Vec::new(),
+                                request: response_request(call),
+                                now: OffsetDateTime::now_utc(),
+                            }),
+                        )
+                        .await
+                        .map(drop)
+                        .expect_err(call),
+                    "heartbeat" => runtime
+                        .record_activity_heartbeat(token, Some(payloads(b"progress")), None)
+                        .await
+                        .map(drop)
+                        .expect_err(call),
+                    _ => runtime
+                        .fail_activity_task(
+                            token,
+                            payload(b"retryable"),
+                            crate::retry::ActivityFailure::Other,
+                            None,
+                            None,
+                            response_request(call),
+                        )
+                        .await
+                        .map(drop)
+                        .expect_err(call),
+                }
+            };
+            assert!(
+                ConflictsExhausted::in_chain(&error),
+                "{call}: {error:?} is told apart from a fault"
+            );
+        }
     }
 
     fn count_starts(kinds: &[HistoryEventKind]) -> usize {
@@ -6515,7 +7198,7 @@ mod tests {
 
     // A response by ID names no attempt, so one that resolved the activity
     // before a retry committed applies to the attempt running when it is
-    // written (service/history/api/activity_util.go:58-79 @ v1.31.0).
+    // written (service/history/api/activity_util.go:58-79 @ v1.32.0).
     #[tokio::test]
     async fn a_response_by_id_held_while_a_retry_commits_applies_to_the_next_attempt() {
         for resolution in ["completed", "failed", "canceled"] {
@@ -6553,6 +7236,7 @@ mod tests {
                         &activity_id,
                         payload(b"fatal"),
                         terminal_failure(),
+                        None,
                         None,
                         request,
                     )
@@ -6596,7 +7280,7 @@ mod tests {
 
     // A heartbeat by ID held the same way records progress on the attempt
     // that is running (service/history/api/recordactivitytaskheartbeat/api.go:73-75
-    // @ v1.31.0).
+    // @ v1.32.0).
     #[tokio::test]
     async fn a_heartbeat_by_id_held_while_a_retry_commits_applies_to_the_next_attempt() {
         let repo = Arc::new(InMemoryStore::default());
@@ -6625,8 +7309,8 @@ mod tests {
 
     // A completion by ID fabricates the start of an attempt no worker started,
     // also when it resolved the activity before the retry that left it
-    // unstarted (service/history/api/respondactivitytaskcompleted/api.go:84-110
-    // @ v1.31.0).
+    // unstarted (service/history/api/respondactivitytaskcompleted/api.go:84-112
+    // @ v1.32.0).
     #[tokio::test]
     async fn a_completion_by_id_held_while_a_retry_commits_fabricates_the_next_start() {
         let repo = Arc::new(InMemoryStore::default());
@@ -6665,7 +7349,7 @@ mod tests {
 
     // Failure, cancellation and heartbeat by ID refuse an attempt no worker
     // started, also when they resolved the activity before the retry that left
-    // it unstarted (service/history/api/activity_util.go:58-67 @ v1.31.0).
+    // it unstarted (service/history/api/activity_util.go:58-67 @ v1.32.0).
     #[tokio::test]
     async fn other_responses_by_id_held_while_a_retry_commits_refuse_the_unstarted_attempt() {
         for response in ["failed", "canceled", "heartbeat"] {
@@ -6687,6 +7371,7 @@ mod tests {
                         &activity_id,
                         payload(b"fatal"),
                         terminal_failure(),
+                        None,
                         None,
                         request,
                     )

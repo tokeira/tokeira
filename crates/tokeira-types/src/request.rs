@@ -13,7 +13,7 @@ use time::OffsetDateTime;
 /// authenticated caller, while the kernel and storage carry it without taking
 /// a dependency on the authentication implementation. A principal is absent
 /// only when both fields are empty, matching Temporal's `GetPrincipal`
-/// semantics (`common/headers/headers.go:148-162 @ v1.31.0`).
+/// semantics (`common/headers/headers.go:148-162 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct EventPrincipal {
     /// Authentication mechanism, such as `jwt` or `aws-iam`.

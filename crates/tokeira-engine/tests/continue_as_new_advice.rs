@@ -11,7 +11,7 @@
 //! scenarios drive thousands of commits and stay in-process.
 //!
 //! Thresholds are the release defaults the runtime pins
-//! (`common/dynamicconfig/constants.go:370-375, 412-417 @ v1.31.0`); the
+//! (`common/dynamicconfig/constants.go:441-446, 483-488 @ v1.32.0`); the
 //! engine crate has no override seam, so the mid-run threshold change is
 //! covered by the runtime's policy tests instead.
 
@@ -53,9 +53,9 @@ use tokeira_proto::{
 
 const NAMESPACE: &str = "default";
 const IDENTITY: &str = "advice-worker";
-/// `limit.historyCount.suggestContinueAsNew` (`constants.go:412-417 @ v1.31.0`).
+/// `limit.historyCount.suggestContinueAsNew` (`constants.go:483-488 @ v1.32.0`).
 const COUNT_THRESHOLD: i64 = 4 * 1024;
-/// `limit.historySize.suggestContinueAsNew` (`constants.go:370-375 @ v1.31.0`).
+/// `limit.historySize.suggestContinueAsNew` (`constants.go:441-446 @ v1.32.0`).
 const SIZE_THRESHOLD: i64 = 4 * 1024 * 1024;
 
 static REQUESTS: AtomicU64 = AtomicU64::new(0);
@@ -73,9 +73,9 @@ struct Advice {
 }
 
 impl Advice {
-    /// The v1.31.0 rule at the pinned defaults: `>=` on both operands, reasons
+    /// The v1.32.0 rule at the pinned defaults: `>=` on both operands, reasons
     /// in enum order, the flag set iff a reason is present
-    /// (`workflow_task_state_machine.go:1440-1466 @ v1.31.0`).
+    /// (`workflow_task_state_machine.go:1491-1517 @ v1.32.0`).
     fn expected(history_size_bytes: i64, next_event_id: i64) -> Self {
         let mut reasons = Vec::new();
         if history_size_bytes >= SIZE_THRESHOLD {
@@ -337,6 +337,7 @@ async fn wait_for_visibility_size(worker: &Transport, workflow_id: &str, size: i
 
 fn complete_workflow() -> Command {
     Command {
+        event_group_markers: Vec::new(),
         command_type: CommandType::CompleteWorkflowExecution as i32,
         user_metadata: None,
         attributes: Some(

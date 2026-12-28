@@ -5,6 +5,8 @@
 This design covers the 10 read-only query methods on `DsqlRunRepository` that replace the current `bail!("Feature 3: dsql-side-tables")` stubs, plus a new `activity_dispatch` table with its write-path integration and a runtime guard against duplicate activity starts.
 
 > The `activity_state` sweep described below, `list_open_activities_for_shard` (Requirement 9), is withdrawn. `recovery-index` takes a shard's activities from run state, since [activity-state-writes](../activity-state-writes/bugfix.md) nothing writes `activity_state`, and [activity-state-drop](../activity-state-drop/bugfix.md) drops it. The passages about it record what the method did.
+>
+> `recovery-index` also removed the four shard sweeps over `workflow_hot`: `list_dispatchable_workflow_tasks_for_shard`, `list_runs_with_workflow_timeouts_for_shard`, `list_started_workflow_tasks_for_shard` and `list_pending_nexus_operations_for_shard` (Requirements 4, 7, 8 and 10). [`list_recovery_candidates_for_shard`](../recovery-index/design.md#runrepository) returns the states of the runs that need recovery instead. The passages about the four, with Properties 6, 7 and 9, record what they did.
 
 Most methods share a common pattern:
 
@@ -22,7 +24,7 @@ The central design challenge is that most return types require fields only avail
 
 1. **No SQL LIMIT on workflow_hot queries.** When application-level filtering is needed (dispatch eligibility, timeout presence), the SQL query cannot know how many rows to fetch. The application deserializes rows one at a time and stops at `limit`. For `activity_state` shard sweeps where all rows are returned, SQL LIMIT is safe.
 
-2. **Sticky affinity clearing is read-side only.** The `clear_expired_sticky_if_needed` logic from the in-memory store is applied during result construction, not as a write-back. The deserialized `WorkflowState` is not mutated in storage — expired sticky affinities are simply omitted from the output `DispatchableWorkflowTask`.
+2. **A read never expires a sticky affinity.** The affinity has no expiry. The deadline belongs to the pending workflow task and is returned as `sticky_deadline`, also when it has passed. The read changes nothing in storage. The runtime times the task out in the run's own history.
 
 3. **Queue-filtered workflow dispatch scans by namespace_id.** `workflow_hot` has no index on task queue — it stores the task queue inside `state_data`. The query filters by `namespace_id` using a new `idx_workflow_hot_namespace` async index (added by this spec as `V024`), and the application filters by task queue match after deserialization. This is the least efficient query pattern but matches the in-memory store's O(N-per-namespace) characteristic.
 
@@ -132,7 +134,7 @@ SELECT run_key, state_data FROM workflow_hot WHERE shard_id = $1
 
 No SQL LIMIT — the application filters after deserialization and stops at `limit`.
 
-**`list_dispatchable_workflow_tasks_for_shard`** — Filter: `pending_workflow_task.is_some() && started_event_id.is_none()`. Populates sticky affinity with expiry clearing.
+**`list_dispatchable_workflow_tasks_for_shard`** — Filter: `pending_workflow_task.is_some() && started_event_id.is_none()`. Fills the sticky fields as in [Sticky Affinity Handling](#sticky-affinity-handling).
 
 **`list_runs_with_workflow_timeouts_for_shard`** — Filter: `status.is_open() && (workflow_execution_timeout.is_some() || workflow_run_timeout.is_some())`.
 
@@ -180,9 +182,9 @@ Used by 2 methods that filter by queue identity.
 SELECT run_key, state_data FROM workflow_hot WHERE namespace_id = $1
 ```
 
-Application filters by: (1) `task_queue` matches `queue.task_queue`, (2) `pending_workflow_task.is_some()`, (3) `started_event_id.is_none()`. Populates sticky affinity with expiry clearing. This is the least efficient query — it scans all runs for a namespace. The in-memory store has the same O(N) characteristic.
+Application filters by: (1) the status is `Running`, (2) `pending_workflow_task.is_some()`, (3) `started_event_id.is_none()`, (4) the run's own queue equals `queue`, with its deployment and build ID. Fills the sticky fields as in [Sticky Affinity Handling](#sticky-affinity-handling). This is the least efficient query — it scans all runs for a namespace. The in-memory store has the same O(N) characteristic.
 
-The queue is constructed with `task_kind = Workflow` and `deployment = None`, `build_id = None`, matching the in-memory store behavior.
+The queue is constructed with `task_kind = Workflow` and the run's own `deployment` and `build_id`, matching the in-memory store behavior.
 
 **`list_dispatchable_activity_tasks`:**
 
@@ -207,24 +209,21 @@ Uses the `(shard_id, fire_at)` index (`idx_timer_bucket_shard_fire`) for efficie
 
 ### Sticky Affinity Handling
 
-`list_dispatchable_workflow_tasks` and `list_dispatchable_workflow_tasks_for_shard` must handle sticky affinity consistently with the in-memory store's `clear_expired_sticky_if_needed`:
+The workflow dispatch methods handle sticky affinity as the in-memory store does. Both stores derive each task from the run's state with one function, `dispatchable_workflow_task`. Its sticky part is:
 
 ```rust
-fn sticky_fields(
-    state: &WorkflowState,
-    now: OffsetDateTime,
-) -> (Option<WorkerIdentity>, Option<OffsetDateTime>) {
-    match &state.sticky {
-        Some(sticky) if sticky.expires_at > now => (
-            Some(sticky.worker_identity.clone()),
-            Some(sticky.expires_at),
-        ),
-        _ => (None, None),
-    }
-}
+let (queue, fallback, sticky_preferred) = match recoverable_sticky(state) {
+    Some(sticky) => (
+        QueueKey { task_queue: sticky.sticky_queue.clone(), ..normal_queue.clone() },
+        Some(normal_queue),
+        Some(sticky.worker_identity.clone()),
+    ),
+    None => (normal_queue, None, None),
+};
+let sticky_deadline = pending.schedule_to_start_deadline;
 ```
 
-This is a read-side transformation — the stored `WorkflowState` is not modified. If `sticky.expires_at <= now`, the output fields are `None`.
+`recoverable_sticky` returns the run's affinity if it names a queue and the pending task has a schedule-to-start deadline. `fallback` becomes the task's `normal_queue`. The function takes no current time: a deadline that has passed changes none of the fields, and the stored `WorkflowState` is not modified.
 
 ### Namespace ID for Activity Dispatch
 
@@ -289,7 +288,7 @@ All 10 methods are read-only. No tables are written.
 
 | Method | Filter Applied After Deserialization |
 |--------|-------------------------------------|
-| `list_dispatchable_workflow_tasks` | `task_queue` matches queue + `pending_workflow_task.is_some()` + `started_event_id.is_none()` |
+| `list_dispatchable_workflow_tasks` | `status` is `Running` + `pending_workflow_task.is_some()` + `started_event_id.is_none()` + the run's own queue equals the `QueueKey` |
 | `list_dispatchable_workflow_tasks_for_shard` | `pending_workflow_task.is_some()` + `started_event_id.is_none()` |
 | `list_dispatchable_activity_tasks` | Full `QueueKey` match in SQL (activity_dispatch has all queue columns indexed) |
 | `list_dispatchable_activity_tasks_for_shard` | None (all activity_dispatch rows for shard are dispatchable by definition) |
@@ -341,15 +340,15 @@ The following properties are derived from the acceptance criteria prework analys
 
 ### Property 1: Workflow Dispatch Eligibility Filter
 
-*For any* set of `WorkflowState` values and any `QueueKey`, the workflow dispatch methods SHALL return only runs where `pending_workflow_task` is present AND `pending_workflow_task.started_event_id` is `None`, with `queue.task_kind` set to `Workflow` and `deployment` and `build_id` set to `None`. For queue-filtered dispatch, only runs whose `namespace_id` and `task_queue` match the given `QueueKey` SHALL be included.
+*For any* set of `WorkflowState` values and any `QueueKey`, `list_dispatchable_workflow_tasks` SHALL return only runs whose status is `Running`, where `pending_workflow_task` is present AND `pending_workflow_task.started_event_id` is `None`, with `queue.task_kind` set to `Workflow` and `deployment` and `build_id` taken from the run. Only runs whose own queue equals the given `QueueKey`, deployment and build ID included, SHALL be returned.
 
-**Validates: Requirements 1.1, 1.2, 1.5, 4.1**
+**Validates: Requirements 1.1, 1.2, 1.5**
 
-### Property 2: Sticky Affinity Expiry Clearing
+### Property 2: Sticky Fields Follow the Pending Task
 
-*For any* `WorkflowState` with a `sticky` field, if `sticky.expires_at > now`, the output `DispatchableWorkflowTask` SHALL have `sticky_preferred` and `sticky_expires_at` populated from the sticky affinity. If `sticky.expires_at <= now`, both fields SHALL be `None`.
+*For any* dispatchable `WorkflowState` whose `sticky` field names a queue and whose pending task has a schedule-to-start deadline, the output `DispatchableWorkflowTask` SHALL have the sticky queue in `queue`, the affinity's worker in `sticky_preferred`, the run's own queue in `normal_queue` and the pending task's deadline in `sticky_deadline`, whether or not that deadline has passed. For any other dispatchable state, `sticky_preferred` and `normal_queue` SHALL be `None`.
 
-**Validates: Requirements 1.6, 4.5**
+**Validates: Requirement 1.6**
 
 ### Property 3: Activity Dispatch Field Fidelity
 
@@ -428,7 +427,7 @@ Since these methods require a live DSQL connection for full integration testing,
 | Property | Test Location | Library |
 |----------|--------------|---------|
 | P1: Workflow dispatch eligibility | `tokeira-storage/src/dsql/run_repository.rs` | `proptest` |
-| P2: Sticky affinity expiry clearing | `tokeira-storage/src/dsql/run_repository.rs` | `proptest` |
+| P2: Sticky fields follow the pending task | `tokeira-storage/src/dsql/run_repository.rs` | `proptest` |
 | P3: Activity dispatch field fidelity | `tokeira-storage/src/dsql/run_repository.rs` | `proptest` |
 | P4: Timer deadline filter | `tokeira-storage/src/dsql/run_repository.rs` | `proptest` |
 | P5: Result limit invariant | `tokeira-storage/src/dsql/run_repository.rs` | `proptest` |
@@ -449,8 +448,7 @@ Unit tests cover specific examples and edge cases:
 - **Deserialization error context**: Pass invalid BYTEA data and verify the error message includes table and row key.
 - **Zero limit**: Verify immediate empty return without database query.
 - **Nexus limit spans multiple runs**: Verify the limit applies to total NexusSweepEntry count, not workflow row count.
-- **Expired sticky affinity**: Verify sticky fields are None when expires_at <= now.
-- **Non-expired sticky affinity**: Verify sticky fields are populated when expires_at > now.
+- **Sticky task past its deadline**: Verify the sticky queue, the worker, the normal queue and the deadline are returned. Property 2 covers a task before its deadline.
 - **Queue mismatch filtering**: Verify activity dispatch excludes activities with matching (namespace, queue_name) but different (deployment, build_id).
 
 ### Integration Tests

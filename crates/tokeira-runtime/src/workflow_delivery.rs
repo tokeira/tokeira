@@ -13,21 +13,22 @@ use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use tokeira_clock::Clock;
-use tokeira_kernel::{
-    ContinueAsNewVersioningBehavior, LoadedRun, VersioningBehavior, WorkerDeploymentVersionRef,
-    WorkflowState,
-};
+use tokeira_kernel::{LoadedRun, VersioningBehavior, WorkerDeploymentVersionRef, WorkflowState};
 use tokeira_storage::{
-    RunRepository, WorkflowDispatchRouting, WorkflowOfferHint, derive_workflow_dispatch,
+    RunRepository, StoredRoutingConfig, WorkflowDispatchRouting, WorkflowOfferHint,
+    derive_workflow_dispatch,
 };
-use tokeira_types::{BuildId, DeploymentId, QueueKey, ShardId, WorkflowId};
+use tokeira_types::{BuildId, DeploymentId, QueueKey, ShardId, TaskKind, WorkflowId};
 
 use crate::{
     RuntimeShutdownHandle,
     broker::InMemoryBroker,
     deployment_registry::DeploymentRegistry,
     discovery::{PlacementQueueHomes, QueueHomeProvider},
-    runtime::workflow_task::{resolve_workflow_task_target_version, routing_config_target},
+    poller_scaling::TaskSource,
+    runtime::workflow_task::{
+        directive_target_with_revision, resolve_workflow_task_target_version, use_ramping_version,
+    },
     shard::ShardAcquisition,
     workflow_offers::{OfferAdmission, OfferSource},
 };
@@ -38,32 +39,87 @@ pub(crate) mod sweep;
 mod tests;
 use sender::PublicationSource;
 
+// History and query matching share the legacy directive. An opted-in
+// stamp can route a first task without assigning the run. An assignment
+// made by an earlier attempt of that task remains subject to the queue's
+// assignment rules unless it was inherited (rules are disabled by default).
+// service/history/worker_versioning_util.go:200-211,
+// service/history/api/queryworkflow/api.go:338-348 and
+// common/worker_versioning/worker_versioning.go:268-297 @ v1.32.0.
+pub(crate) fn workflow_task_build_id(state: &WorkflowState) -> Option<BuildId> {
+    if state.effective_behavior() != VersioningBehavior::Unspecified {
+        return None;
+    }
+    if let Some(assigned) = state.assigned_build_id() {
+        return (state.previous_started_event_id != 0 || state.inherited_build_id.is_some())
+            .then(|| assigned.clone());
+    }
+    state
+        .versioning_info
+        .as_ref()?
+        .most_recent_worker_version_stamp
+        .as_ref()?
+        .assigned_build()
+}
+
+/// The normal queue that the run's workflow tasks are written for, before the
+/// queue's routing picks a version.
+pub(crate) fn normal_queue(state: &WorkflowState) -> QueueKey {
+    QueueKey {
+        namespace_id: state.namespace_id,
+        task_queue: state.task_queue.clone(),
+        task_kind: TaskKind::Workflow,
+        deployment: state.deployment.clone(),
+        build_id: state.build_id.clone(),
+    }
+}
+
+/// The physical queue that a workflow task waits on under `routing`. `None` is
+/// a runtime without worker deployments.
+///
+/// Publication, discovery, a start's reservation and the check at a task's start
+/// all decide here. A task that one of them sent to another worker than the
+/// others would be a task on the wrong version
+/// (service/matching/task_queue_partition_manager.go:2122-2349 @ v1.32.0).
+pub(crate) fn routed_queue(
+    routing: Option<&StoredRoutingConfig>,
+    state: &WorkflowState,
+    mut queue: QueueKey,
+) -> QueueKey {
+    if queue.deployment.is_some() {
+        return queue;
+    }
+    queue.build_id = workflow_task_build_id(state);
+    if queue.build_id.is_none()
+        && let Some(routing) = routing
+        && let Some(version) =
+            resolve_workflow_task_target_version(routing, state).deployment_version
+    {
+        queue.deployment = Some(DeploymentId(version.deployment_name));
+        queue.build_id = Some(BuildId(version.build_id));
+    }
+    queue
+}
+
 /// Resolve a normal queue from the caller's state using the start path's policy.
 /// Local publication and recovery reuse their state; deferred sender fallback reloads it.
 pub(crate) async fn fallback_target(
     registry: Option<&DeploymentRegistry>,
     state: &WorkflowState,
-    mut queue: QueueKey,
+    queue: QueueKey,
 ) -> Result<QueueKey> {
-    if queue.deployment.is_some() {
-        return Ok(queue);
-    }
-    if let Some(registry) = registry {
-        let preferred = state
-            .effective_deployment()
-            .map(|v| v.deployment_name.as_str())
-            .or(state.worker_deployment_name.as_deref());
-        let routing = registry
-            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0, preferred)
-            .await?;
-        if let Some(version) =
-            resolve_workflow_task_target_version(&routing, state).deployment_version
-        {
-            queue.deployment = Some(DeploymentId(version.deployment_name));
-            queue.build_id = Some(BuildId(version.build_id));
+    let routing = match registry {
+        // An exact deployment and an assigned build need no routing.
+        Some(registry) if queue.deployment.is_none() && workflow_task_build_id(state).is_none() => {
+            Some(
+                registry
+                    .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
+                    .await?,
+            )
         }
-    }
-    Ok(queue)
+        _ => None,
+    };
+    Ok(routed_queue(routing.as_ref(), state, queue))
 }
 
 /// Publication found that this incarnation is no longer pending.
@@ -149,32 +205,37 @@ pub struct WorkflowOfferDirective {
 impl WorkflowOfferDirective {
     pub(crate) fn from_state(state: &WorkflowState) -> Self {
         let behavior = state.effective_behavior();
-        // MakeDirectiveForWorkflowTask, common/worker_versioning/worker_versioning.go
-        // @ v1.31.0: modern behavior takes precedence over legacy assigned builds.
-        let assigned_build_id = (behavior == VersioningBehavior::Unspecified)
-            .then(|| {
-                state.assigned_build_id().cloned().or_else(|| {
-                    state
-                        .versioning_info
-                        .as_ref()
-                        .and_then(|info| info.most_recent_worker_version_stamp.as_ref())
-                        .filter(|stamp| stamp.use_versioning && !stamp.build_id.is_empty())
-                        .map(|stamp| BuildId(stamp.build_id.clone()))
-                })
-            })
-            .flatten();
+        let assigned_build_id = workflow_task_build_id(state);
         Self {
             workflow_id: state.workflow_id.clone(),
             behavior,
             deployment: state.effective_deployment().cloned(),
             assigned_build_id,
-            use_ramping_version: state.previous_started_event_id == 0
-                && state.versioning_info.as_ref().is_some_and(|info| {
-                    info.continue_as_new_initial_versioning_behavior
-                        == ContinueAsNewVersioningBehavior::UseRampingVersion
-                }),
+            use_ramping_version: use_ramping_version(state),
         }
     }
+
+    /// Whose statistics the run's workflow task belongs to while it waits. It
+    /// has a queue of its own when its dispatch row names a deployment
+    /// (`exact`), when the run is pinned to one or when it has a legacy build
+    /// (service/matching/task_queue_partition_manager.go:2122-2265 @ v1.32.0).
+    pub(crate) fn task_source(&self, exact: bool) -> TaskSource {
+        let pinned = self.behavior == VersioningBehavior::Pinned && self.deployment.is_some();
+        let legacy = self
+            .assigned_build_id
+            .as_ref()
+            .is_some_and(|build_id| !build_id.0.is_empty());
+        if exact || pinned || legacy {
+            TaskSource::Own
+        } else {
+            TaskSource::Default
+        }
+    }
+}
+
+/// [`WorkflowOfferDirective::task_source`] from the run's own state.
+pub(crate) fn workflow_task_source(state: &WorkflowState) -> TaskSource {
+    WorkflowOfferDirective::from_state(state).task_source(state.deployment.is_some())
 }
 
 /// Dispatch-row envelope plus the source operands needed for live sticky checks.
@@ -314,34 +375,19 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
             .as_ref()
             .map_or(&offer.hint.task.queue, |origin| &origin.normal_queue);
         let routing = registry
-            .workflow_task_routing_config(
-                queue.namespace_id,
-                &queue.task_queue.0,
-                offer
-                    .directive
-                    .deployment
-                    .as_ref()
-                    .map(|version| version.deployment_name.as_str()),
-            )
+            .workflow_task_routing_config(queue.namespace_id, &queue.task_queue.0)
             .await
             .map_err(|_| WorkflowOfferError::Routing)?;
-        if offer.directive.use_ramping_version
-            && (routing.ramping_version.is_some() || routing.ramping_to_unversioned)
-        {
-            return Ok(routing.ramping_version.map(|v| WorkerDeploymentVersionRef {
-                deployment_name: v.deployment_name.0,
-                build_id: v.build_id.0,
-            }));
-        }
-        // Use the same current/ramping selection as Tokeira's start path.
-        Ok(routing_config_target(
+        Ok(directive_target_with_revision(
             &routing,
             &offer.directive.workflow_id,
-        ))
+            offer.directive.use_ramping_version,
+        )
+        .0)
     }
     async fn deployment_changed(&self, offer: &WorkflowOffer) -> Result<bool, WorkflowOfferError> {
         // getPhysicalQueuesForAdd, service/matching/task_queue_partition_manager.go
-        // @ v1.31.0: pinned sticky tasks return before deployment comparison;
+        // @ v1.32.0: pinned sticky tasks return before deployment comparison;
         // assigned builds bypass it, and a nil target is not unavailability.
         let target = self.routing_target(offer).await?;
         Ok(offer.directive.behavior != VersioningBehavior::Pinned
@@ -359,7 +405,7 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
         published_deployment_change: Option<bool>,
     ) -> Result<Option<StickyUnavailableReason>, WorkflowOfferError> {
         // AddWorkflowTask checks stickyWorkerAvailable before pm.AddTask reaches
-        // deployment routing (service/matching/matching_engine.go @ v1.31.0).
+        // deployment routing (service/matching/matching_engine.go @ v1.32.0).
         // Missing pollers therefore remain unavailable when policy reads fail.
         let origin = offer
             .hint
@@ -447,10 +493,12 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
         if let Some(reason) = unavailable {
             return Ok(WorkflowOfferOutcome::StickyUnavailable(reason));
         }
+        let exact = matches!(offer.hint.routing, WorkflowDispatchRouting::Exact { .. });
         let result = self
             .broker
             .admit_workflow_offer_at_home(
                 offer.hint.task.clone(),
+                offer.directive.task_source(exact),
                 source,
                 Some(offer.hint.scheduled_at),
                 None,
@@ -511,7 +559,7 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
         offer.hint.task.sticky_preferred = None;
         offer.hint.task.normal_queue = None;
         // History retries with the sticky TTL; arrival and fallback do not renew it
-        // (service/history/transfer_queue_active_task_executor.go @ v1.31.0).
+        // (service/history/transfer_queue_active_task_executor.go @ v1.32.0).
         offer.hint.task.sticky_deadline = Some(origin.deadline);
         Ok(Some(offer))
     }

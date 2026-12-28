@@ -194,21 +194,38 @@ pub(crate) fn workflow_task(state: &WorkflowState, first: i64) -> Vec<HistoryEve
         .collect()
 }
 
+/// Events that have no annotations, and no id or time yet.
+fn unnumbered(kinds: Vec<HistoryEventKind>) -> Vec<HistoryEvent> {
+    kinds
+        .into_iter()
+        .map(|kind| HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
+            event_id: 0,
+            happened_at: OffsetDateTime::UNIX_EPOCH,
+            kind,
+        })
+        .collect()
+}
+
 pub(crate) fn with_events(
-    mut transition: Transition,
+    transition: Transition,
     first: i64,
     kinds: Vec<HistoryEventKind>,
 ) -> Transition {
-    let happened_at = transition.next_state.started_at;
-    let events = kinds
-        .into_iter()
-        .enumerate()
-        .map(|(offset, kind)| HistoryEvent {
-            event_id: first + offset as i64,
-            happened_at,
-            kind,
-        })
-        .collect::<Vec<_>>();
+    with_whole_events(transition, first, unnumbered(kinds))
+}
+
+/// The transition with these events, numbered from `first`.
+fn with_whole_events(
+    mut transition: Transition,
+    first: i64,
+    mut events: Vec<HistoryEvent>,
+) -> Transition {
+    for (event, event_id) in events.iter_mut().zip(first..) {
+        event.event_id = event_id;
+        event.happened_at = transition.next_state.started_at;
+    }
     transition.next_state.last_event_id = events.last().map_or(first - 1, |event| event.event_id);
     transition.event_principals = vec![None; events.len()].into();
     transition.history_events = events.into();
@@ -222,7 +239,12 @@ pub(crate) async fn commit_base(
     backend: &impl Backend,
     chunks: Vec<Vec<HistoryEventKind>>,
 ) -> (WorkflowState, i64) {
-    commit_base_from(backend, fresh_transition(RunKey::new()), chunks).await
+    Box::pin(commit_base_from(
+        backend,
+        fresh_transition(RunKey::new()),
+        chunks,
+    ))
+    .await
 }
 
 /// As [`commit_base`], from `start`, whose state the start event records.
@@ -231,6 +253,17 @@ pub(crate) async fn commit_base_from(
     start: Transition,
     chunks: Vec<Vec<HistoryEventKind>>,
 ) -> (WorkflowState, i64) {
+    let chunks = chunks.into_iter().map(unnumbered).collect();
+    commit_base_of_events(backend, start, chunks).await
+}
+
+/// As [`commit_base_from`], with chunks of whole events, whose ids and times
+/// follow from their places.
+pub(crate) async fn commit_base_of_events(
+    backend: &impl Backend,
+    start: Transition,
+    chunks: Vec<Vec<HistoryEvent>>,
+) -> (WorkflowState, i64) {
     let prefix = reset_history(&start.next_state)[..4]
         .iter()
         .map(|event| event.kind.clone())
@@ -238,7 +271,8 @@ pub(crate) async fn commit_base_from(
     let mut state = applied(commit(backend, with_events(start, 1, prefix)).await);
     for chunk in chunks {
         let first = state.last_event_id + 1;
-        state = applied(commit(backend, with_events(following(&state), first, chunk)).await);
+        let next = with_whole_events(following(&state), first, chunk);
+        state = applied(commit(backend, next).await);
     }
     let first = state.last_event_id + 1;
     let mut close = with_events(following(&state), first, workflow_task(&state, first));

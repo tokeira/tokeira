@@ -1,0 +1,5 @@
+kind: fixed
+body: The HTTP API omits WWW-Authenticate from unauthenticated responses.
+time: 2026-12-16T11:18:58+00:00
+custom:
+    Slice: 113ef85f-e8a6-45be-9571-c37f50cde8b0

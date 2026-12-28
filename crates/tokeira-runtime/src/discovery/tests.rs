@@ -1,16 +1,19 @@
 //! Generated demand and traversal contracts with an independent queue oracle.
 
 use super::*;
+use crate::workflow_offers::{HOME_CAPACITY, OfferAdmissionInput, OfferKey, QUEUE_CAPACITY};
+use metrics_util::debugging::{DebugValue, DebuggingRecorder};
 use proptest::prelude::*;
 use time::OffsetDateTime;
 use tokeira_kernel::{
     BasicKernel, Command, Kernel, Priority, Transition, VersioningBehavior,
     WorkerDeploymentVersionRef, WorkflowVersioningInfo,
 };
-use tokeira_storage::{CommitResult, InMemoryStore, WriteFence};
+use tokeira_storage::{CommitResult, InMemoryStore, WriteFence, codec};
 use tokeira_types::{
     BuildId, DeploymentId, NamespaceId, RunKey, TaskKind, TaskQueueName, WorkerIdentity,
 };
+use tracing_subscriber::layer::SubscriberExt as _;
 
 #[derive(Debug)]
 pub(crate) struct Homes(pub(crate) Mutex<QueueHome>);
@@ -29,6 +32,45 @@ pub(crate) fn home(id: u32) -> QueueHome {
         cancel: CancellationToken::new(),
         deadline: Default::default(),
     }
+}
+
+impl DiscoveryRegistry {
+    /// The next range to read while no task is offered yet.
+    fn next(&self, now: Instant) -> Option<(RangeKey, QueueHome, WorkflowPass)> {
+        self.select(now, &WorkflowOffers::default())
+    }
+}
+
+/// Where the tasks come from that [`offer_tasks`] offers.
+const STORAGE: bool = true;
+const PUSHED: bool = false;
+
+/// Offer `count` tasks on `queue`, and return what a poll takes them by.
+fn offer_tasks(
+    offers: &mut WorkflowOffers,
+    home: &QueueHome,
+    queue: &QueueKey,
+    count: usize,
+    from: bool,
+) -> Vec<(OfferKey, Instant)> {
+    let now = Instant::now();
+    let mut offered = Vec::new();
+    for _ in 0..count {
+        let key = (RunKey::new(), tokeira_types::LogicalTaskSeq(1));
+        let (result, revision, _) = offers.admit(OfferAdmissionInput {
+            key,
+            queue: queue.clone(),
+            home,
+            now,
+            reserved: from == STORAGE,
+            bytes: 1,
+            deadline: None,
+            retarget: false,
+        });
+        assert_eq!(result, OfferAdmission::Admitted);
+        offered.push((key, revision));
+    }
+    offered
 }
 
 fn queue() -> QueueKey {
@@ -82,6 +124,11 @@ fn placement_queue_homes_share_activity_and_workflow_home() {
     assert!(workflow_home.cancel.is_cancelled());
     assert!(homes.local_home(&activity).is_none());
     assert!(homes.local_home(&workflow).is_none());
+}
+
+/// Stored state in an envelope that no release has written yet.
+pub(crate) fn unreadable_state() -> Vec<u8> {
+    codec::encode(&0x544B_57FF_u32).unwrap()
 }
 
 pub(crate) fn transition(queue: &QueueKey, index: usize) -> Transition {
@@ -149,7 +196,9 @@ async fn expired_row_preserves_reservation_for_following_rows() {
     let broker = InMemoryBroker::with_discovery(Arc::new(Homes(Mutex::new(home.clone()))))
         .with_clock(Arc::new(FrozenClock(now)));
     let registry = DiscoveryRegistry::default();
-    let _guard = registry.register_poll(queue.clone(), home.clone(), Instant::now());
+    // One for each task that isn't expired.
+    let _guards =
+        [(); 3].map(|()| registry.register_poll(queue.clone(), home.clone(), Instant::now()));
     let source = WorkflowSource {
         repo: store.clone(),
         registry: Arc::new(RwLock::new(None)),
@@ -175,7 +224,7 @@ async fn expired_row_preserves_reservation_for_following_rows() {
         following.push(item.next_state.run_key);
         commit(&store, item).await;
     }
-    let (key, _, mut pass) = registry.select(Instant::now()).unwrap();
+    let (key, _, mut pass) = registry.next(Instant::now()).unwrap();
     let page = source
         .page(&key.range(), None, NonZeroU32::new(PAGE_SIZE).unwrap())
         .await
@@ -207,6 +256,181 @@ async fn expired_row_preserves_reservation_for_following_rows() {
     }
 }
 
+// Behind a row that no poll here can have, the pass keeps its place. A row that is
+// offered already says nothing of the kind: the next pass begins at the head, where a
+// more urgent task may have arrived whose push was lost.
+#[tokio::test]
+async fn only_a_row_that_no_poll_can_have_keeps_the_pass_from_the_head() {
+    for refused in [false, true] {
+        let store = Arc::new(InMemoryStore::with_shard_count(8));
+        let (queue, home) = (queue(), home(3));
+        let broker = InMemoryBroker::with_discovery(Arc::new(Homes(Mutex::new(home.clone()))));
+        let registry = DiscoveryRegistry::default();
+        let source = WorkflowSource {
+            repo: store.clone(),
+            registry: Arc::new(RwLock::new(None)),
+        };
+        let mut tasks = Vec::new();
+        for index in 0..2 {
+            let item = transition(&queue, index);
+            tasks.push(offer(&item));
+            commit(&store, item).await;
+        }
+        tasks.sort_by_key(|task| task.run_key);
+        let first = &tasks[0];
+        if refused {
+            let key = (first.run_key, first.logical_seq);
+            broker.refuse_offer(key, queue.clone()).await;
+        } else {
+            // Another poll starts it.
+            broker.publish_workflow_task(first.clone(), None).await;
+            broker
+                .try_claim_workflow_task(&queue, first.run_key)
+                .await
+                .unwrap();
+        }
+        let _poll = registry.register_poll(queue.clone(), home.clone(), Instant::now());
+        let (key, _, mut pass) = registry.next(Instant::now()).unwrap();
+        run_slice(&source, &registry, &broker, &key, &home, &mut pass)
+            .await
+            .unwrap();
+        assert_eq!((pass.examined, pass.admissions), (2, 1));
+        assert_eq!(pass.passed_over, refused);
+    }
+}
+
+/// An operator who sees unreadable runs must not take them for ordinary leftovers.
+#[test]
+fn an_unreadable_run_is_counted_apart_from_a_row_out_of_date() {
+    let recorder = DebuggingRecorder::new();
+    metrics::with_local_recorder(&recorder, || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let store = Arc::new(InMemoryStore::with_shard_count(8));
+            let queue = queue();
+            let home = home(3);
+            let broker = InMemoryBroker::with_discovery(Arc::new(Homes(Mutex::new(home.clone()))));
+            let registry = DiscoveryRegistry::default();
+            // More than there are tasks, so that the pass looks at every row.
+            let _guards = [(); 4]
+                .map(|()| registry.register_poll(queue.clone(), home.clone(), Instant::now()));
+            let source = WorkflowSource {
+                repo: store.clone(),
+                registry: Arc::new(RwLock::new(None)),
+            };
+            for index in 0..4 {
+                let item = transition(&queue, index);
+                let mut state = item.next_state.clone();
+                commit(&store, item).await;
+                match index {
+                    0 => store.replace_state_blob(state.run_key, Vec::new()).await,
+                    1 => {
+                        store
+                            .replace_state_blob(state.run_key, unreadable_state())
+                            .await;
+                    }
+                    // The run's task is gone and its row is still there.
+                    2 => {
+                        state.pending_workflow_task = None;
+                        let moved_on = codec::encode_workflow_state(&state).unwrap();
+                        store.replace_state_blob(state.run_key, moved_on).await;
+                    }
+                    _ => {}
+                }
+            }
+            let (key, _, mut pass) = registry.next(Instant::now()).unwrap();
+            run_slice(&source, &registry, &broker, &key, &home, &mut pass)
+                .await
+                .unwrap();
+            assert_eq!((pass.examined, pass.admissions), (4, 1));
+        });
+    });
+    let mut skips: Vec<_> = recorder
+        .snapshotter()
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter(|(key, ..)| key.key().name() == crate::metrics::WORKFLOW_DISPATCH_SKIPS_TOTAL)
+        .map(|(key, _, _, value)| {
+            let reason = key.key().labels().next().unwrap().value().to_owned();
+            let DebugValue::Counter(count) = value else {
+                panic!("the skips are a counter")
+            };
+            (reason, count)
+        })
+        .collect();
+    skips.sort();
+    assert_eq!(
+        skips,
+        [("stale".to_owned(), 1), ("unreadable".to_owned(), 2)]
+    );
+}
+
+/// The runs that warnings and errors name.
+#[derive(Clone, Default)]
+pub(crate) struct Reported(pub(crate) Arc<Mutex<Vec<String>>>);
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Reported {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if *event.metadata().level() <= tracing::Level::WARN {
+            event.record(&mut |field: &tracing::field::Field, value: &dyn Debug| {
+                if field.name() == "run_key" {
+                    self.0.lock().unwrap().push(format!("{value:?}"));
+                }
+            });
+        }
+    }
+}
+
+/// While a poll waits, a pass meets the run again each second.
+#[tokio::test]
+async fn an_unreadable_run_is_logged_once_in_each_acquisition() {
+    let reported = Reported::default();
+    let _logging =
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(reported.clone()));
+    let store = Arc::new(InMemoryStore::with_shard_count(8));
+    let queue = queue();
+    let mut runs = Vec::new();
+    for (index, bytes) in [(0, Vec::new()), (1, unreadable_state())] {
+        let item = transition(&queue, index);
+        let run = item.next_state.run_key;
+        commit(&store, item).await;
+        store.replace_state_blob(run, bytes).await;
+        runs.push(format!("{run:?}"));
+    }
+    runs.sort();
+    let source = WorkflowSource {
+        repo: store,
+        registry: Arc::new(RwLock::new(None)),
+    };
+    let registry = DiscoveryRegistry::default();
+    let mut now = Instant::now();
+    for generation in 1..=2_u64 {
+        let home = QueueHome {
+            generation,
+            ..home(3)
+        };
+        let broker = InMemoryBroker::with_discovery(Arc::new(Homes(Mutex::new(home.clone()))));
+        let _poll = registry.register_poll(queue.clone(), home.clone(), now);
+        for _ in 0..3 {
+            let (key, _, mut pass) = registry.next(now).unwrap();
+            let outcome = run_slice(&source, &registry, &broker, &key, &home, &mut pass)
+                .await
+                .unwrap();
+            assert_eq!(pass.examined, 2);
+            registry.complete(&key, outcome, pass, now);
+            now += DISCOVERY_PERIOD;
+        }
+        registry.retire_acquisition(&home);
+        let mut reported = reported.0.lock().unwrap().split_off(0);
+        reported.sort();
+        assert_eq!(reported, runs);
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
     // Feature: workflow-dispatch, Property 4: Bounded slices without prefix starvation
@@ -220,7 +444,8 @@ proptest! {
             let home = home(3);
             let broker = InMemoryBroker::with_discovery(Arc::new(Homes(Mutex::new(home.clone()))));
             let registry = DiscoveryRegistry::default();
-            let _guard = registry.register_poll(queue.clone(), home.clone(), Instant::now());
+            // The second poll gets nothing, so the pass goes on to the end.
+            let _guards = [(); 2].map(|()| registry.register_poll(queue.clone(), home.clone(), Instant::now()));
             let deployment_registry = DeploymentRegistry::with_repositories(store.clone(), store.clone(), crate::WorkerRegistry::default());
             let source = WorkflowSource { repo: store.clone(), registry: Arc::new(RwLock::new(Some(deployment_registry))) };
             let mut target = RunKey::new();
@@ -238,12 +463,15 @@ proptest! {
                 execution_homes.insert(tokeira_types::execution_home_bundle(queue.namespace_id.0.as_bytes(), item.next_state.workflow_id.0.as_bytes(), 8));
                 if index == prefix { target = item.next_state.run_key; }
                 if index < prefix && index % held_every == 0 {
-                    broker.publish_workflow_task(offer(&item), None).await;
+                    // Other polls are starting these.
+                    let task = offer(&item);
+                    broker.publish_workflow_task(task.clone(), None).await;
+                    assert!(broker.try_claim_workflow_task(&task.queue, task.run_key).await.is_some());
                 }
                 commit(&store, item).await;
             }
             assert!(execution_homes.len() > 1 && execution_homes.iter().any(|id| *id != home.id));
-            let (key, _, mut pass) = registry.select(Instant::now()).unwrap();
+            let (key, _, mut pass) = registry.next(Instant::now()).unwrap();
             loop {
                 let before = pass.examined;
                 let pages = pass.pages;
@@ -261,27 +489,32 @@ proptest! {
     // Feature: workflow-dispatch, Property 5: Demand registration and home independence
     // Poll guards reference-count each physical target while sharing one family Live pass.
     #[test]
-    fn demand_guards_match_reference_counts(versions in prop::collection::vec(0u8..4, 1..60), release in prop::collection::vec(any::<bool>(), 1..60)) {
+    fn demand_guards_match_reference_counts(versions in prop::collection::vec(0u8..4, 1..60), actions in prop::collection::vec(0u8..4, 1..120)) {
         let registry = DiscoveryRegistry::default();
         let queue = queue();
         let home = home(7);
         let now = Instant::now();
         let mut guards = Vec::new();
-        let mut expected = HashMap::<QueueKey, usize>::new();
         for version in versions {
             let mut target = queue.clone();
             if version > 0 { target.deployment = Some(DeploymentId("deployment".into())); target.build_id = Some(BuildId(version.to_string())); }
-            *expected.entry(target.clone()).or_default() += 1;
-            guards.push(Some(registry.register_poll(target, home.clone(), now)));
+            guards.push(Some((registry.register_poll(target.clone(), home.clone(), now), target, true)));
         }
-        for (index, should_release) in release.into_iter().enumerate() {
+        for (index, action) in actions.into_iter().enumerate() {
             let slot = index % guards.len();
-            if should_release && let Some(guard) = guards[slot].take() {
-                *expected.get_mut(&guard.queue).unwrap() -= 1;
-                drop(guard);
+            match (action, &mut guards[slot]) {
+                (0, guard) => drop(guard.take()),
+                (1, Some((guard, _, waits))) => { guard.has_task(); *waits = false; }
+                (2, Some((guard, _, waits))) => { guard.waits(); *waits = true; }
+                _ => {}
             }
         }
-        expected.retain(|_, count| *count != 0);
+        let mut expected = HashMap::<QueueKey, Polls>::new();
+        for (_, target, waits) in guards.iter().flatten() {
+            let polls = expected.entry(target.clone()).or_default();
+            polls.open += 1;
+            polls.waiting += usize::from(*waits);
+        }
         let state = registry.state.lock().unwrap();
         let live: Vec<_> = state.ranges.iter().filter(|(key, _)| key.live).collect();
         prop_assert_eq!(live.len(), 1);
@@ -299,17 +532,22 @@ proptest! {
         let registry = DiscoveryRegistry::default();
         let now = Instant::now();
         let guards: Vec<_> = (0..count).map(|_| registry.register_poll(queue(), home(2), now)).collect();
+        let mut offers = WorkflowOffers::default();
         for _ in 0..rounds {
             let mut selected = std::collections::HashSet::new();
             for _ in 0..count {
-                let (key, _, mut pass) = registry.select(now).unwrap();
+                let (key, _, mut pass) = registry.next(now).unwrap();
                 prop_assert!(selected.insert(key.clone()));
                 prop_assert!(pass.after.is_none());
                 pass.after = Some(WorkflowDispatchPosition { priority_key: 3, scheduled_at: OffsetDateTime::UNIX_EPOCH, run_key: RunKey::new() });
+                pass.rest = Some(Rest::default());
                 registry.complete(&key, SliceOutcome::Capacity, pass, now);
             }
-            prop_assert!(registry.select(now).is_none());
-            registry.capacity_returned(now);
+            // The home has room again, and a place short of a page.
+            let held = offers.reserve(&home(2), HOME_CAPACITY - PASS_ADMISSIONS + 1);
+            prop_assert!(registry.select(now, &offers).is_none());
+            drop(held);
+            prop_assert_eq!(offers.available(ShardId(2)), HOME_CAPACITY);
         }
         drop(guards);
     }
@@ -333,12 +571,11 @@ proptest! {
             guards.clear();
             guards.push(replacement);
             prop_assert_eq!(registry.registered_ranges(), 2);
-            let (first, _, pass) = registry.select(now).unwrap();
+            let (first, _, pass) = registry.next(now).unwrap();
             registry.complete(&first, SliceOutcome::Complete, pass, now);
-            let (second, _, pass) = registry.select(now).unwrap();
+            let (second, _, pass) = registry.next(now).unwrap();
             prop_assert_ne!(first.home, second.home);
             registry.complete(&second, SliceOutcome::Complete, pass, now);
-            registry.capacity_returned(now + DISCOVERY_PERIOD);
             // Make both ranges eligible for the next simulated renewal.
             for entry in registry.state.lock().unwrap().ranges.values_mut() { entry.next_pass = now; }
         }
@@ -363,6 +600,7 @@ async fn idle_renewal_resumes_cursor_and_active_ranges_receive_fair_turns() {
         ),
         (64, 1, 64, 8, 4096)
     );
+    assert_eq!((DRAIN_QUERIES, LOOKUPS.get()), (4, 8));
     assert_eq!(
         (DISCOVERY_PERIOD, IDLE_GRACE),
         (Duration::from_secs(1), Duration::from_secs(30))
@@ -373,21 +611,315 @@ async fn idle_renewal_resumes_cursor_and_active_ranges_receive_fair_turns() {
     let now = Instant::now();
     let guard = registry.register_poll(first.clone(), home(1), now);
     let _second_guard = registry.register_poll(second.clone(), home(1), now);
-    let (key, _, mut pass) = registry.select(now).unwrap();
+    let (key, _, mut pass) = registry.next(now).unwrap();
     pass.after = Some(WorkflowDispatchPosition {
         priority_key: 2,
         scheduled_at: OffsetDateTime::UNIX_EPOCH,
         run_key: RunKey::new(),
     });
     registry.complete(&key, SliceOutcome::Yield, pass.clone(), now);
-    let (other, _, _) = registry.select(now).unwrap();
+    let (other, _, _) = registry.next(now).unwrap();
     assert_eq!(other.queue.namespace_id, second.namespace_id);
     drop(guard);
-    assert!(registry.select(now).is_none());
+    assert!(registry.next(now).is_none());
     let _renewed = registry.register_poll(first, home(1), now + Duration::from_secs(1));
-    let (resumed, _, resumed_pass) = registry.select(now + Duration::from_secs(1)).unwrap();
+    let (resumed, _, resumed_pass) = registry.next(now + Duration::from_secs(1)).unwrap();
     assert_eq!(resumed, key);
     assert_eq!(resumed_pass.after, pass.after);
+}
+
+/// End the pass of `key` as one that served its polls and left tasks behind.
+fn serve(registry: &DiscoveryRegistry, key: &RangeKey, mut pass: WorkflowPass, now: Instant) {
+    pass.rest = Some(Rest::default());
+    registry.complete(key, SliceOutcome::Idle, pass, now);
+}
+
+#[test]
+fn the_ranges_are_looked_at_again_once_one_is_due() {
+    let registry = DiscoveryRegistry::default();
+    let start = Instant::now();
+    assert_eq!(registry.next_look(start), start + DISCOVERY_PERIOD);
+    let poll = registry.register_poll(queue(), home(1), start);
+    let (key, _, pass) = registry.next(start).unwrap();
+    registry.complete(&key, SliceOutcome::Complete, pass, start);
+    let due = start + DISCOVERY_PERIOD;
+    let tenth = DISCOVERY_PERIOD / 10;
+    for (looked, next) in [
+        (due - tenth * 3, due),
+        (due - tenth / 2, due + tenth / 2),
+        (due, due + DISCOVERY_PERIOD),
+    ] {
+        assert_eq!(registry.next_look(looked), next);
+    }
+    drop(poll);
+    let soon = start + tenth;
+    assert_eq!(registry.next_look(soon), soon + DISCOVERY_PERIOD);
+}
+
+// Queues that drain ask for a page again as soon as they have had one. However many
+// they are, a quiet queue finds a place, and among themselves they take turns.
+#[test]
+fn a_quiet_range_finds_a_place_beside_those_that_drain() {
+    let registry = DiscoveryRegistry::default();
+    let start = Instant::now();
+    let _draining: Vec<_> = (0..12)
+        .map(|_| registry.register_poll(queue(), home(1), start))
+        .collect();
+    let mut order = Vec::new();
+    for _ in 0..12 {
+        let (key, _, pass) = registry.next(start).unwrap();
+        serve(&registry, &key, pass, start);
+        order.push(key);
+    }
+
+    let soon = start + DISCOVERY_PERIOD / 10;
+    let mut running = Vec::new();
+    while let Some((key, _, pass)) = registry.next(soon) {
+        running.push((key, pass));
+    }
+    let keys: Vec<_> = running.iter().map(|(key, _)| key.clone()).collect();
+    assert_eq!(keys, order[..DRAIN_QUERIES], "half of the places, in turn");
+
+    // Those that got none are due after a second, and keep to their half all the same.
+    let later = start + DISCOVERY_PERIOD * 2;
+    let quiet = queue();
+    let _poll = registry.register_poll(quiet.clone(), home(1), soon);
+    let (key, ..) = registry.next(later).unwrap();
+    assert_eq!(key.queue, quiet);
+    assert!(registry.next(later).is_none());
+
+    // A page is all that a turn has, whether or not the pass has come to its end.
+    let (first, mut pass) = running.remove(0);
+    pass.pages += 1;
+    registry.complete(&first, SliceOutcome::Yield, pass, later);
+    let (key, ..) = registry.next(later).unwrap();
+    assert_eq!(key, order[DRAIN_QUERIES]);
+    let (second, pass) = running.remove(0);
+    serve(&registry, &second, pass, later);
+    let (key, ..) = registry.next(later).unwrap();
+    assert_eq!(key, order[DRAIN_QUERIES + 1]);
+    assert!(registry.next(later).is_none());
+}
+
+#[test]
+fn a_range_is_read_only_while_a_poll_waits_without_an_offer() {
+    let registry = DiscoveryRegistry::default();
+    let (queue, home) = (queue(), home(1));
+    let start = Instant::now();
+    let mut polls = [(); 2].map(|()| registry.register_poll(queue.clone(), home.clone(), start));
+    let mut offers = WorkflowOffers::default();
+    let offered = offer_tasks(&mut offers, &home, &queue, 2, STORAGE);
+    let later = start + DISCOVERY_PERIOD * 5;
+    assert!(registry.select(start, &offers).is_none());
+    assert!(registry.select(later, &offers).is_none());
+
+    // A poll that takes its offer leaves the other one served.
+    let (task, revision) = offered[0];
+    offers.take(task, revision, Instant::now()).unwrap();
+    polls[0].has_task();
+    assert!(registry.select(later, &offers).is_none());
+    // Its start fails for want of the run's owner. The offer keeps the task back from
+    // the others for a while and is of no use to them.
+    polls[0].waits();
+    let (key, _, pass) = registry.select(later, &offers).unwrap();
+    assert_eq!(
+        registry.need(&key, pass.registration, &offers),
+        Need::Tasks(1)
+    );
+
+    // Nor are the offers of another queue.
+    offer_tasks(&mut offers, &home, &self::queue(), 5, STORAGE);
+    assert_eq!(
+        registry.need(&key, pass.registration, &offers),
+        Need::Tasks(1)
+    );
+}
+
+// New tasks are pushed as they are committed. When they come faster than the workers are
+// done, each poll finds one, and none waits for a task from storage.
+#[test]
+fn a_page_of_older_tasks_goes_beside_new_ones() {
+    let registry = DiscoveryRegistry::default();
+    let (queue, home) = (queue(), home(1));
+    let now = Instant::now();
+    let _poll = registry.register_poll(queue.clone(), home.clone(), now);
+    let mut offers = WorkflowOffers::default();
+    offer_tasks(&mut offers, &home, &queue, 5, PUSHED);
+    let (key, _, pass) = registry.select(now, &offers).unwrap();
+    let need = |offers: &WorkflowOffers| registry.need(&key, pass.registration, offers);
+    assert_eq!(need(&offers), Need::Tasks(PASS_ADMISSIONS));
+    let older = offer_tasks(&mut offers, &home, &queue, PASS_ADMISSIONS, STORAGE);
+    assert_eq!(need(&offers), Need::Nothing);
+    serve(&registry, &key, pass.clone(), now);
+
+    // The next page follows when these have gone, without the second.
+    for (task, revision) in older {
+        assert!(
+            registry
+                .select(now + DISCOVERY_PERIOD * 5, &offers)
+                .is_none()
+        );
+        offers.take(task, revision, Instant::now()).unwrap();
+    }
+    assert!(registry.select(now, &offers).is_some());
+}
+
+/// The queue of `build`, one version of `queue`.
+fn version(queue: &QueueKey, build: &str) -> QueueKey {
+    QueueKey {
+        deployment: Some(DeploymentId("deployment".into())),
+        build_id: Some(BuildId(build.into())),
+        ..queue.clone()
+    }
+}
+
+// All versions of a queue share one range, and each has its own workers. What one of
+// them has ready is of no use to the others.
+#[test]
+fn each_version_of_a_queue_has_its_page_of_older_tasks() {
+    let registry = DiscoveryRegistry::default();
+    let (queue, home) = (queue(), home(1));
+    let now = Instant::now();
+    let [blue, green] = ["blue", "green"].map(|build| version(&queue, build));
+    let _polls =
+        [&blue, &green].map(|queue| registry.register_poll(queue.clone(), home.clone(), now));
+    let shared = RangeKey {
+        queue,
+        live: true,
+        home: home.id,
+        generation: home.generation,
+    };
+    let registration = registry.state.lock().unwrap().ranges[&shared].id;
+    let mut offers = WorkflowOffers::default();
+    let need = |offers: &WorkflowOffers| registry.need(&shared, registration, offers);
+    offer_tasks(&mut offers, &home, &blue, PASS_ADMISSIONS, STORAGE);
+    offer_tasks(&mut offers, &home, &green, 5, PUSHED);
+    let wanted = |offers: &WorkflowOffers| {
+        registry.state.lock().unwrap().ranges[&shared].is_wanted(now, offers)
+    };
+    assert!(wanted(&offers), "green has new tasks only");
+    assert_eq!(need(&offers), Need::Tasks(PASS_ADMISSIONS));
+    offer_tasks(&mut offers, &home, &green, 24, STORAGE);
+    assert!(!wanted(&offers));
+    assert_eq!(need(&offers), Need::Tasks(PASS_ADMISSIONS - 24));
+    offer_tasks(&mut offers, &home, &green, PASS_ADMISSIONS - 24, STORAGE);
+    assert_eq!(need(&offers), Need::Nothing);
+}
+
+// A poll that is slow to go belongs to the registration that it was counted in, and not
+// to the one that took its place when the range was given up and polled again.
+#[test]
+fn a_late_poll_leaves_the_next_registration_alone() {
+    let registry = DiscoveryRegistry::default();
+    let (queue, home) = (queue(), home(1));
+    let now = Instant::now();
+    let mut late = registry.register_poll(queue.clone(), home.clone(), now);
+    registry.retire_acquisition(&home);
+    let _poll = registry.register_poll(queue.clone(), home, now);
+    let polls = || {
+        let state = registry.state.lock().unwrap();
+        let entry = state.ranges.values().next().unwrap();
+        entry.demands.get(&queue).copied()
+    };
+    let one = Some(Polls {
+        open: 1,
+        waiting: 1,
+    });
+    late.has_task();
+    assert_eq!(polls(), one);
+    late.waits();
+    assert_eq!(polls(), one);
+    drop(late);
+    assert_eq!(polls(), one);
+}
+
+#[test]
+fn a_full_queue_is_read_again_when_a_page_has_room() {
+    let registry = DiscoveryRegistry::default();
+    let (queue, home) = (queue(), home(1));
+    let start = Instant::now();
+    let _poll = registry.register_poll(queue.clone(), home.clone(), start);
+    let mut offers = WorkflowOffers::default();
+    let mut offered = offer_tasks(&mut offers, &home, &queue, QUEUE_CAPACITY, STORAGE);
+    for (task, revision) in &offered {
+        offers.take(*task, *revision, Instant::now()).unwrap();
+    }
+    let (key, _, mut pass) = registry.select(start, &offers).unwrap();
+    let need = registry.need(&key, pass.registration, &offers);
+    assert_eq!(need, Need::Room(queue));
+    let outcome = pass.tasks_to_find(need).unwrap_err();
+    assert_eq!(outcome, SliceOutcome::Capacity);
+    registry.complete(&key, outcome, pass, start);
+    for room in 1..=PASS_ADMISSIONS {
+        assert!(registry.select(start, &offers).is_none(), "{room}");
+        let (task, revision) = offered.pop().unwrap();
+        assert!(offers.finish(task, revision));
+    }
+    assert!(registry.select(start, &offers).is_some());
+}
+
+// What lies ready beyond the polls was taken within a second before, so twice as much
+// is taken within two, and an offer lasts five.
+#[test]
+fn a_range_reads_ahead_as_far_as_its_workers_keep_up() {
+    let registry = DiscoveryRegistry::default();
+    let offers = WorkflowOffers::default();
+    let mut now = Instant::now();
+    let _poll = registry.register_poll(queue(), home(1), now);
+    let mut look = |after: Duration| {
+        now += after;
+        let (key, _, pass) = registry.next(now).unwrap();
+        let need = registry.need(&key, pass.registration, &offers);
+        serve(&registry, &key, pass, now);
+        need
+    };
+    assert_eq!(look(Duration::ZERO), Need::Tasks(1));
+    for ahead in [1, 2, 4, 8, 16, 32, 64, 64] {
+        assert_eq!(
+            look(DISCOVERY_PERIOD - Duration::from_millis(1)),
+            Need::Tasks(1 + ahead)
+        );
+    }
+    assert_eq!(look(DISCOVERY_PERIOD), Need::Tasks(1));
+}
+
+// Whoever refuses a start, the task can be offered again at once. Without a limit the
+// poll and the page would take turns as fast as storage answers.
+#[tokio::test(start_paused = true)]
+async fn tasks_that_nobody_can_start_are_tried_at_the_old_pace() {
+    let registry = DiscoveryRegistry::default();
+    let mut poll = registry.register_poll(queue(), home(1), Instant::now());
+    for _ in 0..2 {
+        let now = Instant::now();
+        for _ in 0..PASS_ADMISSIONS {
+            let (key, _, pass) = registry.next(now).unwrap();
+            serve(&registry, &key, pass, now);
+            poll.has_task();
+            assert!(registry.next(now).is_none());
+            poll.waits();
+        }
+        assert!(registry.next(now).is_none(), "the second stays");
+        tokio::time::advance(DISCOVERY_PERIOD).await;
+    }
+    assert!(registry.next(Instant::now()).is_some());
+}
+
+// Of the many starts of a long drain a few fail now and then. They never add up to a
+// pause, however long it lasts.
+#[tokio::test(start_paused = true)]
+async fn failed_starts_that_lie_apart_hold_nothing_up() {
+    let registry = DiscoveryRegistry::default();
+    let mut poll = registry.register_poll(queue(), home(1), Instant::now());
+    for failure in 0..PASS_ADMISSIONS * 4 {
+        let now = Instant::now();
+        let Some((key, _, pass)) = registry.next(now) else {
+            panic!("the drain stands still after {failure} failures");
+        };
+        serve(&registry, &key, pass, now);
+        poll.has_task();
+        poll.waits();
+        tokio::time::advance(DISCOVERY_PERIOD / 50).await;
+    }
 }
 
 #[tokio::test]
@@ -418,7 +950,7 @@ fn evicted_query_cannot_complete_into_a_recreated_registration() {
     let queue = queue();
     let now = Instant::now();
     let guard = registry.register_poll(queue.clone(), home(3), now);
-    let (old_key, _, mut old_pass) = registry.select(now).unwrap();
+    let (old_key, _, mut old_pass) = registry.next(now).unwrap();
     old_pass.after = Some(WorkflowDispatchPosition {
         priority_key: 3,
         scheduled_at: OffsetDateTime::UNIX_EPOCH,
@@ -429,13 +961,80 @@ fn evicted_query_cannot_complete_into_a_recreated_registration() {
     registry.retire(later);
     assert!(old_pass.cancel.is_cancelled());
     let _replacement = registry.register_poll(queue, home(3), later);
-    let (new_key, _, new_pass) = registry.select(later).unwrap();
+    let (new_key, _, new_pass) = registry.next(later).unwrap();
     assert_eq!(old_key, new_key);
     assert_ne!(old_pass.registration, new_pass.registration);
     registry.complete(&old_key, SliceOutcome::Yield, old_pass, later);
-    assert!(registry.select(later).is_none());
+    assert!(registry.next(later).is_none());
     assert!(new_pass.after.is_none());
     registry.complete(&new_key, SliceOutcome::Complete, new_pass, later);
+}
+
+/// Queues of one namespace, in another order than their names.
+pub(crate) fn queues_out_of_order(like: &QueueKey) -> Vec<QueueKey> {
+    (0..12)
+        .map(|index| QueueKey {
+            task_queue: TaskQueueName(format!("queue-{:02}", index * 7 % 12)),
+            ..like.clone()
+        })
+        .collect()
+}
+
+/// Cancel what `retire` retires while a page of every range is under way, and
+/// return the registrations in the order in which their pages end.
+pub(crate) async fn ends_in_order(
+    pages: Vec<(u64, CancellationToken)>,
+    retire: impl FnOnce(),
+) -> Vec<u64> {
+    let (ended, mut order) = tokio::sync::mpsc::unbounded_channel();
+    for (registration, cancel) in pages {
+        let ended = ended.clone();
+        tokio::spawn(async move {
+            cancel.cancelled().await;
+            ended.send(registration).expect("the test listens");
+        });
+    }
+    drop(ended);
+    // Every page waits before anything is retired.
+    tokio::task::yield_now().await;
+    retire();
+    let mut registrations = Vec::new();
+    while let Some(registration) = order.recv().await {
+        registrations.push(registration);
+    }
+    registrations
+}
+
+// Invariant: ranges end in the order in which they were registered, and their
+// queues are handed back in the order of their names, whatever order the map has.
+#[tokio::test]
+async fn ranges_are_retired_in_one_order() {
+    let registry = DiscoveryRegistry::default();
+    let now = Instant::now();
+    let home = home(3);
+    let _demands: Vec<_> = queues_out_of_order(&queue())
+        .into_iter()
+        .map(|queue| registry.register_poll(queue, home.clone(), now))
+        .collect();
+    let mut pages = Vec::new();
+    while let Some((_, _, pass)) = registry.next(now) {
+        pages.push((pass.registration, pass.cancel));
+    }
+    let ranges = registry.registered_ranges();
+    let mut retired = Vec::new();
+    let ended = ends_in_order(pages, || {
+        home.cancel.cancel();
+        retired = registry.retire(now);
+    })
+    .await;
+    assert_eq!(ended.len(), ranges);
+    assert!(ended.is_sorted(), "{ended:?}");
+    let names: Vec<_> = retired
+        .iter()
+        .map(|(_, queue)| &queue.task_queue.0)
+        .collect();
+    assert_eq!(names.len(), ranges);
+    assert!(names.is_sorted(), "{names:?}");
 }
 
 #[tokio::test]
@@ -470,7 +1069,7 @@ async fn broker_retains_taken_identity_and_keeps_speculative_delivery_separate()
         .expire_offers(Instant::now() + Duration::from_secs(6))
         .await;
     broker
-        .publish_speculative_workflow_task(task.clone(), None)
+        .publish_speculative_workflow_task(task.clone(), TaskSource::Default, None)
         .await;
     broker
         .expire_offers(Instant::now() + Duration::from_secs(60))

@@ -10,31 +10,32 @@ use tokeira_kernel::{
     ChildResolution, ChildResolvedRequest, ChildStartConfirmedRequest, ChildStartResult,
     ChildWorkflowState, Command, CompletionCallback, CompletionCallbackAttemptedRequest,
     DispatchOp, ExternalCancelResolvedRequest, ExternalCancelResult, ExternalSignalResolvedRequest,
-    ExternalSignalResult, ExternalWorkflowExecution, FieldChange, LoadedRun, MemoPatch,
+    ExternalSignalResult, ExternalWorkflowExecution, FieldChange, Link, LoadedRun, MemoPatch,
     NexusCancellationAttemptOutcome, NexusCancellationAttemptedRequest,
     NexusCancellationRetryRequest, NexusCompletionOutcome, NexusOperationCancellationState,
     NexusOperationResolvedRequest, NexusOperationRetryRequest, NexusResolution, NexusTimeoutType,
-    ParentClosePolicy, PauseActivityRequest, PauseInfo, PauseWorkflowRequest,
-    PendingExternalCancel, PendingExternalSignal, PendingNexusOperation, PendingUpdate,
-    PendingWorkflowTask, Reject, ReplayContext, ResetActivityRequest, ResetRequest, RetryState,
+    OfferedBuild, OperationIncarnation, OperationKey, OperationKind, ParentClosePolicy,
+    PauseActivityRequest, PauseInfo, PauseWorkflowRequest, PendingExternalCancel,
+    PendingExternalSignal, PendingNexusOperation, PendingUpdate, PendingWorkflowTask, Priority,
+    PriorityPatch, Reject, ReplayContext, ResetActivityRequest, ResetRequest, RetryState,
     SearchAttributesPatch, SignalRequest, SignalWithStartRequest, StartDeploymentTransitionRequest,
     StartRequest, StartWorkflowTaskRequest, TerminateOnWorkflowTaskFailedRequest, TerminateRequest,
     TimerDueRequest, TimerState, Transition, UnpauseActivityRequest, UnpauseWorkflowRequest,
     UpdateActivityOptionsRequest, UpdateExecutionOptionsRequest, UpdateProtocolBody, UpdateRequest,
-    VersioningBehavior, VersioningOverride, VersioningOverrideChange,
+    VersionTarget, VersioningBehavior, VersioningOverride, VersioningOverrideChange,
     WORKFLOW_START_DELAY_TIMER_ID, WorkerDeploymentVersionRef, WorkerVersionStamp, WorkflowCommand,
-    WorkflowExecutionTimedOutRequest, WorkflowStartDelayElapsedRequest, WorkflowState,
-    WorkflowTaskCompletedRequest, WorkflowTaskFailedCause, WorkflowTaskFailedRequest,
-    WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType, WorkflowTaskWorkerVersion,
-    WorkflowTimeoutType, WorkflowVersioningInfo,
+    WorkflowExecutionTimedOutRequest, WorkflowIdReusePolicy, WorkflowStartDelayElapsedRequest,
+    WorkflowState, WorkflowTaskCompletedRequest, WorkflowTaskFailedCause,
+    WorkflowTaskFailedRequest, WorkflowTaskTimedOutRequest, WorkflowTaskTimeoutType,
+    WorkflowTaskWorkerVersion, WorkflowTimeoutType, WorkflowVersioningInfo,
     event::{HistoryEvent, HistoryEventKind},
     kernel::Kernel,
 };
 use tokeira_types::{
-    ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads, RequestContext,
-    RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue, SearchAttributes, ShardEpoch,
-    StickyAffinity, TaskQueueName, TransitionSeq, WorkerIdentity, WorkflowId, WorkflowTaskToken,
-    WorkflowType,
+    EventPrincipal, ExecutionStatus, Headers, LogicalTaskSeq, Memo, NamespaceId, Payload, Payloads,
+    RequestContext, RequestId, RetryPolicy, RunId, RunKey, SearchAttrValue, SearchAttributes,
+    ShardEpoch, StickyAffinity, TaskQueueName, TransitionSeq, WorkerIdentity, WorkflowId,
+    WorkflowTaskToken, WorkflowType,
 };
 
 fn now() -> OffsetDateTime {
@@ -249,6 +250,8 @@ fn history_event(
     kind: HistoryEventKind,
 ) -> HistoryEvent {
     HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id,
         happened_at,
         kind,
@@ -258,6 +261,7 @@ fn history_event(
 fn make_open_state() -> WorkflowState {
     WorkflowState {
         activity_start_receipts: std::collections::BTreeMap::new(),
+        inherited_build_id: None,
         used_worker_deployment_versions: Some(Vec::new()),
         completed_update_count: 0,
         signal_count: 0,
@@ -282,6 +286,8 @@ fn make_open_state() -> WorkflowState {
         previous_started_event_id: 0,
         workflow_task_attempt: 1,
         workflow_task_attempts_since_last_success: 0,
+        workflow_task_build: None,
+        workflow_task_redirect_counter: 0,
         last_workflow_task_problem: None,
         sticky: None,
         pause_info: None,
@@ -309,11 +315,13 @@ fn make_open_state() -> WorkflowState {
         activities: BTreeMap::new(),
         timers: BTreeMap::new(),
         children: BTreeMap::new(),
+        closed_children_for_describe: None,
         pending_external_signals: BTreeMap::new(),
         pending_external_cancels: BTreeMap::new(),
         pending_updates: BTreeMap::new(),
         admitted_updates: std::collections::HashSet::new(),
         history_admitted_updates: Default::default(),
+        held_update_callbacks: Default::default(),
         completed_updates: Default::default(),
         pending_nexus_operations: BTreeMap::new(),
         completion_callbacks: Vec::new(),
@@ -394,6 +402,8 @@ fn replay_history_reconstructs_workflow_task_lifecycle() {
             3,
             started_at,
             HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 suggest_continue_as_new_reasons: Vec::new(),
                 logical_seq: LogicalTaskSeq::ONE,
                 scheduled_event_id: 2,
@@ -404,6 +414,7 @@ fn replay_history_reconstructs_workflow_task_lifecycle() {
                 suggest_continue_as_new: false,
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         ),
@@ -508,6 +519,7 @@ fn replay_history_reconstructs_activity_and_timer_state() {
             2,
             t0,
             HistoryEventKind::ActivityTaskScheduled {
+                use_workflow_build_id: false,
                 activity_id: "a1".into(),
                 activity_type: "activity".into(),
                 task_queue: TaskQueueName("activity-q".into()),
@@ -672,6 +684,7 @@ fn make_open_state_with_pending_wft() -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -692,6 +705,7 @@ fn make_open_state_with_started_wft() -> WorkflowState {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -742,9 +756,11 @@ fn make_paused_state_with_activity(id: &str) -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: id.into(),
             activity_type: "activity-type".into(),
@@ -763,6 +779,7 @@ fn make_paused_state_with_activity(id: &str) -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -782,9 +799,11 @@ fn make_open_state_with_activity(id: &str) -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: id.into(),
             activity_type: "activity-type".into(),
@@ -803,6 +822,7 @@ fn make_open_state_with_activity(id: &str) -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -838,6 +858,7 @@ fn external_workflow_execution() -> ExternalWorkflowExecution {
 
 fn make_cancel_request() -> CancelRequest {
     CancelRequest {
+        first_execution_run_id: None,
         reason: "cancel requested".into(),
         external_initiator: None,
         external_initiated_event_id: 0,
@@ -849,6 +870,7 @@ fn make_cancel_request() -> CancelRequest {
 
 fn make_terminate_request() -> TerminateRequest {
     TerminateRequest {
+        first_execution_run_id: None,
         reason: "terminated".into(),
         details: Some(payloads("term-details")),
         identity: "operator".into(),
@@ -864,7 +886,9 @@ fn make_reset_request() -> ResetRequest {
         new_run_id: RunId::new(),
         reapply_exclude_signal: false,
         reapply_exclude_update: false,
-        post_reset_versioning_overrides: Vec::new(),
+        reapply_exclude_nexus: false,
+        reapply_exclude_all: false,
+        post_reset_options: Vec::new(),
         expected_current_run_key: None,
         reason: "operator reset".into(),
         request: request_context("reset-req"),
@@ -910,6 +934,7 @@ fn make_update_activity_options_request(activity_id: &str) -> UpdateActivityOpti
 
 fn make_pause_activity_request(activity_id: &str) -> PauseActivityRequest {
     PauseActivityRequest {
+        pause_request_id: String::new(),
         target: ActivityControlTarget::Id(activity_id.into()),
         identity: "operator".into(),
         reason: "pause activity".into(),
@@ -974,6 +999,7 @@ fn make_timeout_request() -> WorkflowExecutionTimedOutRequest {
 
 fn make_continue_as_new_command() -> WorkflowCommand {
     WorkflowCommand::ContinueAsNew {
+        inherit_build_id: false,
         header: None,
         new_run_id: RunId::new(),
         workflow_type: WorkflowType("wf-next".into()),
@@ -1007,6 +1033,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
     state.pending_nexus_operations.insert(
         operation_id.into(),
         PendingNexusOperation {
+            delivery_stopped: false,
             operation_id: operation_id.into(),
             scheduled_event_id: 12,
             endpoint: "endpoint".into(),
@@ -1019,6 +1046,7 @@ fn with_pending_nexus_operation(mut state: WorkflowState, operation_id: &str) ->
             started: false,
             started_at: None,
             attempt: 0,
+            last_attempt_complete_time: None,
             last_attempt_failure: None,
             next_attempt_at: None,
             operation_token: String::new(),
@@ -1071,6 +1099,7 @@ fn complete_wft_with_nexus_cancel(state: WorkflowState) -> Transition {
                 delivered_update_ids: Vec::new(),
                 request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -1109,7 +1138,7 @@ fn start_from_absent() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1118,6 +1147,67 @@ fn start_from_absent() {
     assert_eq!(transition.request_dedupe_ops.len(), 1);
     assert_eq!(transition.dispatch_ops.len(), 1);
     assert!(transition.next_state.pending_workflow_task.is_some());
+}
+
+#[test]
+fn a_root_start_can_only_acquire_a_legacy_build_from_the_poll() {
+    for reserved in [false, true] {
+        let mut start = make_start_request();
+        start.build_id = Some(tokeira_types::BuildId("ignored".into()));
+        let build = tokeira_types::BuildId("worker".into());
+        start.reserved_poller_identity = reserved.then(|| tokeira_kernel::ReservedPollerIdentity {
+            identity: WorkerIdentity("poller".into()),
+            worker_version: Some(WorkerVersionStamp::versioned(&build)),
+            target: None,
+        });
+        let context = replay_context_from_start(&start);
+        let live = kernel()
+            .apply(LoadedRun::Absent, Command::Start(start))
+            .unwrap();
+        let replay = kernel()
+            .replay_history_prefix(context, &live.history_events)
+            .unwrap();
+        for state in [&live.next_state, &replay] {
+            assert_eq!(state.assigned_build_id(), reserved.then_some(&build));
+            assert!(state.inherited_build_id.is_none());
+            assert_eq!(
+                state
+                    .pending_workflow_task
+                    .as_ref()
+                    .unwrap()
+                    .target_deployment_version
+                    .as_ref()
+                    .map(|v| &v.build_id),
+                reserved.then_some(&build.0)
+            );
+        }
+        assert_eq!(live.next_state.versioning_info, replay.versioning_info);
+    }
+}
+
+#[test]
+fn a_successor_preserves_its_inherited_legacy_build_on_start_and_replay() {
+    let mut req = make_start_request();
+    req.continued_execution_run_id = Some(RunId::new());
+    req.deployment = None;
+    req.build_id = Some(tokeira_types::BuildId("inherited".into()));
+    let context = replay_context_from_start(&req);
+    let transition = kernel()
+        .apply(LoadedRun::Absent, Command::Start(req))
+        .unwrap();
+    let replayed = kernel()
+        .replay_history_prefix(context, &transition.history_events)
+        .unwrap();
+    for state in [&transition.next_state, &replayed] {
+        let info = state.versioning_info.as_ref().unwrap();
+        assert_eq!(
+            info.build_id_search_attributes,
+            ["assigned:inherited", "versioned:inherited"]
+        );
+        assert!(info.most_recent_worker_version_stamp.is_none());
+        assert_eq!(state.inherited_build_id.as_ref(), state.assigned_build_id());
+        assert_eq!(state.inherited_build_id.as_ref().unwrap().0, "inherited");
+    }
 }
 
 #[test]
@@ -1141,7 +1231,7 @@ fn pinned_start_records_worker_deployment_name_for_live_state_and_replay() {
     );
     assert!(matches!(
         &transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             worker_deployment_name: Some(name),
             ..
         } if name == "payments"
@@ -1155,10 +1245,62 @@ fn pinned_start_records_worker_deployment_name_for_live_state_and_replay() {
 }
 
 #[test]
+fn replay_preserves_a_revision_zero_notification_after_a_different_decline() {
+    let mut request = make_start_request();
+    request.continued_execution_run_id = Some(RunId::new());
+    request.inherited_versioning_info = Some(WorkflowVersioningInfo {
+        behavior: VersioningBehavior::Pinned,
+        deployment_version: Some(WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "pin".into(),
+        }),
+        declined_target_version_upgrade: Some(tokeira_kernel::VersionTarget::Unversioned),
+        ..Default::default()
+    });
+    let context = replay_context_from_start(&request);
+    let mut events = kernel()
+        .apply(LoadedRun::Absent, Command::Start(request))
+        .unwrap()
+        .history_events;
+    let target = WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "new".into(),
+    };
+    events.push(history_event(
+        3,
+        now(),
+        HistoryEventKind::WorkflowTaskStarted {
+            worker_version: None,
+            build_id_redirect_counter: 0,
+            logical_seq: LogicalTaskSeq::ONE,
+            scheduled_event_id: 2,
+            attempt: 1,
+            identity: WorkerIdentity("worker".into()),
+            request_id: "legacy".into(),
+            history_size_bytes: 0,
+            suggest_continue_as_new: false,
+            suggest_continue_as_new_reasons: Vec::new(),
+            target_worker_deployment_version_changed: true,
+            target_version_changed_enabled: true,
+            target_revision_number: 0,
+            target_deployment_version: Some(target.clone()),
+        },
+    ));
+    let replayed = kernel().replay_history_prefix(context, &events).unwrap();
+    let info = replayed.versioning_info.unwrap();
+    assert_eq!(
+        info.last_notified_target_version,
+        Some(tokeira_kernel::VersionTarget::Deployment(target))
+    );
+    assert_eq!(info.last_notified_revision, 0);
+    assert_eq!(info.declined_target_version_upgrade, None);
+}
+
+#[test]
 fn accepted_eager_start_authors_atomic_started_history() {
     let mut req = make_start_request();
     req.eager_execution_accepted = true;
-    req.reserved_poller_identity = Some(WorkerIdentity("eager-worker".to_string()));
+    req.reserved_poller_identity = Some(WorkerIdentity("eager-worker".to_string()).into());
 
     let transition = kernel()
         .apply(LoadedRun::Absent, Command::Start(req))
@@ -1169,7 +1311,7 @@ fn accepted_eager_start_authors_atomic_started_history() {
         &transition.history_events[0],
         HistoryEvent {
             event_id: 1,
-            kind: HistoryEventKind::WorkflowExecutionStartedV2 {
+            kind: HistoryEventKind::WorkflowExecutionStartedV3 {
                 eager_execution_accepted: true,
                 ..
             },
@@ -1206,7 +1348,7 @@ fn eager_candidate_without_inline_worker_is_clamped_false() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             eager_execution_accepted: false,
             ..
         }
@@ -1218,7 +1360,7 @@ fn eager_candidate_without_inline_worker_is_clamped_false() {
 fn eager_candidate_with_positive_backoff_is_clamped_false() {
     let mut req = make_start_request();
     req.eager_execution_accepted = true;
-    req.reserved_poller_identity = Some(WorkerIdentity("eager-worker".to_string()));
+    req.reserved_poller_identity = Some(WorkerIdentity("eager-worker".to_string()).into());
     req.workflow_start_delay = Some(Duration::seconds(30));
 
     let transition = kernel()
@@ -1228,7 +1370,7 @@ fn eager_candidate_with_positive_backoff_is_clamped_false() {
     assert_eq!(transition.history_events.len(), 1);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             eager_execution_accepted: false,
             ..
         }
@@ -1247,7 +1389,7 @@ fn delayed_start_commits_without_initial_wft_and_records_internal_timer() {
     assert_eq!(transition.history_events.len(), 1);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(transition.next_state.pending_workflow_task.is_none());
     assert!(transition.dispatch_ops.is_empty());
@@ -1366,10 +1508,10 @@ fn delayed_start_replay_reconstructs_timer_until_wft_is_scheduled() {
 fn start_and_update_from_absent_is_one_transition() {
     // Update-with-Start's fresh-start leg: ONE transition creates the run,
     // admits the update, and schedules the first WFT (the delivery vehicle).
-    // NO update event is emitted — v1.31.0 writes none on this path and the
+    // NO update event is emitted — v1.32.0 writes none on this path and the
     // corpus pins UWS histories starting exactly
     // `1 WorkflowExecutionStarted / 2 WorkflowTaskScheduled`
-    // (multioperation/api.go @ v1.31.0; spec api-conformance-multi-operation).
+    // (multioperation/api.go @ v1.32.0; spec api-conformance-multi-operation).
     let transition = kernel()
         .apply(
             LoadedRun::Absent,
@@ -1383,7 +1525,7 @@ fn start_and_update_from_absent_is_one_transition() {
     assert_eq!(transition.history_events.len(), 2);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1414,6 +1556,23 @@ fn start_and_update_rejects_existing_run() {
 }
 
 #[test]
+fn signal_start_rounds_the_deadline_across_a_second() {
+    let mut request = make_signal_with_start_request();
+    request.first_run_started_at = None;
+    request.now = OffsetDateTime::UNIX_EPOCH + Duration::microseconds(999_500);
+    request.workflow_execution_timeout = Some(Duration::seconds(2));
+    let result = kernel()
+        .apply(LoadedRun::Absent, Command::SignalWithStart(request))
+        .unwrap();
+    assert_eq!(
+        result.history_events[0]
+            .kind
+            .recorded_execution_expiration(),
+        Some(OffsetDateTime::UNIX_EPOCH + Duration::seconds(3))
+    );
+}
+
+#[test]
 fn signal_with_start_from_absent() {
     let mut req = make_signal_with_start_request();
     let mut header = BTreeMap::new();
@@ -1430,7 +1589,7 @@ fn signal_with_start_from_absent() {
     assert_eq!(transition.history_events.len(), 3);
     assert!(matches!(
         transition.history_events[0].kind,
-        HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+        HistoryEventKind::WorkflowExecutionStartedV3 { .. }
     ));
     assert!(matches!(
         transition.history_events[1].kind,
@@ -1441,7 +1600,7 @@ fn signal_with_start_from_absent() {
         HistoryEventKind::WorkflowTaskScheduled { .. }
     ));
     match &transition.history_events[0].kind {
-        HistoryEventKind::WorkflowExecutionStartedV2 {
+        HistoryEventKind::WorkflowExecutionStartedV3 {
             header: actual_header,
             links: actual_links,
             eager_execution_accepted: false,
@@ -1527,6 +1686,7 @@ fn sticky_completion_dispatches_next_wft_sticky_then_s2s_times_out() {
                 deployment_version: None,
                 worker_deployment_name: None,
                 sticky: Some(tokeira_kernel::StickySpec {
+                    legacy_deployment: false,
                     queue: tokeira_types::TaskQueueName("queue-sticky".into()),
                     schedule_to_start_timeout: Duration::seconds(2),
                 }),
@@ -1541,6 +1701,7 @@ fn sticky_completion_dispatches_next_wft_sticky_then_s2s_times_out() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -1750,7 +1911,7 @@ fn cancel_with_no_pending_wft() {
         transition.history_events[1].kind,
         HistoryEventKind::WorkflowTaskScheduled { .. }
     ));
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert_eq!(transition.activity_ops.len(), 0);
     assert_eq!(transition.timer_ops.len(), 0);
     assert_eq!(transition.dispatch_ops.len(), 1);
@@ -1774,7 +1935,7 @@ fn cancel_with_pending_wft() {
         transition.history_events[0].kind,
         HistoryEventKind::WorkflowExecutionCancelRequested { .. }
     ));
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert!(transition.dispatch_ops.is_empty());
     assert_eq!(transition.activity_ops.len(), 0);
     assert_eq!(transition.timer_ops.len(), 0);
@@ -1826,7 +1987,7 @@ fn terminate_no_open_entities() {
     assert!(transition.timer_ops.is_empty());
 }
 
-/// Terminate deletes the run's timers and keeps its activities: v1.31.0's `TerminateWorkflow`
+/// Terminate deletes the run's timers and keeps its activities: v1.32.0's `TerminateWorkflow`
 /// leaves activity infos in place, and Describe still lists them.
 #[test]
 fn terminate_with_activities_and_timers() {
@@ -1836,9 +1997,11 @@ fn terminate_with_activities_and_timers() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -1857,6 +2020,7 @@ fn terminate_with_activities_and_timers() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2165,9 +2329,11 @@ fn reset_deletes_timers_and_keeps_activities() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -2186,6 +2352,7 @@ fn reset_deletes_timers_and_keeps_activities() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2225,10 +2392,6 @@ fn reset_deletes_timers_and_keeps_activities() {
 
 #[test]
 fn reset_does_not_apply_parent_close_policy() {
-    // v1.31.0 reconnects the base run's children onto the reset run rather than
-    // terminating them (workflow_resetter.go child reconnection); reset must NOT
-    // run parent-close-policy — a `Terminate` child is neither terminated nor
-    // dropped by the fork.
     let state = with_child(
         make_open_state(),
         "child-1",
@@ -2249,7 +2412,11 @@ fn reset_does_not_apply_parent_close_policy() {
             .iter()
             .any(|op| matches!(op, DispatchOp::TerminateChild { .. }))
     );
-    assert!(!transition.next_state.children.is_empty());
+    assert!(transition.next_state.children.is_empty());
+    let rows = transition.next_state.closed_children_for_describe.unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].initiated_event_id, 10);
+    assert!(rows[0].run_id.is_some());
 }
 
 #[test]
@@ -2312,7 +2479,7 @@ fn reset_rejects_absent_run() {
 
 #[test]
 fn reset_accepts_closed_run() {
-    // v1.31.0 resets CLOSED runs — the fork happens regardless of the base's
+    // v1.32.0 resets CLOSED runs — the fork happens regardless of the base's
     // status (workflow_resetter.go has no open-check). The base keeps its terminal
     // status and records only the `ResetRunId` link; the successor is materialized
     // by the runtime.
@@ -2336,9 +2503,11 @@ fn pause_workflow_happy_path() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -2357,6 +2526,7 @@ fn pause_workflow_happy_path() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2463,9 +2633,11 @@ fn unpause_workflow_happy_path() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -2484,6 +2656,7 @@ fn unpause_workflow_happy_path() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -2609,6 +2782,7 @@ fn update_rejects_paused_workflow() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -2636,6 +2810,7 @@ fn activity_resolved_paused_workflow_no_wft() {
                 "activity-1",
             )),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: tokeira_kernel::event::ActivityResolution::Completed {
                     result: payloads("done"),
@@ -2666,6 +2841,7 @@ fn wft_failed_paused_workflow_no_redispatch() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -2678,6 +2854,7 @@ fn wft_failed_paused_workflow_no_redispatch() {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -2713,6 +2890,7 @@ fn wft_timed_out_paused_workflow_no_redispatch() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -2751,6 +2929,7 @@ fn wft_completed_paused_workflow_no_force_wft() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 8,
@@ -2790,6 +2969,7 @@ fn wft_completed_paused_workflow_no_force_wft() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -2834,6 +3014,7 @@ fn wft_completion_tracks_previous_started_event_id() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -2852,13 +3033,507 @@ fn update_activity_options_happy_path() {
         )
         .unwrap();
     assert!(transition.history_events.is_empty());
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert!(
         matches!(&transition.activity_ops[0], ActivityOp::Upsert(ActivityState { stamp: 1, task_queue, .. }) if *task_queue == TaskQueueName("activity-updated".into()))
     );
     let activity = transition.next_state.activities.get("activity-1").unwrap();
     assert_eq!(activity.stamp, 1);
     assert_eq!(activity.heartbeat_timeout, Some(Duration::seconds(30)));
+}
+
+// An options update may not move an activity onto a queue reserved for a
+// per-namespace system worker unless the run's own queue is reserved; the run is
+// left unchanged (service/history/api/updateactivityoptions/api.go:215, 223-241;
+// common/primitives/task_queues.go:57-72 @ v1.32.0).
+#[test]
+fn update_activity_options_refuses_a_reserved_queue() {
+    let reserved = |own: &str| {
+        let mut state = make_open_state_with_activity("activity-1");
+        state.task_queue = TaskQueueName(own.into());
+        let mut request = make_update_activity_options_request("activity-1");
+        request.task_queue = FieldChange::Set(TaskQueueName("temporal-sys-per-ns-tq".into()));
+        kernel().apply(
+            LoadedRun::Existing(state),
+            Command::UpdateActivityOptions(request),
+        )
+    };
+    assert_eq!(
+        reserved("queue").unwrap_err(),
+        Reject::InvalidActivityOptions(
+            "cannot use internal per-namespace task queue:temporal-sys-per-ns-tq (in parent \
+             component task queue: queue)"
+                .into()
+        )
+    );
+    assert!(reserved("temporal-sys-per-ns-own").is_ok());
+}
+
+#[test]
+fn update_activity_options_validates_an_empty_policy_without_schedule_defaults() {
+    let state = make_open_state_with_activity("a");
+    let mut request = make_update_activity_options_request("a");
+    request.retry_policy.maximum_attempts = FieldChange::Set(3);
+    let error = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        Reject::InvalidActivityRetryPolicy(
+            "BackoffCoefficient cannot be less than 1 on retry policy.".into()
+        )
+    );
+}
+
+fn compatible_run(
+    offered_stamp: &str,
+    assignment: tokeira_kernel::ActivityBuildAssignment,
+) -> WorkflowState {
+    let mut state = make_open_state_with_activity("activity-1");
+    state.pending_workflow_task = make_open_state_with_started_wft().pending_workflow_task;
+    state
+        .versioning_info
+        .get_or_insert_default()
+        .most_recent_worker_version_stamp = Some(WorkerVersionStamp {
+        build_id: offered_stamp.into(),
+        use_versioning: true,
+    });
+    let activity = state.activities.get_mut("activity-1").unwrap();
+    activity.build_id = Some(tokeira_types::BuildId(String::new()));
+    activity.worker_versioning.assignment = match assignment {
+        tokeira_kernel::ActivityBuildAssignment::Workflow => {
+            state.build_id = Some(tokeira_types::BuildId(offered_stamp.into()));
+            Some(assignment)
+        }
+        tokeira_kernel::ActivityBuildAssignment::Independent(_) => None,
+    };
+    state
+}
+
+fn completion_with_stamp(state: &WorkflowState, build: &str) -> WorkflowTaskCompletedRequest {
+    let mut request = speculative_completion_request(state, Vec::new());
+    request.worker_version = Some(tokeira_kernel::WorkflowTaskWorkerVersion {
+        binary_checksum: String::new(),
+        stamp: Some(WorkerVersionStamp {
+            build_id: build.into(),
+            use_versioning: true,
+        }),
+    });
+    request
+}
+
+// A task already in matching stays in its backlog when the opted-in stamp
+// moves. An attempt still in backoff resolves afresh when its timer fires
+// (service/matching/task_queue_partition_manager.go:889-950 and
+// service/history/timer_queue_active_task_executor.go:591-610 @ v1.32.0).
+#[test]
+fn moving_the_stamp_keeps_only_offers_already_in_matching() {
+    let build = |id: &str| tokeira_types::BuildId(id.into());
+    let independent = tokeira_kernel::ActivityBuildAssignment::Independent(build("unused"));
+    for (due_in, recorded) in [
+        (None, Some(build("b"))),
+        (Some(Duration::seconds(-1)), Some(build("b"))),
+        (Some(Duration::seconds(1)), None),
+    ] {
+        let offered = recorded.clone().map(OfferedBuild::Build);
+        let mut state = compatible_run("b", independent.clone());
+        state
+            .activities
+            .get_mut("activity-1")
+            .unwrap()
+            .current_attempt_scheduled_at = due_in.map(|offset| now() + offset);
+        let request = completion_with_stamp(&state, "c");
+        let next = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap()
+            .next_state;
+        let activity = &next.activities["activity-1"];
+        assert_eq!(activity.worker_versioning.offered_build, offered);
+        let queue = next.activity_dispatch_queue(activity);
+        assert_eq!(queue.build_id, Some(recorded.unwrap_or_else(|| build("c"))));
+    }
+}
+
+// The record rides only on a move. A completion that keeps the build, a
+// run that stays unversioned and a fencing control edit record nothing,
+// and the edit's replacement resolves from the run as it stands.
+#[test]
+fn offers_are_recorded_only_when_a_legacy_build_moves() {
+    let independent =
+        tokeira_kernel::ActivityBuildAssignment::Independent(tokeira_types::BuildId("x".into()));
+    let state = compatible_run("b", independent.clone());
+    let same = completion_with_stamp(&state, "b");
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(same),
+        )
+        .unwrap()
+        .next_state;
+    assert_eq!(
+        next.activities["activity-1"].worker_versioning,
+        Default::default()
+    );
+
+    let mut unversioned = compatible_run("b", independent.clone());
+    unversioned.versioning_info = None;
+    let mut stays = completion_with_stamp(&unversioned, "c");
+    stays
+        .worker_version
+        .as_mut()
+        .unwrap()
+        .stamp
+        .as_mut()
+        .unwrap()
+        .use_versioning = false;
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(unversioned),
+            Command::WorkflowTaskCompleted(stays),
+        )
+        .unwrap()
+        .next_state;
+    assert_eq!(
+        next.activities["activity-1"].worker_versioning,
+        Default::default()
+    );
+
+    let mut offered = compatible_run("c", independent);
+    offered
+        .activities
+        .get_mut("activity-1")
+        .unwrap()
+        .worker_versioning
+        .offered_build = Some(OfferedBuild::Build(tokeira_types::BuildId("b".into())));
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(offered),
+            Command::UpdateActivityOptions(make_update_activity_options_request("activity-1")),
+        )
+        .unwrap();
+    assert!(matches!(
+        &transition.dispatch_ops[..],
+        [DispatchOp::EnqueueActivityTask { queue, .. }]
+            if queue.build_id == Some(tokeira_types::BuildId("c".into()))
+    ));
+    assert_eq!(
+        transition.next_state.activities["activity-1"]
+            .worker_versioning
+            .offered_build,
+        None
+    );
+}
+
+// A completion on an unassigned run records whatever stamp the worker
+// reports (service/history/api/respondworkflowtaskcompleted/api.go:231-243 @ v1.32.0).
+// A task already in matching stays in the backlog it was offered on: the
+// unversioned one when the run had no build, by its nil directive
+// (service/history/worker_versioning_util.go:227-236 @ v1.32.0).
+#[test]
+fn moves_to_and_from_unversioned_workers_keep_offers_in_matching() {
+    let independent =
+        tokeira_kernel::ActivityBuildAssignment::Independent(tokeira_types::BuildId("x".into()));
+    let mut unversioned = compatible_run("b", independent.clone());
+    unversioned.versioning_info = None;
+    let gains = completion_with_stamp(&unversioned, "c");
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(unversioned),
+            Command::WorkflowTaskCompleted(gains),
+        )
+        .unwrap()
+        .next_state;
+    let activity = &next.activities["activity-1"];
+    assert_eq!(
+        activity.worker_versioning.offered_build,
+        Some(OfferedBuild::Unversioned)
+    );
+    assert_eq!(next.activity_dispatch_queue(activity).build_id, None);
+
+    let versioned = compatible_run("b", independent);
+    let mut loses = completion_with_stamp(&versioned, "c");
+    loses
+        .worker_version
+        .as_mut()
+        .unwrap()
+        .stamp
+        .as_mut()
+        .unwrap()
+        .use_versioning = false;
+    let next = kernel()
+        .apply(
+            LoadedRun::Existing(versioned),
+            Command::WorkflowTaskCompleted(loses),
+        )
+        .unwrap()
+        .next_state;
+    let activity = &next.activities["activity-1"];
+    let b = tokeira_types::BuildId("b".into());
+    assert_eq!(
+        activity.worker_versioning.offered_build,
+        Some(OfferedBuild::Build(b.clone()))
+    );
+    assert_eq!(next.activity_dispatch_queue(activity).build_id, Some(b));
+}
+
+fn start_on(state: WorkflowState, build: &str) -> Result<Transition, Reject> {
+    let polled_task_queue = state.task_queue.clone();
+    kernel().apply(
+        LoadedRun::Existing(state),
+        Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+            worker_version: Some(WorkerVersionStamp {
+                build_id: build.into(),
+                use_versioning: true,
+            }),
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            logical_seq: LogicalTaskSeq(3),
+            worker_identity: WorkerIdentity("worker-a".into()),
+            request_id: "start-wft".into(),
+            history_size_bytes: 0,
+            deployment_transition: None,
+            deployment_transition_revision_number: None,
+            target_version_changed_enabled: false,
+            target_revision_number: 0,
+            target_deployment_version: None,
+            polled_task_queue,
+            now: now(),
+        }),
+    )
+}
+
+// Once a workflow task has completed, v1.32.0 refuses a start on any build
+// but the assignment, with or without an assignment, unless a redirect rule
+// supplied redirect info, and Tokeira refuses those rules
+// (service/history/workflow/mutable_state_impl.go:3658-3669 @ v1.32.0).
+// Before the first completion the start still assigns the run and counts a
+// redirect away from an earlier assignment
+// (service/history/workflow/mutable_state_impl.go:3671-3679 and
+// service/history/workflow/workflow_task_state_machine.go:204-243 @ v1.32.0).
+#[test]
+fn a_start_on_another_build_after_a_completion_is_refused() {
+    let b = tokeira_types::BuildId("b".into());
+    let mut assigned = compatible_run("b", tokeira_kernel::ActivityBuildAssignment::Workflow);
+    assigned.pending_workflow_task = make_open_state_with_pending_wft().pending_workflow_task;
+    assigned.previous_started_event_id = 5;
+    assert_eq!(
+        start_on(assigned.clone(), "c").unwrap_err(),
+        Reject::ObsoleteDispatchBuildId
+    );
+    let started = start_on(assigned, "b").unwrap().next_state;
+    assert_eq!(started.assigned_build_id(), Some(&b));
+
+    let mut unassigned = compatible_run(
+        "b",
+        tokeira_kernel::ActivityBuildAssignment::Independent(b.clone()),
+    );
+    unassigned.pending_workflow_task = make_open_state_with_pending_wft().pending_workflow_task;
+    unassigned.previous_started_event_id = 5;
+    assert_eq!(
+        start_on(unassigned, "b").unwrap_err(),
+        Reject::ObsoleteDispatchBuildId
+    );
+
+    let mut first = make_open_state_with_pending_wft();
+    first.build_id = Some(b);
+    let started = start_on(first, "c").unwrap();
+    assert!(matches!(
+        started.history_events.as_slice(),
+        [event] if matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+            build_id_redirect_counter: 1,
+            ..
+        })
+    ));
+    assert_eq!(
+        started.next_state.assigned_build_id(),
+        Some(&tokeira_types::BuildId("c".into()))
+    );
+}
+
+fn start_with(state: WorkflowState, worker_version: Option<WorkerVersionStamp>) -> Transition {
+    let logical_seq = state.pending_workflow_task.as_ref().unwrap().logical_seq;
+    let polled_task_queue = state.task_queue.clone();
+    kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                logical_seq,
+                worker_identity: WorkerIdentity("worker-a".into()),
+                request_id: format!("start-{}", logical_seq.0),
+                history_size_bytes: 0,
+                deployment_transition: None,
+                deployment_transition_revision_number: None,
+                target_version_changed_enabled: false,
+                target_revision_number: 0,
+                target_deployment_version: None,
+                polled_task_queue,
+                now: now(),
+            }),
+        )
+        .unwrap()
+}
+
+fn fail_started(state: WorkflowState) -> WorkflowState {
+    fail_started_transition(state).next_state
+}
+
+fn fail_started_transition(state: WorkflowState) -> Transition {
+    let pending = state.pending_workflow_task.clone().unwrap();
+    kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                logical_seq: pending.logical_seq,
+                started_event_id: pending.started_event_id.unwrap(),
+                failure_cause: WorkflowTaskFailedCause::UnhandledCommand,
+                failure_details: None,
+                worker_identity: WorkerIdentity("worker".into()),
+                request: tokeira_types::RequestContext::unattributed(
+                    time::OffsetDateTime::UNIX_EPOCH,
+                ),
+                now: now(),
+                reset_reapply: Vec::new(),
+                terminate_reason: None,
+            }),
+        )
+        .unwrap()
+}
+
+// Before the first completion an assigned run's retry goes to unversioned
+// workers. Starting there counts a redirect, and leaving the failed
+// attempt's build turns the retry into a normal task. A further retry on
+// the same kind of worker stays transient, and its events written at
+// completion keep the count
+// (common/worker_versioning/worker_versioning.go:286-292,
+// service/history/workflow/mutable_state_impl.go:3671-3679 and
+// service/history/workflow/workflow_task_state_machine.go:113-118,644-685 @ v1.32.0).
+// A redirect count belongs to a started attempt, and the next start sets
+// its own (service/history/workflow/workflow_task_state_machine.go:204-243 @ v1.32.0).
+// Replay ends a failed or timed-out attempt's count as the live paths do, so
+// a replayed retry never holds a count the reader refuses on an unstarted task.
+#[test]
+fn replay_drops_the_redirect_count_of_an_attempt_that_fails_or_times_out() {
+    let start_req = make_start_request();
+    let versioned = WorkerVersionStamp {
+        build_id: "b".into(),
+        use_versioning: true,
+    };
+    for timed_out in [false, true] {
+        let start = kernel()
+            .apply(LoadedRun::Absent, Command::Start(start_req.clone()))
+            .unwrap();
+        let first = start_with(start.next_state.clone(), Some(versioned.clone()));
+        let failed = fail_started_transition(first.next_state.clone());
+        let converted = start_with(failed.next_state.clone(), None);
+        assert_eq!(converted.next_state.workflow_task_redirect_counter, 1);
+        let pending = converted.next_state.pending_workflow_task.clone().unwrap();
+        let ended = if timed_out {
+            kernel()
+                .apply(
+                    LoadedRun::Existing(converted.next_state.clone()),
+                    Command::WorkflowTaskTimedOut(WorkflowTaskTimedOutRequest {
+                        logical_seq: pending.logical_seq,
+                        started_event_id: pending.started_event_id.unwrap(),
+                        timeout_type: WorkflowTaskTimeoutType::StartToClose,
+                        now: now(),
+                    }),
+                )
+                .unwrap()
+        } else {
+            fail_started_transition(converted.next_state.clone())
+        };
+        assert_eq!(ended.next_state.workflow_task_redirect_counter, 0);
+        let history = [start, first, failed, converted, ended]
+            .iter()
+            .flat_map(|transition| transition.history_events.clone())
+            .collect::<Vec<_>>();
+        let replayed = kernel()
+            .replay_history_prefix(replay_context_from_start(&start_req), &history)
+            .unwrap();
+        assert_eq!(
+            replayed.workflow_task_redirect_counter, 0,
+            "timed out: {timed_out}"
+        );
+    }
+}
+
+#[test]
+fn an_unversioned_retry_on_an_assigned_run_counts_a_redirect() {
+    let b = tokeira_types::BuildId("b".into());
+    let versioned = WorkerVersionStamp {
+        build_id: "b".into(),
+        use_versioning: true,
+    };
+    let first = start_with(make_open_state_with_pending_wft(), Some(versioned));
+    assert!(matches!(
+        first.history_events.as_slice(),
+        [event] if matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+            build_id_redirect_counter: 0,
+            ..
+        })
+    ));
+    assert_eq!(first.next_state.assigned_build_id(), Some(&b));
+
+    let retry = fail_started(first.next_state);
+    let pending = retry.pending_workflow_task.clone().unwrap();
+    assert_eq!(pending.attempt, 2);
+    let converted = start_with(retry, None);
+    let [scheduled, started] = converted.history_events.as_slice() else {
+        panic!(
+            "expected Scheduled and Started, got {:?}",
+            converted.history_events
+        );
+    };
+    assert_eq!(scheduled.happened_at, pending.scheduled_at);
+    assert!(matches!(
+        scheduled.kind,
+        HistoryEventKind::WorkflowTaskScheduled { attempt: 2, .. }
+    ));
+    assert!(matches!(
+        started.kind,
+        HistoryEventKind::WorkflowTaskStarted {
+            attempt: 1,
+            build_id_redirect_counter: 1,
+            scheduled_event_id,
+            ..
+        } if scheduled_event_id == scheduled.event_id
+    ));
+    let state = converted.next_state;
+    assert_eq!(state.assigned_build_id(), Some(&b));
+    let task = state.pending_workflow_task.as_ref().unwrap();
+    assert_eq!(task.attempt, 1);
+    assert_eq!(task.task_type, tokeira_kernel::WorkflowTaskType::Normal);
+
+    let transient = start_with(fail_started(state), None);
+    assert!(transient.history_events.is_empty());
+    let state = transient.next_state;
+    let request = speculative_completion_request(&state, Vec::new());
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    assert!(completed.history_events.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::WorkflowTaskStarted {
+            attempt: 2,
+            build_id_redirect_counter: 1,
+            ..
+        }
+    )));
+    assert_eq!(completed.next_state.workflow_task_build, None);
+    assert_eq!(completed.next_state.workflow_task_redirect_counter, 0);
 }
 
 #[test]
@@ -2927,16 +3602,185 @@ fn rule_driven_pause_activity_skips_request_dedupe() {
 }
 
 #[test]
-fn manual_pause_activity_records_request_dedupe() {
-    // A manual operator pause (rule_id None) keeps request dedupe so idempotent
-    // retries with the same request id are no-ops.
-    let transition = kernel()
+fn conflicting_pause_rejects_the_entire_type() {
+    let mut state = make_open_state_with_activity("a");
+    let mut other = state.activities["a"].clone();
+    other.activity_id = "b".into();
+    state.activities.insert("b".into(), other);
+    let mut req = make_pause_activity_request("b");
+    req.pause_request_id = "first".into();
+    let paused = kernel()
         .apply(
-            LoadedRun::Existing(make_open_state_with_activity("activity-1")),
-            Command::PauseActivity(make_pause_activity_request("activity-1")),
+            LoadedRun::Existing(state),
+            Command::PauseActivity(req.clone()),
         )
         .unwrap();
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    req.target =
+        ActivityControlTarget::Type(paused.next_state.activities["a"].activity_type.clone());
+    req.pause_request_id = "second".into();
+    assert_eq!(
+        kernel()
+            .apply(
+                LoadedRun::Existing(paused.next_state),
+                Command::PauseActivity(req)
+            )
+            .unwrap_err(),
+        Reject::ActivityAlreadyPaused
+    );
+}
+
+mod activity_controls {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        // Feature: v132-standalone-activities, Property 12: retry policy updates
+        // A subfield must fit every enabled policy. A bare replacement skips this check.
+        #[test]
+        fn retry_policy_update_is_atomic(
+            initial in 1i64..20,
+            maximum in 0i64..20,
+            attempts in 0u32..4,
+            replace in any::<bool>(),
+            nested in any::<bool>(),
+        ) {
+            let mut state = make_open_state_with_activity("a");
+            let mut policy = retry_policy();
+            policy.maximum_interval = None;
+            let first = state.activities.get_mut("a").unwrap();
+            first.retry_policy = Some(policy.clone());
+            let mut other = first.clone();
+            other.activity_id = "b".into();
+            policy.initial_interval = Duration::seconds(initial);
+            policy.maximum_attempts = attempts;
+            other.retry_policy = Some(policy.clone());
+            state.activities.insert("b".into(), other);
+            let mut request = make_update_activity_options_request("");
+            request.target = ActivityControlTarget::All;
+            let cap = Some(Duration::seconds(maximum));
+            if replace {
+                policy.maximum_interval = cap;
+                request.retry_policy.replacement = FieldChange::Set(Some(policy));
+            }
+            if nested || !replace {
+                request.retry_policy.maximum_interval = FieldChange::Set(cap);
+            }
+            let result = kernel().apply(LoadedRun::Existing(state), Command::UpdateActivityOptions(request));
+            if (nested || !replace) && attempts != 1 && maximum > 0 && maximum < initial {
+                prop_assert_eq!(result.unwrap_err(), Reject::InvalidActivityRetryPolicy(
+                    "MaximumInterval cannot be less than InitialInterval on retry policy.".into()
+                ));
+            } else {
+                let transition = result.unwrap();
+                prop_assert_eq!(transition.activity_ops.len(), 2);
+                for activity in transition.next_state.activities.values() {
+                    prop_assert_eq!(activity.retry_policy.as_ref().unwrap().maximum_interval, cap);
+                }
+            }
+        }
+
+        // Feature: v132-standalone-activities, Property 6: pause request-id idempotency
+        // Only the active pause owns an id, including the empty legacy id.
+        #[test]
+        fn pause_request_id_idempotency(steps in prop::collection::vec(0u8..6, 1..40)) {
+            let mut state = make_open_state_with_activity("a");
+            let mut owner = None;
+            for step in steps {
+                let command = match step {
+                    0..=2 => {
+                        let id = ["", "r1", "r2"][step as usize];
+                        let mut req = make_pause_activity_request("a");
+                        req.pause_request_id = id.into();
+                        if let Some(current) = owner {
+                            let result = kernel().apply(LoadedRun::Existing(state.clone()),Command::PauseActivity(req));
+                            if current != id {
+                                prop_assert_eq!(result.unwrap_err(),Reject::ActivityAlreadyPaused);
+                            } else {
+                                let retry = result.unwrap();
+                                prop_assert!(retry.activity_ops.is_empty() && retry.request_dedupe_ops.is_empty());
+                                prop_assert_eq!(&retry.next_state.activities,&state.activities);
+                            }
+                            continue;
+                        }
+                        owner = Some(id);
+                        Command::PauseActivity(req)
+                    }
+                    3 => { owner = None; Command::UnpauseActivity(make_unpause_activity_request("a")) }
+                    _ => {
+                        let mut req = make_reset_activity_request("a");
+                        req.keep_paused = step == 4;
+                        if !req.keep_paused { owner = None; }
+                        Command::ResetActivity(req)
+                    }
+                };
+                let applied = kernel().apply(LoadedRun::Existing(state),command).unwrap();
+                prop_assert!(applied.request_dedupe_ops.is_empty());
+                state = applied.next_state;
+                let activity = &state.activities["a"];
+                prop_assert_eq!(activity.pause_info.is_some(),owner.is_some());
+                prop_assert_eq!(activity.pause_request_id.as_str(),owner.unwrap_or_default());
+            }
+        }
+
+        // Feature: v132-standalone-activities, Property 7: all selectors select every pending activity
+        // An all-target operation sees exactly the pending set in the committed run.
+        #[test]
+        fn all_pending_activities(count in 0..12usize, op in 0..3u8) {
+            let mut state = make_open_state_with_activity("a");
+            let base = state.activities.remove("a").unwrap();
+            for i in 0..count {
+                let mut activity = base.clone();
+                activity.activity_id = i.to_string();
+                activity.activity_type = format!("type-{}", i%2);
+                state.activities.insert(activity.activity_id.clone(),activity);
+            }
+            if count > 0 && op == 0 {
+                let mut pause = make_pause_activity_request("");
+                pause.target = ActivityControlTarget::All;
+                state = kernel().apply(LoadedRun::Existing(state),Command::PauseActivity(pause)).unwrap().next_state;
+            }
+            let command = match op {
+                0 => Command::UnpauseActivity(UnpauseActivityRequest { target: ActivityControlTarget::All, ..make_unpause_activity_request("") }),
+                1 => Command::ResetActivity(ResetActivityRequest { target: ActivityControlTarget::All, ..make_reset_activity_request("") }),
+                _ => Command::UpdateActivityOptions(UpdateActivityOptionsRequest { target: ActivityControlTarget::All, ..make_update_activity_options_request("") }),
+            };
+            let result = kernel().apply(LoadedRun::Existing(state),command);
+            if count == 0 {
+                prop_assert!(matches!(result, Err(Reject::UnknownActivity(_))));
+            } else {
+                let transition = result.unwrap();
+                prop_assert_eq!(transition.activity_ops.len(), count);
+                prop_assert!(transition.next_state.activities.values().all(|a| a.pause_info.is_none() && a.stamp > 0));
+            }
+        }
+
+        // Feature: v132-standalone-activities, Property 8: reset unpause matrix
+        // A reset dispatches only if no attempt owns the activity and no pause remains.
+        #[test]
+        fn reset_unpause_matrix(started in any::<bool>(), paused in any::<bool>(), keep_paused in any::<bool>(), clear in any::<bool>()) {
+            let mut state = make_open_state_with_activity("a");
+            let a = state.activities.get_mut("a").unwrap();
+            a.heartbeat_details = Some(Payloads::default());
+            if started {
+                a.started_event_id = Some(6);
+                a.started_at = Some(now());
+            }
+            if paused {
+                let mut pause = make_pause_activity_request("a");
+                pause.pause_request_id = "id".into();
+                state = kernel().apply(LoadedRun::Existing(state),Command::PauseActivity(pause)).unwrap().next_state;
+            }
+            let control = ResetActivityRequest {keep_paused, reset_heartbeat: clear, ..make_reset_activity_request("a")};
+            let result = kernel().apply(LoadedRun::Existing(state),Command::ResetActivity(control)).unwrap();
+            let a = &result.next_state.activities["a"];
+            let held = paused && keep_paused;
+            prop_assert_eq!(a.pause_info.is_some(),held);
+            prop_assert_eq!(a.pause_request_id.as_str(), if held { "id" } else { "" });
+            prop_assert_eq!(result.dispatch_ops.len(),usize::from(!started && !held));
+            prop_assert_eq!(a.heartbeat_details.is_none(),clear && !started && !held);
+            prop_assert_eq!(a.reset_heartbeats,clear);
+        }
+    }
 }
 
 #[test]
@@ -3060,7 +3904,7 @@ fn unpause_activity_heartbeat_reset_clears_details_and_time() {
             .unwrap();
         let activity = transition.next_state.activities.get("activity-1").unwrap();
         // `UnpauseActivity` clears both together when asked
-        // (activity.go:401-404 @ v1.31.0).
+        // (activity.go:404-407 @ v1.32.0).
         let (details, time) = if reset_heartbeat {
             (None, None)
         } else {
@@ -3094,6 +3938,136 @@ fn unpause_activity_unknown_activity() {
     assert_eq!(reject, Reject::UnknownActivity("missing".into()));
 }
 
+fn reset_with_original_policy(policy: Option<RetryPolicy>) -> ResetActivityRequest {
+    let mut request = make_reset_activity_request("a");
+    request.restore_original_options = true;
+    request.original_options.insert(
+        "a".into(),
+        tokeira_kernel::ActivityOriginalOptions {
+            task_queue: TaskQueueName("original".into()),
+            schedule_to_close_timeout: None,
+            schedule_to_start_timeout: None,
+            start_to_close_timeout: Some(Duration::minutes(1)),
+            heartbeat_timeout: None,
+            retry_policy: policy,
+            priority: None,
+        },
+    );
+    request
+}
+
+#[test]
+fn reset_activity_keeps_current_policy_when_original_is_absent() {
+    let mut state = make_open_state_with_activity("a");
+    state.activities.get_mut("a").unwrap().retry_policy = Some(retry_policy());
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ResetActivity(reset_with_original_policy(None)),
+        )
+        .unwrap();
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy,
+        Some(retry_policy())
+    );
+}
+
+#[test]
+fn update_activity_options_keeps_retry_exclusions_on_restore() {
+    assert_activity_policy_update(true, true);
+}
+
+#[test]
+fn update_activity_options_keeps_retry_exclusions_on_replacement() {
+    assert_activity_policy_update(false, true);
+}
+
+#[test]
+fn update_activity_options_cannot_enable_retries() {
+    assert_activity_policy_update(false, false);
+    assert_activity_policy_update(true, false);
+    let mut request = make_update_activity_options_request("a");
+    request.retry_policy.maximum_attempts = FieldChange::Set(1);
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(make_open_state_with_activity("a")),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap();
+    assert!(transition.next_state.activities["a"].retry_policy.is_none());
+}
+
+fn assert_activity_policy_update(restore: bool, enabled: bool) {
+    let mut state = make_open_state_with_activity("a");
+    state.activities.get_mut("a").unwrap().retry_policy = enabled.then(|| RetryPolicy {
+        initial_interval: Duration::seconds(3),
+        maximum_interval: None,
+        maximum_attempts: 9,
+        backoff_coefficient: 1.5,
+        non_retryable_error_types: vec!["current".into()],
+    });
+    let mut request = make_update_activity_options_request("a");
+    if restore {
+        request.restore_original_options = true;
+        request.original_options =
+            reset_with_original_policy(Some(retry_policy())).original_options;
+    } else {
+        request.retry_policy.replacement = FieldChange::Set(Some(retry_policy()));
+    }
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::UpdateActivityOptions(request),
+        )
+        .unwrap();
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy,
+        enabled.then(|| RetryPolicy {
+            non_retryable_error_types: vec!["current".into()],
+            ..retry_policy()
+        })
+    );
+}
+
+#[test]
+fn reset_activity_preserves_absent_policy_on_an_internal_schedule() {
+    let state = make_open_state_with_activity("a");
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ResetActivity(reset_with_original_policy(None)),
+        )
+        .unwrap();
+    let reset = &transition.next_state.activities["a"];
+    assert!(reset.retry_policy.is_none());
+    assert_eq!(reset.task_queue.0, "original");
+}
+
+#[test]
+fn reset_activity_keeps_current_non_retryable_error_types() {
+    let mut state = make_open_state_with_activity("a");
+    let request = reset_with_original_policy(Some(retry_policy()));
+    let current = vec!["changed".to_owned()];
+    state.activities.get_mut("a").unwrap().retry_policy = Some(RetryPolicy {
+        initial_interval: Duration::seconds(3),
+        backoff_coefficient: 1.5,
+        maximum_interval: None,
+        maximum_attempts: 9,
+        non_retryable_error_types: current.clone(),
+    });
+    let transition = kernel()
+        .apply(LoadedRun::Existing(state), Command::ResetActivity(request))
+        .unwrap();
+    let expected = RetryPolicy {
+        non_retryable_error_types: current,
+        ..retry_policy()
+    };
+    assert_eq!(
+        transition.next_state.activities["a"].retry_policy.as_ref(),
+        Some(&expected)
+    );
+}
+
 #[test]
 fn reset_activity_happy_path() {
     let mut state = make_open_state_with_activity("activity-1");
@@ -3113,7 +4087,7 @@ fn reset_activity_happy_path() {
     assert_eq!(activity.stamp, 1);
     assert!(activity.heartbeat_details.is_none());
     // A scheduled activity's reset clears the time with the details
-    // (`ResetActivity`, activity.go:361-365 @ v1.31.0).
+    // (`ResetActivity`, activity.go:699-703 @ v1.32.0).
     assert_eq!(activity.last_heartbeat_at, None);
     assert_eq!(transition.dispatch_ops.len(), 1);
     assert!(transition.history_events.is_empty());
@@ -3151,7 +4125,7 @@ fn reset_activity_preserves_heartbeat_without_reset_flag() {
 fn reset_activity_of_a_started_activity_defers_the_heartbeat_clear() {
     // The running worker may keep heartbeating, so a reset of a started
     // activity only flags the clear; retry preparation applies it
-    // (`UpdateActivityInfoForRetries`, activity.go:86-90 @ v1.31.0).
+    // (`UpdateActivityInfoForRetries`, activity.go:132-136 @ v1.32.0).
     let mut state = make_open_state_with_activity("activity-1");
     if let Some(activity) = state.activities.get_mut("activity-1") {
         activity.started_at = Some(now());
@@ -3182,18 +4156,26 @@ fn reset_activity_unknown_activity() {
     assert_eq!(reject, Reject::UnknownActivity("missing".into()));
 }
 
-#[test]
-fn workflow_task_started_with_sticky() {
+fn start_with_sticky_affinity(
+    sticky: bool,
+    worker_version: Option<WorkerVersionStamp>,
+) -> Transition {
     let mut state = make_open_state_with_pending_wft();
     state.sticky = Some(StickyAffinity {
         sticky_queue: TaskQueueName("queue:sticky".into()),
         schedule_to_start_timeout: Duration::seconds(30),
         worker_identity: WorkerIdentity("worker-a".into()),
     });
-    let transition = kernel()
+    let polled_task_queue = if sticky {
+        TaskQueueName("queue:sticky".into())
+    } else {
+        state.task_queue.clone()
+    };
+    kernel()
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
                 worker_identity: WorkerIdentity("worker-a".into()),
@@ -3202,13 +4184,18 @@ fn workflow_task_started_with_sticky() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
-                polled_task_queue: TaskQueueName("queue:sticky".into()),
+                polled_task_queue,
                 now: now(),
             }),
         )
-        .unwrap();
+        .unwrap()
+}
 
+#[test]
+fn workflow_task_started_with_sticky() {
+    let transition = start_with_sticky_affinity(true, None);
     assert!(matches!(
         transition.history_events[0].kind,
         HistoryEventKind::WorkflowTaskStarted { attempt: 1, .. }
@@ -3232,14 +4219,16 @@ fn workflow_task_started_with_deployment_transition_keeps_started_wft_running() 
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
                 worker_identity: WorkerIdentity("worker-a".into()),
                 request_id: "start-wft".into(),
                 history_size_bytes: 0,
-                deployment_transition: Some(target.clone()),
+                deployment_transition: Some(VersionTarget::Deployment(target.clone())),
                 deployment_transition_revision_number: Some(42),
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -3252,7 +4241,10 @@ fn workflow_task_started_with_deployment_transition_keeps_started_wft_running() 
     assert_eq!(pending.started_at, Some(now()));
     assert_eq!(transition.next_state.sticky, None);
     let info = transition.next_state.versioning_info.unwrap();
-    assert_eq!(info.version_transition, Some(target));
+    assert_eq!(
+        info.version_transition,
+        Some(VersionTarget::Deployment(target))
+    );
     assert_eq!(info.revision_number, 42);
 }
 
@@ -3266,7 +4258,7 @@ fn start_deployment_transition_schedules_wft_when_missing() {
         .apply(
             LoadedRun::Existing(make_open_state()),
             Command::StartDeploymentTransition(StartDeploymentTransitionRequest {
-                target: target.clone(),
+                target: VersionTarget::Deployment(target.clone()),
                 revision_number: 42,
                 now: now(),
             }),
@@ -3284,7 +4276,10 @@ fn start_deployment_transition_schedules_wft_when_missing() {
         .expect("transition schedules a workflow task");
     assert_eq!(pending.logical_seq, LogicalTaskSeq(4));
     let info = transition.next_state.versioning_info.unwrap();
-    assert_eq!(info.version_transition, Some(target));
+    assert_eq!(
+        info.version_transition,
+        Some(VersionTarget::Deployment(target))
+    );
     assert_eq!(info.revision_number, 42);
 }
 
@@ -3305,7 +4300,7 @@ fn start_deployment_transition_fences_and_redispatches_pending_wft_without_histo
         .apply(
             LoadedRun::Existing(state),
             Command::StartDeploymentTransition(StartDeploymentTransitionRequest {
-                target: target.clone(),
+                target: VersionTarget::Deployment(target.clone()),
                 revision_number: 43,
                 now: now(),
             }),
@@ -3323,16 +4318,101 @@ fn start_deployment_transition_fences_and_redispatches_pending_wft_without_histo
             speculative: false,
             ..
         } if queue.task_queue.0 == "queue"
-            && queue.deployment.as_ref().map(|value| value.0.as_str()) == Some("deployment")
-            && queue.build_id.as_ref().map(|value| value.0.as_str()) == Some("build-a")
+            && queue.deployment.is_none()
+            && queue.build_id.is_none()
     ));
     assert_eq!(transition.next_state.sticky, None);
     let pending = transition.next_state.pending_workflow_task.unwrap();
     assert_eq!(pending.logical_seq, LogicalTaskSeq(4));
     assert_eq!(pending.started_event_id, None);
     let info = transition.next_state.versioning_info.unwrap();
-    assert_eq!(info.version_transition, Some(target));
+    assert_eq!(
+        info.version_transition,
+        Some(VersionTarget::Deployment(target))
+    );
     assert_eq!(info.revision_number, 43);
+}
+
+#[test]
+fn a_start_command_cannot_serialize_an_inherited_move_to_unversioned() {
+    let mut start = make_start_request();
+    start.inherited_versioning_info = Some(WorkflowVersioningInfo {
+        version_transition: Some(VersionTarget::Unversioned),
+        ..Default::default()
+    });
+    assert!(postcard::to_allocvec(&start).is_err());
+}
+
+#[test]
+fn transition_to_the_effective_deployment_is_an_internal_error() {
+    let version = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    for target in [
+        VersionTarget::Unversioned,
+        VersionTarget::Deployment(version),
+    ] {
+        let mut state = make_open_state_with_pending_wft();
+        if let Some(version) = target.deployment() {
+            state.apply_wft_versioning(
+                VersioningBehavior::AutoUpgrade,
+                Some(version.clone()),
+                None,
+            );
+        }
+        let reject = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::StartDeploymentTransition(StartDeploymentTransitionRequest {
+                    target,
+                    revision_number: 43,
+                    now: now(),
+                }),
+            )
+            .unwrap_err();
+        assert_eq!(reject, Reject::DeploymentAlreadyEffective);
+    }
+}
+
+#[test]
+fn unversioned_transition_replaces_a_waiting_sticky_offer_on_the_normal_queue() {
+    let mut state = make_open_state_with_pending_wft();
+    state.sticky = Some(StickyAffinity {
+        sticky_queue: TaskQueueName("cache".into()),
+        schedule_to_start_timeout: Duration::seconds(5),
+        worker_identity: WorkerIdentity("sticky".into()),
+    });
+    let version = WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "v1".into(),
+    };
+    state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(version), None);
+    let pending = state.pending_workflow_task.clone().unwrap();
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::StartDeploymentTransition(StartDeploymentTransitionRequest {
+                target: VersionTarget::Unversioned,
+                revision_number: 0,
+                now: now(),
+            }),
+        )
+        .unwrap();
+    let next = &transition.next_state;
+    assert!(next.sticky.is_none());
+    assert_eq!(
+        next.pending_workflow_task
+            .as_ref()
+            .unwrap()
+            .scheduled_event_id,
+        pending.scheduled_event_id
+    );
+    assert!(transition.history_events.is_empty());
+    assert!(matches!(transition.dispatch_ops.as_slice(),
+        [DispatchOp::EnqueueWorkflowTask { queue, logical_seq, sticky_preferred: None, .. }]
+        if queue.task_queue == next.task_queue && queue.deployment.is_none() && queue.build_id.is_none()
+            && *logical_seq != pending.logical_seq));
 }
 
 #[test]
@@ -3352,7 +4432,7 @@ fn start_deployment_transition_leaves_pending_speculative_delivery_to_its_timeou
         .apply(
             LoadedRun::Existing(state),
             Command::StartDeploymentTransition(StartDeploymentTransitionRequest {
-                target,
+                target: VersionTarget::Deployment(target),
                 revision_number: 44,
                 now: now(),
             }),
@@ -3397,7 +4477,7 @@ fn start_deployment_transition_rejects_pinned_workflow() {
         .apply(
             LoadedRun::Existing(state),
             Command::StartDeploymentTransition(StartDeploymentTransitionRequest {
-                target,
+                target: VersionTarget::Deployment(target),
                 revision_number: 44,
                 now: now(),
             }),
@@ -3464,6 +4544,7 @@ fn workflow_task_completed_with_activity_and_timer() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -3544,6 +4625,7 @@ fn workflow_task_completed_with_complete_workflow() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -3595,6 +4677,7 @@ fn workflow_task_completed_with_fail_workflow() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -3685,6 +4768,7 @@ fn continue_as_new_closes_run() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -3718,7 +4802,7 @@ fn continue_as_new_closes_run() {
             && *memo == expected_memo
             && *search_attributes == expected_search_attributes
             // The execution timeout is inherited from the run, not taken from
-            // the CaN command (v1.31.0 has no execution-timeout field on CaN).
+            // the CaN command (v1.32.0 has no execution-timeout field on CaN).
             && *workflow_execution_timeout == state.workflow_execution_timeout
             && *workflow_run_timeout == expected_run_timeout
             && *workflow_task_timeout == expected_task_timeout
@@ -3763,6 +4847,7 @@ fn continue_as_new_then_another_command() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ),
@@ -3798,7 +4883,7 @@ fn workflow_execution_timed_out_no_entities() {
 }
 
 /// A workflow timeout deletes the run's timers and keeps its activities, as Terminate does
-/// (`TimeoutWorkflow` leaves activity infos in place in v1.31.0).
+/// (`TimeoutWorkflow` leaves activity infos in place in v1.32.0).
 #[test]
 fn workflow_execution_timed_out_with_entities() {
     let mut state = make_open_state_with_activity("activity-1");
@@ -3807,9 +4892,11 @@ fn workflow_execution_timed_out_with_entities() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-2".into(),
             activity_type: "activity-type".into(),
@@ -3828,6 +4915,7 @@ fn workflow_execution_timed_out_with_entities() {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -3942,6 +5030,7 @@ fn fail_workflow_with_retry_policy() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -3994,6 +5083,7 @@ fn fail_workflow_without_retry_policy() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -4016,6 +5106,7 @@ fn activity_resolved_completed_schedules_wft() {
         .apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: tokeira_kernel::ActivityResolution::Completed {
                     result: payloads("done"),
@@ -4059,6 +5150,7 @@ fn activity_resolved_timed_out_schedules_wft() {
         .apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: tokeira_kernel::ActivityResolution::TimedOut {
                     timeout_type: "HEARTBEAT".into(),
@@ -4084,7 +5176,7 @@ fn activity_resolved_timed_out_schedules_wft() {
 }
 
 // A worker's response is checked against the attempt's start before it reaches
-// this transition (service/history/api/activity_util.go:58-67 @ v1.31.0), so
+// this transition (service/history/api/activity_util.go:58-67 @ v1.32.0), so
 // one applied to an unstarted attempt is refused, never recorded with an empty
 // started event ID. Only a timeout ends an attempt no worker started.
 #[test]
@@ -4110,6 +5202,7 @@ fn a_workers_response_to_an_unstarted_attempt_is_refused() {
             .apply(
                 LoadedRun::Existing(state),
                 Command::ActivityResolved(ActivityResolvedRequest {
+                    worker_version: None,
                     activity_id: "activity-1".into(),
                     resolution,
                     worker_identity: None,
@@ -4130,6 +5223,7 @@ fn a_workers_response_to_an_unstarted_attempt_is_refused() {
         .apply(
             LoadedRun::Existing(make_open_state_with_activity("activity-1")),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: tokeira_kernel::ActivityResolution::TimedOut {
                     timeout_type: "SCHEDULE_TO_START".into(),
@@ -4156,7 +5250,7 @@ fn a_workers_response_to_an_unstarted_attempt_is_refused() {
 #[test]
 fn activity_resolved_canceled_schedules_wft() {
     let mut state = started(make_open_state_with_activity("activity-1"), "activity-1");
-    // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0.
+    // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.32.0.
     state
         .activities
         .get_mut("activity-1")
@@ -4166,6 +5260,7 @@ fn activity_resolved_canceled_schedules_wft() {
         .apply(
             LoadedRun::Existing(state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: tokeira_kernel::ActivityResolution::Canceled {
                     details: Some(payloads("cancel")),
@@ -4298,6 +5393,7 @@ fn wft_failed_with_started_wft() {
         .apply(
             LoadedRun::Existing(state.clone()),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -4347,7 +5443,7 @@ fn wft_failed_with_started_wft() {
     // The retry is TRANSIENT (spec transient-wft Req B.1/B.3): its scheduled id
     // becomes the virtual next-event id (WorkflowTaskFailed landed as event 10,
     // so virtual = 11) and no WorkflowTaskScheduled event is persisted
-    // (workflow_task_state_machine.go:376-379 @ v1.31.0).
+    // (workflow_task_state_machine.go:373-376 @ v1.32.0).
     assert_eq!(pending.scheduled_event_id, 11);
     assert_eq!(pending.started_event_id, None);
     assert_eq!(pending.attempt, 2);
@@ -4387,7 +5483,7 @@ fn wft_timed_out_with_started_wft() {
     // TRANSIENT (spec transient-wft Req B.1/B.3): no fresh WorkflowTaskScheduled
     // is persisted; the reschedule carries the virtual next-event id
     // (TimedOut landed as event 10 → virtual scheduled = 11;
-    // workflow_task_state_machine.go:376-379 @ v1.31.0).
+    // workflow_task_state_machine.go:373-376 @ v1.32.0).
     assert_eq!(transition.history_events.len(), 1);
     assert!(matches!(
         &transition.history_events[0].kind,
@@ -4430,6 +5526,7 @@ fn wft_failed_no_sticky() {
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -4537,11 +5634,93 @@ fn reject_cancel_absent_run() {
     );
 }
 
+// The caller's first execution run ID is compared, as sent, with the chain's
+// first run once the run is known to be open. A closed run answers first:
+// terminate that it already completed, cancel with a no-op. A cancel compares
+// before its already-requested no-op
+// (service/history/api/terminateworkflow/api.go:46-57;
+// service/history/api/requestcancelworkflow/api.go:44-81 @ v1.32.0).
+#[test]
+fn terminate_and_cancel_compare_the_first_execution_run_id() {
+    let open = make_open_state();
+    let first = open.first_execution_run_id.unwrap().0.to_string();
+    let other = RunId::new().0.to_string();
+    let terminate = |state: &WorkflowState, sent: &str| {
+        let mut req = make_terminate_request();
+        req.first_execution_run_id = Some(sent.to_owned());
+        kernel().apply(LoadedRun::Existing(state.clone()), Command::Terminate(req))
+    };
+    let cancel = |state: &WorkflowState, sent: &str| {
+        let mut req = make_cancel_request();
+        req.first_execution_run_id = Some(sent.to_owned());
+        kernel().apply(LoadedRun::Existing(state.clone()), Command::Cancel(req))
+    };
+
+    let terminated = terminate(&open, &first).unwrap();
+    assert!(terminated.history_events.iter().any(|event| matches!(
+        event.kind,
+        HistoryEventKind::WorkflowExecutionTerminated { .. }
+    )));
+    let cancelled = cancel(&open, &first).unwrap();
+    assert!(cancelled.next_state.cancel_requested);
+
+    // Another chain, or another form of the same ID.
+    for sent in [other.clone(), first.to_uppercase()] {
+        assert_eq!(
+            terminate(&open, &sent),
+            Err(Reject::FirstExecutionRunMismatch)
+        );
+        assert_eq!(cancel(&open, &sent), Err(Reject::FirstExecutionRunMismatch));
+    }
+
+    let closed = make_closed_state();
+    assert!(matches!(
+        terminate(&closed, &other),
+        Err(Reject::RunClosed(_))
+    ));
+    let noop = cancel(&closed, &other).unwrap();
+    assert!(noop.history_events.is_empty());
+    assert!(!noop.next_state.cancel_requested);
+
+    let mut requested = open.clone();
+    requested.cancel_requested = true;
+    assert_eq!(
+        cancel(&requested, &other),
+        Err(Reject::FirstExecutionRunMismatch)
+    );
+    let repeat = cancel(&requested, &first).unwrap();
+    assert!(repeat.history_events.is_empty());
+
+    // 0.9.1 stored no first run for a child, which began its chain, nor for a
+    // run that it reset from one.
+    let own_id = open.run_id.0.to_string();
+    let base = RunId::new();
+    for (original, accepted, refused) in [
+        (None, own_id.clone(), first.clone()),
+        (Some(open.run_id), own_id.clone(), first),
+        (Some(base), base.0.to_string(), own_id),
+    ] {
+        let mut row = open.clone();
+        row.first_execution_run_id = None;
+        row.original_execution_run_id = original;
+        assert!(terminate(&row, &accepted).is_ok());
+        assert!(cancel(&row, &accepted).is_ok());
+        assert_eq!(
+            terminate(&row, &refused),
+            Err(Reject::FirstExecutionRunMismatch)
+        );
+        assert_eq!(
+            cancel(&row, &refused),
+            Err(Reject::FirstExecutionRunMismatch)
+        );
+    }
+}
+
 #[test]
 fn cancel_closed_run_is_success_noop() {
     // "the request to cancel this workflow is a success even if the target
     // workflow has already finished" — no event, no WFT
-    // (requestcancelworkflow/api.go:44-53 @ v1.31.0).
+    // (requestcancelworkflow/api.go:44-53 @ v1.32.0).
     let transition = kernel()
         .apply(
             LoadedRun::Existing(make_closed_state()),
@@ -4557,7 +5736,7 @@ fn cancel_closed_run_is_success_noop() {
 fn cancel_already_cancel_requested_run_is_success_noop() {
     // Repeat cancel requests short-circuit on `IsCancelRequested` — no
     // second WorkflowExecutionCancelRequested event
-    // (requestcancelworkflow/api.go:74-81 @ v1.31.0).
+    // (requestcancelworkflow/api.go:74-81 @ v1.32.0).
     let first = kernel()
         .apply(
             LoadedRun::Existing(make_open_state()),
@@ -4615,6 +5794,7 @@ fn reject_wft_started_no_pending() {
         kernel().apply(
             LoadedRun::Existing(make_open_state()),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
                 worker_identity: WorkerIdentity("worker".into()),
@@ -4623,6 +5803,7 @@ fn reject_wft_started_no_pending() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -4638,6 +5819,7 @@ fn reject_wft_started_seq_mismatch() {
         kernel().apply(
             LoadedRun::Existing(make_open_state_with_pending_wft()),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(4),
                 worker_identity: WorkerIdentity("worker".into()),
@@ -4646,6 +5828,7 @@ fn reject_wft_started_seq_mismatch() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -4670,6 +5853,7 @@ fn reject_wft_started_already_started() {
         kernel().apply(
             LoadedRun::Existing(started),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
                 worker_identity: WorkerIdentity("worker".into()),
@@ -4678,6 +5862,7 @@ fn reject_wft_started_already_started() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -4720,6 +5905,7 @@ fn reject_wft_completed_no_pending() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
         ),
@@ -4760,6 +5946,7 @@ fn reject_wft_completed_not_started() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
         ),
@@ -4801,6 +5988,7 @@ fn reject_wft_completed_seq_mismatch() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
         ),
@@ -4845,6 +6033,7 @@ fn reject_wft_completed_token_mismatch() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
         ),
@@ -4861,9 +6050,11 @@ fn reject_duplicate_activity_id() {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "dup".into(),
             activity_type: "activity-type".into(),
@@ -4882,6 +6073,7 @@ fn reject_duplicate_activity_id() {
             start_to_close_timeout: None,
             heartbeat_timeout: None,
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -4924,7 +6116,7 @@ fn reject_duplicate_activity_id() {
                     build_id: None,
                     schedule_to_close_timeout: None,
                     schedule_to_start_timeout: None,
-                    start_to_close_timeout: None,
+                    start_to_close_timeout: Some(Duration::minutes(1)),
                     heartbeat_timeout: None,
                     priority: None,
                 }],
@@ -4938,10 +6130,18 @@ fn reject_duplicate_activity_id() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
         ),
-        Err(Reject::DuplicateActivityId("dup".into()))
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(22),
+            message: Some(
+                "invalid history builder state for action: add-activitytask-scheduled-event, \
+                 ActivityID: dup"
+                    .into()
+            ),
+        })
     );
 }
 
@@ -4991,10 +6191,17 @@ fn reject_duplicate_timer_id() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
         ),
-        Err(Reject::DuplicateTimerId("dup".into()))
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(12),
+            message: Some(
+                "invalid history builder state for action: add-timer-started-event, TimerID: dup"
+                    .into()
+            ),
+        })
     );
 }
 
@@ -5004,6 +6211,7 @@ fn reject_wft_failed_absent_run() {
         kernel().apply(
             LoadedRun::Absent,
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -5029,6 +6237,7 @@ fn reject_wft_failed_closed_run() {
         kernel().apply(
             LoadedRun::Existing(make_closed_state()),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -5054,6 +6263,7 @@ fn reject_wft_failed_no_pending() {
         kernel().apply(
             LoadedRun::Existing(make_open_state()),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -5079,6 +6289,7 @@ fn reject_wft_failed_not_started() {
         kernel().apply(
             LoadedRun::Existing(make_open_state_with_pending_wft()),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -5104,6 +6315,7 @@ fn reject_wft_failed_seq_mismatch() {
         kernel().apply(
             LoadedRun::Existing(make_open_state_with_started_wft()),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(4),
@@ -5132,6 +6344,7 @@ fn reject_wft_failed_started_event_mismatch() {
         kernel().apply(
             LoadedRun::Existing(make_open_state_with_started_wft()),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: LogicalTaskSeq(3),
@@ -5256,6 +6469,7 @@ fn reject_unknown_activity() {
         kernel().apply(
             LoadedRun::Existing(make_open_state()),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "missing".into(),
                 resolution: tokeira_kernel::ActivityResolution::Completed {
                     result: payloads("done")
@@ -5324,6 +6538,7 @@ fn reject_commands_after_close() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             })
         ),
@@ -5365,6 +6580,7 @@ fn cancel_workflow_command() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5424,6 +6640,7 @@ fn cancel_workflow_then_another_command() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         ),
@@ -5467,6 +6684,7 @@ fn request_cancel_activity() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5475,7 +6693,7 @@ fn request_cancel_activity() {
     // K4: an UNSTARTED activity cancels immediately — CancelRequested +
     // ActivityTaskCanceled with the canonical "ACTIVITY_ID_NOT_STARTED"
     // details, removal, and a fresh WFT so the workflow observes it
-    // (workflow_task_completed_handler.go:651-665 @ v1.31.0).
+    // (workflow_task_completed_handler.go:701-715 @ v1.32.0).
     assert!(transition.history_events.iter().any(|event| matches!(
         &event.kind,
         HistoryEventKind::ActivityTaskCancelRequested { activity_id, scheduled_event_id: 7, .. } if activity_id == "activity-1"
@@ -5530,6 +6748,7 @@ fn request_cancel_activity_started_sets_durable_cancel_requested() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5537,7 +6756,7 @@ fn request_cancel_activity_started_sets_durable_cancel_requested() {
 
     // K4: a STARTED activity stays pending with the durable cancel bit set;
     // the worker learns via its next heartbeat response
-    // (`ai.CancelRequested = true` @ v1.31.0).
+    // (`ai.CancelRequested = true` @ v1.32.0).
     assert!(transition.history_events.iter().any(|event| matches!(
         &event.kind,
         HistoryEventKind::ActivityTaskCancelRequested { activity_id, .. } if activity_id == "activity-1"
@@ -5587,6 +6806,7 @@ fn request_cancel_activity_unknown() {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         }),
     );
@@ -5594,13 +6814,17 @@ fn request_cancel_activity_unknown() {
     // K4 (revised in Tier 1.6): an unknown scheduled_event_id REJECTS the
     // completion with the WFT-failure cause; the RUNTIME then persists the
     // WorkflowTaskFailed transition and errors the call with
-    // INVALID_ARGUMENT — v1.31.0's handler/API split
-    // (respondworkflowtaskcompleted/api.go:455-485,739-742).
+    // INVALID_ARGUMENT — v1.32.0's handler/API split
+    // (respondworkflowtaskcompleted/api.go:487-515,776-779).
     assert_eq!(
         transition,
         Err(Reject::InvalidCommandAttributes {
             cause: tokeira_kernel::WorkflowTaskFailedCause::BadRequestCancelActivityAttributes,
-            message: Some("ScheduledEventID: 999".to_string()),
+            message: Some(
+                "invalid history builder state for action: \
+                 add-activitytask-cancel-requested-event, ScheduledEventID: 999"
+                    .to_string()
+            ),
         })
     );
 }
@@ -5612,7 +6836,7 @@ fn close_command_with_buffered_events_is_unhandled_command() {
     // UnhandledCommand — the completion rejects with the exact cause string
     // the corpus asserts as err.Error() ("UnhandledCommand"); the runtime
     // fails the WFT and the buffered event flushes onto a fresh attempt-1
-    // task (`hasBufferedEventsOrMessages` close guards @ v1.31.0).
+    // task (`hasBufferedEventsOrMessages` close guards @ v1.32.0).
     let mut state = make_open_state_with_started_wft();
     state
         .buffered_events
@@ -5658,6 +6882,7 @@ fn close_command_with_buffered_events_is_unhandled_command() {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         }),
     );
@@ -5666,6 +6891,400 @@ fn close_command_with_buffered_events_is_unhandled_command() {
         Err(Reject::InvalidCommandAttributes {
             cause: tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand,
             message: None,
+        })
+    );
+}
+
+fn completion_with(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+) -> WorkflowTaskCompletedRequest {
+    WorkflowTaskCompletedRequest {
+        client_discards_speculative_with_events: false,
+        token: WorkflowTaskToken {
+            run_key: state.run_key,
+            logical_seq: LogicalTaskSeq(3),
+            started_event_id: 9,
+            attempt: 1,
+            shard_epoch: ShardEpoch::ZERO,
+        },
+        identity: WorkerIdentity("worker".into()),
+        sdk_metadata: None,
+        metering_metadata: None,
+        worker_version: None,
+        versioning_behavior: VersioningBehavior::Unspecified,
+        deployment_version: None,
+        worker_deployment_name: None,
+        sticky: None,
+        commands,
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        heartbeat: Default::default(),
+        force_new_workflow_task: false,
+        limits: Default::default(),
+        delivered_update_ids: Vec::new(),
+        request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
+        now: now(),
+        command_annotations: Default::default(),
+        command_sizes: Vec::new(),
+    }
+}
+
+// A close command whose attributes are missing, or a continue-as-new whose
+// timeout is invalid, still checks for buffered events first
+// (workflow_task_completed_handler.go:801-803,856-858,952-954,1047-1049 @ v1.32.0).
+#[test]
+fn a_failed_close_command_with_buffered_events_is_unhandled_command() {
+    let mut state = make_open_state_with_started_wft();
+    state
+        .buffered_events
+        .push(tokeira_kernel::state::BufferedEvent {
+            admitted_at: now(),
+            kind: HistoryEventKind::WorkflowExecutionSignaled {
+                signal_name: "buffered".into(),
+                input: payloads("input"),
+                header: None,
+                links: Vec::new(),
+                request_id: "buffered-req".into(),
+                identity: None,
+            },
+            principal: None,
+        });
+    let missing = |cause| WorkflowCommand::MissingAttributes {
+        cause,
+        message: "not set".into(),
+    };
+    for command in [
+        missing(tokeira_kernel::WorkflowTaskFailedCause::Reported(7)),
+        missing(tokeira_kernel::WorkflowTaskFailedCause::BadFailWorkflowExecutionAttributes),
+        missing(tokeira_kernel::WorkflowTaskFailedCause::Reported(9)),
+        missing(tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes),
+        WorkflowCommand::InvalidDuration {
+            cause: tokeira_kernel::WorkflowTaskFailedCause::BadContinueAsNewAttributes,
+            message: "Invalid WorkflowRunTimeout.".into(),
+            workflow_type: String::new(),
+            task_queue: String::new(),
+        },
+    ] {
+        assert_eq!(
+            kernel().apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(completion_with(&state, vec![command.clone()])),
+            ),
+            Err(Reject::InvalidCommandAttributes {
+                cause: tokeira_kernel::WorkflowTaskFailedCause::UnhandledCommand,
+                message: None,
+            }),
+            "{command:?}"
+        );
+    }
+    // Any other command reads its attributes regardless.
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(completion_with(
+                &state,
+                vec![missing(
+                    tokeira_kernel::WorkflowTaskFailedCause::BadStartTimerAttributes
+                )],
+            )),
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: tokeira_kernel::WorkflowTaskFailedCause::BadStartTimerAttributes,
+            message: Some("not set".into()),
+        })
+    );
+}
+
+// A refusal on receipt answers only once the task matches and the pause
+// check passes, and before anything is recorded
+// (service/history/api/respondworkflowtaskcompleted/api.go:201-219,
+// workflow_task_completed_handler.go:168-175 @ v1.32.0).
+#[test]
+fn a_refusal_on_receipt_follows_the_task_match_and_the_pause_check() {
+    let refused = || {
+        vec![WorkflowCommand::RefusedOnReceipt {
+            message: "invalid command sequence".into(),
+            on_timeout: None,
+        }]
+    };
+    let state = make_open_state_with_started_wft();
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&state, refused())),
+        ),
+        Err(Reject::RefusedOnReceipt("invalid command sequence".into()))
+    );
+
+    let mut stale = completion_with(&state, refused());
+    stale.token.attempt += 1;
+    assert!(
+        !matches!(
+            kernel().apply(
+                LoadedRun::Existing(state.clone()),
+                Command::WorkflowTaskCompleted(stale)
+            ),
+            Err(Reject::RefusedOnReceipt(_)) | Ok(_)
+        ),
+        "a stale token answers first"
+    );
+
+    let mut closed = state.clone();
+    closed.status = tokeira_types::ExecutionStatus::Completed;
+    assert!(matches!(
+        kernel().apply(
+            LoadedRun::Existing(closed.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&closed, refused())),
+        ),
+        Err(Reject::RunClosed(_))
+    ));
+
+    let mut paused = state.clone();
+    paused.status = tokeira_types::ExecutionStatus::Paused;
+    let mut forced = completion_with(&paused, refused());
+    forced.force_new_workflow_task = true;
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(paused),
+            Command::WorkflowTaskCompleted(forced)
+        ),
+        Err(Reject::ForcedWorkflowTaskWhilePaused)
+    );
+}
+
+// An expired heartbeat records no completed event: it times the task out and
+// stores only the request's sticky queue, with the identity Tokeira binds to
+// it. So only a refusal of that text answers, and only when the timeout takes
+// the affinity (service/history/api/respondworkflowtaskcompleted/api.go:304-365,768-774 @ v1.32.0).
+#[test]
+fn an_expired_heartbeat_refuses_only_the_text_its_timeout_stores() {
+    let state = make_open_state_with_started_wft();
+    let mut original = state.clone();
+    if let Some(task) = original.pending_workflow_task.as_mut() {
+        task.original_scheduled_at = Some(now());
+    }
+    let heartbeat = |on_timeout: Option<&str>, sticky: Option<&str>| {
+        let mut request = completion_with(
+            &original,
+            vec![WorkflowCommand::RefusedOnReceipt {
+                message: "BinaryChecksum must not contain the NUL character (U+0000).".into(),
+                on_timeout: on_timeout.map(str::to_owned),
+            }],
+        );
+        request.force_new_workflow_task = true;
+        request.heartbeat.wire_empty = true;
+        request.heartbeat.timeout = Duration::ZERO;
+        request.now = now() + Duration::days(1);
+        if let Some(queue) = sticky {
+            request.sticky = Some(tokeira_kernel::StickySpec {
+                legacy_deployment: false,
+                queue: TaskQueueName(queue.into()),
+                schedule_to_start_timeout: Duration::seconds(5),
+            });
+        }
+        kernel().apply(
+            LoadedRun::Existing(original.clone()),
+            Command::WorkflowTaskCompleted(request),
+        )
+    };
+
+    // A NUL checksum is never stored on this path, so the task times out.
+    for (on_timeout, sticky) in [(None, None), (Some("TaskQueue"), None)] {
+        let transition = heartbeat(on_timeout, sticky).expect("the heartbeat times out");
+        assert!(transition.workflow_task_heartbeat_timed_out);
+        assert!(
+            transition
+                .history_events
+                .iter()
+                .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskTimedOut { .. }))
+        );
+    }
+    // The sticky queue would be stored, so its refusal answers instead, and
+    // so does the identity bound to a clean queue.
+    for (refusal, queue) in [
+        (
+            "TaskQueue must not contain the NUL character (U+0000).",
+            "sticky\0",
+        ),
+        (
+            "Identity must not contain the NUL character (U+0000).",
+            "sticky",
+        ),
+    ] {
+        assert_eq!(
+            heartbeat(Some(refusal), Some(queue)),
+            Err(Reject::RefusedOnReceipt(refusal.into()))
+        );
+    }
+
+    // Within the window the completed event would store the checksum.
+    let mut live = completion_with(
+        &original,
+        vec![WorkflowCommand::RefusedOnReceipt {
+            message: "BinaryChecksum must not contain the NUL character (U+0000).".into(),
+            on_timeout: None,
+        }],
+    );
+    live.force_new_workflow_task = true;
+    live.heartbeat.wire_empty = true;
+    live.heartbeat.timeout = Duration::days(2);
+    live.now = now() + Duration::days(1);
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(original.clone()),
+            Command::WorkflowTaskCompleted(live)
+        ),
+        Err(Reject::RefusedOnReceipt(
+            "BinaryChecksum must not contain the NUL character (U+0000).".into()
+        ))
+    );
+}
+
+// A NUL in a stored ID is refused after the last check v1.32.0 makes on its
+// command, so that check answers first: the duplicate timer, the pending
+// cancel limit, and the pending signal limit then the input size
+// (service/history/workflow/mutable_state_impl.go:5388-5405,
+// service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1006-1008,1294-1306 @ v1.32.0).
+#[test]
+fn a_nul_id_is_refused_after_its_command_last_check() {
+    let state = make_open_state_with_started_wft();
+    let nul = |field: &str| {
+        Some(format!(
+            "{field} must not contain the NUL character (U+0000)."
+        ))
+    };
+    let cancel = |workflow_id: &str| WorkflowCommand::RequestCancelExternalWorkflowExecution {
+        reason: String::new(),
+        child_workflow_only: false,
+        target_namespace_id: state.namespace_id,
+        target_namespace: None,
+        target_workflow_id: WorkflowId(workflow_id.into()),
+        target_run_id: None,
+        control: String::new(),
+    };
+    let signal = |workflow_id: &str| WorkflowCommand::SignalExternalWorkflowExecution {
+        child_workflow_only: false,
+        target_namespace_id: state.namespace_id,
+        target_namespace: None,
+        target_workflow_id: WorkflowId(workflow_id.into()),
+        target_run_id: None,
+        signal_name: "sig".into(),
+        input: payloads("payload"),
+        header: None,
+        control: String::new(),
+    };
+    let apply = |commands: Vec<WorkflowCommand>,
+                 limits: tokeira_kernel::WorkflowTaskCompletionLimits,
+                 input: usize| {
+        let mut request = completion_with(&state, commands);
+        request.limits = limits;
+        request.command_sizes = vec![
+            tokeira_kernel::CommandPayloadSizes {
+                payload: Some(input),
+                ..Default::default()
+            };
+            request.commands.len()
+        ];
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(request),
+        )
+    };
+    let limited = |signals, cancels| tokeira_kernel::WorkflowTaskCompletionLimits {
+        pending_signals: signals,
+        pending_cancel_requests: cancels,
+        ..tokeira_kernel::WorkflowTaskCompletionLimits::default()
+    };
+
+    // Alone, each NUL ID is refused with its command's cause.
+    assert_eq!(
+        apply(vec![signal("target\0")], limited(None, None), 1),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+            message: nul("WorkflowId"),
+        })
+    );
+    assert_eq!(
+        apply(vec![cancel("target\0")], limited(None, None), 1),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            message: nul("WorkflowId"),
+        })
+    );
+    // At a pending limit, the limit answers.
+    assert_eq!(
+        apply(
+            vec![signal("first"), signal("target\0")],
+            limited(Some(1), None),
+            1
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::PendingSignalsLimitExceeded,
+            message: Some(
+                "the number of pending signals to external workflows, 1, has reached the \
+                 per-workflow limit of 1"
+                    .into()
+            ),
+        })
+    );
+    assert_eq!(
+        apply(
+            vec![cancel("first"), cancel("target\0")],
+            limited(None, Some(1)),
+            1
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::PendingRequestCancelLimitExceeded,
+            message: Some(
+                "the number of pending requests to cancel external workflows, 1, has reached \
+                 the per-workflow limit of 1"
+                    .into()
+            ),
+        })
+    );
+    // An oversized signal input terminates the run before the NUL is seen.
+    let oversized = tokeira_kernel::WorkflowTaskCompletionLimits::default().blob_size_limit + 1;
+    assert_eq!(
+        apply(vec![signal("target\0")], limited(None, None), oversized),
+        Err(Reject::CommandExceedsLimit {
+            cause: WorkflowTaskFailedCause::BadSignalWorkflowExecutionAttributes,
+            message: "SignalExternalWorkflowExecutionCommandAttributes.Input exceeds size limit."
+                .into(),
+        })
+    );
+
+    // A NUL timer ID is refused where the timer would start. A cancel of one
+    // names no timer, so the missing timer's answer applies.
+    assert_eq!(
+        apply(
+            vec![WorkflowCommand::StartTimer {
+                timer_id: "timer\0".into(),
+                fire_at: now() + Duration::minutes(5),
+            }],
+            limited(None, None),
+            0
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadStartTimerAttributes,
+            message: nul("TimerId"),
+        })
+    );
+    assert_eq!(
+        apply(
+            vec![WorkflowCommand::CancelTimer {
+                timer_id: "timer\0".into(),
+            }],
+            limited(None, None),
+            0
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadCancelTimerAttributes,
+            message: Some(
+                "invalid history builder state for action: add-timer-canceled-event, TimerID: \
+                 timer\0"
+                    .into()
+            ),
         })
     );
 }
@@ -5706,6 +7325,7 @@ fn cancel_timer() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5755,6 +7375,7 @@ fn cancel_timer_unknown() {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         }),
     );
@@ -5762,13 +7383,17 @@ fn cancel_timer_unknown() {
     // A cancel of a timer that is neither running nor fired-and-buffered
     // REJECTS the completion with the WFT-failure cause; the RUNTIME then
     // persists the WorkflowTaskFailed transition and errors the call with
-    // INVALID_ARGUMENT — v1.31.0's handler/API split
-    // (respondworkflowtaskcompleted/api.go:455-485,739-742).
+    // INVALID_ARGUMENT — v1.32.0's handler/API split
+    // (respondworkflowtaskcompleted/api.go:487-515,776-779).
     assert_eq!(
         transition,
         Err(Reject::InvalidCommandAttributes {
             cause: tokeira_kernel::WorkflowTaskFailedCause::BadCancelTimerAttributes,
-            message: Some("TimerID: missing".to_string()),
+            message: Some(
+                "invalid history builder state for action: add-timer-canceled-event, TimerID: \
+                 missing"
+                    .to_string()
+            ),
         })
     );
 }
@@ -5778,8 +7403,8 @@ fn record_marker_missing_name_fails_wft() {
     // TestRespondWorkflowTaskCompletedReturnsErrorIfInvalidArgument's spine
     // (Tier 1.7): an empty MarkerName REJECTS the completion with
     // BadRecordMarkerAttributes and the validator's exact causeErr
-    // (`ValidateRecordMarkerAttributes`, command_attr_validator.go:194-211
-    // @ v1.31.0); the runtime persists the WFT failure and renders the wire
+    // (`ValidateRecordMarkerAttributes`, command_attr_validator.go:199-216
+    // @ v1.32.0); the runtime persists the WFT failure and renders the wire
     // message "BadRecordMarkerAttributes: MarkerName is not set on
     // RecordMarkerCommand." — asserted verbatim by the corpus.
     let state = make_open_state_with_started_wft();
@@ -5816,6 +7441,7 @@ fn record_marker_missing_name_fails_wft() {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         }),
     );
@@ -5841,6 +7467,7 @@ fn workflow_property_and_search_attribute_patches_record_merge_and_replay() {
         .apply(
             LoadedRun::Existing(started.next_state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: pending.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -5849,6 +7476,7 @@ fn workflow_property_and_search_attribute_patches_record_merge_and_replay() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -5906,6 +7534,7 @@ fn workflow_property_and_search_attribute_patches_record_merge_and_replay() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -5990,6 +7619,7 @@ fn invalid_search_attribute_uses_bad_search_attributes_failure_cause() {
             delivered_update_ids: Vec::new(),
             request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
             now: now(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         }),
     );
@@ -6014,7 +7644,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
     // the observed one, ≥1s before the close event
     // (`workflowTask.ScheduledTime` / `workflowTask.StartedTime` in
     // `AddWorkflowTaskCompletedEvent`,
-    // workflow_task_state_machine.go:768-800 @ v1.31.0).
+    // workflow_task_state_machine.go:779-811 @ v1.32.0).
     let mut state = make_open_state_with_started_wft();
     let scheduled_at = now() - Duration::seconds(10);
     let started_at = now() - Duration::seconds(5);
@@ -6030,6 +7660,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: true,
         target_version_changed_enabled: true,
+        target_revision_number: 37,
         target_deployment_version: Some(notification_target.clone()),
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 10, // virtual: last_event_id (9) + 1
@@ -6069,6 +7700,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -6101,6 +7733,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
     let HistoryEventKind::WorkflowTaskStarted {
         target_worker_deployment_version_changed,
         target_version_changed_enabled,
+        target_revision_number,
         target_deployment_version,
         ..
     } = &started.kind
@@ -6109,6 +7742,7 @@ fn transient_completion_materializes_scheduled_started_with_task_times() {
     };
     assert!(*target_worker_deployment_version_changed);
     assert!(*target_version_changed_enabled);
+    assert_eq!(*target_revision_number, 37);
     assert_eq!(target_deployment_version, &Some(notification_target));
     let completed = transition
         .history_events
@@ -6125,7 +7759,7 @@ fn cancel_timer_fired_and_buffered_deletes_buffered_fired_event() {
     // the started WFT (fired event buffered, Phase 2 timer slice), then the
     // same WFT's completion cancels it — the buffered TimerFired is deleted
     // and only TimerCanceled reaches history
-    // (`GetAndRemoveTimerFireEvent` in `AddTimerCanceledEvent` @ v1.31.0).
+    // (`GetAndRemoveTimerFireEvent` in `AddTimerCanceledEvent` @ v1.32.0).
     let state = with_pending_timer_started_wft();
     let fired = kernel()
         .apply(
@@ -6179,6 +7813,7 @@ fn cancel_timer_fired_and_buffered_deletes_buffered_fired_event() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -6234,6 +7869,7 @@ fn request_cancel_activity_then_resolved_canceled() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -6248,6 +7884,7 @@ fn request_cancel_activity_then_resolved_canceled() {
         .apply(
             LoadedRun::Existing(first.next_state),
             Command::ActivityResolved(ActivityResolvedRequest {
+                worker_version: None,
                 activity_id: "activity-1".into(),
                 resolution: tokeira_kernel::ActivityResolution::Canceled {
                     details: Some(payloads("cancel")),
@@ -6285,6 +7922,7 @@ fn cancel_then_cancel_workflow_e2e() {
         .apply(
             LoadedRun::Existing(cancel.next_state.clone()),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: cancel.next_state.pending_workflow_task.unwrap().logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -6293,6 +7931,7 @@ fn cancel_then_cancel_workflow_e2e() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -6310,6 +7949,7 @@ fn cancel_then_cancel_workflow_e2e() {
             schedule_to_start_deadline: None,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
             logical_seq: LogicalTaskSeq(4),
             scheduled_event_id: 11,
@@ -6349,6 +7989,7 @@ fn cancel_then_cancel_workflow_e2e() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -6367,9 +8008,11 @@ fn with_pending_activity_started_wft() -> WorkflowState {
         ActivityState {
             last_attempt_complete_time: None,
             cancel_requested: false,
+            pause_request_id: String::new(),
             activity_reset: false,
             reset_heartbeats: false,
             started_identity: None,
+            worker_versioning: Default::default(),
             retry_last_worker_identity: None,
             activity_id: "activity-1".into(),
             activity_type: "activity-type".into(),
@@ -6388,6 +8031,7 @@ fn with_pending_activity_started_wft() -> WorkflowState {
             start_to_close_timeout: Some(Duration::minutes(1)),
             heartbeat_timeout: Some(Duration::seconds(20)),
             scheduled_at: OffsetDateTime::UNIX_EPOCH,
+            kept_retry_expiration: None,
             current_attempt_scheduled_at: None,
             started_at: None,
             started_event_id: None,
@@ -6433,7 +8077,7 @@ fn with_child(
     started: bool,
 ) -> WorkflowState {
     state.children.insert(
-        WorkflowId(child_workflow_id.into()),
+        initiated_event_id,
         ChildWorkflowState {
             child_workflow_id: WorkflowId(child_workflow_id.into()),
             namespace_id: state.namespace_id,
@@ -6524,6 +8168,8 @@ fn start_child_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::StartChildWorkflow {
+                    inherit_build_id: false,
+                    versioning_override: None,
                     child_workflow_id: child_workflow_id.clone(),
                     namespace_id: NamespaceId::new(),
                     namespace: None,
@@ -6552,6 +8198,7 @@ fn start_child_workflow_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -6566,14 +8213,1762 @@ fn start_child_workflow_happy_path() {
         transition.dispatch_ops[0],
         DispatchOp::StartChildWorkflow { .. }
     ));
+    assert_eq!(transition.next_state.status, ExecutionStatus::Running);
     let child = transition
         .next_state
         .children
-        .get(&child_workflow_id)
+        .get(&transition.history_events[1].event_id)
         .unwrap();
     assert_eq!(child.child_run_id, None);
     assert_eq!(child.started_event_id, None);
     assert_eq!(child.parent_close_policy, ParentClosePolicy::Terminate);
+}
+
+fn start_child(child_workflow_id: &str) -> WorkflowCommand {
+    WorkflowCommand::StartChildWorkflow {
+        inherit_build_id: false,
+        versioning_override: None,
+        child_workflow_id: WorkflowId(child_workflow_id.into()),
+        namespace_id: NamespaceId::new(),
+        namespace: None,
+        workflow_type: WorkflowType("child-wf".into()),
+        task_queue: TaskQueueName("child-q".into()),
+        input: payloads("child-input"),
+        header: None,
+        memo: Memo::default(),
+        search_attributes: SearchAttributes::default(),
+        workflow_execution_timeout: None,
+        workflow_run_timeout: None,
+        workflow_task_timeout: Duration::seconds(10),
+        retry_policy: None,
+        cron_schedule: None,
+        parent_close_policy: ParentClosePolicy::Terminate,
+        reuse_policy: tokeira_kernel::WorkflowIdReusePolicy::AllowDuplicate,
+        priority: None,
+    }
+}
+
+fn start_pending_wft(state: WorkflowState) -> Transition {
+    let logical_seq = state.pending_workflow_task.as_ref().unwrap().logical_seq;
+    kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                logical_seq,
+                worker_identity: WorkerIdentity("worker".into()),
+                request_id: "start-wft".into(),
+                history_size_bytes: 0,
+                deployment_transition: None,
+                deployment_transition_revision_number: None,
+                target_version_changed_enabled: false,
+                target_revision_number: 0,
+                target_deployment_version: None,
+                polled_task_queue: TaskQueueName("queue".into()),
+                now: now(),
+            }),
+        )
+        .unwrap()
+}
+
+fn complete_started_wft(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+    pending_child_workflows: Option<usize>,
+    force_new_workflow_task: bool,
+) -> Result<Transition, Reject> {
+    let pending = state.pending_workflow_task.clone().unwrap();
+    kernel().apply(
+        LoadedRun::Existing(state.clone()),
+        Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
+            client_discards_speculative_with_events: false,
+            token: WorkflowTaskToken {
+                run_key: state.run_key,
+                logical_seq: pending.logical_seq,
+                started_event_id: pending.started_event_id.unwrap(),
+                attempt: pending.attempt,
+                shard_epoch: ShardEpoch::ZERO,
+            },
+            identity: WorkerIdentity("worker".into()),
+            sdk_metadata: None,
+            metering_metadata: None,
+            worker_version: None,
+            versioning_behavior: VersioningBehavior::Unspecified,
+            deployment_version: None,
+            worker_deployment_name: None,
+            sticky: None,
+            commands,
+            eager_activities: Default::default(),
+            inline_workflow_task: None,
+            heartbeat: Default::default(),
+            force_new_workflow_task,
+            limits: tokeira_kernel::WorkflowTaskCompletionLimits {
+                pending_child_workflows,
+                ..Default::default()
+            },
+            delivered_update_ids: Vec::new(),
+            request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+            now: now(),
+            command_annotations: Default::default(),
+            command_sizes: Vec::new(),
+        }),
+    )
+}
+
+fn answer_child(state: &WorkflowState, id: i64, run: Option<RunId>) -> Transition {
+    kernel()
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                child_workflow_id: state.children[&id].child_workflow_id.clone(),
+                initiated_event_id: id,
+                result: match run {
+                    Some(child_run_id) => ChildStartResult::Started {
+                        child_run_id,
+                        workflow_type: state.children[&id].workflow_type.clone(),
+                    },
+                    None => ChildStartResult::Failed {
+                        cause: "WORKFLOW_ALREADY_EXISTS".into(),
+                    },
+                },
+                now: now(),
+            }),
+        )
+        .unwrap()
+}
+
+fn dispatched_ids(transition: &Transition) -> Vec<i64> {
+    transition
+        .dispatch_ops
+        .iter()
+        .filter_map(|op| match op {
+            DispatchOp::StartChildWorkflow {
+                initiated_event_id, ..
+            } => Some(*initiated_event_id),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn pending_child_id_dispatches_each_start_and_confirms_independently() {
+    let start = make_start_request();
+    let started = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start.clone()))
+        .unwrap();
+    let mut history: Vec<HistoryEvent> = started.history_events.to_vec();
+    let mut absorb = |transition: Transition| {
+        history.extend(transition.history_events.iter().cloned());
+        transition.next_state
+    };
+    let state = absorb(start_pending_wft(started.next_state));
+    let state =
+        absorb(complete_started_wft(&state, vec![start_child("child-a")], None, true).unwrap());
+    let first_initiated = *state.children.keys().next().unwrap();
+    let state = absorb(start_pending_wft(state));
+
+    assert_eq!(
+        complete_started_wft(
+            &state,
+            vec![start_child("child-a"), start_child("child-a")],
+            Some(2),
+            false,
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded,
+            message: Some(
+                "the number of pending child workflow executions, 2, has reached the \
+                 per-workflow limit of 2"
+                    .into()
+            ),
+        })
+    );
+    // A cancel of the ID in the same batch is refused, as for any child
+    // the batch initiated.
+    let refused = complete_started_wft(
+        &state,
+        vec![
+            start_child("child-a"),
+            WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                reason: String::new(),
+                child_workflow_only: false,
+                target_namespace_id: NamespaceId::new(),
+                target_namespace: None,
+                target_workflow_id: WorkflowId("child-a".into()),
+                target_run_id: None,
+                control: String::new(),
+            },
+        ],
+        None,
+        false,
+    );
+    assert!(matches!(
+        refused,
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes,
+            ..
+        })
+    ));
+    let closed = complete_started_wft(
+        &state,
+        vec![
+            start_child("child-a"),
+            WorkflowCommand::CompleteWorkflow {
+                result: Payloads::default(),
+            },
+        ],
+        None,
+        false,
+    )
+    .unwrap();
+    assert!(!closed.history_events.iter().any(is_failed_start));
+    assert_eq!(
+        closed
+            .next_state
+            .closed_children_for_describe
+            .as_ref()
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let transition = complete_started_wft(
+        &state,
+        vec![start_child("child-a"), start_child("child-a")],
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(transition.next_state.children.len(), 3);
+    let ids = initiated_ids(&transition);
+    assert_eq!(ids.len(), 2);
+    assert_eq!(dispatched_ids(&transition), ids);
+    assert!(child_failures(&transition).is_empty());
+    assert!(transition.next_state.pending_workflow_task.is_none());
+    let state = absorb(transition);
+    let first_run = RunId::new();
+    let mut state = absorb(answer_child(&state, first_initiated, Some(first_run)));
+    for id in ids.into_iter().rev() {
+        let answer = answer_child(&state, id, None);
+        assert_eq!(failures_for(&answer, id), 1);
+        assert_eq!(answer.history_events.len(), 1);
+        assert!(!answer.next_state.children.contains_key(&id));
+        state = absorb(answer);
+    }
+    assert_eq!(state.children.len(), 1);
+    assert_eq!(
+        state.children[&first_initiated].child_run_id,
+        Some(first_run)
+    );
+    let replayed = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &history)
+        .unwrap();
+    assert_eq!(replayed.children, state.children);
+}
+
+fn reset_reapplying(state: &WorkflowState, reapply: Vec<HistoryEventKind>) -> Transition {
+    try_reset_reapplying(state, reapply).unwrap()
+}
+
+fn try_reset_reapplying(
+    state: &WorkflowState,
+    reapply: Vec<HistoryEventKind>,
+) -> Result<Transition, Reject> {
+    try_reset_reapplying_by(state, reapply, None)
+}
+
+/// When every event these helpers reapply first happened.
+fn original_time() -> OffsetDateTime {
+    now() - Duration::minutes(7)
+}
+
+fn try_reset_reapplying_by(
+    state: &WorkflowState,
+    reapply: Vec<HistoryEventKind>,
+    resetter: Option<EventPrincipal>,
+) -> Result<Transition, Reject> {
+    let mut request = make_reset_request();
+    request.request.principal = resetter;
+    BasicKernel.prepare_reset_fork(
+        state.clone(),
+        tokeira_kernel::ResetFork {
+            base_run_id: RunId::new(),
+            request,
+            reapply: reapply
+                .into_iter()
+                .map(|kind| tokeira_kernel::ReappliedEvent {
+                    kind,
+                    happened_at: original_time(),
+                })
+                .collect(),
+            workflow_task_failure: payload("fork"),
+            activity_failures: BTreeMap::new(),
+            history_size_bytes: 0,
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+        },
+    )
+}
+
+fn failures_for(transition: &Transition, initiated: i64) -> usize {
+    transition
+        .history_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::StartChildWorkflowExecutionFailed { initiated_event_id, .. }
+                    if initiated_event_id == initiated
+            )
+        })
+        .count()
+}
+
+fn failed_start(state: &WorkflowState, initiated_event_id: i64) -> HistoryEventKind {
+    HistoryEventKind::StartChildWorkflowExecutionFailed {
+        child_workflow_id: WorkflowId("child-a".into()),
+        initiated_event_id,
+        namespace_id: state.namespace_id,
+        namespace: None,
+        workflow_type: WorkflowType("child-workflow".into()),
+        cause: "WORKFLOW_ALREADY_EXISTS".into(),
+    }
+}
+
+fn reapplied(transition: &Transition, initiated: i64) -> bool {
+    transition.history_events.iter().any(|event| {
+        matches!(
+            &event.kind,
+            HistoryEventKind::StartChildWorkflowExecutionFailed { initiated_event_id, .. }
+                | HistoryEventKind::ChildWorkflowExecutionStarted { initiated_event_id, .. }
+                | HistoryEventKind::ChildWorkflowExecutionCompleted { initiated_event_id, .. }
+                if *initiated_event_id == initiated
+        )
+    })
+}
+
+// Event numbers can recur in a later run. Tokeira also checks the child's
+// workflow ID where v1.32.0 looks up the initiated event alone
+// (service/history/ndc/workflow_resetter.go:1252-1346 @ v1.32.0).
+#[test]
+fn reset_reapplies_a_childs_events_only_to_the_child_they_name() {
+    let state = with_child(
+        make_open_state_with_started_wft(),
+        "child-a",
+        5,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let child_a = WorkflowId("child-a".into());
+    let started = |initiated_event_id| HistoryEventKind::ChildWorkflowExecutionStarted {
+        child_workflow_id: child_a.clone(),
+        child_run_id: RunId::new(),
+        workflow_type: WorkflowType("child-workflow".into()),
+        initiated_event_id,
+        namespace_id: None,
+        namespace: None,
+        header: None,
+    };
+    let completed = |initiated_event_id| HistoryEventKind::ChildWorkflowExecutionCompleted {
+        child_workflow_id: child_a.clone(),
+        namespace_id: state.namespace_id,
+        namespace: None,
+        child_run_id: None,
+        workflow_type: WorkflowType("child-workflow".into()),
+        result: Payloads::default(),
+        initiated_event_id,
+        started_event_id: 0,
+    };
+
+    for initiated in [12, 3] {
+        let skipped = reset_reapplying(&state, vec![failed_start(&state, initiated)]);
+        assert_eq!(failures_for(&skipped, initiated), 0);
+        assert_eq!(skipped.next_state.children, state.children);
+    }
+    let other = reset_reapplying(&state, vec![started(7), completed(7)]);
+    assert!(!reapplied(&other, 7));
+    assert_eq!(other.next_state.children[&5].started_event_id, None);
+    let own = reset_reapplying(&state, vec![started(5), started(5)]);
+    assert_eq!(
+        own.history_events
+            .iter()
+            .filter(|event| matches!(
+                event.kind,
+                HistoryEventKind::ChildWorkflowExecutionStarted { .. }
+            ))
+            .count(),
+        1
+    );
+    assert!(own.next_state.children[&5].started_event_id.is_some());
+    assert_eq!(failures_for(&own, 5), 0);
+    let own = reset_reapplying(
+        &state,
+        vec![failed_start(&state, 5), failed_start(&state, 5)],
+    );
+    assert_eq!(failures_for(&own, 5), 1);
+    assert!(own.next_state.children.is_empty());
+
+    let own = reset_reapplying(&state, vec![started(5), completed(5), completed(5)]);
+    assert!(own.next_state.children.is_empty());
+    let events = &own.history_events;
+    assert!(
+        matches!(events[2].kind, HistoryEventKind::ChildWorkflowExecutionCompleted {
+        started_event_id, .. } if started_event_id == events[1].event_id)
+    );
+    assert_eq!(events.len(), 4);
+}
+
+fn reset_answer(initiated_event_id: i64, state: &WorkflowState, action: u8) -> HistoryEventKind {
+    let child_workflow_id = WorkflowId("child-a".into());
+    let workflow_type = WorkflowType("child-workflow".into());
+    match action {
+        0 => failed_start(state, initiated_event_id),
+        1 => HistoryEventKind::ChildWorkflowExecutionStarted {
+            initiated_event_id,
+            child_workflow_id,
+            workflow_type,
+            child_run_id: RunId::new(),
+            namespace_id: None,
+            namespace: None,
+            header: None,
+        },
+        _ => HistoryEventKind::ChildWorkflowExecutionCompleted {
+            initiated_event_id,
+            child_workflow_id,
+            workflow_type,
+            child_run_id: None,
+            namespace_id: state.namespace_id,
+            namespace: None,
+            result: Payloads::default(),
+            started_event_id: 99,
+        },
+    }
+}
+
+#[test]
+fn replay_keeps_a_reset_successor_open_at_its_fork_marker() {
+    let (start, mut history, state) = run_with_pending_child();
+    let state = absorb(&mut history, start_pending_wft(state));
+    let successor = reset_reapplying(&state, Vec::new());
+    let marker = &successor.history_events[0];
+    assert!(matches!(
+        marker.kind,
+        HistoryEventKind::WorkflowTaskFailed {
+            failure_cause: WorkflowTaskFailedCause::ResetWorkflow,
+            fork_event_version: Some(0),
+            ..
+        }
+    ));
+    history.push(marker.clone());
+    let replayed = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &history)
+        .unwrap();
+    assert_eq!(replayed.status, ExecutionStatus::Running);
+    assert_eq!(replayed.closed_at, None);
+    assert_eq!(
+        replayed.pending_workflow_task.unwrap().started_event_id,
+        None
+    );
+}
+
+fn assert_reset_refused(state: &WorkflowState, answer: HistoryEventKind, action: &'static str) {
+    let rejection = try_reset_reapplying(state, vec![answer]).unwrap_err();
+    assert_eq!(rejection, Reject::InconsistentResetChild(action));
+    assert_eq!(
+        rejection.to_string(),
+        format!("add-childworkflow-{action}-event operation failed")
+    );
+}
+
+#[test]
+fn reset_refuses_terminal_without_started() {
+    let state = with_child(
+        make_open_state_with_started_wft(),
+        "child-a",
+        5,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let child_workflow_id = || WorkflowId("child-a".into());
+    let workflow_type = || WorkflowType("child-workflow".into());
+    let namespace_id = state.namespace_id;
+    let child_run_id = Some(RunId::new());
+    let initiated_event_id = 5;
+    let started_event_id = 99;
+    for (answer, action) in [
+        (reset_answer(initiated_event_id, &state, 2), "completed"),
+        (
+            HistoryEventKind::ChildWorkflowExecutionFailed {
+                child_workflow_id: child_workflow_id(),
+                namespace_id,
+                namespace: None,
+                child_run_id,
+                workflow_type: workflow_type(),
+                retry_state: RetryState::MaximumAttemptsReached,
+                failure: payload("failed"),
+                initiated_event_id,
+                started_event_id,
+            },
+            "failed",
+        ),
+        (
+            HistoryEventKind::ChildWorkflowExecutionCanceled {
+                child_workflow_id: child_workflow_id(),
+                namespace_id,
+                namespace: None,
+                child_run_id,
+                workflow_type: workflow_type(),
+                details: None,
+                initiated_event_id,
+                started_event_id,
+            },
+            "canceled",
+        ),
+        (
+            HistoryEventKind::ChildWorkflowExecutionTerminated {
+                child_workflow_id: child_workflow_id(),
+                namespace_id,
+                namespace: None,
+                workflow_type: workflow_type(),
+                initiated_event_id,
+                started_event_id,
+            },
+            "terminated",
+        ),
+        (
+            HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
+                child_workflow_id: child_workflow_id(),
+                namespace_id,
+                namespace: None,
+                child_run_id,
+                workflow_type: workflow_type(),
+                initiated_event_id,
+                started_event_id,
+            },
+            "terminated",
+        ),
+        (
+            HistoryEventKind::ChildWorkflowExecutionTimedOut {
+                child_workflow_id: child_workflow_id(),
+                namespace_id,
+                namespace: None,
+                workflow_type: workflow_type(),
+                retry_state: RetryState::Timeout,
+                initiated_event_id,
+                started_event_id,
+            },
+            "timedout",
+        ),
+        (
+            HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
+                child_workflow_id: child_workflow_id(),
+                namespace_id,
+                namespace: None,
+                child_run_id,
+                workflow_type: workflow_type(),
+                retry_state: RetryState::Timeout,
+                initiated_event_id,
+                started_event_id,
+            },
+            "timedout",
+        ),
+    ] {
+        assert_reset_refused(&state, answer, action);
+    }
+}
+
+#[test]
+fn reset_refuses_start_failure_after_started() {
+    let state = with_child(
+        make_open_state_with_started_wft(),
+        "child-a",
+        5,
+        ParentClosePolicy::Terminate,
+        true,
+    );
+    assert_reset_refused(&state, failed_start(&state, 5), "initiation-failed");
+}
+
+#[test]
+fn reset_skips_unknown_started_before_validating_known_answer() {
+    let state = with_child(
+        make_open_state_with_started_wft(),
+        "child-a",
+        5,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let other = reset_answer(12, &state, 1);
+    assert_eq!(
+        reset_reapplying(&state, vec![other.clone()])
+            .next_state
+            .children,
+        state.children
+    );
+    let result = try_reset_reapplying(&state, vec![other, reset_answer(5, &state, 2)]);
+    assert_eq!(
+        result.err().map(|e| e.to_string()).as_deref(),
+        Some("add-childworkflow-completed-event operation failed")
+    );
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 3
+    // Each eligible answer consumes only its own initiation or refuses the entire fork.
+    #[test]
+    fn reset_matches_child_answer_fold(
+        fork in 0usize..5, started in proptest::collection::vec(proptest::bool::ANY, 4),
+        tail in proptest::collection::vec((0usize..5, 0u8..3, proptest::bool::ANY, proptest::bool::ANY), 0..25),
+        exclude_all in proptest::bool::ANY,
+    ) {
+        let start = make_start_request();
+        let mut history = Vec::new();
+        let mut live = absorb(
+            &mut history,
+            kernel().apply(LoadedRun::Absent, Command::Start(start.clone())).unwrap()
+        );
+        let mut model = BTreeMap::new();
+        let mut ids = Vec::new();
+        for &running in started.iter().take(fork) {
+            live = absorb(&mut history, start_pending_wft(live));
+            let completion =
+                complete_started_wft(&live, vec![start_child("child-a")], None, true).unwrap();
+            let id = initiated_ids(&completion)[0];
+            ids.push(id);
+            live = absorb(&mut history, completion);
+            let answer = running.then(|| {
+                let transition = answer_child(&live, id, Some(RunId::new()));
+                let started = transition.history_events[0].event_id;
+                live = absorb(&mut history, transition);
+                started
+            });
+            model.insert(id, answer);
+        }
+        absorb(&mut history, start_pending_wft(live));
+        let state = kernel()
+            .replay_history_prefix(replay_context_from_start(&start), &history)
+            .unwrap();
+        let mut answers = Vec::new();
+        let mut invalid = None;
+        let mut expected = Vec::new();
+        for (i, action, buffered, same_workflow) in tail {
+            if exclude_all && !buffered {
+                continue;
+            }
+            let id = ids.get(i).copied().unwrap_or(100 + i as i64);
+            let mut answer = reset_answer(id, &state, action);
+            if !same_workflow {
+                match &mut answer {
+                    HistoryEventKind::ChildWorkflowExecutionStarted { child_workflow_id, .. }
+                    | HistoryEventKind::ChildWorkflowExecutionCompleted { child_workflow_id, .. }
+                    | HistoryEventKind::StartChildWorkflowExecutionFailed { child_workflow_id, .. } => {
+                        *child_workflow_id = WorkflowId("other".into());
+                    }
+                    _ => unreachable!(),
+                }
+                answers.push(answer);
+                continue;
+            }
+            answers.push(answer.clone());
+            let Some(&running) = model.get(&id) else {
+                continue
+            };
+            match (running, action) {
+                (Some(_), 0) => {
+                    invalid = Some("initiation-failed");
+                    break;
+                }
+                (None, 2) => {
+                    invalid = Some("completed");
+                    break;
+                }
+                (Some(_), 1) => continue,
+                (None, 1) => {
+                    model.insert(id, Some(state.last_event_id + 2 + expected.len() as i64));
+                }
+                _ => {
+                    if let HistoryEventKind::ChildWorkflowExecutionCompleted { started_event_id, .. } =
+                        &mut answer
+                    {
+                        *started_event_id = running.unwrap();
+                    }
+                    model.remove(&id);
+                }
+            }
+            expected.push(answer);
+        }
+        let result = try_reset_reapplying(&state, answers);
+        if let Some(action) = invalid {
+            assert_eq!(result.unwrap_err(), Reject::InconsistentResetChild(action));
+        } else {
+            let reset = result.unwrap();
+            assert_eq!(
+                reset.next_state.children.iter()
+                    .map(|(&id, row)| (id, row.started_event_id))
+                    .collect::<BTreeMap<_, _>>(),
+                model
+            );
+            let events = &reset.history_events;
+            assert_eq!(
+                events[1..events.len() - 1].iter().map(|e| e.kind.clone()).collect::<Vec<_>>(),
+                expected
+            );
+        }
+    }
+}
+
+fn principal(name: &str) -> EventPrincipal {
+    EventPrincipal {
+        principal_type: "jwt".into(),
+        name: name.into(),
+    }
+}
+
+fn nexus_started(operation_id: &str, scheduled_event_id: i64) -> HistoryEventKind {
+    HistoryEventKind::NexusOperationStarted {
+        operation_id: operation_id.into(),
+        scheduled_event_id,
+        operation_token: "handler-token".into(),
+        links: vec![handler_link()],
+    }
+}
+
+fn handler_link() -> Link {
+    Link::Activity {
+        namespace: "handler".into(),
+        activity_id: "activity".into(),
+        run_id: "run".into(),
+    }
+}
+
+/// The five outcomes a Nexus operation can have, in event order.
+fn nexus_outcomes(operation_id: &str, scheduled_event_id: i64) -> [HistoryEventKind; 5] {
+    let operation_id = operation_id.to_owned();
+    let (endpoint, service, operation) = ("endpoint", "service", "operation");
+    [
+        HistoryEventKind::NexusOperationCompleted {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            result: payloads("result"),
+            links: vec![handler_link()],
+        },
+        HistoryEventKind::NexusOperationFailed {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            failure: payload("failed"),
+        },
+        HistoryEventKind::NexusOperationCanceled {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            endpoint: endpoint.into(),
+            service: service.into(),
+            operation: operation.into(),
+            operation_token: "handler-token".into(),
+        },
+        HistoryEventKind::NexusOperationCanceledWithFailure {
+            operation_id: operation_id.clone(),
+            scheduled_event_id,
+            failure: payload("canceled"),
+        },
+        HistoryEventKind::NexusOperationTimedOut {
+            operation_id,
+            scheduled_event_id,
+            endpoint: endpoint.into(),
+            service: service.into(),
+            operation: operation.into(),
+            operation_token: "handler-token".into(),
+            timeout_type: NexusTimeoutType::StartToClose,
+        },
+    ]
+}
+
+/// The events a reset wrote between its failed workflow task and its new one.
+fn reapplied_events(transition: &Transition) -> &[HistoryEvent] {
+    let events = &transition.history_events;
+    assert!(matches!(
+        events.first().unwrap().kind,
+        HistoryEventKind::WorkflowTaskFailed { .. }
+    ));
+    assert!(matches!(
+        events.last().unwrap().kind,
+        HistoryEventKind::WorkflowTaskScheduled { .. }
+    ));
+    &events[1..events.len() - 1]
+}
+
+fn without_links(mut kind: HistoryEventKind) -> HistoryEventKind {
+    match &mut kind {
+        HistoryEventKind::NexusOperationStarted { links, .. }
+        | HistoryEventKind::NexusOperationCompleted { links, .. } => links.clear(),
+        _ => {}
+    }
+    kind
+}
+
+/// A copied operation `op-1` that waits for its start, beside another.
+fn state_with_copied_nexus_operations() -> WorkflowState {
+    let mut state = with_pending_nexus_operation(make_open_state_with_started_wft(), "op-1");
+    let mut other = state.pending_nexus_operations["op-1"].clone();
+    other.operation_id = "op-2".into();
+    other.scheduled_event_id = 13;
+    state.pending_nexus_operations.insert("op-2".into(), other);
+    state
+}
+
+// The scheduled event ID finds the operation and the request ID confirms it. An
+// event for any other operation is skipped and the reset goes on
+// (components/nexusoperations/events.go:327-359 and
+// service/history/ndc/workflow_resetter.go:1153-1183 @ v1.32.0).
+#[test]
+fn reset_reapplies_each_nexus_event_only_to_the_operation_it_names() {
+    let state = state_with_copied_nexus_operations();
+    let every_kind = |operation_id: &str, scheduled_event_id| {
+        std::iter::once(nexus_started(operation_id, scheduled_event_id))
+            .chain(nexus_outcomes(operation_id, scheduled_event_id))
+    };
+    for kind in every_kind("op-1", 12) {
+        let reset = reset_reapplying(&state, vec![kind.clone()]);
+        let [event] = reapplied_events(&reset) else {
+            panic!("{kind:?} is written once: {:?}", reset.history_events)
+        };
+        assert_eq!(event.kind, without_links(kind.clone()));
+        assert_eq!(event.happened_at, now());
+        let pending = &reset.next_state.pending_nexus_operations;
+        if matches!(kind, HistoryEventKind::NexusOperationStarted { .. }) {
+            assert!(pending["op-1"].started);
+        } else {
+            assert!(!pending.contains_key("op-1"), "{kind:?}");
+        }
+        assert_eq!(pending["op-2"], state.pending_nexus_operations["op-2"]);
+    }
+    for kind in every_kind("op-1", 13)
+        .chain(every_kind("op-1", 40))
+        .chain(every_kind("later-run", 12))
+        .chain(every_kind("after-the-reset", 40))
+    {
+        let reset = reset_reapplying(&state, vec![kind.clone()]);
+        assert!(reapplied_events(&reset).is_empty(), "{kind:?}");
+        assert_eq!(
+            reset.next_state.pending_nexus_operations,
+            state.pending_nexus_operations
+        );
+    }
+}
+
+// Start-to-close runs from the original start, so the operation keeps the
+// original time while the event takes the reset's
+// (components/nexusoperations/statemachine.go:161-170,364-402,594-601 @ v1.32.0).
+#[test]
+fn reset_starts_a_nexus_operation_at_its_original_time() {
+    let mut state = state_with_copied_nexus_operations();
+    let operation = state.pending_nexus_operations.get_mut("op-1").unwrap();
+    operation.cancellation = Some(tokeira_kernel::NexusOperationCancellation {
+        requested_event_id: 14,
+        requested_time: None,
+        state: NexusOperationCancellationState::Unspecified,
+        attempt: 0,
+        last_attempt_complete_time: None,
+        last_attempt_failure: None,
+        next_attempt_at: None,
+    });
+    operation.attempt = 2;
+    operation.last_attempt_failure = Some(payload("unavailable"));
+    operation.next_attempt_at = Some(now());
+    let started_twice = vec![nexus_started("op-1", 12), nexus_started("op-1", 12)];
+    let reset = reset_reapplying(&state, started_twice);
+
+    let [event] = reapplied_events(&reset) else {
+        panic!("a second start is skipped: {:?}", reset.history_events)
+    };
+    assert_eq!(event.happened_at, now());
+    assert_eq!(event.kind, without_links(nexus_started("op-1", 12)));
+    let operation = &reset.next_state.pending_nexus_operations["op-1"];
+    assert!(operation.started);
+    assert_eq!(operation.started_at, Some(original_time()));
+    assert_eq!(operation.last_attempt_complete_time, Some(original_time()));
+    assert_eq!(operation.attempt, 3);
+    assert_eq!(operation.operation_token, "handler-token");
+    assert_eq!(operation.last_attempt_failure, None);
+    assert_eq!(operation.next_attempt_at, None);
+    let cancellation = operation.cancellation.as_ref().unwrap();
+    assert_eq!(
+        cancellation.state,
+        NexusOperationCancellationState::Scheduled
+    );
+    assert_eq!(cancellation.requested_time, Some(original_time()));
+
+    for outcome in nexus_outcomes("op-1", 12) {
+        let reset = reset_reapplying(&state, vec![outcome]);
+        assert_eq!(reapplied_events(&reset).len(), 1);
+        assert!(
+            !reset
+                .next_state
+                .pending_nexus_operations
+                .contains_key("op-1"),
+            "an outcome takes the waiting cancellation with it"
+        );
+    }
+}
+
+#[test]
+fn reset_schedules_one_workflow_task_after_its_nexus_events() {
+    let state = state_with_copied_nexus_operations();
+    let completed = |id, scheduled| nexus_outcomes(id, scheduled)[0].clone();
+    let events = vec![
+        nexus_started("op-1", 12),
+        completed("op-1", 12),
+        nexus_started("op-2", 13),
+        completed("op-2", 13),
+        completed("op-2", 13),
+    ];
+    let reset = reset_reapplying(&state, events.clone());
+    let written: Vec<_> = reapplied_events(&reset)
+        .iter()
+        .map(|event| event.kind.clone())
+        .collect();
+    let expected: Vec<_> = events.into_iter().take(4).map(without_links).collect();
+    assert_eq!(written, expected);
+    assert!(reset.next_state.pending_nexus_operations.is_empty());
+    assert_eq!(
+        reset
+            .history_events
+            .iter()
+            .filter(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskScheduled { .. }))
+            .count(),
+        1
+    );
+}
+
+// A reapplied event is a new event, which v1.32.0 stamps with the principal of
+// the transaction that writes it
+// (service/history/ndc/workflow_resetter.go:363-374,948-1140 and
+// service/history/workflow/mutable_state_impl.go:7694-7713 @ v1.32.0).
+#[test]
+fn reset_stamps_its_own_principal_on_every_reapplied_kind() {
+    let state = with_child(
+        state_with_copied_nexus_operations(),
+        "child-a",
+        5,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let reapply = vec![
+        HistoryEventKind::WorkflowExecutionSignaled {
+            signal_name: "signal".into(),
+            input: Payloads::default(),
+            header: None,
+            links: Vec::new(),
+            request_id: "signal-request".into(),
+            identity: Some("sender".into()),
+        },
+        HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 {
+            request: tokeira_kernel::AdmittedUpdateRequest::new(
+                "update",
+                "handler",
+                Payloads::default(),
+            ),
+            origin: tokeira_kernel::UpdateAdmittedOrigin::Reapply,
+        },
+        HistoryEventKind::WorkflowExecutionOptionsUpdated {
+            identity: "operator".into(),
+            versioning_override: FieldChange::Set(VersioningOverride::AutoUpgrade),
+            completion_callbacks: FieldChange::Unchanged,
+            attached_completion_callbacks: Vec::new(),
+            attached_links: Vec::new(),
+            attached_request_id: None,
+            priority: FieldChange::Unchanged,
+        },
+        HistoryEventKind::WorkflowUpdateCallbacksAttached {
+            workflow_update_options: Vec::new(),
+        },
+        reset_answer(5, &state, 1),
+        reset_answer(5, &state, 2),
+        nexus_started("op-1", 12),
+        nexus_outcomes("op-1", 12)[0].clone(),
+    ];
+    for resetter in [Some(principal("resetter")), None] {
+        let reset = try_reset_reapplying_by(&state, reapply.clone(), resetter.clone()).unwrap();
+        assert_eq!(reapplied_events(&reset).len(), reapply.len());
+        assert_eq!(reset.event_principals.len(), reset.history_events.len());
+        for (event, stamped) in reset.history_events.iter().zip(&reset.event_principals) {
+            assert_eq!(stamped, &resetter, "{:?}", event.kind);
+        }
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+    // Feature: v132-lifecycle-fidelity, Property 31
+    // Each Nexus event changes only the pending operation it names, or nothing.
+    #[test]
+    fn reset_matches_nexus_event_fold(
+        started in proptest::collection::vec(proptest::bool::ANY, 3),
+        tail in proptest::collection::vec((0usize..4, 0usize..4, 0usize..6), 0..20),
+    ) {
+        let mut state = make_open_state_with_started_wft();
+        let mut model = BTreeMap::new();
+        for (index, started) in started.into_iter().enumerate() {
+            let id = format!("op-{index}");
+            state = with_pending_nexus_operation(state, &id);
+            let operation = state.pending_nexus_operations.get_mut(&id).unwrap();
+            operation.scheduled_event_id = 20 + index as i64;
+            operation.started = started;
+            operation.started_at = started.then(now);
+            model.insert(id, operation.started_at);
+        }
+        let mut expected = Vec::new();
+        let mut reapply = Vec::new();
+        for (operation, scheduled, action) in tail {
+            let id = format!("op-{operation}");
+            let scheduled_event_id = 20 + scheduled as i64;
+            let kind = match action {
+                0 => nexus_started(&id, scheduled_event_id),
+                outcome => nexus_outcomes(&id, scheduled_event_id)[outcome - 1].clone(),
+            };
+            reapply.push(kind.clone());
+            if operation != scheduled {
+                continue;
+            }
+            match (model.get(&id).copied(), action) {
+                (None, _) | (Some(Some(_)), 0) => continue,
+                (Some(None), 0) => {
+                    model.insert(id, Some(original_time()));
+                }
+                _ => {
+                    model.remove(&id);
+                }
+            }
+            expected.push(without_links(kind));
+        }
+        let reset = reset_reapplying(&state, reapply);
+        let pending: BTreeMap<_, _> = reset
+            .next_state
+            .pending_nexus_operations
+            .iter()
+            .map(|(id, operation)| (id.clone(), operation.started_at))
+            .collect();
+        proptest::prop_assert_eq!(pending, model);
+        let written: Vec<_> = reapplied_events(&reset)
+            .iter()
+            .map(|event| event.kind.clone())
+            .collect();
+        proptest::prop_assert_eq!(written, expected);
+    }
+}
+
+#[test]
+fn reset_preserves_unanswered_starts_for_the_same_workflow_id() {
+    let state = with_child(
+        with_child(
+            make_open_state_with_started_wft(),
+            "child-a",
+            5,
+            ParentClosePolicy::Terminate,
+            false,
+        ),
+        "child-a",
+        7,
+        ParentClosePolicy::Abandon,
+        false,
+    );
+    let mut elsewhere = failed_start(&state, 7);
+    if let HistoryEventKind::StartChildWorkflowExecutionFailed {
+        child_workflow_id, ..
+    } = &mut elsewhere
+    {
+        *child_workflow_id = WorkflowId("child-b".into());
+    }
+    for reapply in [Vec::new(), vec![elsewhere]] {
+        let reset = reset_reapplying(&state, reapply);
+        assert_eq!(reset.next_state.children.len(), 2);
+        assert_eq!(reset.next_state.children, state.children);
+        assert!(child_failures(&reset).is_empty());
+        assert!(matches!(
+            reset.history_events.last().unwrap().kind,
+            HistoryEventKind::WorkflowTaskScheduled { .. }
+        ));
+    }
+}
+
+#[test]
+fn reset_answers_two_starts_for_one_workflow_id_independently() {
+    let (start, mut history, state) = run_with_pending_child();
+    let state = absorb(&mut history, start_pending_wft(state));
+    let transition =
+        complete_started_wft_inline(&state, vec![start_child("child-a"), start_child("child-a")]);
+    let [first, second]: [i64; 2] = initiated_ids(&transition).try_into().unwrap();
+    assert_eq!(dispatched_ids(&transition), [first, second]);
+    let inline = absorb(&mut history, transition);
+    let prefix = BasicKernel
+        .replay_history_prefix(replay_context_from_start(&start), &history)
+        .unwrap();
+    assert_eq!(prefix.children.len(), 3);
+    assert_eq!(prefix.children, inline.children);
+    let run = RunId::new();
+    let confirmed = answer_child(&inline, second, Some(run));
+    let failed = answer_child(&confirmed.next_state, first, None);
+    let answers: Vec<_> = failed
+        .next_state
+        .buffered_events
+        .iter()
+        .map(|event| event.kind.clone())
+        .collect();
+    for count in 0..=2 {
+        let reset = reset_reapplying(&prefix, answers[..count].to_vec());
+        assert_eq!(
+            reset.next_state.children[&second].child_run_id,
+            (count > 0).then_some(run)
+        );
+        assert_eq!(reset.next_state.children.contains_key(&first), count < 2);
+        assert_eq!(failures_for(&reset, first), usize::from(count == 2));
+        assert_eq!(reset.history_events.len(), count + 2);
+    }
+}
+
+fn absorb(history: &mut Vec<HistoryEvent>, transition: Transition) -> WorkflowState {
+    history.extend(transition.history_events.iter().cloned());
+    transition.next_state
+}
+
+/// A run whose child `child-a` is pending, with a workflow task scheduled.
+fn run_with_pending_child() -> (StartRequest, Vec<HistoryEvent>, WorkflowState) {
+    let start = make_start_request();
+    let started = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start.clone()))
+        .unwrap();
+    let mut history = started.history_events.to_vec();
+    let state = absorb(&mut history, start_pending_wft(started.next_state));
+    let state = absorb(
+        &mut history,
+        complete_started_wft(&state, vec![start_child("child-a")], None, true).unwrap(),
+    );
+    (start, history, state)
+}
+
+fn complete_started_wft_inline(
+    state: &WorkflowState,
+    commands: Vec<WorkflowCommand>,
+) -> Transition {
+    let pending = state.pending_workflow_task.clone().unwrap();
+    kernel()
+        .apply(
+            LoadedRun::Existing(state.clone()),
+            Command::WorkflowTaskCompleted(WorkflowTaskCompletedRequest {
+                client_discards_speculative_with_events: false,
+                token: WorkflowTaskToken {
+                    run_key: state.run_key,
+                    logical_seq: pending.logical_seq,
+                    started_event_id: pending.started_event_id.unwrap(),
+                    attempt: pending.attempt,
+                    shard_epoch: ShardEpoch::ZERO,
+                },
+                identity: WorkerIdentity("worker".into()),
+                sdk_metadata: None,
+                metering_metadata: None,
+                worker_version: None,
+                versioning_behavior: VersioningBehavior::Unspecified,
+                deployment_version: None,
+                worker_deployment_name: None,
+                sticky: None,
+                commands,
+                eager_activities: Default::default(),
+                inline_workflow_task: Some(tokeira_kernel::CompletionWorkflowTaskStart {
+                    scope: None,
+                    history_size_bytes: 0,
+                    advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+                }),
+                heartbeat: Default::default(),
+                force_new_workflow_task: true,
+                limits: Default::default(),
+                delivered_update_ids: Vec::new(),
+                request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
+                now: now(),
+                command_annotations: Default::default(),
+                command_sizes: Vec::new(),
+            }),
+        )
+        .unwrap()
+}
+
+fn is_failed_start(event: &HistoryEvent) -> bool {
+    matches!(
+        event.kind,
+        HistoryEventKind::StartChildWorkflowExecutionFailed { .. }
+    )
+}
+
+fn initiated_ids(transition: &Transition) -> Vec<i64> {
+    transition
+        .history_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { .. }
+            )
+        })
+        .map(|event| event.event_id)
+        .collect()
+}
+
+fn child_failures(transition: &Transition) -> Vec<HistoryEventKind> {
+    transition
+        .history_events
+        .iter()
+        .filter(|event| is_failed_start(event))
+        .map(|event| event.kind.clone())
+        .collect()
+}
+
+fn check_child_prefix(start: &StartRequest, history: &[HistoryEvent], live: &WorkflowState) {
+    let mut events = history.to_vec();
+    events.extend(live.buffered_events.iter().map(|event| HistoryEvent {
+        event_id: tokeira_kernel::BUFFERED_EVENT_ID,
+        happened_at: event.admitted_at,
+        kind: event.kind.clone(),
+        event_group_markers: Vec::new(),
+        user_metadata: None,
+    }));
+    let replay = BasicKernel
+        .replay_history_prefix(replay_context_from_start(start), &events)
+        .unwrap();
+    assert_eq!(replay.children, live.children);
+    assert_eq!(
+        replay.closed_children_for_describe,
+        live.closed_children_for_describe
+    );
+    let mut starts = BTreeMap::new();
+    for event in events {
+        match event.kind {
+            HistoryEventKind::ChildWorkflowExecutionStarted {
+                initiated_event_id,
+                child_run_id,
+                ..
+            } => {
+                assert!(
+                    starts
+                        .insert(initiated_event_id, (event.event_id, child_run_id))
+                        .is_none()
+                );
+            }
+            HistoryEventKind::ChildWorkflowExecutionCompleted {
+                initiated_event_id,
+                started_event_id,
+                ..
+            }
+            | HistoryEventKind::ChildWorkflowExecutionFailed {
+                initiated_event_id,
+                started_event_id,
+                ..
+            }
+            | HistoryEventKind::ChildWorkflowExecutionCanceled {
+                initiated_event_id,
+                started_event_id,
+                ..
+            }
+            | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 {
+                initiated_event_id,
+                started_event_id,
+                ..
+            }
+            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 {
+                initiated_event_id,
+                started_event_id,
+                ..
+            } => {
+                assert_eq!(
+                    starts.remove(&initiated_event_id).unwrap().0,
+                    started_event_id
+                );
+            }
+            _ => {}
+        }
+    }
+    let releases = &live.outbound.as_ref().unwrap().child_releases;
+    if live.is_open() {
+        assert_eq!(starts.len(), releases.len());
+        for (id, (event, run)) in starts {
+            assert_eq!(
+                releases[&id].parent_started_event_id,
+                (event > 0).then_some(event)
+            );
+            assert_eq!(releases[&id].child_run_id, run);
+        }
+    }
+}
+
+fn child_answer_sequence(
+    start: &StartRequest,
+    mut history: Vec<HistoryEvent>,
+    transition: Transition,
+    reverse: bool,
+    missing: bool,
+    kind: usize,
+    flush_first: bool,
+) {
+    let mut state = absorb(&mut history, transition);
+    let mut ids: Vec<_> = state
+        .children
+        .values()
+        .filter(|child| child.child_workflow_id.0 == "child-a")
+        .map(|child| child.initiated_event_id)
+        .collect();
+    assert!(ids.len() >= 2);
+    if reverse {
+        ids.reverse();
+    }
+    let (winner, other) = (ids[0], ids[1]);
+    let first = RunId::new();
+    let last = RunId::new();
+    let resolution = match kind {
+        0 => ChildResolution::Completed {
+            result: payloads("done"),
+        },
+        1 => ChildResolution::Failed {
+            failure: payload("failure"),
+        },
+        2 => ChildResolution::Canceled,
+        3 => ChildResolution::Terminated,
+        _ => ChildResolution::TimedOut,
+    };
+    let request = ChildResolvedRequest {
+        child_workflow_id: WorkflowId("child-a".into()),
+        resolved_run_id: Some(last),
+        resolution,
+        now: now(),
+    };
+    let metadata = tokeira_kernel::ChildOutcomeMetadata {
+        identity: tokeira_kernel::ChildOutcomeIdentity {
+            parent_initiated_event: winner,
+            child_first_run: first,
+            child_final_run: last,
+        },
+        retry_state: Some(RetryState::MaximumAttemptsReached),
+        cancellation_details: Some(payloads("cancel")),
+    };
+    check_child_prefix(start, &history, &state);
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::ChildResolved(request.clone())
+        ),
+        Err(Reject::StaleChildResult)
+    );
+    if !missing {
+        let confirm = answer_child(&state, winner, Some(first));
+        state = absorb(&mut history, confirm);
+        check_child_prefix(start, &history, &state);
+        let repeat = answer_child(&state, winner, Some(first));
+        assert!(repeat.is_noop());
+        assert_eq!(repeat.next_state, state);
+    }
+    let confirm = answer_child(&state, other, Some(RunId::new()));
+    state = absorb(&mut history, confirm);
+    check_child_prefix(start, &history, &state);
+    if flush_first && !state.buffered_events.is_empty() {
+        let flush = complete_started_wft_inline(&state, vec![]);
+        state = absorb(&mut history, flush);
+        check_child_prefix(start, &history, &state);
+    }
+    let mut wrong = metadata.clone();
+    wrong.identity.child_final_run = RunId::new();
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(state.clone()),
+            Command::ChildResolvedV2 {
+                request: request.clone(),
+                metadata: wrong
+            }
+        ),
+        Err(Reject::StaleChildResult)
+    );
+    let result = Command::ChildResolvedV2 { request, metadata };
+    let done = kernel()
+        .apply(LoadedRun::Existing(state), result.clone())
+        .unwrap();
+    state = absorb(&mut history, done);
+    assert_eq!(
+        kernel().apply(LoadedRun::Existing(state.clone()), result),
+        Err(Reject::StaleChildResult)
+    );
+    assert!(!state.children.contains_key(&winner));
+    assert!(state.children[&other].child_run_id.is_some());
+    check_child_prefix(start, &history, &state);
+    if !state.buffered_events.is_empty() {
+        let flush = complete_started_wft(&state, vec![], None, false).unwrap();
+        state = absorb(&mut history, flush);
+        check_child_prefix(start, &history, &state);
+    }
+    assert!(state.pending_workflow_task.is_some());
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskScheduled { .. }))
+            .count(),
+        history
+            .iter()
+            .filter(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskStarted { .. }))
+            .count()
+            + 1
+    );
+    let count = history
+        .iter()
+        .filter(|event| match &event.kind {
+            HistoryEventKind::ChildWorkflowExecutionCompleted { child_run_id, .. }
+            | HistoryEventKind::ChildWorkflowExecutionFailed { child_run_id, .. }
+            | HistoryEventKind::ChildWorkflowExecutionCanceled { child_run_id, .. }
+            | HistoryEventKind::ChildWorkflowExecutionTerminatedV2 { child_run_id, .. }
+            | HistoryEventKind::ChildWorkflowExecutionTimedOutV2 { child_run_id, .. } => {
+                *child_run_id == Some(last)
+            }
+            _ => false,
+        })
+        .count();
+    assert_eq!(count, 1);
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+
+    // Feature: v132-child-workflow-ids, Property 2
+    // A copied prefix and any subset of its failures retain exactly the unanswered starts.
+    #[test]
+    fn pending_child_ids_survive_duplicate_starts_and_reset(
+        starts in proptest::collection::vec(("[a-d]", 0usize..4), 1..12),
+        repeat_policy in 0usize..4,
+        reapplied in 0usize..13,
+        reverse in proptest::bool::ANY, missing in proptest::bool::ANY,
+        kind in 0usize..5, flush_first in proptest::bool::ANY,
+    ) {
+        let (start, mut history, state) = run_with_pending_child();
+        let state = absorb(&mut history, start_pending_wft(state));
+        let holder = state.children.values().next().unwrap();
+        let policies = [
+            WorkflowIdReusePolicy::AllowDuplicate,
+            WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
+            WorkflowIdReusePolicy::RejectDuplicate,
+            WorkflowIdReusePolicy::TerminateIfRunning,
+        ];
+        let mut commands = Vec::new();
+        let mut expected = state.children.clone();
+        let mut dispatches = Vec::new();
+        let mut failures = Vec::new();
+        // Always include a collision across tasks, even when shrinking the generated batch.
+        for (suffix, policy) in starts.into_iter().chain([("a".into(), repeat_policy)]) {
+            let id = WorkflowId(format!("child-{suffix}"));
+            let mut command = start_child(&id.0);
+            let WorkflowCommand::StartChildWorkflow { namespace_id, reuse_policy, .. } = &mut command else {
+                unreachable!()
+            };
+            *namespace_id = holder.namespace_id;
+            *reuse_policy = policies[policy];
+            commands.push(command);
+            let initiated = state.last_event_id + 1 + commands.len() as i64;
+            expected.insert(initiated, ChildWorkflowState {
+                child_workflow_id: id.clone(), initiated_event_id: initiated, ..holder.clone()
+            });
+            dispatches.push((id.clone(), initiated));
+            failures.push(HistoryEventKind::StartChildWorkflowExecutionFailed {
+                child_workflow_id: id, initiated_event_id: initiated,
+                namespace_id: holder.namespace_id, namespace: None,
+                workflow_type: holder.workflow_type.clone(), cause: "WORKFLOW_ALREADY_EXISTS".into(),
+            });
+        }
+
+        let ordinary = complete_started_wft(&state, commands.clone(), None, false).unwrap();
+        assert_eq!(ordinary.next_state.children.len(), 1 + commands.len());
+        let inline = complete_started_wft_inline(&state, commands.clone());
+        for transition in [&ordinary, &inline] {
+            assert_eq!(transition.next_state.status, ExecutionStatus::Running);
+            assert_eq!(transition.next_state.children, expected);
+            assert_eq!(initiated_ids(transition).len(), commands.len());
+            for (index, command) in commands.iter().enumerate() {
+                let event = &transition.history_events[index + 1];
+                assert_eq!(event.event_id, state.last_event_id + 2 + index as i64);
+                assert!(matches!((command, &event.kind),
+                    (WorkflowCommand::StartChildWorkflow { child_workflow_id: id, .. },
+                     HistoryEventKind::StartChildWorkflowExecutionInitiatedV2 { child_workflow_id, .. })
+                        if id == child_workflow_id
+                ));
+            }
+            let actual: Vec<_> = transition.dispatch_ops.iter().filter_map(|op| match op {
+                DispatchOp::StartChildWorkflow { child_workflow_id, initiated_event_id, .. } =>
+                    Some((child_workflow_id.clone(), *initiated_event_id)),
+                DispatchOp::TerminateChild { .. } | DispatchOp::CancelChild { .. } =>
+                    panic!("a second start must preserve the pending child"),
+                _ => None,
+            }).collect();
+            assert_eq!(actual, dispatches);
+        }
+        child_answer_sequence(&start, history.clone(), ordinary.clone(), reverse, missing, kind, flush_first);
+        child_answer_sequence(&start, history.clone(), inline.clone(), !reverse, !missing, kind, flush_first);
+        assert!(child_failures(&ordinary).is_empty());
+        assert!(ordinary.next_state.pending_workflow_task.is_none());
+        assert!(inline.next_state.buffered_events.is_empty());
+        let inline = absorb(&mut history, inline);
+        let prefix = BasicKernel.replay_history_prefix(replay_context_from_start(&start), &history).unwrap();
+        assert_eq!(prefix.children, expected);
+        let count = reapplied.min(failures.len());
+        let reset = reset_reapplying(&prefix, failures[..count].to_vec());
+        assert_eq!(child_failures(&reset), failures[..count]);
+        for (_, initiated) in &dispatches[..count] {
+            expected.remove(initiated);
+        }
+        assert_eq!(reset.next_state.children, expected);
+        assert!(matches!(reset.history_events[count + 1].kind, HistoryEventKind::WorkflowTaskScheduled { .. }));
+        let closed = complete_started_wft(
+            &inline, vec![WorkflowCommand::CompleteWorkflow { result: payloads("done") }], None, false
+        ).unwrap();
+        let closed = absorb(&mut history, closed);
+        assert!(closed.children.is_empty());
+        let rows = closed.closed_children_for_describe.as_ref().unwrap();
+        assert_eq!(rows.len(), prefix.children.len());
+        for (row, child) in rows.iter().zip(prefix.children.values()) {
+            assert_eq!(row.initiated_event_id, child.initiated_event_id);
+            assert_eq!(row.workflow_id, child.child_workflow_id);
+            assert_eq!(row.workflow_type, child.workflow_type);
+            assert_eq!(row.run_id, None);
+            assert_eq!(row.parent_close_policy, child.parent_close_policy);
+        }
+        let replay = BasicKernel.replay_history_prefix(replay_context_from_start(&start), &history).unwrap();
+        assert_eq!(closed.closed_children_for_describe, replay.closed_children_for_describe);
+    }
+}
+
+#[test]
+fn terminate_if_running_dispatches_a_separate_start() {
+    let (_, mut history, state) = run_with_pending_child();
+    let first = *state.children.keys().next().unwrap();
+    let state = absorb(&mut history, start_pending_wft(state));
+    let mut command = start_child("child-a");
+    if let WorkflowCommand::StartChildWorkflow { reuse_policy, .. } = &mut command {
+        *reuse_policy = WorkflowIdReusePolicy::TerminateIfRunning;
+    }
+    let transition = complete_started_wft(&state, vec![command], None, false).unwrap();
+    assert_eq!(transition.next_state.children.len(), 2);
+    let second = initiated_ids(&transition)[0];
+    assert_eq!(dispatched_ids(&transition), [second]);
+    assert!(child_failures(&transition).is_empty());
+    let runs = [RunId::new(), RunId::new()];
+    let confirmed = answer_child(&transition.next_state, first, Some(runs[0]));
+    let confirmed = answer_child(&confirmed.next_state, second, Some(runs[1]));
+    assert_eq!(
+        confirmed.next_state.children[&first].child_run_id,
+        Some(runs[0])
+    );
+    assert_eq!(
+        confirmed.next_state.children[&second].child_run_id,
+        Some(runs[1])
+    );
+}
+
+#[test]
+fn inline_task_buffers_only_delivered_child_answers() {
+    let (start, mut history, state) = run_with_pending_child();
+    let state = absorb(&mut history, start_pending_wft(state));
+    let before = history.clone();
+    let transition = complete_started_wft_inline(&state, vec![start_child("child-a")]);
+    let id = initiated_ids(&transition)[0];
+    assert!(transition.next_state.buffered_events.is_empty());
+    assert_eq!(dispatched_ids(&transition), [id]);
+    let state = absorb(&mut history, transition);
+    let prefix = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &history)
+        .unwrap();
+    let answer = answer_child(&state, id, None);
+    assert!(answer.history_events.is_empty());
+    assert_eq!(answer.next_state.buffered_events.len(), 1);
+    let flush = complete_started_wft_inline(&answer.next_state, vec![]);
+    let failure = child_failures(&flush);
+    assert_eq!(failures_for(&flush, id), 1);
+    assert!(matches!(
+        flush.history_events.last().unwrap().kind,
+        HistoryEventKind::WorkflowTaskStarted { .. }
+    ));
+    let state = absorb(&mut history, flush);
+    assert!(state.buffered_events.is_empty());
+    assert_eq!(
+        reset_reapplying(&prefix, failure.clone())
+            .next_state
+            .children,
+        state.children
+    );
+    let before = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &before)
+        .unwrap();
+    assert_eq!(failures_for(&reset_reapplying(&before, failure), id), 0);
+    assert!(child_failures(&complete_started_wft(&state, vec![], None, false).unwrap()).is_empty());
+}
+
+// A child's outcome that arrives while a task runs is buffered, and the child
+// leaves the run at once, so the task may start its workflow ID again; the
+// outcome is then written after that start. Replay keeps the new child
+// pending, as the run does.
+#[test]
+fn replay_keeps_a_child_started_again_beside_its_holders_buffered_outcome() {
+    let (start, mut history, state) = run_with_pending_child();
+    let child_a = WorkflowId("child-a".into());
+    let first = *state.children.keys().next().unwrap();
+    let state = absorb(
+        &mut history,
+        kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                    child_workflow_id: child_a.clone(),
+                    initiated_event_id: first,
+                    result: ChildStartResult::Started {
+                        child_run_id: RunId::new(),
+                        workflow_type: WorkflowType("child-wf".into()),
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap(),
+    );
+    let state = absorb(&mut history, start_pending_wft(state));
+    let state = absorb(
+        &mut history,
+        kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::ChildResolved(ChildResolvedRequest {
+                    resolved_run_id: None,
+                    child_workflow_id: child_a.clone(),
+                    resolution: ChildResolution::Completed {
+                        result: payloads("done"),
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap(),
+    );
+    assert!(state.children.is_empty());
+    assert_eq!(state.buffered_events.len(), 1);
+
+    let transition = complete_started_wft(
+        &state,
+        vec![start_child("child-a"), start_child("child-a")],
+        None,
+        false,
+    )
+    .unwrap();
+    let initiated = initiated_ids(&transition);
+    let state = absorb(&mut history, transition);
+    assert_eq!(state.children.len(), 2);
+    assert_eq!(
+        state.children.keys().copied().collect::<Vec<_>>(),
+        initiated
+    );
+    let replayed = kernel()
+        .replay_history_prefix(replay_context_from_start(&start), &history)
+        .unwrap();
+    assert_eq!(replayed.children, state.children);
+}
+
+#[test]
+fn child_start_confirmed_unknown_child() {
+    let state = with_child(
+        make_open_state(),
+        "other",
+        10,
+        ParentClosePolicy::Terminate,
+        false,
+    );
+    let id = WorkflowId("missing".into());
+    let command = Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+        child_workflow_id: id.clone(),
+        initiated_event_id: 10,
+        result: ChildStartResult::Started {
+            child_run_id: RunId::new(),
+            workflow_type: WorkflowType("child-wf".into()),
+        },
+        now: now(),
+    });
+    assert_eq!(
+        kernel().apply(LoadedRun::Existing(state), command),
+        Err(Reject::UnknownChild(id))
+    );
+}
+
+#[test]
+fn child_resolved_unknown_child() {
+    let state = with_child(
+        make_open_state(),
+        "other",
+        10,
+        ParentClosePolicy::Terminate,
+        true,
+    );
+    let id = WorkflowId("missing".into());
+    let command = Command::ChildResolved(ChildResolvedRequest {
+        resolved_run_id: None,
+        child_workflow_id: id.clone(),
+        resolution: ChildResolution::Completed {
+            result: payloads("done"),
+        },
+        now: now(),
+    });
+    assert_eq!(
+        kernel().apply(LoadedRun::Existing(state), command),
+        Err(Reject::UnknownChild(id))
+    );
+}
+
+#[test]
+fn child_workflow_full_lifecycle_e2e() {
+    let id = WorkflowId("child-1".into());
+    let run = RunId::new();
+    let initiated = complete_started_wft(
+        &make_open_state_with_started_wft(),
+        vec![start_child(&id.0)],
+        None,
+        false,
+    )
+    .unwrap();
+    let [initiation]: [i64; 1] = initiated_ids(&initiated).try_into().unwrap();
+    let started = kernel()
+        .apply(
+            LoadedRun::Existing(initiated.next_state),
+            Command::ChildStartConfirmed(ChildStartConfirmedRequest {
+                child_workflow_id: id.clone(),
+                initiated_event_id: initiation,
+                result: ChildStartResult::Started {
+                    child_run_id: run,
+                    workflow_type: WorkflowType("child-wf".into()),
+                },
+                now: now(),
+            }),
+        )
+        .unwrap();
+    let first = &started.history_events[0];
+    assert!(matches!(
+        &first.kind,
+        HistoryEventKind::ChildWorkflowExecutionStarted {
+            child_workflow_id, child_run_id, initiated_event_id, ..
+        } if child_workflow_id == &id && *child_run_id == run && *initiated_event_id == initiation
+    ));
+
+    // Consume the task for Started so only the terminal event can wake the parent again.
+    let task = start_pending_wft(started.next_state);
+    let idle = complete_started_wft(&task.next_state, Vec::new(), None, false).unwrap();
+    assert!(idle.next_state.pending_workflow_task.is_none());
+    let resolved = resolve_child(idle.next_state);
+    assert!(matches!(
+        &resolved.history_events[0].kind,
+        HistoryEventKind::ChildWorkflowExecutionCompleted {
+            child_workflow_id, child_run_id, initiated_event_id, started_event_id, ..
+        } if child_workflow_id == &id && *child_run_id == Some(run)
+            && *initiated_event_id == initiation && *started_event_id == first.event_id
+    ));
+    assert!(matches!(
+        resolved.history_events[1].kind,
+        HistoryEventKind::WorkflowTaskScheduled { .. }
+    ));
+    assert!(resolved.next_state.children.is_empty());
+    assert!(resolved.next_state.pending_workflow_task.is_some());
+    assert_eq!(resolved.next_state.status, ExecutionStatus::Running);
 }
 
 #[test]
@@ -6612,7 +10007,7 @@ fn child_start_confirmed_started_no_wft() {
         transition
             .next_state
             .children
-            .get(&WorkflowId("child-1".into()))
+            .get(&10)
             .unwrap()
             .child_run_id
             .is_some()
@@ -6646,12 +10041,7 @@ fn child_resolved_completed() {
         transition.history_events[0].kind,
         HistoryEventKind::ChildWorkflowExecutionCompleted { .. }
     ));
-    assert!(
-        !transition
-            .next_state
-            .children
-            .contains_key(&WorkflowId("child-1".into()))
-    );
+    assert!(!transition.next_state.children.contains_key(&10));
     assert!(matches!(
         transition.history_events[1].kind,
         HistoryEventKind::WorkflowTaskScheduled { .. }
@@ -6709,6 +10099,7 @@ fn signal_external_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                    child_workflow_only: false,
                     target_namespace_id: state.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId("target".into()),
@@ -6728,6 +10119,7 @@ fn signal_external_workflow_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -6795,6 +10187,8 @@ fn request_cancel_external_workflow_happy_path() {
                 worker_deployment_name: None,
                 sticky: None,
                 commands: vec![WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                    reason: String::new(),
+                    child_workflow_only: false,
                     target_namespace_id: state.namespace_id,
                     target_namespace: None,
                     target_workflow_id: WorkflowId("target".into()),
@@ -6811,6 +10205,7 @@ fn request_cancel_external_workflow_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -6881,8 +10276,8 @@ fn terminate_clears_pending_externals() {
 // task: NO events persist, `last_event_id` is untouched, ids are virtual
 // (scheduled = last_event_id + 1), and the dispatch op is marked speculative
 // (`AddWorkflowTaskScheduledEvent(false, SPECULATIVE)`,
-// updateworkflow/api.go:171-186 + workflow_task_state_machine.go:309-410
-// @ v1.31.0).
+// updateworkflow/api.go:182-197 + workflow_task_state_machine.go:306-407
+// @ v1.32.0).
 #[test]
 fn update_with_no_pending_wft() {
     let state = make_open_state();
@@ -6900,6 +10295,7 @@ fn update_with_no_pending_wft() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap();
@@ -6945,6 +10341,7 @@ fn update_with_pending_wft() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap();
@@ -6971,6 +10368,7 @@ fn update_rejected_missing_run() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -6992,6 +10390,7 @@ fn update_rejected_closed_run() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -7014,6 +10413,7 @@ fn update_duplicate_update_id() {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap_err();
@@ -7058,16 +10458,17 @@ fn update_completed_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
         .unwrap();
 
-    // The kernel emits the failure-capable V2 completed shape; the original
-    // variant is decode-only (spec speculative-wft K6).
+    // The kernel emits the current completed form (V3), which holds a
+    // success or a failure; the earlier forms are decode-only.
     assert!(matches!(
         transition.history_events[1].kind,
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             outcome: tokeira_kernel::UpdateEventOutcome::Success(..),
             ..
         }
@@ -7118,12 +10519,13 @@ fn update_rejected_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
         .unwrap();
 
-    // A rejection writes NO history event — v1.31.0's
+    // A rejection writes NO history event — v1.32.0's
     // RejectWorkflowExecutionUpdate is a documented no-op, and the Go SDK
     // panics TMPRL1100-nondeterministic replaying any rejection event.
     assert!(!transition.history_events.iter().any(|event| matches!(
@@ -7176,6 +10578,7 @@ fn update_completed_unknown_update() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -7221,12 +10624,13 @@ fn update_rejected_unknown_update_is_tolerated() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
         .unwrap();
     // A rejection for an unknown/already-resolved update is a no-op:
-    // v1.31.0 resurrects from the rejection's embedded request and resolves
+    // v1.32.0 resurrects from the rejection's embedded request and resolves
     // without error (TryResurrect, registry.go:455-484) — observably
     // identical to ignoring it. Erroring here poisoned SDK retries that
     // re-send a rejection for an update the server already dropped.
@@ -7263,9 +10667,12 @@ fn protocol_message_accepted_body() {
                 commands: vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-1".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                            "update-1".to_string(),
+                            "handler".to_string(),
+                            payloads("input"),
+                        )),
                         update_id: "update-1".into(),
-                        update_name: "handler".into(),
-                        input: payloads("input"),
                         sequencing_event_id: 1,
                     },
                 }],
@@ -7279,6 +10686,7 @@ fn protocol_message_accepted_body() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -7286,7 +10694,7 @@ fn protocol_message_accepted_body() {
 
     assert!(matches!(
         transition.history_events[1].kind,
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { .. }
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { .. }
     ));
     assert!(
         transition
@@ -7326,6 +10734,8 @@ fn protocol_message_completed_body() {
                         update_id: "update-1".into(),
                         result: payloads("done"),
                         failure: None,
+                        identity: String::new(),
+                        meta_update_id: Some("update-1".into()),
                     },
                 }],
                 eager_activities: Default::default(),
@@ -7338,15 +10748,16 @@ fn protocol_message_completed_body() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
         .unwrap();
-    // Completions emit the failure-capable V2 shape; the original variant is
-    // decode-only (spec speculative-wft K6).
+    // Completions emit the current completed form (V3), which holds a
+    // success or a failure; the earlier forms are decode-only.
     assert!(matches!(
         transition.history_events[1].kind,
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             outcome: tokeira_kernel::UpdateEventOutcome::Success(..),
             ..
         }
@@ -7361,7 +10772,8 @@ fn protocol_message_completed_body() {
 
 #[test]
 fn protocol_message_rejected_body() {
-    let state = with_pending_update(make_open_state_with_started_wft(), "update-1");
+    let mut state = make_open_state_with_started_wft();
+    state.admitted_updates.insert("update-1".into());
     let pending = state.pending_workflow_task.clone().unwrap();
     let transition = kernel()
         .apply(
@@ -7388,6 +10800,7 @@ fn protocol_message_rejected_body() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("nope"),
+                        has_request: true,
                     },
                 }],
                 eager_activities: Default::default(),
@@ -7400,25 +10813,21 @@ fn protocol_message_rejected_body() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
         .unwrap();
-    // A rejection writes NO history event — v1.31.0's
+    // A rejection writes NO history event — v1.32.0's
     // RejectWorkflowExecutionUpdate is a documented no-op, and the Go SDK
     // panics TMPRL1100-nondeterministic replaying any rejection event. The
-    // update just leaves the admitted/pending sets (re-admittable).
+    // update just leaves the admitted set (re-admittable).
     assert!(!transition.history_events.iter().any(|event| matches!(
         event.kind,
         HistoryEventKind::WorkflowExecutionUpdateRejected { .. }
     )));
-    assert!(
-        !transition
-            .next_state
-            .pending_updates
-            .contains_key("update-1")
-    );
-    assert!(!transition.next_state.admitted_updates.contains("update-1"));
+    assert!(transition.next_state.pending_updates.is_empty());
+    assert!(transition.next_state.admitted_updates.is_empty());
 }
 
 #[test]
@@ -7470,6 +10879,7 @@ fn complete_workflow_clears_pending_updates() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -7519,6 +10929,7 @@ fn record_marker_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -7585,6 +10996,7 @@ fn record_marker_after_close_rejected() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -7617,7 +11029,7 @@ fn update_execution_options_happy_path() {
     expected_callback.registration_time = Some(req.now);
     let expected_callbacks = vec![expected_callback];
 
-    assert_eq!(transition.request_dedupe_ops.len(), 1);
+    assert!(transition.request_dedupe_ops.is_empty());
     assert!(matches!(
         &transition.history_events[0].kind,
         HistoryEventKind::WorkflowExecutionOptionsUpdated {
@@ -7690,6 +11102,397 @@ fn update_execution_options_clear_versioning() {
 }
 
 #[test]
+fn routing_refresh_fences_only_waiting_activities_and_preserves_backoff() {
+    let mut state = make_open_state_with_started_wft();
+    let mut waiting = make_open_state_with_activity("waiting")
+        .activities
+        .remove("waiting")
+        .unwrap();
+    let retry_at = now() + Duration::seconds(20);
+    waiting.attempt = 2;
+    waiting.stamp = 4;
+    waiting.scheduled_at = now() - Duration::seconds(10);
+    waiting.current_attempt_scheduled_at = Some(retry_at);
+    let mut started = waiting.clone();
+    started.activity_id = "running".into();
+    started.schedule_event_id = 6;
+    started.started_at = Some(now());
+    started.current_attempt_scheduled_at = Some(now());
+    let mut paused = waiting.clone();
+    paused.activity_id = "paused".into();
+    paused.schedule_event_id = 5;
+    paused.pause_info = Some(ActivityPauseInfo {
+        pause_time: now(),
+        identity: "operator".into(),
+        reason: "maintenance".into(),
+        rule_id: None,
+    });
+    for activity in [waiting.clone(), started.clone(), paused] {
+        state
+            .activities
+            .insert(activity.activity_id.clone(), activity);
+    }
+    let target = WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "b1".into(),
+    };
+    state.set_versioning_override(Some(VersioningOverride::Pinned {
+        version: target.clone(),
+    }));
+    let update = UpdateExecutionOptionsRequest {
+        versioning_override: VersioningOverrideChange::Set(VersioningOverride::OneTime {
+            target: target.clone(),
+        }),
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: vec![],
+        attached_links: vec![],
+        attached_request_id: None,
+        request: request_context("move"),
+        now: now(),
+        priority: FieldChange::Unchanged,
+        completion_callback_limit: None,
+    };
+    let options = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::UpdateExecutionOptions(update.clone()),
+        )
+        .unwrap();
+    let check = |transition: &Transition, stamp, eligible| {
+        let activities = &transition.next_state.activities;
+        assert_eq!(activities["running"], started);
+        assert_eq!(activities["paused"].stamp, stamp);
+        assert_eq!(activities["waiting"].stamp, stamp);
+        assert_eq!(activities["waiting"].scheduled_at, waiting.scheduled_at);
+        assert_eq!(
+            activities["waiting"].current_attempt_scheduled_at,
+            Some(eligible)
+        );
+        assert_eq!(transition.activity_ops.len(), 2);
+        let mut offers = transition.dispatch_ops.iter().filter_map(|op| match op {
+            DispatchOp::EnqueueActivityTask {
+                activity_id,
+                stamp,
+                attempt,
+                dispatch_at,
+                ..
+            } => Some((activity_id.as_str(), *stamp, *attempt, *dispatch_at)),
+            _ => None,
+        });
+        assert_eq!(offers.next(), Some(("waiting", stamp, 2, eligible)));
+        assert_eq!(offers.next(), None);
+    };
+    check(&options, 5, retry_at);
+    let noop = kernel()
+        .apply(
+            LoadedRun::Existing(options.next_state.clone()),
+            Command::UpdateExecutionOptions(update.clone()),
+        )
+        .unwrap();
+    assert!(noop.is_noop());
+    let mut priority = update;
+    priority.versioning_override = VersioningOverrideChange::Unchanged;
+    priority.priority = FieldChange::Set(tokeira_kernel::PriorityPatch {
+        priority_key: Some(1),
+        ..Default::default()
+    });
+    let updated = kernel()
+        .apply(
+            LoadedRun::Existing(options.next_state),
+            Command::UpdateExecutionOptions(priority),
+        )
+        .unwrap();
+    check(&updated, 6, retry_at);
+    let mut request = speculative_completion_request(&updated.next_state, vec![]);
+    request.deployment_version = Some(target);
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    request.now += Duration::seconds(3);
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(updated.next_state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    check(&completed, 7, retry_at + Duration::seconds(3));
+}
+
+// The transition itself is absent from history. The completion on b2 must
+// reissue the same activity during live execution and history reconstruction.
+// service/history/workflow/workflow_task_state_machine.go:1341-1355,1391-1405 @ v1.32.0
+#[test]
+fn completing_on_the_new_build_refreshes_waiting_activities_once_live_and_on_replay() {
+    let version = |build: &str| WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: build.into(),
+    };
+    let start = make_start_request();
+    let context = replay_context_from_start(&start);
+    let initial = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start))
+        .unwrap();
+    let first = start_pending_task(initial.next_state);
+    let mut schedule = speculative_completion_request(
+        &first.next_state,
+        vec![eager_command("waiting", false, false, false)],
+    );
+    schedule.deployment_version = Some(version("b1"));
+    schedule.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let scheduled = kernel()
+        .apply(
+            LoadedRun::Existing(first.next_state),
+            Command::WorkflowTaskCompleted(schedule),
+        )
+        .unwrap();
+    let stamp = scheduled.next_state.activities["waiting"].stamp;
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(scheduled.next_state),
+            Command::StartDeploymentTransition(tokeira_kernel::StartDeploymentTransitionRequest {
+                target: VersionTarget::Deployment(version("b2")),
+                revision_number: 2,
+                now: now(),
+            }),
+        )
+        .unwrap();
+    let second = start_pending_task(transition.next_state);
+    let mut request = speculative_completion_request(&second.next_state, vec![]);
+    request.deployment_version = Some(version("b2"));
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(second.next_state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    let history = [
+        initial.history_events,
+        first.history_events,
+        scheduled.history_events,
+        transition.history_events,
+        second.history_events,
+        completed.history_events,
+    ]
+    .concat();
+    let replayed = kernel().replay_history_prefix(context, &history).unwrap();
+    for state in [&completed.next_state, &replayed] {
+        assert_eq!(state.effective_deployment(), Some(&version("b2")));
+        assert!(
+            state
+                .versioning_info
+                .as_ref()
+                .unwrap()
+                .version_transition
+                .is_none()
+        );
+        assert_eq!(state.activities["waiting"].stamp, stamp + 1);
+    }
+    assert_eq!(completed.activity_ops.len(), 1);
+    assert!(matches!(
+        completed.dispatch_ops.as_slice(),
+        [DispatchOp::EnqueueActivityTask { activity_id, stamp: offered, .. }]
+            if activity_id == "waiting" && *offered == stamp + 1
+    ));
+}
+
+#[test]
+fn unversioned_transition_reissues_waiting_activities_once_live_and_on_replay() {
+    let start = make_start_request();
+    let context = replay_context_from_start(&start);
+    let initial = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start))
+        .unwrap();
+    let first = start_pending_task(initial.next_state);
+    let mut schedule = speculative_completion_request(
+        &first.next_state,
+        vec![eager_command("waiting", false, false, false)],
+    );
+    schedule.deployment_version = Some(WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: "v1".into(),
+    });
+    schedule.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    schedule.force_new_workflow_task = true;
+    let scheduled = kernel()
+        .apply(
+            LoadedRun::Existing(first.next_state),
+            Command::WorkflowTaskCompleted(schedule),
+        )
+        .unwrap();
+    let stamp = scheduled.next_state.activities["waiting"].stamp;
+    let second =
+        start_pending_task_with_transition(scheduled.next_state, Some(VersionTarget::Unversioned));
+    assert_eq!(second.next_state.effective_deployment(), None);
+    assert_eq!(
+        second.next_state.effective_behavior(),
+        VersioningBehavior::AutoUpgrade
+    );
+    let info = second.next_state.versioning_info.as_ref().unwrap();
+    assert_eq!(info.version_transition, Some(VersionTarget::Unversioned));
+    assert_eq!(info.deployment_version.as_ref().unwrap().build_id, "v1");
+    let request = speculative_completion_request(&second.next_state, vec![]);
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(second.next_state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    let history = [
+        initial.history_events,
+        first.history_events,
+        scheduled.history_events,
+        second.history_events,
+        completed.history_events,
+    ]
+    .concat();
+    let replay = kernel().replay_history_prefix(context, &history).unwrap();
+    assert_eq!(completed.next_state.versioning_info, replay.versioning_info);
+    for state in [&completed.next_state, &replay] {
+        assert_eq!(state.effective_behavior(), VersioningBehavior::Unspecified);
+        assert_eq!(state.effective_deployment(), None);
+        assert!(state.versioning_info.as_ref().is_none_or(
+            |info| info.deployment_version.is_none() && info.version_transition.is_none()
+        ));
+        assert_eq!(state.activities["waiting"].stamp, stamp + 1);
+    }
+    assert!(matches!(completed.dispatch_ops.as_slice(),
+        [DispatchOp::EnqueueActivityTask { activity_id, stamp: offered, .. }]
+        if activity_id == "waiting" && *offered == stamp + 1));
+}
+
+#[test]
+fn only_completing_the_transition_reissues_waiting_activities_on_the_original_build() {
+    let version = |build: &str| WorkerDeploymentVersionRef {
+        deployment_name: "d".into(),
+        build_id: build.into(),
+    };
+    for returns in [false, true] {
+        let mut state = make_open_state_with_started_wft();
+        state.activities = make_open_state_with_activity("waiting").activities;
+        let stamp = state.activities["waiting"].stamp;
+        state.versioning_info = Some(WorkflowVersioningInfo {
+            deployment_version: Some(version("b1")),
+            behavior: VersioningBehavior::AutoUpgrade,
+            ..Default::default()
+        });
+        state
+            .start_version_transition(VersionTarget::Deployment(version("b2")), 2)
+            .unwrap();
+        if returns {
+            state
+                .start_version_transition(VersionTarget::Deployment(version("b1")), 3)
+                .unwrap();
+        }
+        let mut request = speculative_completion_request(&state, vec![]);
+        request.deployment_version = Some(version("b1"));
+        request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let next = &completed.next_state;
+        assert_eq!(
+            next.versioning_info.as_ref().unwrap().version_transition,
+            (!returns).then(|| VersionTarget::Deployment(version("b2")))
+        );
+        assert_eq!(
+            next.activities["waiting"].stamp,
+            if returns { stamp + 1 } else { stamp }
+        );
+        assert_eq!(completed.activity_ops.len(), usize::from(returns));
+        let offers: Vec<_> = completed
+            .dispatch_ops
+            .iter()
+            .filter_map(|op| match op {
+                DispatchOp::EnqueueActivityTask {
+                    activity_id, stamp, ..
+                } => Some((activity_id.as_str(), *stamp)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            offers,
+            if returns {
+                vec![("waiting", stamp + 1)]
+            } else {
+                vec![]
+            }
+        );
+    }
+}
+
+#[test]
+fn override_reschedules_only_an_unstarted_task_on_an_effective_change() {
+    for started in [false, true] {
+        for transitioning in [false, true] {
+            let mut state = if started {
+                make_open_state_with_started_wft()
+            } else {
+                make_open_state_with_pending_wft()
+            };
+            let version = |build: &str| WorkerDeploymentVersionRef {
+                deployment_name: "d".into(),
+                build_id: build.into(),
+            };
+            state.versioning_info = Some(WorkflowVersioningInfo {
+                version_transition: transitioning.then(|| VersionTarget::Deployment(version("b2"))),
+                ..Default::default()
+            });
+            state.sticky = Some(StickyAffinity {
+                sticky_queue: tokeira_types::TaskQueueName("cache".into()),
+                schedule_to_start_timeout: time::Duration::seconds(10),
+                worker_identity: WorkerIdentity("worker".into()),
+            });
+            let pending = state.pending_workflow_task.as_mut().unwrap();
+            pending.schedule_to_start_deadline = Some(now() + time::Duration::seconds(10));
+            let pending = pending.clone();
+            let transition = kernel()
+                .apply(
+                    LoadedRun::Existing(state.clone()),
+                    Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+                        versioning_override: VersioningOverrideChange::Set(
+                            VersioningOverride::OneTime {
+                                target: version("b1"),
+                            },
+                        ),
+                        completion_callbacks: FieldChange::Unchanged,
+                        attached_completion_callbacks: vec![],
+                        attached_links: vec![],
+                        attached_request_id: None,
+                        request: request_context("move"),
+                        now: now(),
+                        priority: FieldChange::Unchanged,
+                        completion_callback_limit: None,
+                    }),
+                )
+                .unwrap();
+            let next = &transition.next_state;
+            assert_eq!(next.sticky.is_some(), transitioning);
+            assert_eq!(
+                next.effective_deployment(),
+                Some(&version(if transitioning { "b2" } else { "b1" }))
+            );
+            let task = next.pending_workflow_task.as_ref().unwrap();
+            if started || transitioning {
+                assert_eq!(task, &pending);
+                assert!(transition.dispatch_ops.is_empty());
+            } else {
+                assert_ne!(task.logical_seq, pending.logical_seq);
+                assert_eq!(task.scheduled_event_id, pending.scheduled_event_id);
+                assert_eq!(task.schedule_to_start_deadline, None);
+                assert_eq!(next.wft_stamp, state.wft_stamp + 1);
+                assert!(
+                    matches!(transition.dispatch_ops.as_slice(), [DispatchOp::EnqueueWorkflowTask {
+                    logical_seq, queue, sticky_preferred: None, ..
+                }] if *logical_seq == task.logical_seq && queue.task_queue == state.task_queue)
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn update_execution_options_resolves_implied_pin_in_authoritative_state() {
     let version = WorkerDeploymentVersionRef {
         deployment_name: "deployment".into(),
@@ -7741,21 +11544,19 @@ fn update_execution_options_rejects_implied_pin_before_run_is_pinned() {
     });
     let before = state.clone();
 
+    let command = Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+        versioning_override: VersioningOverrideChange::SetImpliedPinned,
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: Vec::new(),
+        attached_links: Vec::new(),
+        attached_request_id: None,
+        request: request_context("options-implied-error"),
+        now: now(),
+        priority: FieldChange::Unchanged,
+        completion_callback_limit: None,
+    });
     let reject = kernel()
-        .apply(
-            LoadedRun::Existing(state),
-            Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
-                versioning_override: VersioningOverrideChange::SetImpliedPinned,
-                completion_callbacks: FieldChange::Unchanged,
-                attached_completion_callbacks: Vec::new(),
-                attached_links: Vec::new(),
-                attached_request_id: None,
-                request: request_context("options-implied-error"),
-                now: now(),
-                priority: FieldChange::Unchanged,
-                completion_callback_limit: None,
-            }),
-        )
+        .apply(LoadedRun::Existing(state), command.clone())
         .unwrap_err();
 
     assert_eq!(
@@ -7764,6 +11565,16 @@ fn update_execution_options_rejects_implied_pin_before_run_is_pinned() {
             "must specify a specific pinned override version because workflow with id {} has behavior AutoUpgrade and is not yet pinned to any version",
             before.workflow_id.0
         ))
+    );
+    let mut pinned = before;
+    pinned.versioning_info.as_mut().unwrap().behavior = VersioningBehavior::Pinned;
+    let error = kernel()
+        .apply(LoadedRun::Existing(pinned), command)
+        .unwrap_err();
+    assert_eq!(error, Reject::MissingPinnedVersion);
+    assert_eq!(
+        error.to_string(),
+        "must provide version if override is pinned."
     );
 }
 
@@ -7790,6 +11601,289 @@ fn update_execution_options_equal_value_is_an_explicit_noop() {
 
     assert!(transition.is_noop());
     assert_eq!(transition.next_state, before);
+}
+
+/// `proto.Equal`, with which v1.32.0 looks for a change, finds two weights that are not a
+/// number equal (service/history/api/updateworkflowoptions/api.go:158 @ v1.32.0).
+#[test]
+fn an_update_to_the_same_weight_that_is_no_number_changes_nothing() {
+    let mut state = make_open_state();
+    let priority = Priority {
+        priority_key: 2,
+        fairness_key: "tenant".into(),
+        fairness_weight: f32::NAN,
+    };
+    state.priority = Some(priority.clone());
+    let mut update = options_update(VersioningOverrideChange::Unchanged, None);
+    let Command::UpdateExecutionOptions(request) = &mut update else {
+        unreachable!("an options update")
+    };
+    request.priority = FieldChange::Set(PriorityPatch::from(priority.clone()));
+    let transition = kernel().apply(LoadedRun::Existing(state), update).unwrap();
+    assert!(transition.is_noop());
+
+    for other in [
+        Priority {
+            fairness_weight: 1.0,
+            ..priority.clone()
+        },
+        Priority {
+            fairness_key: "other".into(),
+            ..priority.clone()
+        },
+        Priority {
+            priority_key: 3,
+            ..priority.clone()
+        },
+    ] {
+        assert_ne!(priority, other);
+        assert_ne!(other, priority);
+    }
+}
+
+fn options_update(
+    versioning_override: VersioningOverrideChange,
+    priority_key: Option<i32>,
+) -> Command {
+    Command::UpdateExecutionOptions(UpdateExecutionOptionsRequest {
+        versioning_override,
+        completion_callbacks: FieldChange::Unchanged,
+        attached_completion_callbacks: Vec::new(),
+        attached_links: Vec::new(),
+        attached_request_id: None,
+        request: request_context("options"),
+        now: now(),
+        priority: priority_key.map_or(FieldChange::Unchanged, |key| {
+            FieldChange::Set(PriorityPatch {
+                priority_key: Some(key),
+                ..PriorityPatch::default()
+            })
+        }),
+        completion_callback_limit: None,
+    })
+}
+
+fn build_of_deployment(build_id: &str) -> WorkerDeploymentVersionRef {
+    WorkerDeploymentVersionRef {
+        deployment_name: "deployment".into(),
+        build_id: build_id.into(),
+    }
+}
+
+/// The event of each update names the override and the priority that apply after it, and
+/// replay of those events gives the live run's options
+/// (service/history/api/updateworkflowoptions/api.go:163-167 @ v1.32.0).
+#[test]
+fn an_options_event_names_both_options_and_replay_keeps_them() {
+    let pinned = VersioningOverride::Pinned {
+        version: build_of_deployment("b1"),
+    };
+    let priority = |priority_key| tokeira_kernel::Priority {
+        priority_key,
+        fairness_key: String::new(),
+        fairness_weight: 0.0,
+    };
+    let start = make_start_request();
+    let started = kernel()
+        .apply(LoadedRun::Absent, Command::Start(start.clone()))
+        .unwrap();
+    let mut history = started.history_events.to_vec();
+    let mut state = started.next_state;
+    for (update, named_override, named_priority) in [
+        // No override to name, so the event says that there is none.
+        (
+            options_update(VersioningOverrideChange::Unchanged, Some(2)),
+            FieldChange::Clear,
+            FieldChange::Set(priority(2)),
+        ),
+        (
+            options_update(VersioningOverrideChange::Set(pinned.clone()), None),
+            FieldChange::Set(pinned.clone()),
+            FieldChange::Set(priority(2)),
+        ),
+        (
+            options_update(VersioningOverrideChange::Unchanged, Some(3)),
+            FieldChange::Set(pinned.clone()),
+            FieldChange::Set(priority(3)),
+        ),
+        (
+            options_update(VersioningOverrideChange::SetAndRecord(pinned.clone()), None),
+            FieldChange::Set(pinned.clone()),
+            FieldChange::Set(priority(3)),
+        ),
+        (
+            options_update(VersioningOverrideChange::Clear, None),
+            FieldChange::Clear,
+            FieldChange::Set(priority(3)),
+        ),
+    ] {
+        let updated = kernel()
+            .apply(LoadedRun::Existing(state), update.clone())
+            .unwrap();
+        let [event] = updated.history_events.as_slice() else {
+            panic!("{update:?} writes one event: {:?}", updated.history_events);
+        };
+        let HistoryEventKind::WorkflowExecutionOptionsUpdated {
+            versioning_override,
+            priority,
+            ..
+        } = &event.kind
+        else {
+            panic!("{update:?} wrote {:?}", event.kind);
+        };
+        assert_eq!(versioning_override, &named_override, "{update:?}");
+        assert_eq!(priority, &named_priority, "{update:?}");
+        history.extend(updated.history_events.iter().cloned());
+        state = updated.next_state;
+
+        let replayed = kernel()
+            .replay_history_prefix(replay_context_from_start(&start), &history)
+            .unwrap();
+        assert_eq!(replayed.versioning_info, state.versioning_info);
+        assert_eq!(
+            replayed.worker_deployment_name,
+            state.worker_deployment_name
+        );
+        assert_eq!(replayed.priority, state.priority);
+    }
+}
+
+/// A start gives its waiting task an exact route. An event that names the run's own
+/// override again leaves that route, and a move to the same build releases it.
+#[test]
+fn naming_an_equal_override_keeps_the_route_of_the_start() {
+    let pinned = VersioningOverride::Pinned {
+        version: build_of_deployment("b1"),
+    };
+    let routed = |override_: Option<VersioningOverride>| {
+        let mut state = make_open_state_with_pending_wft();
+        state.set_versioning_override(override_);
+        state.deployment = Some(tokeira_types::DeploymentId("deployment".into()));
+        state.build_id = Some(tokeira_types::BuildId("b1".into()));
+        state
+    };
+    for (state, update, delivered) in [
+        (
+            routed(Some(pinned.clone())),
+            options_update(VersioningOverrideChange::Unchanged, Some(2)),
+            true,
+        ),
+        (
+            routed(None),
+            options_update(VersioningOverrideChange::Unchanged, Some(2)),
+            true,
+        ),
+        (
+            routed(Some(pinned.clone())),
+            options_update(VersioningOverrideChange::SetAndRecord(pinned.clone()), None),
+            false,
+        ),
+    ] {
+        let updated = kernel()
+            .apply(LoadedRun::Existing(state.clone()), update.clone())
+            .unwrap();
+        assert_eq!(updated.history_events.len(), 1, "{update:?}");
+        assert_eq!(updated.next_state.deployment, state.deployment);
+        assert_eq!(updated.next_state.build_id, state.build_id);
+        assert_eq!(
+            updated.dispatch_ops.len(),
+            usize::from(delivered),
+            "{update:?}"
+        );
+        for op in &updated.dispatch_ops {
+            let DispatchOp::EnqueueWorkflowTask { queue, .. } = op else {
+                panic!("{update:?} dispatched {op:?}");
+            };
+            assert_eq!(queue.deployment, state.deployment, "{update:?}");
+            assert_eq!(queue.build_id, state.build_id, "{update:?}");
+        }
+    }
+
+    let moved = kernel()
+        .apply(
+            LoadedRun::Existing(routed(Some(pinned))),
+            options_update(
+                VersioningOverrideChange::Set(VersioningOverride::OneTime {
+                    target: build_of_deployment("b1"),
+                }),
+                None,
+            ),
+        )
+        .unwrap();
+    assert_eq!(moved.next_state.deployment, None);
+    assert_eq!(moved.next_state.build_id, None);
+}
+
+/// The new run takes the options of each update that the reset brings, the priority too,
+/// in request order (service/history/ndc/workflow_resetter.go:1380-1406 @ v1.32.0).
+#[test]
+fn a_reset_applies_every_option_that_it_brings() {
+    let state = make_open_state_with_started_wft();
+    let options = |versioning_override, priority_key| tokeira_kernel::PostResetOptions {
+        versioning_override,
+        priority: FieldChange::Set(PriorityPatch {
+            priority_key: Some(priority_key),
+            ..PriorityPatch::default()
+        }),
+    };
+    let mut request = make_reset_request();
+    request.fork_event_id = state.last_event_id + 1;
+    request.new_run_id = state.run_id;
+    request.post_reset_options = vec![
+        options(VersioningOverrideChange::Unchanged, 2),
+        options(
+            VersioningOverrideChange::Set(VersioningOverride::AutoUpgrade),
+            3,
+        ),
+    ];
+    let reset = BasicKernel
+        .prepare_reset_fork(
+            state,
+            tokeira_kernel::ResetFork {
+                base_run_id: RunId::new(),
+                request,
+                reapply: Vec::new(),
+                workflow_task_failure: payload("fork"),
+                activity_failures: Default::default(),
+                history_size_bytes: 0,
+                advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
+            },
+        )
+        .unwrap();
+    let named = reset
+        .history_events
+        .iter()
+        .filter_map(|event| match &event.kind {
+            HistoryEventKind::WorkflowExecutionOptionsUpdated {
+                versioning_override,
+                priority: FieldChange::Set(priority),
+                ..
+            } => Some((versioning_override.clone(), priority.priority_key)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        named,
+        [
+            (FieldChange::Clear, 2),
+            (FieldChange::Set(VersioningOverride::AutoUpgrade), 3),
+        ]
+    );
+    assert_eq!(
+        reset
+            .next_state
+            .priority
+            .map(|priority| priority.priority_key),
+        Some(3)
+    );
+    assert_eq!(
+        reset
+            .next_state
+            .versioning_info
+            .unwrap()
+            .versioning_override,
+        Some(VersioningOverride::AutoUpgrade)
+    );
 }
 
 #[test]
@@ -7919,6 +12013,7 @@ fn close_via_wft(state: WorkflowState, commands: Vec<WorkflowCommand>) -> Transi
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -8179,6 +12274,42 @@ fn completion_callback_attempted_rejects_absent_run() {
 }
 
 #[test]
+fn replay_keeps_untrimmed_nexus_timeouts() {
+    let mut req = make_start_request();
+    req.workflow_run_timeout = Some(Duration::seconds(5));
+    let mut events = kernel()
+        .apply(LoadedRun::Absent, Command::Start(req.clone()))
+        .unwrap()
+        .history_events;
+    let scheduled_at = now() + Duration::seconds(1);
+    events.push(history_event(
+        events.last().unwrap().event_id + 1,
+        scheduled_at,
+        HistoryEventKind::NexusOperationScheduled {
+            workflow_task_completed_event_id: 0,
+            operation_id: "op".into(),
+            endpoint: "endpoint".into(),
+            endpoint_id: "endpoint".into(),
+            service: "service".into(),
+            operation: "method".into(),
+            input: payloads("input"),
+            nexus_header: Default::default(),
+            schedule_to_close_timeout: Some(Duration::seconds(8)),
+            schedule_to_start_timeout: Some(Duration::seconds(9)),
+            start_to_close_timeout: Some(Duration::seconds(10)),
+        },
+    ));
+    let state = kernel()
+        .replay_history_prefix(replay_context_from_start(&req), &events)
+        .unwrap();
+    let op = &state.pending_nexus_operations["op"];
+    assert_eq!(op.scheduled_at, scheduled_at);
+    assert_eq!(op.schedule_to_close_timeout, Some(Duration::seconds(8)));
+    assert_eq!(op.schedule_to_start_timeout, Some(Duration::seconds(9)));
+    assert_eq!(op.start_to_close_timeout, Some(Duration::seconds(10)));
+}
+
+#[test]
 fn schedule_nexus_operation_happy_path() {
     let state = make_open_state_with_started_wft();
     let pending = state.pending_workflow_task.clone().unwrap();
@@ -8222,6 +12353,14 @@ fn schedule_nexus_operation_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: [(
+                    0,
+                    tokeira_kernel::CommandAnnotations {
+                        nexus_endpoint_id: "id".into(),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -8229,8 +12368,8 @@ fn schedule_nexus_operation_happy_path() {
 
     assert!(matches!(
         &transition.history_events[1].kind,
-        HistoryEventKind::NexusOperationScheduled { operation_id, endpoint, service, operation, .. }
-            if operation_id == "op-1" && endpoint == "endpoint" && service == "service" && operation == "method"
+        HistoryEventKind::NexusOperationScheduled { operation_id, endpoint, endpoint_id, service, operation, .. }
+            if operation_id == "op-1" && endpoint == "endpoint" && endpoint_id == "id" && service == "service" && operation == "method"
     ));
     let pending_nexus = transition
         .next_state
@@ -8289,6 +12428,7 @@ fn schedule_nexus_operation_duplicate_rejected() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -8334,6 +12474,7 @@ fn cancel_nexus_operation_happy_path() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -8445,9 +12586,10 @@ fn nexus_cancellation_retry_is_internal_until_acknowledged() {
                 requested_event_id,
                 outcome: NexusCancellationAttemptOutcome::RetryableFailure {
                     failure: payload("retryable"),
+                    completed_at: now(),
                     next_attempt_at: retry_at,
                 },
-                now: now(),
+                now: now() + time::Duration::milliseconds(50),
             }),
         )
         .unwrap();
@@ -8467,6 +12609,7 @@ fn nexus_cancellation_retry_is_internal_until_acknowledged() {
         cancellation.last_attempt_failure,
         Some(payload("retryable"))
     );
+    assert_eq!(cancellation.last_attempt_complete_time, Some(now()));
     assert_eq!(cancellation.next_attempt_at, Some(retry_at));
 
     let retried = kernel()
@@ -8616,6 +12759,7 @@ fn cancel_nexus_operation_unknown() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -8623,8 +12767,94 @@ fn cancel_nexus_operation_unknown() {
 
     assert_eq!(
         reject,
-        Reject::UnknownNexusOperation("scheduled_event_id=12".into())
+        Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(34),
+            message: Some(
+                "requested cancelation for a non-existing or already completed operation \
+                 with scheduled event ID of 12"
+                    .into()
+            ),
+        }
     );
+}
+
+// A second cancel request fails the task, and a cancel for an operation that
+// finished while the task ran, its terminal event buffered, records the
+// request and nothing else
+// (components/nexusoperations/workflow/commands.go:255-323 @ v1.32.0).
+#[test]
+fn cancel_nexus_operation_twice_or_after_a_buffered_finish() {
+    let mut requested = with_pending_nexus_operation(make_open_state_with_started_wft(), "op-1");
+    requested
+        .pending_nexus_operations
+        .get_mut("op-1")
+        .unwrap()
+        .cancellation = Some(tokeira_kernel::NexusOperationCancellation {
+        requested_event_id: 5,
+        requested_time: None,
+        state: NexusOperationCancellationState::Unspecified,
+        attempt: 0,
+        last_attempt_complete_time: None,
+        last_attempt_failure: None,
+        next_attempt_at: None,
+    });
+    let cancel = vec![WorkflowCommand::CancelNexusOperation {
+        scheduled_event_id: 12,
+    }];
+    assert_eq!(
+        kernel().apply(
+            LoadedRun::Existing(requested.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&requested, cancel.clone())),
+        ),
+        Err(Reject::InvalidCommandAttributes {
+            cause: WorkflowTaskFailedCause::Reported(34),
+            message: Some(
+                "cancelation was already requested for an operation with scheduled event ID 12"
+                    .into()
+            ),
+        })
+    );
+
+    let mut finished = make_open_state_with_started_wft();
+    finished
+        .buffered_events
+        .push(tokeira_kernel::state::BufferedEvent {
+            admitted_at: now(),
+            kind: HistoryEventKind::NexusOperationCompleted {
+                operation_id: "op-1".into(),
+                scheduled_event_id: 12,
+                result: payloads("done"),
+                links: Vec::new(),
+            },
+            principal: None,
+        });
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(finished.clone()),
+            Command::WorkflowTaskCompleted(completion_with(&finished, cancel)),
+        )
+        .unwrap();
+    let cancel_requested: Vec<_> = transition
+        .history_events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event.kind,
+                HistoryEventKind::NexusOperationCancelRequested {
+                    scheduled_event_id: 12,
+                    ..
+                }
+            )
+        })
+        .collect();
+    assert_eq!(cancel_requested.len(), 1);
+    assert!(
+        transition
+            .dispatch_ops
+            .iter()
+            .all(|op| !matches!(op, DispatchOp::CancelNexusOperation { .. }))
+    );
+    assert!(transition.next_state.pending_nexus_operations.is_empty());
 }
 
 #[test]
@@ -8646,9 +12876,12 @@ fn nexus_operation_resolved_started() {
         )
         .unwrap();
 
+    let started = &transition.next_state.pending_nexus_operations["op-1"];
+    assert_eq!(started.last_attempt_complete_time, Some(now()));
+    assert_eq!(started.attempt, 1);
     // The handler-issued token is recorded verbatim on the started event so the
     // caller can read it as NexusOperationExecution.OperationToken and a later
-    // cancel can send it back (`operation_token` field 5 @ v1.31.0).
+    // cancel can send it back (`operation_token` field 5 @ v1.32.0).
     assert!(matches!(
         &transition.history_events[0].kind,
         HistoryEventKind::NexusOperationStarted {
@@ -8667,9 +12900,49 @@ fn nexus_operation_resolved_started() {
     );
     // NexusOperationStarted is a workflow-task trigger, so the started
     // transition schedules a WFT to deliver the event to the worker
-    // (`StartedEventDefinition.IsWorkflowTaskTrigger() -> true`, v1.31.0).
+    // (`StartedEventDefinition.IsWorkflowTaskTrigger() -> true`, v1.32.0).
     assert!(transition.next_state.pending_workflow_task.is_some());
     assert!(transition.request_dedupe_ops.is_empty());
+}
+
+#[test]
+fn a_nexus_start_without_a_token_keeps_the_previous_one() {
+    let mut state = state_with_copied_nexus_operations();
+    let operation = state.pending_nexus_operations.get_mut("op-1").unwrap();
+    operation.operation_token = "previous".into();
+    let token = |transition: &Transition| {
+        let operation = &transition.next_state.pending_nexus_operations["op-1"];
+        assert!(operation.started);
+        operation.operation_token.clone()
+    };
+
+    for (sent, expected) in [("", "previous"), ("new", "new")] {
+        let mut event = nexus_started("op-1", 12);
+        if let HistoryEventKind::NexusOperationStarted {
+            operation_token, ..
+        } = &mut event
+        {
+            *operation_token = sent.into();
+        }
+        assert_eq!(token(&reset_reapplying(&state, vec![event])), expected);
+
+        let live = kernel()
+            .apply(
+                LoadedRun::Existing(state.clone()),
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    expected_attempt: None,
+                    operation_id: "op-1".into(),
+                    scheduled_event_id: 12,
+                    resolution: NexusResolution::Started {
+                        operation_token: sent.into(),
+                        links: Vec::new(),
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap();
+        assert_eq!(token(&live), expected);
+    }
 }
 
 #[test]
@@ -8735,6 +13008,12 @@ fn nexus_operation_resolved_completed() {
 #[test]
 fn nexus_completion_before_start_records_token_before_empty_result() {
     let state = with_pending_nexus_operation(make_open_state(), "op-1");
+    let link = tokeira_kernel::Link::Activity {
+        namespace: "default".into(),
+        activity_id: "charge".into(),
+        run_id: "activity-run".into(),
+    };
+    let started = now() - time::Duration::seconds(2);
     let transition = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -8743,10 +13022,13 @@ fn nexus_completion_before_start_records_token_before_empty_result() {
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
+                    namespace_id: None,
+                    workflow_id: None,
+                    start_links: vec![link.clone()],
+                    start_time: Some(started),
                     operation_token: "worker-operation-token".into(),
                     outcome: NexusCompletionOutcome::Succeeded {
                         result: Payloads::default(),
-                        links: Vec::new(),
                     },
                 },
                 now: now(),
@@ -8755,21 +13037,22 @@ fn nexus_completion_before_start_records_token_before_empty_result() {
         .unwrap();
 
     assert_eq!(transition.history_events.len(), 3);
+    assert_eq!(transition.history_events[0].happened_at, started);
     assert!(matches!(
         &transition.history_events[0].kind,
         HistoryEventKind::NexusOperationStarted {
             scheduled_event_id: 12,
-            operation_token,
+            operation_token, links,
             ..
-        } if operation_token == "worker-operation-token"
+        } if operation_token == "worker-operation-token" && links == &[link]
     ));
     assert!(matches!(
         &transition.history_events[1].kind,
         HistoryEventKind::NexusOperationCompleted {
             scheduled_event_id: 12,
-            result,
+            result, links,
             ..
-        } if result.0.is_empty()
+        } if result.0.is_empty() && links.is_empty()
     ));
     assert!(matches!(
         transition.history_events[2].kind,
@@ -8799,10 +13082,13 @@ fn nexus_completion_after_start_does_not_duplicate_started_event() {
                 operation_id: "op-1".into(),
                 scheduled_event_id: 12,
                 resolution: NexusResolution::CompletionReceived {
+                    namespace_id: None,
+                    workflow_id: None,
+                    start_links: Vec::new(),
+                    start_time: None,
                     operation_token: "worker-operation-token".into(),
                     outcome: NexusCompletionOutcome::Succeeded {
                         result: Payloads::default(),
-                        links: Vec::new(),
                     },
                 },
                 now: now(),
@@ -8882,7 +13168,7 @@ fn nexus_operation_resolved_failed() {
 fn nexus_operation_resolved_attempt_failed_stays_pending() {
     // A retryable attempt failure backs the op off: it stays pending, records the
     // handler failure + next-attempt time + bumps the attempt count, and emits NO
-    // history event and NO workflow task (v1.31.0 EventAttemptFailed is internal HSM
+    // history event and NO workflow task (v1.32.0 EventAttemptFailed is internal HSM
     // state — Invariant 1).
     let state = with_pending_nexus_operation(make_open_state(), "op-1");
     let next_attempt_at = now() + time::Duration::seconds(1);
@@ -8895,9 +13181,10 @@ fn nexus_operation_resolved_attempt_failed_stays_pending() {
                 scheduled_event_id: 12,
                 resolution: NexusResolution::AttemptFailed {
                     failure: payload("intentional internal error"),
+                    completed_at: now(),
                     next_attempt_at,
                 },
-                now: now(),
+                now: now() + time::Duration::milliseconds(50),
             }),
         )
         .unwrap();
@@ -8911,6 +13198,7 @@ fn nexus_operation_resolved_attempt_failed_stays_pending() {
         .get("op-1")
         .expect("op stays pending after a retryable attempt failure");
     assert_eq!(pending.attempt, 1);
+    assert_eq!(pending.last_attempt_complete_time, Some(now()));
     assert_eq!(
         pending.last_attempt_failure,
         Some(payload("intentional internal error"))
@@ -8931,6 +13219,7 @@ fn nexus_operation_resolved_attempt_failed_stale_rejected() {
             scheduled_event_id: 999,
             resolution: NexusResolution::AttemptFailed {
                 failure: payload("nope"),
+                completed_at: now(),
                 next_attempt_at: now(),
             },
             now: now(),
@@ -8940,13 +13229,11 @@ fn nexus_operation_resolved_attempt_failed_stale_rejected() {
 }
 
 #[test]
-fn nexus_operation_retry_redispatches_and_clears_backoff() {
-    // A backing-off op (as AttemptFailed leaves it) whose next attempt is due
-    // re-dispatches: one ScheduleNexusOperation dispatch op, NO history event, and the
-    // backoff state cleared (Invariant 4) while the attempt count is preserved.
+fn nexus_operation_retry_keeps_last_result_until_the_next_attempt_completes() {
     let mut state = with_pending_nexus_operation(make_open_state(), "op-1");
     if let Some(op) = state.pending_nexus_operations.get_mut("op-1") {
         op.attempt = 1;
+        op.last_attempt_complete_time = Some(now() - time::Duration::milliseconds(830));
         op.last_attempt_failure = Some(payload("intentional internal error"));
         op.next_attempt_at = Some(now());
     }
@@ -8971,9 +13258,211 @@ fn nexus_operation_retry_redispatches_and_clears_backoff() {
         .pending_nexus_operations
         .get("op-1")
         .expect("op stays pending across a re-dispatch");
-    assert!(op.last_attempt_failure.is_none());
+    assert_eq!(
+        op.last_attempt_complete_time,
+        Some(now() - time::Duration::milliseconds(830))
+    );
+    assert_eq!(
+        op.last_attempt_failure,
+        Some(payload("intentional internal error"))
+    );
     assert!(op.next_attempt_at.is_none());
     assert_eq!(op.attempt, 1);
+
+    let finished = now() + time::Duration::seconds(1);
+    for (resolution, expected) in [
+        (
+            NexusResolution::Started {
+                operation_token: "token".into(),
+                links: vec![],
+            },
+            None,
+        ),
+        (
+            NexusResolution::AttemptFailed {
+                failure: payload("second error"),
+                completed_at: finished,
+                next_attempt_at: finished + time::Duration::seconds(2),
+            },
+            Some(payload("second error")),
+        ),
+    ] {
+        let next = kernel()
+            .apply(
+                LoadedRun::Existing(transition.next_state.clone()),
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    operation_id: "op-1".into(),
+                    scheduled_event_id: 12,
+                    expected_attempt: Some(1),
+                    resolution,
+                    now: finished,
+                }),
+            )
+            .unwrap();
+        let op = &next.next_state.pending_nexus_operations["op-1"];
+        assert_eq!(op.attempt, 2);
+        assert_eq!(op.last_attempt_complete_time, Some(finished));
+        assert_eq!(op.last_attempt_failure, expected);
+    }
+}
+
+fn delivery_stop(state: &WorkflowState, attempt: u32) -> Command {
+    let op = &state.pending_nexus_operations["op-1"];
+    Command::NexusDeliveryStopped {
+        operation_id: op.operation_id.clone(),
+        incarnation: OperationIncarnation {
+            key: OperationKey {
+                source_run: state.run_key,
+                kind: if op.started {
+                    OperationKind::NexusCancel
+                } else {
+                    OperationKind::NexusStart
+                },
+                initiating_event: op.scheduled_event_id,
+            },
+            requested_event: op.cancellation.as_ref().map_or(0, |c| c.requested_event_id),
+            attempt,
+        },
+        now: now(),
+    }
+}
+
+proptest::proptest! {
+    // A stop applies only to the current delivery and preserves every public pending field.
+    // Feature: v132-nexus, Property 17
+    #[test]
+    fn nexus_stop_only_withdraws_the_matching_delivery(attempt in 0u32..1000, cancel in proptest::bool::ANY) {
+        let mut state = if cancel {
+            complete_wft_with_nexus_cancel(with_started_nexus_operation(make_open_state_with_started_wft(), "op-1")).next_state
+        } else {
+            with_pending_nexus_operation(make_open_state(), "op-1")
+        };
+        let op = state.pending_nexus_operations.get_mut("op-1").unwrap();
+        if let Some(c) = &mut op.cancellation {
+            c.attempt = attempt;
+        } else {
+            op.attempt = attempt;
+            if attempt > 0 {
+                op.last_attempt_complete_time = Some(now());
+                op.last_attempt_failure = Some(Payload::new("last handler failure"));
+            }
+        }
+        let stop = delivery_stop(&state, attempt);
+        let wrong = delivery_stop(&state, attempt + 1);
+        proptest::prop_assert!(kernel().apply(LoadedRun::Existing(state.clone()), wrong).is_err());
+        let stopped = kernel().apply(LoadedRun::Existing(state.clone()), stop.clone()).unwrap();
+        proptest::prop_assert!(stopped.history_events.is_empty());
+        proptest::prop_assert!(stopped.dispatch_ops.is_empty());
+        state.pending_nexus_operations.get_mut("op-1").unwrap().delivery_stopped = true;
+        proptest::prop_assert_eq!(&stopped.next_state.pending_nexus_operations, &state.pending_nexus_operations);
+        proptest::prop_assert!(kernel().apply(LoadedRun::Existing(stopped.next_state), stop).is_err());
+    }
+}
+
+#[test]
+fn stopped_nexus_start_accepts_cancel_and_completion_before_start() {
+    let state = with_pending_nexus_operation(make_open_state_with_started_wft(), "op-1");
+    let stop = delivery_stop(&state, 0);
+    let stopped = kernel().apply(LoadedRun::Existing(state), stop).unwrap();
+    let requested = complete_wft_with_nexus_cancel(stopped.next_state);
+    let op = &requested.next_state.pending_nexus_operations["op-1"];
+    assert!(op.delivery_stopped);
+    assert_eq!(
+        op.cancellation.as_ref().unwrap().state,
+        NexusOperationCancellationState::Unspecified
+    );
+    assert!(
+        !requested
+            .dispatch_ops
+            .iter()
+            .any(|op| matches!(op, DispatchOp::CancelNexusOperation { .. }))
+    );
+    let resolve = |resolution, expected_attempt| {
+        kernel().apply(
+            LoadedRun::Existing(requested.next_state.clone()),
+            Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                operation_id: "op-1".into(),
+                scheduled_event_id: 12,
+                expected_attempt,
+                resolution,
+                now: now(),
+            }),
+        )
+    };
+    assert!(
+        resolve(
+            NexusResolution::Started {
+                operation_token: "late".into(),
+                links: vec![],
+            },
+            Some(0)
+        )
+        .is_err()
+    );
+    let completed = resolve(
+        NexusResolution::CompletionReceived {
+            namespace_id: None,
+            workflow_id: None,
+            start_links: vec![],
+            start_time: None,
+            operation_token: "callback".into(),
+            outcome: NexusCompletionOutcome::Succeeded {
+                result: Payloads::default(),
+            },
+        },
+        None,
+    )
+    .unwrap();
+    assert!(matches!(
+        completed.history_events[0].kind,
+        HistoryEventKind::NexusOperationStarted { .. }
+    ));
+    assert!(matches!(
+        completed.history_events[1].kind,
+        HistoryEventKind::NexusOperationCompleted { .. }
+    ));
+    assert!(completed.next_state.pending_nexus_operations.is_empty());
+    for timeout_type in [
+        NexusTimeoutType::ScheduleToStart,
+        NexusTimeoutType::ScheduleToClose,
+    ] {
+        let timeout = resolve(NexusResolution::TimedOut { timeout_type }, None).unwrap();
+        assert!(matches!(
+            timeout.history_events[0].kind,
+            HistoryEventKind::NexusOperationTimedOut { .. }
+        ));
+        assert!(timeout.next_state.pending_nexus_operations.is_empty());
+    }
+}
+
+#[test]
+fn nexus_attempt_time_round_trips_in_json_without_changing_positional_bytes() {
+    let mut state = with_pending_nexus_operation(make_open_state(), "op-1");
+    let op = state.pending_nexus_operations.get_mut("op-1").unwrap();
+    let positional = postcard::to_allocvec(op).unwrap();
+    op.last_attempt_complete_time = Some(now());
+    op.delivery_stopped = true;
+    assert_eq!(postcard::to_allocvec(op).unwrap(), positional);
+    let mut json = serde_json::to_value(&*op).unwrap();
+    assert_eq!(
+        serde_json::from_value::<PendingNexusOperation>(json.clone()).unwrap(),
+        *op
+    );
+    json.as_object_mut()
+        .unwrap()
+        .remove("last_attempt_complete_time");
+    assert_eq!(
+        serde_json::from_value::<PendingNexusOperation>(json)
+            .unwrap()
+            .last_attempt_complete_time,
+        None
+    );
+    let encoded = serde_json::to_vec(&state).unwrap();
+    let decoded: WorkflowState = serde_json::from_slice(&encoded).unwrap();
+    assert_eq!(
+        decoded.pending_nexus_operations,
+        state.pending_nexus_operations
+    );
 }
 
 #[test]
@@ -9042,6 +13531,42 @@ fn nexus_operation_resolved_timed_out() {
         }
     ));
     assert!(transition.next_state.pending_workflow_task.is_some());
+}
+
+// The failure names the handler's token, which is empty before a start is
+// accepted (components/nexusoperations/executors.go:944-960 @ v1.32.0).
+#[test]
+fn nexus_operation_timeout_records_the_handlers_token() {
+    let waiting = with_pending_nexus_operation(make_open_state(), "op-1");
+    let mut started = with_started_nexus_operation(make_open_state(), "op-1");
+    started
+        .pending_nexus_operations
+        .get_mut("op-1")
+        .unwrap()
+        .operation_token = "handler-token".into();
+    for (state, expected) in [(waiting, ""), (started, "handler-token")] {
+        let transition = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::NexusOperationResolved(NexusOperationResolvedRequest {
+                    expected_attempt: None,
+                    operation_id: "op-1".into(),
+                    scheduled_event_id: 12,
+                    resolution: NexusResolution::TimedOut {
+                        timeout_type: NexusTimeoutType::ScheduleToClose,
+                    },
+                    now: now(),
+                }),
+            )
+            .unwrap();
+        let HistoryEventKind::NexusOperationTimedOut {
+            operation_token, ..
+        } = &transition.history_events[0].kind
+        else {
+            panic!("expected a timeout")
+        };
+        assert_eq!(operation_token, expected);
+    }
 }
 
 #[test]
@@ -9191,6 +13716,7 @@ fn close_via_complete_clears_pending_nexus_operations() {
                     time::OffsetDateTime::UNIX_EPOCH,
                 ),
                 now: now(),
+                command_annotations: Default::default(),
                 command_sizes: Vec::new(),
             }),
         )
@@ -9214,7 +13740,7 @@ fn close_via_complete_clears_pending_nexus_operations() {
 /// Drives the full corpus lifecycle: start → WFT started → signal buffered
 /// while the WFT is started → `RespondWorkflowTaskFailed(GRPC_MESSAGE_TOO_LARGE)`
 /// force-close-terminate. The assembled history must exactly match the
-/// v1.31.0 corpus assertion (`tests/workflow_test.go:993 @ v1.31.0`):
+/// v1.32.0 corpus assertion (`tests/workflow_test.go:1097 @ v1.32.0`):
 /// WorkflowExecutionStarted, WorkflowTaskScheduled, WorkflowTaskStarted,
 /// WorkflowTaskFailed, WorkflowExecutionSignaled, WorkflowExecutionTerminated.
 #[test]
@@ -9238,6 +13764,7 @@ fn golden_message_too_large_terminate_history() {
         .apply(
             LoadedRun::Existing(started.next_state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: pending.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
@@ -9246,6 +13773,7 @@ fn golden_message_too_large_terminate_history() {
                 deployment_transition: None,
                 deployment_transition_revision_number: None,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -9280,7 +13808,7 @@ fn golden_message_too_large_terminate_history() {
 
     // 4-6: RespondWorkflowTaskFailed(GRPC_MESSAGE_TOO_LARGE) →
     // WorkflowTaskFailed(ForceCloseCommand), flushed WorkflowExecutionSignaled,
-    // WorkflowExecutionTerminated. Reason/identity per v1.31.0:
+    // WorkflowExecutionTerminated. Reason/identity per v1.32.0:
     // `request.GetCause().String()` = "GrpcMessageTooLarge" and
     // `consts.IdentityHistoryService` = "history-service".
     let terminated = kernel
@@ -9302,7 +13830,7 @@ fn golden_message_too_large_terminate_history() {
         .iter()
         .map(|event| match &event.kind {
             HistoryEventKind::WorkflowExecutionStarted { .. }
-            | HistoryEventKind::WorkflowExecutionStartedV2 { .. } => "WorkflowExecutionStarted",
+            | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => "WorkflowExecutionStarted",
             HistoryEventKind::WorkflowTaskScheduled { .. } => "WorkflowTaskScheduled",
             HistoryEventKind::WorkflowTaskStarted { .. } => "WorkflowTaskStarted",
             HistoryEventKind::WorkflowTaskFailed { .. } => "WorkflowTaskFailed",
@@ -9321,7 +13849,7 @@ fn golden_message_too_large_terminate_history() {
             "WorkflowExecutionSignaled",
             "WorkflowExecutionTerminated",
         ],
-        "history must match tests/workflow_test.go:993 @ v1.31.0"
+        "history must match tests/workflow_test.go:1097 @ v1.32.0"
     );
     // Event ids are the contiguous corpus ids 1..=6.
     let ids: Vec<i64> = history.iter().map(|event| event.event_id).collect();
@@ -9395,6 +13923,7 @@ fn admit_update(state: WorkflowState, update_id: &str) -> WorkflowState {
                 request_bytes: 0,
                 in_flight_request_bytes: 0,
                 readmit: false,
+                callbacks_without_request_id: false,
             }),
         )
         .unwrap()
@@ -9403,19 +13932,28 @@ fn admit_update(state: WorkflowState, update_id: &str) -> WorkflowState {
 
 /// Start the pending workflow task through the kernel command path.
 fn start_pending_task(state: WorkflowState) -> Transition {
+    start_pending_task_with_transition(state, None)
+}
+
+fn start_pending_task_with_transition(
+    state: WorkflowState,
+    target: Option<VersionTarget>,
+) -> Transition {
     let pending = state.pending_workflow_task.clone().unwrap();
     kernel()
         .apply(
             LoadedRun::Existing(state),
             Command::WorkflowTaskStarted(StartWorkflowTaskRequest {
+                worker_version: None,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: pending.logical_seq,
                 worker_identity: WorkerIdentity("worker".into()),
                 request_id: "speculative-start".into(),
                 history_size_bytes: 0,
-                deployment_transition: None,
-                deployment_transition_revision_number: None,
+                deployment_transition_revision_number: target.as_ref().map(|_| 0),
+                deployment_transition: target,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
                 polled_task_queue: TaskQueueName("queue".into()),
                 now: now(),
@@ -9455,22 +13993,26 @@ fn speculative_completion_request(
         delivered_update_ids: Vec::new(),
         request: tokeira_types::RequestContext::unattributed(time::OffsetDateTime::UNIX_EPOCH),
         now: now(),
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }
 
 fn accepted_body(update_id: &str, sequencing_event_id: i64) -> UpdateProtocolBody {
     UpdateProtocolBody::Accepted {
+        accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+            update_id.to_string(),
+            "handler".to_string(),
+            payloads("input"),
+        )),
         update_id: update_id.into(),
-        update_name: "handler".into(),
-        input: payloads("input"),
         sequencing_event_id,
     }
 }
 
 // Feature: speculative-wft, Golden (a) / P1 — schedule + start persist
 // nothing: virtual ids scheduled = last_event_id + 1, started = scheduled + 1
-// (workflow_task_state_machine.go:309-410, 556-627 @ v1.31.0; Req 1.1, 2.1).
+// (workflow_task_state_machine.go:306-407, 568-638 @ v1.32.0; Req 1.1, 2.1).
 #[test]
 fn speculative_start_persists_nothing() {
     let state = admit_update(make_quiescent_state_after_first_wft(), "update-1");
@@ -9490,9 +14032,9 @@ fn speculative_start_persists_nothing() {
 // a started speculative task DROPS without trace: zero history events,
 // last_event_id unchanged, pending task cleared, the rejected update gone
 // from the admitted set (`skipWorkflowTaskCompletedEvent`,
-// workflow_task_state_machine.go:676-748 @ v1.31.0; Req 3.1). The follow-up
+// workflow_task_state_machine.go:687-759 @ v1.32.0; Req 3.1). The follow-up
 // rule (K7) fires when OTHER admitted updates remain: a fresh task is
-// scheduled (respondworkflowtaskcompleted/api.go:512-541 @ v1.31.0;
+// scheduled (respondworkflowtaskcompleted/api.go:541-575 @ v1.32.0;
 // Req 8).
 #[test]
 fn speculative_rejection_only_completion_drops_without_trace() {
@@ -9510,6 +14052,7 @@ fn speculative_rejection_only_completion_drops_without_trace() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
             )),
@@ -9543,6 +14086,7 @@ fn speculative_rejection_only_completion_drops_without_trace() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
             )),
@@ -9578,10 +14122,10 @@ fn speculative_rejection_only_completion_drops_without_trace() {
 // Feature: speculative-wft, Golden (c) / P3 / design G1 — an accept+complete
 // completion MATERIALIZES the task late: Scheduled(5), Started(6),
 // Completed(7), then UpdateAccepted(8) carrying the worker sequencing id (5 =
-// the delivering virtual scheduled id) and the failure-capable V2
+// the delivering virtual scheduled id) and the current completed form (V3)
 // Completed(9) anchored at accepted_event_id 8
-// (`AddWorkflowTaskCompletedEvent`, workflow_task_state_machine.go:750-819;
-// event_factory.go:424-456 @ v1.31.0; Req 3.4, 7.1, 7.2).
+// (`AddWorkflowTaskCompletedEvent`, workflow_task_state_machine.go:761-833;
+// event_factory.go:432-464 @ v1.32.0; Req 3.4, 7.1, 7.2).
 #[test]
 fn speculative_accept_complete_materializes_late() {
     let state = admit_update(make_quiescent_state_after_first_wft(), "update-1");
@@ -9603,6 +14147,8 @@ fn speculative_accept_complete_materializes_late() {
                             update_id: "update-1".into(),
                             result: payloads("done"),
                             failure: None,
+                            identity: String::new(),
+                            meta_update_id: Some("update-1".into()),
                         },
                     },
                 ],
@@ -9636,7 +14182,7 @@ fn speculative_accept_complete_materializes_late() {
         }
     ));
     match &transition.history_events[3].kind {
-        HistoryEventKind::WorkflowExecutionUpdateAccepted {
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 {
             update_id,
             accepted_request_sequencing_event_id,
             ..
@@ -9648,7 +14194,7 @@ fn speculative_accept_complete_materializes_late() {
         other => panic!("expected UpdateAccepted, got {other:?}"),
     }
     match &transition.history_events[4].kind {
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             update_id,
             accepted_event_id,
             outcome,
@@ -9672,7 +14218,7 @@ fn speculative_accept_complete_materializes_late() {
 // task is SCHEDULED converts it in place with the Scheduled event BEFORE the
 // signal: Scheduled(5), Signaled(6), then the start persists Started(7)
 // (`convertSpeculativeWorkflowTaskToNormal`,
-// workflow_task_state_machine.go:1466-1530 @ v1.31.0; corpus
+// workflow_task_state_machine.go:1517-1581 @ v1.32.0; corpus
 // `TestScheduledSpeculativeWorkflowTask_ConvertToNormalBecauseOfSignal`;
 // Req 4.1).
 #[test]
@@ -9700,10 +14246,11 @@ fn speculative_signal_while_scheduled_converts_scheduled_before_signaled() {
             event_id,
             happened_at,
             kind: HistoryEventKind::WorkflowTaskScheduled { attempt, .. },
+            ..
         } => {
             assert_eq!(*event_id, 5);
             // The materialized Scheduled event keeps the task's original
-            // schedule time (`wt.ScheduledTime` @ v1.31.0).
+            // schedule time (`wt.ScheduledTime` @ v1.32.0).
             assert_eq!(*happened_at, scheduled_at);
             assert_eq!(*attempt, 1);
         }
@@ -9770,6 +14317,7 @@ fn speculative_buffered_signal_blocks_drop_and_flushes_after_completed() {
                     body: UpdateProtocolBody::Rejected {
                         update_id: "update-1".into(),
                         failure: payload("rejected"),
+                        has_request: true,
                     },
                 }],
             )),
@@ -9817,8 +14365,8 @@ fn speculative_buffered_signal_blocks_drop_and_flushes_after_completed() {
 // Feature: speculative-wft, Golden (K4.3) / P5 — START_TO_CLOSE on a started
 // speculative task persists Scheduled(5) + Started(6) late, then
 // WorkflowTaskTimedOut(7), and the attempt-2 retry stays virtual (transient)
-// (`AddWorkflowTaskTimedOutEvent`, workflow_task_state_machine.go:934-960;
-// timer_queue_active_task_executor.go:425-440 @ v1.31.0; Req 5.1; corpus
+// (`AddWorkflowTaskTimedOutEvent`, workflow_task_state_machine.go:972-998;
+// timer_queue_active_task_executor.go:430-445 @ v1.32.0; Req 5.1; corpus
 // `TestSpeculativeWorkflowTask_StartToCloseTimeout`).
 #[test]
 fn speculative_start_to_close_timeout_persists_and_retries_transient() {
@@ -9874,8 +14422,8 @@ fn speculative_start_to_close_timeout_persists_and_retries_transient() {
 // WorkflowTaskTimedOut(6, SCHEDULE_TO_START), resets the attempt to 1, and
 // reschedules a REAL normal-queue task with Scheduled(7)
 // (`AddWorkflowTaskScheduleToStartTimeoutEvent`,
-// workflow_task_state_machine.go:270-305 + the 5s in-memory timer,
-// workflow_task_timer.go:15-19 @ v1.31.0; Req 5.2/5.3; corpus
+// workflow_task_state_machine.go:267-302 + the 5s in-memory timer,
+// workflow_task_timer.go:15-19 @ v1.32.0; Req 5.2/5.3; corpus
 // `TestSpeculativeWorkflowTask_ScheduleToStartTimeout*`).
 #[test]
 fn speculative_schedule_to_start_timeout_persists_and_reschedules_real() {
@@ -9931,10 +14479,10 @@ fn speculative_schedule_to_start_timeout_persists_and_reschedules_real() {
 // (Req 6.1/6.2 + owner amendment F5): double-accept and zero sequencing id
 // reject with `BadUpdateMessage` (InvalidArgument flavor); an unknown accept
 // without the echoed request is NotFound; an unknown accept WITH the echoed
-// request RESURRECTS (`checkStateSet`, update/update.go:648-656;
-// `validateAcceptanceMsg`, update/validation.go:62-68; `TryResurrect`,
+// request RESURRECTS (`checkStateSet`, update/update.go:818-826;
+// `validateAcceptanceMsg`, update/validation.go:72-78; `TryResurrect`,
 // update/registry.go:238-281;
-// workflow_task_completed_handler.go:375-425 @ v1.31.0).
+// workflow_task_completed_handler.go:416-466 @ v1.32.0).
 #[test]
 fn bad_update_message_taxonomy() {
     let state = admit_update(make_quiescent_state_after_first_wft(), "update-1");
@@ -9994,8 +14542,8 @@ fn bad_update_message_taxonomy() {
         }
     );
 
-    // Unknown update, no echoed request → NotFound, exact v1.31.0 message
-    // (workflow_task_completed_handler.go:381).
+    // Unknown update, no echoed request → NotFound, exact v1.32.0 message
+    // (workflow_task_completed_handler.go:418-422).
     let reject = kernel()
         .apply(
             LoadedRun::Existing(started.clone()),
@@ -10004,9 +14552,8 @@ fn bad_update_message_taxonomy() {
                 vec![WorkflowCommand::ProtocolMessage {
                     message_id: "msg-accept".into(),
                     body: UpdateProtocolBody::Accepted {
+                        accepted_request: None,
                         update_id: "update-ghost".into(),
-                        update_name: String::new(),
-                        input: Payloads::default(),
                         sequencing_event_id: 5,
                     },
                 }],
@@ -10044,12 +14591,12 @@ fn bad_update_message_taxonomy() {
     );
     assert!(resurrected.history_events.iter().any(|event| matches!(
         &event.kind,
-        HistoryEventKind::WorkflowExecutionUpdateAccepted { update_id, .. }
+        HistoryEventKind::WorkflowExecutionUpdateAcceptedV2 { update_id, .. }
             if update_id == "update-ghost"
     )));
 
     // Zero sequencing id → exact validateAcceptanceMsg rendering
-    // (update/validation.go:62-68 @ v1.31.0).
+    // (update/validation.go:72-78 @ v1.32.0).
     let reject = kernel()
         .apply(
             LoadedRun::Existing(started.clone()),
@@ -10104,6 +14651,8 @@ fn bad_update_message_taxonomy() {
                         update_id: "update-1".into(),
                         result: payloads("done"),
                         failure: None,
+                        identity: String::new(),
+                        meta_update_id: Some("update-1".into()),
                     },
                 }],
             )),
@@ -10122,10 +14671,10 @@ fn bad_update_message_taxonomy() {
 
 // Feature: speculative-wft — a Response with a Failure outcome is a COMPLETED
 // update whose handler failed post-acceptance: it materializes the task and
-// persists the failure-capable V2 event, NOT a rejection (Req 7.2;
-// mutable_state_impl.go:5288-5378 @ v1.31.0).
+// persists the current completed form (V3), NOT a rejection (Req 7.2;
+// mutable_state_impl.go:5652-5771 @ v1.32.0).
 #[test]
-fn update_completed_with_failure_outcome_persists_v2_failure() {
+fn update_completed_with_failure_outcome_persists_the_failure() {
     let state = admit_update(make_quiescent_state_after_first_wft(), "update-1");
     let started = start_pending_task(state).next_state;
 
@@ -10145,6 +14694,8 @@ fn update_completed_with_failure_outcome_persists_v2_failure() {
                             update_id: "update-1".into(),
                             result: Payloads::default(),
                             failure: Some(payload("handler-failed")),
+                            identity: String::new(),
+                            meta_update_id: Some("update-1".into()),
                         },
                     },
                 ],
@@ -10153,7 +14704,7 @@ fn update_completed_with_failure_outcome_persists_v2_failure() {
         .unwrap();
 
     match &transition.history_events[4].kind {
-        HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
+        HistoryEventKind::WorkflowExecutionUpdateCompletedV3 {
             accepted_event_id,
             outcome,
             ..
@@ -10178,8 +14729,8 @@ fn update_completed_with_failure_outcome_persists_v2_failure() {
 // or the bad-update-message seam) on a STARTED speculative task persists
 // Scheduled(5) + Started(6) late, then WorkflowTaskFailed(7); the retry is an
 // ordinary transient attempt-2 and the update stays admitted for redelivery
-// (`AddWorkflowTaskFailedEvent`, workflow_task_state_machine.go:865-891
-// @ v1.31.0; corpus `TestSpeculativeWorkflowTask_Fail` distinction, Req 6.3).
+// (`AddWorkflowTaskFailedEvent`, workflow_task_state_machine.go:903-929
+// @ v1.32.0; corpus `TestSpeculativeWorkflowTask_Fail` distinction, Req 6.3).
 #[test]
 fn speculative_explicit_fail_materializes_and_keeps_update_admitted() {
     let state = admit_update(make_quiescent_state_after_first_wft(), "update-1");
@@ -10190,6 +14741,7 @@ fn speculative_explicit_fail_materializes_and_keeps_update_admitted() {
         .apply(
             LoadedRun::Existing(started),
             Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 history_size_bytes: 0,
                 advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
                 logical_seq: pending.logical_seq,
@@ -10287,6 +14839,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
             task_type: tokeira_kernel::WorkflowTaskType::Normal,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
         3,
@@ -10294,6 +14847,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
     assert_old_shape_rejected(&make_start_request(), 1);
     assert_old_shape_rejected(
         &StartWorkflowTaskRequest {
+            worker_version: None,
             advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0,
             logical_seq: LogicalTaskSeq(1),
             worker_identity: WorkerIdentity("worker".into()),
@@ -10304,12 +14858,15 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
             polled_task_queue: TaskQueueName("queue".into()),
             now: now(),
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
         2,
     );
     assert_old_shape_rejected(
         &HistoryEventKind::WorkflowTaskStarted {
+            worker_version: None,
+            build_id_redirect_counter: 0,
             suggest_continue_as_new_reasons: Vec::new(),
             logical_seq: LogicalTaskSeq(1),
             scheduled_event_id: 2,
@@ -10320,6 +14877,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
             suggest_continue_as_new: false,
             target_worker_deployment_version_changed: false,
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         },
         3,
@@ -10327,6 +14885,7 @@ fn worker_deployment_appended_postcard_fields_require_a_fresh_pre_baseline_store
     assert_old_shape_rejected(&make_continue_as_new_command(), 2);
     assert_old_shape_rejected(
         &HistoryEventKind::WorkflowExecutionContinuedAsNew {
+            inherit_build_id: false,
             workflow_task_completed_event_id: 3,
             new_run_id: RunId::new(),
             workflow_type: WorkflowType("workflow".into()),
@@ -10377,6 +14936,7 @@ fn priority_appended_postcard_fields_require_a_fresh_pre_baseline_store() {
             .expect("fixture activity"),
     );
     assert_old_shape_rejected(&HistoryEventKind::ActivityTaskScheduled {
+        use_workflow_build_id: false,
         workflow_task_completed_event_id: 2,
         activity_id: "activity".into(),
         activity_type: "activity-type".into(),
@@ -10506,6 +15066,7 @@ fn reject_update(update_id: &str) -> Vec<WorkflowCommand> {
         body: UpdateProtocolBody::Rejected {
             update_id: update_id.into(),
             failure: payload("rejected"),
+            has_request: true,
         },
     }]
 }
@@ -10613,6 +15174,8 @@ fn child_completion_while_speculative_started_then_accepted_keeps_the_update_anc
                             update_id: "update-1".into(),
                             result: payloads("done"),
                             failure: None,
+                            identity: String::new(),
+                            meta_update_id: Some("update-1".into()),
                         },
                     },
                 ],
@@ -10627,8 +15190,8 @@ fn child_completion_while_speculative_started_then_accepted_keeps_the_update_anc
             (5, "WorkflowTaskScheduled"),
             (6, "WorkflowTaskStarted"),
             (7, "WorkflowTaskCompleted"),
-            (8, "WorkflowExecutionUpdateAccepted"),
-            (9, "WorkflowExecutionUpdateCompletedV2"),
+            (8, "WorkflowExecutionUpdateAcceptedV2"),
+            (9, "WorkflowExecutionUpdateCompletedV3"),
             (10, "ChildWorkflowExecutionCompleted"),
             (11, "WorkflowTaskScheduled"),
         ])
@@ -10654,6 +15217,7 @@ fn child_completion_while_retry_started_buffers() {
         schedule_to_start_deadline: None,
         target_worker_deployment_version_changed: false,
         target_version_changed_enabled: false,
+        target_revision_number: 0,
         target_deployment_version: None,
         logical_seq: LogicalTaskSeq(3),
         scheduled_event_id: 10,
@@ -10710,6 +15274,8 @@ fn child_start_and_completion_buffered_together_flush_wired() {
         ParentClosePolicy::Terminate,
         false,
     );
+    let state = with_child(state, "child-1", 7, ParentClosePolicy::Abandon, false);
+    assert_eq!(state.children.len(), 2);
     let started = kernel()
         .apply(
             LoadedRun::Existing(state),
@@ -10725,13 +15291,38 @@ fn child_start_and_completion_buffered_together_flush_wired() {
         )
         .unwrap();
     assert!(started.history_events.is_empty());
-    let child = &started.next_state.children[&WorkflowId("child-1".into())];
+    let child = &started.next_state.children[&5];
     assert_eq!(
         child.started_event_id,
         Some(tokeira_kernel::BUFFERED_EVENT_ID)
     );
 
-    let resolved = resolve_child(started.next_state);
+    let first = child.child_run_id.unwrap();
+    let resolved = kernel()
+        .apply(
+            LoadedRun::Existing(started.next_state),
+            Command::ChildResolvedV2 {
+                request: ChildResolvedRequest {
+                    child_workflow_id: WorkflowId("child-1".into()),
+                    resolved_run_id: Some(first),
+                    resolution: ChildResolution::Completed {
+                        result: payloads("done"),
+                    },
+                    now: now(),
+                },
+                metadata: tokeira_kernel::ChildOutcomeMetadata {
+                    identity: tokeira_kernel::ChildOutcomeIdentity {
+                        parent_initiated_event: 5,
+                        child_first_run: first,
+                        child_final_run: first,
+                    },
+                    retry_state: None,
+                    cancellation_details: None,
+                },
+            },
+        )
+        .unwrap();
+    assert_eq!(resolved.next_state.children[&7].started_event_id, None);
     let signaled = kernel()
         .apply(
             LoadedRun::Existing(resolved.next_state),
@@ -10908,6 +15499,55 @@ fn completion_without_return_converts_update_only_followup_to_normal() {
 }
 
 #[test]
+fn inline_start_preserves_outstanding_notification_and_applies_current_policy() {
+    for enabled in [false, true] {
+        let mut state = make_open_state_with_started_wft();
+        let pin = WorkerDeploymentVersionRef {
+            deployment_name: "d".into(),
+            build_id: "b1".into(),
+        };
+        state.versioning_info = Some(WorkflowVersioningInfo {
+            behavior: VersioningBehavior::Pinned,
+            deployment_version: Some(pin.clone()),
+            last_notified_target_version: Some(tokeira_kernel::VersionTarget::Unversioned),
+            last_notified_revision: 9,
+            ..Default::default()
+        });
+        let mut request = speculative_completion_request(&state, Vec::new());
+        request.force_new_workflow_task = true;
+        request.versioning_behavior = VersioningBehavior::Pinned;
+        request.deployment_version = Some(pin);
+        request.inline_workflow_task = Some(tokeira_kernel::CompletionWorkflowTaskStart {
+            scope: None,
+            history_size_bytes: 0,
+            advice_policy: tokeira_kernel::ContinueAsNewAdvicePolicy {
+                target_version_changed_enabled: enabled,
+                ..tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0
+            },
+        });
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        let info = completed.next_state.versioning_info.unwrap();
+        assert_eq!(info.last_notified_revision, 9);
+        assert_eq!(
+            info.last_notified_target_version,
+            Some(tokeira_kernel::VersionTarget::Unversioned)
+        );
+        let started = completed.next_state.pending_workflow_task.unwrap();
+        assert!(started.started_event_id.is_some());
+        assert_eq!(started.target_version_changed_enabled, enabled);
+        assert_eq!(started.target_worker_deployment_version_changed, enabled);
+        assert!(completed.history_events.iter().any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskStarted {
+            target_worker_deployment_version_changed, target_version_changed_enabled, ..
+        } if target_worker_deployment_version_changed == enabled && target_version_changed_enabled == enabled)));
+    }
+}
+
+#[test]
 fn completion_inline_stamp_gate_and_start_operands() {
     for assigned in [None, Some(""), Some("assigned")] {
         for use_versioning in [false, true] {
@@ -11004,6 +15644,7 @@ fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
         let state = admit_update(make_open_state_with_started_wft(), "new");
         let mut request = speculative_completion_request(&state, Vec::new());
         request.sticky = Some(tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("old-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -11026,6 +15667,7 @@ fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
             }],
         );
         request.sticky = set_sticky.then(|| tokeira_kernel::StickySpec {
+            legacy_deployment: false,
             queue: TaskQueueName("new-cache".into()),
             schedule_to_start_timeout: Duration::seconds(5),
         });
@@ -11047,28 +15689,231 @@ fn completion_inline_speculative_materialization_uses_pre_completion_queue() {
     }
 }
 
+fn sticky_request(state: &WorkflowState) -> WorkflowTaskCompletedRequest {
+    let mut request = speculative_completion_request(state, vec![]);
+    request.sticky = Some(tokeira_kernel::StickySpec {
+        legacy_deployment: false,
+        queue: TaskQueueName("cache".into()),
+        schedule_to_start_timeout: Duration::seconds(5),
+    });
+    request
+}
+
+fn check_displaced_completion(
+    state: WorkflowState,
+    mut request: WorkflowTaskCompletedRequest,
+    check_path: impl Fn(&Transition),
+) {
+    let version = |deployment: &str, build: &str| WorkerDeploymentVersionRef {
+        deployment_name: deployment.into(),
+        build_id: build.into(),
+    };
+    request.deployment_version = Some(version("workers", "v1"));
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    for target in [
+        VersionTarget::Unversioned,
+        VersionTarget::Deployment(version("workers", "v2")),
+        VersionTarget::Deployment(version("other", "v1")),
+    ] {
+        let mut state = state.clone();
+        state.apply_wft_versioning(
+            request.versioning_behavior,
+            request.deployment_version.clone(),
+            None,
+        );
+        state.start_version_transition(target.clone(), 2).unwrap();
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request.clone()),
+            )
+            .unwrap();
+        check_path(&completed);
+        let next = &completed.next_state;
+        assert_eq!(
+            next.versioning_info.as_ref().unwrap().version_transition,
+            Some(target)
+        );
+        assert!(next.sticky.is_none());
+        let pending = next.pending_workflow_task.as_ref().unwrap();
+        assert!(pending.schedule_to_start_deadline.is_none());
+        assert!(completed.dispatch_ops.iter().any(|op| matches!(op,
+            DispatchOp::EnqueueWorkflowTask { queue, sticky_preferred: None, speculative: false, .. }
+                if queue.task_queue == next.task_queue
+        )));
+    }
+}
+
 #[test]
-fn completion_with_ongoing_deployment_transition_schedules_normal_followup() {
+fn deprecated_deployment_keeps_sticky_during_a_move_to_unversioned() {
     let mut state = make_open_state_with_started_wft();
+    let named = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(named.clone()), None);
     state
-        .start_version_transition(
-            WorkerDeploymentVersionRef {
-                deployment_name: "workers".into(),
-                build_id: "next".into(),
-            },
-            1,
-        )
+        .start_version_transition(VersionTarget::Unversioned, 2)
         .unwrap();
-    let transition = kernel()
+    let mut request = sticky_request(&state);
+    request.sticky.as_mut().unwrap().legacy_deployment = true;
+    request.deployment_version = Some(named.clone());
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let completed = kernel()
         .apply(
-            LoadedRun::Existing(state.clone()),
-            Command::WorkflowTaskCompleted(speculative_completion_request(&state, Vec::new())),
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
         )
         .unwrap();
+    assert_eq!(completed.next_state.sticky.unwrap().sticky_queue.0, "cache");
+    assert!(completed.history_events.iter().any(|event| matches!(&event.kind,
+        HistoryEventKind::WorkflowTaskCompleted { deployment_version: Some(version), .. } if version == &named)));
+}
+
+#[test]
+fn deprecated_deployment_finishes_a_named_move_before_setting_sticky() {
+    let mut state = make_open_state_with_started_wft();
+    let named = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    state
+        .start_version_transition(VersionTarget::Deployment(named.clone()), 2)
+        .unwrap();
+    let mut request = sticky_request(&state);
+    request.sticky.as_mut().unwrap().legacy_deployment = true;
+    request.deployment_version = Some(named);
+    request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+    let completed = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::WorkflowTaskCompleted(request),
+        )
+        .unwrap();
+    assert_eq!(completed.next_state.sticky.unwrap().sticky_queue.0, "cache");
     assert!(
-        transition.next_state.pending_workflow_task.is_some(),
-        "an ongoing deployment transition requires a normal follow-up"
+        completed
+            .next_state
+            .versioning_info
+            .unwrap()
+            .version_transition
+            .is_none()
     );
+}
+
+#[test]
+fn recorded_completion_cannot_restore_sticky_during_a_move() {
+    let state = make_open_state_with_started_wft();
+    let request = sticky_request(&state);
+    check_displaced_completion(state, request, |completed| {
+        assert!(
+            completed
+                .history_events
+                .iter()
+                .any(|event| matches!(event.kind, HistoryEventKind::WorkflowTaskCompleted { .. }))
+        );
+    });
+}
+
+#[test]
+fn expired_heartbeat_cannot_restore_sticky_during_a_move() {
+    let mut state = make_open_state_with_started_wft();
+    let mut request = sticky_request(&state);
+    state
+        .pending_workflow_task
+        .as_mut()
+        .unwrap()
+        .original_scheduled_at = Some(now());
+    request.heartbeat.wire_empty = true;
+    request.force_new_workflow_task = true;
+    request.now += request.heartbeat.timeout + Duration::seconds(1);
+    check_displaced_completion(state, request, |completed| {
+        assert!(completed.workflow_task_heartbeat_timed_out);
+    });
+}
+
+#[test]
+fn discarded_speculative_completion_cannot_restore_sticky_during_a_move() {
+    let state = start_pending_task(admit_update(
+        make_quiescent_state_after_first_wft(),
+        "update",
+    ))
+    .next_state;
+    let request = sticky_request(&state);
+    check_displaced_completion(state, request, |completed| {
+        assert!(completed.dispatch_ops.iter().any(|op| matches!(
+            op,
+            DispatchOp::RecordSpeculativeOutcome {
+                committed: false,
+                ..
+            }
+        )));
+    });
+}
+
+#[test]
+fn matching_speculative_completion_can_set_sticky_while_the_move_is_pending() {
+    let named = WorkerDeploymentVersionRef {
+        deployment_name: "workers".into(),
+        build_id: "v1".into(),
+    };
+    for target in [
+        VersionTarget::Unversioned,
+        VersionTarget::Deployment(named.clone()),
+    ] {
+        let mut state = start_pending_task(admit_update(
+            make_quiescent_state_after_first_wft(),
+            "update",
+        ))
+        .next_state;
+        if target == VersionTarget::Unversioned {
+            state.apply_wft_versioning(VersioningBehavior::AutoUpgrade, Some(named.clone()), None);
+        }
+        state.start_version_transition(target.clone(), 2).unwrap();
+        let mut request = sticky_request(&state);
+        request.deployment_version = target.deployment().cloned();
+        if request.deployment_version.is_some() {
+            request.versioning_behavior = VersioningBehavior::AutoUpgrade;
+        }
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        assert_eq!(completed.next_state.sticky.unwrap().sticky_queue.0, "cache");
+        assert_eq!(
+            completed
+                .next_state
+                .versioning_info
+                .unwrap()
+                .version_transition,
+            Some(target)
+        );
+    }
+}
+
+#[test]
+fn sticky_completion_requires_the_assigned_legacy_build_when_present() {
+    for build in ["assigned", "old"] {
+        let mut state = make_open_state_with_started_wft();
+        state.build_id = Some(tokeira_types::BuildId("assigned".into()));
+        let mut request = sticky_request(&state);
+        request.worker_version = Some(WorkflowTaskWorkerVersion {
+            stamp: Some(WorkerVersionStamp {
+                build_id: build.into(),
+                use_versioning: true,
+            }),
+            ..Default::default()
+        });
+        let completed = kernel()
+            .apply(
+                LoadedRun::Existing(state),
+                Command::WorkflowTaskCompleted(request),
+            )
+            .unwrap();
+        assert_eq!(completed.next_state.sticky.is_some(), build == "assigned");
+    }
 }
 
 #[test]
@@ -11077,10 +15922,10 @@ fn completion_inline_drop_with_transition_schedules_normal_successor() {
     let mut state = start_pending_task(state).next_state;
     state
         .start_version_transition(
-            WorkerDeploymentVersionRef {
+            VersionTarget::Deployment(WorkerDeploymentVersionRef {
                 deployment_name: "workers".into(),
                 build_id: "next".into(),
-            },
+            }),
             1,
         )
         .unwrap();
@@ -11091,6 +15936,7 @@ fn completion_inline_drop_with_transition_schedules_normal_successor() {
             body: UpdateProtocolBody::Rejected {
                 update_id: "update".into(),
                 failure: payload("reject"),
+                has_request: true,
             },
         }],
     );
@@ -11136,6 +15982,183 @@ fn eager_command(id: &str, eager: bool, compatible: bool, retry: bool) -> Workfl
         start_to_close_timeout: Some(Duration::minutes(1)),
         heartbeat_timeout: Some(Duration::seconds(10)),
         priority: None,
+    }
+}
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+
+    // Feature: v132-worker-deployments, Property 16
+    // Live, replayed and reset activities follow later stamps and assignments only when requested.
+    #[test]
+    fn worker_history_reset_preserves_each_schedule(
+        assigned in proptest::bool::ANY, flag in proptest::bool::ANY, build in "[a-z]{1,16}"
+    ) {
+        let mut start = make_start_request();
+        start.reserved_poller_identity = Some(tokeira_kernel::ReservedPollerIdentity {
+            identity: WorkerIdentity("workflow".into()),
+            worker_version: Some(WorkerVersionStamp { build_id: build.clone(), use_versioning: assigned }),
+            target: None,
+        });
+        let first = kernel().apply(LoadedRun::Absent, Command::Start(start.clone())).unwrap();
+        let mut history = first.history_events.to_vec();
+        let mut request = speculative_completion_request(&first.next_state,
+            vec![eager_command("one", false, flag, false), eager_command("two", false, !flag, false)]);
+        request.force_new_workflow_task = true;
+        let completion = kernel().apply(LoadedRun::Existing(first.next_state), Command::WorkflowTaskCompleted(request)).unwrap();
+        history.extend(completion.history_events);
+        let mut context = replay_context_from_start(&start);
+        context.run_key = RunKey::new();
+        context.run_id = RunId::new();
+        let rebuilt = kernel().replay_history_prefix(context.clone(), &history).unwrap();
+        let mut reset = make_reset_request();
+        reset.new_run_id = context.run_id;
+        reset.fork_event_id = rebuilt.last_event_id + 1;
+        let fork = kernel().prepare_reset_fork(rebuilt, tokeira_kernel::ResetFork {
+            base_run_id: start.run_id, request: reset, reapply: Vec::new(),
+            workflow_task_failure: payload("reset"), activity_failures: BTreeMap::new(),
+            history_size_bytes: 0, advice_policy: start.advice_policy,
+        }).unwrap();
+        for (id, choice) in [("one",flag),("two",!flag)] {
+            let activity = &fork.next_state.activities[id];
+            let expected = (choice && assigned).then_some(tokeira_kernel::ActivityBuildAssignment::Workflow);
+            proptest::prop_assert_eq!(&activity.worker_versioning.assignment, &expected);
+            for state in [&completion.next_state, &fork.next_state] {
+                let queue = state.activity_dispatch_queue(&state.activities[id]);
+                proptest::prop_assert_eq!(queue.build_id.as_ref().map(|id| id.0.as_str()), (choice && assigned).then_some(build.as_str()));
+                proptest::prop_assert_eq!(&queue.task_queue, &activity.task_queue);
+            }
+        }
+        for mut state in [completion.next_state, fork.next_state] {
+            for (assignment, opted_in) in [(None, true), (Some("new"), true), (None, false)] {
+                state.build_id = assignment.map(|id| tokeira_types::BuildId(id.into()));
+                state.versioning_info.get_or_insert_default().most_recent_worker_version_stamp =
+                    Some(WorkerVersionStamp { build_id: "stamp".into(), use_versioning: opted_in });
+                for (id, choice) in [("one", flag), ("two", !flag)] {
+                    let queue = state.activity_dispatch_queue(&state.activities[id]);
+                    let expected = assignment.or(opted_in.then_some("stamp")).filter(|_| choice);
+                    proptest::prop_assert_eq!(queue.build_id.as_ref().map(|id| id.0.as_str()), expected);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn worker_history_sticky_poll_suppresses_only_versioned_builds() {
+    for (sticky, versioned) in [(true, true), (true, false), (false, true)] {
+        let stamp = WorkerVersionStamp {
+            build_id: "b".into(),
+            use_versioning: versioned,
+        };
+        let transition = start_with_sticky_affinity(sticky, Some(stamp.clone()));
+        let HistoryEventKind::WorkflowTaskStarted { worker_version, .. } =
+            &transition.history_events[0].kind
+        else {
+            panic!("expected workflow start")
+        };
+        assert_eq!(
+            worker_version.as_ref(),
+            (!(sticky && versioned)).then_some(&stamp)
+        );
+    }
+}
+
+#[test]
+fn worker_history_fabricated_retry_recovers_the_last_versioned_build() {
+    let mut state = make_open_state_with_activity("a");
+    let activity = state.activities.get_mut("a").unwrap();
+    activity.attempt = 2;
+    activity.retry_policy = Some(retry_policy());
+    let build = tokeira_types::BuildId("b".into());
+    activity.worker_versioning.assignment = Some(
+        tokeira_kernel::ActivityBuildAssignment::Independent(build.clone()),
+    );
+    let transition = kernel()
+        .apply(
+            LoadedRun::Existing(state),
+            Command::ActivityCompletedById(tokeira_kernel::ActivityCompletedByIdRequest {
+                activity_id: "a".into(),
+                result: Payloads::default(),
+                worker_identity: Some(WorkerIdentity("caller".into())),
+                request: request_context("complete"),
+                now: now(),
+            }),
+        )
+        .unwrap();
+    assert!(matches!(
+        &transition.history_events[0].kind,
+        HistoryEventKind::ActivityTaskStartedWithVersion { worker_version, attempt: 2, .. }
+        if worker_version == &WorkerVersionStamp::versioned(&build)
+    ));
+    assert!(matches!(
+        transition.history_events[1].kind,
+        HistoryEventKind::ActivityTaskCompleted { .. }
+    ));
+}
+
+#[test]
+fn worker_history_transient_activity_uses_response_then_versioned_build() {
+    for versioned in [true, false] {
+        let poll = WorkerVersionStamp {
+            build_id: "poll".into(),
+            use_versioning: versioned,
+        };
+        for response in [
+            None,
+            Some(WorkerVersionStamp::default()),
+            Some(WorkerVersionStamp {
+                build_id: "reply".into(),
+                use_versioning: false,
+            }),
+        ] {
+            let mut state = make_open_state_with_activity("a");
+            state.activities.get_mut("a").unwrap().retry_policy = Some(retry_policy());
+            let started = kernel()
+                .apply_activity_started(
+                    LoadedRun::Existing(state),
+                    tokeira_kernel::ActivityStartRequest {
+                        request_id: None,
+                        activity_id: "a".into(),
+                        identity: WorkerIdentity("worker".into()),
+                        principal: None,
+                        deployment: None,
+                        worker_version: Some(poll.clone()),
+                        mode: tokeira_kernel::ActivityStartMode::Poll,
+                        now: now(),
+                    },
+                )
+                .unwrap();
+            assert!(started.history_events.is_empty());
+            let closed = kernel()
+                .apply(
+                    LoadedRun::Existing(started.next_state),
+                    Command::ActivityResolved(ActivityResolvedRequest {
+                        activity_id: "a".into(),
+                        worker_version: response.clone(),
+                        worker_identity: None,
+                        resolution: tokeira_kernel::ActivityResolution::Completed {
+                            result: Payloads::default(),
+                        },
+                        request: request_context("complete"),
+                        now: now(),
+                    }),
+                )
+                .unwrap();
+            let stamp = match &closed.history_events[0].kind {
+                HistoryEventKind::ActivityTaskStartedWithVersion {
+                    worker_version,
+                    build_id_redirect_counter: 0,
+                    ..
+                } => Some(worker_version),
+                HistoryEventKind::ActivityTaskStarted { .. } => None,
+                other => panic!("expected activity start, got {other:?}"),
+            };
+            assert_eq!(
+                stamp,
+                response.as_ref().or_else(|| versioned.then_some(&poll))
+            );
+        }
     }
 }
 
@@ -11237,8 +16260,23 @@ fn eager_completion_case(
             );
             assert_eq!(receipt.schedule_event_id, activity.schedule_event_id);
             assert_eq!(receipt.selected_queue.task_queue.0, "activities");
-            let persisted = transition.history_events.iter().any(|event| matches!(&event.kind, HistoryEventKind::ActivityTaskStarted { activity_id, .. } if activity_id == &id));
-            assert_eq!(persisted, !retry);
+            let persisted = transition
+                .history_events
+                .iter()
+                .find_map(|event| match &event.kind {
+                    HistoryEventKind::ActivityTaskStartedWithVersion {
+                        activity_id,
+                        worker_version,
+                        build_id_redirect_counter: 0,
+                        ..
+                    } if activity_id == &id => Some(worker_version),
+                    _ => None,
+                });
+            let expected = state
+                .assigned_build_id()
+                .map(WorkerVersionStamp::versioned)
+                .unwrap_or_default();
+            assert_eq!(persisted, (!retry).then_some(&expected));
         }
     }
     assert_eq!(
@@ -11329,3 +16367,92 @@ fn legacy_schedule_command_defaults_use_workflow_build_id() {
 
 #[path = "support/workflow_task_heartbeat.rs"]
 mod workflow_task_heartbeat;
+
+proptest::proptest! {
+    #![proptest_config(proptest::test_runner::Config::with_cases(100))]
+    // Feature: v132-child-workflow-ids, Property 1
+    // Count starts by initiation, but reject cancels by ID in command order.
+    #[test]
+    fn child_batch_admission_matches_command_order(
+        batch in proptest::collection::vec((0u8..4, 0usize..3, 0usize..2, 0usize..4, proptest::bool::ANY, proptest::bool::ANY), 1..13),
+        limit in 0usize..7,
+    ) {
+        let (start, mut history, pending) = run_with_pending_child();
+        let live = absorb(&mut history, start_pending_wft(pending));
+        let namespaces = [live.namespace_id, NamespaceId::new()];
+        let mut commands = Vec::new();
+        let mut starts = Vec::new();
+        let mut external = Vec::new();
+        let mut refusal = None;
+        for (kind, id, ns, policy, child_workflow_only, pinned) in batch {
+            let name = ["child-a", "child-b", "child-c"][id];
+            let target_namespace_id = namespaces[ns];
+            let target_workflow_id = WorkflowId(name.into());
+            let target_run_id = pinned.then(RunId::new);
+            commands.push(match kind {
+                0 | 1 => {
+                    if limit > 0 && live.children.len() + starts.len() >= limit {
+                        refusal.get_or_insert(WorkflowTaskFailedCause::PendingChildWorkflowsLimitExceeded);
+                    }
+                    let mut cmd = start_child(name);
+                    if let WorkflowCommand::StartChildWorkflow { namespace_id, reuse_policy, .. } = &mut cmd {
+                        *namespace_id = target_namespace_id;
+                        *reuse_policy = [
+                            WorkflowIdReusePolicy::AllowDuplicate,
+                            WorkflowIdReusePolicy::AllowDuplicateFailedOnly,
+                            WorkflowIdReusePolicy::RejectDuplicate,
+                            WorkflowIdReusePolicy::TerminateIfRunning,
+                        ][policy];
+                        starts.push((target_workflow_id, target_namespace_id, *reuse_policy));
+                    }
+                    cmd
+                }
+                2 => {
+                    if starts.iter().any(|(wid, _, _)| wid == &target_workflow_id) {
+                        refusal.get_or_insert(WorkflowTaskFailedCause::BadRequestCancelExternalWorkflowExecutionAttributes);
+                    }
+                    let reason = if policy == 0 { String::new() } else { format!("stop {name} ✓") };
+                    external.push((false, child_workflow_only, reason.clone()));
+                    WorkflowCommand::RequestCancelExternalWorkflowExecution {
+                        reason, child_workflow_only, target_namespace_id, target_namespace: None,
+                        target_workflow_id, target_run_id, control: "cancel".into(),
+                    }
+                }
+                _ => {
+                    external.push((true, child_workflow_only, String::new()));
+                    WorkflowCommand::SignalExternalWorkflowExecution {
+                        child_workflow_only, target_namespace_id, target_namespace: None,
+                        target_workflow_id, target_run_id, control: "signal".into(),
+                        signal_name: "poke".into(), input: Payloads::default(), header: None,
+                    }
+                }
+            });
+        }
+        let result = complete_started_wft(&live, commands, (limit > 0).then_some(limit), false);
+        if let Some(expected) = refusal {
+            assert!(matches!(result, Err(Reject::InvalidCommandAttributes { cause, .. }) if cause == expected));
+        } else {
+            let result = result.unwrap();
+            assert_eq!(dispatched_ids(&result), initiated_ids(&result));
+            let mut actual_starts = Vec::new();
+            let mut actual_external = Vec::new();
+            for event in &result.history_events {
+                if let Some(policy) = event.kind.child_reuse_policy() {
+                    let child = &result.next_state.children[&event.event_id];
+                    actual_starts.push((child.child_workflow_id.clone(), child.namespace_id, policy));
+                }
+                let signal = result.next_state.pending_external_signals.contains_key(&event.event_id);
+                if signal || result.next_state.pending_external_cancels.contains_key(&event.event_id) {
+                    actual_external.push((signal, event.kind.child_workflow_only(), event.kind.external_cancel_reason().to_owned()));
+                }
+            }
+            assert_eq!(actual_starts, starts);
+            assert_eq!(actual_external, external);
+            let live = absorb(&mut history, result);
+            let replay = kernel().replay_history_prefix(replay_context_from_start(&start), &history).unwrap();
+            assert_eq!(live.children, replay.children);
+            assert_eq!(live.pending_external_signals, replay.pending_external_signals);
+            assert_eq!(live.pending_external_cancels, replay.pending_external_cancels);
+        }
+    }
+}

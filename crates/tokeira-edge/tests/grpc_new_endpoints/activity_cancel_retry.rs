@@ -364,8 +364,8 @@ async fn started_activity() -> (
 #[tokio::test]
 async fn model_requested_retry_delay_reaches_runtime_by_token_and_id() {
     // The outer application's delay replaces the policy interval AND maximum:
-    // service/history/workflow/retry.go:56-68,96-112 and
-    // service/history/workflow/mutable_state_impl.go:6300-6317 @ v1.31.0.
+    // service/history/workflow/retry.go:55-67,95-111 and
+    // service/history/workflow/mutable_state_impl.go:6824-6841 @ v1.32.0.
     for by_id in [false, true] {
         for delay in [
             prost_types::Duration {
@@ -432,7 +432,7 @@ async fn model_requested_retry_delay_reaches_runtime_by_token_and_id() {
 async fn model_unsolicited_cancel_by_token_and_id_leaves_activity_open() {
     // Token validation precedes the durable cancel-bit check, which changes no state:
     // service/history/api/respondactivitytaskcanceled/api.go:81-95 and
-    // service/history/consts/const.go:48-49 @ v1.31.0.
+    // service/history/consts/const.go:48-49 @ v1.32.0.
     for by_id in [false, true] {
         let (store, grpc, run_id, token, run_key) = started_activity().await;
         let before = store.load_run(run_key).await.unwrap();
@@ -477,5 +477,86 @@ async fn model_unsolicited_cancel_by_token_and_id_leaves_activity_open() {
             panic!("run")
         };
         assert!(state.activities.contains_key("activity"));
+    }
+}
+
+/// The next attempt receives the progress that came with the failure, which is
+/// newer than the last heartbeat's
+/// (`service/history/api/respondactivitytaskfailed/api.go:87-95 @ v1.32.0`).
+#[tokio::test]
+async fn a_retry_receives_the_details_reported_with_the_failure() {
+    let details = |text: &str| {
+        Some(tokeira_proto::common::Payloads {
+            payloads: vec![tokeira_proto::common::Payload {
+                data: text.as_bytes().to_vec(),
+                ..Default::default()
+            }],
+        })
+    };
+    for by_id in [false, true] {
+        let (_store, grpc, run_id, token, _run_key) = started_activity().await;
+        grpc.record_activity_task_heartbeat(Request::new(
+            workflowservice::RecordActivityTaskHeartbeatRequest {
+                namespace: "default".into(),
+                task_token: token.clone(),
+                details: details("heartbeat"),
+                identity: "worker".into(),
+                ..Default::default()
+            },
+        ))
+        .await
+        .unwrap();
+        let failure = Some(failure::Failure {
+            failure_info: Some(failure::failure::FailureInfo::ApplicationFailureInfo(
+                failure::ApplicationFailureInfo {
+                    r#type: "retryable".into(),
+                    next_retry_delay: Some(prost_types::Duration {
+                        seconds: 0,
+                        nanos: 1,
+                    }),
+                    ..Default::default()
+                },
+            )),
+            ..Default::default()
+        });
+        if by_id {
+            grpc.respond_activity_task_failed_by_id(Request::new(
+                RespondActivityTaskFailedByIdRequest {
+                    namespace: "default".into(),
+                    workflow_id: "cancel-retry".into(),
+                    run_id,
+                    activity_id: "activity".into(),
+                    failure,
+                    identity: "worker".into(),
+                    last_heartbeat_details: details("with the failure"),
+                    ..Default::default()
+                },
+            ))
+            .await
+            .unwrap();
+        } else {
+            grpc.respond_activity_task_failed(Request::new(RespondActivityTaskFailedRequest {
+                namespace: "default".into(),
+                task_token: token,
+                failure,
+                identity: "worker".into(),
+                last_heartbeat_details: details("with the failure"),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        }
+        let retry = grpc
+            .poll_activity_task_queue(worker_poll(workflowservice::PollActivityTaskQueueRequest {
+                namespace: "default".into(),
+                task_queue: queue(),
+                identity: "worker".into(),
+                ..Default::default()
+            }))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(retry.attempt, 2);
+        assert_eq!(retry.heartbeat_details, details("with the failure"));
     }
 }

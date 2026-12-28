@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedule triggers and backfills now run on paused or exhausted schedules, also from the buffer, paused schedules record completed runs, and lists carry five recent actions.
+time: 2026-12-12T13:49:36+00:00
+custom:
+    Slice: 635fc4a9-a68f-446f-be96-d5a1af22cd79

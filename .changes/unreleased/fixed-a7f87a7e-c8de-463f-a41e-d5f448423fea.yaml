@@ -1,0 +1,5 @@
+kind: fixed
+body: AllowAll schedule starts appear in recent actions without occupying the running slot or blocking a later non-overlapping start.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: a7f87a7e-c8de-463f-a41e-d5f448423fea

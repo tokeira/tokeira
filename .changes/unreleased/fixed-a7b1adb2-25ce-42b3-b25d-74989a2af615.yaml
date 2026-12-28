@@ -1,0 +1,5 @@
+kind: fixed
+body: Upserting search attributes without a map or with no indexed fields fails the workflow task and identifies the missing field.
+time: 2026-12-18T18:10:14+00:00
+custom:
+    Slice: a7b1adb2-25ce-42b3-b25d-74989a2af615

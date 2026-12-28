@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow lists put open runs first and break time ties by ascending run ID. Visibility counts validate the full query and return statuses in enum order.
+time: 2026-12-12T17:53:40+00:00
+custom:
+    Slice: 1d0e410e-02a8-49c5-92d7-badcdb4455d7

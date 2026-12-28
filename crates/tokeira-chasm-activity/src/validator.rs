@@ -1,9 +1,7 @@
 //! Standalone-activity request validation and timeout normalization.
 //!
-//! Ground truth: `chasm/lib/activity/validator.go @ v1.31.0`
-//! (`ValidateAndNormalizeStandaloneActivity` →
-//! `validateAndNormalizeActivityAttributes` → `validateAndNormalizeTimeouts`). The
-//! rules are reproduced, not invented (Requirement 11.9):
+//! Internal starts bypass the edge, so both paths enforce the shared activity
+//! attributes (chasm/lib/activity/validator.go:28-50,91-217 @ v1.32.0).
 //!
 //! - a user-defined task queue is required;
 //! - `activityId` and `activityType` are non-empty and within `MaxIDLengthLimit`;
@@ -71,10 +69,10 @@ pub struct NormalizedTimeouts {
 /// timeouts or a [`ChasmError::Validation`] with the targeted-release-aligned
 /// message (Requirement 11.9).
 pub fn validate_and_normalize(req: &ActivityRequest) -> Result<NormalizedTimeouts, ChasmError> {
-    // User-defined task queue is required for standalone activities
-    // (`tqid.NormalizeAndValidateUserDefined` rejects an empty queue).
-    if req.task_queue.trim().is_empty() {
-        return Err(ChasmError::Validation("task queue is not set".to_owned()));
+    // Staged starts bypass the public queue validator. Whitespace is part of
+    // the name (common/tqid/task_queue_validator.go:99-108,136-149 @ v1.32.0).
+    if req.task_queue.is_empty() {
+        return Err(ChasmError::Validation("missing task queue name".to_owned()));
     }
     if req.activity_id.is_empty() {
         return Err(ChasmError::Validation("activityId is not set".to_owned()));
@@ -130,7 +128,15 @@ pub fn validate_and_normalize(req: &ActivityRequest) -> Result<NormalizedTimeout
     normalize_timeouts(req)
 }
 
-/// The timeout normalization half (`validateAndNormalizeTimeouts @ v1.31.0`).
+/// The edge needs this error before request metadata checks, while staged
+/// starts receive it directly from normalization (chasm/lib/activity/validator.go:192-196 @ v1.32.0).
+pub fn missing_timeout_message(activity_id: &str, activity_type: &str) -> String {
+    format!(
+        "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId={activity_id} ActivityType={activity_type}"
+    )
+}
+
+/// The timeout normalization half (`chasm/lib/activity/validator.go:151-217 @ v1.32.0`).
 fn normalize_timeouts(req: &ActivityRequest) -> Result<NormalizedTimeouts, ChasmError> {
     let schedule_to_close_set = req.schedule_to_close_nanos > 0;
     let schedule_to_start_set = req.schedule_to_start_nanos > 0;
@@ -159,9 +165,9 @@ fn normalize_timeouts(req: &ActivityRequest) -> Result<NormalizedTimeouts, Chasm
             schedule_to_start = req.run_timeout_nanos;
         }
     } else {
-        return Err(ChasmError::Validation(format!(
-            "a valid StartToClose or ScheduleToCloseTimeout is not set. ActivityId={} ActivityType={}",
-            req.activity_id, req.activity_type
+        return Err(ChasmError::Validation(missing_timeout_message(
+            &req.activity_id,
+            &req.activity_type,
         )));
     }
 
@@ -211,15 +217,16 @@ mod tests {
 
     #[test]
     fn missing_task_queue_is_rejected() {
-        let req = ActivityRequest {
-            task_queue: "  ".to_owned(),
+        let mut req = ActivityRequest {
+            task_queue: String::new(),
             start_to_close_nanos: 10 * SEC,
             ..base()
         };
-        assert!(matches!(
-            validate_and_normalize(&req),
-            Err(ChasmError::Validation(_))
-        ));
+        assert!(
+            matches!(validate_and_normalize(&req), Err(ChasmError::Validation(message)) if message == "missing task queue name")
+        );
+        req.task_queue = "  ".to_owned();
+        assert!(validate_and_normalize(&req).is_ok());
     }
 
     #[test]
@@ -254,7 +261,10 @@ mod tests {
 
     #[test]
     fn no_timeouts_is_rejected() {
-        assert!(validate_and_normalize(&base()).is_err());
+        assert!(
+            matches!(validate_and_normalize(&base()), Err(ChasmError::Validation(message))
+            if message == "a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId=act-1 ActivityType=Type")
+        );
     }
 
     #[test]

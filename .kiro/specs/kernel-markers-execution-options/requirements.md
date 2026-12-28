@@ -8,7 +8,7 @@ This document captures the requirements for Feature 8 of the Tokeira kernel impl
 
 2. **UpdateExecutionOptions** — a top-level command that allows updating workflow execution options on a running workflow, such as versioning overrides and completion callbacks. This is a server-side mutation that does not come from workflow code and does not schedule a WFT.
 
-Both commands are straightforward: RecordMarker is a pure event emission with no state change, and UpdateExecutionOptions is a state mutation + event emission + request dedup.
+Both commands are straightforward: RecordMarker is a pure event emission with no state change, and UpdateExecutionOptions is a state mutation + event emission.
 
 This feature depends on Feature 1 (Foundation + WFT Lifecycle), which is complete.
 
@@ -80,7 +80,7 @@ The authoritative specification is [docs/architecture/020-kernel.md](../../../do
 
 #### Acceptance Criteria
 
-1. WHEN an UpdateExecutionOptions command is received for an open run, THE Kernel SHALL emit a RequestDedupeOp for the request ID carried in the RequestContext.
+1. WHEN an UpdateExecutionOptions command is received for an open run, THE Kernel SHALL emit no RequestDedupeOp. IF the command attaches a start's request ID that the run already records for a start or an update, THEN THE Kernel SHALL change nothing, because the start is a repeat (`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`).
 2. WHEN an UpdateExecutionOptions command is received, THE Kernel SHALL emit a WorkflowExecutionOptionsUpdated event carrying the versioning_override (Option<VersioningOverride>), completion_callbacks (Vec<CompletionCallback>), and attached_request_id (Option<String>).
 3. WHEN an UpdateExecutionOptions command is received with `versioning_override: FieldChange::Set(v)`, THE Kernel SHALL set the versioning_override field on WorkflowState to `Some(v)`.
 4. WHEN an UpdateExecutionOptions command is received with `versioning_override: FieldChange::Clear`, THE Kernel SHALL set the versioning_override field on WorkflowState to `None`.

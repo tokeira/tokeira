@@ -1,0 +1,5 @@
+kind: changed
+body: During an upgrade, a 0.9.1 node shows payload metadata that isn't UTF-8 as altered text. A signal, child start or child result with it waits until the receiving shard has moved.
+time: 2026-12-11T04:00:00+00:00
+custom:
+    Slice: 971f999d-3c83-4f27-aec8-edef9e9f48fa

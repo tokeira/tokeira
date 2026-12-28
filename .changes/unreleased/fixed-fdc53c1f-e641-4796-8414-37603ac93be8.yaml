@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus operations respect request deadlines, retry with jitter and keep handler failures. During an upgrade, a 0.9.1 node shows a cancelled one with such a failure as failed.
+time: 2026-12-15T11:19:00+00:00
+custom:
+    Slice: fdc53c1f-e641-4796-8414-37603ac93be8

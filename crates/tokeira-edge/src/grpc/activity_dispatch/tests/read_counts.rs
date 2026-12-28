@@ -72,7 +72,7 @@ async fn release<R: RunRepository + LeaseRepository + 'static>(
         .await
         .unwrap()
         .into_iter()
-        .find(|lease| lease.bundle_id == home && lease.owner_node_id.is_some())
+        .find(|lease| lease.bundle_id == home && !lease.is_free())
     {
         assert!(matches!(
             repo.relinquish_bundle(home, lease.owner_node_id.unwrap(), lease.epoch)
@@ -436,7 +436,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         panic!("after")
     };
     // Same-request replay preserves the committed start and event sequence:
-    // service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     assert_eq!(after.transition_seq, started_state.transition_seq);
     assert_eq!(
         after.activities["activity-1"].started_at,
@@ -447,6 +447,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         .submit(
             run,
             KernelCommand::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "fixture cleanup".into(),
                 details: None,
                 identity: "fixture".into(),
@@ -520,8 +521,8 @@ async fn activity_start_read_counts() {
 
 #[cfg(feature = "dsql-integration")]
 #[tokio::test]
-// Isolated empty database, eight placement homes. Schema and placement are prepared
-// before the first lease; run serially before other fixtures use this database.
+// Creation records all conversions as complete for eight homes. Run this
+// on an isolated empty database before other fixtures take any shard.
 #[ignore = "requires an isolated empty DSQL database and local gRPC sockets"]
 async fn activity_dispatch_live_read_counts() -> Result<()> {
     let url = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL")
@@ -547,10 +548,9 @@ async fn activity_dispatch_live_read_counts() -> Result<()> {
         .await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, 8)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     let reports = matrix(Arc::new(repo), true).await;
     if let Some(path) = std::env::var_os("TOKEIRA_ACTIVITY_READ_REPORT") {

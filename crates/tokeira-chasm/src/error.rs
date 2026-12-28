@@ -20,8 +20,9 @@ use thiserror::Error;
 /// pure framework and component code (`IllegalTransition`, `StaleStamp`,
 /// `StaleReference`, `Validation`), and **engine-surfaced errors** raised by the
 /// runtime engine while orchestrating a transition (`ExecutionNotFound`,
-/// `ExecutionClosed`, `BusinessIdConflict`, `RetriesExhausted`, `Internal`). The
-/// edge bridge maps each to the gRPC status the targeted release returns; see the
+/// `ExecutionClosed`, `BusinessIdConflict`, `RetriesExhausted`, `StoreConflict`,
+/// `StoreUnavailable`, `StoreAtCapacity`, `Unavailable`, `Internal`). The edge
+/// bridge maps each to the gRPC status the targeted release returns; see the
 /// error-mapping table in the design.
 #[derive(Debug, Error)]
 #[non_exhaustive]
@@ -123,8 +124,8 @@ pub enum ChasmError {
     /// (Requirement 1, 2). Carries the *current* run's id and its create request id
     /// so the edge can surface the targeted release's typed
     /// `ActivityExecutionAlreadyStarted` error with `RunId`/`StartRequestId` details
-    /// (`chasm/lib/activity/handler.go:91`; `service/history/chasm_engine.go` →
-    /// `NewExecutionAlreadyStartedErr` @ v1.31.0). Distinct from
+    /// (`chasm/lib/activity/handler.go:117`; `service/history/chasm_engine.go` →
+    /// `NewExecutionAlreadyStartedErr` @ v1.32.0). Distinct from
     /// [`BusinessIdConflict`](Self::BusinessIdConflict) (an opaque message) because
     /// the conformance contract requires the structured run/request ids, not a
     /// string.
@@ -134,7 +135,7 @@ pub enum ChasmError {
         run_id: String,
         /// The current run's create request id (`StartRequestId` in the detail).
         request_id: String,
-        /// The v1.31.0-faithful human-readable message.
+        /// The v1.32.0-faithful human-readable message.
         message: String,
     },
 
@@ -147,14 +148,37 @@ pub enum ChasmError {
         attempts: u32,
     },
 
+    /// The store refused a read or a write as conflicting with another one in
+    /// each of its own tries. Nothing was written, so the caller may send the
+    /// request again, as after [`RetriesExhausted`](Self::RetriesExhausted).
+    #[error("store conflict: {0}")]
+    StoreConflict(String),
+
+    /// The store didn't answer. That says nothing about the execution, and the same
+    /// call can succeed later. A write may or may not have been applied.
+    #[error("{0}")]
+    StoreUnavailable(String),
+
+    /// This node had no connection to the store to spare. The store call that needed one
+    /// neither read nor wrote. Earlier store calls of the same operation may have.
+    #[error("this node has no connection to the store to spare")]
+    StoreAtCapacity,
+
     /// An invariant the substrate expects to hold was violated. Indicates a bug
     /// in the substrate or its callers rather than bad input.
     #[error("internal CHASM error: {0}")]
     Internal(String),
 
+    /// This node could not reach the store and changed nothing, because it is
+    /// stopping or no longer owns the store. Another node can serve the same
+    /// request, so the edge maps this to gRPC `Unavailable`, on which a client
+    /// tries again.
+    #[error("{0}")]
+    Unavailable(String),
+
     /// A requested behaviour is recognised but not implemented in this release,
     /// mirroring a targeted-release `Unimplemented` (e.g. the `TerminateExisting`
-    /// id-conflict policy, which `service/history/chasm_engine.go:1041 @ v1.31.0`
+    /// id-conflict policy, which `service/history/chasm_engine.go:1046-1047 @ v1.32.0`
     /// also answers `Unimplemented`). The edge maps this to gRPC `Unimplemented`.
     #[error("unsupported: {0}")]
     Unsupported(String),

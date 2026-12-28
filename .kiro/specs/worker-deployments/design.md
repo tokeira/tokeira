@@ -74,26 +74,23 @@ but the kernel owns no cache, registry, connection, or background process.
 ### Owning relationships (this spec consumes sibling-persisted state)
 
 - **`api-conformance-start-fields`** persists `StartWorkflowExecution.versioning_override`
-  and threads `eager_worker_deployment_options`. This spec consumes the persisted
-  override and **applies** it to first-WFT and subsequent routing (Requirement 9.3,
-  9.7). It does not re-specify the start-field translation.
+  and ignores `eager_worker_deployment_options`. The override applies to
+  workflow task routing. An eager task starts without a worker deployment
+  (`service/history/api/create_workflow_util.go:90-118 @ v1.32.0`).
 - **`api-conformance-wft-completion`** persists `RespondWorkflowTaskCompleted.deployment_options`
   / `versioning_behavior` onto history. This spec consumes that and **updates** the
   run's effective `deployment_version`, `behavior`, and `worker_deployment_name` after
   the task completes (Requirement 9.2). It does not re-specify WFT-completion
   persistence.
 - **`api-conformance-workflow-describe`** owns the `DescribeWorkflowExecution`
-  single-snapshot translation and explicitly leaves `versioning_info`,
-  `worker_deployment_name`, and the deprecated build-id/version-stamp fields default.
-  This spec fills those from the per-run versioning state, using the same run snapshot
-  (Requirement 10).
+  translation. The versioning information, deployment name, build IDs and
+  stamp come from the same run snapshot (Requirement 10).
 
 ### Non-goals
 
-- **The deprecated build-id v1 surface** (`UpdateWorkerBuildIdCompatibility`,
-  `GetWorkerBuildIdCompatibility`, assignment/redirect rule RPCs) stays under its
-  existing handlers and the existing `VersioningRuleStore`
-  (`crates/tokeira-runtime/src/versioning.rs`). This spec adds no v1 behaviour.
+- **Deprecated Worker Versioning APIs** follow the default refusals in
+  [edge-worker-versioning-transport](../edge-worker-versioning-transport/design.md).
+  No assignment or redirect rules participate in Deployment routing.
 - **`describe_worker` / `list_workers`** are worker-observability RPCs that currently
   share the `deferred_unary!("worker-deployments")` block but are NOT deployment
   RPCs. This spec re-points them to their owning observability feature and does not
@@ -127,7 +124,7 @@ flowchart LR
     Edge --> Adapter["WorkerDeploymentRuntimeApi<br/>(adapter)"]
     Adapter --> RtReg["runtime::deployment_registry<br/>(pure state machine + CAS)"]
     RtReg --> Store[("WorkerDeploymentRepository<br/>(tokeira-storage, durable)")]
-    RtReg --> Pollers["WorkerRegistry<br/>(poller-presence, live)"]
+    RtReg --> Pollers["WorkerRegistry of each queue's home<br/>(poller-presence, live)"]
     RtReg --> Outcome["DeploymentMutationOutcome / DeploymentView"]
     Outcome --> Translate["deployment DTO → proto<br/>(free functions)"]
     Translate --> Client
@@ -137,7 +134,7 @@ The edge handler validates inputs, resolves the namespace (`NOT_FOUND` if absent
 and calls the runtime adapter. The runtime loads the current registry record, runs
 the **pure** transition (CAS / precondition checks / state mutation), and persists via
 the repository's compare-and-swap write. Poller-presence checks read the live
-`WorkerRegistry`. The runtime returns a view DTO; the edge translates it to proto with
+`WorkerRegistry` of the home of each task queue. The runtime returns a view DTO; the edge translates it to proto with
 free functions.
 
 ### Routing-application path (Requirement 9, consumed by dispatch)
@@ -418,16 +415,18 @@ Task-queue capacity counts distinct task-queue family names. Adding a second typ
 an existing family is allowed at the limit; adding a new family rejects before status,
 task-queue, or conflict-token mutation (`version_workflow.go:625-642 @ v1.31.0`).
 
-The runtime keeps deletion liveness separate from the edge's diagnostic poller history.
-Poll admission creates an exact `WorkerRegistry` registration guard. Normal completion
-disarms the guard and leaves the latest observation eligible for the configured history
-window; cancellation drops the guard and removes that exact live observation, so a
-stopped worker cannot fence version deletion. `DescribeTaskQueue` continues to retain
-bounded diagnostic history and aggregates identities from Tokeira's physical
-Deployment-Version queues into the public task-queue-family view. This preserves the
-observable v1.31.0 distinction between shutdown removal and recent poller history
-without importing a matching-service architecture (`matching_engine.go:1194-1206` and
-`task_queue_partition_manager.go:601, 617-621 @ v1.31.0`).
+Cancelling a poll leaves its admission observation in `WorkerRegistry`. For example,
+if a worker disconnects during a poll, its Version still has a recent poller for
+deletion checks until the observation ages out. The edge's separate `PollerRegistry`
+also keeps the admission time for `DescribeTaskQueue`. A normal poll result refreshes
+that history, while a disconnect does not (`service/matching/task_queue_partition_manager.go:832-856`
+and `service/matching/poller_history.go:30-47 @ v1.32.0`).
+
+When explicit worker shutdown cancels outstanding polls, Tokeira removes the
+worker's observations from both registries across the task-queue family.
+Temporal distinguishes cancelling one outstanding poll from removing the worker
+from poller history (`service/matching/matching_engine.go:1211-1219,1243-1248,1412-1428`
+and `service/matching/task_queue_partition_manager.go:1197-1207 @ v1.32.0`).
 
 #### Due drainage recomputation
 
@@ -960,8 +959,9 @@ As defined in Components (`WorkflowVersioningInfo`). Maps to
 `revision_number` (8), `continue_as_new_initial_versioning_behavior` (9). The
 deprecated `deployment` (2), `version` (5), and `deployment_transition` (4) are not
 stored; describe leaves them default. `worker_deployment_name` projects from the
-run's `worker_deployment_name` (the deployment that completed the most recent WFT,
-`WorkflowExecutionInfo.worker_deployment_name`, field 23).
+run's `worker_deployment_name` (field 23). The last completion supplies its
+nonempty options name or falls back to the legacy series name
+(`service/history/workflow/workflow_task_state_machine.go:812-839 @ v1.32.0`).
 
 The two internal target-lineage fields are not members of public
 `WorkflowExecutionVersioningInfo`; they map instead to history behavior:
@@ -1007,11 +1007,11 @@ from that committed event rather than from a Temporal history-service request ob
 | `versioning_info.revision_number` | `.revision_number` |
 | `versioning_info.continue_as_new_initial_versioning_behavior` | `.continue_as_new_initial_versioning_behavior` |
 | `worker_deployment_name` (23) | `WorkflowState.worker_deployment_name` |
-| `assigned_build_id` (19), `inherited_build_id` (20), `most_recent_worker_version_stamp` (16) | left default — superseded in v1.31.0 |
+| `assigned_build_id` (19), `inherited_build_id` (20), `most_recent_worker_version_stamp` (16) | Run assignment, inherited build and last completed task stamp, each when available |
 
-Absent versioning state ⇒ `versioning_info` and `worker_deployment_name` left default
-(no fabricated placeholders, Requirement 10.4). Derived from the same `WorkflowState`
-snapshot the rest of describe uses (10.5).
+An unversioned worker can report a name without setting `versioning_info`.
+Each value comes from the same run snapshot
+(`service/history/api/describeworkflow/api.go:136-141 @ v1.32.0`).
 
 ## Correctness Properties
 
@@ -1214,10 +1214,9 @@ capabilities.
 `WorkflowExecutionInfo.versioning_info` (behavior, deployment_version,
 versioning_override, version_transition, revision_number,
 continue_as_new_initial_versioning_behavior) and `worker_deployment_name` exactly from
-that state, leaves the deprecated `assigned_build_id` / `inherited_build_id` /
-`most_recent_worker_version_stamp` default, and — when there is no versioning state —
-leaves `versioning_info` and `worker_deployment_name` default without fabricating
-placeholder values.
+that state. A deployment alone supplies no `assigned_build_id`,
+`inherited_build_id` or `most_recent_worker_version_stamp`. The name is
+independent of the presence of `versioning_info`.
 
 **Validates: Requirements 10.1, 10.2, 10.3, 10.4**
 
@@ -1290,16 +1289,13 @@ permits a later reactivation. Failures and non-pinned/no-change inputs never rea
 
 ### Property 22: Target-change notification state machine
 
-*For any* notification-enable value, effective behavior, optional override, effective
-Version target, routing-config Version target (including unversioned), last-notified
-target, and declined target, applying a workflow-task-start transition matches the
-v1.31.0 reference model: disabled and unversioned/AutoUpgrade executions never notify;
-an override suppresses notification and clears both lineage values; an effective target
-equal to the routing target suppresses notification and clears both lineage values; a
-target equal to the declined target suppresses notification without changing that
-decline; every other pinned target difference emits true, stores that target as
-last-notified, and clears the prior decline. Repeating the transition with identical
-inputs is deterministic, and concrete/unversioned/absent targets remain distinct.
+*For any* routing answer, notification setting, effective behavior, override
+and recorded targets with their revisions, the next lineage and started flag
+match the ordered decision in
+[v132-worker-deployments Property 6](../v132-worker-deployments/design.md#property-6-notification-revision-order).
+Its reference-model and replay tests cover this property. A stale match preserves
+the lineage, and a decline suppresses answers at or below its revision even
+when the target differs (`service/history/workflow/workflow_task_state_machine.go:492-541,883-887 @ v1.32.0`).
 
 **Validates: Requirements 15.2, 15.3, 15.4, 15.5, 15.6, 15.7, 15.8, 15.9, 15.10, 15.11, 15.30, 15.31, 15.32**
 
@@ -1364,7 +1360,7 @@ action_name) and `grpc/errors.rs` (tonic mapping) get entries for the new varian
 | Set current/ramping to unknown build_id with `allow_no_pollers` false | `NotFound` (v1.31.0 `errVersionNotFound`) | not-found | `NOT_FOUND` |
 | Create deployment name exists | `AlreadyExists` | `AlreadyExists` (new) | `ALREADY_EXISTS` |
 | Create version (name,build_id) exists | `AlreadyExists` (v1.31.0 `ErrWorkerDeploymentVersionAlreadyExists`) | `AlreadyExists` | `ALREADY_EXISTS` |
-| Add version at max with no eligible eviction candidate; add task-queue family at max | `ResourceExhausted(reason)` (v1.31.0 `errTooManyVersions` / `errMaxTaskQueuesInVersionType`) | `ResourceExhausted(reason)` | `RESOURCE_EXHAUSTED` |
+| Add version at max with no eligible eviction candidate; add task-queue family at max | `RegistrationLimitReached(reason)` (v1.31.0 `errTooManyVersions` / `errMaxTaskQueuesInVersionType`) | `ForwardedStatus` with the reason | `RESOURCE_EXHAUSTED` |
 | Delete deployment with versions; delete current/ramping/pollered/draining version | `FailedPrecondition` | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | Conflict-token mismatch | `FailedPrecondition` (v1.31.0 `errFailedPrecondition`) | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | Manager-identity mismatch | `FailedPrecondition` (v1.31.0 `ErrManagerIdentityMismatch`) | `FailedPrecondition` | `FAILED_PRECONDITION` |
@@ -1372,7 +1368,12 @@ action_name) and `grpc/errors.rs` (tonic mapping) get entries for the new varian
 | Missing target membership for a still-owned queue with backlog/add-rate, guard flag false | `FailedPrecondition` (v1.31.0 `ErrCurrentVersionDoesNotHaveAllTaskQueues` / `ErrRampingVersionDoesNotHaveAllTaskQueues`) | `FailedPrecondition` | `FAILED_PRECONDITION` |
 | Pinned run cannot transition (dispatch path) | kernel `ErrPinnedWorkflowCannotTransition` → drop stale task | n/a (matching drops) | n/a |
 | Cross-task-queue CaN Version membership absent | normal non-inheritance decision | n/a | no error; successor follows its eligible initial routing |
-| Registry/storage read fails while preparing CaN operands | runtime error before WFT completion submission | `Internal` | `INTERNAL`; predecessor WFT remains uncompleted |
+| The database doesn't answer a v2 RPC, or its write keeps losing to others | `StoreUnavailable` / `RoutingUnavailable` / `ResourceExhausted` | `ForwardedStatus` with v1.32.0's text for the deployment (`service/worker/workerdeployment/client.go:1629-1664`) | `RESOURCE_EXHAUSTED`, scope `NAMESPACE`, cause `BUSY_WORKFLOW` |
+| The database doesn't answer `ValidateWorkerDeploymentVersionComputeConfig` | `StoreUnavailable` | `StoreUnavailable` | `UNAVAILABLE`. v1.32.0 answers `INVALID_ARGUMENT` (`client.go:2148-2163`), which tells the caller to change a configuration that nobody has checked |
+| The write of that call's result keeps losing to others | `ResourceExhausted` | `ResourceExhausted` | `RESOURCE_EXHAUSTED`, without a scope or a cause |
+| The database doesn't answer the check of a pin in a start, a reset or an options update | `StoreUnavailable` | `StoreUnavailable` | `UNAVAILABLE` (`common/worker_versioning/worker_versioning.go:302-362, 807-845`) |
+| This node has no database connection to spare | `StoreAtCapacity` | `PersistenceLimitExceeded` | `RESOURCE_EXHAUSTED`, scope `SYSTEM` |
+| The database doesn't answer while CaN operands are prepared | runtime error before WFT completion submission | `StoreUnavailable` | `UNAVAILABLE`; predecessor WFT remains uncompleted |
 | 5 deprecated `Deployment` companions | n/a (no state access) | `Unimplemented` (exact v1.31.0 message) | `UNIMPLEMENTED` |
 
 The 13 v2 RPCs never return `UNIMPLEMENTED` (Requirement 12.5). `EdgeError::Internal`
@@ -1405,7 +1406,7 @@ is not used for any of these user-facing conditions.
   2.14); namespace-not-found (1.11, 12.2); max-version eviction/exhaustion and
   task-queue-family exhaustion with exact messages (2.5, 2.17, 2.18); overlapping
   upsert/remove and update/remove → `INVALID_ARGUMENT` (6.3, 5.3);
-  `eager_worker_deployment_options` applied iff `request_eager_execution` (9.7); and
+  `eager_worker_deployment_options` ignored on ordinary and eager starts (9.7), and
   that all 13 v2 RPCs accept valid input without `UNIMPLEMENTED` (12.5). Tier 8.41
   examples cover notification-disabled lineage preservation, pinned-override
   suppression, target-to-unversioned, same/cross-task-queue pinned CaN, override
@@ -1434,7 +1435,7 @@ the storage round-trip (Property 17) lives in `crates/tokeira-storage` alongside
 existing preservation/round-trip property tests; the per-run replay round-trip
 (Property 18) and projection fidelity (Property 14) live in `crates/tokeira-kernel`
 and `crates/tokeira-edge` respectively. Use the workspace-standard `proptest`
-(matching `crates/tokeira-runtime/src/versioning.rs` and
+(matching `crates/tokeira-runtime/src/worker_registry.rs` and
 `crates/tokeira-storage/src/preservation_property_tests.rs`); do not hand-roll
 property infrastructure.
 

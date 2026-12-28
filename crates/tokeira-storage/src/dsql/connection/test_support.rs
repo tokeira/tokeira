@@ -10,10 +10,18 @@ use super::{ClassAdmission, DsqlConnectionDirector};
 use crate::{
     DbClass,
     dsql::{
-        Reservoir, ReservoirConfig,
+        DsqlPoolConfig, DsqlStore, Reservoir, ReservoirConfig,
         reservoir::{LiveCharge, LiveCount},
     },
 };
+
+impl DsqlStore {
+    /// A store over `director`, which connects to nothing by itself
+    /// ([`DsqlConnectionDirector::unconnected_for_tests`]).
+    pub async fn over_for_tests(director: Arc<DsqlConnectionDirector>) -> anyhow::Result<Self> {
+        Self::from_director(director, DsqlPoolConfig::default().into()).await
+    }
+}
 
 /// The production class admission over a number of connections that a test
 /// says the node holds, with no connection behind them.

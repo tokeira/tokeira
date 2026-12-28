@@ -123,6 +123,7 @@ async fn write_state(
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -143,9 +144,12 @@ async fn seed_start(repo: &Arc<Repo>) -> (WorkflowState, ActivityTaskStartReques
     activity.current_attempt_scheduled_at = Some(activity.scheduled_at);
     activity.start_to_close_timeout = Some(Duration::minutes(1));
     let event = HistoryEvent {
+        event_group_markers: Vec::new(),
+        user_metadata: None,
         event_id: activity.schedule_event_id,
         happened_at: activity.scheduled_at,
         kind: HistoryEventKind::ActivityTaskScheduled {
+            use_workflow_build_id: false,
             workflow_task_completed_event_id: activity.schedule_event_id - 1,
             activity_id: activity.activity_id.clone(),
             activity_type: activity.activity_type.clone(),

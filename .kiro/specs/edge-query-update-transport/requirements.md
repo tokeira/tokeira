@@ -40,10 +40,18 @@ This feature wires query and update dispatch through the edge layer so that the 
 1. WHEN a `QueryWorkflow` request is received, THE runtime SHALL resolve the target run, read authoritative run state, and capture `required_barrier = current last_event_id`.
 2. IF no pending or started WFT exists for the run AND the run has completed at least one WFT, THE runtime SHALL dispatch the query through the direct query-only fast path (legacy `query` field or direct matching). The query SHALL NOT enter the `BufferedQueryRegistry`.
 3. OTHERWISE, THE runtime SHALL place the query into a run-local `BufferedQueryRegistry` keyed by `(RunKey, query_id)`, storing the query payload, `required_barrier`, and a oneshot response channel.
-4. THE `BufferedQueryRegistry` SHALL enforce a bounded count per run (e.g., 256 buffered queries). Queries exceeding the limit SHALL be rejected with an appropriate error.
-5. THE `BufferedQueryRegistry` SHALL support cancellation/deadline cleanup: when a query caller times out, the entry SHALL be removed and the response channel dropped.
-6. WHEN a run transitions to a closed status, THE runtime SHALL drain all buffered queries for that run and send each a `QueryResult::Failed` with an appropriate message.
+4. THE `BufferedQueryRegistry` SHALL hold at most one query per run. WHILE a query waits, also while a worker has it, THE runtime SHALL refuse a second one that would have to wait with `RESOURCE_EXHAUSTED` (`service/history/api/queryworkflow/api.go:190-194`, `MaxBufferedQueryCount` in `common/dynamicconfig/constants.go:2748-2752 @ v1.32.0`).
+5. THE `BufferedQueryRegistry` SHALL support cancellation/deadline cleanup: when a query caller times out, the entry SHALL be removed and the response channel dropped. WHEN copying a query onto a workflow task, THE registry SHALL omit it if its deadline has passed or the caller has left.
+6. WHEN a run transitions to a closed status, THE runtime SHALL drain all buffered queries for that run and dispatch each through the direct query-only path (4.6), so that a worker answers it from the closed run's history (`service/history/api/respondworkflowtaskcompleted/api.go:1010-1029 @ v1.31.0`). IF the run closed before any workflow task had completed, THEN no worker can answer, and THE runtime SHALL answer its buffered queries with `UNAVAILABLE` at once, so that their callers ask again and learn that the run closed before its first workflow task (`service/history/api/queryworkflow/api.go:116-119,152-153 @ v1.32.0`). This is a deliberate difference. If the run timed out or was terminated, v1.32.0 leaves such a caller waiting until its deadline. If the worker's reply to the first workflow task made the server terminate the run, v1.32.0 sends the query to a worker (`service/history/api/respondworkflowtaskcompleted/api.go:520-539,768,1090-1110 @ v1.32.0`).
 7. WHEN a server restarts, buffered queries are lost (the registry is in-memory). Query callers experience timeouts and retry. This matches Temporal's behavior.
+8. WHEN the run's shard leaves the server, THE runtime SHALL answer the run's buffered queries at once, so that their callers ask again (`runtime-sweeper-recovery` Requirement 15).
+
+9. WHEN a query names a run or resolves the current run, THE runtime SHALL evaluate field 4, `query_reject_condition`, once on that run at admission before readiness or dispatch.
+10. WHEN the run is paused, or closed with `NOT_OPEN`, or closed without successful completion with `NOT_COMPLETED_CLEANLY`, THE service SHALL return success with only `query_rejected.status` set to that status. WHEN the value is absent, unspecified, none or unknown, THE service SHALL reject only a paused run.
+11. WHEN the run closes after admission, THE runtime SHALL keep the same run and deliver the worker's answer or release the waiting query without repeating the condition.
+
+12. WHEN a caller queries a workflow, THE service SHALL allow the earlier of the caller's deadline and thirty seconds. WHEN no deadline is supplied, THE service SHALL allow thirty seconds. WHEN a caller leaves before the sticky timeout, THE service SHALL let the sticky attempt finish within its own window, up to the matching client’s one minute. For example, a caller with one second gets its timeout at one second. A worker with five seconds can still answer at two seconds and keep its cache. If it never answers, the owner requests a reset at five seconds.
+13. WHEN a query still waits for a match one second before its matching deadline and the selected queue has neither an eligible waiting worker nor a poll start in the last twenty seconds, THE service SHALL return `FAILED_PRECONDITION` with “no poller seen for task queue recently, worker may be down”. WHEN one second or less remains, THE service SHALL check immediately after allowing an immediate match. A matched worker has the full remaining time.
 
 ### Requirement 2: Barrier-Gated Query Piggybacking on WFT Poll Response
 
@@ -58,8 +66,9 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 3. Buffered queries whose `required_barrier` is NOT satisfied, or for which a started WFT blocks release, SHALL remain in the registry.
 4. Piggybacking SHALL only occur when the WFT being built is the ONLY started WFT for the run (i.e., the poll response is being constructed now and no other WFT is in-flight). If another WFT has already been dispatched to a worker, queries SHALL NOT be attached to this response.
 5. FOR EACH attached query, THE Edge_Layer SHALL use the query's unique identifier as the map key and populate the `WorkflowQuery` proto with the `query_type` and `query_args`.
-6. THE Edge_Layer SHALL retain the query response channels (in the `PendingQueryStore`) so that query results from the Completion_Request can be routed back to the waiting callers.
+6. THE system SHALL retain the query response channels (in the `BufferedQueryRegistry`) while a worker has the task, so that query results from the Completion_Request can be routed back to the waiting callers, and so that the next task carries the queries if no Completion_Request comes.
 7. WHEN no buffered queries have a satisfied barrier for the polled task, THE Edge_Layer SHALL return the Poll_Response with an empty `queries` map.
+8. WHEN a matching attempt ends, THE Edge_Layer SHALL release its waiter even if no worker answers. A normal attempt ends with its caller. A sticky attempt can still accept an answer until its own deadline. The `PendingQueryStore` SHALL be empty whenever no attempt waits (`service/history/api/queryworkflow/api.go:196`, `service/matching/matching_engine.go:1139-1140 @ v1.32.0`).
 
 ### Requirement 3: Query Result Routing from WFT Completion
 
@@ -67,8 +76,8 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 
 #### Acceptance Criteria
 
-1. WHEN a Completion_Request contains a `query_results` map, THE Edge_Layer SHALL extract each entry and route the result back to the corresponding waiting query caller.
-2. FOR EACH entry in the `query_results` map, THE Edge_Layer SHALL match the map key (query ID) to the retained response channel and send the appropriate `QueryResult` (`Completed` with the answer payloads, or `Failed` with the error message).
+1. WHEN a Completion_Request contains a `query_results` map, THE Edge_Layer SHALL extract each entry, and the system SHALL route the result back to the corresponding waiting query caller once the commit has ended the workflow task, also when the worker no longer waits for the response. IF the task doesn't end, THEN its queries SHALL remain buffered (`service/history/api/respondworkflowtaskcompleted/api.go:510-519,673-710,768 @ v1.32.0`).
+2. FOR EACH entry in the `query_results` map, THE system SHALL match the map key (query ID) to the retained response channel and send the appropriate `QueryResult` (`Completed` with the answer payloads, or `Failed` with the error message).
 3. WHEN a `query_results` entry references a query ID that has no retained response channel (caller timed out), THE Edge_Layer SHALL silently discard the result without returning an error.
 4. WHEN a Completion_Request contains `query_results` but no commands, THE Edge_Layer SHALL treat the completion as a query-only response and skip command processing.
 5. THE Edge_Layer SHALL translate `WorkflowQueryResult` proto `result_type` of `QUERY_RESULT_TYPE_ANSWERED` to `QueryResult::Completed` and `QUERY_RESULT_TYPE_FAILED` to `QueryResult::Failed`.
@@ -79,11 +88,14 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 
 #### Acceptance Criteria
 
-1. AFTER applying a WFT completion, THE Edge_Layer SHALL read authoritative post-completion run state to determine whether the run is quiescent.
+1. AFTER every commit of a run, a WFT completion among them, THE run's lane SHALL determine from the committed run state whether the run is quiescent.
 2. A run is **quiescent** when `pending_workflow_task.is_none()` AND `started_workflow_task.is_none()` in the authoritative run state. This is the only condition under which buffered queries may be released post-completion.
 3. IF the completion created or left behind a pending or started WFT, buffered queries SHALL remain in the registry (they will ride on the next WFT via piggybacking).
 4. IF the run is quiescent, buffered queries whose `required_barrier` is satisfied by the current `last_event_id` SHALL be dispatched through the direct query-only path or eager return.
 5. THE dispatch decision SHALL be based on authoritative run state (pending/started WFT from the run's durable state), NOT on broker delivery state.
+6. A buffered query that is dispatched directly SHALL go to the workers that a new query to the run would go to. For a run of a worker deployment, those are the workers of the version that serves the run (`service/history/api/queryworkflow/api.go:242-260,338-348 @ v1.32.0`).
+7. THE response to the worker SHALL NOT wait for the dispatch of buffered queries, and the dispatch SHALL NOT depend on whether the worker still waits for the response.
+8. WHEN the workflow task that a query would wait for ends before the query is in the registry, THE system SHALL dispatch the query directly. v1.32.0 looks at the run and buffers the query under one lock (`service/history/api/queryworkflow/api.go:190-204 @ v1.32.0`).
 
 ### Requirement 5: Eager WFT Return with Barrier Check
 
@@ -139,8 +151,9 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 
 1. WHEN a single legacy query is pending for a workflow, THE Edge_Layer SHALL populate the `query` field (field 10) of the Poll_Response with the `WorkflowQuery` proto.
 2. WHEN a `RespondQueryTaskCompleted` request is received, THE Edge_Layer SHALL extract the query result from the request and route it back to the waiting query caller via the retained response channel.
-3. WHEN a `RespondQueryTaskCompleted` request references a query that has no waiting caller (caller timed out), THE Edge_Layer SHALL return a successful response without error.
+3. WHEN an admitted `RespondQueryTaskCompleted` request has a valid token but no live waiter, THE Edge_Layer SHALL return `NOT_FOUND` with “query task not found, or already expired”, including after forwarding.
 4. THE Edge_Layer SHALL support both legacy (`query` field) and modern (`queries` map) query mechanisms, preferring the modern mechanism when the SDK uses it.
+5. WHEN a query token cannot be decoded, THE Edge_Layer SHALL return `INVALID_ARGUMENT` with “Error deserializing task token.” WHEN the decoded token lacks a queue or task ID, THE Edge_Layer SHALL return `INVALID_ARGUMENT` with “Invalid TaskToken.”
 
 ### Requirement 10: Proto Translation for Query Fields
 
@@ -183,9 +196,9 @@ A buffered query with `required_barrier = B` may be attached to a poll response 
 #### Acceptance Criteria
 
 1. WHEN a client calls `QueryWorkflow` after a signal has been acknowledged, THE query SHALL observe the signal's effect (the query's `required_barrier` ensures this).
-2. WHEN the query handler returns a result, THE client SHALL receive the result payloads within the configured timeout.
+2. WHEN the query handler returns a result, THE client SHALL receive the result payloads within the query deadline.
 3. WHEN the query handler fails, THE client SHALL receive a query failure response.
-4. THE query dispatch SHALL produce no workflow state transitions (no new history events, no transition_seq increment).
+4. THE query handler SHALL produce no workflow state transition. WHEN a sticky worker is missing or times out, THE owner SHALL submit a separate guarded cache reset for the running workflow. The reset can advance `transition_seq` without adding any history event.
 
 ### Requirement 14: End-to-End Update Dispatch
 

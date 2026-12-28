@@ -2,16 +2,27 @@
 
 use super::*;
 use crate::{
+    OutboundDeliveryOutcome, OutboundDeliveryReference, OutboundDeliveryTransport,
     activity_timeout::ActivityTrackingEntry,
     discovery::tests::transition,
     nexus::{CompletionCallbackTrackingEntry, NexusTimeoutEntry},
-    outbound::fan_out_measurement::FanOutMeasurement,
+    outbound::{
+        driver::Attempt,
+        fan_out_measurement::FanOutMeasurement,
+        test_repository::{DestinationGate, TestRepository},
+    },
 };
 use anyhow::Context;
-use std::path::Path;
-use tokeira_kernel::{BasicKernel, Kernel, TerminateRequest};
+use std::{
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use tokeira_kernel::{
+    BasicKernel, HistoryEventKind as Event, Kernel, OperationKind, TerminateRequest,
+};
 use tokeira_storage::{
-    DeleteRunRequest, LeaseOutcome, ProjectionImageKey, ProjectionLog, WriteFence,
+    DeleteRunRequest, DeliveryGuard, LeaseOutcome, PairCommitResult, ProjectionImageKey,
+    ProjectionLog, RecoveryError, WriteFence,
     dsql::{DsqlConnectionDirector, DsqlPoolConfig, DsqlStore, MigrationConfig, ReservoirConfig},
 };
 use tokeira_types::WorkflowId;
@@ -69,6 +80,7 @@ async fn purge_contract_runs(
                 let closed = BasicKernel.apply(
                     LoadedRun::Existing(state.clone()),
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "storage contract fixture cleanup".into(),
                         details: None,
                         identity: "fixture".into(),
@@ -163,9 +175,6 @@ async fn acquisition_spans_recovery_pages(activities: bool) -> Result<()> {
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
     let home = ShardId(4094);
-    // This includes outbound preparation. It must finish with no lease held,
-    // before these current-format runs become candidates for a real acquisition.
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     anyhow::ensure!(
         repo.list_recovery_candidates_for_shard(home, None, 1)
             .await?
@@ -468,7 +477,6 @@ async fn workflow_dispatch_live_acquisition_rejects_superseded_tracker_installs(
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let queue = QueueKey {
         namespace_id: NamespaceId::new(),
         task_queue: TaskQueueName("live-acquisition".into()),
@@ -716,7 +724,7 @@ fn workflow_dispatch_live_fenced_repair_final_gate() {
                 .await
                 .unwrap()
                 .into_iter()
-                .filter(|lease| lease.bundle_id == home)
+                .filter(|lease| lease.bundle_id == home && !lease.is_free())
             {
                 if let Some(owner) = lease.owner_node_id {
                     repo.relinquish_bundle(home, owner, lease.epoch)
@@ -754,16 +762,19 @@ fn acquisition_activity(
         start_to_close_timeout: None,
         heartbeat_timeout: None,
         scheduled_at,
+        kept_retry_expiration: None,
         current_attempt_scheduled_at: Some(scheduled_at + time::Duration::hours(1)),
         started_at: None,
         started_event_id: None,
         last_failure: None,
         started_identity: None,
+        worker_versioning: Default::default(),
         retry_last_worker_identity: None,
         heartbeat_details: None,
         cancel_requested: false,
         pause_info: None,
         stamp: 1,
+        pause_request_id: String::new(),
         activity_reset: false,
         reset_heartbeats: false,
         priority: None,
@@ -810,7 +821,6 @@ async fn live_dispatch_observation(lost: Option<TaskKind>) -> Result<()> {
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let request = super::lost_publication_tests::request();
     let queue = QueueKey {
         namespace_id: request.namespace_id,
@@ -949,6 +959,7 @@ async fn child_release_fixture_complete(
         repo,
         start.run_key,
         Command::WorkflowTaskStarted(tokeira_kernel::StartWorkflowTaskRequest {
+            worker_version: None,
             logical_seq: task.logical_seq,
             worker_identity: WorkerIdentity("release-fixture".into()),
             request_id: format!("parent-task:{}", task.logical_seq.0),
@@ -959,6 +970,7 @@ async fn child_release_fixture_complete(
             polled_task_queue: start.task_queue.clone(),
             now: OffsetDateTime::now_utc(),
             target_version_changed_enabled: false,
+            target_revision_number: 0,
             target_deployment_version: None,
         }),
     )
@@ -991,6 +1003,7 @@ async fn child_release_fixture_complete(
             force_new_workflow_task: false,
             limits: Default::default(),
             delivered_update_ids: Vec::new(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::now_utc()),
             now: OffsetDateTime::now_utc(),
@@ -1074,7 +1087,6 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let mut parent = tests::sample_start_request(None, None);
     parent.run_key = RunKey::derive(parent.namespace_id, &parent.workflow_id, parent.run_id);
     parent.workflow_task_timeout = Duration::minutes(5);
@@ -1097,6 +1109,8 @@ async fn child_fan_out_live_starts_every_child() -> Result<()> {
         let commands = children
             .iter()
             .map(|id| WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
+                versioning_override: None,
                 child_workflow_id: id.clone(),
                 namespace_id: parent.namespace_id,
                 namespace: None,
@@ -1223,6 +1237,7 @@ async fn purge_fan_out_runs(
                         repo,
                         key,
                         Command::Terminate(TerminateRequest {
+                            first_execution_run_id: None,
                             reason: "fan-out fixture cleanup".into(),
                             details: None,
                             identity: "fixture".into(),
@@ -1438,7 +1453,6 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
     let log = store.projection_log().clone();
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
-    tokeira_storage::prepare_execution_placement(repo.as_ref()).await?;
     let mut parent = tests::sample_start_request(None, None);
     parent.run_key = RunKey::derive(parent.namespace_id, &parent.workflow_id, parent.run_id);
     parent.workflow_task_timeout = Duration::minutes(5);
@@ -1488,6 +1502,8 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
             repo.as_ref(),
             &parent,
             vec![WorkflowCommand::StartChildWorkflow {
+                inherit_build_id: false,
+                versioning_override: None,
                 child_workflow_id: child.workflow_id.clone(),
                 namespace_id: child.namespace_id,
                 namespace: None,
@@ -1508,7 +1524,12 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
             }],
         )
         .await?;
-        child.parent_initiated_event_id = state.children[&child.workflow_id].initiated_event_id;
+        let (&initiation, pending) = state
+            .children
+            .first_key_value()
+            .expect("single child start");
+        assert_eq!(pending.child_workflow_id, child.workflow_id);
+        child.parent_initiated_event_id = initiation;
         let state = child_release_fixture_apply(
             repo.as_ref(),
             child.run_key,
@@ -1538,6 +1559,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
                 repo.as_ref(),
                 child.run_key,
                 Command::Cancel(tokeira_kernel::CancelRequest {
+                    first_execution_run_id: None,
                     reason: "client cancels before parent close".into(),
                     external_initiator: None,
                     external_initiated_event_id: 0,
@@ -1575,6 +1597,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
                 repo.as_ref(),
                 parent.run_key,
                 Command::Terminate(TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "close before release".into(),
                     details: None,
                     identity: "fixture".into(),
@@ -1715,6 +1738,7 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
                     repo.as_ref(),
                     key,
                     Command::Terminate(TerminateRequest {
+                        first_execution_run_id: None,
                         reason: "fixture cleanup".into(),
                         details: None,
                         identity: "fixture".into(),
@@ -1760,4 +1784,470 @@ async fn child_release_live_case(case: ChildReleaseCase) -> Result<()> {
     let result = finish_cleanup(result, stopped.map_err(Into::into), "runtime shutdown");
     let result = finish_cleanup(result, cleanup, "fixture cleanup");
     finish_cleanup(result, closed, "connection shutdown")
+}
+
+#[derive(Debug)]
+struct ExternalPeer<R> {
+    runtime: TokeiraRuntime<TestRepository<R>>,
+    deliveries: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl<R: RunRepository + std::fmt::Debug + 'static> OutboundDeliveryTransport for ExternalPeer<R> {
+    async fn deliver(
+        &self,
+        reference: OutboundDeliveryReference,
+        _: Option<std::time::Duration>,
+    ) -> Result<OutboundDeliveryOutcome> {
+        self.deliveries.fetch_add(1, Ordering::SeqCst);
+        Ok(self.runtime.deliver_outbound_reference(reference).await)
+    }
+}
+
+// A local retry must reselect the current run and settle only its own receipt.
+#[tokio::test]
+#[ignore = "requires an ephemeral Aurora DSQL database"]
+async fn external_live_local_retries_after_current_run_moves() -> Result<()> {
+    external_live(false).await
+}
+
+// A peer must recheck parentage and preserve the initiation's reason after movement.
+#[tokio::test]
+#[ignore = "requires an ephemeral Aurora DSQL database"]
+async fn external_live_peer_retries_after_current_run_moves() -> Result<()> {
+    external_live(true).await
+}
+
+async fn external_live(peer: bool) -> Result<()> {
+    let Ok(url) = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL") else {
+        return Ok(());
+    };
+    let store = DsqlStore::from_database_url_for_tests(
+        url,
+        DsqlPoolConfig {
+            migration: MigrationConfig {
+                migrations_dir: Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../tokeira-storage/migrations"),
+            },
+            reservoir: ReservoirConfig::default(),
+            shard_count: 8,
+            projection_partition_count: 16,
+            ..Default::default()
+        },
+    )
+    .await?;
+    let log = store.projection_log().clone();
+    let (director, repo, _, _, _) = store.into_parts();
+    let result = external_routes(repo, &log, peer).await;
+    finish_cleanup(result, director.shutdown().await, "connection shutdown")
+}
+
+async fn external_routes<R: RunRepository + LeaseRepository + std::fmt::Debug + 'static>(
+    repo: R,
+    log: &dyn ProjectionLog,
+    peer: bool,
+) -> Result<()> {
+    // Only explicit drives may consume the pending row between the two commits.
+    let repo = Arc::new(TestRepository::held(repo));
+    let runtime = |name: &str| {
+        TokeiraRuntime::new_with_nexus_and_shards(
+            repo.clone(),
+            2,
+            LaneConfig {
+                controller_managed_placement: true,
+                ..Default::default()
+            },
+            TimerScannerConfig::default(),
+            WorkflowTimeoutScannerConfig::default(),
+            ActivityTimeoutScannerConfig::default(),
+            NexusTimeoutScannerConfig::default(),
+            NexusEndpointRegistry::default(),
+            Arc::new(NoopNexusHttpClient),
+            NexusCompletionDeps::default(),
+            8,
+            format!("{name}-{}", Uuid::new_v4()),
+            false,
+        )
+    };
+    let sender = runtime("sender");
+    let receiver = Arc::new(ExternalPeer {
+        runtime: runtime("receiver"),
+        deliveries: AtomicUsize::new(0),
+    });
+    let destination = if peer {
+        sender.set_outbound_delivery_transport(receiver.clone());
+        &receiver.runtime
+    } else {
+        &sender
+    };
+    let homes = [(ShardId(0), &sender), (ShardId(1), destination)];
+    let mut keys = Vec::new();
+    let result = async {
+        for (home, node) in homes {
+            let LeaseOutcome::Acquired { epoch } = repo
+                .inner
+                .try_acquire_bundle(home, node.owner_identity.clone(), "fixture".into())
+                .await?
+            else {
+                anyhow::bail!("fixture home unavailable")
+            };
+            let mut owner = node.shard_owner.write().expect("owner lock");
+            owner.record_acquired(home, epoch);
+            owner.mark_active(home);
+        }
+        for (child_only, matching) in [(true, true), (true, false), (false, false)] {
+            for reason in [None, Some(""), Some("invoice paid ✓")] {
+                for (home, node) in homes {
+                    let epoch = node
+                        .shard_owner
+                        .read()
+                        .expect("owner lock")
+                        .epoch_of(home)
+                        .context("missing fixture epoch")?;
+                    assert_eq!(
+                        repo.inner
+                            .renew_bundle(
+                                home,
+                                node.owner_identity.clone(),
+                                epoch,
+                                "fixture".into(),
+                                None
+                            )
+                            .await?,
+                        LeaseOutcome::Renewed { epoch }
+                    );
+                }
+                let before = receiver.deliveries.load(Ordering::SeqCst);
+                Box::pin(external_race(
+                    &sender, child_only, matching, reason, &mut keys,
+                ))
+                .await?;
+                assert_eq!(
+                    receiver.deliveries.load(Ordering::SeqCst) - before,
+                    if peer { 2 } else { 0 }
+                );
+            }
+        }
+        Ok(())
+    }
+    .await;
+    for node in [&sender, &receiver.runtime] {
+        node.runtime_shutdown.begin_shutdown();
+        node.runtime_shutdown
+            .wait(std::time::Instant::now() + std::time::Duration::from_secs(10))
+            .await?;
+    }
+    for (home, node) in homes {
+        release_contract_lease(&repo.inner, home, &node.owner_identity).await?;
+    }
+    let cleanup = purge_fan_out_runs(&repo.inner, log, &keys, &[ShardId(0), ShardId(1)]).await;
+    finish_cleanup(result, cleanup, "external delivery cleanup")
+}
+
+fn external_start(namespace: NamespaceId, home: ShardId) -> StartRequest {
+    let mut start = tests::sample_start_request(None, None);
+    start.namespace_id = namespace;
+    start.workflow_id = (0..)
+        .map(|i| WorkflowId(format!("external-{}-{i}", start.run_id.0)))
+        .find(|id| execution_home_bundle(namespace.0.as_bytes(), id.0.as_bytes(), 8) == home)
+        .expect("workflow in fixture home");
+    start.run_key = RunKey::derive(namespace, &start.workflow_id, start.run_id);
+    start.workflow_task_timeout = Duration::minutes(5);
+    start
+}
+
+async fn external_race<R: RunRepository + 'static>(
+    sender: &TokeiraRuntime<TestRepository<R>>,
+    child_only: bool,
+    matching: bool,
+    reason: Option<&str>,
+    keys: &mut Vec<(RunKey, ShardId)>,
+) -> Result<()> {
+    let repo = &sender.repo.inner;
+    let ns = NamespaceId::new();
+    let source = external_start(ns, ShardId(0));
+    let mut old = external_start(ns, ShardId(1));
+    old.parent_namespace_id = Some(ns);
+    old.parent_workflow_id = Some(source.workflow_id.clone());
+    old.parent_run_id = Some(source.run_id);
+    old.parent_run_key = Some(source.run_key);
+    old.parent_initiated_event_id = 99;
+    let mut next = old.clone();
+    next.run_id = RunId::new();
+    next.run_key = RunKey::derive(ns, &next.workflow_id, next.run_id);
+    next.original_execution_run_id = Some(next.run_id);
+    next.request.request_id = RequestId("successor".into());
+    keys.extend([
+        (old.run_key, ShardId(1)),
+        (next.run_key, ShardId(1)),
+        (source.run_key, ShardId(0)),
+    ]);
+    if !matching {
+        let other = RunId::new();
+        assert_ne!(other, source.run_id);
+        next.parent_run_id = Some(other);
+        next.parent_run_key = Some(RunKey::derive(ns, &source.workflow_id, other));
+    }
+    child_release_fixture_apply(repo, source.run_key, Command::Start(source.clone())).await?;
+    let incumbent =
+        child_release_fixture_apply(repo, old.run_key, Command::Start(old.clone())).await?;
+    let command = match reason {
+        None => WorkflowCommand::SignalExternalWorkflowExecution {
+            child_workflow_only: child_only,
+            target_namespace_id: ns,
+            target_namespace: None,
+            target_workflow_id: old.workflow_id.clone(),
+            target_run_id: None,
+            signal_name: "invoice".into(),
+            input: Payloads::default(),
+            header: None,
+            control: "s".into(),
+        },
+        Some(text) => WorkflowCommand::RequestCancelExternalWorkflowExecution {
+            reason: text.into(),
+            child_workflow_only: child_only,
+            target_namespace_id: ns,
+            target_namespace: None,
+            target_workflow_id: old.workflow_id.clone(),
+            target_run_id: None,
+            control: "c".into(),
+        },
+    };
+    let pending = child_release_fixture_complete(repo, &source, vec![command]).await?;
+    let mut rows = tokeira_storage::derive_operations(&pending, ShardId(0))?;
+    assert_eq!(rows.len(), 1);
+    let row = rows.pop().expect("one operation");
+    let id = row.incarnation.key.initiating_event;
+    let signal = reason.is_none();
+    assert_eq!(
+        row.incarnation.key.kind,
+        if signal {
+            OperationKind::ExternalSignal
+        } else {
+            OperationKind::ExternalCancel
+        }
+    );
+    let initiation = repo
+        .read_history_event(source.run_key, id)
+        .await?
+        .context("missing initiation")?;
+    assert_eq!(initiation.kind.child_workflow_only(), child_only);
+    if let Some(text) = reason {
+        assert_eq!(initiation.kind.external_cancel_reason(), text);
+        assert_eq!(
+            matches!(
+                initiation.kind,
+                Event::RequestCancelExternalWorkflowExecutionInitiatedWithReason { .. }
+            ),
+            !text.is_empty()
+        );
+    }
+    let request = RequestId(format!(
+        "ext-{}-{:?}-{id}",
+        if signal { "signal" } else { "cancel" },
+        source.run_key
+    ));
+    let execution = ExecutionRef {
+        namespace_id: ns,
+        workflow_id: old.workflow_id.clone(),
+        run_id: None,
+    };
+    let drive = || {
+        sender.outbound_publisher.drive_outbound_operation(
+            row.clone(),
+            Attempt::capture(&sender.shard_owner, ShardId(0)).expect("source acquisition"),
+            &sender.shard_owner,
+        )
+    };
+    let (entered, guard) = oneshot::channel();
+    let (resume, release) = oneshot::channel();
+    *sender.repo.destination_gate.lock().expect("gate lock") = Some(DestinationGate {
+        entered,
+        resume: release,
+    });
+    let first = drive();
+    tokio::pin!(first);
+    let observed = tokio::select! {
+        result = &mut first => anyhow::bail!("delivery missed the commit gate: {result:?}"),
+        guard = guard => guard?,
+    };
+    assert_eq!(
+        observed,
+        DeliveryGuard::CurrentOperation {
+            incarnation: row.incarnation,
+            expected_current: Some(old.run_key)
+        }
+    );
+    let closing = BasicKernel.apply(
+        LoadedRun::Existing(incumbent),
+        Command::Terminate(TerminateRequest {
+            first_execution_run_id: None,
+            reason: "replaced".into(),
+            details: None,
+            identity: "fixture".into(),
+            links: vec![],
+            request: RequestContext::unattributed(old.now),
+            now: old.now,
+        }),
+    )?;
+    let start = BasicKernel.apply(LoadedRun::Absent, Command::Start(next.clone()))?;
+    assert!(matches!(
+        repo.commit_transition_pair(
+            old.run_key,
+            closing,
+            next.run_key,
+            start,
+            WriteFence::Unfenced
+        )
+        .await?,
+        PairCommitResult::Applied { .. }
+    ));
+    let closed = repo.read_history(old.run_key, 0, 100).await?;
+    assert!(matches!(
+        closed.last().context("old history missing")?.kind,
+        Event::WorkflowExecutionTerminated { .. }
+    ));
+    assert_eq!(
+        repo.find_latest_run(ns, &old.workflow_id).await?,
+        Some(next.run_key)
+    );
+    resume.send(()).expect("held delivery");
+    assert!(matches!(
+        first
+            .await
+            .expect_err("obsolete destination")
+            .downcast_ref::<RecoveryError>(),
+        Some(RecoveryError::Obsolete)
+    ));
+    assert_eq!(
+        repo.load_run(source.run_key).await?,
+        LoadedRun::Existing(pending.clone())
+    );
+    assert!(
+        repo.lookup_request_dedupe(&execution, &request)
+            .await?
+            .is_none()
+    );
+
+    let accepted = !child_only || matching;
+    if accepted {
+        // Interrupt only the source acknowledgement. Rediscovery must use the
+        // exact destination receipt without issuing a third delivery.
+        sender.repo.fail_outbound_before.store(32, Ordering::SeqCst);
+        assert!(
+            drive()
+                .await
+                .expect_err("interrupted acknowledgement")
+                .to_string()
+                .contains("injected interruption")
+        );
+        assert_eq!(
+            repo.load_run(source.run_key).await?,
+            LoadedRun::Existing(pending.clone())
+        );
+        let receipt = repo
+            .lookup_request_dedupe(&execution, &request)
+            .await?
+            .context("destination receipt")?;
+        assert_eq!(receipt.run_key, next.run_key);
+        assert_eq!(
+            receipt
+                .outbound_origin
+                .context("missing receipt origin")?
+                .incarnation,
+            row.incarnation
+        );
+    }
+    drive().await?;
+    let reads = std::mem::take(&mut *sender.repo.point_reads.lock().expect("read log lock"));
+    assert_eq!(reads, [(source.run_key, id); 2]);
+    assert_eq!(
+        repo.lookup_request_dedupe(&execution, &request)
+            .await?
+            .is_some(),
+        accepted
+    );
+    assert_eq!(repo.read_history(old.run_key, 0, 100).await?, closed);
+    let LoadedRun::Existing(obsolete) = repo.load_run(old.run_key).await? else {
+        anyhow::bail!("missing predecessor")
+    };
+    assert_eq!(obsolete.signal_count, 0);
+    assert!(!obsolete.cancel_requested);
+    let LoadedRun::Existing(target) = repo.load_run(next.run_key).await? else {
+        anyhow::bail!("missing successor")
+    };
+    assert_eq!(target.signal_count, u64::from(signal && accepted));
+    assert_eq!(target.cancel_requested, !signal && accepted);
+    let history = repo.read_history(next.run_key, 0, 100).await?;
+    assert!(!history.is_empty());
+    let effects: Vec<_> = history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            Event::WorkflowExecutionSignaled { signal_name, .. } => Some((signal_name.as_str(), 0)),
+            Event::WorkflowExecutionCancelRequested {
+                reason,
+                external_initiated_event_id,
+                ..
+            } => Some((reason.as_str(), *external_initiated_event_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        effects,
+        accepted
+            .then_some((reason.unwrap_or("invoice"), if signal { 0 } else { id }))
+            .into_iter()
+            .collect::<Vec<_>>()
+    );
+    let source_history = repo.read_history(source.run_key, 0, 100).await?;
+    assert_eq!(
+        source_history.iter().find(|e| e.event_id == id),
+        Some(&initiation)
+    );
+    let outcomes: Vec<_> = source_history
+        .iter()
+        .filter_map(|event| match &event.kind {
+            Event::ExternalWorkflowExecutionSignaledV2 {
+                initiated_event_id, ..
+            } => Some((*initiated_event_id, true, true)),
+            Event::ExternalWorkflowExecutionCancelRequested {
+                initiated_event_id, ..
+            } => Some((*initiated_event_id, false, true)),
+            Event::SignalExternalWorkflowExecutionFailedV2 {
+                initiated_event_id,
+                cause,
+                ..
+            }
+            | Event::RequestCancelExternalWorkflowExecutionFailedV2 {
+                initiated_event_id,
+                cause,
+                ..
+            } => {
+                assert_eq!(cause, "EXTERNAL_WORKFLOW_EXECUTION_NOT_FOUND");
+                Some((
+                    *initiated_event_id,
+                    matches!(
+                        event.kind,
+                        Event::SignalExternalWorkflowExecutionFailedV2 { .. }
+                    ),
+                    false,
+                ))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(outcomes, [(id, signal, accepted)]);
+    assert!(matches!(
+        drive()
+            .await
+            .expect_err("settled operation")
+            .downcast_ref::<RecoveryError>(),
+        Some(RecoveryError::Obsolete)
+    ));
+    assert_eq!(
+        repo.read_history(source.run_key, 0, 100).await?,
+        source_history
+    );
+    assert_eq!(repo.read_history(next.run_key, 0, 100).await?, history);
+    Ok(())
 }

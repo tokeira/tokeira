@@ -42,10 +42,22 @@ impl<K, V> Entries for BTreeMap<K, V> {
 }
 
 /// Each map with a number of its entries, where that is not zero. It names
-/// every field of the store, so that a new map can't be forgotten.
+/// every field of the store, so that a new map can't be forgotten. The three
+/// that it names itself are for tests of other crates.
 macro_rules! maps_with {
     ($state:expr, $number:ident, maps: [$($map:ident)+], others: [$($other:ident)+]) => {{
-        let StoreState { $($map,)+ $($other: _,)+ } = $state;
+        let StoreState {
+            $($map,)+
+            $($other: _,)+
+            #[cfg(feature = "test-support")]
+            refuse_next_pair: _,
+            #[cfg(feature = "test-support")]
+            state_blobs: _,
+            #[cfg(feature = "test-support")]
+            reported: _,
+            #[cfg(feature = "test-support")]
+            history_blobs: _,
+        } = $state;
         [$((stringify!($map), $number($map))),+]
             .into_iter()
             .filter(|(_, entries)| *entries > 0)
@@ -65,18 +77,19 @@ async fn maps_with(
             current_open current_execution execution_index runs retained_runs
             workflow_dispatch outbound_operations outbound_intents preparations
             successor_reservations history_size worker_deployments workflow_rules
-            namespaces task_queue_configs worker_task_provenance
+            namespaces nexus_endpoints batch_operations batch_operation_parts
+            schedules schedule_values task_queue_configs worker_task_provenance
             deployment_token_hwm history history_principals request_dedupe
-            transition_audit projection_log latest_projection_keys bundle_leases
-            bundle_lease_expiries activity_dispatch conflict_injections
-            timer_bucket placement_columns run_shard_map bulk_writes
+            transition_audit history_sequences projection_log
+            latest_projection_keys bundle_leases bundle_lease_expiries
+            bundle_lease_versions activity_dispatch conflict_injections
+            timer_bucket run_shard_map bulk_writes
         ],
         others: [
-            outbound_upgrade projection_image_lookups routing_generation
-            budget_version dispatch_backlog conflict_policy placement_progress
-            shard_count bulk_write_failure history_event_read_failures
-            pair_failure modeled_transactions outbound_budget
-            modeled_outbound_transactions
+            outbound_upgrade projection_image_lookups upgrade routing_generation
+            budget_version dispatch_backlog conflict_policy shard_count
+            bulk_write_failure history_event_read_failures pair_failure
+            modeled_transactions outbound_budget modeled_outbound_transactions
         ]
     )
 }

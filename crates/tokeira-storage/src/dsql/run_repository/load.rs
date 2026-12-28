@@ -4,6 +4,7 @@
 
 use crate::{ProjectionImageKey, dsql::projection_image_parts};
 use sqlx::PgConnection;
+use tracing::{Span, debug_span};
 
 use super::{
     run_value_parts::{self, StoredBatchRow, WholeBatch},
@@ -14,9 +15,64 @@ use super::{
 const READ_HOT_STATE: &str =
     "SELECT state_data, history_size_bytes, state_parts FROM workflow_hot WHERE run_key = $1";
 
+/// V004 gives each run one non-null `transition_seq`. No secondary index
+/// carries it, whereas any of them can cover `SELECT 1` or `SELECT run_key`.
+/// Boolean guards must consume the scalar with `IS NOT NULL` because
+/// `EXISTS` can discard its projection and scan the recovery index again.
+pub(super) const PROBE_HOT_RUN: &str = "SELECT transition_seq FROM workflow_hot WHERE run_key = $1";
+
+/// The two columns a run's shard follows from. `transition_seq` isn't used: it
+/// keeps the read on the primary key, as [`PROBE_HOT_RUN`] explains.
+pub(super) const READ_RUN_IDENTITY: &str =
+    "SELECT namespace_id, workflow_id, transition_seq FROM workflow_hot WHERE run_key = $1";
+
+/// DSQL treats `FOR UPDATE` as a write of the matching row for conflict
+/// detection. Both publication paths fence that row by run key. An absent
+/// row still needs the separate creation claim.
+pub(super) const LOCK_HOT_RUN: &str =
+    "SELECT transition_seq FROM workflow_hot WHERE run_key = $1 FOR UPDATE";
+
+/// The shard alone is covered by the recovery and shard indexes.
+#[cfg(test)]
+pub(super) const READ_HOT_SHARD: &str =
+    "SELECT shard_id, transition_seq FROM workflow_hot WHERE run_key = $1";
+
+/// Bind both primary keys so even a hash join builds from at most one
+/// reservation. Publication moves the pointer and removes that reservation
+/// together, so a single statement sees the successor on either side.
+pub(super) const LOOKUP_CURRENT_RUN: &str = "SELECT c.run_key, r.successor_run_key
+     FROM current_execution c LEFT JOIN successor_reservation r
+       ON r.key = $1 AND r.predecessor_run_key = c.run_key
+     WHERE c.key = $1";
+
+/// V004 makes `transition_seq` non-null, so the scalar is null only on a
+/// miss. Only the primary index covers it. Selecting just `run_key` lets
+/// DSQL scan V073's recovery index and filter on its trailing column.
+/// CASE skips the reservation on a hit, including a closed historical run.
+/// On a miss the reservation alone suffices. It fences pointer writers until
+/// publication, and `successor::freeze` requires a different successor key.
+/// Thus a different result is the reserved run's predecessor in this snapshot.
+pub(super) const LOOKUP_NAMED_RUN: &str = "SELECT CASE
+        WHEN (SELECT transition_seq FROM workflow_hot WHERE run_key = $1) IS NOT NULL
+        THEN $1
+        ELSE (SELECT predecessor_run_key FROM successor_reservation
+              WHERE key = $2 AND successor_run_key = $1)
+     END";
+
 const READ_LEGACY_PROJECTION: &str =
     "SELECT partition_id, fanout, run_key, transition_seq, context_data, context_parts
     FROM projection_log WHERE run_key = $1 ORDER BY transition_seq DESC LIMIT 1";
+
+/// A run's newest entry in the partition that this store's writers put it in. These
+/// are the first three columns of the primary key, so the entries of other runs aren't
+/// read, however many wait.
+pub(super) const READ_PENDING_PROJECTION: &str =
+    "SELECT partition_id, fanout, run_key, transition_seq, context_data, context_parts
+    FROM projection_log WHERE partition_id = $1 AND fanout = $2 AND run_key = $3
+    ORDER BY transition_seq DESC LIMIT 1";
+
+/// The columns of both reads above.
+type PendingRow = (i32, i16, Uuid, i64, Vec<u8>, Option<i32>);
 
 /// A workflow run's applied `TemporalUsedWorkerDeploymentVersions` value: the one the
 /// visibility store keeps for the attribute at the row's version
@@ -84,6 +140,15 @@ const HISTORY_BATCH_PAGE: usize = 64;
 pub(super) const READ_HISTORY_EVENT_BATCH_SQL: &str = "
     SELECT first_event_id, last_event_id, transition_seq, events_data, events_parts,
         principals_data, principals_parts
+    FROM history_batch
+    WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4) AND first_event_id <= $2
+    ORDER BY first_event_id DESC
+    LIMIT 1";
+
+/// A reset only needs to identify the writing transition. Keep the seek and
+/// publication fence of [`READ_HISTORY_EVENT_BATCH_SQL`] without fetching payloads.
+pub(super) const READ_HISTORY_EVENT_SEQUENCE_SQL: &str = "
+    SELECT last_event_id, transition_seq
     FROM history_batch
     WHERE run_key = $1 AND NOT EXISTS (SELECT 1 FROM run_preparation WHERE target_run_key = $1 AND phase < 4) AND first_event_id <= $2
     ORDER BY first_event_id DESC
@@ -173,14 +238,119 @@ impl BatchRead {
     }
 }
 
+/// The run's newest entry in any partition. The seed of an old state and the deletion of
+/// a run that is gone may have been written under another partition count, so this reads
+/// the whole log.
+async fn seed_image(
+    connection: &mut PgConnection,
+    run_key: RunKey,
+) -> Result<Option<ProjectionRecord>> {
+    let row = sqlx::query_as::<_, PendingRow>(READ_LEGACY_PROJECTION)
+        .bind(run_key.0)
+        .fetch_optional(&mut *connection)
+        .await
+        .with_context(|| format!("read the whole projection log for run {}", run_key.0))?;
+    whole_image(connection, run_key, row).await
+}
+
+/// Join and decode the entry in `row`, in the snapshot that read it.
+async fn whole_image(
+    connection: &mut PgConnection,
+    run_key: RunKey,
+    row: Option<PendingRow>,
+) -> Result<Option<ProjectionRecord>> {
+    let previous = if let Some((partition, fanout, key, seq, data, count)) = row {
+        let image_key = ProjectionImageKey {
+            run_key: RunKey(key),
+            transition_seq: TransitionSeq(convert::u64_from_i64(seq, "projection transition_seq")?),
+        };
+        let data =
+            projection_image_parts::join(connection, partition, fanout, image_key, data, count)
+                .await?;
+        Some(ProjectionRecord {
+            partition_id: convert::u32_from_i32(partition, "projection partition_id")?,
+            fanout: u16::try_from(fanout)?,
+            run_key: image_key.run_key,
+            transition_seq: image_key.transition_seq,
+            context: codec::decode_projection_context(&data).with_context(|| {
+                format!("decode the newest projection image of run {}", run_key.0)
+            })?,
+        })
+    } else {
+        None
+    };
+    Ok(previous)
+}
+
 impl DsqlRunRepository {
+    /// Build the full visibility image of the run's present state, reading in `class`.
+    ///
+    /// The run may go on at once, so publish the image only through the sink, which
+    /// keeps a newer one. The ordinary load joins split state and seeds the deployment
+    /// accumulator in its read snapshot.
+    pub async fn workflow_visibility_image(
+        &self,
+        key: RunKey,
+        class: DbClass,
+    ) -> Result<Option<ProjectionRecord>> {
+        // No span: the load's own names the operation.
+        let load = in_operation(Span::none(), self.do_load_run_with_stats(key, class));
+        let (loaded, stats) = load.await?;
+        let LoadedRun::Existing(state) = loaded else {
+            return Ok(None);
+        };
+        Ok(Some(ProjectionRecord {
+            partition_id: partition_for(key, self.projection_partition_count),
+            fanout: PROJECTION_FANOUT as u16,
+            run_key: state.run_key,
+            transition_seq: state.transition_seq,
+            context: prepare_workflow_projection(&state, stats.history_size_bytes)?,
+        }))
+    }
+
+    /// Read the run's newest image that no projector has applied yet, in `class`: a
+    /// deletion's too, whose hot row is gone. The caller must validate its identity and
+    /// version before applying it.
+    ///
+    /// It looks in the partition that this store's writers use. A writer with another
+    /// partition count may have put the image elsewhere. With `anywhere` it is found
+    /// there too, at the cost of reading the whole log when the own partition has none.
+    pub async fn pending_visibility_image(
+        &self,
+        key: RunKey,
+        class: DbClass,
+        anywhere: bool,
+    ) -> Result<Option<ProjectionRecord>> {
+        let partition = i32::try_from(partition_for(key, self.projection_partition_count))?;
+        in_operation(debug_span!("dsql.pending_visibility_image"), async {
+            let mut permit = self.director.acquire(class).await?;
+            // The image and its other parts must come from one snapshot: a projector
+            // deletes both once it has applied them.
+            let mut tx = permit.begin_read_only().await?;
+            let row = sqlx::query_as::<_, PendingRow>(READ_PENDING_PROJECTION)
+                .bind(partition)
+                .bind(PROJECTION_FANOUT)
+                .bind(key.0)
+                .fetch_optional(&mut *tx)
+                .await
+                .with_context(|| format!("read the pending projection image of run {}", key.0))?;
+            let pending = if row.is_none() && anywhere {
+                seed_image(&mut tx, key).await?
+            } else {
+                whole_image(&mut tx, key, row).await?
+            };
+            tx.commit().await?;
+            Ok(pending)
+        })
+        .await
+    }
+
     #[instrument(name = "dsql.resolve_execution", skip(self), fields(namespace_id = %execution.namespace_id.0, workflow_id = %execution.workflow_id.0))]
     pub(super) async fn do_resolve_execution(
         &self,
         execution: &ExecutionRef,
     ) -> Result<Option<RunKey>> {
-        record_dsql_operation!(self, "resolve_execution", None, {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
+        record_dsql_read!(self, "resolve_execution", None, |permit| {
             if let Some(requested_run_id) = execution.run_id {
                 // Explicit run IDs do not use `current_execution`; that row is
                 // intentionally replaced by newer runs of the same workflow.
@@ -189,11 +359,10 @@ impl DsqlRunRepository {
                     &execution.workflow_id,
                     requested_run_id,
                 );
-                let row =
-                    sqlx::query_as::<_, (i32,)>("SELECT 1 FROM workflow_hot WHERE run_key = $1")
-                        .bind(run_key.0)
-                        .fetch_optional(permit.connection()?)
-                        .await?;
+                let row = sqlx::query(PROBE_HOT_RUN)
+                    .bind(run_key.0)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
                 return Ok(row.map(|_| run_key));
             }
 
@@ -215,8 +384,7 @@ impl DsqlRunRepository {
         namespace_id: NamespaceId,
         workflow_id: &WorkflowId,
     ) -> Result<Option<RunKey>> {
-        record_dsql_operation!(self, "find_latest_run", None, {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
+        record_dsql_read!(self, "find_latest_run", None, |permit| {
             let key = Self::current_execution_key(namespace_id, workflow_id);
             // `current_execution` is the latest-run pointer even after the run is
             // closed. Only `resolve_execution(None)` filters this row to open runs.
@@ -231,17 +399,47 @@ impl DsqlRunRepository {
         })
     }
 
+    pub(super) async fn do_lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        record_dsql_read!(self, "lookup_run", None, |permit| {
+            let key = Self::current_execution_key(namespace_id, workflow_id);
+            if let Some(id) = run_id {
+                let requested = RunKey::derive(namespace_id, workflow_id, id);
+                let published = sqlx::query_scalar::<_, Option<Uuid>>(LOOKUP_NAMED_RUN)
+                    .bind(requested.0)
+                    .bind(key)
+                    .fetch_one(permit.connection()?)
+                    .await?;
+                return Ok(published.map(|published| RunLookup {
+                    published: RunKey(published),
+                    reserved: (published != requested.0).then_some(requested),
+                }));
+            }
+            let row = sqlx::query_as::<_, (Uuid, Option<Uuid>)>(LOOKUP_CURRENT_RUN)
+                .bind(key)
+                .fetch_optional(permit.connection()?)
+                .await?;
+            Ok(row.map(|(published, reserved)| RunLookup {
+                published: RunKey(published),
+                reserved: reserved.map(RunKey),
+            }))
+        })
+    }
+
     #[instrument(name = "dsql.list_runs_for_namespace", skip(self), fields(namespace_id = %namespace_id.0))]
     pub(super) async fn do_list_runs_for_namespace(
         &self,
         namespace_id: NamespaceId,
     ) -> Result<Vec<RunKey>> {
-        record_dsql_operation!(self, "list_runs_for_namespace", None, {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
+        record_dsql_read!(self, "list_runs_for_namespace", None, |permit| {
             // Namespace reclaim reads the authoritative hot table rather than
             // visibility: deletion must also find runs whose projection row is
             // delayed or missing (`deleteWorkflowExecutions`,
-            // `service/worker/deletenamespace/reclaimresources/workflow.go @ v1.31.0`).
+            // `service/worker/deletenamespace/reclaimresources/workflow.go @ v1.32.0`).
             let rows = sqlx::query_as::<_, (Uuid,)>(
                 "SELECT run_key FROM workflow_hot
                  WHERE namespace_id = $1
@@ -257,19 +455,37 @@ impl DsqlRunRepository {
 
     #[instrument(name = "dsql.load_run", skip(self), fields(run_key = %run_key.0))]
     pub(super) async fn do_load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
-        self.do_load_run_with_stats(run_key)
+        self.do_load_run_with_stats(run_key, DbClass::Read)
             .await
             .map(|(loaded, _)| loaded)
     }
 
-    #[instrument(name = "dsql.load_run_with_stats", skip(self), fields(run_key = %run_key.0))]
+    #[instrument(name = "dsql.load_run_identity", skip(self), fields(run_key = %run_key.0))]
+    pub(super) async fn do_load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        crate::read_probe::identity(run_key);
+        record_dsql_operation!(self, "load_run_identity", None, {
+            let mut permit = self.director.acquire(DbClass::Read).await?;
+            crate::read_probe::sql(run_key, "sql/run-identity");
+            let row = sqlx::query_as::<_, (Uuid, String, i64)>(READ_RUN_IDENTITY)
+                .bind(run_key.0)
+                .fetch_optional(permit.connection()?)
+                .await?;
+            Ok(row.map(|(namespace, workflow, _)| (NamespaceId(namespace), WorkflowId(workflow))))
+        })
+    }
+
+    #[instrument(name = "dsql.load_run_with_stats", skip(self, class), fields(run_key = %run_key.0))]
     pub(super) async fn do_load_run_with_stats(
         &self,
         run_key: RunKey,
+        class: DbClass,
     ) -> Result<(LoadedRun, crate::RunHistoryStats)> {
         crate::read_probe::logical(run_key);
-        record_dsql_operation!(self, "load_run", Some(self.shard_for_run_key(run_key)), {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
+        let shard = Some(self.shard_for_run_key(run_key));
+        record_dsql_read!(self, "load_run", shard, class, |permit| {
             let connection = permit.connection()?;
             crate::read_probe::sql(run_key, "sql/hot-state-fast");
             let row = sqlx::query_as::<_, (Vec<u8>, Option<i64>, Option<i32>)>(READ_HOT_STATE)
@@ -336,39 +552,7 @@ impl DsqlRunRepository {
                 // Historical rows can belong to a different partition count. Do
                 // not hide newer-than-state rows: the seed validator must see them.
                 crate::read_probe::sql(run_key, "sql/projection-seed");
-                let row = sqlx::query_as::<_, (i32, i16, Uuid, i64, Vec<u8>, Option<i32>)>(
-                    READ_LEGACY_PROJECTION,
-                )
-                .bind(run_key.0)
-                .fetch_optional(&mut *tx)
-                .await
-                .with_context(|| {
-                    format!("read projection accumulator seed for run {}", run_key.0)
-                })?;
-                let previous = if let Some((partition, fanout, key, seq, data, count)) = row {
-                    let image_key = ProjectionImageKey {
-                        run_key: RunKey(key),
-                        transition_seq: TransitionSeq(convert::u64_from_i64(
-                            seq,
-                            "projection transition_seq",
-                        )?),
-                    };
-                    let data = projection_image_parts::join(
-                        &mut tx, partition, fanout, image_key, data, count,
-                    )
-                    .await?;
-                    Some(ProjectionRecord {
-                        partition_id: convert::u32_from_i32(partition, "projection partition_id")?,
-                        fanout: u16::try_from(fanout)?,
-                        run_key: image_key.run_key,
-                        transition_seq: image_key.transition_seq,
-                        context: codec::decode_projection_context(&data).with_context(|| {
-                            format!("decode projection accumulator seed for run {}", run_key.0)
-                        })?,
-                    })
-                } else {
-                    None
-                };
+                let previous = seed_image(&mut tx, run_key).await?;
                 // Once the projector deletes a run's applied images, its visibility row,
                 // read in this snapshot, holds the newest one's list.
                 crate::read_probe::sql(run_key, "sql/applied-projection-seed");
@@ -447,34 +631,81 @@ impl DsqlRunRepository {
             .collect())
     }
 
+    /// A seek beyond the end still finds the last batch. Its upper bound
+    /// distinguishes a missing event from one written by that transition.
+    pub(super) async fn do_history_event_sequence(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Option<TransitionSeq>> {
+        record_dsql_read!(
+            self,
+            "history_event_sequence",
+            Some(self.shard_for_run_key(run_key)),
+            |permit| {
+                let row = sqlx::query_as::<_, (i64, i64)>(READ_HISTORY_EVENT_SEQUENCE_SQL)
+                    .bind(run_key.0)
+                    .bind(event_id)
+                    .fetch_optional(permit.connection()?)
+                    .await?;
+                metrics::record_dsql_rows_read(
+                    "history_event_sequence",
+                    usize::from(row.is_some()),
+                );
+                match row {
+                    Some((last, seq)) if event_id <= last => Ok(Some(TransitionSeq(
+                        convert::u64_from_i64(seq, "history transition_seq")?,
+                    ))),
+                    _ => Ok(None),
+                }
+            }
+        )
+    }
+
     #[instrument(name = "dsql.read_history_event", skip(self), fields(run_key = %run_key.0, event_id))]
     pub(super) async fn do_read_history_event(
         &self,
         run_key: RunKey,
         event_id: i64,
     ) -> Result<Option<HistoryEvent>> {
-        record_dsql_operation!(
-            self,
-            "read_history_event",
-            Some(self.shard_for_run_key(run_key)),
-            {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
-                let (read, batches) = BatchRead::Event(event_id)
-                    .whole(&mut permit, run_key)
-                    .await?;
-                metrics::record_dsql_rows_read("read_history_event", read);
-                let Some(batch) = batches.into_iter().next() else {
-                    return Ok(None);
-                };
+        Ok(self
+            .batch_of_event("read_history_event", run_key, event_id)
+            .await?
+            .into_iter()
+            .find(|event| event.event_id == event_id))
+    }
+
+    #[instrument(name = "dsql.read_history_batch", skip(self), fields(run_key = %run_key.0, event_id))]
+    pub(super) async fn do_read_history_batch(
+        &self,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        self.batch_of_event("read_history_batch", run_key, event_id)
+            .await
+    }
+
+    /// The events of the one batch that holds `event_id`, read as `operation`.
+    async fn batch_of_event(
+        &self,
+        operation: &'static str,
+        run_key: RunKey,
+        event_id: i64,
+    ) -> Result<Vec<HistoryEvent>> {
+        let shard = Some(self.shard_for_run_key(run_key));
+        record_dsql_read!(self, operation, shard, |permit| {
+            let (read, batches) = BatchRead::Event(event_id)
+                .whole(&mut permit, run_key)
+                .await?;
+            metrics::record_dsql_rows_read(operation, read);
+            match batches.into_iter().next() {
                 // An id past the end of the history finds the last batch.
-                if event_id > batch.last_event_id {
-                    return Ok(None);
+                Some(batch) if event_id <= batch.last_event_id => {
+                    codec::decode_history_events(run_key, &batch.events_data)
                 }
-                Ok(codec::decode_history_events(run_key, &batch.events_data)?
-                    .into_iter()
-                    .find(|event| event.event_id == event_id))
+                _ => Ok(Vec::new()),
             }
-        )
+        })
     }
 
     #[instrument(name = "dsql.read_attributed_history", skip(self), fields(run_key = %run_key.0, after_event_id, limit))]
@@ -484,17 +715,14 @@ impl DsqlRunRepository {
         after_event_id: i64,
         limit: usize,
     ) -> Result<Vec<AttributedHistoryEvent>> {
-        let result = record_dsql_operation!(
-            self,
-            "read_history",
-            Some(self.shard_for_run_key(run_key)),
-            {
-                if limit == 0 {
-                    metrics::record_dsql_rows_read("read_history", 0);
-                    return Ok(Vec::new());
-                }
+        let shard = Some(self.shard_for_run_key(run_key));
+        let result = record_dsql_operation!(self, "read_history", shard, {
+            if limit == 0 {
+                metrics::record_dsql_rows_read("read_history", 0);
+                return Ok(Vec::new());
+            }
 
-                let mut permit = self.director.acquire(DbClass::Read).await?;
+            repeat_read!(self.director, |permit| {
                 // History is stored in transition batches. A batch may straddle
                 // `after_event_id`, so decoding and per-event filtering remain in Rust.
                 // Batches come a page at a time, each statement continuing after the
@@ -536,8 +764,8 @@ impl DsqlRunRepository {
                 }
                 metrics::record_dsql_rows_read("read_history", rows_read);
                 Ok(events)
-            }
-        );
+            })
+        });
         if let Ok(events) = &result {
             metrics::record_read_history_events(events.len());
         }
@@ -550,8 +778,7 @@ impl DsqlRunRepository {
         execution: &ExecutionRef,
         request_id: &RequestId,
     ) -> Result<Option<RequestRecord>> {
-        record_dsql_operation!(self, "lookup_request_dedupe", None, {
-            let mut permit = self.director.acquire(DbClass::Read).await?;
+        record_dsql_read!(self, "lookup_request_dedupe", None, |permit| {
             let key = Self::request_dedupe_key(
                 execution.namespace_id,
                 &execution.workflow_id,
@@ -632,12 +859,11 @@ impl DsqlRunRepository {
         &self,
         run_key: RunKey,
     ) -> Result<Vec<TransitionAuditRecord>> {
-        record_dsql_operation!(
+        record_dsql_read!(
             self,
             "read_transition_audit",
             Some(self.shard_for_run_key(run_key)),
-            {
-                let mut permit = self.director.acquire(DbClass::Read).await?;
+            |permit| {
                 let (_, batches) = BatchRead::All.whole(&mut permit, run_key).await?;
 
                 batches
@@ -698,6 +924,8 @@ mod attribution_tests {
 
     fn event(event_id: i64) -> HistoryEvent {
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id,
             happened_at: OffsetDateTime::UNIX_EPOCH,
             kind: HistoryEventKind::WorkflowTaskScheduled {

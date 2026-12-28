@@ -12,6 +12,12 @@
 //! to check. A script that runs out of patience on a call records that it
 //! gave up and returns `Ok`, so the trace, not an error, shows how far the
 //! run got.
+//!
+//! The workload of an upgrade is in `workload/upgrade.rs`. It checks the
+//! histories itself and returns an error, because a run of it has one right end
+//! only.
+
+pub(crate) mod upgrade;
 
 use std::{
     collections::BTreeSet,
@@ -40,6 +46,7 @@ use tokeira_proto::{
         StartWorkflowExecutionRequest, workflow_service_client::WorkflowServiceClient,
     },
 };
+use tokeira_storage::{BundleLease, InMemoryStore, LeaseRepository as _};
 use tokeira_types::{
     IncarnationId, RoutingSnapshot, ShardId, TaskKind, WorkflowId, bundle_for_partition,
     queue_partition_for, workflow_queue_partition,
@@ -55,7 +62,7 @@ use crate::{
         BUNDLES, LEASE, NODE, NODES, PARTITIONS, controller_connection, controller_endpoint,
         placement_config,
     },
-    turmoil_connector,
+    turmoil_channel,
 };
 
 /// How long the timer in [`timer`] runs, in simulated time.
@@ -135,13 +142,15 @@ pub async fn one_activity(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> {
 
 /// One activity on the cluster. The workflow is homed on the node that is
 /// not its task queue's home, so its tasks start across nodes, and the queue
-/// is chosen as `placement` asks.
+/// is chosen as `placement` asks. `store` is the cluster's
+/// ([`Run::store`](crate::topology::Run::store)).
 pub async fn one_activity_across_nodes(
     trace: Arc<Mutex<Trace>>,
+    store: InMemoryStore,
     placement: QueuePlacement,
 ) -> anyhow::Result<()> {
     let worker = Worker::new(&NODES, trace)?;
-    let routing = settled_placement().await?;
+    let routing = settled_placement(&store).await?;
     let snapshot = routing.snapshot();
     worker.observe(describe_placement(&snapshot));
     let (queue, edge_host, home_host) = pick_queue(&routing, &snapshot, placement, "").await?;
@@ -165,9 +174,12 @@ pub async fn one_activity_across_nodes(
 /// restart of the node or of the controller has had time to settle. Then it
 /// starts the workflow and completes it on its first task. Whether it gets
 /// that far shows whether some node serves the home.
-pub async fn work_a_lease_later(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> {
+pub async fn work_a_lease_later(
+    trace: Arc<Mutex<Trace>>,
+    store: InMemoryStore,
+) -> anyhow::Result<()> {
     let worker = Worker::new(&NODES, trace)?;
-    let routing = settled_placement().await?;
+    let routing = settled_placement(&store).await?;
     let snapshot = routing.snapshot();
     worker.observe(describe_placement(&snapshot));
     let (queue, _, queue_host) =
@@ -253,6 +265,7 @@ pub async fn timer(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> {
     let start_timer = Command {
         command_type: CommandType::StartTimer as i32,
         user_metadata: None,
+        event_group_markers: Vec::new(),
         attributes: Some(Attributes::StartTimerCommandAttributes(
             StartTimerCommandAttributes {
                 timer_id: "wait".to_owned(),
@@ -375,9 +388,12 @@ pub async fn late_completion(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> {
 /// the parent completes: a child task completes the child; a parent task
 /// starts the child if it has not, completes the parent once the child's
 /// result is in its history, and otherwise answers with no commands.
-pub async fn child_across_homes(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> {
+pub async fn child_across_homes(
+    trace: Arc<Mutex<Trace>>,
+    store: InMemoryStore,
+) -> anyhow::Result<()> {
     let worker = Worker::new(&NODES, trace)?;
-    let routing = settled_placement().await?;
+    let routing = settled_placement(&store).await?;
     let snapshot = routing.snapshot();
     worker.observe(describe_placement(&snapshot));
     let (queue, _, _) = pick_queue(&routing, &snapshot, QueuePlacement::Any, "").await?;
@@ -453,6 +469,11 @@ pub async fn child_across_homes(trace: Arc<Mutex<Trace>>) -> anyhow::Result<()> 
 #[derive(Debug)]
 pub struct Worker {
     nodes: Vec<(&'static str, WorkflowServiceClient<Channel>)>,
+    /// The nodes that left the last call offered to them unanswered. They are
+    /// asked after the others, as a load balancer passes over a host that has
+    /// stopped answering. Otherwise a crashed node would cost every call
+    /// [`CALL_TIMEOUT`], longer than a workflow task may take.
+    silent: Mutex<BTreeSet<&'static str>>,
     trace: Arc<Mutex<Trace>>,
 }
 
@@ -465,12 +486,33 @@ impl Worker {
         let nodes = hosts
             .iter()
             .map(|host| {
-                let channel = Endpoint::from_shared(format!("http://{host}:{PORT}"))?
-                    .connect_with_connector_lazy(turmoil_connector());
-                Ok((*host, WorkflowServiceClient::new(channel)))
+                let endpoint = Endpoint::from_shared(format!("http://{host}:{PORT}"))?;
+                Ok((*host, WorkflowServiceClient::new(turmoil_channel(endpoint))))
             })
             .collect::<anyhow::Result<_>>()?;
-        Ok(Self { nodes, trace })
+        Ok(Self {
+            nodes,
+            silent: Mutex::default(),
+            trace,
+        })
+    }
+
+    /// The nodes in the order in which to offer them the next call.
+    fn in_order(&self) -> Vec<(&'static str, WorkflowServiceClient<Channel>)> {
+        let silent = self.silent.lock().expect("no call panics with this lock");
+        let mut nodes = self.nodes.clone();
+        nodes.sort_by_key(|(host, _)| silent.contains(host));
+        nodes
+    }
+
+    /// Remember whether `host` answered the call that it was offered.
+    fn note_answer(&self, host: &'static str, answered: bool) {
+        let mut silent = self.silent.lock().expect("no call panics with this lock");
+        if answered {
+            silent.remove(host);
+        } else {
+            silent.insert(host);
+        }
     }
 
     /// Record that the worker saw `what`.
@@ -484,8 +526,9 @@ impl Worker {
     /// Each distinct refusal is traced once, so the trace shows how nodes
     /// refuse without one line per retry. With more than one node, a node
     /// that doesn't answer within fifteen simulated seconds counts as
-    /// refusing. Returns `None`, after tracing that it gave up, if no node
-    /// served the call within two simulated minutes.
+    /// refusing, and is asked last from then on until it answers. Returns
+    /// `None`, after tracing that it gave up, if no node served the call within
+    /// two simulated minutes.
     pub async fn call<T, F, Fut>(
         &self,
         what: &str,
@@ -501,19 +544,19 @@ impl Worker {
         let mut attempts = 0_u32;
         loop {
             let mut refused = false;
-            for (host, client) in &self.nodes {
+            for (host, client) in self.in_order() {
                 attempts += 1;
                 let reply = if self.nodes.len() > 1 {
-                    tokio::time::timeout(CALL_TIMEOUT, call(client.clone()))
-                        .await
-                        .unwrap_or_else(|_| {
-                            Err(Status::deadline_exceeded(format!(
-                                "no reply within {} s",
-                                CALL_TIMEOUT.as_secs()
-                            )))
-                        })
+                    let reply = tokio::time::timeout(CALL_TIMEOUT, call(client)).await;
+                    self.note_answer(host, reply.is_ok());
+                    reply.unwrap_or_else(|_| {
+                        Err(Status::deadline_exceeded(format!(
+                            "no reply within {} s",
+                            CALL_TIMEOUT.as_secs()
+                        )))
+                    })
                 } else {
-                    call(client.clone()).await
+                    call(client).await
                 };
                 match reply {
                     Ok(reply) => {
@@ -736,6 +779,7 @@ fn schedule_activity(queue: &str, retry_policy: Option<RetryPolicy>) -> Command 
     Command {
         command_type: CommandType::ScheduleActivityTask as i32,
         user_metadata: None,
+        event_group_markers: Vec::new(),
         attributes: Some(Attributes::ScheduleActivityTaskCommandAttributes(
             ScheduleActivityTaskCommandAttributes {
                 activity_id: "work-1".to_owned(),
@@ -755,6 +799,7 @@ fn start_child(workflow_id: &str, queue: &str) -> Command {
     Command {
         command_type: CommandType::StartChildWorkflowExecution as i32,
         user_metadata: None,
+        event_group_markers: Vec::new(),
         attributes: Some(Attributes::StartChildWorkflowExecutionCommandAttributes(
             StartChildWorkflowExecutionCommandAttributes {
                 workflow_id: workflow_id.to_owned(),
@@ -772,6 +817,7 @@ fn complete_workflow(result: &str) -> Command {
     Command {
         command_type: CommandType::CompleteWorkflowExecution as i32,
         user_metadata: None,
+        event_group_markers: Vec::new(),
         attributes: Some(Attributes::CompleteWorkflowExecutionCommandAttributes(
             CompleteWorkflowExecutionCommandAttributes {
                 result: Some(text_payloads(result)),
@@ -792,7 +838,11 @@ fn activity_completed(task_token: Vec<u8>) -> RespondActivityTaskCompletedReques
 
 /// Ask the controller for routing until every bundle has an owner and both
 /// nodes own at least one, using the edge's own subscription code.
-async fn settled_placement() -> anyhow::Result<Arc<RoutingCache>> {
+///
+/// Whether a bundle has an owner is read from `store`. The controller names a
+/// node as soon as it offers it the bundle, and the take may still fail, so a
+/// route counts only if it names the owner that the store has, at its epoch.
+async fn settled_placement(store: &InMemoryStore) -> anyhow::Result<Arc<RoutingCache>> {
     let connection = controller_connection();
     let mut last = String::from("no snapshot yet");
     while elapsed() < SETTLE_PATIENCE {
@@ -806,11 +856,14 @@ async fn settled_placement() -> anyhow::Result<Arc<RoutingCache>> {
         {
             Ok(()) => {
                 let snapshot = routing.snapshot();
+                let leases = store.list_bundle_leases().await?;
                 let owners: BTreeSet<&str> = (0..BUNDLES)
-                    .filter_map(|bundle| owner_host(&snapshot, ShardId(bundle)))
+                    .map(ShardId)
+                    .filter(|bundle| owned_as_routed(&snapshot, &leases, *bundle))
+                    .filter_map(|bundle| owner_host(&snapshot, bundle))
                     .collect();
                 let every_bundle_owned =
-                    (0..BUNDLES).all(|bundle| owner_host(&snapshot, ShardId(bundle)).is_some());
+                    (0..BUNDLES).all(|bundle| owned_as_routed(&snapshot, &leases, ShardId(bundle)));
                 let only_nodes_own = owners.iter().all(|host| NODES.contains(host));
                 if every_bundle_owned && only_nodes_own && owners.len() == NODES.len() {
                     return Ok(routing);
@@ -822,6 +875,21 @@ async fn settled_placement() -> anyhow::Result<Arc<RoutingCache>> {
         tokio::time::sleep(RETRY_DELAY).await;
     }
     bail!("placement did not settle within {SETTLE_PATIENCE:?}; last seen: {last}")
+}
+
+/// Whether the owner that `snapshot` names for `bundle` holds its lease, at the
+/// epoch that it names.
+fn owned_as_routed(snapshot: &RoutingSnapshot, leases: &[BundleLease], bundle: ShardId) -> bool {
+    let Some(routed) = snapshot.lookup_bundle_owner(bundle) else {
+        return false;
+    };
+    let node = routed.node_id.to_string();
+    leases.iter().any(|lease| {
+        lease.bundle_id == bundle
+            && !lease.is_free()
+            && lease.epoch == routed.epoch
+            && lease.owner_node_id.as_deref() == Some(node.as_str())
+    })
 }
 
 /// The host that owns `bundle` in `snapshot`, if any.
@@ -857,8 +925,9 @@ async fn pick_queue(
     placement: QueuePlacement,
     avoid_host: &str,
 ) -> anyhow::Result<(String, String, String)> {
-    // An id no node has, so every route names the node it goes to.
-    let router = CacheBackedRouter::new(Arc::clone(routing), IncarnationId::new());
+    // An id no node has and no home held here, so every route names the node it
+    // goes to.
+    let router = CacheBackedRouter::new(Arc::clone(routing), IncarnationId::new(), |_bundle| false);
     for index in 0..256 {
         let queue = format!("turmoil-queue-{index}");
         let RouteTarget::Remote { target } = router

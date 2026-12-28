@@ -81,8 +81,9 @@ pub enum TaskOutcome {
     },
     /// Canceled work with optional executor-specific detail bytes.
     Canceled {
-        /// Encoded cancellation details; an activity's are the worker's encoded
-        /// `temporal.api.common.v1.Payloads`.
+        /// Encoded cancellation details; an activity's are an encoded
+        /// `temporal.api.common.v1.Payloads`: the worker's, or the cancel request's
+        /// reason where no worker held the activity.
         details: Vec<u8>,
     },
     /// Work exceeded the named Temporal timeout category.
@@ -150,7 +151,9 @@ pub struct StartActivityTask {
     #[prost(bytes = "vec", tag = "12")]
     #[serde(default)]
     pub search_attributes: Vec<u8>,
-    /// Encoded `temporal.api.sdk.v1.UserMetadata`; empty means none.
+    /// Encoded `temporal.api.sdk.v1.UserMetadata`; empty means none. The start fails
+    /// if the encoded summary is over 400 bytes or the details over 20,000 bytes,
+    /// as a client's start does.
     #[prost(bytes = "vec", tag = "13")]
     #[serde(default)]
     pub user_metadata: Vec<u8>,

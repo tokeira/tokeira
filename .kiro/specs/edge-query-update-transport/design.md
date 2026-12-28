@@ -10,7 +10,7 @@ The core correctness invariant: **once a state-mutating operation (signal, updat
 
 The following transport plumbing is already implemented and working:
 
-- `PendingQueryStore` — retains query oneshot senders between poll and completion, keyed by task token then query ID
+- `PendingQueryStore` — retains the oneshot senders of query tasks between poll and completion, keyed by task token then query ID
 - Edge DTO extensions — `queries`, `messages`, `query_results` fields on poll/completion DTOs
 - Proto translation — `queries` map (field 14), `query_results` (field 8), `messages` (field 15/11) serialization and deserialization
 - Query draining from broker during poll response construction
@@ -45,22 +45,23 @@ sequenceDiagram
         Runtime-->>Edge: awaits query result
     else WFT pending or started
         Runtime->>Registry: buffer(run_key, query_id, payload, required_barrier, response_tx)
+        Runtime->>Runtime: Read run state again, dispatch directly if the WFT has ended
         Runtime-->>Edge: awaits oneshot rx
     end
 
     Worker->>Edge: PollWorkflowTaskQueue
     Edge->>Runtime: poll_workflow_task → real WFT
-    Edge->>Registry: drain queries where required_barrier ≤ task history barrier
-    Edge->>Edge: retain response channels in PendingQueryStore
+    Edge->>Registry: copy queries where required_barrier ≤ task history barrier
     Edge-->>Worker: PollResponse{queries: {qid: WorkflowQuery}, history, messages}
 
     Worker->>Edge: RespondWorkflowTaskCompleted{query_results: {qid: result}}
-    Edge->>Edge: route query_results to PendingQueryStore channels
-    Edge->>Edge: check: is run quiescent after completion?
+    Edge->>Runtime: complete_workflow_task(completion, answers)
+    Runtime->>Runtime: the run's lane commits
+    Runtime->>Registry: send the answers to their callers
 
     alt Run quiescent, no new WFT
-        Edge->>Registry: drain remaining queries with satisfied barriers
-        Edge->>Edge: dispatch through direct query-only path or eager return
+        Runtime->>Registry: drain remaining queries with satisfied barriers
+        Runtime->>Runtime: dispatch through direct query-only path
     else New WFT created
         Note over Registry: Queries stay buffered for next WFT
     end
@@ -114,9 +115,17 @@ sequenceDiagram
 
 8. **Result routing is by ID, tolerant of missing channels.** (Unchanged from current implementation.)
 
-9. **Legacy query support via `RespondQueryTaskCompleted`.** (Unchanged from current implementation.)
+9. **Legacy query replies.** Only the first reply with a live waiter succeeds. Replaying the same token at another node forwards it once and returns `NOT_FOUND`, “query task not found, or already expired” (`service/matching/matching_engine.go:1190-1208 @ v1.32.0`). A permanent claim failure reaches the caller without issuing a token. A transient claim failure drops its sender and permits another normal attempt.
 
-10. **Synthetic query-only task token contract.** (Unchanged from current implementation.) The synthetic task token reuses `WorkflowTaskToken` with `logical_seq = LogicalTaskSeq(0)` as a sentinel for query-only completions.
+10. **Direct query tokens.** A token identifies the namespace, poll queue and a fresh task ID. It stays with the queue home that matched the worker. Tokeira reads its opaque token at the two UUID boundaries so a queue such as `orders:west` remains intact. Missing bytes, unreadable bytes and a decoded token missing a queue or task ID have distinct invalid argument errors (`common/rpc/interceptor/namespace_validator.go:324-341`, `service/frontend/workflow_handler.go:2924-2930`, `service/frontend/errors.go:8-9 @ v1.32.0`).
+
+### Query deadlines
+
+A query with no caller deadline has thirty seconds. A two-second deadline gives it two seconds. A ninety-second deadline gives it thirty. The frontend passes its context to history and reports deadline expiry as “query timed out before a worker could process it” (`service/frontend/workflow_handler.go:3280-3291 @ v1.32.0`). History adds a thirty-second timeout and normal matching inherits it with a one-minute cap (`client/client_bean.go:60,242`, `client/history/client_gen.go:747-756`, `client/history/client.go:34,287-289`, `client/matching/client.go:31,326-329,457-459 @ v1.32.0`). Every retry uses the remaining time.
+
+The sticky worker gets its own window (`common/rpc/context.go:35-38`, `service/history/api/queryworkflow/api.go:362-398 @ v1.32.0`). A caller can time out at one second while a worker answers at two. The matching client limits the attempt to one minute even if the worker asks for longer (`common/resource/fx.go:336-341`, `client/client_bean.go:242`, `client/matching/client.go:31,326-329,457-459 @ v1.32.0`). An answer before the sticky deadline preserves the affinity. Silence through that deadline triggers a guarded reset. Shutdown ends the attempt immediately. A caller still waiting receives `UNAVAILABLE` with “buffered query cleared, please retry”. Only a live caller can start normal delivery.
+
+The home checks for a poll one second before the matching deadline. This also applies to sticky offers that pass the initial availability check but still lack a match. Sticky queues have no forwarder (`common/tqid/task_queue_id.go:308-315`, `service/matching/physical_task_queue_manager.go:242-255 @ v1.32.0`). For example, a query with two seconds and no recent worker receives `FAILED_PRECONDITION` at one second. A query with half a second can match a waiting worker first, even if the poll began 25 seconds ago. Otherwise it checks at once. The selected physical queue must have seen a poll start in the last twenty seconds, including exactly twenty seconds ago. A recent poll or a claim leaves the entire remaining time for the answer. A new home knows only its own polls. A home on 0.9.1 cannot report this error and the call can reach its deadline (`service/matching/pri_matcher.go:452-479,496-500`, `service/matching/matcher_data.go:281-307,322-328,603-607`, `service/matching/physical_task_queue_manager.go:41`, `common/dynamicconfig/constants.go:1456-1460`, `service/matching/matcher.go:50 @ v1.32.0`). Other queues keep answering. Startup and takeover do no additional work.
 
 ## Key Invariants
 
@@ -131,9 +140,12 @@ In other words: the query is released when `observable_last_event_id ≥ require
 | Event | Behavior |
 |---|---|
 | **Query caller timeout / cancellation** | The `query_workflow` future is cancelled or the deadline expires. The runtime removes the entry from the `BufferedQueryRegistry` via `remove(run_key, query_id)`. The oneshot `response_tx` is dropped, which causes the caller's `response_rx` to resolve with a channel-closed error (translated to a timeout error by the runtime). |
-| **Run close (completed / failed / terminated / cancelled / continued-as-new / timed out)** | When the run transitions to a closed status, the runtime calls `drain_all(run_key)` on the `BufferedQueryRegistry`. Each drained query's `response_tx` is sent a `QueryResult::Failed { message: "workflow execution completed" }` (matching Temporal's behavior for queries on closed workflows). The entry is then dropped. |
-| **Worker crash / WFT timeout** | The started WFT times out and the runtime schedules a new WFT (or the run becomes quiescent if no retry). Buffered queries are NOT affected — they remain in the registry. On the next successful poll or post-completion check, the normal barrier-release logic applies. No special cleanup is needed because queries are not tied to a specific WFT; they are tied to the run. |
-| **Abandoned poll (poller disconnects before completion)** | If a poll response was built and queries were moved from the `BufferedQueryRegistry` to the `PendingQueryStore`, but the worker never completes the WFT (abandoned poll / network failure), the WFT will eventually time out. The `PendingQueryStore` entries for that task token become orphaned. They are cleaned up when the task token's WFT times out and the runtime schedules a replacement WFT. The query callers' oneshot channels will be dropped, causing timeout errors. This is acceptable — the callers retry. |
+| **Run close (completed / failed / terminated / cancelled / continued-as-new / timed out)** | After the commit that closes the run, its lane sends each buffered query to a worker through the direct query-only path. The worker answers it from the closed run's history, as in Temporal. If no workflow task has ever completed, no worker can answer. The caller then gets `UNAVAILABLE`, and `Workflow execution closed before WorkflowTaskStarted event` when it asks again. |
+| **Worker crash / WFT timeout** | The started WFT times out and the runtime schedules a new WFT (or the run becomes quiescent if no retry). If a new WFT is scheduled, buffered queries stay in the registry and ride on it. If none is, the commit sends them to a worker directly. No special cleanup is needed because queries are not tied to a specific WFT; they are tied to the run. |
+| **Abandoned poll (poller disconnects before completion)** | The queries of a WFT stay in the `BufferedQueryRegistry` while a worker has it. If the worker never completes the WFT (abandoned poll / network failure), the WFT times out, and the next one carries them. |
+| **The worker hangs up during its completion** | The run's lane finishes the commit and settles the queries, whether or not the worker's call still waits. Answered queries get their answers, and the others follow the rules of this table. |
+| **Deletion** | A query still waiting for a workflow task returns `NOT_FOUND` with the workflow ID and the resolved run ID when deletion clears the buffer. A direct offer stays with matching. A worker claiming it after deletion gets an empty poll and the caller gets the same `NOT_FOUND` ([query dispatch](../runtime-query-dispatch/design.md)). |
+| **The run's shard leaves the server** | The caller's wait ends at once with `UNAVAILABLE`, `buffered query cleared, please retry`, and the entry is removed. That includes a query that a worker already has. The worker's later answer to it is discarded (`runtime-sweeper-recovery` Requirement 15). |
 | **Server restart** | The `BufferedQueryRegistry` is in-memory and non-durable. On restart, all buffered queries are lost. Query callers experience timeouts and retry. This matches Temporal's behavior — the `QueryRegistry` is also in-memory on mutable state and lost on shard movement. |
 
 ### Fast-Path Preservation for Idle Runs
@@ -165,7 +177,7 @@ pub struct BufferedQuery {
     /// The minimum last_event_id the delivery task must observe.
     pub required_barrier: i64,
     /// One-shot response channel back to the QueryWorkflow caller.
-    pub response_tx: oneshot::Sender<QueryResult>,
+    pub response_tx: oneshot::Sender<anyhow::Result<QueryResult>>,
 }
 
 /// Run-local registry of buffered consistent queries.
@@ -205,15 +217,26 @@ impl BufferedQueryRegistry {
 
 The registry is held by the runtime (or the `WorkflowService`). It replaces the broker's query queue for consistent query buffering.
 
-### 2. PendingQueryStore (Existing, Unchanged)
+### 2. PendingQueryStore
 
-Retains query oneshot senders between poll response construction and completion response routing. Keyed by task token bytes, then by query ID. This store is populated when queries are attached to a poll response (from the `BufferedQueryRegistry`) and consumed when `query_results` arrive in the completion.
+Retains the oneshot senders of query tasks between poll response construction and `RespondQueryTaskCompleted`. Keyed by task token bytes, then by query ID. The queries that a workflow task carries are not here. They stay in the `BufferedQueryRegistry` until the run's lane settles them, so a worker's call that is lost takes no query along.
 
 ```rust
 pub struct PendingQueryStore {
-    inner: Arc<Mutex<HashMap<Vec<u8>, HashMap<String, oneshot::Sender<QueryResult>>>>>,
+    inner: Arc<Mutex<PendingQueries>>,
+}
+
+struct PendingQueries {
+    tasks: HashMap<Vec<u8>, HashMap<String, QueryResponseSender>>,
+    left: usize, // callers that have left since the last sweep
 }
 ```
+
+Each matching attempt owns its waiter until the worker replies or the attempt ends (`service/matching/matching_engine.go:1137-1140 @ v1.32.0`). When the worker takes a task, the edge registers the token and gives the matching attempt a `WaitingCaller` guard. The guard outlives the reply receiver, including when a sticky attempt continues after the public call ends. Its release counts one departure and allows a sweep to collect closed channels.
+
+- **Cost.** A sweep looks at every entry, so it runs once the departures since the last one reach a sixteenth of the tasks in the store. Each departure pays for about sixteen looks, however many callers wait.
+- **Bound.** Each attempt leaves at most one entry behind, so those left over never pass a sixteenth of the store. When no attempt waits, the store is empty.
+- **An attempt that ends first.** The home skips registration if the channel is closed because the last sweep may already have run.
 
 ### 3. Edge DTO Extensions (Existing, Extended)
 
@@ -245,8 +268,11 @@ All other DTOs remain as currently implemented.
      → dispatch through direct query-only path
 5. Else:
      → buffer in BufferedQueryRegistry
+     → read the run again; if step 4 now holds, take the query out and dispatch it directly
      → await oneshot response
 ```
+
+The second read closes the gap between the first one and the buffer. A commit that ends the task inside that gap finds no query to settle. v1.32.0 reads and buffers under the workflow's lock (`service/history/api/queryworkflow/api.go:190-204 @ v1.32.0`).
 
 #### poll_workflow_task_queue (Edge)
 
@@ -254,11 +280,8 @@ All other DTOs remain as currently implemented.
 1. Poll runtime for a real WFT (no query-only tasks from broker)
 2. Build poll response with history
 3. Determine observable_barrier = last event ID in the response history
-4. Drain BufferedQueryRegistry: queries where required_barrier ≤ observable_barrier
-5. For each drained query:
-   - Generate UUID query ID
-   - Store response_tx in PendingQueryStore keyed by task token
-   - Add to response queries map
+4. Snapshot BufferedQueryRegistry: queries where required_barrier ≤ observable_barrier
+5. Add each to the response queries map under its query ID; its response_tx stays in the registry
 6. Drain UpdateRegistry for pending updates → messages
 7. Return response
 ```
@@ -266,18 +289,32 @@ All other DTOs remain as currently implemented.
 #### respond_workflow_task_completed (Edge)
 
 ```
-1. Route query_results to PendingQueryStore channels
+1. Translate query_results into answers by query ID
 2. Route update messages to UpdateRegistry
 3. If query-only completion (logical_seq=0): skip command processing, return
-4. Commit WFT completion via runtime
-5. Read post-completion run state (authoritative)
-6. If run is quiescent (no pending/started WFT):
-   a. If return_new_workflow_task and BufferedQueryRegistry has queries:
-      → build eager return (empty history, started_event_id=0, attach queries)
-   b. Else if BufferedQueryRegistry has queries:
-      → dispatch through direct query-only path
-7. If new WFT was created: queries stay buffered
+4. Commit WFT completion via runtime, which takes the answers along
 ```
+
+#### Rejection at admission
+
+The caller can ask to learn the run's status instead of waiting for a worker. For example, `NOT_OPEN` on a terminated run returns `TERMINATED` even before its first poll. Edge carries field 4 to the runtime. Only the two named rejection values select closed runs, and pause always rejects. There is no additional read, write or wait (`service/history/api/queryworkflow/api.go:88-119 @ v1.32.0`).
+
+The resolved run and the decision stay fixed. A second read to catch a missed commit checks readiness and pause. A query already admitted with `NOT_OPEN` can still receive a worker's answer after completion, including when the worker that completed the run left the query unanswered (`service/history/api/queryworkflow/api.go:211-260 @ v1.32.0`).
+
+#### Settling the queries after a commit (Runtime)
+
+The run's lane does this after every commit, before it answers the command. The state that it has just committed is the authoritative one.
+
+```
+1. If the commit ended the started WFT: send each answer to the caller of its query ID
+2. If the run has a pending/started WFT: the other queries stay buffered
+3. Else if the run has completed ≥1 WFT:
+     → dispatch the queries through direct query-only path, in a task of its own
+4. Else if the run is closed: drop the queries, so that their callers ask again
+5. Else: the queries wait for the run's first WFT
+```
+
+v1.32.0 does this when a worker completes its task (`handleBufferedQueries`, `service/history/api/respondworkflowtaskcompleted/api.go:768,1018-1112 @ v1.32.0`). Here every commit counts, because a timeout, a termination or a reset can also leave a run without a WFT.
 
 ### 5. Update Message Construction (Existing, Unchanged)
 
@@ -289,7 +326,8 @@ All other DTOs remain as currently implemented.
 |---|---|---|
 | `BufferedQueryRegistry` | `tokeira-runtime` | Run-local registry of consistent query waiters with barriers |
 | `BufferedQuery` | `tokeira-runtime` | A single buffered query entry with payload and barrier |
-| `PendingQueryStore` | `tokeira-edge` | Retains query oneshot senders between poll and completion |
+| `QueryAnswers` | `tokeira-runtime` | A worker's answers to the queries of its workflow task, by query ID |
+| `PendingQueryStore` | `tokeira-edge` | Retains the oneshot senders of query tasks between poll and completion |
 | `WorkflowQueryDto` | `tokeira-edge/translate` | Edge DTO for a query in the poll response |
 | `QueryResultDto` | `tokeira-edge/translate` | Edge DTO for a query result in the completion |
 | `ProtocolMessageDto` | `tokeira-edge/translate` | Edge DTO for a protocol message (update request/response) |
@@ -310,13 +348,13 @@ All other DTOs remain as currently implemented.
 
 ### Property 3: PendingQueryStore insert/take round-trip
 
-*For any* set of query IDs and oneshot senders inserted into the `PendingQueryStore`, taking each query ID back SHALL return the original sender, and the sender SHALL still be usable to deliver a `QueryResult`.
+*For any* set of query IDs and oneshot senders inserted into the `PendingQueryStore`, taking each query ID back SHALL return the original sender while its matching attempt waits. *For any* order in which attempts end, no live attempt SHALL lose its entry, and the store SHALL be empty once none waits.
 
-**Validates: Requirements 2.6, 3.1**
+**Validates: Requirements 2.6, 2.8, 3.1**
 
 ### Property 4: Query result routing delivers correct results
 
-*For any* set of `QueryResultDto` entries (mix of `Answered` with arbitrary payloads and `Failed` with arbitrary error messages), when routed through the `PendingQueryStore` by query ID, each retained oneshot channel SHALL receive the corresponding `QueryResult` with matching variant and content. Entries with no matching channel SHALL be silently discarded.
+*For any* set of `QueryResultDto` entries (mix of `Answered` with arbitrary payloads and `Failed` with arbitrary error messages), when routed by query ID, each retained oneshot channel SHALL receive the corresponding `QueryResult` with matching variant and content. Entries with no matching channel SHALL be silently discarded.
 
 **Validates: Requirements 3.1, 3.2, 3.3, 3.5**
 
@@ -356,7 +394,8 @@ All other DTOs remain as currently implemented.
 |---|---|
 | Query caller times out before worker responds | `BufferedQueryRegistry` entry removed; `PendingQueryStore` entry dropped; worker's `query_results` entry silently discarded |
 | Buffered query count exceeds per-run limit | Query rejected with error |
-| Update caller times out before worker responds | `UpdateRegistry` entry removed; worker's response message silently discarded |
+| Update caller times out before worker responds | The caller is taken off the `UpdateRegistry` entry; the update stays, and the worker's response is recorded |
+| The run's shard leaves the server while a caller waits | An accepted update answers with its stage; any other update, and a buffered query, answers `UNAVAILABLE` at once (`runtime-sweeper-recovery` Requirement 15) |
 | Worker returns `query_results` for unknown query ID | Silently discarded |
 | Worker returns update response for unknown update ID | Silently discarded |
 | `query_results` entry has `QUERY_RESULT_TYPE_FAILED` | Translated to `QueryResult::Failed { message }` |
@@ -375,7 +414,7 @@ All other DTOs remain as currently implemented.
 
 3. **Property 3** — Generate random query IDs. Insert/take round-trip through `PendingQueryStore`. Verify senders are usable.
 
-4. **Property 4** — Generate random `QueryResultDto` entries. Route through `PendingQueryStore`. Verify correct delivery and silent discard of orphans.
+4. **Property 4** — Generate random `QueryResultDto` entries. Route them by query ID. Verify correct delivery and silent discard of orphans.
 
 5. **Property 5** — Generate random completion outcomes (with/without new WFT). Verify buffered queries are dispatched only when quiescent.
 
@@ -386,5 +425,5 @@ All other DTOs remain as currently implemented.
 - Signal → Query ordering: signal(5) then query(get_counter) returns 5 (the core invariant)
 - End-to-end query on idle workflow
 - End-to-end update (completed, rejected, accepted wait policy)
-- Query produces no state transitions
+- A query handler leaves the workflow unchanged. A separate cache reset adds no history event.
 - Buffered query count limit enforcement

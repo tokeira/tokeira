@@ -1,12 +1,13 @@
 //! Reconstruct disposable timers and dispatch from committed root outboxes.
-//! The current-pointer scan is paged and ordered; validation uses the same
+//! The current-pointer scan is paged and ordered, and lists the runs that lost their
+//! pointer with work left, until this pass finds that work done; validation uses the same
 //! registered handlers as transition close. Re-delivery is intentional and every
 //! sink/executor must fence duplicate effects using the durable task identity.
 
 use std::sync::Arc;
 
-use tokeira_chasm::{DispatchableTask, LifecycleState, TaskValidity};
-use tokeira_storage::{ChasmNodeRepository, CurrentExecutionCursor};
+use tokeira_chasm::{DispatchableTask, ExecutionKey, LifecycleState, TaskValidity};
+use tokeira_storage::ChasmNodeRepository;
 
 use super::{ChasmEngine, DispatchSink, ROOT_PATH, engine::TransitionContext};
 
@@ -51,7 +52,7 @@ pub struct RebuildStats {
     pub scanned: usize,
     /// Roots with a pending pure deadline installed in the armed map.
     pub timers_armed: usize,
-    /// Due, valid effects handed to the sink, including idempotent repeats.
+    /// Valid pending effects handed to the sink, including idempotent repeats.
     pub effects_dispatched: usize,
     /// Executions whose root data or task handlers could not be validated.
     pub unserviceable: usize,
@@ -65,6 +66,7 @@ pub struct OutboxRebuildScanner {
     engine: Arc<ChasmEngine>,
     sink: Arc<dyn DispatchSink>,
     page: usize,
+    removes: bool,
 }
 
 impl std::fmt::Debug for OutboxRebuildScanner {
@@ -88,7 +90,17 @@ impl OutboxRebuildScanner {
             engine,
             sink,
             page: 500,
+            removes: true,
         }
+    }
+
+    /// Leave the rows of finished runs to another scanner's pass, so that this one writes
+    /// nothing. For the pass that can still refuse a start, before that start has
+    /// recorded its migrations.
+    #[must_use]
+    pub fn without_removals(mut self) -> Self {
+        self.removes = false;
+        self
     }
 
     /// Rebuild from one clock reading. No component state changes here: a raced
@@ -106,17 +118,16 @@ impl OutboxRebuildScanner {
                 .scan_current_executions(LifecycleState::Running, cursor, self.page)
                 .await?;
             let Some(last) = page.last() else { break };
-            cursor = Some(CurrentExecutionCursor {
-                namespace_id: last.key.namespace_id.clone(),
-                archetype_id: last.archetype_id,
-                business_id: last.key.business_id.clone(),
-            });
+            cursor = Some(last.cursor());
             for execution in page {
                 stats.scanned += 1;
+                // A replaced run is served like a current one until its work is done.
+                let replaced = execution.replaced.then_some(execution.archetype_id);
                 let key = execution.key;
                 let nodes = self.nodes.load_execution(&key).await?;
                 let Some((_, root)) = nodes.into_iter().find(|(path, _)| path == ROOT_PATH) else {
                     self.engine.set_armed_timer(&key, None);
+                    self.forget(&key, replaced).await;
                     continue;
                 };
                 // The live root is authoritative even if a pointer became stale
@@ -127,6 +138,7 @@ impl OutboxRebuildScanner {
                     .is_some_and(LifecycleState::is_closed)
                 {
                     self.engine.set_armed_timer(&key, None);
+                    self.forget(&key, replaced).await;
                     continue;
                 }
                 let archetype_id = root.metadata.component_type_id;
@@ -162,9 +174,11 @@ impl OutboxRebuildScanner {
                         .registry()
                         .validate_task(archetype_id, data, task, &ctx)
                     {
+                        // As at commit, enqueue future effects with their original deadline.
+                        // Waiting for the next scan can miss the entire pickup window
+                        // (chasm/lib/activity/statemachine.go:76-83,108-128 @ v1.32.0).
                         Ok(TaskValidity::Valid)
-                            if task.kind == tokeira_chasm::TaskKind::SideEffect
-                                && task.fire_at_unix_nanos.is_none_or(|at| at <= now) =>
+                            if task.kind == tokeira_chasm::TaskKind::SideEffect =>
                         {
                             tasks.push(DispatchableTask {
                                 node_path: ROOT_PATH.to_vec(),
@@ -213,6 +227,25 @@ impl OutboxRebuildScanner {
             }
         }
         Ok(stats)
+    }
+
+    /// Take a run out of the scan once it is closed or gone, if a newer run has replaced
+    /// it. Nothing depends on when that happens, so a failure ends no pass: the next one
+    /// finds the run again.
+    async fn forget(&self, key: &ExecutionKey, replaced: Option<u32>) {
+        if self.removes
+            && let Some(archetype_id) = replaced
+            && let Err(error) = self
+                .nodes
+                .forget_replaced_execution(key, archetype_id)
+                .await
+        {
+            tracing::warn!(
+                ?error,
+                ?key,
+                "a finished CHASM run stays in the scan until the next pass"
+            );
+        }
     }
 }
 
@@ -296,6 +329,79 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_replaced_run_is_served_until_it_is_closed_or_gone() {
+        for closes in [true, false] {
+            let repo = Arc::new(ts::ConflictingStore::default());
+            let engine = ts::engine(repo.clone(), Arc::new(AtomicI64::new(2)), ts::sink());
+            let old = ts::key(0);
+            let reference = ts::start(&engine, old.clone()).await;
+            let timer = Work::<false> {
+                deadline: 10,
+                ..Default::default()
+            };
+            ts::stage(&engine, &reference, &[timer]).await;
+            ts::stage(&engine, &reference, &[Work::<true>::default()]).await;
+            let mut root = engine.root_node(&old).await.unwrap().unwrap();
+            let archetype = root.metadata.component_type_id;
+            let new = ExecutionKey::new(&old.namespace_id, &old.business_id, "newer");
+            let pointer = repo.current_run(&old.namespace_id, archetype, &old.business_id);
+            let pointer = pointer.await.unwrap().unwrap();
+            let write = |node: tokeira_chasm::ChasmNode, expected| tokeira_storage::NodeWrite {
+                encoded_path: ROOT_PATH.to_vec(),
+                node,
+                expected,
+            };
+            repo.persist_new_execution(
+                &new,
+                archetype,
+                vec![write(
+                    root.clone(),
+                    tokeira_storage::ExpectedVersion::Absent,
+                )],
+                tokeira_storage::CurrentRun {
+                    run_id: new.run_id.clone(),
+                    ..pointer.clone()
+                },
+                Some(pointer),
+            )
+            .await
+            .unwrap();
+
+            let sink = ts::sink();
+            let engine = ts::engine(repo.clone(), Arc::new(AtomicI64::new(2)), sink.clone());
+            let mut scanner = OutboxRebuildScanner::new(repo.clone(), engine.clone(), sink.clone());
+            scanner.page = 1;
+            let served = |key: &ExecutionKey| {
+                let sent = std::mem::take(&mut *sink.dispatched.lock().unwrap());
+                let mut runs: Vec<_> = sent.into_iter().map(|(key, _)| key).collect();
+                runs.sort_by(|left, right| left.run_id.cmp(&right.run_id));
+                (engine.armed_timer(key), runs)
+            };
+            assert_eq!(scanner.rebuild_once().await.unwrap().scanned, 2);
+            assert_eq!(served(&old), (Some(10), vec![new.clone(), old.clone()]));
+
+            if closes {
+                let expected =
+                    tokeira_storage::ExpectedVersion::Vt(root.metadata.versioned_transition);
+                root.metadata.lifecycle_state = Some(LifecycleState::Failed);
+                root.metadata.versioned_transition.transition_count += 1;
+                let closed = vec![write(root, expected)];
+                repo.persist_dirty(&old, closed).await.unwrap();
+            } else {
+                *repo.gone.lock().unwrap() = Some(old.clone());
+            }
+            // A start's own pass leaves the row, and the next pass takes it away.
+            let first = OutboxRebuildScanner::new(repo.clone(), engine.clone(), sink.clone());
+            let first = first.without_removals();
+            for (scanner, scanned) in [(&first, 2), (&scanner, 2), (&scanner, 1)] {
+                assert_eq!(scanner.rebuild_once().await.unwrap().scanned, scanned);
+                assert_eq!(served(&old), (None, vec![new.clone()]));
+            }
+            assert_eq!(engine.armed_timer(&new), Some(10));
+        }
+    }
+
     // Feature: chasm-extension-archetypes, Property 4: timer rehydration round-trip
     // Restart re-arms exactly the unconsumed timers; committed executions never repeat.
     proptest! {
@@ -360,9 +466,10 @@ mod tests {
                 now.store(time, Ordering::SeqCst);
                 let sink = ts::sink();
                 let engine = ts::engine(repo.clone(), now, sink.clone());
-                let scanner = OutboxRebuildScanner { nodes: repo, engine, sink: sink.clone(), page: 2 };
+                let mut scanner = OutboxRebuildScanner::new(repo, engine, sink.clone());
+                scanner.page = 2;
                 let expected: Vec<_> = groups.iter().enumerate().flat_map(|(index, tasks)| tasks.iter().enumerate().filter_map(move |(token, &(deadline, drop_at))| {
-                    ((deadline == 0 || deadline <= time) && ts::valid(drop_at, time)).then_some((ts::key(index), token as u32))
+                    ts::valid(drop_at, time).then_some((ts::key(index), token as u32, (deadline != 0).then_some(deadline)))
                 })).collect();
                 let executor = ts::IdempotentExecutor::default();
                 for _ in 0..2 {
@@ -370,10 +477,18 @@ mod tests {
                     prop_assert_eq!(stats.scanned, groups.len());
                     prop_assert_eq!(stats.effects_dispatched, expected.len());
                     let dispatched = std::mem::take(&mut *sink.dispatched.lock().unwrap());
-                    let actual: Vec<_> = dispatched.iter().map(|(key, task)| (key.clone(), <Work<true> as Task>::decode(&task.task.payload).unwrap().token)).collect();
+                    let actual: Vec<_> = dispatched.iter().map(|(key, task)| {
+                        let work = <Work<true> as Task>::decode(&task.task.payload).unwrap();
+                        (key.clone(), work.token, task.task.fire_at_unix_nanos)
+                    }).collect();
                     prop_assert_eq!(actual, expected.clone());
-                    for (key, task) in dispatched { executor.execute(&key, &task.task).await.unwrap(); }
-                    prop_assert_eq!(executor.effects.lock().unwrap().len(), expected.len());
+                    for (key, task) in dispatched {
+                        if task.task.fire_at_unix_nanos.is_none_or(|at| at <= time) {
+                            executor.execute(&key, &task.task).await.unwrap();
+                        }
+                    }
+                    let due = expected.iter().filter(|(_, _, at)| at.is_none_or(|at| at <= time)).count();
+                    prop_assert_eq!(executor.effects.lock().unwrap().len(), due);
                 }
                 Ok(())
             })?;

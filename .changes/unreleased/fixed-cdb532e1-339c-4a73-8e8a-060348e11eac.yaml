@@ -1,0 +1,5 @@
+kind: fixed
+body: ListWorkers and CountWorkers skip SQL comments, short-circuit filters per worker and report the SQL position and nearby token for malformed or deeply nested filters.
+time: 2026-12-21T18:40:04+00:00
+custom:
+    Slice: cdb532e1-339c-4a73-8e8a-060348e11eac

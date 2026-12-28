@@ -1,0 +1,5 @@
+kind: fixed
+body: Automatic schedule starts reject duplicate workflow IDs while triggers and backfills can reuse a closed workflow ID.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: 560565c9-fa64-4e70-9e86-a116b8c46763

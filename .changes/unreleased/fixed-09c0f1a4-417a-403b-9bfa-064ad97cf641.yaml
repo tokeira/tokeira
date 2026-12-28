@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeWorkflowExecution now reports reset_run_id on the base run of a reset, naming the run it was reset into, as in v1.32.0.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: 09c0f1a4-417a-403b-9bfa-064ad97cf641

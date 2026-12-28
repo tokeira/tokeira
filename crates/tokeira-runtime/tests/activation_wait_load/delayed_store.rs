@@ -20,8 +20,8 @@ use tokeira_storage::{
     ActivityRepairPage, BacklogEntry, BacklogPersistError, CommitResult, DeleteRunRequest,
     DeleteRunResult, DeliveryGuard, DispatchableActivityTask, DispatchableWorkflowTask,
     DueActivityDispatch, DueTimer, InMemoryStore, IntentDescriptor, IntentKey, IntentRetirement,
-    IntentRow, OperationRow, OutboundPage, PairCommitResult, PlacementPage, PreparationToken,
-    RecoveryCursor, RecoveryPage, RequestRecord, RunBulkWrite, RunHistoryStats, RunRepository,
+    IntentRow, OperationRow, OutboundPage, PairCommitResult, PreparationToken, RecoveryCursor,
+    RecoveryPage, RequestRecord, RunBulkWrite, RunHistoryStats, RunLookup, RunRepository,
     ScanBound, StaleTimer, StickyWorkflowDispatchPage, TransitionAuditRecord,
     WorkflowBacklogDisposal, WorkflowDiscoveryRange, WorkflowDispatchPage,
     WorkflowDispatchPosition, WriteFence,
@@ -125,24 +125,8 @@ impl RunRepository for DelayedStore {
             .await
     }
 
-    fn placement_ready(&self) -> bool {
-        self.inner.placement_ready()
-    }
-
-    fn outbound_ready(&self) -> bool {
-        self.inner.outbound_ready()
-    }
-
     fn recovery_is_empty(&self) -> bool {
         self.inner.recovery_is_empty()
-    }
-
-    async fn prepare_placement_page(&self) -> Result<PlacementPage> {
-        self.inner.prepare_placement_page().await
-    }
-
-    async fn ensure_outbound_prepared(&self) -> Result<()> {
-        self.inner.ensure_outbound_prepared().await
     }
 
     async fn read_published_preparations(
@@ -217,12 +201,30 @@ impl RunRepository for DelayedStore {
         self.inner.find_latest_run(namespace_id, workflow_id).await
     }
 
+    async fn lookup_run(
+        &self,
+        namespace_id: NamespaceId,
+        workflow_id: &WorkflowId,
+        run_id: Option<RunId>,
+    ) -> Result<Option<RunLookup>> {
+        self.inner
+            .lookup_run(namespace_id, workflow_id, run_id)
+            .await
+    }
+
     async fn list_runs_for_namespace(&self, namespace_id: NamespaceId) -> Result<Vec<RunKey>> {
         self.inner.list_runs_for_namespace(namespace_id).await
     }
 
     async fn load_run(&self, run_key: RunKey) -> Result<LoadedRun> {
         self.inner.load_run(run_key).await
+    }
+
+    async fn load_run_identity(
+        &self,
+        run_key: RunKey,
+    ) -> Result<Option<(NamespaceId, WorkflowId)>> {
+        self.inner.load_run_identity(run_key).await
     }
 
     async fn load_run_with_stats(&self, run_key: RunKey) -> Result<(LoadedRun, RunHistoryStats)> {

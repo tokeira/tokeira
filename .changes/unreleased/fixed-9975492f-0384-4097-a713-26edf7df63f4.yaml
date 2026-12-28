@@ -1,0 +1,5 @@
+kind: fixed
+body: Workflow history records finite execution deadlines. Describe returns live deadlines and the selected run’s original start time. Older histories keep omitting the deadline.
+time: 2026-12-21T19:11:08+00:00
+custom:
+    Slice: 9975492f-0384-4097-a713-26edf7df63f4

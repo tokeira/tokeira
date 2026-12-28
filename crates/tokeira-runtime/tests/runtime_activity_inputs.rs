@@ -199,6 +199,7 @@ async fn start_and_schedule(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -408,7 +409,7 @@ fn schedule_generated(index: usize, scheduled: &Scheduled) -> WorkflowCommand {
         request_eager_execution: false,
         use_workflow_build_id: false,
         retry_policy: Some(RetryPolicy {
-            // A zero uncapped interval stops retries (service/history/workflow/retry.go:100-107 @ v1.31.0).
+            // A zero uncapped interval stops retries (service/history/workflow/retry.go:99-106 @ v1.32.0).
             initial_interval: Duration::nanoseconds(1),
             backoff_coefficient: 1.0,
             maximum_interval: None,
@@ -466,6 +467,7 @@ async fn complete(
             delivered_update_ids: Vec::new(),
             request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
             now: OffsetDateTime::now_utc(),
+            command_annotations: Default::default(),
             command_sizes: Vec::new(),
         })
         .await?;
@@ -646,6 +648,7 @@ async fn deliver(
                 .pause_activities(
                     run_key,
                     PauseActivityRequest {
+                        pause_request_id: String::new(),
                         target: every_activity(),
                         identity: "operator".to_string(),
                         reason: "pause".to_string(),
@@ -728,7 +731,9 @@ async fn deliver(
                         new_run_id: RunId::new(),
                         reapply_exclude_signal: false,
                         reapply_exclude_update: false,
-                        post_reset_versioning_overrides: Vec::new(),
+                        reapply_exclude_nexus: false,
+                        reapply_exclude_all: false,
+                        post_reset_options: Vec::new(),
                         expected_current_run_key: None,
                         reason: "deliver from the copied history".to_string(),
                         request: operator_context("reset"),
@@ -765,7 +770,7 @@ proptest! {
     ) {
         let delivered = tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(deliver(path, &activities))
+            .block_on(Box::pin(deliver(path, &activities)))
             .unwrap();
         prop_assert_eq!(delivered.len(), activities.len());
         for (index, scheduled) in activities.iter().enumerate() {
@@ -914,6 +919,7 @@ async fn take_steps(activities: &[Scheduled], steps: &[Step]) -> Result<()> {
                     .pause_activities(
                         run_key,
                         PauseActivityRequest {
+                            pause_request_id: String::new(),
                             target: target(*index),
                             identity: "operator".to_string(),
                             reason: "pause".to_string(),
@@ -995,7 +1001,7 @@ proptest! {
     ) {
         tokio::runtime::Runtime::new()
             .unwrap()
-            .block_on(take_steps(&activities, &steps))
+            .block_on(Box::pin(take_steps(&activities, &steps)))
             .unwrap();
     }
 }

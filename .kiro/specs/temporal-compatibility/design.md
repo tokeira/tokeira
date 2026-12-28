@@ -73,7 +73,7 @@ The kernel depends on `tokeira-compatibility` for compile-time gates only. No ru
 | `tokeira-compatibility` | `crates/tokeira-compatibility/` | Houses `FEATURE_MATRIX`, `SDK_MATRIX`, `Feature` trait, `cfg_feature!`, dispatch helper, matrix digests. |
 | `tokeira-compatibility-proto` | `crates/tokeira-compatibility-proto/` | Owns Buffa-generated messages and connect-rust-generated service/client code. |
 | `tokeira-compatibility-service` | `crates/tokeira-compatibility-service/` | Maps matrices into Buffa DTOs, implements connect-rust handlers. |
-| `GetSystemInfo` handler | `tokeira-edge` | Standard Temporal RPC handler. Consumes `tokeira-compatibility` for capability mapping. |
+| `GetSystemInfo` handler | `tokeira-edge` | Standard Temporal RPC handler. Returns the targeted release's capability flags; `tokeira-compatibility` names the feature that owns each one. |
 | `tkr compat` commands | `apps/tkr/src/commands/compat.rs` | CLI for local/remote compatibility inspection. |
 | `tkr ci` commands | `apps/tkr/src/commands/ci/` | CLI for Dagger-backed local CI checks. |
 
@@ -280,7 +280,7 @@ Keeping these in a Rust source file means `rustc` parses them; typos are compile
 - Define the `cfg_feature!` compile-time gate.
 - Provide runtime dispatch decisions.
 - Compute matrix digests.
-- Map upstream Temporal capability flags to feature states.
+- Name the feature that owns each upstream Temporal capability flag.
 
 #### Feature State Model
 
@@ -483,33 +483,20 @@ The digest is NOT computed at compile time via `const fn` — it is computed at 
 The standard `GetSystemInfo` handler lives in `tokeira-edge`. It returns the upstream `GetSystemInfoResponse` message shape with NO Tokeira-specific fields.
 
 ```rust
-pub async fn get_system_info(
-    _req: GetSystemInfoRequest,
-    ctx: &HandlerContext,
-) -> Result<GetSystemInfoResponse, tonic::Status> {
-    let mut capabilities = Capabilities::default();
-
-    for entry in FEATURE_MATRIX {
-        let Some(field) = entry.capability_field else { continue; };
-        let flag_value = match entry.state {
-            FeatureState::Implemented => true,
-            FeatureState::Experimental => {
-                let key = entry.dynamic_config_key.expect(
-                    "experimental feature without dynamic_config_key"
-                );
-                ctx.dynamic_config.bool_for_namespace(key, None)
-            }
-            FeatureState::Stubbed | FeatureState::Unsupported => false,
-        };
-        set_capability_field(&mut capabilities, field, flag_value);
-    }
-
-    Ok(GetSystemInfoResponse {
-        server_version: TEMPORAL_SERVER_COMPAT.into(),
-        capabilities: Some(capabilities),
-    })
+GetSystemInfoResponse {
+    server_version: TEMPORAL_SERVER_COMPAT.into(),
+    capabilities: Some(Capabilities {
+        signal_and_query_header: true,
+        // ... every other field, written out ...
+        server_scaled_deployments: true,
+        server_scaled_provider_cloud_run: false,
+    }),
 }
 ```
+
+The flags are literals, as they are in the targeted release (`service/frontend/workflow_handler.go:3486-3499 @ v1.32.0`). An older server leaves an unknown field out, which reads as `false`, so a flag tells a client that the server knows the feature and nothing about an operator's settings. The feature matrix answers another question, how complete Tokeira's support for a feature is. It names the feature that owns each flag and changes no value.
+
+No field is defaulted. A field added upstream stops the build until someone gives it a value.
 
 **What is NOT in `GetSystemInfoResponse`:**
 - Tokeira build metadata
@@ -828,11 +815,11 @@ Every RPC in the vendored upstream `WorkflowService` and `OperatorService` is cl
 
 Every field in the upstream `Capabilities` message maps to exactly one feature whose `capability_field` names it, or is explicitly documented as intentionally unmapped.
 
-### Property 3: Baseline Flag Agreement
+### Property 3: Flags Match the Targeted Release
 
 **Validates: Requirements 25**
 
-With a dynamic-config reader that always returns `false`, every `capabilities.*` flag is `true` iff the matching feature is `Implemented`. Deterministic.
+The whole `Capabilities` message that the service answers with equals the targeted release's, whatever states the feature matrix holds. Deterministic.
 
 ### Property 4: SDK Matrix JSON Round-Trip
 
@@ -971,7 +958,7 @@ A `const fn` SHA-256 would embed the digest at compile time, but the implementat
 1. **Crate additions** (no breaking change). Add `tokeira-build-info` and `tokeira-compatibility` as new workspace members.
 2. **Kernel adoption.** Wrap existing feature-gated modules in `cfg_feature!`. Start with already-implemented features — no behaviour change, just compile-time assertions.
 3. **Edge adoption.** Convert every workflow-service and operator-service handler to start with `dispatch_rpc::<SomeFeature>(...)`. For implemented handlers this is a no-op that emits a metric.
-4. **`GetSystemInfo` rollout.** Replace any stub handler with the matrix-walking version. Verify via integration test that SDK clients receive correct capabilities.
+4. **`GetSystemInfo` rollout.** Answer with the targeted release's flags. Verify through gRPC that a client receives every one of them.
 5. **Tokeira Compatibility Service.** Add proto package, generate Buffa/connect-rust code, implement handlers, wire into all processes.
 6. **CLI adoption.** Ship `tkr compat show` and `tkr ci check`. Add `tkr compat diff` in the following release.
 7. **Dagger CI pipeline.** Add compatibility module, lockfile, frozen-lock checks, `tkr ci build --versioned`.

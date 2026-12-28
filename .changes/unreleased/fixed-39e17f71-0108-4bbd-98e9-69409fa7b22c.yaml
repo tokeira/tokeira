@@ -1,0 +1,5 @@
+kind: fixed
+body: Scheduled workflows, triggers and backfills use the nominal UTC second in RFC 3339 form for the workflow ID and the scheduled start search attribute.
+time: 2026-12-20T16:06:39+00:00
+custom:
+    Slice: 39e17f71-0108-4bbd-98e9-69409fa7b22c

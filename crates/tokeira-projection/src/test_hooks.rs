@@ -22,7 +22,8 @@ use tokeira_storage::{
 };
 
 /// A fixture-owned visibility query store or sink; the raw inner store is never
-/// instrumented again during a sink apply. Synchronous methods: none.
+/// instrumented again during a sink apply. Deriving the division ID accesses
+/// no stored state, so it has no fault boundary.
 #[derive(Clone, Debug)]
 pub struct HookedVisibility<S> {
     inner: S,
@@ -286,6 +287,9 @@ impl<S: VisibilityStore> VisibilityStore for HookedVisibility<S> {
             )
             .await
     }
+    fn division_attr_id(&self, namespace_id: tokeira_types::NamespaceId) -> AttrId {
+        self.inner.division_attr_id(namespace_id)
+    }
     async fn resolve_attr(
         &self,
         namespace_id: tokeira_types::NamespaceId,
@@ -331,6 +335,57 @@ impl<S: VisibilityStore> VisibilityStore for HookedVisibility<S> {
                 applied,
                 backend_fault,
             )
+            .await
+    }
+    async fn registered_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+    ) -> Result<Vec<(String, SearchAttrType)>> {
+        let call = self.boundary.call(
+            "VisibilityStore",
+            "registered_attrs",
+            StoreAccess::Read,
+            vec![ResourceKey::Namespace(namespace_id)],
+        )?;
+        self.boundary
+            .invoke(
+                call,
+                self.inner.registered_attrs(namespace_id),
+                applied,
+                backend_fault,
+            )
+            .await
+    }
+    async fn unregister_attrs(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        names: &[String],
+    ) -> Result<()> {
+        let mut keys = vec![ResourceKey::Namespace(namespace_id)];
+        keys.extend(names.iter().map(|name| named("search-attribute", name)));
+        let call = self.boundary.call(
+            "VisibilityStore",
+            "unregister_attrs",
+            StoreAccess::Write(vec![WriteDomain::Projections]),
+            keys,
+        )?;
+        self.boundary
+            .invoke(
+                call,
+                self.inner.unregister_attrs(namespace_id, names),
+                applied,
+                backend_fault,
+            )
+            .await
+    }
+    async fn projection_attr(
+        &self,
+        namespace_id: tokeira_types::NamespaceId,
+        name: &str,
+        value_type: SearchAttrType,
+    ) -> Result<Option<AttrDescriptor>> {
+        self.inner
+            .projection_attr(namespace_id, name, value_type)
             .await
     }
     async fn get_row(&self, run_key: tokeira_types::RunKey) -> Option<ExecutionRow> {

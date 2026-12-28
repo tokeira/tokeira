@@ -82,6 +82,7 @@ impl Fixture {
         completion.commands = vec![command];
         if sticky {
             completion.sticky = Some(tokeira_kernel::StickySpec {
+                legacy_deployment: false,
                 queue: TaskQueueName("sticky".into()),
                 schedule_to_start_timeout: Duration::seconds(5),
             });
@@ -181,13 +182,90 @@ fn reads(report: &ReadReport, phase: &'static str) -> usize {
     report.counts.get(&(phase, "logical")).copied().unwrap_or(0)
 }
 
+// Construct the scenario in a separate frame. A direct block_on(Box::pin(...))
+// can keep the constructor's temporary storage live while the runtime polls.
+fn run_case<F: Future<Output = Result<(), TestCaseError>>>(
+    make: impl FnOnce() -> F,
+) -> Result<(), TestCaseError> {
+    fn boxed<F: Future>(make: impl FnOnce() -> F) -> std::pin::Pin<Box<F>> {
+        Box::pin(make())
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .start_paused(true)
+        .build()
+        .unwrap()
+        .block_on(boxed(make))
+}
+
+// A reset replays history while the activity is outstanding. Keep the
+// completion and continue-as-new cases out of the same debug poll frame.
+fn reset_with_pending_activity(data: Vec<u8>, retry: bool) -> Result<(), TestCaseError> {
+    run_case(|| async {
+        let fixture = Fixture::new(data, retry, false, false).await;
+        let before = fixture.state().await;
+        let now = fixture.runtime.clock.now();
+
+        let second = fixture.second_workflow_task().await;
+        let successor = fixture
+            .runtime
+            .reset_workflow(
+                fixture.execution(),
+                tokeira_kernel::ResetRequest {
+                    fork_event_id: second.token.started_event_id,
+                    new_run_id: RunId::new(),
+                    reapply_exclude_signal: false,
+                    reapply_exclude_update: false,
+                    reapply_exclude_nexus: false,
+                    reapply_exclude_all: false,
+                    post_reset_options: Vec::new(),
+                    expected_current_run_key: None,
+                    reason: "reset".into(),
+                    request: request_context(now),
+                    now,
+                },
+            )
+            .await
+            .unwrap()
+            .successor_run_key;
+        prop_assert_ne!(successor, before.run_key);
+        prop_assert!(matches!(
+            fixture
+                .runtime
+                .start_forwarded_activity_task(fixture.request.clone())
+                .await
+                .unwrap(),
+            ActivityStartOutcome::Stale
+        ));
+        let started = fixture.poll().await;
+        prop_assert_eq!(started.run_key, successor);
+        prop_assert_eq!(started.input, fixture.input.clone());
+        prop_assert_eq!(started.header, fixture.header.clone());
+
+        fixture.stop().await;
+        Ok(())
+    })
+}
+
+#[test]
+fn reset_with_pending_activity_has_stack_headroom() {
+    // Exercise the reset deterministically, even when the generated cases
+    // miss it. Leave a quarter of the default 2 MiB stack for the caller.
+    std::thread::Builder::new()
+        .stack_size(1536 * 1024)
+        .spawn(|| reset_with_pending_activity(vec![1; 63], true).unwrap())
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
 proptest! {
     #![proptest_config(ProptestConfig { cases: 100, failure_persistence: Some(Box::new(proptest::test_runner::FileFailurePersistence::WithSource("proptest-regressions"))), ..ProptestConfig::default() })]
 
     // Home zero takes the hinted local route; a legacy publication retains exactly one routing read.
     #[test]
     fn activity_local_hint_zero_read_budget(legacy in any::<bool>(), conflict in any::<bool>(), data in prop::collection::vec(any::<u8>(), 0..64)) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        run_case(|| async {
             let fixture = Fixture::new(data, false, false, false).await;
             if legacy {
                 fixture.runtime.activity_broker.remove_run(fixture.start.run_key).await;
@@ -212,11 +290,11 @@ proptest! {
     // Retained prior-attempt coordinates cannot start a retry or consume its newer stamped obligation.
     #[test]
     fn activity_obsolete_offer_after_retry(data in prop::collection::vec(any::<u8>(), 0..64), conflict in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        run_case(|| async {
             let fixture = Fixture::new(data, true, false, false).await;
             let first = fixture.poll().await;
             fixture.runtime.fail_activity_task(first.token, Payload::new(Vec::new()), crate::retry::ActivityFailure::Other, None, None, request_context(fixture.runtime.clock.now())).await.unwrap();
-            // A retry needs a positive interval (service/history/workflow/retry.go:100-107 @ v1.31.0).
+            // A retry needs a positive interval (service/history/workflow/retry.go:99-106 @ v1.32.0).
             tokio::time::advance(std::time::Duration::from_nanos(1)).await;
             let current = fixture.state().await;
             let task = activity_dispatch_task(current.run_key, &current, &current.activities["activity"]);
@@ -251,7 +329,7 @@ proptest! {
     // A control committed behind a start's read is revalidated after OCC, never overwritten by the retained hint.
     #[test]
     fn hinted_activity_control_races(race in 0u8..4, data in prop::collection::vec(any::<u8>(), 0..64)) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        run_case(|| async {
             let fixture = Fixture::new(data, false, false, false).await;
             let before = fixture.state().await;
             let probe = ReadProbe::start(before.run_key, "control-race");
@@ -263,9 +341,9 @@ proptest! {
             let now = fixture.runtime.clock.now();
             match race {
                 0 => { assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Started(_))); },
-                1 => { fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap(); },
+                1 => { fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { pause_request_id: String::new(), target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap(); },
                 2 => { fixture.runtime.pause_workflow(fixture.execution(), PauseWorkflowRequest { identity: "control".into(), reason: "pause".into(), request: request_context(now), now }).await.unwrap(); },
-                _ => { fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap(); },
+                _ => { fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { first_execution_run_id: None, identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap(); },
             }
             resume.send(()).unwrap();
             prop_assert!(pending.await.unwrap().unwrap().is_none());
@@ -284,7 +362,7 @@ proptest! {
     // Cancellation after the commit leaves one start and a separately fenced, read-only receipt observation.
     #[test]
     fn hinted_activity_cancelled_committed_reply(data in prop::collection::vec(any::<u8>(), 0..64), conflict in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        run_case(|| async {
             let fixture = Fixture::new(data, true, false, false).await;
             let before = fixture.state().await;
             let probe = ReadProbe::start(before.run_key, "lost-reply");
@@ -318,7 +396,10 @@ proptest! {
     // Workflow controls and lineage boundaries retain their authoritative activity behavior and exact scheduled payloads.
     #[test]
     fn activity_delivery_feature_interactions(row in 0u8..8, data in prop::collection::vec(any::<u8>(), 0..64), retry in any::<bool>(), transient in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        if row == 5 {
+            return reset_with_pending_activity(data, retry);
+        }
+        run_case(|| async {
             let fixture = Fixture::new(data, retry, false, row == 2).await;
             let before = fixture.state().await;
             let now = fixture.runtime.clock.now();
@@ -330,7 +411,7 @@ proptest! {
                     fixture.runtime.unpause_workflow(fixture.execution(), UnpauseWorkflowRequest { identity: "control".into(), reason: "resume".into(), request: request_context(now), now }).await.unwrap();
                 },
                 1 => {
-                    fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
+                    fixture.runtime.pause_activities(before.run_key, PauseActivityRequest { pause_request_id: String::new(), target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
                     prop_assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Suppressed));
                     fixture.runtime.unpause_activities(before.run_key, UnpauseActivitiesRequest { target: ActivityControlTarget::All, reset_attempts: false, reset_heartbeat: false, jitter: None, request: request_context(now), now }).await.unwrap();
                     prop_assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Stale));
@@ -338,14 +419,14 @@ proptest! {
                 },
                 2 => { prop_assert!(before.sticky.is_some()); fixture.runtime.reset_sticky_task_queue(fixture.execution()).await.unwrap(); },
                 3 => {
-                    fixture.runtime.update_workflow(fixture.execution(), "update".into(), "handler".into(), Payloads::default(), request_context(now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0).await.unwrap();
+                    fixture.runtime.update_workflow(fixture.execution(), tokeira_kernel::AdmittedUpdateRequest::new("update".to_string(), "handler".to_string(), Payloads::default()), request_context(now), Duration::seconds(1), UpdateWaitPolicy::Admitted, 0, false).await.unwrap();
                     let speculative = fixture.state().await;
                     prop_assert_eq!(speculative.pending_workflow_task.as_ref().unwrap().task_type, tokeira_kernel::WorkflowTaskType::Speculative);
                     let started = fixture.poll().await;
                     prop_assert_eq!(started.input, fixture.input.clone()); prop_assert_eq!(started.header, fixture.header.clone());
                     let after = fixture.state().await;
                     // Retry-policy starts stay transient; appending a real start converts a scheduled speculative task.
-                    // service/history/workflow/mutable_state_impl.go @ v1.31.0.
+                    // service/history/workflow/mutable_state_impl.go @ v1.32.0.
                     prop_assert_eq!(after.pending_workflow_task.as_ref().unwrap().task_type, if retry { tokeira_kernel::WorkflowTaskType::Speculative } else { tokeira_kernel::WorkflowTaskType::Normal });
                     if retry { prop_assert_eq!(after.last_event_id, speculative.last_event_id); }
                     prop_assert!(after.buffered_events.is_empty());
@@ -368,24 +449,13 @@ proptest! {
                     fixture.runtime.complete_workflow_task(complete).await.unwrap();
                     if !retry { prop_assert!(fixture.repo.read_history_to_end(before.run_key, 0).await.unwrap().iter().any(|event| matches!(event.kind, HistoryEventKind::ActivityTaskStarted { .. })), "start event must be retained"); }
                 },
-                5 => {
-                    let second = fixture.second_workflow_task().await;
-                    let successor = fixture.runtime.reset_workflow(fixture.execution(), tokeira_kernel::ResetRequest {
-                        fork_event_id: second.token.started_event_id, new_run_id: RunId::new(), reapply_exclude_signal: false, reapply_exclude_update: false,
-                        post_reset_versioning_overrides: Vec::new(), expected_current_run_key: None, reason: "reset".into(), request: request_context(now), now,
-                    }).await.unwrap().successor_run_key;
-                    prop_assert_ne!(successor, before.run_key);
-                    prop_assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Stale));
-                    let started = fixture.poll().await;
-                    prop_assert_eq!(started.run_key, successor);
-                    prop_assert_eq!(started.input, fixture.input.clone()); prop_assert_eq!(started.header, fixture.header.clone());
-                },
                 6 => {
                     let second = fixture.second_workflow_task().await;
                     let mut complete = completion_inline_tests::completion(&second, false);
                     complete.now = now; complete.request.received_at = now;
                     let new_run_id = RunId::new();
                     complete.commands = vec![WorkflowCommand::ContinueAsNew {
+                        inherit_build_id: false,
                         new_run_id, workflow_type: fixture.start.workflow_type.clone(), task_queue: fixture.start.task_queue.clone(), input: Payloads::default(),
                         memo: Default::default(), search_attributes: Default::default(), workflow_execution_timeout: None, workflow_run_timeout: None, workflow_task_timeout: fixture.start.workflow_task_timeout,
                         retry_policy: None, header: None, initial_versioning_behavior: Default::default(), successor_versioning_info: None,
@@ -411,7 +481,7 @@ proptest! {
                     prop_assert_eq!(started.run_key, successor.run_key); prop_assert_eq!(started.activity_id, "successor-activity");
                 },
                 _ => {
-                    fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap();
+                    fixture.runtime.terminate_workflow(fixture.execution(), TerminateRequest { first_execution_run_id: None, identity: "control".into(), reason: "close".into(), details: None, links: Vec::new(), request: request_context(now), now }).await.unwrap();
                     prop_assert!(matches!(fixture.runtime.start_forwarded_activity_task(fixture.request.clone()).await.unwrap(), ActivityStartOutcome::Stale));
                     prop_assert!(fixture.state().await.activity_start_receipts.is_empty());
                 },
@@ -429,7 +499,7 @@ proptest! {
     // Losing an eager completion reply cannot republish its consumed incarnation, including after recovery.
     #[test]
     fn activity_eager_lost_reply_and_heartbeat_payloads(data in prop::collection::vec(any::<u8>(), 0..128), reset_heartbeat in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        run_case(|| async {
             let fixture = Fixture::new(data.clone(), true, true, false).await;
             let before = fixture.state().await;
             prop_assert_eq!(before.activity_start_receipts.len(), 1);
@@ -442,7 +512,7 @@ proptest! {
             let heartbeat = Payloads(vec![Payload::new(data)]);
             fixture.runtime.record_activity_heartbeat(token.clone(), Some(heartbeat.clone()), None).await.unwrap();
             fixture.runtime.fail_activity_task(token, Payload::new(Vec::new()), crate::retry::ActivityFailure::Other, None, None, request_context(fixture.runtime.clock.now())).await.unwrap();
-            // service/history/workflow/retry.go:100-107 @ v1.31.0 requires a positive retry interval.
+            // service/history/workflow/retry.go:99-106 @ v1.32.0 requires a positive retry interval.
             tokio::time::advance(std::time::Duration::from_nanos(1)).await;
             if reset_heartbeat {
                 let now = fixture.runtime.clock.now();
@@ -459,11 +529,11 @@ proptest! {
     // Resetting a running attempt or retaining pause cannot publish a new start obligation.
     #[test]
     fn activity_reset_running_or_kept_paused(data in prop::collection::vec(any::<u8>(), 0..64), running in any::<bool>(), reset_heartbeat in any::<bool>()) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        run_case(|| async {
             let fixture = Fixture::new(data, true, running, false).await;
             let now = fixture.runtime.clock.now();
             if !running {
-                fixture.runtime.pause_activities(fixture.start.run_key, PauseActivityRequest { target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
+                fixture.runtime.pause_activities(fixture.start.run_key, PauseActivityRequest { pause_request_id: String::new(), target: ActivityControlTarget::All, identity: "control".into(), reason: "pause".into(), rule_id: None, request: request_context(now), now }).await.unwrap();
             }
             fixture.runtime.activity_broker.remove_run(fixture.start.run_key).await;
             fixture.runtime.reset_activities(fixture.start.run_key, ResetActivitiesRequest { target: ActivityControlTarget::All, reset_heartbeat, keep_paused: !running, jitter: None, restore_original_options: false, request: request_context(now), now }).await.unwrap();

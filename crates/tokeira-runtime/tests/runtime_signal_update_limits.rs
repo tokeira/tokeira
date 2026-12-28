@@ -1,10 +1,10 @@
 //! `signal-update-limits` through the runtime on the in-memory store.
 //!
-//! A refused signal is answered as Temporal v1.31.0 answers it: a repeat of a
+//! A refused signal is answered as Temporal v1.32.0 answers it: a repeat of a
 //! request the run already applied succeeds, whether the run is closed,
 //! closing or at the signal limit, except SignalWithStart's, whose count and
 //! closing come first. A signal to another workflow resolves its sender with
-//! v1.31.0's cause. The updates whose requests a restart lost stop counting in
+//! v1.32.0's cause. The updates whose requests a restart lost stop counting in
 //! flight, and the total limit also refuses a worker's re-admission of an
 //! update the run doesn't hold.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
@@ -259,6 +259,7 @@ fn completion(
         delivered_update_ids: Vec::new(),
         request: RequestContext::unattributed(OffsetDateTime::UNIX_EPOCH),
         now: OffsetDateTime::now_utc(),
+        command_annotations: Default::default(),
         command_sizes: Vec::new(),
     }
 }
@@ -291,6 +292,7 @@ async fn seed(
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -303,6 +305,7 @@ async fn terminate(runtime: &TokeiraRuntime<InMemoryStore>, execution: Execution
         .terminate_workflow(
             execution,
             TerminateRequest {
+                first_execution_run_id: None,
                 reason: "done".to_string(),
                 details: None,
                 identity: "tester".to_string(),
@@ -382,7 +385,7 @@ fn sws_answer(result: Result<SignalWithStartResult>) -> Answer {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, .. ProptestConfig::default() })]
 
-    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.31.0 answers it
+    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.32.0 answers it
     #[test]
     fn a_clients_signal_is_answered_as_v1_31_0_answers_it(
         at_limit in any::<bool>(),
@@ -443,7 +446,7 @@ proptest! {
         });
     }
 
-    // Feature: signal-update-limits, Property 7: A signal to another workflow resolves as v1.31.0 resolves it
+    // Feature: signal-update-limits, Property 7: A signal to another workflow resolves as v1.32.0 resolves it
     #[test]
     fn a_signal_to_another_workflow_resolves_as_v1_31_0_resolves_it(
         target in 0u8..5,
@@ -480,6 +483,7 @@ proptest! {
                 Command::WorkflowTaskCompleted(completion(
                     task,
                     vec![WorkflowCommand::SignalExternalWorkflowExecution {
+                        child_workflow_only: false,
                         target_namespace_id: namespace_id,
                         target_namespace: None,
                         target_workflow_id: WorkflowId(target_id.to_string()),
@@ -510,6 +514,7 @@ proptest! {
                 if target == 2 {
                     let transition = BasicKernel.apply(store.load_run(target_run).await.unwrap(),
                         Command::Terminate(TerminateRequest {
+                            first_execution_run_id: None,
                             reason: "done".into(), details: None, identity: "tester".into(),
                             links: Vec::new(), request: context("terminate"), now: OffsetDateTime::now_utc(),
                         })).unwrap();
@@ -545,9 +550,9 @@ proptest! {
 /// A run whose close bounced off a buffered signal is closing while its retry
 /// task is started. A repeat of an applied signal still succeeds, a new one is
 /// refused as closing, and at the limit the count's refusal comes first; a
-/// SignalWithStart repeat is refused as closing (`signalworkflow/api.go:40-66`;
-/// `signal_workflow_util.go:53-70`; `signal_with_start_workflow.go:273-300 @
-/// v1.31.0`).
+/// SignalWithStart repeat is refused as closing (`signalworkflow/api.go:45-71`;
+/// `signal_workflow_util.go:53-70`; `signal_with_start_workflow.go:312-339 @
+/// v1.32.0`).
 #[tokio::test]
 async fn a_closing_run_answers_repeats_before_closing_and_the_count_before_both() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -625,20 +630,23 @@ async fn admit(
     runtime
         .update_workflow(
             execution(namespace_id, "updates"),
-            update_id.to_string(),
-            "handler".to_string(),
-            Payloads::default(),
+            tokeira_kernel::AdmittedUpdateRequest::new(
+                update_id.to_string(),
+                "handler".to_string(),
+                Payloads::default(),
+            ),
             context(update_id),
             Duration::milliseconds(50),
             UpdateWaitPolicy::Admitted,
             request_bytes,
+            false,
         )
         .await?;
     Ok(())
 }
 
 /// Ten admitted updates fill the in-flight limit. After a restart has lost
-/// their requests they no longer count, as v1.31.0 forgets admitted updates on
+/// their requests they no longer count, as v1.32.0 forgets admitted updates on
 /// reload, so the run takes a new update (criterion 2.9).
 #[tokio::test]
 async fn updates_whose_requests_a_restart_lost_free_their_slots() -> Result<()> {
@@ -684,9 +692,12 @@ async fn the_in_flight_payload_limit_counts_held_requests() -> Result<()> {
             vec![WorkflowCommand::ProtocolMessage {
                 message_id: "accepted/accept".to_string(),
                 body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                        "accepted".to_string(),
+                        "handler".to_string(),
+                        Payloads::default(),
+                    )),
                     update_id: "accepted".to_string(),
-                    update_name: "handler".to_string(),
-                    input: Payloads::default(),
                     sequencing_event_id: 1,
                 },
             }],
@@ -734,9 +745,12 @@ async fn the_total_limit_refuses_admission_and_resurrection() -> Result<()> {
             vec![WorkflowCommand::ProtocolMessage {
                 message_id: "ghost/accept".to_string(),
                 body: UpdateProtocolBody::Accepted {
+                    accepted_request: Some(tokeira_kernel::AdmittedUpdateRequest::new(
+                        "ghost".to_string(),
+                        "handler".to_string(),
+                        Payloads::default(),
+                    )),
                     update_id: "ghost".to_string(),
-                    update_name: "handler".to_string(),
-                    input: Payloads::default(),
                     sequencing_event_id: 1,
                 },
             }],

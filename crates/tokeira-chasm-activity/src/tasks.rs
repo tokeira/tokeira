@@ -1,7 +1,7 @@
 //! The activity tasks and their validators (Requirement 11.7).
 //!
 //! Ground truth: `chasm/lib/activity/activity_tasks.go` and the task scheduling in
-//! `statemachine.go @ v1.31.0`. An activity schedules:
+//! `statemachine.go @ v1.32.0`. An activity schedules:
 //!
 //! - one **side-effect** task, [`DispatchTask`], that enqueues the activity to
 //!   matching (the engine's dispatch sink), and
@@ -227,7 +227,7 @@ impl PureTaskHandler for CallbackRetryHandler {
 }
 
 /// The side-effect task that enqueues the activity to matching for a worker to poll
-/// (`ActivityDispatchTask @ v1.31.0`). Stamp-fenced: dropped once the attempt
+/// (`ActivityDispatchTask @ v1.32.0`). Stamp-fenced: dropped once the attempt
 /// advances or the activity leaves `Scheduled`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DispatchTask {
@@ -379,7 +379,7 @@ fn valid_in_status(component: &ActivityExecution, stamp: i64, expected: Activity
 }
 
 // Cancellation does not end a running attempt; both timers stay live until the
-// worker acknowledges or a timeout fires (activity_tasks.go @ v1.31.0).
+// worker acknowledges or a timeout fires (activity_tasks.go @ v1.32.0).
 fn valid_running_attempt(component: &ActivityExecution, stamp: i64) -> bool {
     component.activity_state().is_some_and(|state| {
         state.stamp == stamp
@@ -483,7 +483,7 @@ impl TaskValidator<ActivityExecution, HeartbeatTimer> for HeartbeatValidator {
         _ctx: &dyn Context,
     ) -> TaskValidity {
         // A heartbeat supersedes this deadline without ending the attempt
-        // (`activity_tasks.go` heartbeat Validate @ v1.31.0).
+        // (`activity_tasks.go` heartbeat Validate @ v1.32.0).
         if valid_running_attempt(component, task.stamp)
             && component.activity_state().is_some_and(|state| {
                 state
@@ -527,7 +527,7 @@ impl SideEffectTaskHandler for DispatchHandler {
 }
 
 /// Registered ScheduleToStart transition, sharing the evaluator's event construction
-/// (`chasm/lib/activity/activity_tasks.go @ v1.31.0`).
+/// (`chasm/lib/activity/activity_tasks.go @ v1.32.0`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScheduleToStartHandler;
 
@@ -557,7 +557,7 @@ impl PureTaskHandler for ScheduleToStartHandler {
 }
 
 /// Registered ScheduleToClose transition, sharing the evaluator's event construction
-/// (`chasm/lib/activity/activity_tasks.go @ v1.31.0`).
+/// (`chasm/lib/activity/activity_tasks.go @ v1.32.0`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ScheduleToCloseHandler;
 
@@ -587,7 +587,7 @@ impl PureTaskHandler for ScheduleToCloseHandler {
 }
 
 /// Registered StartToClose transition, sharing the evaluator's event construction
-/// (`chasm/lib/activity/activity_tasks.go @ v1.31.0`).
+/// (`chasm/lib/activity/activity_tasks.go @ v1.32.0`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct StartToCloseHandler;
 
@@ -617,7 +617,7 @@ impl PureTaskHandler for StartToCloseHandler {
 }
 
 /// Registered Heartbeat transition, sharing the evaluator's event construction
-/// (`chasm/lib/activity/activity_tasks.go @ v1.31.0`).
+/// (`chasm/lib/activity/activity_tasks.go @ v1.32.0`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HeartbeatHandler;
 
@@ -875,12 +875,13 @@ mod handler_tests {
         let event = if matches!(kind, TimeoutType::StartToClose | TimeoutType::Heartbeat) {
             match retry_decision(&state, now, 0) {
                 RetryOutcome::Reschedule(interval) => ActivityEvent::Rescheduled {
+                    failure_payload: crate::timeouts::build_timeout_failure(kind),
                     failure: format!("activity {} timeout", kind.as_str()),
                     identity: state.last_worker_identity.clone(),
-                    last_heartbeat_details: vec![],
+                    last_heartbeat_details: None,
                     interval_nanos: interval,
                 },
-                RetryOutcome::Terminal => timeout_event(&state, kind, now),
+                RetryOutcome::Terminal(_) => timeout_event(&state, kind, now),
             }
         } else {
             timeout_event(&state, kind, now)

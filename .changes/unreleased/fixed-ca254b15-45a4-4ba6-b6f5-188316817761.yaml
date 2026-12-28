@@ -1,0 +1,5 @@
+kind: fixed
+body: If shutdown interrupts a sticky worker's query reply, the caller gets Unavailable and can retry.
+time: 2026-12-27T11:43:17+00:00
+custom:
+    Slice: ca254b15-45a4-4ba6-b6f5-188316817761

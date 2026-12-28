@@ -20,6 +20,7 @@ pub fn start_response(
     StartWorkflowExecutionResponse {
         run_key: req.run_key,
         run_id: req.run_id,
+        first_execution_run_id: req.first_execution_run_id.unwrap_or(req.run_id),
         transition_seq: outcome.transition_seq,
         last_event_id: outcome.last_event_id,
         started: true,
@@ -31,6 +32,8 @@ pub fn start_response(
 
 pub fn signal_response(outcome: WorkflowMutationOutcome) -> SignalWorkflowExecutionResponse {
     SignalWorkflowExecutionResponse {
+        run_id: None,
+        request_id: String::new(),
         accepted: !outcome.was_duplicate,
         transition_seq: outcome.transition_seq,
         last_event_id: outcome.last_event_id,
@@ -46,8 +49,8 @@ pub async fn poll_response(
     // The history as it stood when the task started. The runtime commits the
     // start before this read, so without the bound an event committed in
     // between would reach the worker ahead of the synthesized pair below;
-    // v1.31.0 reads `[firstEventID, nextEventID)` with `nextEventID` fixed when
-    // the task starts (recordworkflowtaskstarted/api.go:272-276, 419 @ v1.31.0).
+    // v1.32.0 reads `[firstEventID, nextEventID)` with `nextEventID` fixed when
+    // the task starts (recordworkflowtaskstarted/api.go:273-277, 420 @ v1.32.0).
     let limit = usize::try_from(
         started
             .last_event_id_at_start
@@ -59,13 +62,19 @@ pub async fn poll_response(
         .await?;
     let (history, history_principals) = poll_history(&started, after_event_id, attributed_history);
     Ok(PollWorkflowTaskQueueResponse {
-        task_token: crate::task_token::encode(started.token.clone(), namespace_id)?,
+        task_token: crate::task_token::encode_workflow(
+            started.token.clone(),
+            namespace_id,
+            &started.workflow_id.0,
+            &started.run_id.0.to_string(),
+        )?,
         started_event_id: started.token.started_event_id,
         previous_started_event_id: started.previous_started_event_id,
         attempt: started.token.attempt,
         scheduled_time: Some(started.scheduled_time),
         started_time: Some(started.started_time),
         payload: WorkflowTaskPayloadDto {
+            query_workflow_type: None,
             run_id: started.run_id,
             workflow_id: started.workflow_id.0,
             run_key: started.run_key,
@@ -102,9 +111,9 @@ fn poll_history(
     // (attempt>1) task's Scheduled/Started events are never persisted — the
     // poll response synthesizes them at the virtual ids so the worker's
     // history matches the task token it must respond with
-    // (`GetTransientWorkflowTaskInfo`, mutable_state_impl.go:1189-1250;
-    // `response.TransientWorkflowTask`, recordworkflowtaskstarted/api.go:430
-    // @ v1.31.0). Nothing is persisted; ids continue past the last real event.
+    // (`GetTransientWorkflowTaskInfo`, workflow_task_state_machine.go:1226-1284;
+    // `response.TransientWorkflowTask`, recordworkflowtaskstarted/api.go:431
+    // @ v1.32.0). Nothing is persisted; ids continue past the last real event.
     // A started id beyond the history at start marks the task virtual —
     // transient (attempt>1) or speculative; a normal attempt-1 task's started
     // event is persisted and never trips this.
@@ -115,10 +124,10 @@ fn poll_history(
         .unwrap_or(after_event_id);
     let synthesize = started.token.started_event_id > history_end;
     // The pair goes on only when it continues exactly from the history read;
-    // otherwise the worker would get two events with one id or a gap. v1.31.0
+    // otherwise the worker would get two events with one id or a gap. v1.32.0
     // likewise skips a suffix that fails `ValidateTransientWorkflowTaskEvents`
     // without failing the request (get_history_util.go:118-128, 234-246,
-    // 438-457 @ v1.31.0). The kernel's transition check keeps the reserved ids
+    // 438-457 @ v1.32.0). The kernel's transition check keeps the reserved ids
     // free, so this firing means stored history and run state disagree.
     let continues = scheduled_event_id == history_end + 1 && last_read == history_end;
     if synthesize && !continues {
@@ -132,6 +141,8 @@ fn poll_history(
     }
     if synthesize && continues {
         history.push(tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: scheduled_event_id,
             happened_at: started.scheduled_time,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskScheduled {
@@ -143,9 +154,17 @@ fn poll_history(
         });
         history_principals.push(None);
         history.push(tokeira_kernel::HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: started.token.started_event_id,
             happened_at: started.started_time,
             kind: tokeira_kernel::HistoryEventKind::WorkflowTaskStarted {
+                // Only an assigned legacy build appears on the virtual suffix
+                // (service/history/workflow/workflow_task_state_machine.go:1254-1277 @ v1.32.0).
+                worker_version: (started.origin.deployment.0.is_empty()
+                    && !started.origin.build_id.0.is_empty())
+                .then(|| tokeira_kernel::WorkerVersionStamp::versioned(&started.origin.build_id)),
+                build_id_redirect_counter: 0,
                 logical_seq: started.token.logical_seq,
                 scheduled_event_id,
                 attempt: started.token.attempt,
@@ -167,6 +186,7 @@ fn poll_history(
                 target_worker_deployment_version_changed: started
                     .target_worker_deployment_version_changed,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         });
@@ -203,7 +223,7 @@ pub fn completed_response(
 /// `workflow_namespace` is the admitted current namespace name, while
 /// `namespace_id` is sealed only into the task-token envelope. Keeping those
 /// inputs distinct prevents stable identity from leaking into the SDK-visible
-/// namespace field (`recordactivitytaskstarted/api.go:270 @ v1.31.0`).
+/// namespace field (`recordactivitytaskstarted/api.go:293 @ v1.32.0`).
 pub fn poll_activity_response(
     started: tokeira_runtime::StartedActivityTask,
     namespace_id: NamespaceId,
@@ -314,6 +334,9 @@ pub fn update_response(
         }
         tokeira_runtime::UpdateOutcome::RejectedUnprocessed => {
             crate::translate::UpdateOutcomeDto::RejectedUnprocessed
+        }
+        tokeira_runtime::UpdateOutcome::CompletedEmpty { accepted_event_id } => {
+            crate::translate::UpdateOutcomeDto::CompletedEmpty { accepted_event_id }
         }
     });
     crate::translate::UpdateWorkflowExecutionResponse {
@@ -432,6 +455,27 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
+        // Feature: v132-lifecycle-fidelity, Property 20: eager dispatch guards
+        // Inline eager delivery retains the activity's retry policy through the
+        // same serializer as polling (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:663-672 @ v1.32.0).
+        #[test]
+        fn eager_activity_retry_policy_survives_both_translations(initial in 1i64..1000, maximum in 1i64..1000, attempts in 0u32..20, coefficient in 1u32..8) {
+            let mut started = started_activity_task();
+            let policy = tokeira_types::RetryPolicy {
+                initial_interval: time::Duration::seconds(initial), maximum_interval: Some(time::Duration::seconds(maximum)),
+                maximum_attempts: attempts, backoff_coefficient: f64::from(coefficient), non_retryable_error_types: vec!["fatal".into()],
+            };
+            started.retry_policy = Some(policy.clone());
+            let response = poll_activity_response(started, NamespaceId::new(), "default").unwrap();
+            prop_assert_eq!(response.retry_policy.as_ref(), Some(&policy));
+            let wire = crate::grpc::translate::poll_activity_response_to_proto(response).retry_policy.unwrap();
+            prop_assert_eq!(wire.initial_interval.unwrap().seconds, initial);
+            prop_assert_eq!(wire.maximum_interval.unwrap().seconds, maximum);
+            prop_assert_eq!(wire.maximum_attempts, attempts as i32);
+            prop_assert_eq!(wire.backoff_coefficient, f64::from(coefficient));
+            prop_assert_eq!(wire.non_retryable_error_types, vec!["fatal".to_string()]);
+        }
+
         #[test]
         fn partial_history_offset_requires_sticky_match(previous_started_event_id in -10i64..10_000, is_sticky_match in any::<bool>()) {
             let started = started_task(previous_started_event_id, is_sticky_match);
@@ -509,6 +553,8 @@ mod tests {
     fn signaled(event_id: i64) -> tokeira_storage::AttributedHistoryEvent {
         tokeira_storage::AttributedHistoryEvent {
             event: tokeira_kernel::HistoryEvent {
+                event_group_markers: Vec::new(),
+                user_metadata: None,
                 event_id,
                 happened_at: OffsetDateTime::UNIX_EPOCH,
                 kind: tokeira_kernel::HistoryEventKind::WorkflowExecutionSignaled {

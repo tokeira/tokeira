@@ -49,6 +49,7 @@ pub(crate) async fn commit_state(
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -109,9 +110,6 @@ pub(crate) async fn legacy_copy(
     }
     let legacy = InMemoryStore::from_snapshot(&snapshot).unwrap();
     assert_eq!(legacy.snapshot().await.unwrap(), snapshot);
-    tokeira_storage::prepare_execution_placement(&legacy)
-        .await
-        .unwrap();
     legacy
 }
 
@@ -165,9 +163,13 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
     let at = OffsetDateTime::now_utc();
     let events = vec![
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 3,
             happened_at: at,
             kind: HistoryEventKind::WorkflowTaskStarted {
+                worker_version: None,
+                build_id_redirect_counter: 0,
                 logical_seq: pending.logical_seq,
                 scheduled_event_id: pending.scheduled_event_id,
                 attempt: 1,
@@ -178,10 +180,13 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
                 suggest_continue_as_new_reasons: Vec::new(),
                 target_worker_deployment_version_changed: false,
                 target_version_changed_enabled: false,
+                target_revision_number: 0,
                 target_deployment_version: None,
             },
         },
         HistoryEvent {
+            event_group_markers: Vec::new(),
+            user_metadata: None,
             event_id: 4,
             happened_at: at,
             kind: HistoryEventKind::WorkflowTaskCompleted {
@@ -213,6 +218,7 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
                 events_numbered_at_close: 0,
                 workflow_task_heartbeat_timed_out: false,
                 growth_limits: None,
+                current_run_seen: None,
             },
             WriteFence::Unfenced,
         )
@@ -239,7 +245,9 @@ async fn projection_accumulator_runtime_reset_commits_from_materialized_state() 
                 new_run_id,
                 reapply_exclude_signal: false,
                 reapply_exclude_update: false,
-                post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_nexus: false,
+                reapply_exclude_all: false,
+                post_reset_options: Vec::new(),
                 expected_current_run_key: None,
                 reason: "test reset".into(),
                 request: RequestContext::unattributed(at),

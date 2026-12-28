@@ -179,7 +179,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "<unset>",
         false,
         None,
-        "Distributed DSQL startup schema policy: unset or validate_only checks the schema; automatic is refused."
+        "On a served DSQL store, unset or automatic prepares missing migrations. validate_only refuses to start if any are missing. Create empty stores with tkr schema setup."
     ),
     field!(
         "infrastructure.placement.controller_endpoint",
@@ -195,7 +195,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "5000",
         false,
         None,
-        "Node membership heartbeat interval."
+        "Time between a node's heartbeats to its placement controller; above 5000 it acts as 5000."
     ),
     field!(
         "infrastructure.placement.reconnect_base_delay_ms",
@@ -464,18 +464,18 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
     field!(
         "policy.compatibility.enable_activity_eager_execution",
         ConfiguredParity,
-        "false",
+        "true",
         false,
         Some("workflow-task-lifecycle"),
-        "Enable eager activity execution for every namespace; off by default."
+        "Enable eager activity execution for every namespace; on by default."
     ),
     field!(
         "policy.compatibility.enable_standalone_activities",
         ConfiguredParity,
-        "false",
+        "true",
         false,
         Some("activity-executions"),
-        "Enable the v1.31.0 preview standalone-activity surface."
+        "Enable standalone activities by default as in chasm/lib/activity/config.go:11-15 @ v1.32.0."
     ),
     field!(
         "policy.compatibility.enable_standalone_activity_callbacks",
@@ -531,7 +531,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "4096",
         false,
         Some("nexus-admin"),
-        "Maximum external Nexus URL length."
+        "Maximum external Nexus URL length in bytes, at most 983,040."
     ),
     field!(
         "policy.nexus_endpoint_limits.description_max_size",
@@ -539,7 +539,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "20000",
         false,
         Some("nexus-admin"),
-        "Maximum encoded Nexus endpoint description size."
+        "Maximum encoded Nexus endpoint description size in bytes, at most 983,040."
     ),
     field!(
         "policy.nexus_endpoint_limits.task_queue_max_length",
@@ -547,7 +547,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "1000",
         false,
         Some("nexus-admin"),
-        "Maximum Nexus worker task-queue name length."
+        "Maximum Nexus worker task-queue name length in bytes, at most 983,040."
     ),
     field!(
         "policy.nexus_endpoint_limits.list_default_page_size",
@@ -574,12 +574,20 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "Inbound Nexus completion-callback listener."
     ),
     field!(
+        "policy.nexus_completion.callback_url_template",
+        ConfiguredParity,
+        "<unset>",
+        false,
+        Some("nexus-task-transport"),
+        "Set a frontend URL reachable by external Nexus handlers, such as https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback. Only {{.NamespaceName}} and {{.NamespaceID}} expand. Without it, even synchronous external operations cannot start."
+    ),
+    field!(
         "policy.nexus_completion.system_callback_url",
         TokeiraNative,
         "\"http://127.0.0.1:7253\"",
         false,
         Some("nexus-task-transport"),
-        "Callback URL that must be reachable from Nexus workers."
+        "Address to which a node posts the results of Nexus operations that workers handle, on the port of http_addr. Workers never connect to it, so loopback also serves workers on other hosts."
     ),
     field!(
         "policy.nexus_completion.retry_initial_interval_ms",
@@ -611,7 +619,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "0",
         false,
         Some("nexus-task-transport"),
-        "Zero preserves v1.31.0's unbounded retry horizon; positive values impose a safety cap."
+        "Zero preserves v1.32.0's unbounded retry horizon; positive values impose a safety cap."
     ),
     field!(
         "policy.http_api.allowed_hosts",
@@ -854,6 +862,20 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "Start admission that follows load: `on` refuses new-run starts while the engine is \
          overloaded, `shadow` only reports the limit it would apply, `off` reads no load signals."
     ),
+    field!(
+        "runtime.successor",
+        TokeiraNative,
+        "false",
+        false,
+        None,
+        "Wait without a limit for the process that holds the store, and take over as soon as it \
+         has stopped. Without it a start beside another process gives up after 80 seconds. It may \
+         stay set: a process that finds nobody starts as usual. But a second process that was \
+         started by mistake then waits too, and takes over when the first one stops, which \
+         upgrades the store if the second is newer. Only on DSQL and without \
+         infrastructure.placement.controller_endpoint. Remove the section before you go back to a \
+         release before 1.32, which refuses it."
+    ),
 ];
 
 #[cfg(test)]
@@ -926,8 +948,8 @@ max_workflow_timeout_seconds = 315360000
 max_signal_payload_bytes = 4194304
 
 [policy.compatibility]
-enable_activity_eager_execution = false
-enable_standalone_activities = false
+enable_activity_eager_execution = true
+enable_standalone_activities = true
 enable_standalone_activity_callbacks = false
 
 [policy.task_queues]
@@ -953,8 +975,9 @@ list_max_page_size = 1000
 
 [policy.nexus_completion]
 http_addr = "127.0.0.1:7253"
-# This URL must be reachable from Nexus workers.
+# Nodes post Nexus results here, on the port of http_addr. Workers never connect to it.
 system_callback_url = "http://127.0.0.1:7253"
+callback_url_template = "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback"
 retry_initial_interval_ms = 1000
 retry_max_interval_ms = 3600000
 retry_backoff_coefficient = 2.0
@@ -1009,6 +1032,9 @@ disable_stickiness = false
 freeze_projection = false
 cap_poll_admission = 100
 start_admission = "on"
+
+[runtime]
+successor = false
 "#;
 
 #[cfg(test)]

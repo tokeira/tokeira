@@ -46,6 +46,14 @@ pub type OwnedDescribeNodeDrainRequestView = ::buffa::view::OwnedView<
 pub type OwnedDescribeNodeDrainResponseView = ::buffa::view::OwnedView<
     __buffa::view::DescribeNodeDrainResponseView<'static>,
 >;
+///Shorthand for `OwnedView<DescribeControllerRequestView<'static>>`.
+pub type OwnedDescribeControllerRequestView = ::buffa::view::OwnedView<
+    __buffa::view::DescribeControllerRequestView<'static>,
+>;
+///Shorthand for `OwnedView<DescribeControllerResponseView<'static>>`.
+pub type OwnedDescribeControllerResponseView = ::buffa::view::OwnedView<
+    __buffa::view::DescribeControllerResponseView<'static>,
+>;
 impl ::connectrpc::Encodable<ControllerDirective>
 for __buffa::view::ControllerDirectiveView<'_> {
     fn encode(
@@ -237,6 +245,38 @@ for ::buffa::view::OwnedView<__buffa::view::DescribeNodeDrainResponseView<'stati
         )
     }
 }
+impl ::connectrpc::Encodable<DescribeControllerResponse>
+for __buffa::view::DescribeControllerResponseView<'_> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self, codec)
+    }
+}
+impl ::connectrpc::Encodable<DescribeControllerResponse>
+for ::buffa::view::OwnedView<__buffa::view::DescribeControllerResponseView<'static>> {
+    fn encode(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::buffa::bytes::Bytes, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body(self.reborrow(), codec)
+    }
+    /// An `OwnedView` still holds the buffer it was decoded from, so
+    /// its large fields can be handed to the response body by
+    /// reference count instead of copied. The bare view impl above
+    /// cannot do this: it has borrows but no buffer to name.
+    fn encode_segments(
+        &self,
+        codec: ::connectrpc::CodecFormat,
+    ) -> ::std::result::Result<::connectrpc::EncodedBody, ::connectrpc::ConnectError> {
+        ::connectrpc::__codegen::encode_view_body_segments(
+            self.reborrow(),
+            self.bytes(),
+            codec,
+        )
+    }
+}
 /// Full service name for this service.
 pub const PLACEMENT_CONTROLLER_SERVICE_NAME: &str = "tokeira.internal.controller.v1.PlacementController";
 /// Static [`Spec`](::connectrpc::Spec) for the `RuntimeMembership` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
@@ -272,6 +312,12 @@ pub const PLACEMENT_CONTROLLER_MARK_NODE_DRAINING_SPEC: ::connectrpc::Spec = ::c
 /// Static [`Spec`](::connectrpc::Spec) for the `DescribeNodeDrain` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
 pub const PLACEMENT_CONTROLLER_DESCRIBE_NODE_DRAIN_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
         "/tokeira.internal.controller.v1.PlacementController/DescribeNodeDrain",
+        ::connectrpc::StreamType::Unary,
+    )
+    .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
+/// Static [`Spec`](::connectrpc::Spec) for the `DescribeController` RPC, as seen by the server; the generated client passes it with [`origin`](::connectrpc::Spec::origin) `Client` (compare across sides with [`Spec::same_method`](::connectrpc::Spec::same_method)).
+pub const PLACEMENT_CONTROLLER_DESCRIBE_CONTROLLER_SPEC: ::connectrpc::Spec = ::connectrpc::Spec::server(
+        "/tokeira.internal.controller.v1.PlacementController/DescribeController",
         ::connectrpc::StreamType::Unary,
     )
     .with_idempotency_level(::connectrpc::IdempotencyLevel::Unknown);
@@ -434,6 +480,28 @@ pub trait PlacementController: Send + Sync + 'static {
         Output = ::connectrpc::ServiceResult<
             impl ::connectrpc::Encodable<
                 DescribeNodeDrainResponse,
+            > + Send + use<'a, Self>,
+        >,
+    > + Send;
+    /// Which data a controller's release can read. Asked by a node before it
+    /// registers. A controller of 0.9.x doesn't know the call and answers
+    /// UNIMPLEMENTED, which the node reads as data version 0.
+    ///
+    /// `'a` lets the response body borrow from `&self` (e.g. server-resident state).
+    ///
+    /// `request` is borrowed from the request body and is valid for the
+    /// duration of the call; message fields are read directly on it
+    /// (zero-copy). The response cannot borrow from `request` — use
+    /// `.to_owned_message()` (or copy the specific fields) for anything
+    /// returned, stored, or moved into `tokio::spawn`.
+    fn describe_controller<'a>(
+        &'a self,
+        ctx: ::connectrpc::RequestContext,
+        request: ::connectrpc::ServiceRequest<'_, DescribeControllerRequest>,
+    ) -> impl ::std::future::Future<
+        Output = ::connectrpc::ServiceResult<
+            impl ::connectrpc::Encodable<
+                DescribeControllerResponse,
             > + Send + use<'a, Self>,
         >,
     > + Send;
@@ -616,6 +684,31 @@ impl<S: PlacementController> PlacementControllerExt for S {
                 },
             )
             .with_spec(PLACEMENT_CONTROLLER_DESCRIBE_NODE_DRAIN_SPEC)
+            .route_view(
+                PLACEMENT_CONTROLLER_SERVICE_NAME,
+                "DescribeController",
+                {
+                    let svc = ::std::sync::Arc::clone(&self);
+                    ::connectrpc::view_handler_fn(move |
+                        ctx,
+                        req: ::buffa::view::OwnedView<
+                            __buffa::view::DescribeControllerRequestView<'static>,
+                        >,
+                        format|
+                    {
+                        let svc = ::std::sync::Arc::clone(&svc);
+                        async move {
+                            let sreq = ::connectrpc::ServiceRequest::<
+                                DescribeControllerRequest,
+                            >::from_parts(req.reborrow(), req.bytes());
+                            svc.describe_controller(ctx, sreq)
+                                .await?
+                                .encode::<DescribeControllerResponse>(format)
+                        }
+                    })
+                },
+            )
+            .with_spec(PLACEMENT_CONTROLLER_DESCRIBE_CONTROLLER_SPEC)
     }
 }
 /// Type-inference marker used by [`Router::add_service`](::connectrpc::Router::add_service).
@@ -711,6 +804,12 @@ impl<T: PlacementController> ::connectrpc::Dispatcher for PlacementControllerSer
                         .with_spec(PLACEMENT_CONTROLLER_DESCRIBE_NODE_DRAIN_SPEC),
                 )
             }
+            "DescribeController" => {
+                Some(
+                    ::connectrpc::dispatcher::codegen::MethodDescriptor::unary(false)
+                        .with_spec(PLACEMENT_CONTROLLER_DESCRIBE_CONTROLLER_SPEC),
+                )
+            }
             _ => None,
         }
     }
@@ -797,6 +896,24 @@ impl<T: PlacementController> ::connectrpc::Dispatcher for PlacementControllerSer
                     svc.describe_node_drain(ctx, req)
                         .await?
                         .encode::<DescribeNodeDrainResponse>(format)
+                })
+            }
+            "DescribeController" => {
+                let svc = ::std::sync::Arc::clone(&self.inner);
+                Box::pin(async move {
+                    let body = ::connectrpc::dispatcher::codegen::request_proto_bytes::<
+                        DescribeControllerRequest,
+                    >(request.encoded()?, format)?;
+                    let req: __buffa::view::DescribeControllerRequestView<'_> = ::connectrpc::dispatcher::codegen::decode_borrowed_request_view(
+                        &body,
+                        ctx.decode_options(),
+                    )?;
+                    let req = ::connectrpc::ServiceRequest::<
+                        DescribeControllerRequest,
+                    >::from_parts(&req, &body);
+                    svc.describe_controller(ctx, req)
+                        .await?
+                        .encode::<DescribeControllerResponse>(format)
                 })
             }
             _ => ::connectrpc::dispatcher::codegen::unimplemented_unary(path),
@@ -1193,6 +1310,47 @@ where
                 &self.transport,
                 &self.config,
                 PLACEMENT_CONTROLLER_DESCRIBE_NODE_DRAIN_SPEC
+                    .with_origin(::connectrpc::SpecOrigin::Client),
+                request,
+                options,
+            )
+            .await
+    }
+    /// Call the DescribeController RPC. Sends a request to /tokeira.internal.controller.v1.PlacementController/DescribeController.
+    pub async fn describe_controller(
+        &self,
+        request: DescribeControllerRequest,
+    ) -> Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<
+                __buffa::view::DescribeControllerResponseView<'static>,
+            >,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        self.describe_controller_with_options(
+                request,
+                ::connectrpc::client::CallOptions::default(),
+            )
+            .await
+    }
+    /// Call the DescribeController RPC with explicit per-call options. Options override [`ClientConfig`](::connectrpc::client::ClientConfig) defaults.
+    pub async fn describe_controller_with_options(
+        &self,
+        request: DescribeControllerRequest,
+        options: ::connectrpc::client::CallOptions,
+    ) -> Result<
+        ::connectrpc::client::UnaryResponse<
+            ::buffa::view::OwnedView<
+                __buffa::view::DescribeControllerResponseView<'static>,
+            >,
+        >,
+        ::connectrpc::ConnectError,
+    > {
+        ::connectrpc::client::call_unary(
+                &self.transport,
+                &self.config,
+                PLACEMENT_CONTROLLER_DESCRIBE_CONTROLLER_SPEC
                     .with_origin(::connectrpc::SpecOrigin::Client),
                 request,
                 options,

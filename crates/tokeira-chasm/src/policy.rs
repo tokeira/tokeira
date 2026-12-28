@@ -2,7 +2,7 @@
 //!
 //! Mirrors the targeted release's `chasm.BusinessIDReusePolicy` /
 //! `chasm.BusinessIDConflictPolicy` and the `WithBusinessIDPolicy(reuse, conflict)`
-//! start option (`chasm` package + `service/history/chasm_engine.go @ v1.31.0`).
+//! start option (`chasm` package + `service/history/chasm_engine.go @ v1.32.0`).
 //! These are pure value types — the enforcement matrix that consumes them lives in
 //! the runtime engine, not here (the kernel/chasm crate stays free of I/O and
 //! engine logic).
@@ -12,8 +12,8 @@
 //! - **Reuse policy** decides the outcome when the current run is **terminal**.
 //!
 //! Defaults are `AllowDuplicate` / `Fail`, matching `defaultTransitionOptions`
-//! (`chasm_engine.go:65 @ v1.31.0`) and the activity validator's normalization of
-//! an unspecified policy (`chasm/lib/activity/validator.go:210 @ v1.31.0`).
+//! (`chasm_engine.go:65 @ v1.32.0`) and the activity validator's normalization of
+//! an unspecified policy (`chasm/lib/activity/validator.go:233 @ v1.32.0`).
 
 /// Policy applied when a Start collides with a **terminal** current run for the
 /// same business id.
@@ -24,10 +24,10 @@ pub enum BusinessIdReusePolicy {
     AllowDuplicate,
     /// Allow a new run only if the terminal current run did **not** complete
     /// successfully (failed / canceled / terminated / timed out) — otherwise
-    /// reject (`chasm_engine.go:1070 @ v1.31.0`).
+    /// reject (`chasm_engine.go:1077 @ v1.32.0`).
     AllowDuplicateFailedOnly,
     /// Reject any new run once a run for this id has reached a terminal state
-    /// (`chasm_engine.go:1084 @ v1.31.0`).
+    /// (`chasm_engine.go:1091 @ v1.32.0`).
     RejectDuplicate,
 }
 
@@ -36,14 +36,14 @@ pub enum BusinessIdReusePolicy {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BusinessIdConflictPolicy {
     /// Reject the Start with an already-started error naming the current run (the
-    /// default — `chasm_engine.go:1018 @ v1.31.0`).
+    /// default — `chasm_engine.go:1025 @ v1.32.0`).
     #[default]
     Fail,
     /// Return the existing live run rather than starting a new one
-    /// (`chasm_engine.go:1041 @ v1.31.0`).
+    /// (`chasm_engine.go:1048 @ v1.32.0`).
     UseExisting,
     /// Terminate the existing run and start a new one. Unsupported in the targeted
-    /// release's CHASM engine (`chasm_engine.go:1029-1041 @ v1.31.0` answers
+    /// release's CHASM engine (`chasm_engine.go:1036-1048 @ v1.32.0` answers
     /// `Unimplemented`); the activity edge never maps a request to this variant.
     TerminateExisting,
 }

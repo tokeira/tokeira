@@ -1,6 +1,6 @@
 //! The control operations that state a deadline, on a node that holds no
-//! connection: the owner claim's acquisition, renewal and release, and the
-//! steps of an embedded engine's start.
+//! connection: the owner claim's acquisition, renewal and release, the schema
+//! check of a server's start, and the steps of an embedded engine's start.
 //!
 //! Each waits until its deadline, which a node without a connection would
 //! otherwise refuse within a second, and each takes a connection that opens
@@ -14,7 +14,11 @@ use sqlx::{
 use tokeira_managed_dsql::{
     CanonicalClusterIdentity, ClusterAction, ClusterStatus, ResolvedCluster,
 };
-use tokeira_storage::{DbClass, dsql::SchemaMigrationPolicy};
+use tokeira_storage::{
+    DbClass,
+    dsql::{DsqlStore, MigrationRunner, SchemaCompatibilityContract, SchemaMigrationPolicy},
+};
+use tokeira_types::IncarnationId;
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::TcpListener,
@@ -23,18 +27,21 @@ use tokio::{
 
 use super::*;
 use crate::{
-    EmbeddedEngineStartError, EmbeddedStartupPhase, acquire_embedded_ownership,
-    apply_embedded_schema,
+    EmbeddedEngineStartError, EmbeddedStartupPhase, ListenerSchema, acquire_embedded_ownership,
+    apply_embedded_schema, look_at_listener_schema,
 };
 
 /// The startup deadline an embedded engine's host gives.
 const HOST_DEADLINE: StdDuration = StdDuration::from_secs(20);
+/// For the schema's step, which gets no connection to use it with.
+const SHARDS: u32 = 4;
 
 #[derive(Clone, Copy, Debug)]
 enum Operation {
     AcquireClaim,
     RenewClaim,
     ReleaseClaim,
+    ServerSchema,
     EmbeddedSchema,
     EmbeddedOwnership,
 }
@@ -45,6 +52,8 @@ impl Operation {
         match self {
             Self::AcquireClaim => ATTEMPT_DEADLINE,
             Self::RenewClaim | Self::ReleaseClaim => REQUEST_TIMEOUT,
+            // As long as the next step of the same start goes on trying.
+            Self::ServerSchema => ACQUIRE_WINDOW,
             Self::EmbeddedSchema | Self::EmbeddedOwnership => HOST_DEADLINE,
         }
     }
@@ -54,13 +63,37 @@ impl Operation {
     async fn failure(self, director: Arc<DsqlConnectionDirector>) -> anyhow::Error {
         let deadline = Instant::now() + HOST_DEADLINE;
         match self {
-            Self::AcquireClaim => acquire(&director).await.unwrap_err(),
-            Self::RenewClaim => request_failure(claim(director).renew().await),
-            Self::ReleaseClaim => request_failure(claim(director).release().await),
+            Self::AcquireClaim => acquire(&director, false, &AloneStart::default())
+                .await
+                .unwrap_err(),
+            Self::RenewClaim => match claim(director).renew().await.unwrap_err() {
+                RequestFailure::Fenced => anyhow!("the claim has another owner"),
+                RequestFailure::Conflict(error) | RequestFailure::Other(error) => error,
+            },
+            Self::ReleaseClaim => {
+                let mut claim = claim(director);
+                assert_eq!(claim.hold.stop(now()), StopStep::Drain);
+                assert_eq!(claim.hold.drained(now(), true), ReleaseStep::Release);
+                let give_up_at = claim.hold.release_deadline().expect("the release is due");
+                claim.release(give_up_at).await;
+                assert_eq!(claim.hold.phase(), Phase::Draining, "nothing settled it");
+                anyhow!("the release wasn't answered")
+            }
+            Self::ServerSchema => {
+                let store = DsqlStore::over_for_tests(director)
+                    .await
+                    .expect("a store without a connection");
+                let contract = MigrationRunner::compatibility_contract();
+                let mut check = schema_check(&store, &contract);
+                look_at_listener_schema(&mut check, &CancellationToken::new())
+                    .await
+                    .unwrap_err()
+            }
             Self::EmbeddedSchema => apply_embedded_schema(
                 director,
                 &cluster(),
                 SchemaMigrationPolicy::ValidateOnly,
+                SHARDS,
                 deadline,
             )
             .await
@@ -73,29 +106,40 @@ impl Operation {
     }
 }
 
-fn request_failure(outcome: Result<(), RequestFailure>) -> anyhow::Error {
-    match outcome.unwrap_err() {
-        RequestFailure::Fenced => anyhow!("the claim has another owner"),
-        RequestFailure::Other(error) => error,
+/// The schema check of a server that starts over `store`.
+pub(crate) fn schema_check<'a>(
+    store: &'a DsqlStore,
+    contract: &'a SchemaCompatibilityContract,
+) -> ListenerSchema<'a> {
+    ListenerSchema {
+        store,
+        runner: MigrationRunner::embedded(),
+        contract,
+        policy: None,
+        shard_count: SHARDS,
+        owner: IncarnationId::new(),
     }
 }
 
 /// The task of a claim this node holds, with its admission deadline as far
 /// away as a renewal just confirmed leaves it.
-fn claim(director: Arc<DsqlConnectionDirector>) -> ClaimTask {
+fn claim(director: Arc<DsqlConnectionDirector>) -> ClaimTask<StoredClaim> {
     let margin = StdDuration::try_from(OWNER_LEASE_DURATION - OWNER_ADMISSION_MARGIN)
         .expect("a claim outlasts its margin");
     let guard = ControlLeaseGuard::for_tests(cluster_identity(), Instant::now() + margin);
     let acquired = AcquiredClaim::for_guard(ConnectionControlLeaseRepository::new(), guard);
     let (phase, _) = watch::channel(acquired.hold.phase());
     ClaimTask {
-        director,
-        repository: acquired.repository,
-        guard: acquired.guard,
+        row: StoredClaim {
+            director,
+            repository: acquired.repository,
+            guard: acquired.guard,
+        },
         gate: acquired.gate,
         hold: acquired.hold,
         stop: CancellationToken::new(),
         phase,
+        handover: watch::channel(None).0,
         drain_on_loss: Arc::default(),
     }
 }
@@ -216,6 +260,11 @@ fn the_claims_renewal_waits_for_a_connection_until_its_deadline() {
 #[test]
 fn the_claims_release_waits_for_a_connection_until_its_deadline() {
     check(Operation::ReleaseClaim);
+}
+
+#[test]
+fn a_servers_schema_check_waits_for_a_connection_as_long_as_for_the_claim() {
+    check(Operation::ServerSchema);
 }
 
 #[test]

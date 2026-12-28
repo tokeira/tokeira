@@ -2,12 +2,12 @@
 //! `commit`, never `projection` or `maintenance`.
 //!
 //! One script makes every kind of call that uses the visibility store or ends a
-//! run's preparation. In memory it shows that the calls themselves work. On an
-//! operator-supplied cluster (`docs/testing/dsql-live-suites.md`) it records the
-//! class of every connection each call takes, on a node that runs no projector
-//! and no scan. The renewals of the node's leases, in `control`, are then all
-//! that it takes for itself. Which form of the visibility store each user gets
-//! is checked without a cluster too.
+//! run's preparation, and the calls for Nexus endpoints. In memory it shows that
+//! the calls themselves work. On an operator-supplied cluster
+//! (`docs/testing/dsql-live-suites.md`) it records the class of every connection
+//! each call takes, on a node that runs no projector and no scan. The renewals of
+//! the node's leases, in `control`, are then all that it takes for itself. Which
+//! form of the visibility store each user gets is checked without a cluster too.
 
 use std::{sync::Arc, time::Duration};
 
@@ -16,7 +16,9 @@ use tokeira_proto::{
     common,
     enums::{CommandType, IndexedValueType},
     operatorservice::{self, operator_service_server::OperatorService as _},
-    public::temporal::api::{command::v1 as command, failure::v1 as failure, update::v1 as update},
+    public::temporal::api::{
+        command::v1 as command, failure::v1 as failure, nexus::v1 as nexus, update::v1 as update,
+    },
     taskqueue,
     workflowservice::{
         self as api,
@@ -94,6 +96,7 @@ impl Script<'_> {
     /// Make every call, and name each to `ended` as it ends.
     async fn run(&self, mut ended: impl FnMut(&str)) {
         self.register(&mut ended).await;
+        self.administer_an_endpoint(&mut ended).await;
         self.start_workflows(&mut ended).await;
         self.run_activities(&mut ended).await;
         self.query(&mut ended).await;
@@ -125,6 +128,64 @@ impl Script<'_> {
             .await;
         answer("AddSearchAttributes", result);
         ended("AddSearchAttributes");
+    }
+
+    async fn administer_an_endpoint(&self, ended: &mut impl FnMut(&str)) {
+        let operator = &self.stack.operator;
+        // The cluster has one set of endpoint names for all namespaces.
+        let name = format!("classes-{}", self.namespace);
+        let target = nexus::endpoint_target::Variant::External(nexus::endpoint_target::External {
+            url: "https://payments.test".to_owned(),
+        });
+        let spec = Some(nexus::EndpointSpec {
+            name: name.clone(),
+            description: None,
+            target: Some(nexus::EndpointTarget {
+                variant: Some(target),
+            }),
+        });
+        let request = operatorservice::CreateNexusEndpointRequest { spec: spec.clone() };
+        let result = operator.create_nexus_endpoint(Request::new(request)).await;
+        let made = answer("CreateNexusEndpoint", result).endpoint;
+        let made = made.expect("the new endpoint");
+        ended("CreateNexusEndpoint");
+
+        let request = operatorservice::UpdateNexusEndpointRequest {
+            id: made.id.clone(),
+            version: made.version,
+            spec,
+        };
+        let result = operator.update_nexus_endpoint(Request::new(request)).await;
+        let updated = answer("UpdateNexusEndpoint", result).endpoint;
+        ended("UpdateNexusEndpoint");
+
+        let request = operatorservice::GetNexusEndpointRequest {
+            id: made.id.clone(),
+        };
+        let result = operator.get_nexus_endpoint(Request::new(request)).await;
+        assert_eq!(answer("GetNexusEndpoint", result).endpoint, updated);
+        ended("GetNexusEndpoint");
+
+        let request = operatorservice::ListNexusEndpointsRequest {
+            name,
+            ..Default::default()
+        };
+        let result = operator.list_nexus_endpoints(Request::new(request)).await;
+        let listed = answer("ListNexusEndpoints, by name", result).endpoints;
+        assert_eq!(listed, Vec::from_iter(updated));
+        ended("ListNexusEndpoints, by name");
+        let request = operatorservice::ListNexusEndpointsRequest::default();
+        let result = operator.list_nexus_endpoints(Request::new(request)).await;
+        answer("ListNexusEndpoints", result);
+        ended("ListNexusEndpoints");
+
+        let request = operatorservice::DeleteNexusEndpointRequest {
+            id: made.id,
+            version: made.version + 1,
+        };
+        let result = operator.delete_nexus_endpoint(Request::new(request)).await;
+        answer("DeleteNexusEndpoint", result);
+        ended("DeleteNexusEndpoint");
     }
 
     fn start_request(&self, workflow_id: &str) -> api::StartWorkflowExecutionRequest {
@@ -228,6 +289,7 @@ impl Script<'_> {
                                     name: "update".to_owned(),
                                     ..Default::default()
                                 }),
+                                ..Default::default()
                             }),
                             ..Default::default()
                         },
@@ -534,9 +596,12 @@ mod live {
         metrics::DSQL_CLASS_PERMIT_WAIT_DURATION_SECONDS,
     };
 
+    use tokio_util::sync::CancellationToken;
+
     use super::*;
     use crate::{
-        ChasmExtensions, ConstructedStack, StackTransport, TokeiraConfig, build_dsql_stack,
+        ChasmExtensions, ConstructedStack, StackTransport, TokeiraConfig, alone::AloneStart,
+        build_dsql_stack,
     };
 
     /// The classes of the connections taken since the last look. Every admission
@@ -587,7 +652,10 @@ mod live {
         )
         .await?;
         let pool = sqlx::PgPool::connect(&url).await?;
-        store.migration_runner().apply(&pool).await?;
+        store
+            .migration_runner()
+            .apply(&pool, placement.shard_count)
+            .await?;
         pool.close().await;
         let director = store.connection_director_arc();
 
@@ -603,10 +671,13 @@ mod live {
             StackTransport::Embedded,
             Arc::new(config),
             store,
+            true,
             "the test's cluster".to_owned(),
             ChasmExtensions::default(),
             None,
             construction,
+            CancellationToken::new(),
+            AloneStart::default(),
         )
         .await?
         else {
@@ -615,8 +686,8 @@ mod live {
         let manual = stack.manual.take().expect("a manual stack");
         let taken_at_startup = classes_taken(&snapshotter);
         assert!(
-            taken_at_startup.contains("projection"),
-            "a start checks the attribute index's copy, so the record works: {taken_at_startup:?}"
+            taken_at_startup.contains("control"),
+            "a start takes its shards, so the record works: {taken_at_startup:?}"
         );
 
         let script = Script {

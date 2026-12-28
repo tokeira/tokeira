@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus callbacks use the HTTP status and retry header when the error body exceeds 2 MiB, so a large HTTP 400 response no longer causes repeated delivery by default.
+time: 2026-12-16T11:47:54+00:00
+custom:
+    Slice: 3e079cf3-155e-4274-8e6a-21c58d4dc2ef

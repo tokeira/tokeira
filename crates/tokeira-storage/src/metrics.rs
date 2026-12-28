@@ -12,6 +12,10 @@ use tokeira_types::validate_metric_name;
 
 pub const COMMIT_TRANSITION_DURATION_SECONDS: &str =
     "tokeira_storage_commit_transition_duration_seconds";
+/// Count discarded Describe observations once per affected run load.
+/// Run identifiers belong on the accompanying warning to bound cardinality.
+pub const WORKER_OBSERVATIONS_DROPPED_TOTAL: &str =
+    "tokeira_storage_worker_observations_dropped_total";
 pub const LOAD_RUN_DURATION_SECONDS: &str = "tokeira_storage_load_run_duration_seconds";
 pub const READ_HISTORY_DURATION_SECONDS: &str = "tokeira_storage_read_history_duration_seconds";
 pub const READ_HISTORY_EVENTS: &str = "tokeira_storage_read_history_events";
@@ -91,11 +95,22 @@ pub const DSQL_CONNECTIONS_ALLOCATION: &str = "tokeira_dsql_node_connection_allo
 pub const DSQL_CONNECTIONS_HELD: &str = "tokeira_dsql_node_connections_held";
 pub const DSQL_CONNECTIONS_IN_USE: &str = "tokeira_dsql_node_connections_in_use";
 
-/// Committed pages of stopped-cluster outbound preparation.
-pub const OUTBOUND_UPGRADE_PAGES_TOTAL: &str = "tokeira_storage_outbound_upgrade_pages_total";
+const UPGRADE_SHARDS: &str = "tokeira_store_upgrade_shard_count";
+const UPGRADE_MOVED: &str = "tokeira_store_upgrade_moved_shard_count";
+const UPGRADE_FINISHED: &str = "tokeira_store_upgrade_is_finished";
+
+/// Each observer reports the same store totals. Summing across observers
+/// would count the same shards more than once.
+pub fn record_upgrade_view(view: &crate::UpgradeView) {
+    gauge!(UPGRADE_SHARDS).set(f64::from(view.shards));
+    gauge!(UPGRADE_MOVED).set(f64::from(view.moved));
+    gauge!(UPGRADE_FINISHED).set(f64::from(view.finished));
+}
 
 pub const METRIC_NAMES: &[(&str, MetricType)] = &[
-    (OUTBOUND_UPGRADE_PAGES_TOTAL, MetricType::Counter),
+    (UPGRADE_SHARDS, MetricType::Gauge),
+    (UPGRADE_MOVED, MetricType::Gauge),
+    (UPGRADE_FINISHED, MetricType::Gauge),
     (
         COMMIT_TRANSITION_DURATION_SECONDS,
         MetricType::DurationHistogram,
@@ -104,6 +119,7 @@ pub const METRIC_NAMES: &[(&str, MetricType)] = &[
     (READ_HISTORY_DURATION_SECONDS, MetricType::DurationHistogram),
     (READ_HISTORY_EVENTS, MetricType::Histogram),
     (OPERATION_TOTAL, MetricType::Counter),
+    (WORKER_OBSERVATIONS_DROPPED_TOTAL, MetricType::Counter),
     (DSQL_COMMITS_IN_FLIGHT, MetricType::Gauge),
     (DSQL_POOL_CONNECTIONS_TOTAL, MetricType::Gauge),
     (
@@ -216,6 +232,11 @@ pub fn record_commit_transition_duration(
         "outcome" => outcome,
     )
     .record(duration.as_secs_f64());
+}
+
+/// Record one discard regardless of the number of affected activities.
+pub(crate) fn record_worker_observations_dropped() {
+    counter!(WORKER_OBSERVATIONS_DROPPED_TOTAL).increment(1);
 }
 
 pub fn record_load_run_duration(duration: std::time::Duration) {
@@ -600,11 +621,6 @@ pub fn record_migration_duration(status: OutcomeLabel, duration: std::time::Dura
         .record(duration.as_secs_f64());
 }
 
-/// Count only committed metadata/continuation pages; uncertain replies are not successes.
-pub(crate) fn record_outbound_upgrade_page() {
-    counter!(OUTBOUND_UPGRADE_PAGES_TOTAL).increment(1);
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
@@ -637,6 +653,27 @@ mod tests {
     fn manifest_uses_valid_metric_names() {
         for (name, kind) in METRIC_NAMES {
             validate_metric_name(name, *kind).unwrap();
+        }
+    }
+
+    #[test]
+    fn upgrade_gauges_report_snapshot_totals_and_completion() {
+        let rows = crate::UpgradeRows::unprepared(time::OffsetDateTime::UNIX_EPOCH, vec![]);
+        let mut view = crate::UpgradeView::new(&rows, 4);
+        for finished in [false, true] {
+            let recorder = DebuggingRecorder::new();
+            view.moved = if finished { 4 } else { 2 };
+            view.finished = finished;
+            with_local_recorder(&recorder, || record_upgrade_view(&view));
+            let snapshot = snapshot_map(&recorder);
+            for (name, value) in [
+                (UPGRADE_SHARDS, 4.0),
+                (UPGRADE_MOVED, f64::from(view.moved)),
+                (UPGRADE_FINISHED, if finished { 1.0 } else { 0.0 }),
+            ] {
+                assert!(METRIC_NAMES.contains(&(name, MetricType::Gauge)));
+                assert_eq!(snapshot[name].1, DebugValue::Gauge(value.into()));
+            }
         }
     }
 

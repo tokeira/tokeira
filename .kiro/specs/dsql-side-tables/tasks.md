@@ -2,7 +2,7 @@
 
 ## Overview
 
-Replace 10 `bail!("Feature 3: dsql-side-tables")` stubs in `DsqlRunRepository` with concrete implementations. Query methods use `DbClass::Read` connections against `workflow_hot`, `activity_state`, `activity_dispatch`, and `timer_bucket`. The implementation follows four query patterns (A–D) identified in the design, with a shared `sticky_fields` helper for sticky affinity expiry clearing.
+Replace 10 `bail!("Feature 3: dsql-side-tables")` stubs in `DsqlRunRepository` with concrete implementations. Query methods use `DbClass::Read` connections against `workflow_hot`, `activity_state`, `activity_dispatch`, and `timer_bucket`. The implementation follows four query patterns (A–D) identified in the design, with a shared `dispatchable_workflow_task` function that derives a run's workflow task and its sticky fields.
 
 Code changes span DSQL repository queries, activity-dispatch write-path maintenance, in-memory-store parity, runtime duplicate-start guarding, codec helpers, and migrations V024-V028.
 
@@ -54,15 +54,16 @@ Code changes span DSQL repository queries, activity-dispatch write-path maintena
     - Required for `list_dispatchable_workflow_tasks` which queries `workflow_hot WHERE namespace_id = $1`
     - _Requirements: 1.1, 1.2_
 
-  - [x] 1.2 Add the `sticky_fields` helper function
-    - Add `fn sticky_fields(state: &WorkflowState, now: OffsetDateTime) -> (Option<WorkerIdentity>, Option<OffsetDateTime>)` as a free function near the bottom of `run_repository.rs` (alongside other helpers like `partition_for`)
-    - If `sticky.expires_at > now`, return `(Some(worker_identity), Some(expires_at))`; otherwise return `(None, None)`
+  - [x] 1.2 Add the shared `dispatchable_workflow_task` function
+    - Add `fn dispatchable_workflow_task(state: &WorkflowState) -> Option<DispatchableWorkflowTask>` as a free function in `api.rs`, which both stores call
+    - If the affinity names a queue and the pending task has a schedule-to-start deadline, return the sticky queue, the worker in `sticky_preferred` and the run's own queue in `normal_queue`; otherwise return the run's own queue, with both fields `None`
+    - Return the pending task's deadline in `sticky_deadline`, also when it has passed
     - _Requirements: 1.6, 4.5_
 
-  - [x] 1.3 Write property test for sticky affinity expiry clearing
-    - **Property 2: Sticky Affinity Expiry Clearing**
-    - Generate random `WorkflowState` values with varying `sticky` fields (None, expired, non-expired) and a random `now` timestamp
-    - Assert: if `sticky.expires_at > now`, output has `Some` values matching the sticky; if `sticky.expires_at <= now` or sticky is `None`, output is `(None, None)`
+  - [x] 1.3 Write property test for the sticky fields
+    - **Property 2: Sticky Fields Follow the Pending Task**
+    - Generate schedule-to-start deadlines before and after a fixed time for the pending task of a run with a sticky affinity
+    - Assert: the output has the sticky queue, the worker, a normal queue and the deadline in each case
     - **Validates: Requirements 1.6, 4.5**
 
 - [x] 2. Implement Pattern D — Timer range scan methods (no deserialization)
@@ -99,6 +100,7 @@ Code changes span DSQL repository queries, activity-dispatch write-path maintena
   - Ensure all tests pass, ask the user if questions arise.
 
 - [x] 4. Implement Pattern A — Shard-filtered `workflow_hot` scan methods
+  - `recovery-index` has removed the four methods of this task again (Requirements 4, 7, 8 and 10). The filter of task 4.5 lives on in `dispatchable_workflow_task`.
   - [x] 4.1 Implement `list_dispatchable_workflow_tasks_for_shard`
     - Add `#[instrument(name = "dsql.list_dispatchable_workflow_tasks_for_shard", skip(self), fields(shard_id = shard_id.0, %limit))]`
     - Return empty `Vec` immediately if `limit == 0`
@@ -107,7 +109,7 @@ Code changes span DSQL repository queries, activity-dispatch write-path maintena
     - Bind `Self::shard_id_to_uuid(shard_id)`
     - For each row: decode `state_data` via `codec::decode_workflow_state` with `.with_context(|| format!("workflow_hot row {run_key}"))`
     - Filter: `pending_workflow_task.is_some()` AND `started_event_id.is_none()`
-    - Use `sticky_fields(&state, now)` for sticky affinity
+    - Take the sticky fields from `dispatchable_workflow_task(&state)`
     - Construct `DispatchableWorkflowTask` with `queue.task_kind = Workflow`, `deployment = None`, `build_id = None`
     - Stop collecting at `limit`
     - _Requirements: 4.1, 4.2, 4.3, 4.5, 11.1, 12.1, 13.1, 13.3, 14.1_
@@ -207,9 +209,8 @@ Code changes span DSQL repository queries, activity-dispatch write-path maintena
     - Acquire `DbClass::Read` connection
     - SQL: `SELECT run_key, state_data FROM workflow_hot WHERE namespace_id = $1`
     - Bind `queue.namespace_id.0`
-    - For each row: decode `state_data`, filter by `task_queue` match with `queue.task_queue`, `pending_workflow_task.is_some()`, `started_event_id.is_none()`
-    - Use `sticky_fields` for sticky affinity
-    - Construct `DispatchableWorkflowTask` with `queue.task_kind = Workflow`, `deployment = None`, `build_id = None`
+    - For each row: decode `state_data` and call `dispatchable_workflow_task(&state)`, which returns a task only for a `Running` run with `pending_workflow_task.is_some()` and `started_event_id.is_none()`, fills the sticky fields, and takes `deployment` and `build_id` from the run
+    - Keep the tasks whose run's own queue equals `queue`
     - Stop at `limit`
     - _Requirements: 1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 12.1, 13.1, 13.3, 14.1_
 
@@ -231,14 +232,13 @@ Code changes span DSQL repository queries, activity-dispatch write-path maintena
     - Use the `RecordingAcquirer` mock that panics if `acquire` is called, proving no DB round-trip occurs
     - _Requirements: 1.3, 2.3, 3.2, 4.3, 5.3, 6.4, 7.3, 8.3, 9.3, 10.5_
 
-  - [x] 9.2 Unit test: `sticky_fields` with expired affinity returns None
-    - Construct a `WorkflowState` with `sticky.expires_at <= now`
-    - Verify `sticky_fields` returns `(None, None)`
+  - [x] 9.2 Unit test: a sticky task past its deadline keeps its fields
+    - Construct a `WorkflowState` with a sticky affinity and a pending task whose `schedule_to_start_deadline` has passed
+    - Verify `dispatchable_workflow_task` returns the sticky queue, the worker, the normal queue and the deadline
     - _Requirements: 1.6, 4.5_
 
-  - [x] 9.3 Unit test: `sticky_fields` with non-expired affinity returns values
-    - Construct a `WorkflowState` with `sticky.expires_at > now`
-    - Verify `sticky_fields` returns `(Some(worker_identity), Some(expires_at))`
+  - [x] 9.3 A sticky task before its deadline returns the same fields
+    - Covered by the property test of task 1.3, which generates deadlines on both sides of a fixed time
     - _Requirements: 1.6, 4.5_
 
   - [x] 9.4 Unit test: `list_due_timers` shard fanout respects limit across shards

@@ -4,7 +4,7 @@
 use super::*;
 use crate::{
     WorkerRegistry,
-    deployment_registry::{RegisterPolledDeployment, SetCurrent},
+    deployment_registry::{ROUTING_CACHE_TTL, RegisterPolledDeployment, SetCurrent, SetRamping},
     shard::ShardOwner,
 };
 use proptest::prelude::*;
@@ -167,6 +167,9 @@ impl WorkerDeploymentRepository for RegistryStore {
     ) -> Result<DeploymentCasResult> {
         self.repo.delete_deployment(key, expected).await
     }
+    async fn count_deployments(&self, namespace: NamespaceId, limit: usize) -> Result<usize> {
+        self.repo.count_deployments(namespace, limit).await
+    }
     async fn list_deployments(
         &self,
         namespace: NamespaceId,
@@ -221,6 +224,138 @@ async fn registry(
     store
 }
 
+#[tokio::test(start_paused = true)]
+async fn sticky_receiver_splits_a_forced_unversioned_ramp() {
+    let repo = Arc::new(InMemoryStore::with_shard_count(8));
+    let clock = clock();
+    let normal = queue(1);
+    let sticky = queue(2);
+    let mut offer = stored(&repo, &normal, Some(&sticky), 1, clock.as_ref()).await;
+    let node = node(repo, &[home(&sticky)], clock);
+    registry(&node, &normal, false).await;
+    let registry = node.registry.read().unwrap().clone().unwrap();
+    registry
+        .set_ramping_version(SetRamping {
+            namespace_id: normal.namespace_id,
+            deployment_name: DeploymentName("deploy".into()),
+            build_id: None,
+            ramping_percentage: 10.0,
+            conflict_token: None,
+            identity: "operator".into(),
+            allow_no_pollers: false,
+            ignore_missing_task_queues: true,
+        })
+        .await
+        .unwrap();
+    offer.directive.use_ramping_version = true;
+    offer.directive.behavior = VersioningBehavior::AutoUpgrade;
+    for (id, expected) in [("wf-1", Some("v1")), ("wf-3", None)] {
+        offer.directive.workflow_id.0 = id.into();
+        let target = node.routing_target(&offer).await.unwrap();
+        assert_eq!(target.as_ref().map(|v| v.build_id.as_str()), expected);
+    }
+}
+
+// service/matching/task_queue_partition_manager.go:2122-2265 @ v1.32.0
+#[tokio::test(start_paused = true)]
+async fn every_delivery_keeps_whose_statistics_a_task_belongs_to() {
+    let versioning = |behavior| {
+        Some(tokeira_kernel::WorkflowVersioningInfo {
+            behavior,
+            deployment_version: Some(WorkerDeploymentVersionRef {
+                deployment_name: "deploy".into(),
+                build_id: "v1".into(),
+            }),
+            ..Default::default()
+        })
+    };
+    let cases: [(&str, TaskSource, &dyn Fn(&mut WorkflowState)); 6] = [
+        ("unversioned", TaskSource::Default, &|_| {}),
+        ("auto-upgrade", TaskSource::Default, &|state| {
+            state.versioning_info = versioning(VersioningBehavior::AutoUpgrade);
+        }),
+        ("pinned", TaskSource::Own, &|state| {
+            state.versioning_info = versioning(VersioningBehavior::Pinned);
+        }),
+        ("exact", TaskSource::Own, &|state| {
+            state.deployment = Some(DeploymentId("deploy".into()));
+            state.build_id = Some(BuildId("v1".into()));
+        }),
+        ("legacy build", TaskSource::Own, &|state| {
+            state.build_id = Some(BuildId("1.0".into()));
+            state.inherited_build_id = state.build_id.clone();
+        }),
+        // Its first task still follows the queue's rules, and there are none.
+        ("unstarted legacy build", TaskSource::Default, &|state| {
+            state.build_id = Some(BuildId("1.0".into()));
+        }),
+    ];
+    for (index, (case, expected, change)) in cases.into_iter().enumerate() {
+        let repo = Arc::new(InMemoryStore::with_shard_count(8));
+        let clock = clock();
+        let normal = queue(index as u32);
+        let mut item = crate::discovery::tests::transition(&normal, index);
+        let state = &mut item.next_state;
+        state.pending_workflow_task.as_mut().unwrap().scheduled_at = clock.now();
+        change(state);
+        assert_eq!(workflow_task_source(state), expected, "{case}");
+        let execution = tokeira_types::execution_home_bundle(
+            state.namespace_id.0.as_bytes(),
+            state.workflow_id.0.as_bytes(),
+            8,
+        );
+        let row = derive_workflow_dispatch(state, execution).unwrap();
+        let mut offer = WorkflowOffer::from_state(state, execution)
+            .unwrap()
+            .unwrap();
+        repo.commit_transition(state.run_key, item, WriteFence::Unfenced)
+            .await
+            .unwrap();
+        let node = node(
+            repo.clone(),
+            &(0..8).map(ShardId).collect::<Vec<_>>(),
+            clock,
+        );
+        // Version v1 is current, so unpinned work waits on its queue too.
+        registry(&node, &normal, false).await;
+        let discovered = crate::discovery::WorkflowSource {
+            repo,
+            registry: node.registry.clone(),
+        }
+        .resolve(&row)
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(discovered.1, expected, "{case}");
+        // A sender routes the offer before it goes to its home.
+        offer.hint.task.queue = discovered.0.queue.clone();
+        let destination = node.destination(&offer.hint.task.queue);
+        assert_eq!(
+            node.receive(&offer, destination, OfferSource::Pushed)
+                .await
+                .unwrap(),
+            WorkflowOfferOutcome::Admitted
+        );
+        let (polled, matched) = crate::scope_poll_match(
+            None,
+            node.broker.poll_workflow_task(
+                &discovered.0.queue,
+                &WorkerIdentity("worker".into()),
+                Duration::ZERO,
+            ),
+        )
+        .await;
+        assert!(polled.unwrap().is_some(), "{case}");
+        let mut backlog = matched.unwrap().backlog;
+        assert_eq!(backlog.of(expected).total().0, 1, "{case}");
+        assert_eq!(
+            backlog.default.total().0 + backlog.own.total().0,
+            1,
+            "{case}"
+        );
+    }
+}
+
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(100))]
 
@@ -241,9 +376,19 @@ proptest! {
                 if shutdown { node.broker.deny_worker(sticky.namespace_id, sticky.task_queue.clone(), WorkerIdentity("worker".into())).await; }
                 let expected = if !polled || shutdown { WorkflowOfferOutcome::StickyUnavailable(StickyUnavailableReason::NoRecentPoller) }
                     else if changed && !pinned && !assigned { WorkflowOfferOutcome::StickyUnavailable(StickyUnavailableReason::DeploymentChanged) } else { WorkflowOfferOutcome::Admitted };
+                store.fail.store(true, Ordering::SeqCst);
+                prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, if !polled || shutdown { Ok(expected) } else { Err(WorkflowOfferError::Routing) });
+                store.fail.store(false, Ordering::SeqCst);
+                if polled && !shutdown {
+                    prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, Err(WorkflowOfferError::Routing));
+                    tokio::time::advance(ROUTING_CACHE_TTL).await;
+                }
                 prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await.unwrap(), expected);
                 store.fail.store(true, Ordering::SeqCst);
-                prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, if !polled || shutdown { Ok(WorkflowOfferOutcome::StickyUnavailable(StickyUnavailableReason::NoRecentPoller)) } else { Err(WorkflowOfferError::Routing) });
+                let warm = if expected == WorkflowOfferOutcome::Admitted { WorkflowOfferOutcome::Known } else { expected };
+                prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, Ok(warm));
+                tokio::time::advance(ROUTING_CACHE_TTL).await;
+                prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await, Ok(warm));
                 store.fail.store(false, Ordering::SeqCst);
                 node.homes.owner.write().unwrap().remove(home(&sticky));
                 prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await.unwrap(), WorkflowOfferOutcome::NotHome);
@@ -382,7 +527,7 @@ proptest! {
 
     // Feature: queue-home-delivery, Property 4: ramping input and workflow identity select the receiver's current target; a nil target is not unavailability.
     #[test]
-    fn property_4_receiver_ramping_and_recent_window(index in 0u32..100, force_ramping in any::<bool>(), ramp_percent in prop_oneof![Just(0f32), Just(50f32), Just(100f32)], nil_target in any::<bool>()) {
+    fn property_4_receiver_ramping_and_recent_window(index in 0u32..100, force_ramping in any::<bool>(), id in prop_oneof![Just("wf-1"), Just("wf-3")], ramp_percent in prop_oneof![Just(0f32), Just(50f32), Just(100f32)], nil_target in any::<bool>()) {
         runtime().block_on(async {
             let repo = Arc::new(InMemoryStore::with_shard_count(8)); let clock = clock(); let normal = queue(index); let sticky = queue(index + 100);
             let mut offer = stored(&repo, &normal, Some(&sticky), index, clock.as_ref()).await;
@@ -390,15 +535,27 @@ proptest! {
             offer.directive.behavior = VersioningBehavior::AutoUpgrade; offer.directive.use_ramping_version = force_ramping;
             let node = node(repo.clone(), &[home(&sticky)], clock);
             registry(&node, &normal, false).await;
-            let key = DeploymentKey { namespace_id: normal.namespace_id, deployment_name: DeploymentName("deploy".into()) };
-            let mut record = repo.load_deployment(&key).await.unwrap().unwrap(); let token = record.conflict_token;
-            record.routing_config.ramping_version = (!nil_target).then(|| tokeira_storage::WorkerDeploymentVersionKey { deployment_name: DeploymentName("deploy".into()), build_id: tokeira_storage::BuildId("v2".into()) });
-            record.routing_config.ramping_version_percentage = ramp_percent;
-            if nil_target { record.routing_config.current_version = None; }
-            let expected_target = if force_ramping && !nil_target { Some("v2") }
-                else if nil_target { None }
-                else if ramp_percent == 100.0 || (ramp_percent == 50.0 && crate::runtime::workflow_task::routing_config_target(&record.routing_config, &offer.directive.workflow_id).is_some_and(|v| v.build_id == "v2")) { Some("v2") } else { Some("v1") };
-            repo.put_deployment(record, Some(token)).await.unwrap();
+            let registry = node.registry.read().unwrap().clone().unwrap();
+            let namespace_id = normal.namespace_id;
+            let deployment_name = DeploymentName("deploy".into());
+            offer.directive.workflow_id.0 = id.into();
+            if nil_target {
+                registry.set_current_version(SetCurrent {
+                    namespace_id, deployment_name, build_id: None, conflict_token: None,
+                    identity: "operator".into(), allow_no_pollers: false, ignore_missing_task_queues: false,
+                }).await.unwrap();
+            } else {
+                registry.set_ramping_version(SetRamping {
+                    namespace_id, deployment_name, build_id: Some(tokeira_storage::BuildId("v2".into())),
+                    ramping_percentage: ramp_percent, conflict_token: None, identity: "operator".into(),
+                    allow_no_pollers: false, ignore_missing_task_queues: false,
+                }).await.unwrap();
+            }
+            // Fingerprint32 is 0xe8ed8b69 for wf-1 and 0x01feb9dd for wf-3.
+            // common/worker_versioning/worker_versioning.go:853-869,949-956 @ v1.32.0
+            let expected_target = if nil_target { None }
+                else if force_ramping || ramp_percent == 100.0 || (ramp_percent == 50.0 && id == "wf-3") { Some("v2") }
+                else { Some("v1") };
             recent(&node, &offer).await;
             prop_assert_eq!(node.receive(&offer, home(&sticky), OfferSource::Pushed).await.unwrap(), if expected_target == Some("v2") { WorkflowOfferOutcome::StickyUnavailable(StickyUnavailableReason::DeploymentChanged) } else { WorkflowOfferOutcome::Admitted });
             offer.directive.behavior = VersioningBehavior::Pinned;
@@ -490,7 +647,7 @@ proptest! {
                     _ => {
                         let acquisition = delivery.homes.local_home(&normal).unwrap();
                         let mut reservation = delivery.broker.reserve_offers(&acquisition, 1).await;
-                        prop_assert_eq!(delivery.broker.publish_discovered_at_home(offer.hint.task.clone(), offer.hint.scheduled_at, &mut reservation, Some(offer.hint.execution_home)).await, OfferAdmission::Admitted);
+                        prop_assert_eq!(delivery.broker.publish_discovered_at_home(offer.hint.task.clone(), TaskSource::Default, offer.hint.scheduled_at, &mut reservation, Some(offer.hint.execution_home)).await, OfferAdmission::Admitted);
                     }
                 }
                 let result = delivery.broker.poll_workflow_task(&normal, &WorkerIdentity("worker".into()), Duration::ZERO).await.unwrap().unwrap();

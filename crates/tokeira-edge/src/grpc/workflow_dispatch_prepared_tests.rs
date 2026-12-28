@@ -62,7 +62,10 @@ impl Authenticator for Policy {
             self.resume.notified().await;
         }
         if self.deny.load(Ordering::SeqCst) {
-            return Err(EdgeError::Unauthorized("worker policy changed".into()));
+            return Err(EdgeError::PermissionDenied {
+                message: "worker policy changed".into(),
+                reason: None,
+            });
         }
         Ok(None)
     }
@@ -134,7 +137,7 @@ async fn fixture(index: u32, sticky: bool, warm: bool) -> Fixture {
         signal(&runtime, key).await;
     }
     let policy = Arc::new(Policy::default());
-    let service = read_baseline::owner_service(repo.clone(), runtime.clone(), policy.clone()).await;
+    let service = read_baseline::owner_service(runtime.clone(), policy.clone()).await;
     Fixture {
         repo,
         runtime,
@@ -154,6 +157,30 @@ async fn fixture(index: u32, sticky: bool, warm: bool) -> Fixture {
             scoped_versioned: false,
         },
     }
+}
+
+#[tokio::test]
+async fn malformed_poll_build_follows_authentication_and_queue_authorization() {
+    let f = fixture(7, false, false).await;
+    for (authenticated, denied, expected) in [
+        (false, false, Code::Unauthenticated),
+        (true, true, Code::PermissionDenied),
+        (true, false, Code::InvalidArgument),
+    ] {
+        f.policy.deny.store(denied, Ordering::SeqCst);
+        let mut request = if authenticated {
+            tests::authorized_reply(f.request.clone())
+        } else {
+            Request::new(f.request.clone())
+        };
+        request.metadata_mut().insert_bin(
+            "tokeira-poll-build-bin",
+            tonic::metadata::MetadataValue::from_bytes(&[0xff]),
+        );
+        let error = f.service.start_workflow_task(request).await.unwrap_err();
+        assert_eq!(error.code(), expected);
+    }
+    assert_eq!(f.policy.target_calls.load(Ordering::SeqCst), 2);
 }
 
 async fn signal(runtime: &TokeiraRuntime<InMemoryStore>, key: RunKey) {
@@ -212,7 +239,7 @@ proptest! {
             let real_home = execution_home_bundle(state.namespace_id.0.as_bytes(), state.workflow_id.0.as_bytes(), 8);
             let misplaced = read_baseline::runtime(f.repo.clone(), "misplaced-owner");
             misplaced.acquire_shard(ShardId((real_home.0 + 1) % 8)).await.unwrap();
-            let misplaced_service = read_baseline::owner_service(f.repo.clone(), misplaced.clone(), Arc::new(Policy::default())).await;
+            let misplaced_service = read_baseline::owner_service(misplaced.clone(), Arc::new(Policy::default())).await;
             let error = misplaced_service.start_workflow_task(tests::authorized_reply(f.request.clone())).await.unwrap_err();
             assert_eq!(error.code(), tonic::Code::Unavailable);
             assert_eq!(f.repo.load_run(f.key).await.unwrap(), before);
@@ -235,11 +262,10 @@ proptest! {
             }
             let LoadedRun::Existing(state) = f.repo.load_run(f.key).await.unwrap() else { panic!("fixture missing") };
             f.runtime.update_workflow(
-                tokeira_types::ExecutionRef { namespace_id: state.namespace_id, workflow_id: state.workflow_id, run_id: Some(state.run_id) },
-                "prepared-update".into(), "update-handler".into(),
-                tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![42; bytes])]),
+                tokeira_types::ExecutionRef { namespace_id: state.namespace_id, workflow_id: state.workflow_id, run_id: Some(state.run_id) }, tokeira_kernel::AdmittedUpdateRequest::new("prepared-update".to_string(), "update-handler".to_string(), tokeira_types::Payloads(vec![tokeira_types::Payload::new(vec![42; bytes])])),
                 RequestContext::unattributed(time::OffsetDateTime::now_utc()),
                 time::Duration::seconds(30), tokeira_runtime::UpdateWaitPolicy::Admitted, 64,
+                false,
             ).await.unwrap();
             let before = f.repo.load_run(f.key).await.unwrap();
             let updates = f.runtime.update_registry().snapshot_pending_updates(f.key);
@@ -265,7 +291,7 @@ proptest! {
             assert_eq!(delivered.queries, decoration.queries);
             assert_eq!(delivered.messages.len(), 1);
             assert_eq!(delivered.messages[0].protocol_instance_id, "prepared-update");
-            assert!(f.runtime.update_registry().mark_prepared_updates_sent(f.key, &updates, false).is_empty());
+            assert!(f.runtime.pending_update_transports(f.key, false).is_empty());
             assert!(response.encoded_len() <= MAX_START_RESPONSE_BYTES);
             assert!(matches!(waiter.try_recv(), Err(tokio::sync::oneshot::error::TryRecvError::Empty)));
             let report = probe.report();

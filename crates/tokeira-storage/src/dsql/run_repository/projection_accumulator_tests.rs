@@ -17,7 +17,7 @@ use tokeira_kernel::{
     RequestDedupeOp,
     limits::{RunLimit, RunLimitExceeded},
 };
-use tokeira_types::SearchAttrValue;
+use tokeira_types::{ExecutionStatus, SearchAttrValue};
 use tokio::{runtime::Runtime, sync::oneshot};
 use tracing::{
     Event, Subscriber,
@@ -30,11 +30,12 @@ use crate::{
     api::ProjectionContext,
     dsql::{DsqlPoolConfig, DsqlStore, MigrationConfig, ReservoirConfig},
     memory::projection_accumulator_tests::{
-        applied, commit as commit_once, following, fresh_transition, image_versions, legacy_step,
-        observations, observe, reset_history, state_limit,
+        Observation, PreviousReleaseWrite, applied, commit as commit_once, complete, converted_run,
+        following, fresh_transition, image_versions, observations, observe, previous_release_step,
+        remember, reset_history, state_limit,
     },
     projection_accumulator_oracle::{
-        legacy_codec, legacy_workflow_projection_context_with_previous as legacy_image,
+        legacy_workflow_projection_context_with_previous as legacy_image,
         workflow_projection_context as expected_image,
     },
 };
@@ -207,7 +208,7 @@ impl Fixture {
         // transactions on a fresh DSQL cluster. Resume the idempotent runner
         // only for its explicit schema/serialization conflict, never DDL errors.
         for attempt in 0..20 {
-            match store.migration_runner().apply(&pool).await {
+            match store.migration_runner().apply(&pool, 1).await {
                 Ok(_) => break,
                 Err(error)
                     if attempt < 19
@@ -222,16 +223,23 @@ impl Fixture {
         // The pool-based fixture migrator submits ASYNC indexes without the
         // production guarded migrator's completion barrier. Wait for those jobs
         // before properties begin, so catalog churn cannot abort fixture writes.
-        let jobs = sqlx::query_as::<_, (String, String)>(
-            "SELECT job_id, status FROM sys.jobs WHERE job_type = 'INDEX_BUILD'",
-        )
-        .fetch_all(&pool)
+        let jobs = crate::dsql::schema_state_for_tests::fixture_statement(&pool, async |db| {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT job_id, status FROM sys.jobs WHERE job_type = 'INDEX_BUILD'",
+            )
+            .fetch_all(db)
+            .await
+        })
         .await?;
         for (job_id, status) in jobs {
             if status == "submitted" || status == "processing" {
-                let completed = sqlx::query_scalar::<_, bool>("CALL sys.wait_for_job($1)")
-                    .bind(job_id)
-                    .fetch_one(&pool)
+                let completed =
+                    crate::dsql::schema_state_for_tests::fixture_statement(&pool, async |db| {
+                        sqlx::query_scalar::<_, bool>("CALL sys.wait_for_job($1)")
+                            .bind(&job_id)
+                            .fetch_one(db)
+                            .await
+                    })
                     .await?;
                 anyhow::ensure!(completed, "fixture index build did not complete");
             } else {
@@ -241,6 +249,7 @@ impl Fixture {
                 );
             }
         }
+        crate::dsql::schema_state_for_tests::refresh_fixture_sessions(&pool).await?;
         Ok(Self {
             pool,
             store,
@@ -290,12 +299,25 @@ impl Fixture {
     }
 
     async fn replace(&self, state: &WorkflowState, stats: i64, image: Option<(i32, i64, Vec<u8>)>) {
+        let bytes = codec::encode_workflow_state(state).unwrap();
+        self.replace_bytes(state.run_key, state.transition_seq, bytes, stats, image)
+            .await;
+    }
+
+    async fn replace_bytes(
+        &self,
+        key: RunKey,
+        seq: TransitionSeq,
+        state: Vec<u8>,
+        stats: i64,
+        image: Option<(i32, i64, Vec<u8>)>,
+    ) {
         let mut tx = self.pool.begin().await.unwrap();
         sqlx::query("UPDATE workflow_hot SET state_data = $2, transition_seq = $3, history_size_bytes = $4 WHERE run_key = $1")
-            .bind(state.run_key.0).bind(codec::encode_workflow_state(state).unwrap()).bind(state.transition_seq.0 as i64).bind(stats).execute(&mut *tx).await.unwrap();
+            .bind(key.0).bind(state).bind(seq.0 as i64).bind(stats).execute(&mut *tx).await.unwrap();
         if let Some((partition, seq, bytes)) = image {
             sqlx::query("INSERT INTO projection_log (partition_id, fanout, run_key, transition_seq, context_data, ops_data) VALUES ($1, 1, $2, $3, $4, $5)")
-                .bind(partition).bind(state.run_key.0).bind(seq).bind(bytes).bind(codec::LEGACY_EMPTY_PROJECTION_OPS_DATA).execute(&mut *tx).await.unwrap();
+                .bind(partition).bind(key.0).bind(seq).bind(bytes).bind(codec::LEGACY_EMPTY_PROJECTION_OPS_DATA).execute(&mut *tx).await.unwrap();
         }
         tx.commit().await.unwrap();
     }
@@ -308,25 +330,36 @@ impl Fixture {
             .unwrap();
     }
 
-    async fn legacy_write(
-        &self,
-        key: RunKey,
-        observation: &crate::memory::projection_accumulator_tests::Observation,
-    ) {
-        let (blob, stats) = self.hot(key).await;
-        let previous = self.image(key).await;
-        let state = codec::decode_workflow_state(key, &blob).unwrap();
-        let (legacy, context) = legacy_step(&state, previous.as_ref(), observation, stats);
-        self.replace(
-            &legacy,
-            stats,
-            Some((
-                0,
-                legacy.transition_seq.0 as i64,
-                codec::encode_projection_context(&context).unwrap(),
-            )),
-        )
-        .await;
+    async fn stored(&self, key: RunKey) -> WorkflowState {
+        codec::decode_workflow_state(key, &self.hot(key).await.0).unwrap()
+    }
+
+    /// Give the run the past that [`converted_run`] describes.
+    ///
+    /// The conversion put the state's bytes in a table of their own. Here they are
+    /// in the run's row, for which the load takes the same steps from there on.
+    async fn convert(&self, key: RunKey, past: &[Observation]) {
+        let stats = self.hot(key).await.1;
+        let image = self.image(key).await.unwrap();
+        let write = converted_run(&self.stored(key).await, image, past, stats);
+        self.install(key, stats, write).await;
+    }
+
+    /// Let 0.9.1 record the run's next completion.
+    async fn previous_release_write(&self, key: RunKey, observation: &Observation) {
+        let (stored, stats) = self.hot(key).await;
+        let newest = self.image(key).await;
+        let write = previous_release_step(key, &stored, newest.as_ref(), observation, stats);
+        self.install(key, stats, write).await;
+    }
+
+    async fn install(&self, key: RunKey, stats: i64, write: PreviousReleaseWrite) {
+        let seq = codec::decode_workflow_state(key, &write.state)
+            .unwrap()
+            .transition_seq;
+        let image = (0, write.image_seq.0 as i64, write.image);
+        self.replace_bytes(key, seq, write.state, stats, Some(image))
+            .await;
     }
 
     async fn cleanup(&self) {
@@ -668,6 +701,34 @@ async fn dsql_projection_accumulator_snapshot_races() {
     fixture.cleanup().await;
 }
 
+// The same whole-log read finds an image that waits under another partition count.
+#[tokio::test]
+#[ignore = "requires an ephemeral Aurora DSQL cluster"]
+async fn dsql_a_waiting_image_is_found_in_another_partition_only_when_asked() {
+    let fixture = Fixture::connect().await.unwrap();
+    let committed = commit(fixture.repo(), fixture.fresh(), false, WriteFence::Unfenced).await;
+    let mut state = applied(committed.unwrap());
+    let key = state.run_key;
+    fixture.prune(key).await;
+    state.transition_seq = TransitionSeq(5);
+    let image = legacy_image(&state, None, 50).unwrap();
+    // Beyond the partitions that this repository writes.
+    let partition = fixture.repo().projection_partition_count + 1;
+    let bytes = codec::encode_projection_context(&image).unwrap();
+    let waiting = (i32::try_from(partition).unwrap(), 5, bytes);
+    fixture.replace(&state, 50, Some(waiting)).await;
+    let pending = |anywhere| {
+        fixture
+            .repo()
+            .pending_visibility_image(key, DbClass::Projection, anywhere)
+    };
+    let (own, any) = (pending(false).await, pending(true).await);
+    fixture.cleanup().await;
+    assert_eq!(own.unwrap(), None);
+    let any = any.unwrap().unwrap();
+    assert_eq!((any.partition_id, any.transition_seq.0), (partition, 5));
+}
+
 // Feature: projection-accumulator, Property 7: every rejected commit preserves its entire write set.
 #[test]
 #[ignore = "requires an ephemeral Aurora DSQL cluster"]
@@ -978,12 +1039,15 @@ fn dsql_projection_accumulator_reset_boundaries() {
     );
 }
 
-// Feature: projection-accumulator, Property 6: old codec rewrites remain recoverable until retention prerequisites hold.
+// Feature: projection-accumulator, Property 6: restart legacy writers and pruning
+// The run's list survives completions that 0.9.1 records between this release's, and
+// the loss of every image. Only a run that an older release wrote last depends on its
+// image, until the first write after 0.9.1's conversion.
 #[test]
 #[ignore = "requires an ephemeral Aurora DSQL cluster"]
 fn dsql_projection_accumulator_mixed_writers_and_pruning() {
     contract(
-        (observations(), any::<bool>(), 0u8..3),
+        (observations(), any::<bool>(), 0u8..4),
         |runtime, fixture, (steps, old_on_even, boundary)| {
             runtime.block_on(async {
                 for bundle in [false, true] {
@@ -1030,57 +1094,59 @@ fn dsql_projection_accumulator_mixed_writers_and_pruning() {
                         fixture.track(&state);
                     }
                     let history_size = fixture.hot(key).await.1;
-                    let mut previous = fixture.image(key).await;
+                    let (past, steps) = steps.split_at(if boundary == 3 {
+                        steps.len().div_ceil(2)
+                    } else {
+                        0
+                    });
+                    let mut listed = if boundary == 3 {
+                        fixture.convert(key, past).await;
+                        let converted = fixture.stored(key).await;
+                        prop_assert!(converted.used_worker_deployment_versions.is_none());
+                        image_versions(&fixture.image(key).await.unwrap())
+                    } else {
+                        let stored = fixture.stored(key).await;
+                        stored.used_worker_deployment_versions.unwrap()
+                    };
                     for (index, observation) in steps.iter().enumerate() {
                         let before = fixture.hot(key).await;
                         let repo = fixture.recreated();
                         let LoadedRun::Existing(state) = repo.load_run(key).await.unwrap() else {
                             panic!("recreated")
                         };
+                        prop_assert_eq!(
+                            state.used_worker_deployment_versions.as_ref(),
+                            Some(&listed)
+                        );
                         prop_assert_eq!(fixture.hot(key).await, before);
                         let mut transition = following(&state);
-                        observe(&mut transition.next_state, observation);
-                        // An older writer's run is next seeded from its image; a current
-                        // writer's keeps the list it committed.
-                        let (expected, listed) = if (index % 2 == 0) == old_on_even {
-                            let expected = legacy_image(
-                                &transition.next_state,
-                                previous.as_ref(),
-                                history_size,
-                            )
-                            .unwrap();
-                            fixture.legacy_write(key, observation).await;
-                            prop_assert!(
-                                codec::decode_workflow_state(key, &fixture.hot(key).await.0)
-                                    .unwrap()
-                                    .used_worker_deployment_versions
-                                    .is_none()
-                            );
-                            let listed = image_versions(&expected);
-                            (expected, listed)
+                        complete(&mut transition.next_state, observation);
+                        remember(&mut listed, observation);
+                        let next = transition.next_state.clone();
+                        if (index % 2 == 0) == old_on_even {
+                            fixture.previous_release_write(key, observation).await;
                         } else {
-                            let expected =
-                                expected_image(&transition.next_state, history_size).unwrap();
-                            let carried = transition
-                                .next_state
-                                .used_worker_deployment_versions
-                                .clone();
-                            let state = applied(
+                            applied(
                                 commit(&repo, transition, bundle, WriteFence::Unfenced)
                                     .await
                                     .unwrap(),
                             );
-                            prop_assert_eq!(&state.used_worker_deployment_versions, &carried);
-                            (expected, carried.expect("a ready list"))
-                        };
-                        prop_assert_eq!(fixture.image(key).await, Some(expected.clone()));
+                        }
+                        // Whoever wrote, the state has the list and the image is complete.
+                        prop_assert_eq!(&fixture.stored(key).await, &next);
+                        prop_assert_eq!(
+                            fixture.image(key).await,
+                            Some(expected_image(&next, history_size).unwrap())
+                        );
                         let LoadedRun::Existing(loaded) =
                             fixture.recreated().load_run(key).await.unwrap()
                         else {
                             panic!("load")
                         };
-                        prop_assert_eq!(loaded.used_worker_deployment_versions, Some(listed));
-                        previous = Some(expected);
+                        prop_assert_eq!(
+                            loaded.used_worker_deployment_versions.as_ref(),
+                            Some(&listed)
+                        );
                     }
                     let LoadedRun::Existing(state) = fixture.repo().load_run(key).await.unwrap()
                     else {
@@ -1118,25 +1184,32 @@ fn dsql_projection_accumulator_mixed_writers_and_pruning() {
                     );
                     prop_assert_eq!(fixture.image(key).await, Some(expected.clone()));
                     prop_assert_eq!(
-                        persisted.used_worker_deployment_versions,
-                        Some(image_versions(&expected))
+                        &persisted.used_worker_deployment_versions,
+                        &Some(image_versions(&expected))
                     );
 
+                    // 0.9.1 doesn't need the image of a run whose state has the list either.
                     fixture.prune(key).await;
-                    fixture.legacy_write(key, &(None, 0, false)).await;
-                    let LoadedRun::Existing(lost) =
+                    fixture.previous_release_write(key, &(None, 0, false)).await;
+                    let LoadedRun::Existing(kept) =
                         fixture.recreated().load_run(key).await.unwrap()
                     else {
-                        panic!("old writer control")
+                        panic!("old writer after prune")
                     };
-                    prop_assert_eq!(&lost.used_worker_deployment_versions, &Some(Vec::new()));
+                    prop_assert_eq!(
+                        &kept.used_worker_deployment_versions,
+                        &persisted.used_worker_deployment_versions
+                    );
+                    prop_assert_eq!(
+                        fixture.image(key).await,
+                        Some(expected_image(&kept, history_size).unwrap())
+                    );
 
-                    let legacy = legacy_codec::decode_workflow_state(
-                        key,
-                        &crate::codec::encode_workflow_state_as_previous_release(&ready).unwrap(),
-                    )
-                    .unwrap();
-                    fixture.replace(&legacy, 0, None).await;
+                    // Without a list in the state the image is the only copy here: no
+                    // projector has given the run a visibility row.
+                    let mut unseeded = kept;
+                    unseeded.used_worker_deployment_versions = None;
+                    fixture.replace(&unseeded, history_size, None).await;
                     fixture.prune(key).await;
                     let LoadedRun::Existing(lost) =
                         fixture.recreated().load_run(key).await.unwrap()
@@ -1156,9 +1229,8 @@ fn dsql_projection_accumulator_mixed_writers_and_pruning() {
 }
 
 impl Fixture {
-    /// Leave the visibility row that applying an image at `seq` leaves, with
-    /// `versions` as its applied `TemporalUsedWorkerDeploymentVersions` value, as the
-    /// projector's apply writes it: the whole encoded list on each element's row.
+    // The load reads the applied value once per image and never joins index cells.
+    // Only None omits the value. Some(&[]) stores a present empty list.
     async fn applied_row(
         &self,
         state: &WorkflowState,
@@ -1214,11 +1286,6 @@ impl Fixture {
             versions.iter().map(|&version| version.to_owned()).collect(),
         ))
         .unwrap();
-        // The visibility store keeps the applied value once, at the row's version, and
-        // none for an empty list, which writes no cells for a workflow.
-        if versions.is_empty() {
-            return;
-        }
         sqlx::query(
             "INSERT INTO execution_visibility_attr_value (namespace_id, run_key, \
              authority_epoch, source_transition_seq, attr_id, attr_type, value_data) \
@@ -1313,6 +1380,14 @@ async fn dsql_projection_accumulator_seeds_from_the_newer_of_image_and_applied_v
         .applied_row(&state, state.run_id, 4, Some(&["a"]))
         .await;
     assert_eq!(fixture.seed(&state).await.unwrap(), ["x"]);
+    states.push(state);
+
+    // An explicitly empty value supersedes an older image with versions.
+    let state = fixture.unseeded(Some((3, &["a"]))).await;
+    fixture
+        .applied_row(&state, state.run_id, 5, Some(&[]))
+        .await;
+    assert_eq!(fixture.seed(&state).await.unwrap(), Vec::<String>::new());
     states.push(state);
 
     // A row without the value seeds an empty list.

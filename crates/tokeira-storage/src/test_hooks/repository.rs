@@ -6,7 +6,7 @@
 //! The hook does not claim to observe those internal transaction boundaries.
 //!
 //! Synchronous observations cannot park or inject faults: `commit_concurrency_ceiling`,
-//! `outbound_ready`, `placement_ready`, `recovery_is_empty`, and
+//! `recovery_is_empty`, and
 //! `bundle_lease_duration`. Missing task identity is a fixture error; synchronous
 //! methods panic because their contracts cannot return an error.
 
@@ -20,6 +20,7 @@ use super::{
     StoreHook, StoreOutcome, current_task,
 };
 
+mod batch_operation;
 mod chasm;
 mod control_plane;
 mod faults;
@@ -27,6 +28,7 @@ mod lease;
 mod outcomes;
 mod resources;
 mod run;
+mod schedule;
 #[cfg(test)]
 mod tests;
 mod worker_compute;

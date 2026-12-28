@@ -1,0 +1,5 @@
+kind: fixed
+body: Nexus operations go on calling the same endpoint when it is renamed or its name goes to another one. The scheduled event's endpoint_id holds the ID, and no longer the name.
+time: 2026-12-26T14:20:51+00:00
+custom:
+    Slice: 601857d2-1267-4822-8452-a86def9f0cb1

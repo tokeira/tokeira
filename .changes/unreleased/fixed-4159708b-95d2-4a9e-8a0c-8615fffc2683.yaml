@@ -1,0 +1,5 @@
+kind: fixed
+body: AddSearchAttributes reports the SQL field limit for a new attribute of type Unspecified and leaves the entire request unwritten.
+time: 2026-12-22T01:04:18+00:00
+custom:
+    Slice: 4159708b-95d2-4a9e-8a0c-8615fffc2683

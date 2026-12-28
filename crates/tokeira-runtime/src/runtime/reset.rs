@@ -5,7 +5,7 @@
 use std::collections::BTreeSet;
 
 use anyhow::ensure;
-use tokeira_kernel::{Kernel, ReplayContext, ResetFork, ResetRequest};
+use tokeira_kernel::{Kernel, ReappliedEvent, ReplayContext, ResetFork, ResetRequest};
 use tokeira_proto::{
     conversions::common::{failure_to_payload, payloads_from_domain},
     public::temporal::api::failure::v1 as failure_proto,
@@ -15,12 +15,29 @@ use tokeira_storage::{
 };
 
 use super::*;
-use crate::{lane::DispatchPublisher, outbound::driver::Attempt};
+use crate::{
+    lane::DispatchPublisher,
+    outbound::{
+        announced::added_by,
+        driver::{Attempt, Work},
+    },
+};
 
 impl<R: RunRepository + 'static> TokeiraRuntime<R> {
     /// Return only after the complete reset branch and every affected current/base
     /// mutation are durably published. A retry deduplicates against the current
-    /// execution, matching resetworkflow/api.go @ v1.31.0.
+    /// execution, matching resetworkflow/api.go @ v1.32.0.
+    ///
+    /// A base named by run id resets even when the workflow has no current run
+    /// (the current run was deleted): the publication expects no current run and
+    /// makes the new run current, and the base still records the reset run
+    /// (`service/history/api/resetworkflow/api.go:93-106, 218-231`,
+    /// `service/history/ndc/workflow_resetter.go:379-420 @ v1.32.0`).
+    ///
+    /// A node that gives a shard up releases its lease first, so any of a
+    /// reset's transactions can find the lease lost. The reset then ends as
+    /// [`NotShardOwner`], also once it is published: a repeat with the same
+    /// request ID answers with the run that was published.
     pub async fn reset_workflow(
         &self,
         execution: ExecutionRef,
@@ -39,10 +56,27 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         if self.runtime_drain.is_draining() {
             return Err(NotShardOwner::local(home, attempt.acquisition.epoch).into());
         }
-        let current_key = self
-            .repo
-            .find_latest_run(execution.namespace_id, &execution.workflow_id)
-            .await?;
+        let current_key = if request.expected_current_run_key.is_some() {
+            // A reserved successor already disqualifies the selected base.
+            // Its state is readable only after the caller resolves afresh.
+            self.repo
+                .lookup_run(execution.namespace_id, &execution.workflow_id, None)
+                .await?
+                .map(|run| run.current())
+        } else {
+            self.repo
+                .find_latest_run(execution.namespace_id, &execution.workflow_id)
+                .await?
+        };
+        // A reset by workflow ID must never fork the old run and terminate
+        // its replacement. An explicit base can legitimately differ from
+        // current (service/history/api/resetworkflow/api.go:56-73,86-116 @ v1.32.0).
+        // Publication fences this same pointer if it moves after this read.
+        if request.expected_current_run_key.is_some()
+            && request.expected_current_run_key != current_key
+        {
+            return Err(crate::CurrentRunChanged.into());
+        }
         let current = match current_key {
             Some(key) if key == base_key => Some(base.clone()),
             Some(key) => Some(self.reset_state(key).await?),
@@ -70,32 +104,26 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             current_key.map(|key| key.0),
             request_digest.0
         );
-        if let Some(previous) = self.repo.find_run_preparation(&request_key).await? {
+        let previous = self.repo.find_run_preparation(&request_key).await?;
+        if let Some(previous) = &previous {
             request.new_run_id = previous.run_id;
             request.now = previous.started_at;
-            // Interrupted pages may no longer be reconstructible from a base
-            // that advanced. Retire the exact generation before rebuilding;
-            // an old uploader/purger can never touch this new generation.
-            if !self
-                .repo
-                .abandon_prepared_run(previous.clone(), attempt.fence.clone())
-                .await?
-            {
-                if let LoadedRun::Existing(published) =
-                    self.repo.load_run(previous.target_run).await?
-                    && published
-                        .outbound
-                        .as_ref()
-                        .and_then(|metadata| metadata.reset_request_id.as_ref())
-                        == Some(&request.request.request_id)
-                {
-                    return Ok(reset_result(&published));
-                }
-                return Err(crate::ResetPublicationConflict.into());
-            }
         }
-        let base_history = self.reset_history(&base).await?;
         let fork = request.fork_event_id;
+        // Excluding every type stops the history walk at the base. Read only
+        // through the fork for validation, so no tail event or continue-as-new
+        // link enters reapply. The last visited run is still the base. If it
+        // is current, termination flushes every buffered event. Child and
+        // options events must reach the new run even when both filters
+        // exclude signals and updates
+        // (service/history/ndc/workflow_resetter.go:179-203,730-734,949-1013,1038-1102 @ v1.32.0,
+        // service/history/workflow/util.go:27-51,98-125 @ v1.32.0).
+        let base_end = if request.reapply_exclude_all {
+            fork.min(base.last_event_id)
+        } else {
+            base.last_event_id
+        };
+        let base_history = self.reset_history(base_key, base_end).await?;
         let prefix_len = base_history
             .iter()
             .position(|event| event.event.event_id == fork)
@@ -131,6 +159,10 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             )
             .map_err(crate::KernelRejected)?;
         state.original_execution_run_id = base.original_execution_run_id.or(Some(base.run_id));
+        // The copied start names the first run of the chain, unless 0.9.1 started a
+        // child with it. A 0.9.1 node beside this one knows the new run as that
+        // child, and takes its result, only if the row has the first run.
+        state.first_execution_run_id = Some(state.first_run());
         let mut participants = Vec::new();
         let mut base_mutation =
             reset_participant(base.clone(), &request, current_key == Some(base_key), true)?;
@@ -141,6 +173,12 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         {
             participants.push(reset_participant(current.clone(), &request, true, false)?);
         }
+        let exclusions = crate::ResetReapplyExclusions {
+            signal: request.reapply_exclude_signal,
+            update: request.reapply_exclude_update,
+            nexus: request.reapply_exclude_nexus,
+            all: request.reapply_exclude_all,
+        };
         let mut reapply = Vec::new();
         let mut history = base_history;
         let mut seen = BTreeSet::new();
@@ -168,17 +206,21 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 let kinds = crate::lane::collect_reset_reapply(
                     std::slice::from_ref(&attributed.event),
                     after,
-                    request.reapply_exclude_signal,
-                    request.reapply_exclude_update,
+                    exclusions,
                 );
-                reapply.extend(
-                    kinds
-                        .into_iter()
-                        .map(|kind| (kind, attributed.principal.clone())),
-                );
+                reapply.extend(kinds.into_iter().map(|kind| ReappliedEvent {
+                    kind,
+                    happened_at: attributed.event.happened_at,
+                }));
             }
+            // The history includes the requested fork event for validation.
+            // If the caller picked the continue-as-new event itself, do not
+            // load its successor before prepare_reset_fork rejects the prefix
+            // for having no pending workflow task.
             let next = history.iter().find_map(|entry| match entry.event.kind {
-                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. } => {
+                HistoryEventKind::WorkflowExecutionContinuedAsNew { new_run_id, .. }
+                    if entry.event.event_id > after =>
+                {
                     Some(new_run_id)
                 }
                 _ => None,
@@ -190,9 +232,17 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             run = if current.as_ref().is_some_and(|state| state.run_key == key) {
                 current.as_ref().expect("checked current run").clone()
             } else {
-                self.reset_state(key).await?
+                match self.repo.load_run(key).await? {
+                    LoadedRun::Existing(state) => state,
+                    // A deleted run ends the chain: the signals of the runs that
+                    // survive before it are still reapplied, and the reset goes
+                    // on. Any other load failure fails the reset, so a retry can
+                    // reapply the whole surviving chain
+                    // (`service/history/ndc/workflow_resetter.go:802-812 @ v1.32.0`).
+                    LoadedRun::Absent => break,
+                }
             };
-            history = self.reset_history(&run).await?;
+            history = self.reset_history(run.run_key, run.last_event_id).await?;
             after = 0;
         }
         let activity_failures = state
@@ -223,12 +273,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 },
             )
             .map_err(crate::KernelRejected)?;
-        let mut full_history: SmallVec<[_; 8]> = prefix.into_iter().collect();
+        let mut full_history: SmallVec<[_; 1]> = prefix.into_iter().collect();
         full_history.extend(successor.history_events);
         successor.history_events = full_history;
         let mut principals = prefix_principals;
         principals.extend(successor.event_principals);
         successor.event_principals = principals;
+        // The transition now holds every event of the new run, so its signal
+        // backlinks are recorded from it and commit with the reset itself.
+        crate::signal_backlinks::record_new_run(&mut successor);
         self.outbound_publisher
             .prepare_reset_child_releases(&mut successor.next_state)
             .await?;
@@ -243,6 +296,41 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             .cloned()
             .map(tokeira_kernel::TimerOp::Upsert)
             .collect();
+        if let Some(previous) = previous {
+            // A refused reapply must leave even an interrupted preparation
+            // untouched. Only after validating the whole fork may we retire
+            // its exact generation and stage a replacement.
+            if !self
+                .repo
+                .abandon_prepared_run(previous.clone(), attempt.fence.clone())
+                .await
+                .map_err(|error| crate::errors::lease_loss(error, &self.shard_owner))?
+            {
+                if let LoadedRun::Existing(published) =
+                    self.repo.load_run(previous.target_run).await?
+                    && published
+                        .outbound
+                        .as_ref()
+                        .and_then(|metadata| metadata.reset_request_id.as_ref())
+                        == Some(&request.request.request_id)
+                {
+                    return Ok(reset_result(&published));
+                }
+                return Err(crate::ResetPublicationConflict.into());
+            }
+        }
+        // No lane commits these runs, so what they owe is named here. The base owes
+        // nothing: its children belong to the new run now.
+        let mut added = added_by(None, &successor, None, home, &self.shard_owner);
+        if let [_, terminated] = participants.as_slice() {
+            added.extend(added_by(
+                current.as_ref(),
+                terminated,
+                None,
+                home,
+                &self.shard_owner,
+            ));
+        }
         let preparation = RunPreparation {
             request_key,
             expected_current: current_key,
@@ -254,8 +342,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         let token = self
             .repo
             .prepare_run_publication(Box::new(preparation), attempt.fence.clone())
-            .await?;
-        self.publish_reset(token, attempt).await
+            .await
+            .map_err(|error| crate::errors::lease_loss(error, &self.shard_owner))?;
+        self.publish_reset(token, attempt, added).await
     }
 
     async fn reset_state(&self, key: RunKey) -> Result<WorkflowState> {
@@ -267,14 +356,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         }
     }
 
-    async fn reset_history(&self, state: &WorkflowState) -> Result<Vec<AttributedHistoryEvent>> {
+    async fn reset_history(&self, key: RunKey, end: i64) -> Result<Vec<AttributedHistoryEvent>> {
         let mut result = Vec::new();
         let mut cursor = 0;
-        while cursor < state.last_event_id {
+        while cursor < end {
             let before = cursor;
+            let limit = usize::try_from((end - cursor).min(1024))?;
             let page = self
                 .repo
-                .read_attributed_history(state.run_key, cursor, 1024)
+                .read_attributed_history(key, cursor, limit)
                 .await?;
             ensure!(
                 !page.is_empty(),
@@ -282,7 +372,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
             );
             for entry in page
                 .into_iter()
-                .take_while(|entry| entry.event.event_id <= state.last_event_id)
+                .take_while(|entry| entry.event.event_id <= end)
             {
                 ensure!(
                     entry.event.event_id == cursor + 1,
@@ -300,6 +390,7 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
         &self,
         token: PreparationToken,
         attempt: Attempt,
+        added: Vec<Work>,
     ) -> Result<ResetWorkflowResult> {
         let exclusive =
             crate::serving_gate::quiesce(&self.shard_owner, &attempt.acquisition).await?;
@@ -323,7 +414,8 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     .invalidate_published_states();
                 let result = repo
                     .publish_prepared_run(token.clone(), attempt.fence.clone())
-                    .await;
+                    .await
+                    .map_err(|error| crate::errors::lease_loss(error, &owner));
                 owner
                     .write()
                     .expect("shard owner lock poisoned")
@@ -336,7 +428,9 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                     PublicationResult::AlreadyPublished { new_run } => (Vec::new(), new_run),
                     PublicationResult::Conflict { .. } => {
                         drop(exclusive);
-                        repo.abandon_prepared_run(token, attempt.fence).await?;
+                        repo.abandon_prepared_run(token, attempt.fence)
+                            .await
+                            .map_err(|error| crate::errors::lease_loss(error, &owner))?;
                         return Err(crate::ResetPublicationConflict.into());
                     }
                 };
@@ -346,11 +440,15 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                         workflow.remove(participant.run_key);
                         wft.remove(participant.run_key);
                         updates.drain_for_run(participant.run_key, false);
+                        // No lane commits this close, so none settles the queries that
+                        // waited for the run's next workflow task.
+                        publisher.settle_queries(&participant, None);
                     }
                     publisher.track_published_outbound(&participant, &attempt);
                 }
                 if let Some(entry) = tokeira_storage::recovery_entries(&state).workflow_timeout {
                     workflow.insert(crate::timeout::WorkflowTimeoutEntry {
+                        recorded_execution_expiration: None,
                         run_key: entry.run_key,
                         shard_id: token.home,
                         workflow_execution_timeout: entry.workflow_execution_timeout,
@@ -364,9 +462,11 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 crate::lane::track_committed_run(&state, &[], token.home, &workflow, &wft);
                 publisher.track_prepared_outbound(&state, &attempt);
                 drop(exclusive);
+                publisher.announce_outbound(state.run_key, token.home, added);
                 publisher.track_visible_activity_eligibility(&state, &attempt);
                 repo.complete_run_preparation(token.clone(), attempt.fence)
-                    .await?;
+                    .await
+                    .map_err(|error| crate::errors::lease_loss(error, &owner))?;
                 owner
                     .read()
                     .expect("shard owner lock poisoned")
@@ -395,7 +495,7 @@ fn reset_participant(
     if terminate && state.is_open() {
         // Temporal marks the terminating current run WorkflowWasReset and
         // suppresses close callbacks only when it also has a reset redirect
-        // (mutable_state_impl.go:processCloseCallbacks @ v1.31.0). The base's
+        // (mutable_state_impl.go:processCloseCallbacks @ v1.32.0). The base's
         // redirect is installed by this same publication; an unrelated current
         // without a redirect still owns its terminal callbacks.
         let callbacks = (is_base
@@ -405,10 +505,12 @@ fn reset_participant(
         .then(|| state.completion_callbacks.clone());
         let mut context = request.request.clone();
         context.request_id = RequestId(format!("reset-terminate:{}", request.new_run_id.0));
+        let prior = LoadedRun::Existing(state);
         let mut transition = BasicKernel
             .apply(
-                LoadedRun::Existing(state),
+                prior.clone(),
                 Command::Terminate(TerminateRequest {
+                    first_execution_run_id: None,
                     reason: request.reason.clone(),
                     details: None,
                     identity: "history-resetter".into(),
@@ -418,6 +520,9 @@ fn reset_participant(
                 }),
             )
             .map_err(crate::KernelRejected)?;
+        // The close flushes the run's buffered signals; their backlinks are
+        // resolved on this transition, so they commit with the reset.
+        crate::signal_backlinks::record_applied(&prior, &mut transition);
         // Child close actions are suppressed for reset; the final publication
         // derives obligations from history and sees the resetter identity.
         transition.dispatch_ops.clear();
@@ -441,6 +546,7 @@ fn reset_participant(
             events_numbered_at_close: 0,
             workflow_task_heartbeat_timed_out: false,
             growth_limits: None,
+            current_run_seen: None,
         })
     }
 }
@@ -482,7 +588,7 @@ mod tests {
             state.reset_run_id = match redirect { 1 => Some(state.run_id), 2 => Some(RunId::new()), _ => None };
             let reset = ResetRequest {
                 fork_event_id: 3, new_run_id: RunId::new(), reapply_exclude_signal: false,
-                reapply_exclude_update: false, post_reset_versioning_overrides: Vec::new(),
+                reapply_exclude_update: false, reapply_exclude_nexus: false, reapply_exclude_all: false, post_reset_options:Vec::new(),
                 expected_current_run_key: Some(state.run_key), reason: "reset".into(),
                 request: RequestContext::unattributed(start.now), now: start.now,
             };

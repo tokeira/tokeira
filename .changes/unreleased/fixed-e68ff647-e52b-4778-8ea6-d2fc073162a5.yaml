@@ -1,0 +1,5 @@
+kind: fixed
+body: Schedules process backfills against the updated calendar in bounded passes and report dropped starts when the buffer fills.
+time: 2026-12-19T16:58:41+00:00
+custom:
+    Slice: e68ff647-e52b-4778-8ea6-d2fc073162a5

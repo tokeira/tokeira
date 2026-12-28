@@ -1,0 +1,5 @@
+kind: fixed
+body: An update of one field of a workflow's priority, by a client or a batch operation, no longer undoes another client's change of another field made meanwhile.
+time: 2026-12-25T14:00:00+00:00
+custom:
+    Slice: 7c8b64f2-4080-41b4-8bb4-5e01a90cc955

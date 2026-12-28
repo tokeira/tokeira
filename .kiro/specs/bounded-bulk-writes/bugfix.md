@@ -83,6 +83,12 @@ v1.31.0 leaves a history branch whose mutable state is gone to a garbage collect
 - DeleteWorkflowExecution SHALL return once the first transaction commits, and leave the purge to run in the background. v1.31.0 returns once it has added its delete task (`service/history/api/deleteworkflow/api.go:86-98 @ v1.31.0`).
 - A batch delete and a namespace's reclaim SHALL purge each run before they delete the next, so the work they leave in the background stays bounded.
 
+- WHILE deletion waits for admission, the system SHALL allow the caller to cancel it.
+- WHEN the lane can commit a termination for deletion, the caller leaving SHALL NOT cancel the attempt to remove that run or its conflict retries.
+- IF the task ends in error after termination commits and before it can confirm removal, the runtime SHALL warn once with the namespace ID, workflow ID and run ID, without payloads or store error text.
+
+A stop, a crash, a shard move or a store failure between the two commits can leave the run terminated. A query waiting at termination has already received `NOT_FOUND`. For example, if reloading workflow `order` fails, the caller can delete it again with the same run ID.
+
 2.7 WHEN a reset materializes its successor THEN the system SHALL write the successor's copied history and its timer rows in transactions within the budgets, before a final transaction that writes the successor's mutable state, its workflow dispatch row and the current pointer:
 - The history SHALL be split into batches at event boundaries, within the batch budget of 2.1.
 - No lookup SHALL find the successor before the final transaction commits.

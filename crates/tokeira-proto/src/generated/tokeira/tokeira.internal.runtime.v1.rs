@@ -128,6 +128,110 @@ pub struct StartWorkflowTaskResponse {
     #[prost(bytes = "vec", tag = "2")]
     pub decorations_proto: ::prost::alloc::vec::Vec<u8>,
 }
+/// Asks which builds of one deployment had a worker poll any of these queues
+/// recently. Polls are recorded only on a queue's home, so a receiver that isn't
+/// the home of every queue refuses instead of answering for some of them.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FindPolledBuildsRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub deployment_name: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "3")]
+    pub build_ids: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Queues by the type of task that they are asked about. A poll for another type
+    /// of task doesn't count.
+    #[prost(string, repeated, tag = "4")]
+    pub workflow_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "5")]
+    pub activity_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "6")]
+    pub nexus_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FindPolledBuildsResponse {
+    /// Positions in build_ids, so that long names cannot exceed the reply limit.
+    #[prost(uint32, repeated, tag = "1")]
+    pub polled: ::prost::alloc::vec::Vec<u32>,
+}
+/// Asks how fast tasks arrive on a version's queues and leave them. Only a queue's
+/// home counts that, so a receiver that isn't the home of every queue refuses.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReadVersionQueuesRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub deployment_name: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub build_id: ::prost::alloc::string::String,
+    #[prost(string, repeated, tag = "4")]
+    pub workflow_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "5")]
+    pub activity_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(string, repeated, tag = "6")]
+    pub nexus_task_queues: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ReadVersionQueuesResponse {
+    /// One for each queue: the workflow queues in the order of the request, then the
+    /// activity queues, then the Nexus queues.
+    #[prost(message, repeated, tag = "1")]
+    pub queues: ::prost::alloc::vec::Vec<VersionQueueMemory>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct VersionQueueMemory {
+    /// Work that is bound to no version, of which this version may get a share.
+    #[prost(message, optional, tag = "1")]
+    pub unversioned: ::core::option::Option<TaskQueueMemory>,
+    /// The version's own work.
+    #[prost(message, optional, tag = "2")]
+    pub version: ::core::option::Option<TaskQueueMemory>,
+}
+/// Stored tasks are not in here, because every node can read those itself.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct TaskQueueMemory {
+    #[prost(message, repeated, tag = "1")]
+    pub bands: ::prost::alloc::vec::Vec<PriorityBand>,
+    /// Holds for every band, and also for a queue that has none.
+    #[prost(bool, tag = "2")]
+    pub rate_limiting_active: bool,
+}
+#[derive(Clone, Copy, PartialEq, ::prost::Message)]
+pub struct PriorityBand {
+    #[prost(int32, tag = "1")]
+    pub priority_key: i32,
+    #[prost(uint64, tag = "2")]
+    pub count: u64,
+    #[prost(message, optional, tag = "3")]
+    pub oldest_age: ::core::option::Option<::prost_types::Duration>,
+    #[prost(float, tag = "4")]
+    pub tasks_add_rate: f32,
+    #[prost(float, tag = "5")]
+    pub tasks_dispatch_rate: f32,
+}
+/// Sent to the sticky queue's home, the only node that offers the queue's tasks
+/// to the worker. A receiver that is no longer the home releases it all the same.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseStickyQueueRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub task_queue: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub worker_identity: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ReleaseStickyQueueResponse {}
+/// Sent to every node once a change of the namespace's worker deployments is stored.
+/// The receiver reads the routing itself and trusts nothing that it read before. It
+/// answers when it has done so, before the last of its tasks has moved.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FollowRoutingRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct FollowRoutingResponse {}
 /// Every enum rejects UNSPECIFIED and unknown values at the receiver.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -319,7 +423,7 @@ pub mod workflow_task_dispatch_client {
     use tonic::codegen::*;
     use tonic::codegen::http::Uri;
     /// Queue-home matching delegates the authoritative start to the execution owner.
-    /// Offers are disposable hints; neither method accepts arbitrary kernel commands.
+    /// Offers are disposable hints; no method accepts arbitrary kernel commands.
     #[derive(Debug, Clone)]
     pub struct WorkflowTaskDispatchClient<T> {
         inner: tonic::client::Grpc<T>,
@@ -458,6 +562,126 @@ pub mod workflow_task_dispatch_client {
                 );
             self.inner.unary(req, path, codec).await
         }
+        /// Reads the receiver's memory of recent polls and changes nothing.
+        pub async fn find_polled_builds(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FindPolledBuildsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FindPolledBuildsResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/FindPolledBuilds",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.WorkflowTaskDispatch",
+                        "FindPolledBuilds",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Reads what the receiver holds in memory about a version's queues.
+        pub async fn read_version_queues(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReadVersionQueuesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReadVersionQueuesResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReadVersionQueues",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.WorkflowTaskDispatch",
+                        "ReadVersionQueues",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Gives a stopping worker's sticky queue nothing more. Nothing is stored.
+        pub async fn release_sticky_queue(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ReleaseStickyQueueRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReleaseStickyQueueResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReleaseStickyQueue",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.WorkflowTaskDispatch",
+                        "ReleaseStickyQueue",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+        /// Has the tasks that wait at the receiver follow a change of their routing.
+        pub async fn follow_routing(
+            &mut self,
+            request: impl tonic::IntoRequest<super::FollowRoutingRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FollowRoutingResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/FollowRouting",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.WorkflowTaskDispatch",
+                        "FollowRouting",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
     }
 }
 /// Generated server implementations.
@@ -487,9 +711,41 @@ pub mod workflow_task_dispatch_server {
             tonic::Response<super::OfferWorkflowTaskResponse>,
             tonic::Status,
         >;
+        /// Reads the receiver's memory of recent polls and changes nothing.
+        async fn find_polled_builds(
+            &self,
+            request: tonic::Request<super::FindPolledBuildsRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FindPolledBuildsResponse>,
+            tonic::Status,
+        >;
+        /// Reads what the receiver holds in memory about a version's queues.
+        async fn read_version_queues(
+            &self,
+            request: tonic::Request<super::ReadVersionQueuesRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReadVersionQueuesResponse>,
+            tonic::Status,
+        >;
+        /// Gives a stopping worker's sticky queue nothing more. Nothing is stored.
+        async fn release_sticky_queue(
+            &self,
+            request: tonic::Request<super::ReleaseStickyQueueRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ReleaseStickyQueueResponse>,
+            tonic::Status,
+        >;
+        /// Has the tasks that wait at the receiver follow a change of their routing.
+        async fn follow_routing(
+            &self,
+            request: tonic::Request<super::FollowRoutingRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::FollowRoutingResponse>,
+            tonic::Status,
+        >;
     }
     /// Queue-home matching delegates the authoritative start to the execution owner.
-    /// Offers are disposable hints; neither method accepts arbitrary kernel commands.
+    /// Offers are disposable hints; no method accepts arbitrary kernel commands.
     #[derive(Debug)]
     pub struct WorkflowTaskDispatchServer<T> {
         inner: Arc<T>,
@@ -650,6 +906,199 @@ pub mod workflow_task_dispatch_server {
                     let inner = self.inner.clone();
                     let fut = async move {
                         let method = OfferWorkflowTaskSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/FindPolledBuilds" => {
+                    #[allow(non_camel_case_types)]
+                    struct FindPolledBuildsSvc<T: WorkflowTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: WorkflowTaskDispatch,
+                    > tonic::server::UnaryService<super::FindPolledBuildsRequest>
+                    for FindPolledBuildsSvc<T> {
+                        type Response = super::FindPolledBuildsResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::FindPolledBuildsRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkflowTaskDispatch>::find_polled_builds(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = FindPolledBuildsSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReadVersionQueues" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReadVersionQueuesSvc<T: WorkflowTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: WorkflowTaskDispatch,
+                    > tonic::server::UnaryService<super::ReadVersionQueuesRequest>
+                    for ReadVersionQueuesSvc<T> {
+                        type Response = super::ReadVersionQueuesResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ReadVersionQueuesRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkflowTaskDispatch>::read_version_queues(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReadVersionQueuesSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/ReleaseStickyQueue" => {
+                    #[allow(non_camel_case_types)]
+                    struct ReleaseStickyQueueSvc<T: WorkflowTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: WorkflowTaskDispatch,
+                    > tonic::server::UnaryService<super::ReleaseStickyQueueRequest>
+                    for ReleaseStickyQueueSvc<T> {
+                        type Response = super::ReleaseStickyQueueResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ReleaseStickyQueueRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkflowTaskDispatch>::release_sticky_queue(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ReleaseStickyQueueSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                "/tokeira.internal.runtime.v1.WorkflowTaskDispatch/FollowRouting" => {
+                    #[allow(non_camel_case_types)]
+                    struct FollowRoutingSvc<T: WorkflowTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: WorkflowTaskDispatch,
+                    > tonic::server::UnaryService<super::FollowRoutingRequest>
+                    for FollowRoutingSvc<T> {
+                        type Response = super::FollowRoutingResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::FollowRoutingRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as WorkflowTaskDispatch>::follow_routing(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = FollowRoutingSvc(inner);
                         let codec = tonic_prost::ProstCodec::default();
                         let mut grpc = tonic::server::Grpc::new(codec)
                             .apply_compression_config(
@@ -1234,6 +1683,396 @@ pub mod activity_task_dispatch_server {
         const NAME: &'static str = SERVICE_NAME;
     }
 }
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ApplyBatchTargetRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub job_id: ::prost::alloc::string::String,
+    /// A deleted job that was created again has another incarnation.
+    #[prost(bytes = "vec", tag = "3")]
+    pub incarnation: ::prost::alloc::vec::Vec<u8>,
+    /// The epoch of the lease that the caller works the batch under.
+    #[prost(uint64, tag = "4")]
+    pub lease_epoch: u64,
+    #[prost(string, tag = "5")]
+    pub workflow_id: ::prost::alloc::string::String,
+    /// Absent for the workflow's current run.
+    #[prost(string, optional, tag = "6")]
+    pub run_id: ::core::option::Option<::prost::alloc::string::String>,
+}
+/// What the operation answered on the owner.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct BatchTargetRefusal {
+    /// A gRPC status code.
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: ::prost::alloc::string::String,
+    /// The node refused for its own load, and not for the workflow's.
+    #[prost(bool, tag = "3")]
+    pub node_overloaded: bool,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ApplyBatchTargetResponse {
+    #[prost(enumeration = "BatchTargetOutcome", tag = "1")]
+    pub outcome: i32,
+    /// Present exactly when the outcome is REFUSED.
+    #[prost(message, optional, tag = "2")]
+    pub refusal: ::core::option::Option<BatchTargetRefusal>,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum BatchTargetOutcome {
+    Unspecified = 0,
+    /// Done, or there was nothing left to do it to.
+    Applied = 1,
+    Refused = 2,
+    /// The receiver doesn't own the workflow, or its database didn't answer. It never passes
+    /// the call on.
+    NotOwner = 3,
+    /// The caller no longer works the batch, or the batch is over.
+    NotWorked = 4,
+}
+impl BatchTargetOutcome {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "BATCH_TARGET_OUTCOME_UNSPECIFIED",
+            Self::Applied => "BATCH_TARGET_OUTCOME_APPLIED",
+            Self::Refused => "BATCH_TARGET_OUTCOME_REFUSED",
+            Self::NotOwner => "BATCH_TARGET_OUTCOME_NOT_OWNER",
+            Self::NotWorked => "BATCH_TARGET_OUTCOME_NOT_WORKED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "BATCH_TARGET_OUTCOME_UNSPECIFIED" => Some(Self::Unspecified),
+            "BATCH_TARGET_OUTCOME_APPLIED" => Some(Self::Applied),
+            "BATCH_TARGET_OUTCOME_REFUSED" => Some(Self::Refused),
+            "BATCH_TARGET_OUTCOME_NOT_OWNER" => Some(Self::NotOwner),
+            "BATCH_TARGET_OUTCOME_NOT_WORKED" => Some(Self::NotWorked),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+pub mod batch_delivery_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Sends one attempt at one target of a batch operation to the node that owns the
+    /// target's workflow. The call names the batch and carries none of its content: the
+    /// receiver reads from the store what the batch does and for whom, and refuses a
+    /// batch that the caller no longer works.
+    #[derive(Debug, Clone)]
+    pub struct BatchDeliveryClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl BatchDeliveryClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> BatchDeliveryClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> BatchDeliveryClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            BatchDeliveryClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        pub async fn apply_batch_target(
+            &mut self,
+            request: impl tonic::IntoRequest<super::ApplyBatchTargetRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ApplyBatchTargetResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.BatchDelivery/ApplyBatchTarget",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.BatchDelivery",
+                        "ApplyBatchTarget",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod batch_delivery_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with BatchDeliveryServer.
+    #[async_trait]
+    pub trait BatchDelivery: std::marker::Send + std::marker::Sync + 'static {
+        async fn apply_batch_target(
+            &self,
+            request: tonic::Request<super::ApplyBatchTargetRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::ApplyBatchTargetResponse>,
+            tonic::Status,
+        >;
+    }
+    /// Sends one attempt at one target of a batch operation to the node that owns the
+    /// target's workflow. The call names the batch and carries none of its content: the
+    /// receiver reads from the store what the batch does and for whom, and refuses a
+    /// batch that the caller no longer works.
+    #[derive(Debug)]
+    pub struct BatchDeliveryServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> BatchDeliveryServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for BatchDeliveryServer<T>
+    where
+        T: BatchDelivery,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/tokeira.internal.runtime.v1.BatchDelivery/ApplyBatchTarget" => {
+                    #[allow(non_camel_case_types)]
+                    struct ApplyBatchTargetSvc<T: BatchDelivery>(pub Arc<T>);
+                    impl<
+                        T: BatchDelivery,
+                    > tonic::server::UnaryService<super::ApplyBatchTargetRequest>
+                    for ApplyBatchTargetSvc<T> {
+                        type Response = super::ApplyBatchTargetResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::ApplyBatchTargetRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as BatchDelivery>::apply_batch_target(&inner, request)
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = ApplyBatchTargetSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for BatchDeliveryServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "tokeira.internal.runtime.v1.BatchDelivery";
+    impl<T> tonic::server::NamedService for BatchDeliveryServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OutboundOperationReference {
     #[prost(uint32, tag = "1")]
@@ -1272,6 +2111,13 @@ pub struct OutboundDeliveryRequest {
     pub source_owner: ::prost::alloc::string::String,
     #[prost(uint64, tag = "10")]
     pub source_epoch: u64,
+    /// A transport retry keeps this UUID. Re-executing the invocation after
+    /// a failed result save needs a fresh proposal even at the same attempt.
+    /// All versions must derive system_run_id identically from the operation
+    /// UUID, attempt and call UUID. A mismatch makes the receiver reject every
+    /// delivery as Obsolete, so an untimed operation retries forever.
+    #[prost(bytes = "vec", optional, tag = "11")]
+    pub system_call_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
     #[prost(oneof = "outbound_delivery_request::Reference", tags = "2, 3")]
     pub reference: ::core::option::Option<outbound_delivery_request::Reference>,
 }
@@ -1285,6 +2131,19 @@ pub mod outbound_delivery_request {
         Intent(super::OutboundIntentReference),
     }
 }
+/// Preserve the typed service error separately from transport status. The
+/// source owns the operation deadline and decides whether another attempt fits.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SystemNexusFailure {
+    #[prost(int32, tag = "1")]
+    pub code: i32,
+    #[prost(string, tag = "2")]
+    pub message: ::prost::alloc::string::String,
+    /// Only system-scoped ResourceExhausted permits a history client retry.
+    /// An absent scope gives no evidence that the error was system-wide.
+    #[prost(bool, tag = "3")]
+    pub system_resource_exhausted: bool,
+}
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct OutboundDeliveryResponse {
     #[prost(enumeration = "OutboundDeliveryOutcome", tag = "1")]
@@ -1297,6 +2156,8 @@ pub struct OutboundDeliveryResponse {
     pub terminal_cause: ::core::option::Option<i32>,
     #[prost(bytes = "vec", optional, tag = "5")]
     pub reset_redirect_run_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(message, optional, tag = "6")]
+    pub system_failure: ::core::option::Option<SystemNexusFailure>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -1308,6 +2169,20 @@ pub enum OutboundDeliveryPhase {
     External = 4,
     ParentClose = 5,
     ChildResult = 6,
+    /// Phase 7 is frozen. Receivers that recognize it treat any reference
+    /// decode failure as terminal. Incompatible contents require a new phase
+    /// so older owners can decline it without failing the operation.
+    SystemNexus = 7,
+    /// Phases 8 to 11 carry the same contents and ask for the same work as
+    /// phases 1, 2, 4 and 6. The sender uses them when the event or the closing
+    /// state that the receiver will read holds a form that 0.9.1 doesn't know.
+    /// An owner that runs 0.9.1 would act without it, and the loss would stay.
+    /// It doesn't know these numbers, so it declines them before it reads or
+    /// writes anything, and the work waits until the shard has moved.
+    ChildStartExact = 8,
+    ChildReplaceExact = 9,
+    ExternalExact = 10,
+    ChildResultExact = 11,
 }
 impl OutboundDeliveryPhase {
     /// String value of the enum field names used in the ProtoBuf definition.
@@ -1323,6 +2198,11 @@ impl OutboundDeliveryPhase {
             Self::External => "OUTBOUND_DELIVERY_PHASE_EXTERNAL",
             Self::ParentClose => "OUTBOUND_DELIVERY_PHASE_PARENT_CLOSE",
             Self::ChildResult => "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT",
+            Self::SystemNexus => "OUTBOUND_DELIVERY_PHASE_SYSTEM_NEXUS",
+            Self::ChildStartExact => "OUTBOUND_DELIVERY_PHASE_CHILD_START_EXACT",
+            Self::ChildReplaceExact => "OUTBOUND_DELIVERY_PHASE_CHILD_REPLACE_EXACT",
+            Self::ExternalExact => "OUTBOUND_DELIVERY_PHASE_EXTERNAL_EXACT",
+            Self::ChildResultExact => "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT_EXACT",
         }
     }
     /// Creates an enum from field names used in the ProtoBuf definition.
@@ -1335,6 +2215,13 @@ impl OutboundDeliveryPhase {
             "OUTBOUND_DELIVERY_PHASE_EXTERNAL" => Some(Self::External),
             "OUTBOUND_DELIVERY_PHASE_PARENT_CLOSE" => Some(Self::ParentClose),
             "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT" => Some(Self::ChildResult),
+            "OUTBOUND_DELIVERY_PHASE_SYSTEM_NEXUS" => Some(Self::SystemNexus),
+            "OUTBOUND_DELIVERY_PHASE_CHILD_START_EXACT" => Some(Self::ChildStartExact),
+            "OUTBOUND_DELIVERY_PHASE_CHILD_REPLACE_EXACT" => {
+                Some(Self::ChildReplaceExact)
+            }
+            "OUTBOUND_DELIVERY_PHASE_EXTERNAL_EXACT" => Some(Self::ExternalExact),
+            "OUTBOUND_DELIVERY_PHASE_CHILD_RESULT_EXACT" => Some(Self::ChildResultExact),
             _ => None,
         }
     }
@@ -1719,6 +2606,1577 @@ pub mod outbound_delivery_server {
     /// Generated gRPC service name
     pub const SERVICE_NAME: &str = "tokeira.internal.runtime.v1.OutboundDelivery";
     impl<T> tonic::server::NamedService for OutboundDeliveryServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
+/// The completion as its sender gave it, for the owner to judge as if it had come
+/// there first. The first node has authorized the sender.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CompleteNexusOperationRequest {
+    /// The run that waits for the operation, from the callback token.
+    #[prost(bytes = "vec", tag = "1")]
+    pub caller_run_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub operation_id: ::prost::alloc::string::String,
+    #[prost(int64, tag = "3")]
+    pub scheduled_event_id: i64,
+    /// The caller's identity. A token of an earlier release names neither, and the
+    /// callback's address may still name the namespace.
+    #[prost(bytes = "vec", optional, tag = "4")]
+    pub namespace_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    #[prost(string, optional, tag = "5")]
+    pub workflow_id: ::core::option::Option<::prost::alloc::string::String>,
+    #[prost(string, tag = "6")]
+    pub operation_token: ::prost::alloc::string::String,
+    #[prost(string, tag = "7")]
+    pub operation_state: ::prost::alloc::string::String,
+    /// The Content-\* headers, in lower case and without that prefix.
+    #[prost(btree_map = "string, bytes", tag = "8")]
+    pub content_headers: ::prost::alloc::collections::BTreeMap<
+        ::prost::alloc::string::String,
+        ::prost::alloc::vec::Vec<u8>,
+    >,
+    #[prost(bytes = "vec", tag = "9")]
+    pub body: ::prost::alloc::vec::Vec<u8>,
+    /// What the handler said about the operation's start.
+    #[prost(message, repeated, tag = "10")]
+    pub start_links: ::prost::alloc::vec::Vec<
+        crate::public::temporal::api::common::v1::Link,
+    >,
+    #[prost(message, optional, tag = "11")]
+    pub start_time: ::core::option::Option<::prost_types::Timestamp>,
+}
+/// An answer of the owner. A node that can't answer for the shard fails the call.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct CompleteNexusOperationResponse {
+    #[prost(enumeration = "NexusCompletionOutcome", tag = "1")]
+    pub outcome: i32,
+    /// Why the request is bad; empty for the other outcomes.
+    #[prost(string, tag = "2")]
+    pub detail: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum NexusCompletionOutcome {
+    Unspecified = 0,
+    Recorded = 1,
+    /// No such operation, or it is already complete.
+    NotFound = 2,
+    BadRequest = 3,
+}
+impl NexusCompletionOutcome {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "NEXUS_COMPLETION_OUTCOME_UNSPECIFIED",
+            Self::Recorded => "NEXUS_COMPLETION_OUTCOME_RECORDED",
+            Self::NotFound => "NEXUS_COMPLETION_OUTCOME_NOT_FOUND",
+            Self::BadRequest => "NEXUS_COMPLETION_OUTCOME_BAD_REQUEST",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NEXUS_COMPLETION_OUTCOME_UNSPECIFIED" => Some(Self::Unspecified),
+            "NEXUS_COMPLETION_OUTCOME_RECORDED" => Some(Self::Recorded),
+            "NEXUS_COMPLETION_OUTCOME_NOT_FOUND" => Some(Self::NotFound),
+            "NEXUS_COMPLETION_OUTCOME_BAD_REQUEST" => Some(Self::BadRequest),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+pub mod nexus_completion_delivery_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// The outcome of a Nexus operation can reach any node, and only the owner of the
+    /// caller's shard can record it. The node that it reached asks the owner once. The
+    /// owner never passes the request on.
+    #[derive(Debug, Clone)]
+    pub struct NexusCompletionDeliveryClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl NexusCompletionDeliveryClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> NexusCompletionDeliveryClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> NexusCompletionDeliveryClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            NexusCompletionDeliveryClient::new(
+                InterceptedService::new(inner, interceptor),
+            )
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        pub async fn complete_nexus_operation(
+            &mut self,
+            request: impl tonic::IntoRequest<super::CompleteNexusOperationRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CompleteNexusOperationResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.NexusCompletionDelivery/CompleteNexusOperation",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.NexusCompletionDelivery",
+                        "CompleteNexusOperation",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod nexus_completion_delivery_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with NexusCompletionDeliveryServer.
+    #[async_trait]
+    pub trait NexusCompletionDelivery: std::marker::Send + std::marker::Sync + 'static {
+        async fn complete_nexus_operation(
+            &self,
+            request: tonic::Request<super::CompleteNexusOperationRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::CompleteNexusOperationResponse>,
+            tonic::Status,
+        >;
+    }
+    /// The outcome of a Nexus operation can reach any node, and only the owner of the
+    /// caller's shard can record it. The node that it reached asks the owner once. The
+    /// owner never passes the request on.
+    #[derive(Debug)]
+    pub struct NexusCompletionDeliveryServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> NexusCompletionDeliveryServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>>
+    for NexusCompletionDeliveryServer<T>
+    where
+        T: NexusCompletionDelivery,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/tokeira.internal.runtime.v1.NexusCompletionDelivery/CompleteNexusOperation" => {
+                    #[allow(non_camel_case_types)]
+                    struct CompleteNexusOperationSvc<T: NexusCompletionDelivery>(
+                        pub Arc<T>,
+                    );
+                    impl<
+                        T: NexusCompletionDelivery,
+                    > tonic::server::UnaryService<super::CompleteNexusOperationRequest>
+                    for CompleteNexusOperationSvc<T> {
+                        type Response = super::CompleteNexusOperationResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::CompleteNexusOperationRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as NexusCompletionDelivery>::complete_nexus_operation(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = CompleteNexusOperationSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for NexusCompletionDeliveryServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "tokeira.internal.runtime.v1.NexusCompletionDelivery";
+    impl<T> tonic::server::NamedService for NexusCompletionDeliveryServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DispatchNexusTaskRequest {
+    /// 1. A home refuses versions that it doesn't know.
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub task_queue: ::prost::alloc::string::String,
+    /// The queue's home as the sender's routes name it. The home works out the bundle
+    /// again from the queue.
+    #[prost(uint32, tag = "4")]
+    pub bundle_id: u32,
+    #[prost(uint64, tag = "5")]
+    pub epoch: u64,
+    /// What is left of the time to answer, more than zero and two minutes at most. It is
+    /// a duration because the clocks of two nodes differ.
+    #[prost(message, optional, tag = "6")]
+    pub remaining: ::core::option::Option<::prost_types::Duration>,
+    /// The request that a worker gets, apart from the timeouts in its headers, which the
+    /// home brings up to date when a worker takes the task.
+    #[prost(message, optional, tag = "7")]
+    pub request: ::core::option::Option<
+        crate::public::temporal::api::nexus::v1::Request,
+    >,
+    /// The version under which the sender itself reports this task as demand for workers,
+    /// and nothing if it doesn't. The home leaves the task out of its own report while the
+    /// task waits for a worker of this version.
+    #[prost(message, optional, tag = "8")]
+    pub counted_as: ::core::option::Option<
+        crate::public::temporal::api::deployment::v1::WorkerDeploymentVersion,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DispatchNexusTaskResponse {
+    #[prost(oneof = "dispatch_nexus_task_response::Result", tags = "1, 2, 3")]
+    pub result: ::core::option::Option<dispatch_nexus_task_response::Result>,
+}
+/// Nested message and enum types in `DispatchNexusTaskResponse`.
+pub mod dispatch_nexus_task_response {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        /// The worker's answers to `RespondNexusTaskCompleted` and `RespondNexusTaskFailed`.
+        #[prost(message, tag = "1")]
+        Completed(crate::public::temporal::api::nexus::v1::Response),
+        #[prost(message, tag = "2")]
+        Failed(super::NexusTaskFailure),
+        #[prost(enumeration = "super::NexusTaskUnanswered", tag = "3")]
+        Unanswered(i32),
+    }
+}
+/// Newer workers send a failure, older ones a handler error.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct NexusTaskFailure {
+    #[prost(message, optional, tag = "1")]
+    pub error: ::core::option::Option<
+        crate::public::temporal::api::nexus::v1::HandlerError,
+    >,
+    #[prost(message, optional, tag = "2")]
+    pub failure: ::core::option::Option<
+        crate::public::temporal::api::failure::v1::Failure,
+    >,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum NexusTaskUnanswered {
+    Unspecified = 0,
+    /// The time ran out by the home's clock.
+    TimedOut = 1,
+    /// The receiver doesn't hold the bundle at this epoch.
+    NotHome = 2,
+    /// The receiver gave the queue up before a worker had the task.
+    Moved = 3,
+}
+impl NexusTaskUnanswered {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "NEXUS_TASK_UNANSWERED_UNSPECIFIED",
+            Self::TimedOut => "NEXUS_TASK_UNANSWERED_TIMED_OUT",
+            Self::NotHome => "NEXUS_TASK_UNANSWERED_NOT_HOME",
+            Self::Moved => "NEXUS_TASK_UNANSWERED_MOVED",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "NEXUS_TASK_UNANSWERED_UNSPECIFIED" => Some(Self::Unspecified),
+            "NEXUS_TASK_UNANSWERED_TIMED_OUT" => Some(Self::TimedOut),
+            "NEXUS_TASK_UNANSWERED_NOT_HOME" => Some(Self::NotHome),
+            "NEXUS_TASK_UNANSWERED_MOVED" => Some(Self::Moved),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+pub mod nexus_task_dispatch_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Takes a Nexus task to the node where the workers of its queue poll. The call stays
+    /// open until a worker has answered or the time is over. Whoever ends it early takes
+    /// the task back. The home never passes the task on.
+    #[derive(Debug, Clone)]
+    pub struct NexusTaskDispatchClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl NexusTaskDispatchClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> NexusTaskDispatchClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> NexusTaskDispatchClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            NexusTaskDispatchClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        pub async fn dispatch_nexus_task(
+            &mut self,
+            request: impl tonic::IntoRequest<super::DispatchNexusTaskRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DispatchNexusTaskResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.NexusTaskDispatch/DispatchNexusTask",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.NexusTaskDispatch",
+                        "DispatchNexusTask",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod nexus_task_dispatch_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with NexusTaskDispatchServer.
+    #[async_trait]
+    pub trait NexusTaskDispatch: std::marker::Send + std::marker::Sync + 'static {
+        async fn dispatch_nexus_task(
+            &self,
+            request: tonic::Request<super::DispatchNexusTaskRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DispatchNexusTaskResponse>,
+            tonic::Status,
+        >;
+    }
+    /// Takes a Nexus task to the node where the workers of its queue poll. The call stays
+    /// open until a worker has answered or the time is over. Whoever ends it early takes
+    /// the task back. The home never passes the task on.
+    #[derive(Debug)]
+    pub struct NexusTaskDispatchServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> NexusTaskDispatchServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for NexusTaskDispatchServer<T>
+    where
+        T: NexusTaskDispatch,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/tokeira.internal.runtime.v1.NexusTaskDispatch/DispatchNexusTask" => {
+                    #[allow(non_camel_case_types)]
+                    struct DispatchNexusTaskSvc<T: NexusTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: NexusTaskDispatch,
+                    > tonic::server::UnaryService<super::DispatchNexusTaskRequest>
+                    for DispatchNexusTaskSvc<T> {
+                        type Response = super::DispatchNexusTaskResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::DispatchNexusTaskRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as NexusTaskDispatch>::dispatch_nexus_task(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = DispatchNexusTaskSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for NexusTaskDispatchServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "tokeira.internal.runtime.v1.NexusTaskDispatch";
+    impl<T> tonic::server::NamedService for NexusTaskDispatchServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DispatchQueryTaskRequest {
+    #[prost(uint32, tag = "1")]
+    pub protocol_version: u32,
+    #[prost(bytes = "vec", tag = "2")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub task_queue: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "4")]
+    pub bundle_id: u32,
+    #[prost(uint64, tag = "5")]
+    pub epoch: u64,
+    #[prost(message, optional, tag = "6")]
+    pub remaining: ::core::option::Option<::prost_types::Duration>,
+    /// The exact run and minimum committed event visible to the caller.
+    #[prost(bytes = "vec", tag = "7")]
+    pub run_key: ::prost::alloc::vec::Vec<u8>,
+    #[prost(int64, tag = "8")]
+    pub barrier: i64,
+    #[prost(bool, tag = "9")]
+    pub sticky: bool,
+    #[prost(string, tag = "10")]
+    pub query_type: ::prost::alloc::string::String,
+    #[prost(message, optional, tag = "11")]
+    pub query_args: ::core::option::Option<
+        crate::public::temporal::api::common::v1::Payloads,
+    >,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DispatchQueryTaskResponse {
+    #[prost(oneof = "dispatch_query_task_response::Result", tags = "1, 2, 3, 4, 5")]
+    pub result: ::core::option::Option<dispatch_query_task_response::Result>,
+}
+/// Nested message and enum types in `DispatchQueryTaskResponse`.
+pub mod dispatch_query_task_response {
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
+    pub enum Result {
+        #[prost(message, tag = "1")]
+        Answer(crate::public::temporal::api::common::v1::Payloads),
+        #[prost(message, tag = "2")]
+        Failed(super::QueryTaskFailure),
+        /// The sticky worker has gone or the version no longer matches.
+        #[prost(bool, tag = "3")]
+        StickyUnavailable(bool),
+        /// The caller should resolve the queue home again.
+        #[prost(bool, tag = "4")]
+        Retry(bool),
+        #[prost(string, tag = "5")]
+        DrainedBuild(::prost::alloc::string::String),
+    }
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct QueryTaskFailure {
+    #[prost(string, tag = "1")]
+    pub message: ::prost::alloc::string::String,
+    /// The same encoded failure that a local query handler gives its caller.
+    #[prost(message, optional, tag = "2")]
+    pub failure: ::core::option::Option<
+        crate::public::temporal::api::common::v1::Payload,
+    >,
+}
+/// Generated client implementations.
+pub mod query_task_dispatch_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// One attempt at one queue. The caller owns sticky fallback and retries.
+    /// Cancelling the call withdraws the offer at this home.
+    #[derive(Debug, Clone)]
+    pub struct QueryTaskDispatchClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl QueryTaskDispatchClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> QueryTaskDispatchClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> QueryTaskDispatchClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            QueryTaskDispatchClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        pub async fn dispatch_query_task(
+            &mut self,
+            request: impl tonic::IntoRequest<super::DispatchQueryTaskRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DispatchQueryTaskResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.QueryTaskDispatch/DispatchQueryTask",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.QueryTaskDispatch",
+                        "DispatchQueryTask",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod query_task_dispatch_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with QueryTaskDispatchServer.
+    #[async_trait]
+    pub trait QueryTaskDispatch: std::marker::Send + std::marker::Sync + 'static {
+        async fn dispatch_query_task(
+            &self,
+            request: tonic::Request<super::DispatchQueryTaskRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::DispatchQueryTaskResponse>,
+            tonic::Status,
+        >;
+    }
+    /// One attempt at one queue. The caller owns sticky fallback and retries.
+    /// Cancelling the call withdraws the offer at this home.
+    #[derive(Debug)]
+    pub struct QueryTaskDispatchServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> QueryTaskDispatchServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for QueryTaskDispatchServer<T>
+    where
+        T: QueryTaskDispatch,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/tokeira.internal.runtime.v1.QueryTaskDispatch/DispatchQueryTask" => {
+                    #[allow(non_camel_case_types)]
+                    struct DispatchQueryTaskSvc<T: QueryTaskDispatch>(pub Arc<T>);
+                    impl<
+                        T: QueryTaskDispatch,
+                    > tonic::server::UnaryService<super::DispatchQueryTaskRequest>
+                    for DispatchQueryTaskSvc<T> {
+                        type Response = super::DispatchQueryTaskResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::DispatchQueryTaskRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as QueryTaskDispatch>::dispatch_query_task(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = DispatchQueryTaskSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for QueryTaskDispatchServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "tokeira.internal.runtime.v1.QueryTaskDispatch";
+    impl<T> tonic::server::NamedService for QueryTaskDispatchServer<T> {
+        const NAME: &'static str = SERVICE_NAME;
+    }
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SendScheduleActionRequest {
+    #[prost(bytes = "vec", tag = "1")]
+    pub namespace_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub schedule_id: ::prost::alloc::string::String,
+    /// A deleted schedule that was created again has another key.
+    #[prost(bytes = "vec", tag = "3")]
+    pub schedule_key: ::prost::alloc::vec::Vec<u8>,
+    /// The request ID of a start, or of a cancel or terminate, that the schedule has in
+    /// flight. The workflow gets the same one, however often the call is repeated.
+    #[prost(string, tag = "4")]
+    pub request_id: ::prost::alloc::string::String,
+    /// The home that the caller takes the receiver for the owner of.
+    #[prost(uint32, tag = "5")]
+    pub home: u32,
+    /// Which of the schedule's running workflows a cancel or terminate is meant for. Absent
+    /// for a start.
+    #[prost(bytes = "vec", optional, tag = "6")]
+    pub target_run_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SendScheduleActionResponse {
+    #[prost(enumeration = "ScheduleActionOutcome", tag = "1")]
+    pub outcome: i32,
+    /// The run that was started. Present exactly for a start that is DONE.
+    #[prost(bytes = "vec", optional, tag = "2")]
+    pub run_id: ::core::option::Option<::prost::alloc::vec::Vec<u8>>,
+    /// Why, with REFUSED and RETRY.
+    #[prost(string, tag = "3")]
+    pub reason: ::prost::alloc::string::String,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum ScheduleActionOutcome {
+    Unspecified = 0,
+    /// Done, by this call or by an earlier one with the same request ID.
+    Done = 1,
+    /// Another attempt would be refused too.
+    Refused = 2,
+    /// Another attempt can succeed. The receiver may not own the home. It never passes the
+    /// call on.
+    Retry = 3,
+    /// The schedule no longer has this in flight, or it no longer exists.
+    Gone = 4,
+}
+impl ScheduleActionOutcome {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "SCHEDULE_ACTION_OUTCOME_UNSPECIFIED",
+            Self::Done => "SCHEDULE_ACTION_OUTCOME_DONE",
+            Self::Refused => "SCHEDULE_ACTION_OUTCOME_REFUSED",
+            Self::Retry => "SCHEDULE_ACTION_OUTCOME_RETRY",
+            Self::Gone => "SCHEDULE_ACTION_OUTCOME_GONE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "SCHEDULE_ACTION_OUTCOME_UNSPECIFIED" => Some(Self::Unspecified),
+            "SCHEDULE_ACTION_OUTCOME_DONE" => Some(Self::Done),
+            "SCHEDULE_ACTION_OUTCOME_REFUSED" => Some(Self::Refused),
+            "SCHEDULE_ACTION_OUTCOME_RETRY" => Some(Self::Retry),
+            "SCHEDULE_ACTION_OUTCOME_GONE" => Some(Self::Gone),
+            _ => None,
+        }
+    }
+}
+/// Generated client implementations.
+pub mod schedule_delivery_client {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    use tonic::codegen::http::Uri;
+    /// Has the node that owns a workflow's home start, cancel or terminate the workflow for a
+    /// schedule. The call names what the schedule has decided and carries none of its content:
+    /// the receiver reads the schedule from the store and builds the request from that. It
+    /// writes nothing to the schedule, which only the node that drives it may do.
+    #[derive(Debug, Clone)]
+    pub struct ScheduleDeliveryClient<T> {
+        inner: tonic::client::Grpc<T>,
+    }
+    impl ScheduleDeliveryClient<tonic::transport::Channel> {
+        /// Attempt to create a new client by connecting to a given endpoint.
+        pub async fn connect<D>(dst: D) -> Result<Self, tonic::transport::Error>
+        where
+            D: TryInto<tonic::transport::Endpoint>,
+            D::Error: Into<StdError>,
+        {
+            let conn = tonic::transport::Endpoint::new(dst)?.connect().await?;
+            Ok(Self::new(conn))
+        }
+    }
+    impl<T> ScheduleDeliveryClient<T>
+    where
+        T: tonic::client::GrpcService<tonic::body::Body>,
+        T::Error: Into<StdError>,
+        T::ResponseBody: Body<Data = Bytes> + std::marker::Send + 'static,
+        <T::ResponseBody as Body>::Error: Into<StdError> + std::marker::Send,
+    {
+        pub fn new(inner: T) -> Self {
+            let inner = tonic::client::Grpc::new(inner);
+            Self { inner }
+        }
+        pub fn with_origin(inner: T, origin: Uri) -> Self {
+            let inner = tonic::client::Grpc::with_origin(inner, origin);
+            Self { inner }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> ScheduleDeliveryClient<InterceptedService<T, F>>
+        where
+            F: tonic::service::Interceptor,
+            T::ResponseBody: Default,
+            T: tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+                Response = http::Response<
+                    <T as tonic::client::GrpcService<tonic::body::Body>>::ResponseBody,
+                >,
+            >,
+            <T as tonic::codegen::Service<
+                http::Request<tonic::body::Body>,
+            >>::Error: Into<StdError> + std::marker::Send + std::marker::Sync,
+        {
+            ScheduleDeliveryClient::new(InterceptedService::new(inner, interceptor))
+        }
+        /// Compress requests with the given encoding.
+        ///
+        /// This requires the server to support it otherwise it might respond with an
+        /// error.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.send_compressed(encoding);
+            self
+        }
+        /// Enable decompressing responses.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.inner = self.inner.accept_compressed(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_decoding_message_size(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.inner = self.inner.max_encoding_message_size(limit);
+            self
+        }
+        pub async fn send_schedule_action(
+            &mut self,
+            request: impl tonic::IntoRequest<super::SendScheduleActionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SendScheduleActionResponse>,
+            tonic::Status,
+        > {
+            self.inner
+                .ready()
+                .await
+                .map_err(|e| {
+                    tonic::Status::unknown(
+                        format!("Service was not ready: {}", e.into()),
+                    )
+                })?;
+            let codec = tonic_prost::ProstCodec::default();
+            let path = http::uri::PathAndQuery::from_static(
+                "/tokeira.internal.runtime.v1.ScheduleDelivery/SendScheduleAction",
+            );
+            let mut req = request.into_request();
+            req.extensions_mut()
+                .insert(
+                    GrpcMethod::new(
+                        "tokeira.internal.runtime.v1.ScheduleDelivery",
+                        "SendScheduleAction",
+                    ),
+                );
+            self.inner.unary(req, path, codec).await
+        }
+    }
+}
+/// Generated server implementations.
+pub mod schedule_delivery_server {
+    #![allow(
+        unused_variables,
+        dead_code,
+        missing_docs,
+        clippy::wildcard_imports,
+        clippy::let_unit_value,
+    )]
+    use tonic::codegen::*;
+    /// Generated trait containing gRPC methods that should be implemented for use with ScheduleDeliveryServer.
+    #[async_trait]
+    pub trait ScheduleDelivery: std::marker::Send + std::marker::Sync + 'static {
+        async fn send_schedule_action(
+            &self,
+            request: tonic::Request<super::SendScheduleActionRequest>,
+        ) -> std::result::Result<
+            tonic::Response<super::SendScheduleActionResponse>,
+            tonic::Status,
+        >;
+    }
+    /// Has the node that owns a workflow's home start, cancel or terminate the workflow for a
+    /// schedule. The call names what the schedule has decided and carries none of its content:
+    /// the receiver reads the schedule from the store and builds the request from that. It
+    /// writes nothing to the schedule, which only the node that drives it may do.
+    #[derive(Debug)]
+    pub struct ScheduleDeliveryServer<T> {
+        inner: Arc<T>,
+        accept_compression_encodings: EnabledCompressionEncodings,
+        send_compression_encodings: EnabledCompressionEncodings,
+        max_decoding_message_size: Option<usize>,
+        max_encoding_message_size: Option<usize>,
+    }
+    impl<T> ScheduleDeliveryServer<T> {
+        pub fn new(inner: T) -> Self {
+            Self::from_arc(Arc::new(inner))
+        }
+        pub fn from_arc(inner: Arc<T>) -> Self {
+            Self {
+                inner,
+                accept_compression_encodings: Default::default(),
+                send_compression_encodings: Default::default(),
+                max_decoding_message_size: None,
+                max_encoding_message_size: None,
+            }
+        }
+        pub fn with_interceptor<F>(
+            inner: T,
+            interceptor: F,
+        ) -> InterceptedService<Self, F>
+        where
+            F: tonic::service::Interceptor,
+        {
+            InterceptedService::new(Self::new(inner), interceptor)
+        }
+        /// Enable decompressing requests with the given encoding.
+        #[must_use]
+        pub fn accept_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.accept_compression_encodings.enable(encoding);
+            self
+        }
+        /// Compress responses with the given encoding, if the client supports it.
+        #[must_use]
+        pub fn send_compressed(mut self, encoding: CompressionEncoding) -> Self {
+            self.send_compression_encodings.enable(encoding);
+            self
+        }
+        /// Limits the maximum size of a decoded message.
+        ///
+        /// Default: `4MB`
+        #[must_use]
+        pub fn max_decoding_message_size(mut self, limit: usize) -> Self {
+            self.max_decoding_message_size = Some(limit);
+            self
+        }
+        /// Limits the maximum size of an encoded message.
+        ///
+        /// Default: `usize::MAX`
+        #[must_use]
+        pub fn max_encoding_message_size(mut self, limit: usize) -> Self {
+            self.max_encoding_message_size = Some(limit);
+            self
+        }
+    }
+    impl<T, B> tonic::codegen::Service<http::Request<B>> for ScheduleDeliveryServer<T>
+    where
+        T: ScheduleDelivery,
+        B: Body + std::marker::Send + 'static,
+        B::Error: Into<StdError> + std::marker::Send + 'static,
+    {
+        type Response = http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = BoxFuture<Self::Response, Self::Error>;
+        fn poll_ready(
+            &mut self,
+            _cx: &mut Context<'_>,
+        ) -> Poll<std::result::Result<(), Self::Error>> {
+            Poll::Ready(Ok(()))
+        }
+        fn call(&mut self, req: http::Request<B>) -> Self::Future {
+            match req.uri().path() {
+                "/tokeira.internal.runtime.v1.ScheduleDelivery/SendScheduleAction" => {
+                    #[allow(non_camel_case_types)]
+                    struct SendScheduleActionSvc<T: ScheduleDelivery>(pub Arc<T>);
+                    impl<
+                        T: ScheduleDelivery,
+                    > tonic::server::UnaryService<super::SendScheduleActionRequest>
+                    for SendScheduleActionSvc<T> {
+                        type Response = super::SendScheduleActionResponse;
+                        type Future = BoxFuture<
+                            tonic::Response<Self::Response>,
+                            tonic::Status,
+                        >;
+                        fn call(
+                            &mut self,
+                            request: tonic::Request<super::SendScheduleActionRequest>,
+                        ) -> Self::Future {
+                            let inner = Arc::clone(&self.0);
+                            let fut = async move {
+                                <T as ScheduleDelivery>::send_schedule_action(
+                                        &inner,
+                                        request,
+                                    )
+                                    .await
+                            };
+                            Box::pin(fut)
+                        }
+                    }
+                    let accept_compression_encodings = self.accept_compression_encodings;
+                    let send_compression_encodings = self.send_compression_encodings;
+                    let max_decoding_message_size = self.max_decoding_message_size;
+                    let max_encoding_message_size = self.max_encoding_message_size;
+                    let inner = self.inner.clone();
+                    let fut = async move {
+                        let method = SendScheduleActionSvc(inner);
+                        let codec = tonic_prost::ProstCodec::default();
+                        let mut grpc = tonic::server::Grpc::new(codec)
+                            .apply_compression_config(
+                                accept_compression_encodings,
+                                send_compression_encodings,
+                            )
+                            .apply_max_message_size_config(
+                                max_decoding_message_size,
+                                max_encoding_message_size,
+                            );
+                        let res = grpc.unary(method, req).await;
+                        Ok(res)
+                    };
+                    Box::pin(fut)
+                }
+                _ => {
+                    Box::pin(async move {
+                        let mut response = http::Response::new(
+                            tonic::body::Body::default(),
+                        );
+                        let headers = response.headers_mut();
+                        headers
+                            .insert(
+                                tonic::Status::GRPC_STATUS,
+                                (tonic::Code::Unimplemented as i32).into(),
+                            );
+                        headers
+                            .insert(
+                                http::header::CONTENT_TYPE,
+                                tonic::metadata::GRPC_CONTENT_TYPE,
+                            );
+                        Ok(response)
+                    })
+                }
+            }
+        }
+    }
+    impl<T> Clone for ScheduleDeliveryServer<T> {
+        fn clone(&self) -> Self {
+            let inner = self.inner.clone();
+            Self {
+                inner,
+                accept_compression_encodings: self.accept_compression_encodings,
+                send_compression_encodings: self.send_compression_encodings,
+                max_decoding_message_size: self.max_decoding_message_size,
+                max_encoding_message_size: self.max_encoding_message_size,
+            }
+        }
+    }
+    /// Generated gRPC service name
+    pub const SERVICE_NAME: &str = "tokeira.internal.runtime.v1.ScheduleDelivery";
+    impl<T> tonic::server::NamedService for ScheduleDeliveryServer<T> {
         const NAME: &'static str = SERVICE_NAME;
     }
 }

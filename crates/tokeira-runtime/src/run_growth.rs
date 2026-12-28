@@ -16,10 +16,11 @@ use tokeira_kernel::{
 use tokeira_proto::{
     conversions::common::{failure_to_payload, payload_to_failure},
     failure_limits::oversized_failure,
+    payload_size::GoSize,
 };
 use tokeira_types::{Payload, Payloads, RequestContext, RequestId, RunKey};
 
-/// A growth limit: v1.31.0's value, which only the Temporal functional
+/// A growth limit: v1.32.0's value, which only the Temporal functional
 /// harness's build overrides (`run-growth-limits` criterion 2.10;
 /// `conformance-config-override`).
 #[cfg(not(feature = "conformance"))]
@@ -67,7 +68,7 @@ pub(crate) fn run_growth_limits() -> RunGrowthLimits {
 }
 
 /// The encoded size above which a retried activity's failure is replaced
-/// before it is stored (`run-growth-limits` criterion 2.8).
+/// before storage (`common/dynamicconfig/constants.go:457-462 @ v1.32.0`).
 pub(crate) fn stored_activity_failure_limit() -> usize {
     growth_limit(
         "limit.mutableStateActivityFailureSize.error",
@@ -75,26 +76,31 @@ pub(crate) fn stored_activity_failure_limit() -> usize {
     )
 }
 
-/// The failure a retried activity stores: the worker's, or, when its encoded
-/// size is over `limit`, a server failure `Failure exceeds size limit.` not
-/// marked non-retryable, whose cause is the worker's failure cut down so that
-/// the whole fits `limit` (`truncateRetryableActivityFailure`,
-/// mutable_state_impl.go:6587-6608 @ v1.31.0). The payload's data is the
-/// encoded `Failure`, which is what v1.31.0 measures.
+/// Apply the workflow activity storage limit to a standalone retry. The
+/// caller must decide to retry first so a closing failure stays intact
+/// (chasm/lib/activity/activity.go:1374-1378,1396-1410 and
+/// common/dynamicconfig/constants.go:457-459 @ v1.32.0).
+pub fn retained_activity_failure(failure: Payload) -> Payload {
+    stored_activity_failure(failure, stored_activity_failure_limit())
+}
+
+/// Stored prost bytes can omit empty fields in a payload's metadata.
+/// Measure the decoded failure as Go does before deciding to replace it.
+/// On retry the cause gets all of `limit`, even when the
+/// resulting server failure is larger. The caller has already decided to
+/// retry, so the server failure sets `non_retryable` to false
+/// (`service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`).
 pub(crate) fn stored_activity_failure(failure: Payload, limit: usize) -> Payload {
-    if failure.data.len() <= limit {
+    let decoded = payload_to_failure(&failure);
+    if decoded.go_size() <= limit {
         return failure;
     }
-    failure_to_payload(&oversized_failure(
-        &payload_to_failure(&failure),
-        limit,
-        false,
-    ))
+    failure_to_payload(&oversized_failure(&decoded, limit, false))
 }
 
 /// Whether `command` completes a workflow task, whose refused history batch
-/// terminates the run (`respondworkflowtaskcompleted/api.go:645-674 @
-/// v1.31.0`).
+/// terminates the run (`respondworkflowtaskcompleted/api.go:681-710 @
+/// v1.32.0`).
 pub(crate) fn completes_workflow_task(command: &Command) -> bool {
     matches!(
         command,
@@ -106,7 +112,7 @@ pub(crate) fn completes_workflow_task(command: &Command) -> bool {
 
 /// The breach in a commit's error when it terminates the run: a breach of the
 /// history size, count or state size limit, or of the transaction size limit
-/// by a workflow task's completion (`context.go:1002-1113 @ v1.31.0`).
+/// by a workflow task's completion (`context.go:1288-1403 @ v1.32.0`).
 pub(crate) fn terminating_breach(
     error: &anyhow::Error,
     completes_workflow_task: bool,
@@ -119,10 +125,10 @@ pub(crate) fn terminating_breach(
     terminates.then(|| breach.clone())
 }
 
-/// The terminate v1.31.0 records for a breach: its reason, no details but for
+/// The terminate v1.32.0 records for a breach: its reason, no details but for
 /// a history batch's, which carry the error as one JSON payload, and the
-/// `history-service` identity (`forceTerminateWorkflow`, context.go:1115-1155;
-/// `respondworkflowtaskcompleted/api.go:655-662 @ v1.31.0`). A run is
+/// `history-service` identity (`forceTerminateWorkflow`, context.go:1405-1445;
+/// `respondworkflowtaskcompleted/api.go:691-698 @ v1.32.0`). A run is
 /// terminated once, so its key makes the request id.
 pub(crate) fn terminate_command(
     run_key: RunKey,
@@ -132,6 +138,7 @@ pub(crate) fn terminate_command(
     let details =
         (breach.limit == RunLimit::TransactionSize).then(|| json_string_payloads(&breach.message));
     Command::Terminate(TerminateRequest {
+        first_execution_run_id: None,
         reason: breach.limit.termination_reason().to_owned(),
         details,
         identity: "history-service".to_owned(),
@@ -151,7 +158,7 @@ fn json_string_payloads(text: &str) -> Payloads {
     let mut payload = Payload::new(serde_json::to_vec(text).unwrap_or_default());
     payload
         .metadata
-        .insert("encoding".to_owned(), "json/plain".to_owned());
+        .insert("encoding".to_owned(), b"json/plain".to_vec());
     Payloads(vec![payload])
 }
 
@@ -204,12 +211,58 @@ mod tests {
         })
     }
 
+    #[test]
+    fn retry_counts_empty_metadata_inside_failure_details() {
+        for size in [4095, 4096, 4097] {
+            let mut failure = failure_proto::Failure {
+                message: "x".repeat(size),
+                failure_info: Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(
+                    failure_proto::ApplicationFailureInfo {
+                        details: Some(tokeira_proto::common::Payloads {
+                            payloads: vec![tokeira_proto::common::Payload {
+                                metadata: [("encoding".into(), Vec::new())].into(),
+                                ..Default::default()
+                            }],
+                        }),
+                        ..Default::default()
+                    },
+                )),
+                ..Default::default()
+            };
+            let overhead = failure.encoded_len() - size + 2;
+            failure.message.truncate(size - overhead);
+            let sent = failure_to_payload(&failure);
+            assert_eq!(sent.data.len(), size - 2);
+            let stored = retained_activity_failure(sent.clone());
+            assert_eq!(stored != sent, size > 4096);
+        }
+    }
+
+    #[test]
+    fn a_retry_replaces_only_failures_encoded_above_four_kib() {
+        let mut failure = failure_proto::Failure {
+            message: "x".repeat(4093),
+            ..Default::default()
+        };
+        let at_limit = failure_to_payload(&failure);
+        assert_eq!(at_limit.data.len(), 4096);
+        assert_eq!(retained_activity_failure(at_limit.clone()), at_limit);
+
+        failure.message.push('x');
+        let over = failure_to_payload(&failure);
+        assert_eq!(over.data.len(), 4097);
+        let stored = payload_to_failure(&retained_activity_failure(over));
+        assert_eq!(stored.message, FAILURE_EXCEEDS_LIMIT);
+        assert_eq!(stored.cause.as_deref(), Some(&failure));
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 
-        // Feature: run-growth-limits, Property 4: A stored activity failure fits the limit
+        // Feature: v132-lifecycle-fidelity, Property 28
+        // Only oversized retries substitute a retryable server failure with a cause.
         #[test]
-        fn property_4_a_stored_activity_failure_fits_the_limit(failure in arb_failure()) {
+        fn a_stored_activity_failure_changes_only_over_the_limit(failure in arb_failure()) {
             let limit = limits::MUTABLE_STATE_ACTIVITY_FAILURE_SIZE_LIMIT_ERROR;
             let payload = failure_to_payload(&failure);
             prop_assert_eq!(payload.data.len(), failure.encoded_len());
@@ -217,9 +270,6 @@ mod tests {
             if failure.encoded_len() <= limit {
                 prop_assert_eq!(stored, payload);
             } else {
-                // The edge's tests check how the cause is cut down; here, the
-                // stored failure stands in for it and fits the limit.
-                prop_assert!(stored.data.len() <= limit);
                 let replaced = payload_to_failure(&stored);
                 prop_assert_eq!(replaced.message.as_str(), FAILURE_EXCEEDS_LIMIT);
                 prop_assert_eq!(
@@ -228,9 +278,10 @@ mod tests {
                         failure_proto::ServerFailureInfo { non_retryable: false }
                     ))
                 );
-                if let Some(cause) = replaced.cause {
-                    prop_assert!(failure.message.starts_with(&cause.message));
-                }
+                let cause = replaced.cause.expect("a replacement always has a cause");
+                prop_assert!(failure.source.starts_with(&cause.source));
+                prop_assert!(failure.message.starts_with(&cause.message));
+                prop_assert!(failure.stack_trace.starts_with(&cause.stack_trace));
             }
         }
     }
@@ -283,8 +334,8 @@ mod tests {
             br#""transaction size of 5 bytes exceeds limit of 4 bytes""#
         );
         assert_eq!(
-            details.0[0].metadata.get("encoding").map(String::as_str),
-            Some("json/plain")
+            details.0[0].metadata.get("encoding").map(Vec::as_slice),
+            Some(b"json/plain".as_slice())
         );
     }
 }

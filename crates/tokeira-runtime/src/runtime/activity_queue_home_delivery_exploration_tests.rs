@@ -262,7 +262,7 @@ async fn publication_with_fault(
     {
         *task_queue = original.task_queue.clone();
         retry_policy.as_mut().unwrap().initial_interval = if matches!(path, Path::FailureDue) {
-            // A zero uncapped interval stops retries (service/history/workflow/retry.go:100-107 @ v1.31.0).
+            // A zero uncapped interval stops retries (service/history/workflow/retry.go:99-106 @ v1.32.0).
             Duration::nanoseconds(1)
         } else {
             delay
@@ -299,6 +299,7 @@ async fn publication_with_fault(
             .pause_activities(
                 run,
                 PauseActivityRequest {
+                    pause_request_id: String::new(),
                     target: ActivityControlTarget::All,
                     identity: "control".into(),
                     reason: "pause".into(),
@@ -371,7 +372,7 @@ async fn publication_with_fault(
     let now = owner.clock.now();
     match path {
         // Ordinary transfer pushes after releasing the run lock:
-        // service/history/transfer_queue_active_task_executor.go @ v1.31.0.
+        // service/history/transfer_queue_active_task_executor.go @ v1.32.0.
         Path::Schedule => {
             owner
                 .complete_workflow_task_with_result(complete(&first))
@@ -379,7 +380,7 @@ async fn publication_with_fault(
                 .unwrap();
         }
         // Retry timers push for both failure and timeout retries:
-        // service/history/timer_queue_active_task_executor.go @ v1.31.0.
+        // service/history/timer_queue_active_task_executor.go @ v1.32.0.
         Path::FailureBackoff | Path::FailureDue => {
             let task = completed.as_mut().unwrap().activity_tasks.pop().unwrap();
             let (registered, resume) = owner.activity_tracking.eligibility.pause_next_refresh();
@@ -428,7 +429,7 @@ async fn publication_with_fault(
             tokio::time::advance(delay.try_into().unwrap()).await;
         }
         // Scheduled reset/unpause regenerates due work; running and keep-paused
-        // activities do not: service/history/workflow/activity.go @ v1.31.0.
+        // activities do not: service/history/workflow/activity.go @ v1.32.0.
         Path::ActivityUnpause => {
             owner
                 .unpause_activities(
@@ -463,7 +464,7 @@ async fn publication_with_fault(
                 .unwrap();
         }
         // Resumption regenerates transfer/retry tasks:
-        // service/history/workflow/mutable_state_impl.go @ v1.31.0.
+        // service/history/workflow/mutable_state_impl.go @ v1.32.0.
         Path::WorkflowUnpause => {
             owner
                 .unpause_workflow(
@@ -479,7 +480,7 @@ async fn publication_with_fault(
                 .unwrap();
         }
         // Options changes invalidate the stamp and regenerate retry work:
-        // service/history/api/updateactivityoptions/api.go @ v1.31.0.
+        // service/history/api/updateactivityoptions/api.go @ v1.32.0.
         Path::QueueMove => {
             owner
                 .update_activity_options(
@@ -511,7 +512,9 @@ async fn publication_with_fault(
                         new_run_id: RunId::new(),
                         reapply_exclude_signal: false,
                         reapply_exclude_update: false,
-                        post_reset_versioning_overrides: Vec::new(),
+                        reapply_exclude_nexus: false,
+                        reapply_exclude_all: false,
+                        post_reset_options: Vec::new(),
                         expected_current_run_key: None,
                         reason: "reset".into(),
                         request: request_context(now),
@@ -524,7 +527,7 @@ async fn publication_with_fault(
             assert_ne!(run, first.run_key);
         }
         // Task refresh reconstructs ordinary and retry work from pending state:
-        // service/history/workflow/task_refresher.go @ v1.31.0.
+        // service/history/workflow/task_refresher.go @ v1.32.0.
         Path::Recovery => {
             owner
                 .recover_self_assigned_shard(execution, recovery_epoch)
@@ -671,7 +674,13 @@ fn explore(path: Path, disconnected: bool) {
     runner
         .run(&(1u32..64), |variant| {
             checked.set(checked.get() + 1);
-            if !rt.block_on(publication(path, variant, false, !disconnected, false)) {
+            if !rt.block_on(Box::pin(publication(
+                path,
+                variant,
+                false,
+                !disconnected,
+                false,
+            ))) {
                 failures.set(failures.get() + 1);
             }
             Ok(())
@@ -696,7 +705,13 @@ fn explore(path: Path, disconnected: bool) {
         TestRng::from_seed(RngAlgorithm::ChaCha, &[29; 32]),
     );
     let result = runner.run(&(1u32..64), |variant| {
-        if rt.block_on(publication(path, variant, false, !disconnected, false)) {
+        if rt.block_on(Box::pin(publication(
+            path,
+            variant,
+            false,
+            !disconnected,
+            false,
+        ))) {
             Ok(())
         } else {
             Err(TestCaseError::fail(
@@ -789,18 +804,18 @@ proptest! {
     #[test]
     fn activity_queue_home_local_publication(variant in 1u32..64) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(rt.block_on(publication(Path::Schedule, variant, true, true, false)));
+        prop_assert!(rt.block_on(Box::pin(publication(Path::Schedule, variant, true, true, false))));
     }
     // Feature: activity-queue-home-delivery, Property 6: Preservation outside the defect.
     #[test]
     fn activity_queue_home_discovery_recovers_lost_publication(variant in 1u32..64) {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(rt.block_on(publication(Path::Schedule, variant, false, false, true)));
+        prop_assert!(rt.block_on(Box::pin(publication(Path::Schedule, variant, false, false, true))));
     }
     // Feature: activity-queue-home-delivery, Property 6: Preservation outside the defect.
     #[test]
     fn activity_queue_home_eager_nonpublication(variant in 1u32..64) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(Box::pin(async {
             let (repo, owner) = timer_deadline_tests::fixture().await;
             let owner = owner.with_activity_eager_execution(true);
             let request = timer_deadline_tests::start(&owner, false);
@@ -817,13 +832,13 @@ proptest! {
             queue.task_queue = TaskQueueName("activities".into());
             queue.task_kind = TaskKind::Activity;
             // Completion-owned starts bypass ordinary task generation:
-            // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go @ v1.31.0.
+            // service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go @ v1.32.0.
             assert!(!owner.activity_broker.has_runnable_backlog(&queue).await);
             let page = repo.list_activity_dispatch_page(&ActivityDiscoveryRange { namespace_id: queue.namespace_id, queue_name: queue.task_queue }, owner.clock.now(), None, NonZeroU32::new(64).unwrap()).await.unwrap();
             assert!(page.candidates.is_empty());
             assert!(state(&repo, run).await.activities[&format!("eager-{variant}")].started_at.is_some());
             discovery_tests::stop(&owner).await;
-        });
+        }));
     }
 }
 
@@ -838,7 +853,7 @@ proptest! {
             7 => Path::QueueMove, 8 => Path::WorkflowReset, _ => Path::Recovery,
         };
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(runtime.block_on(publication_with_fault(path, variant, false, true, fault == 3 || fault == 4, fault)));
+        prop_assert!(runtime.block_on(Box::pin(publication_with_fault(path, variant, false, true, fault == 3 || fault == 4, fault))));
     }
 }
 
@@ -848,7 +863,7 @@ proptest! {
     #[test]
     fn activity_restarted_owner_pushes_without_discovery(variant in 1u32..64) {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap();
-        prop_assert!(runtime.block_on(publication_with_fault(Path::Recovery, variant, false, true, false, 6)));
+        prop_assert!(runtime.block_on(Box::pin(publication_with_fault(Path::Recovery, variant, false, true, false, 6))));
     }
 }
 
@@ -975,7 +990,7 @@ proptest! {
     // Feature: activity-queue-home-delivery, Property 1: every offer-only outcome and sender error leaves canonical dispatch rows byte-for-byte equivalent.
     #[test]
     fn activity_offer_outcomes_preserve_canonical_rows(variant in 1u32..64) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(Box::pin(async {
             let (owner, offer, _) = offer_fixture(variant).await;
             let before = canonical_rows(&owner, &offer).await;
             prop_assert_eq!(before.len(), 1);
@@ -1015,13 +1030,13 @@ proptest! {
             }
             discovery_tests::stop(&owner).await;
             Ok(())
-        })?;
+        }))?;
     }
 
     // Feature: activity-queue-home-delivery, Property 1: an actual signal refresh preserves the completed delivery descriptor for an unchanged incarnation.
     #[test]
     fn activity_signal_does_not_rearm_completed_delivery(variant in 1u32..64) {
-        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(async {
+        tokio::runtime::Builder::new_current_thread().enable_all().start_paused(true).build().unwrap().block_on(Box::pin(async {
             let (owner, offer, execution) = offer_fixture(variant).await;
             let (broker, homes) = destination(&offer.task.queue);
             let (acknowledgements, mut received) = tokio::sync::mpsc::unbounded_channel();
@@ -1042,6 +1057,6 @@ proptest! {
             prop_assert_eq!(canonical_rows(&owner, &offer).await, before);
             discovery_tests::stop(&owner).await;
             Ok(())
-        })?;
+        }))?;
     }
 }

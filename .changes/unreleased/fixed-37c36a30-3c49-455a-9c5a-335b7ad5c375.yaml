@@ -1,0 +1,5 @@
+kind: fixed
+body: A completion callback has 10 seconds and is then retried, as in Temporal 1.32. A workflow's had 60 seconds before, and a standalone activity's had no limit.
+time: 2026-12-26T12:35:00+00:00
+custom:
+    Slice: 37c36a30-3c49-455a-9c5a-335b7ad5c375

@@ -6,12 +6,15 @@
 //! run has advanced far enough. This avoids the older transport-level failure
 //! mode where queries could sit beside workflow tasks and observe stale state.
 //!
+//! A query stays here until its caller is answered or gone. A workflow task
+//! carries a copy of it, so a lost task or a lost reply takes no query along.
+//! The run's lane settles the run's queries after each commit
+//! (`BufferedQueryRegistry::settle`). No caller of the runtime does, since a
+//! caller can leave while the commit is still being written.
+//!
 //! The barrier-release condition: a buffered query with `required_barrier = B`
-//! is released when the transport calls `drain_satisfied(run_key, observable)`
-//! with `observable >= B`. In practice this happens after a WFT completion
-//! commits and the run's `last_event_id` advances past the barrier. Queries
-//! whose barrier is still ahead of the observable watermark stay buffered
-//! until the next completion cycle.
+//! is released by a commit that leaves the run without a workflow task and its
+//! `last_event_id` at `B` or later.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,20 +22,24 @@ use std::{
     time::Instant,
 };
 
-use tokeira_types::{Payloads, RunKey};
+use tokeira_kernel::WorkflowState;
+use tokeira_types::{Payloads, RunId, RunKey};
 use tokio::sync::oneshot;
 
 use crate::QueryResult;
 use tokeira_observability::QueryBufferOutcomeLabel;
 
-/// Per-run consistent-query buffer capacity — v1.31.0's
+/// Per-run consistent-query buffer capacity — v1.32.0's
 /// `history.MaxBufferedQueryCount` default of **1**
 /// (`len(queryReg.GetBufferedIDs()) >= MaxBufferedQueryCount()` →
 /// `ErrConsistentQueryBufferExceeded`, queryworkflow/api.go:191-194 +
-/// constants.go:2477-2480 @ v1.31.0). The corpus overflows a two-query race and
+/// constants.go:2748-2751 @ v1.32.0). The corpus overflows a two-query race and
 /// asserts exactly one gets the buffer-full ResourceExhausted
 /// (`TestSpeculativeWorkflowTask_QueryFailureClearsWFContext`).
 const MAX_BUFFERED_QUERIES_PER_RUN: usize = 1;
+
+/// A worker's answers to the queries that its workflow task carried, by query ID.
+pub type QueryAnswers = HashMap<String, QueryResult>;
 
 /// Buffered query plus the consistency barrier it must observe before a worker
 /// is allowed to evaluate it.
@@ -45,7 +52,9 @@ pub struct BufferedQuery {
     pub enqueued_at: Instant,
     /// Caller-facing deadline preserved if the query is later unblocked.
     pub deadline: time::OffsetDateTime,
-    pub response_tx: oneshot::Sender<QueryResult>,
+    /// A released query can encounter a peer refusal. Its caller must
+    /// receive that status just as it would before buffering.
+    pub response_tx: oneshot::Sender<anyhow::Result<QueryResult>>,
 }
 
 /// Immutable query transport; the sender stays buffered until a worker answers.
@@ -61,12 +70,25 @@ pub struct BufferedQueryTransport {
     pub required_barrier: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct BufferedQueryRegistry {
+    clock: Arc<dyn tokeira_clock::Clock>,
     inner: Arc<Mutex<HashMap<RunKey, VecDeque<BufferedQuery>>>>,
 }
 
+impl Default for BufferedQueryRegistry {
+    fn default() -> Self {
+        Self::new(tokeira_clock::system_clock())
+    }
+}
+
 impl BufferedQueryRegistry {
+    pub(crate) fn new(clock: Arc<dyn tokeira_clock::Clock>) -> Self {
+        Self {
+            clock,
+            inner: Default::default(),
+        }
+    }
     /// Buffer a query behind its required barrier.
     ///
     /// Capacity is per run so one hot execution cannot consume unbounded memory
@@ -83,7 +105,7 @@ impl BufferedQueryRegistry {
 
     /// Buffer without the capacity gate — test-only, to exercise the
     /// multi-entry drain semantics that a raised `MaxBufferedQueryCount`
-    /// (dynamic config in v1.31.0) would reach in production.
+    /// (dynamic config in v1.32.0) would reach in production.
     #[cfg(test)]
     fn buffer_unchecked(&self, run_key: RunKey, query: BufferedQuery) {
         self.inner
@@ -96,7 +118,7 @@ impl BufferedQueryRegistry {
 
     /// Snapshot queries without moving their waiters. Lost responses and failed
     /// starts leave them available to the next delivery attempt (Temporal
-    /// recordworkflowtaskstarted/api.go, GetBufferedIDs @ v1.31.0).
+    /// recordworkflowtaskstarted/api.go, GetBufferedIDs @ v1.32.0).
     pub fn snapshot(&self, run_key: RunKey) -> Vec<BufferedQueryTransport> {
         self.inner
             .lock()
@@ -104,7 +126,7 @@ impl BufferedQueryRegistry {
             .get(&run_key)
             .into_iter()
             .flatten()
-            .filter(|query| !query.response_tx.is_closed())
+            .filter(|query| !query.response_tx.is_closed() && query.deadline > self.clock.now())
             .map(|query| BufferedQueryTransport {
                 query_id: query.query_id.clone(),
                 query_type: query.query_type.clone(),
@@ -112,6 +134,45 @@ impl BufferedQueryRegistry {
                 required_barrier: query.required_barrier,
             })
             .collect()
+    }
+
+    /// Settle the run's queries after a commit, and return those that a worker is
+    /// to get without a workflow task.
+    ///
+    /// `answers` are the worker's, if the commit ended its task. They go to their
+    /// callers first. If no task follows, the other queries wait for nothing any
+    /// more (`handleBufferedQueries`,
+    /// service/history/api/respondworkflowtaskcompleted/api.go:768,1018-1112
+    /// @ v1.32.0). v1.32.0 does this only when a worker completes its task. Here
+    /// every commit counts, because a timeout, a termination or a reset can also
+    /// leave the run without a task.
+    ///
+    /// No worker can answer before the run has completed a workflow task
+    /// (service/history/api/queryworkflow/api.go:153-183 @ v1.32.0). Until then an
+    /// open run's queries wait for its first task. A run that closed before gets no
+    /// task any more, so its queries are dropped. That tells their callers to ask
+    /// again, and the run's state then answers them.
+    pub(crate) fn settle(
+        &self,
+        committed: &WorkflowState,
+        answers: Option<&QueryAnswers>,
+    ) -> Vec<BufferedQuery> {
+        let run_key = committed.run_key;
+        for (query_id, answer) in answers.into_iter().flatten() {
+            if let Some(query) = self.remove(run_key, query_id) {
+                let _ = query.response_tx.send(Ok(answer.clone()));
+            }
+        }
+        if committed.pending_workflow_task.is_some() {
+            return Vec::new();
+        }
+        if committed.previous_started_event_id > 0 {
+            return self.drain_satisfied(run_key, committed.last_event_id);
+        }
+        if !committed.is_open() {
+            self.drain_all(run_key);
+        }
+        Vec::new()
     }
 
     pub fn drain_satisfied(&self, run_key: RunKey, observable_barrier: i64) -> Vec<BufferedQuery> {
@@ -172,17 +233,21 @@ impl BufferedQueryRegistry {
             .is_some_and(|queries| !queries.is_empty())
     }
 
-    pub fn fail_run_queries(&self, run_key: RunKey, message: impl Into<String>) {
-        let message = message.into();
+    /// History retries a cleared query with the run ID it resolved before
+    /// buffering. After deletion that read finds no run. Return its answer
+    /// directly so a successor cannot receive this query
+    /// (service/history/api/queryworkflow/api.go:52-73,261-270,
+    /// service/history/api/retry_util.go:12-18, service/history/fx.go:264-269,
+    /// service/history/deletemanager/delete_manager.go:184-203 @ v1.32.0).
+    pub(crate) fn clear_run(&self, run_key: RunKey, run_id: RunId) {
         for query in self.drain_all(run_key) {
             crate::metrics::record_query_buffer_wait(
                 query.enqueued_at.elapsed(),
                 QueryBufferOutcomeLabel::Failed,
             );
-            let _ = query.response_tx.send(QueryResult::Failed {
-                message: message.clone(),
-                failure: None,
-            });
+            let _ = query
+                .response_tx
+                .send(Err(crate::QueriedRunNotFound(run_id).into()));
         }
     }
 }
@@ -202,6 +267,18 @@ mod tests {
             deadline: time::OffsetDateTime::now_utc() + time::Duration::minutes(1),
             response_tx: tx,
         }
+    }
+
+    #[test]
+    fn a_task_omits_an_expired_query_even_before_caller_cleanup() {
+        let registry = BufferedQueryRegistry::default();
+        let run_key = RunKey::new();
+        let (tx, _rx) = oneshot::channel();
+        let mut waiting = query(1, 1);
+        waiting.response_tx = tx;
+        waiting.deadline = time::OffsetDateTime::UNIX_EPOCH;
+        registry.buffer(run_key, waiting).unwrap();
+        assert!(registry.snapshot(run_key).is_empty());
     }
 
     #[test]

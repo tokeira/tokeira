@@ -1,0 +1,5 @@
+kind: fixed
+body: Scheduling an activity applies the fairness key and weight encoded in its activity ID before validating priority.
+time: 2026-12-18T22:52:44+00:00
+custom:
+    Slice: 52d6f9ff-124c-4bbb-b0fb-506f71cffd05

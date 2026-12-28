@@ -1,0 +1,5 @@
+kind: fixed
+body: System Nexus calls time out before delivery below 1.5 seconds and retry transient failures within the call. Repeated invocations apply current conflict and reuse policies.
+time: 2026-12-14T22:45:10+00:00
+custom:
+    Slice: 055cdc90-521f-4068-be7a-ffe0dc4111f1

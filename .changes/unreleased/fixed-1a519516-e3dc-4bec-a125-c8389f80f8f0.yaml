@@ -1,0 +1,5 @@
+kind: fixed
+body: Resets give refused child starts an outcome, reapply child events under NONE and keep child events and options flushed when terminating the base even with all types excluded.
+time: 2026-12-17T23:40:00+00:00
+custom:
+    Slice: 1a519516-e3dc-4bec-a125-c8389f80f8f0

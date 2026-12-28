@@ -1,7 +1,7 @@
 //! Operator-gated pair transaction contracts. No connection is opened without
 //! TOKEIRA_DSQL_TEST_DATABASE_URL; run only on the live suite's disposable cluster.
 
-use super::{bulk_write_tests::Fixture, *};
+use super::{contract_tests::Fixture, *};
 use crate::{
     PairCommitResult,
     atomic_successors_test_support::{pair, start},
@@ -37,6 +37,7 @@ async fn assert_committed(fixture: &Fixture, closed: RunKey, successor: RunKey) 
             Some(
                 HistoryEventKind::WorkflowExecutionStarted { .. }
                     | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
+                    | HistoryEventKind::WorkflowExecutionStartedV3 { .. }
             )
         ),
         "pair committed without successor started event"
@@ -56,10 +57,12 @@ async fn assert_committed(fixture: &Fixture, closed: RunKey, successor: RunKey) 
 
 #[tokio::test]
 async fn atomic_successors_live() -> Result<()> {
-    let Some(fixture) = Fixture::connect().await? else {
+    if std::env::var_os("TOKEIRA_DSQL_TEST_DATABASE_URL").is_none() {
         return Ok(());
-    };
+    }
+    let fixture = Fixture::connect().await?;
     let repo = fixture.store.run_repository();
+    let mut owned = Vec::new();
     for kind in 0..4 {
         let input = Payloads(vec![Payload::new(vec![0x53; 1100 * 1024])]);
         let header = Some(Headers(
@@ -108,6 +111,7 @@ async fn atomic_successors_live() -> Result<()> {
             PairCommitResult::Applied { .. }
         ));
         assert_committed(&fixture, state.run_key, key).await?;
+        owned.extend([state.run_key.0, key.0]);
         // The runtime's original-start loader uses this point read; the input
         // crosses the history part boundary and must arrive whole for both runs.
         for run_key in [state.run_key, key] {
@@ -140,6 +144,7 @@ async fn atomic_successors_live() -> Result<()> {
     // Seed the occupied key in an unrelated workflow, so the original pointer
     // still names the closing run when the successor-absence check rejects it.
     let occupied = seed(repo).await?;
+    owned.extend([state.run_key.0, occupied.run_key.0]);
     successor.next_state.run_key = occupied.run_key;
     assert!(matches!(
         repo.commit_transition_pair(
@@ -168,6 +173,7 @@ async fn atomic_successors_live() -> Result<()> {
     let (closing, successor) = pair(&state, 2, Payloads::default(), Memo::default(), None);
     let key = successor.next_state.run_key;
     let replacement = RunKey::new();
+    owned.extend([state.run_key.0, replacement.0]);
     sqlx::query("UPDATE current_execution SET run_key = $1 WHERE key = $2")
         .bind(replacement.0)
         .bind(DsqlRunRepository::current_execution_key(
@@ -246,5 +252,10 @@ async fn atomic_successors_live() -> Result<()> {
         CommitResult::Applied { .. }
     ));
     assert_committed(&fixture, state.run_key, key).await?;
+    owned.extend([state.run_key.0, key.0]);
+    // A random workflow can land on a home whose entire dispatch set the
+    // commit contract checks. Include the deliberately displaced pointer.
+    fixture.delete_runs(&owned).await?;
+    fixture.stop().await?;
     Ok(())
 }

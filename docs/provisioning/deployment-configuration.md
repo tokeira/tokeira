@@ -281,30 +281,140 @@ platforms declare their own image inventory and publication behavior; the in-pro
 Local platform has no image list, push, or mirror path. Runtime state recording of
 `repository:tag` is not proof that an image was built or published.
 
-DSQL-backed in-process deployments apply schema migrations explicitly with `tkr schema
-setup --yes`, inspect them with `schema status`, and validate the migration set with
-`schema validate`. The storage contract is documented in
-[DSQL storage](../architecture/050-dsql-storage.md).
+Use `tkr schema setup --yes` to create the schema on an empty DSQL store before
+starting a listener-backed node. Check the version with `tkr schema status` and the
+migration files with `tkr schema validate`. These commands use the deployment's
+`tokeirad.toml` when it selects `infrastructure.storage = "dsql"`.
+A new store keeps the deployment's `infrastructure.placement.shard_count`, which is
+32 when the file sets none. Choose it before setup, because the store refuses a
+server that routes by another count.
+See [DSQL storage](../architecture/050-dsql-storage.md).
 
-`tkr schema` acts on any deployment whose `tokeirad.toml` selects
-`infrastructure.storage = "dsql"`. A distributed `tokeirad` checks the schema when it
-starts, without changing it. It refuses to start on a schema its release can't run on:
-one behind the release's target, which `tkr schema setup` brings forward, or one past
-what the release reads. Leave `infrastructure.dsql.migration_policy` unset or set it to
-`validate_only`; a distributed `tokeirad` refuses `automatic`.
+### Starting on a served store
 
-A distributed `tokeirad` without `infrastructure.placement.controller_endpoint` assigns
-itself every execution home, so a DSQL cluster serves one such node. After its schema
-check, the node takes the cluster's single-node claim, a row of `tokeira_control_lease`
-held for 60 s and renewed every 20 s:
-- While another node holds the claim, a starting node tries for 80 s and then refuses to
-  start, with an error that names the holder and when its hold expires. Stop that node
-  first.
-- A node that stops cleanly releases the claim, so the next node starts at once.
-- After a crash, the claim stays held for up to 60 s, and the next node then waits
-  5 minutes more, DSQL's longest transaction, before it serves.
-- A node that loses the claim, because another owner took it or no renewal was confirmed
-  for 40 s, stops admitting DSQL work, drains and exits with an error.
+This section is for a store that an earlier release already serves.
+Follow [Upgrading Tokeira](../operations/upgrades.md) for the backup, the
+order in which to replace processes, and the way back.
+
+A new release adds tables and columns to the store. It does that in two
+steps. First a starting node **prepares** the changes, called migrations,
+while the old release goes on serving. Later one node **records** them:
+it writes to the store that they are complete, and from then on the
+release before can't start on this store.
+
+**Take the backup before you start as many new nodes as there are old
+ones.** A new node can record the migrations while the old nodes still
+run, before any shard moves. For a process that runs alone, take the
+backup before you start the new one.
+
+At its start a node opens its database connections for up to 30 seconds.
+The schema check then waits up to 80 seconds for one. A node that never
+gets one exits after about 110 seconds.
+See [connection startup](../architecture/060-connection-management.md#startup).
+
+| `infrastructure.dsql.migration_policy` | What happens at startup |
+| --- | --- |
+| Unset or `automatic` | A node prepares missing migrations before asking for the store or joining a controller. Other nodes can wait for that preparation. Tokeira 0.9.1 can serve and restart while the recorded version stays unchanged. |
+| `validate_only` | The node checks without preparing. If migrations are missing, remove the setting or prepare them with `tkr schema setup --yes`. A fully prepared store passes this check even before recording. |
+
+Bring a served store below V136 to Tokeira 0.9.1 first. Both policies
+refuse a schema newer than the release can read.
+
+When a node records the migrations:
+
+- **In a fleet,** once the controllers have heard from at least as many
+  new nodes as old ones for 30 seconds, and no process running alone
+  holds the store. If an old node stops within those 30 seconds, and
+  there are still enough new nodes, the recording doesn't wait for their
+  end. If no old node is left, the node that takes the first shard
+  records them.
+- **A server running alone** records them just before it takes the
+  shards.
+
+Until the recording you can remove the new nodes, and 0.9.1 goes on and
+can restart. A wrong setting or an address in use also ends a start before
+the recording. There is one rare exception. A server that runs alone
+opens its addresses right after the recording. If another program takes
+one of them in that moment, the start ends, and the recording stays.
+
+**After the recording, 0.9.1 cannot start on this store**, even if a
+process has already passed the schema check and is waiting for the store.
+Going back requires restoring the backup and loses the writes made since
+it was taken. See
+[prepared migrations](../architecture/050-dsql-storage.md#prepared-migrations).
+
+### One server on DSQL
+
+Without `infrastructure.placement.controller_endpoint`, a server takes
+every shard of its store. Only one such server or one embedded engine, an
+engine inside another program, can work on a store at a time. To keep the
+others out, it holds a **claim**, a row in the table
+`tokeira_control_lease`. A server's claim is `tokeirad-owner` and an
+engine's is `embedded-owner`. Each checks both rows.
+
+The claim lasts 60 seconds and is renewed every 20. If another owner
+takes it or no renewal is confirmed for 40 seconds, the server stops
+admitting work and exits with an error. The error contains
+`this process lost its hold on the store` and says which of the two it
+was.
+
+What a server does while another process holds the store depends on
+`runtime.successor`:
+
+| `runtime.successor` | While another process holds the store |
+| --- | --- |
+| `false` (default) | The server tries again every five seconds for up to 80 seconds. It doesn't listen meanwhile. If the claim stays busy, it ends with an error that names the holder and the expiry. Stop the holder before you start the replacement. |
+| `true` | The server prepares the schema, then listens on its gRPC address and reports ready. It looks at both claims every 250 milliseconds, without a time limit, and takes the store as soon as it is free. Until it can serve, it refuses each call as one to try again. |
+
+An embedded engine tries once. If another process holds the store, its
+start [returns an error](../crates/engine.md#replacing-an-embedded-engine-on-dsql).
+
+A server that stops cleanly releases its claim, so the next one starts at
+once. After a crash the claim stays for up to 60 seconds. The next server
+then waits five minutes more, because a last write of the old one may
+still be on its way. It logs whom it waits for and until when. If another
+process takes the other claim meanwhile, the server waits up to 80
+seconds for that one too. See
+[recovery without a controller](../architecture/090-failover-and-recovery.md#a-process-running-alone).
+
+**A successor asks an older server to hand over.** It asks the holder
+that it finds first, if that one reports an older release, and repeats
+the request every five seconds. A server of this release looks for a
+request each time it renews its claim, after it has tried every shard
+once. Tokeira 0.9.1 needs a manual stop. Until then the successor logs
+the holder at once and every ten seconds, for example
+`waiting for <owner> to stop`.
+
+**What ends a successor's wait.** An error of the store doesn't. If the
+store fails, or an embedded engine takes it, before the successor has
+recorded the migrations, the successor gives up its claim and waits
+again. A wrong setting ends the start, and so does a store that a later
+release has already changed.
+
+**Addresses.** When both servers run on one host, give each its own gRPC
+address and its own `infrastructure.network.metrics_addr`. If one of them
+is in use, the start ends before the server takes the claim. The successor
+can have the `policy.nexus_completion.http_addr` of the old server, which
+is free when that one stops. The successor tries for five seconds to get
+it.
+
+**The setting can stay in the configuration.** A server that finds no
+holder starts at once. But it is ready before its shards answer. If you
+start a second one by mistake, it waits too, and takes over when the
+first one stops. If it is of a newer release, it asks the first one to
+stop, and upgrades the store. A load balancer sends calls to a waiting
+server as soon as it is ready, and they all fail. Read
+[its message](../platforms/observability.md#a-successor) and not only its
+status.
+
+Use `runtime.successor` only for a server that runs alone on DSQL. The
+start refuses it together with a controller endpoint, with an in-memory
+store, and in the configuration of an embedded engine. If you return to
+0.9.1, remove the `[runtime]` section, because that release refuses it.
+See
+[replacing a standalone server](../operations/upgrades.md#one-process-running-alone),
+[automatic handover](../operations/upgrades.md#from-this-release-to-a-later-one)
+and [replacing an embedded engine](../crates/engine.md#replacing-an-embedded-engine-on-dsql).
 
 For controller-managed startup, see [runtime peer credentials](../operations/peer-credentials.md) for generation, installation and stopped-node rotation.
 

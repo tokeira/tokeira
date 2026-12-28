@@ -11,7 +11,7 @@ use anyhow::Result;
 use proptest::prelude::*;
 use tokeira_clock::Clock;
 use tokeira_edge::grpc::workflow_offer::{MAX_OFFER_HANDLERS, delivery::PeerWorkflowOfferSink};
-use tokeira_kernel::{Command, LoadedRun, StartRequest, TerminateRequest};
+use tokeira_kernel::{Command, LoadedRun, Priority, StartRequest, TerminateRequest};
 use tokeira_proto::{
     internal::runtime::{self as wire, workflow_task_dispatch_client::WorkflowTaskDispatchClient},
     public::temporal::api::taskqueue::v1::TaskQueue,
@@ -96,6 +96,7 @@ async fn grpc_normal_push_remote_start_and_renewal() {
             .submit(
                 key,
                 Command::Terminate(TerminateRequest {
+                    first_execution_run_id: None,
                     reason: "fixture cleanup".into(),
                     details: None,
                     identity: "integration".into(),
@@ -133,6 +134,43 @@ async fn grpc_normal_push_remote_start_and_renewal() {
     matching.stop().await;
     owner.stop().await;
 }
+
+#[tokio::test]
+async fn grpc_workflow_with_a_weight_out_of_range_reaches_the_queue_at_once() {
+    for weight in [-1.0, f32::NAN, f32::INFINITY] {
+        let clock = TestClock::new();
+        let store = Arc::new(InMemoryStore::with_shard_count(8).with_clock(clock.clone()));
+        let (_directory, config) = credential();
+        let mut owner = node(store.clone(), "execution", &config, clock.clone()).await;
+        let matching = node(store.clone(), "queue", &config, clock.clone()).await;
+        let mut started = request(2, &clock);
+        started.priority = Some(Priority {
+            priority_key: 2,
+            fairness_key: "tenant".into(),
+            fairness_weight: weight,
+        });
+        let home = execution(&started);
+        let queue = normal_queue(&started);
+        let qhome = queue_home(&queue);
+        let epoch = owner.runtime.acquire_shard(home).await.unwrap();
+        let qepoch = matching.runtime.acquire_shard(qhome).await.unwrap();
+        route(
+            &[&owner, &matching],
+            &[(home, 0, epoch), (qhome, 1, qepoch)],
+        );
+        owner.runtime.start_workflow(started).await.unwrap();
+        assert_eq!(
+            owner.receipt().await.outcome,
+            Ok(WorkflowOfferOutcome::Admitted),
+            "weight {weight}"
+        );
+        assert!(!matching.poll(&queue, None).await.task_token.is_empty());
+        assert_eq!(matching.repo.normal.reads.load(Ordering::SeqCst), 0);
+        matching.stop().await;
+        owner.stop().await;
+    }
+}
+
 fn start_wire(
     request: &StartRequest,
     logical_seq: u64,
@@ -495,10 +533,9 @@ async fn queue_home_delivery_live_fenced_starts() -> Result<()> {
         .await?;
         store
             .migration_runner()
-            .apply_connection(permit.connection()?)
+            .apply_connection(permit.connection()?, 8)
             .await?;
     }
-    tokeira_storage::prepare_execution_placement(store.run_repository()).await?;
     let (director, repo, _, _, _) = store.into_parts();
     let repo = Arc::new(repo);
     for index in 0..100 {
@@ -519,7 +556,7 @@ async fn queue_home_delivery_live_fenced_starts() -> Result<()> {
 
 // Isolated empty database after schema bootstrap, eight placement homes. These
 // serial selections may follow the activity read fixture on its cleaned database;
-// each prepares placement before taking leases and releases every case's leases.
+// each case releases its leases before the next one starts.
 // Feature: activity-queue-home-delivery, Property 1: prompt delivery and durable recovery.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -528,7 +565,6 @@ fn activity_queue_home_live_recovery() -> Result<()> {
     super::activity_delivery_tests::live::run(super::activity_delivery_tests::live::Suite::Recovery)
 }
 
-// Isolated bootstrapped database, eight homes; placement precedes all live leases.
 // Feature: activity-queue-home-delivery, Property 3: isolated retirement under replacement and late deadlines.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -539,7 +575,6 @@ fn activity_queue_home_live_retirement() -> Result<()> {
     )
 }
 
-// Isolated bootstrapped database, eight homes; placement precedes all live leases.
 // Feature: activity-queue-home-delivery, Property 5: competing starts commit once and only the winner replays.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -550,7 +585,6 @@ fn activity_queue_home_live_competing_starts() -> Result<()> {
     )
 }
 
-// Isolated bootstrapped database, eight homes; placement precedes all live leases.
 // Feature: activity-queue-home-delivery, Property 5: a superseded execution fence cannot commit a start.
 #[cfg(feature = "dsql-integration")]
 #[test]
@@ -848,6 +882,124 @@ async fn grpc_dropped_acknowledgement_recovered_by_sweep() {
     sticky_case(false, 3).await;
 }
 
+// A task waits in a sticky queue, and its worker stops through a node that isn't the
+// queue's home. The next worker gets the task long before its deadline.
+#[tokio::test]
+async fn grpc_shutdown_hands_a_waiting_sticky_task_to_another_worker() {
+    let clock = TestClock::new();
+    let store = Arc::new(InMemoryStore::with_shard_count(8).with_clock(clock.clone()));
+    let (_directory, config) = credential();
+    let mut owner = node(store.clone(), "stop-execution", &config, clock.clone()).await;
+    let sticky_node = node(store.clone(), "stop-sticky", &config, clock.clone()).await;
+    let normal_node = node(store.clone(), "stop-normal", &config, clock.clone()).await;
+    let req = request(19, &clock);
+    let (home, normal) = (execution(&req), normal_queue(&req));
+    let normal_home = queue_home(&normal);
+    let sticky = (0..100)
+        .map(|i| QueueKey {
+            task_queue: TaskQueueName(format!("sticky-{i}")),
+            ..normal.clone()
+        })
+        .find(|q| queue_home(q) != home && queue_home(q) != normal_home)
+        .unwrap();
+    let sticky_home = queue_home(&sticky);
+    let mut homes = Vec::new();
+    for (index, (node, home)) in [
+        (&owner, home),
+        (&sticky_node, sticky_home),
+        (&normal_node, normal_home),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        homes.push((home, index, node.runtime.acquire_shard(home).await.unwrap()));
+    }
+    route(&[&owner, &sticky_node, &normal_node], &homes);
+    owner.runtime.start_workflow(req.clone()).await.unwrap();
+    assert_eq!(
+        owner.receipt().await.outcome,
+        Ok(WorkflowOfferOutcome::Admitted)
+    );
+    let first = normal_node.poll(&normal, None).await;
+    // A poll that has just ended keeps the sticky queue in use.
+    sticky_node
+        .runtime
+        .broker()
+        .poll_workflow_task(
+            &sticky,
+            &WorkerIdentity("integration-worker".into()),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+    let mut public = WorkflowServiceClient::connect(format!("http://{}", owner.address))
+        .await
+        .unwrap();
+    let mut complete = tonic::Request::new(
+        tokeira_proto::workflowservice::RespondWorkflowTaskCompletedRequest {
+            namespace: "default".into(),
+            task_token: first.task_token,
+            identity: "integration-worker".into(),
+            force_create_new_workflow_task: true,
+            sticky_attributes: Some(
+                tokeira_proto::public::temporal::api::taskqueue::v1::StickyExecutionAttributes {
+                    worker_task_queue: Some(TaskQueue {
+                        name: sticky.task_queue.0.clone(),
+                        kind: 2,
+                        normal_name: normal.task_queue.0.clone(),
+                    }),
+                    schedule_to_start_timeout: Some(prost_types::Duration {
+                        seconds: 600,
+                        nanos: 0,
+                    }),
+                },
+            ),
+            ..Default::default()
+        },
+    );
+    let credential = "Bearer integration-worker";
+    complete
+        .metadata_mut()
+        .insert("authorization", credential.parse().unwrap());
+    public
+        .respond_workflow_task_completed(complete)
+        .await
+        .unwrap();
+    let waiting = owner.receipt().await;
+    assert_eq!(waiting.destination, sticky_home);
+    assert_eq!(waiting.outcome, Ok(WorkflowOfferOutcome::Admitted));
+
+    let mut stop = tonic::Request::new(tokeira_proto::workflowservice::ShutdownWorkerRequest {
+        namespace: "default".into(),
+        sticky_task_queue: sticky.task_queue.0.clone(),
+        identity: "integration-worker".into(),
+        ..Default::default()
+    });
+    stop.metadata_mut()
+        .insert("authorization", credential.parse().unwrap());
+    public.shutdown_worker(stop).await.unwrap();
+
+    // The execution home's next pass over its sticky tasks.
+    clock.advance(2);
+    owner.repo.sticky.release();
+    let refused = owner.receipt().await;
+    assert_eq!(refused.destination, sticky_home);
+    assert_eq!(
+        refused.outcome,
+        Ok(WorkflowOfferOutcome::StickyUnavailable(
+            tokeira_runtime::StickyUnavailableReason::NoRecentPoller
+        ))
+    );
+    let moved = owner.receipt().await;
+    assert_eq!(moved.destination, normal_home);
+    assert_eq!(moved.outcome, Ok(WorkflowOfferOutcome::Admitted));
+    assert!(moved.offer.hint.task.sticky_deadline.unwrap() > clock.now());
+    assert!(!normal_node.poll(&normal, None).await.task_token.is_empty());
+    normal_node.stop().await;
+    sticky_node.stop().await;
+    owner.stop().await;
+}
+
 #[tokio::test]
 async fn grpc_peer_policy_capacity_statuses_and_retirement() {
     let clock = TestClock::new();
@@ -991,7 +1143,9 @@ async fn grpc_peer_policy_capacity_statuses_and_retirement() {
     }
     node.runtime.broker().remove_run(req.run_key).await;
 
-    for index in 0..257 {
+    // Nobody takes them. A queue has 256 places and keeps the last 64 for older tasks.
+    let accepted = 192;
+    for index in 0..=accepted {
         let mut value = offer.clone();
         value.run_key = uuid::Uuid::from_u128(index + 1).as_bytes().to_vec();
         let outcome = client
@@ -1001,7 +1155,7 @@ async fn grpc_peer_policy_capacity_statuses_and_retirement() {
             .into_inner();
         assert_eq!(
             outcome.outcome,
-            if index < 256 {
+            if index < accepted {
                 wire::OfferOutcome::Admitted
             } else {
                 wire::OfferOutcome::Full
@@ -1074,12 +1228,27 @@ async fn grpc_peer_policy_capacity_statuses_and_retirement() {
 
 #[tokio::test]
 async fn grpc_dropped_normal_push_recovered_by_discovery() {
+    dropped_normal_push(None).await;
+}
+
+#[tokio::test]
+async fn grpc_dropped_push_of_a_weight_that_is_no_number_recovered_by_discovery() {
+    dropped_normal_push(Some(Priority {
+        priority_key: 2,
+        fairness_key: "tenant".into(),
+        fairness_weight: f32::NAN,
+    }))
+    .await;
+}
+
+async fn dropped_normal_push(priority: Option<Priority>) {
     let clock = TestClock::new();
     let store = Arc::new(InMemoryStore::with_shard_count(8).with_clock(clock.clone()));
     let (_directory, config) = credential();
     let mut owner = node(store.clone(), "normal-execution", &config, clock.clone()).await;
     let matching = node(store.clone(), "normal-matching", &config, clock.clone()).await;
-    let req = request(24, &clock);
+    let mut req = request(24, &clock);
+    req.priority = priority;
     let home = execution(&req);
     let q = normal_queue(&req);
     let qhome = queue_home(&q);
@@ -1114,6 +1283,7 @@ async fn cleanup_run<R: RunRepository + 'static>(owner: &Node<R>, req: &StartReq
         .submit(
             req.run_key,
             Command::Terminate(TerminateRequest {
+                first_execution_run_id: None,
                 reason: "fixture cleanup".into(),
                 details: None,
                 identity: "integration".into(),

@@ -1,0 +1,5 @@
+kind: fixed
+body: An embedded engine that runs out of time before it records its migrations leaves the store open to the earlier release. The next start may have to wait for up to six minutes.
+time: 2026-12-24T18:25:00+00:00
+custom:
+    Slice: 08cc3cda-203e-4955-ab65-47b54ec9543d

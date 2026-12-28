@@ -38,6 +38,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
             request.request = context("sticky", 2);
             request.force_new_workflow_task = true;
             request.sticky = Some(StickySpec {
+                legacy_deployment: false,
                 queue: TaskQueueName("cache".into()),
                 schedule_to_start_timeout: Duration::seconds(5),
             });
@@ -53,6 +54,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
         }
         TaskKindUnderTest::Transient => {
             f.apply(Command::WorkflowTaskFailed(WorkflowTaskFailedRequest {
+                worker_version: None,
                 logical_seq: first.token.logical_seq,
                 started_event_id: first.token.started_event_id,
                 failure_cause: WorkflowTaskFailedCause::NonDeterminismError,
@@ -77,13 +79,16 @@ async fn force_close_history(kind: TaskKindUnderTest) {
                         workflow_id: first.workflow_id.clone(),
                         run_id: Some(first.run_id),
                     },
-                    "update".into(),
-                    "handler".into(),
-                    Payloads::default(),
+                    tokeira_kernel::AdmittedUpdateRequest::new(
+                        "update".to_string(),
+                        "handler".to_string(),
+                        Payloads::default(),
+                    ),
                     context("update", 2),
                     Duration::seconds(1),
                     UpdateWaitPolicy::Admitted,
                     0,
+                    false,
                 )
                 .await
                 .unwrap();
@@ -182,6 +187,7 @@ async fn force_close_history(kind: TaskKindUnderTest) {
                 body: UpdateProtocolBody::Rejected {
                     update_id: "update".into(),
                     failure: Payload::new(Vec::new()),
+                    has_request: true,
                 },
             });
         }

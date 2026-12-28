@@ -306,7 +306,7 @@ verify against `../temporal @ v1.31.0` before finalizing.
     - **Ground-truth**: reproduce the rules against `validator.go @ v1.31.0` (do not invent)
     - _Requirements: 11.9_
   - [x] 20.2 Implement the activity config (config-as-constant)
-    - `{ enable_standalone: bool = false (per-namespace), long_poll_timeout = 20s, long_poll_buffer =
+    - `{ enable_standalone: bool = true, long_poll_timeout = 29s, long_poll_buffer =
       1s }`; `serde(deny_unknown_fields)`; no env vars (`AGENTS` Configuration)
     - _Requirements: 11.11, 11.12_
   - [ ]* 20.3 Write property test for config round-trip

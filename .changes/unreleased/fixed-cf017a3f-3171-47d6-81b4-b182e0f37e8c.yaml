@@ -1,0 +1,5 @@
+kind: fixed
+body: DescribeWorkflowExecution now fills the deprecated versioning_info.version and the override's behavior and pinned_version fields, as in v1.32.0.
+time: 2026-12-12T00:00:00+00:00
+custom:
+    Slice: cf017a3f-3171-47d6-81b4-b182e0f37e8c

@@ -36,9 +36,10 @@ namespace comparison belongs to edge admission.
 
 The synchronous path validates the selector, resolves the namespace, marks it deleted,
 renames it while preserving its ID, starts an asynchronous reclaim job, and returns the
-temporary name. The reclaim job enumerates authoritative runs rather than trusting
-visibility, deletes each through the existing fenced runtime path, applies visibility
-deletions, waits the selected post-reclaim delay, and removes the tombstone.
+temporary name. The reclaim job enumerates authoritative runs and component executions
+rather than trusting visibility, deletes each through the existing fenced path of its
+kind, applies visibility deletions, waits the selected post-reclaim delay, and removes
+the tombstone.
 
 ```mermaid
 flowchart LR
@@ -50,6 +51,9 @@ flowchart LR
     Job --> Runtime["Runtime delete_workflow"]
     Runtime --> Store["Fenced run purge + deletion tombstone"]
     Job --> Visibility["VisibilityApi apply_deletion"]
+    Job --> Nodes["ChasmNodeRepository namespace listing"]
+    Job --> Components["ChasmEngine delete_execution"]
+    Components --> Visibility
     Job --> Registry
 
     Worker["Worker response"] --> Guard["Task-token namespace guard"]
@@ -107,15 +111,82 @@ The in-memory implementation filters authoritative mutable-state records. The DS
 implementation queries the authoritative workflow-hot table by `namespace_id`. Results
 are sorted by `RunKey` before returning so orchestration and tests are deterministic.
 
-### Reclaim coordinator (`crates/tokeira-edge/src/operator_service.rs` and
-`crates/tokeira-edge/src/workflow_service.rs`)
+### Enumeration of component executions (`crates/tokeira-storage/src/chasm.rs`)
+
+```rust
+async fn namespace_executions(
+    &self,
+    namespace_id: &str,
+    after: Option<&ExecutionKey>,
+    limit: usize,
+) -> Result<Vec<ExecutionKey>>;
+```
+
+It lists the root nodes in `chasm_node`, in the order of the primary key, so a page
+begins where the one before ended. It doesn't read the pointers in
+`chasm_current_execution`, because a pointer names only the latest run of an ID.
+
+### Reclaim coordinator (`crates/tokeira-edge/src/operator_service.rs`,
+`crates/tokeira-edge/src/workflow_service.rs` and
+`crates/tokeira-edge/src/chasm_activity.rs`)
 
 `OperatorService` receives a `NamespaceDeletionApi` implementation. The production
-implementation is backed by the already-wired `WorkflowService`, repository, runtime,
-and visibility API. It enumerates the namespace repeatedly until empty, deletes every
-run through `WorkflowRuntimeApi::delete_workflow`, and applies the returned projection
-tombstone. Re-enumeration closes the race with work admitted immediately before the
-namespace mark became visible.
+implementation is `WholeNamespace`. It has two parts, because workflow runs and component
+executions are stored apart:
+
+- `WorkflowService` enumerates the runs repeatedly until there are none, deletes each
+  through `WorkflowRuntimeApi::delete_workflow`, and applies the returned projection
+  tombstone.
+- `ActivityBridge::delete_namespace` pages through the component executions and deletes
+  each through `ChasmEngine::delete_execution`. That first marks the visibility record
+  deleted and clears what the user put into it, and then deletes the execution. The marked
+  record stays, as it does for a workflow. This includes executions of every archetype, and
+  standalone activities from before the operator turned them off.
+
+`WholeNamespace` repeats both until a pass finds nothing. Re-enumeration closes the race
+with work admitted immediately before the namespace mark became visible. If one part
+fails, the other still does its work, and then the pass fails.
+
+**Callbacks.** Nothing of a component execution stays until its callbacks are settled. An
+attempt that is under way when the execution goes is made once, and its result is kept
+nowhere. `1.32.0` does the same with its default configuration: it removes the stored
+execution without closing it and starts no task. This differs from a client's
+`DeleteActivityExecution`, which terminates an open activity first.
+
+**Late starts.** Another server accepts starts in the deleted namespace until it next reads
+the namespaces. Nothing finds what such a start leaves once the record is gone. So the
+coordinator reclaims a last time after the delay, and not before 4 seconds have passed
+since its first reclaim: 2 for that read, which `0.9.1` makes as often, and `1.32.0`'s 2
+for a start that was accepted just before it. It can't count them from an earlier moment.
+The record doesn't say when its deletion began, or whether that is still the deletion that
+the reclaim began with. `default` can have been removed, registered and deleted again
+meanwhile, and the other servers may not have noticed that yet. A server that takes a
+deletion over, tries again after a failure, or finds another record after its first reclaim
+begins with a first reclaim of its own. `1.32.0` waits before its only reclaim.
+Reclaiming at once and again at the end also removes what a slow start adds during the
+delay. Only its caller's deadline limits how long a start takes. One that takes more than
+2 seconds to be stored, after a deletion without a delay, can still be left, as in
+`1.32.0`. So can one that a server accepts later, because that read failed or was
+discarded. A server discards it if it registers, changes or first loads a namespace
+meanwhile, and reads again 2 seconds later.
+
+**Mixed releases.** A `0.9.1` server that works on a deletion removes the workflow runs and
+then the namespace record, and leaves the component executions. It doesn't wait for late
+starts either. No later server finds what it leaves by the record then. So a namespace with
+standalone activities, or one in which work is still started, is deleted after the upgrade.
+`default` is an exception: the next start registers it with the same ID, and what was left
+is in it again. A longer delay from a second `DeleteNamespace` may not hold either while a
+`0.9.1` server runs: it removes the record by its ID at the deadline that it set or read,
+and doesn't read the record again.
+
+**Availability.** `DeleteNamespace` answers as before, and no other call waits for the
+reclaim. The reclaim takes longer with each stored component execution, two commits for
+each, one after the other. A server that starts doesn't wait for a reclaim that it goes on
+with. The namespace record stays for at least 4 seconds after the first reclaim, however
+little is stored. After the repair of what kept an execution, the next try begins within a
+minute. The old name is free at once. An engine that always stops within those 4 seconds
+never removes the record, because each start counts them afresh. The executions are gone
+after its first complete pass all the same.
 
 The coordinator runs in a spawned task. A failure is logged and leaves the namespace
 tombstone intact, making incomplete reclaim observable and retryable rather than falsely
@@ -123,10 +194,28 @@ reporting final deletion.
 
 The coordinator acts only on a record with a deletion in progress. A repeated
 `DeleteNamespace` stores a new deletion, with its own delay and no removal deadline. A
-coordinator that finishes waiting re-reads the record and removes the tombstone only if
-the stored deadline is still the one it waited for; otherwise it starts again from the
-stored deletion, which gives the outcome of v1.31.0's terminate-if-running reclaim
-workflow (`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.31.0`).
+coordinator removes the tombstone only if the record that it read before its last reclaim
+is the one it waited for, in every field. The deadline alone isn't enough, because two
+deletions can have the same one. Otherwise it starts again from the stored deletion, which
+gives the outcome of v1.31.0's terminate-if-running reclaim workflow
+(`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.31.0`).
+
+A repeat can be stored after that read, during the last reclaim or just before the
+removal. So the removal names the record as it was read, and one statement both compares
+and removes it. If another record is there, nothing is removed and the coordinator starts
+again. If none is there, another server has finished, and the deletion is done.
+
+The ID and the revision aren't enough for this comparison. The next start registers a
+deleted `default` again with the same ID, and its revisions begin at one. For example, one
+server is about to remove `default` at revision 3 when another has finished, and the new
+`default` has reached revision 3 as well. The two records then still differ in their
+removal deadline. For the same reason a coordinator reads the record again after its first
+reclaim, before it sets a deadline. At that point two deletions of `default` can be equal
+in every field, because neither has a deadline yet. That is why the 4 seconds begin only
+after this read.
+
+For an ordinary deletion the coordinator reclaims twice and reads the record four times.
+No call waits for that.
 
 ### Operator gRPC (`crates/tokeira-edge/src/grpc/operator_service.rs`)
 
@@ -204,7 +293,7 @@ the stable namespace ID, sets state `DELETED`, and removes the original name loo
 
 *For any* finite authoritative set of runs partitioned across namespaces, reclaim of one
 namespace deletes every run in that namespace through the run-deletion path and leaves
-all runs in other namespaces unchanged.
+all runs in other namespaces unchanged. The same holds for component executions.
 
 **Validates: Requirements 3.10, 3.11, 3.16**
 
@@ -268,6 +357,14 @@ call is admitted.
   default-zero delay.
 - **Storage tests:** in-memory namespace enumeration and DSQL query tests where the DSQL
   test harness is available.
+- **Component executions:** a namespace with more of them than one page holds, among them
+  a closed activity whose callback is on its way and the run after it; a stop between
+  two; one that can't be read; one that finishes, or that another server deletes, just
+  before it is deleted; a start while the reclaim is running; and a server that takes the
+  deletion over.
+- **Late starts:** a workflow and an activity that another server accepts one second after
+  a deletion without a delay; a deletion that is taken over with its deadline long past;
+  and a delete that is repeated during the last reclaim.
 - **Wire integration tests:** operator delete by name and ID, immediate deleted-state
   describe, eventual namespace-not-found, deletion with open and closed workflows, and
   task-token namespace mismatch followed by a successful correctly-namespaced retry.

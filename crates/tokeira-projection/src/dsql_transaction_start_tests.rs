@@ -47,6 +47,7 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
         },
         ..Default::default()
     };
+    let shard_count = config.shard_count;
     let dsql = DsqlStore::embedded_from_database_url_for_tests(
         url,
         config,
@@ -60,7 +61,7 @@ async fn dsql_cancelled_visibility_start_preserves_next_write() -> Result<()> {
     let run_key = RunKey(Uuid::new_v4());
     let image = live_image(run_key, namespace_id, 1, ExecutionStatus::Running);
     let result = async {
-        dsql.migration_runner().apply(&pool).await?;
+        dsql.migration_runner().apply(&pool, shard_count).await?;
         let filter = CompiledFilter::default();
         let page = PageBounds {
             limit: 1,

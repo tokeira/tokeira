@@ -45,7 +45,7 @@ pub struct OperationKey {
 }
 
 /// Incarnation captured before an attempt and checked again before its outcome.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct OperationIncarnation {
     /// Stable source slot.
     pub key: OperationKey,
@@ -108,7 +108,7 @@ pub struct ChildStartGate {
     /// Child chain's first run; successors cannot impersonate another initiation.
     pub first_child_run_id: RunId,
     /// Set after runtime verifies the committed parent Started event, or by a
-    /// cancel request scheduling the first task as Temporal v1.31.0 does.
+    /// cancel request scheduling the first task as Temporal v1.32.0 does.
     pub released: bool,
 }
 

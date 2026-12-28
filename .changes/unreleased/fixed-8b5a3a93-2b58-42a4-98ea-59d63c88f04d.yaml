@@ -1,0 +1,5 @@
+kind: fixed
+body: AddSearchAttributes keeps the type of an existing alias and adds new names in the same request even when the requested type differs.
+time: 2026-12-22T01:47:52+00:00
+custom:
+    Slice: 8b5a3a93-2b58-42a4-98ea-59d63c88f04d

@@ -67,7 +67,7 @@ pub(super) async fn release(
         .await
         .unwrap()
         .into_iter()
-        .find(|lease| lease.bundle_id == home && lease.owner_node_id.is_some())
+        .find(|lease| lease.bundle_id == home && !lease.is_free())
     {
         repo.relinquish_bundle(home, lease.owner_node_id.unwrap(), lease.epoch)
             .await
@@ -309,7 +309,7 @@ async fn case(warm: bool, conflict: bool, value: u8, hinted: bool) -> ReadReport
     );
     assert_eq!(started.input.0[0].data, [value, 0, 255]);
     // Start remains authoritative and request-bound even when the routing load
-    // is removed: service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // is removed: service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     let LoadedRun::Existing(after) = repo.load_run(run).await.unwrap() else {
         panic!("started run")
     };

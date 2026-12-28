@@ -7,7 +7,7 @@
 > done/completed here. **The Progress table below is stale and retained only for its RPC counts —
 > ignore its status numbers; see `conformance.md`.** (Decided 2026-06-17; redirected 2026-06-22.)
 
-**Target:** Temporal Server v1.31.0 (API v1.62.8) — 121 RPCs
+**Target:** Temporal Server v1.32.0 (API v1.63.5) — 135 RPCs, 123 of WorkflowService and 12 of OperatorService, those that the server refuses by default included
 
 **Source audit:** `reference/temporal_api_audit.md`
 
@@ -19,7 +19,7 @@
 
 | Metric | Value |
 |--------|-------|
-| Total RPCs | 121 |
+| Total RPCs | 135 |
 | Implemented | 0 |
 | Partial | 53 |
 | Stubbed | 36 |

@@ -6,6 +6,7 @@
 
 mod controller;
 pub(super) mod live;
+mod reply_movement;
 
 use std::{
     collections::BTreeSet,
@@ -17,8 +18,8 @@ use proptest::prelude::*;
 use tokeira_clock::Clock;
 use tokeira_edge::grpc::workflow_offer::MAX_OFFER_HANDLERS;
 use tokeira_kernel::{
-    ActivityControlTarget, Command, LoadedRun, PauseActivityRequest, SignalRequest, StartRequest,
-    VersioningBehavior, WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest,
+    ActivityControlTarget, Command, LoadedRun, PauseActivityRequest, Priority, SignalRequest,
+    StartRequest, VersioningBehavior, WorkflowCommand, WorkflowState, WorkflowTaskCompletedRequest,
 };
 use tokeira_proto::{
     internal::runtime::{self as wire, activity_task_dispatch_client::ActivityTaskDispatchClient},
@@ -28,7 +29,9 @@ use tokeira_proto::{
         workflow_service_client::WorkflowServiceClient,
     },
 };
-use tokeira_runtime::{ActivityOfferError, ActivityOfferOutcome, UnpauseActivitiesRequest};
+use tokeira_runtime::{
+    ActivityOfferError, ActivityOfferOutcome, StartedWorkflowTask, UnpauseActivitiesRequest,
+};
 use tokeira_storage::{ActivityIncarnation, InMemoryStore, LeaseRepository, RunRepository};
 use tokeira_types::{
     ActivityTaskToken, Payload, Payloads, QueueKey, RequestContext, RetryPolicy, ShardEpoch,
@@ -94,6 +97,36 @@ fn fresh_request(now: time::OffsetDateTime) -> RequestContext {
     }
 }
 
+fn completion(
+    task: StartedWorkflowTask,
+    commands: Vec<WorkflowCommand>,
+    now: time::OffsetDateTime,
+) -> WorkflowTaskCompletedRequest {
+    WorkflowTaskCompletedRequest {
+        token: task.token,
+        client_discards_speculative_with_events: false,
+        identity: task.worker_identity,
+        sdk_metadata: None,
+        metering_metadata: None,
+        worker_version: None,
+        versioning_behavior: VersioningBehavior::Unspecified,
+        deployment_version: None,
+        worker_deployment_name: None,
+        sticky: None,
+        commands,
+        command_annotations: Default::default(),
+        command_sizes: Vec::new(),
+        heartbeat: Default::default(),
+        force_new_workflow_task: false,
+        eager_activities: Default::default(),
+        inline_workflow_task: None,
+        limits: Default::default(),
+        delivered_update_ids: Vec::new(),
+        request: fresh_request(now),
+        now,
+    }
+}
+
 struct Cluster<R: RunRepository + 'static = InMemoryStore> {
     nodes: Vec<Node<R>>,
     store: Arc<R>,
@@ -105,6 +138,8 @@ struct Cluster<R: RunRepository + 'static = InMemoryStore> {
     queue: QueueKey,
     epochs: [ShardEpoch; 2],
     admitted: BTreeSet<ActivityIncarnation>,
+    priority: Option<Priority>,
+    backoff_coefficient: f64,
 }
 impl Cluster {
     async fn new(index: u32, count: usize) -> Self {
@@ -180,6 +215,8 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
             queue,
             epochs,
             admitted: BTreeSet::new(),
+            priority: None,
+            backoff_coefficient: 1.0,
         };
         cluster.routes(0, 1);
         cluster
@@ -212,19 +249,9 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
             .await
             .expect("poll fixture workflow")
             .expect("fixture workflow task");
-        let now = self.clock.now();
-        let completion = WorkflowTaskCompletedRequest {
-            token: first.token.clone(),
-            client_discards_speculative_with_events: false,
-            identity: first.worker_identity,
-            sdk_metadata: None,
-            metering_metadata: None,
-            worker_version: None,
-            versioning_behavior: VersioningBehavior::Unspecified,
-            deployment_version: None,
-            worker_deployment_name: None,
-            sticky: None,
-            commands: vec![WorkflowCommand::ScheduleActivity {
+        let completion = completion(
+            first,
+            vec![WorkflowCommand::ScheduleActivity {
                 activity_id: "activity".into(),
                 activity_type: "delivery".into(),
                 task_queue: self.queue.task_queue.clone(),
@@ -233,9 +260,9 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
                 request_eager_execution: false,
                 use_workflow_build_id: false,
                 retry_policy: retry.then_some(RetryPolicy {
-                    // Zero uncapped intervals stop retries (service/history/workflow/retry.go:100-107 @ v1.31.0).
+                    // Zero uncapped intervals stop retries (service/history/workflow/retry.go:99-106 @ v1.32.0).
                     initial_interval: time::Duration::nanoseconds(1),
-                    backoff_coefficient: 1.0,
+                    backoff_coefficient: self.backoff_coefficient,
                     maximum_interval: None,
                     maximum_attempts: 3,
                     non_retryable_error_types: Vec::new(),
@@ -246,18 +273,10 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
                 schedule_to_start_timeout: None,
                 start_to_close_timeout: Some(time::Duration::minutes(10)),
                 heartbeat_timeout: None,
-                priority: None,
+                priority: self.priority.clone(),
             }],
-            command_sizes: Vec::new(),
-            heartbeat: Default::default(),
-            force_new_workflow_task: false,
-            eager_activities: Default::default(),
-            inline_workflow_task: None,
-            limits: Default::default(),
-            delivered_update_ids: Vec::new(),
-            request: fresh_request(now),
-            now,
-        };
+            self.clock.now(),
+        );
         let result = owner
             .runtime
             .complete_workflow_task_with_result(completion)
@@ -433,6 +452,28 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
         );
     }
 
+    /// Fail the attempt that a worker got with the policy it was scheduled with.
+    async fn fail_attempt(&self, attempt: i32, response: PollActivityTaskQueueResponse) {
+        assert_eq!(response.attempt, attempt, "poll response: {response:?}");
+        let policy = response.retry_policy.expect("the activity's retry policy");
+        assert_eq!(
+            policy.backoff_coefficient.to_bits(),
+            self.backoff_coefficient.to_bits()
+        );
+        let failed = self.nodes[0]
+            .runtime
+            .fail_activity_task(
+                serde_json::from_slice(&response.task_token).expect("activity task token"),
+                Payload::new(Vec::new()),
+                tokeira_runtime::retry::ActivityFailure::Other,
+                None,
+                None,
+                fresh_request(self.clock.now()),
+            )
+            .await;
+        assert!(failed.is_ok(), "failure transition: {failed:?}");
+    }
+
     async fn stop(self) {
         for node in self.nodes {
             node.stop().await;
@@ -598,6 +639,7 @@ async fn grpc_activity_first_retry_control_and_renewal() {
         .pause_activities(
             c.request.run_key,
             PauseActivityRequest {
+                pause_request_id: String::new(),
                 target: ActivityControlTarget::All,
                 identity: "control".into(),
                 reason: "test pause".into(),
@@ -621,7 +663,7 @@ async fn grpc_activity_first_retry_control_and_renewal() {
         .await
         .expect("failed paused attempt");
     let pending = parked(&c.nodes[1], &c.queue).await;
-    // Scheduled unpause regenerates due work: service/history/workflow/activity.go @ v1.31.0.
+    // Scheduled unpause regenerates due work: service/history/workflow/activity.go @ v1.32.0.
     c.nodes[0]
         .runtime
         .unpause_activities(
@@ -662,6 +704,85 @@ async fn grpc_activity_first_retry_control_and_renewal() {
     c.committed_starts(3);
     c.discovery_paused();
     c.stop().await;
+}
+
+#[tokio::test]
+async fn grpc_activity_with_a_weight_out_of_range_reaches_a_waiting_poll() {
+    for weight in [-1.0, f32::NAN, f32::INFINITY] {
+        let mut c = Cluster::new(13, 2).await;
+        c.priority = Some(Priority {
+            priority_key: 2,
+            fairness_key: "tenant".into(),
+            fairness_weight: weight,
+        });
+        let pending = parked(&c.nodes[1], &c.queue).await;
+        c.schedule(false).await;
+        c.admitted(0).await;
+        let response = pending.await.expect("poll joined");
+        c.assert_started(0, &response).await;
+        let priority = response.priority.expect("the activity's priority");
+        assert_eq!(priority.fairness_weight.to_bits(), weight.to_bits());
+        c.discovery_paused();
+        c.stop().await;
+    }
+}
+
+// A retry policy's factor may be infinite or not a number
+// (common/retrypolicy/retry_policy.go:117-119 @ v1.32.0). Node 0 owns the run, and `server`
+// serves the queue.
+async fn a_factor_that_is_not_finite(coefficient: f64, server: usize) {
+    let mut c = Cluster::new(13, 2).await;
+    c.backoff_coefficient = coefficient;
+    if server == 0 {
+        let home = queue_home(&c.queue);
+        c.nodes[1].runtime.relinquish_shard(home).await;
+        c.store
+            .relinquish_bundle(home, "activity-node-1".into(), c.epochs[1])
+            .await
+            .expect("release the queue");
+        c.routes(0, 0);
+        c.epochs[1] = c.nodes[0]
+            .runtime
+            .acquire_shard(home)
+            .await
+            .expect("take the queue");
+        c.routes(0, 0);
+    }
+    let first = parked(&c.nodes[server], &c.queue).await;
+    c.schedule(true).await;
+    c.fail_attempt(1, first.await.expect("poll joined")).await;
+    // The first retry waits the initial interval, whatever the factor.
+    c.clock.advance(1);
+    let retry = poll(c.nodes[server].address, &c.queue).await;
+    c.fail_attempt(2, retry).await;
+    // The next interval goes past the activity's timeout, or there is none. Either ends the
+    // retries, and a third attempt never follows without a pause
+    // (service/history/workflow/retry.go:99-111 @ v1.32.0).
+    let state = c.state().await;
+    assert!(state.activities.is_empty(), "{:?}", state.activities);
+    c.committed_starts(2);
+    c.discovery_paused();
+    c.stop().await;
+}
+
+#[tokio::test]
+async fn grpc_activity_with_an_infinite_backoff_factor_starts_from_a_local_poll() {
+    a_factor_that_is_not_finite(f64::INFINITY, 0).await;
+}
+
+#[tokio::test]
+async fn grpc_activity_with_an_infinite_backoff_factor_starts_from_a_remote_poll() {
+    a_factor_that_is_not_finite(f64::INFINITY, 1).await;
+}
+
+#[tokio::test]
+async fn grpc_activity_with_a_backoff_factor_that_is_no_number_starts_from_a_local_poll() {
+    a_factor_that_is_not_finite(f64::NAN, 0).await;
+}
+
+#[tokio::test]
+async fn grpc_activity_with_a_backoff_factor_that_is_no_number_starts_from_a_remote_poll() {
+    a_factor_that_is_not_finite(f64::NAN, 1).await;
 }
 
 // Feature: activity-queue-home-delivery, Property 4: an ACK does not wait for the authoritative start.
@@ -778,8 +899,9 @@ async fn recover_discovery<R: RunRepository + LeaseRepository + 'static>(
     );
 }
 
-async fn loss(mode: u8) {
+async fn loss(mode: u8, priority: Option<Priority>) {
     let mut c = Cluster::new(21 + u32::from(mode), 3).await;
+    c.priority = priority;
     c.nodes[1].activity_faults.set_and_drain(mode).await;
     c.schedule(false).await;
     for attempt in 1..=3 {
@@ -804,21 +926,41 @@ async fn loss(mode: u8) {
 // Feature: activity-queue-home-delivery, Property 1: losing all bounded push attempts leaves recoverable durable work.
 #[tokio::test]
 async fn grpc_activity_lost_push_recovers_by_discovery() {
-    loss(1).await;
+    loss(1, None).await;
+}
+
+#[tokio::test]
+async fn grpc_activity_lost_push_of_a_weight_that_is_no_number_recovers_by_discovery() {
+    let priority = Priority {
+        priority_key: 2,
+        fairness_key: "tenant".into(),
+        fairness_weight: f32::NAN,
+    };
+    loss(1, Some(priority)).await;
 }
 
 // Feature: activity-queue-home-delivery, Property 1: losing acknowledgements does not consume durable work.
 #[tokio::test]
 async fn grpc_activity_lost_ack_recovers_by_discovery() {
-    loss(2).await;
+    loss(2, None).await;
 }
 
 // Feature: activity-queue-home-delivery, Property 5: ambiguous replies preserve the request UUID and replay the sole committed start.
 #[tokio::test]
 async fn grpc_activity_lost_start_reply_replays_same_request() {
+    lost_start_reply(None).await;
+}
+
+#[tokio::test]
+async fn grpc_activity_lost_start_reply_replays_with_a_backoff_factor_that_is_no_number() {
+    lost_start_reply(Some(f64::NAN)).await;
+}
+
+async fn lost_start_reply(backoff_coefficient: Option<f64>) {
     let mut c = Cluster::new(25, 3).await;
+    c.backoff_coefficient = backoff_coefficient.unwrap_or(1.0);
     c.nodes[0].start_faults.mode.store(6, Ordering::SeqCst);
-    c.schedule(false).await;
+    c.schedule(backoff_coefficient.is_some()).await;
     c.admitted(0).await;
     let before = c.state().await.transition_seq;
     let response = poll(c.nodes[1].address, &c.queue).await;
@@ -841,7 +983,7 @@ async fn grpc_activity_lost_start_reply_replays_same_request() {
         observations, 1,
         "fenced receipt observations: {observations}; requests={starts:?}"
     );
-    // Same-request success follows service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // Same-request success follows service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     c.committed_starts(1);
     c.discovery_paused();
     c.stop().await;
@@ -1081,6 +1223,7 @@ async fn queue_movement_oracle<R: RunRepository + LeaseRepository + 'static>(
         .pause_activities(
             c.request.run_key,
             PauseActivityRequest {
+                pause_request_id: String::new(),
                 target: ActivityControlTarget::All,
                 identity: "control".into(),
                 reason: "move".into(),

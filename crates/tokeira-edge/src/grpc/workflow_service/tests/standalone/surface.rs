@@ -212,7 +212,7 @@ async fn activity_size_tracks_the_same_execution_before_and_after_force_completi
                 .unwrap();
             assert!(
                 h.bridge
-                    .poll_activity_task(QUEUE, "late", None)
+                    .poll_activity_task(&h.namespace, QUEUE, "late", None)
                     .await
                     .unwrap()
                     .is_none()

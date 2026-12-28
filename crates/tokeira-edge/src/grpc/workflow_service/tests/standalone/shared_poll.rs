@@ -1,5 +1,7 @@
 //! Shared activity polls exercise both arrival orders with deterministic time.
 
+mod namespaces;
+
 use super::*;
 use std::{collections::VecDeque, future::Future, pin::Pin, task::Poll};
 
@@ -172,7 +174,7 @@ async fn shared_poll_seen_queue_workflow_arrival() {
         .unwrap();
     let task = h
         .bridge
-        .poll_activity_task(QUEUE, "worker", None)
+        .poll_activity_task(&h.namespace, QUEUE, "worker", None)
         .await
         .unwrap()
         .unwrap();
@@ -311,7 +313,7 @@ async fn shared_poll_restart_without_pending_dispatch() {
         .unwrap();
     let task = old
         .bridge
-        .poll_activity_task(QUEUE, "worker", None)
+        .poll_activity_task(&old.namespace, QUEUE, "worker", None)
         .await
         .unwrap()
         .unwrap();
@@ -733,7 +735,7 @@ async fn shared_poll_unrelated_dispatches_keep_waiting_until_deadline() {
     assert_eq!(runtime.polls.load(Ordering::SeqCst), 1);
     assert!(
         h.bridge
-            .poll_activity_task("another-queue", "worker", None)
+            .poll_activity_task(&h.namespace, "another-queue", "worker", None)
             .await
             .unwrap()
             .is_some()
@@ -741,6 +743,7 @@ async fn shared_poll_unrelated_dispatches_keep_waiting_until_deadline() {
     assert!(
         h.bridge
             .poll_activity_task(
+                &h.namespace,
                 QUEUE,
                 "worker",
                 Some(&DeploymentVersionTarget {
@@ -805,7 +808,7 @@ proptest! {
             prop_assert_eq!(first.activity_id, "ready");
             prop_assert_eq!(second.activity_id, "workflow-activity");
             prop_assert!(runtime.tasks.lock().await.is_empty());
-            prop_assert!(h.bridge.poll_activity_task(QUEUE, "worker", None).await.unwrap().is_none());
+            prop_assert!(h.bridge.poll_activity_task(&h.namespace, QUEUE,"worker", None).await.unwrap().is_none());
             Ok(())
         })?;
     }
@@ -828,7 +831,7 @@ async fn shared_poll_scoped_wait_serves_only_the_admitted_target() {
     h.bridge.start(previous).await.unwrap();
     let previous = h
         .bridge
-        .poll_activity_task(QUEUE, "worker", Some(&target))
+        .poll_activity_task(&h.namespace, QUEUE, "worker", Some(&target))
         .await
         .unwrap()
         .unwrap();
@@ -877,7 +880,7 @@ async fn shared_poll_scoped_wait_serves_only_the_admitted_target() {
     );
     assert_eq!(
         h.bridge
-            .poll_activity_task(QUEUE, "worker", None)
+            .poll_activity_task(&h.namespace, QUEUE, "worker", None)
             .await
             .unwrap()
             .unwrap()
@@ -886,7 +889,7 @@ async fn shared_poll_scoped_wait_serves_only_the_admitted_target() {
     );
     assert_eq!(
         h.bridge
-            .poll_activity_task(QUEUE, "worker", Some(&other))
+            .poll_activity_task(&h.namespace, QUEUE, "worker", Some(&other))
             .await
             .unwrap()
             .unwrap()

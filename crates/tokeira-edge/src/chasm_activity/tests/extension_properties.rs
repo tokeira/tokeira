@@ -68,25 +68,33 @@ proptest! {
     #![proptest_config(ProptestConfig::with_cases(128))]
 
     // Feature: chasm-extension-archetypes, Property 12: versioned admission
-    // Every pickup matches exact admission and leaves all unmatched entries intact.
+    // Every pickup matches the namespace and exact admission, and leaves all
+    // unmatched entries intact, also when it fails and hands its entry back.
     #[test]
     fn queue_admission_matches_reference_model(
-        entries in prop::collection::vec((prop::option::of(0u8..4), 0i64..20), 0..35),
-        polls in prop::collection::vec((prop::option::of(0u8..4), 0i64..25), 1..45),
+        entries in prop::collection::vec((0u8..3, prop::option::of(0u8..4), 0i64..20), 0..35),
+        polls in prop::collection::vec((0u8..3, prop::option::of(0u8..4), 0i64..25, any::<bool>()), 1..45),
     ) {
         let queue = ActivityDispatchQueue::new();
         let mut model = Vec::new();
-        for (index, (version, due)) in entries.into_iter().enumerate() {
-            let entry = DispatchEntry { key: ExecutionKey::new("ns", index.to_string(), "run"), stamp: 1, fire_at: Some(due), target: target(version) };
+        for (index, (namespace, version, due)) in entries.into_iter().enumerate() {
+            let entry = DispatchEntry { key: ExecutionKey::new(format!("ns-{namespace}"), index.to_string(), "run"), stamp: 1, fire_at: Some(due), target: target(version) };
             model.push(entry.clone());
             queue.enqueue("q".into(), entry);
         }
-        for (version, now) in polls {
-            let admitted = target(version);
-            let expected = model.iter().position(|entry| entry.target == admitted && entry.fire_at.unwrap() <= now).map(|position| model.remove(position));
-            let actual = queue.dequeue_due("q", now, admitted.as_ref());
+        for (namespace, version, now, fails) in polls {
+            let (namespace, admitted) = (format!("ns-{namespace}"), target(version));
+            let own = |entry: &DispatchEntry| entry.key.namespace_id == namespace && entry.target == admitted;
+            let due = model.iter().position(|entry| own(entry) && entry.fire_at.unwrap() <= now);
+            prop_assert_eq!(queue.has_pollable_activity(&namespace, "q", now, admitted.as_ref()), due.is_some());
+            let expected = due.map(|position| model.remove(position));
+            let actual = queue.dequeue_due(&namespace, "q", now, admitted.as_ref());
             prop_assert_eq!(actual.as_ref().map(|entry| (&entry.key, &entry.target)), expected.as_ref().map(|entry| (&entry.key, &entry.target)));
-            prop_assert_eq!(queue.next_due_at("q", admitted.as_ref()), model.iter().filter(|entry| entry.target == admitted).filter_map(|entry| entry.fire_at).min());
+            if fails && let (Some(actual), Some(expected)) = (actual, expected) {
+                queue.retry_pickup("q", actual);
+                model.insert(0, expected);
+            }
+            prop_assert_eq!(queue.next_due_at(&namespace, "q", admitted.as_ref()), model.iter().filter(|entry| own(entry)).filter_map(|entry| entry.fire_at).min());
         }
     }
 }
@@ -200,7 +208,7 @@ proptest! {
                     match action {
                         0 => { fixture.bridge.start(request.clone()).await.unwrap(); }
                         1 => {
-                            let task = fixture.bridge.poll_activity_task(&request.task_queue, "worker", None).await.unwrap();
+                            let task = fixture.bridge.poll_activity_task(&request.namespace_id, &request.task_queue,"worker", None).await.unwrap();
                             if let Some(task) = &task { tokens[side] = Some(task.task_token.clone()); }
                             served.push(task);
                         }
@@ -253,7 +261,7 @@ async fn executor_dedupes_before_and_after_pickup() {
     assert!(
         fixture
             .bridge
-            .poll_activity_task(&request.task_queue, "worker", None)
+            .poll_activity_task(&request.namespace_id, &request.task_queue, "worker", None)
             .await
             .unwrap()
             .is_some()
@@ -262,7 +270,7 @@ async fn executor_dedupes_before_and_after_pickup() {
     assert!(
         fixture
             .bridge
-            .poll_activity_task(&request.task_queue, "worker", None)
+            .poll_activity_task(&request.namespace_id, &request.task_queue, "worker", None)
             .await
             .unwrap()
             .is_none()

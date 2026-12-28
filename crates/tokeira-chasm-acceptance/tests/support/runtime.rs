@@ -204,7 +204,7 @@ impl Stack {
 
     pub(crate) async fn poll(&self) -> Option<PolledActivityTask> {
         self.bridge
-            .poll_activity_task(QUEUE, "worker-v1", Some(&target()))
+            .poll_activity_task(&key().namespace_id, QUEUE, "worker-v1", Some(&target()))
             .await
             .unwrap()
     }

@@ -8925,9 +8925,13 @@ impl WorkflowService {
                 // and service/matching/matching_engine.go:632-668,972-1010 @ v1.32.0).
                 // Preserve standalone priority when work is already queued. Pickup
                 // completes its durable start before any other claim is attempted.
+                // The queue is the one of the namespace this poll was admitted for.
+                let namespace_id = resolved_namespace_id(&ctx, &req.namespace)?;
+                let activity_namespace = namespace_id.0.to_string();
                 if let Some(bridge) = standalone
                     && let Some(task) = bridge
                         .poll_activity_task_with_headers(
+                            &activity_namespace,
                             &req.task_queue,
                             &req.worker_identity,
                             target.as_ref(),
@@ -8937,7 +8941,6 @@ impl WorkflowService {
                 {
                     return Ok(ActivityPollResult::Standalone(task));
                 }
-                let namespace_id = resolved_namespace_id(&ctx, &req.namespace)?;
                 let workflow_namespace = ctx
                     .namespace
                     .as_ref()
@@ -9122,6 +9125,7 @@ impl WorkflowService {
                                     Some(bridge) => {
                                         bridge
                                             .wait_for_pollable_activity(
+                                                &activity_namespace,
                                                 &internal.queue.task_queue.0,
                                                 target.as_ref(),
                                             )
@@ -9174,6 +9178,7 @@ impl WorkflowService {
                     if let Some(bridge) = standalone
                         && let Some(task) = bridge
                             .poll_activity_task_with_headers(
+                                &activity_namespace,
                                 &internal.queue.task_queue.0,
                                 &internal.worker_identity.0,
                                 target.as_ref(),

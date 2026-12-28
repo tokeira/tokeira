@@ -491,7 +491,7 @@ async fn standalone_activity_v1_32_0_golden() {
         .await;
     assert!(
         h.bridge
-            .poll_activity_task(QUEUE, "golden-worker", None)
+            .poll_activity_task(&h.namespace, QUEUE, "golden-worker", None)
             .await
             .unwrap()
             .is_none()
@@ -2177,10 +2177,10 @@ proptest! {
             assert_eq!(listed.executions.len(), 1);
             assert_eq!(listed.executions[0].execution_time, info.execution_time);
             h.advance(delay - 1);
-            assert!(h.bridge.poll_activity_task(QUEUE, "worker", None).await.unwrap().is_none());
+            assert!(h.bridge.poll_activity_task(&h.namespace, QUEUE,"worker", None).await.unwrap().is_none());
             h.advance(1);
             assert!(wire_description(&h, &run.run_id).await.info.unwrap().next_attempt_schedule_time.is_none());
-            let task = h.bridge.poll_activity_task(QUEUE, "worker", None).await.unwrap().unwrap();
+            let task = h.bridge.poll_activity_task(&h.namespace, QUEUE,"worker", None).await.unwrap().unwrap();
             assert_eq!(task.attempt_scheduled_time_nanos, first);
         });
     }
@@ -2226,7 +2226,7 @@ async fn standalone_cancel_and_terminate_during_delay_prevent_pickup() {
         assert_eq!(h.bridge.describe(key).await.unwrap().status, expected);
         assert!(
             h.bridge
-                .poll_activity_task(QUEUE, "worker", None)
+                .poll_activity_task(&h.namespace, QUEUE, "worker", None)
                 .await
                 .unwrap()
                 .is_none()
@@ -2754,7 +2754,7 @@ async fn standalone_rebuild_offers_pending_attempt_at_its_deadline() {
         assert!(
             after
                 .bridge
-                .poll_activity_task(QUEUE, "worker", None)
+                .poll_activity_task(&after.namespace, QUEUE, "worker", None)
                 .await
                 .unwrap()
                 .is_none()
@@ -2762,7 +2762,7 @@ async fn standalone_rebuild_offers_pending_attempt_at_its_deadline() {
         after.advance(1);
         let task = after
             .bridge
-            .poll_activity_task(QUEUE, "worker", None)
+            .poll_activity_task(&after.namespace, QUEUE, "worker", None)
             .await
             .unwrap()
             .unwrap();

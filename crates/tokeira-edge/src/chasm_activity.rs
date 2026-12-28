@@ -550,7 +550,7 @@ pub(crate) struct DispatchEntry {
 /// state, never authority: the durable outbox and pickup fence decide validity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityDispatchSnapshot {
-    /// Queue containing the entry.
+    /// Queue containing the entry, in the namespace of `key`.
     pub task_queue: String,
     /// Durable execution identity consulted at pickup.
     pub key: ExecutionKey,
@@ -574,7 +574,10 @@ pub struct ActivityDispatchQueue {
 
 #[derive(Debug, Default)]
 struct DispatchQueueState {
-    queues: HashMap<String, VecDeque<DispatchEntry>>,
+    /// Keyed by namespace ID and task queue name, the pair that tells matching's
+    /// queues apart (`PartitionKey`, common/tqid/task_queue_id.go:107-115 @ v1.32.0).
+    /// The namespace is always the one of the entry's execution.
+    queues: HashMap<(String, String), VecDeque<DispatchEntry>>,
     seen: HashSet<(ExecutionKey, i64)>,
 }
 
@@ -604,18 +607,19 @@ impl ActivityDispatchQueue {
     }
 
     /// Copy the disposable derived queue state without mutating it or notifying
-    /// pollers. Entries are ordered by queue name, then their FIFO position; the
-    /// copy is a point-in-time diagnostic and conveys no authority to execute.
+    /// pollers. Entries are ordered by namespace ID, queue name, then their FIFO
+    /// position; the copy is a point-in-time diagnostic and conveys no authority
+    /// to execute.
     pub fn snapshot(&self) -> Vec<ActivityDispatchSnapshot> {
         let state = self
             .state
             .lock()
             .expect("activity dispatch queue lock poisoned");
         let mut queues: Vec<_> = state.queues.iter().collect();
-        queues.sort_by_key(|(name, _)| *name);
+        queues.sort_by_key(|(queue, _)| *queue);
         queues
             .into_iter()
-            .flat_map(|(name, queue)| {
+            .flat_map(|((_, name), queue)| {
                 queue.iter().map(|entry| ActivityDispatchSnapshot {
                     task_queue: name.clone(),
                     key: entry.key.clone(),
@@ -635,6 +639,7 @@ impl ActivityDispatchQueue {
             .is_ok_and(|state| state.seen.contains(&(key.clone(), stamp)))
     }
 
+    /// Put a dispatch on the `task_queue` of its execution's namespace.
     pub(crate) fn enqueue(&self, task_queue: String, entry: DispatchEntry) {
         if let Ok(mut state) = self.state.lock() {
             // The set and queue share a lock: a concurrent rebuild cannot insert
@@ -647,7 +652,11 @@ impl ActivityDispatchQueue {
                 .hint_gate
                 .as_ref()
                 .map(|_| execution_hint_resource(&entry.key));
-            state.queues.entry(task_queue).or_default().push_back(entry);
+            state
+                .queues
+                .entry((entry.key.namespace_id.clone(), task_queue))
+                .or_default()
+                .push_back(entry);
             // A single wake can select the wrong release and strand matching work.
             // All waiters recheck the version predicate under the queue lock.
             tokeira_storage::notify_hint!(
@@ -691,7 +700,7 @@ impl ActivityDispatchQueue {
                 .map(|_| execution_hint_resource(&entry.key));
             state
                 .queues
-                .entry(task_queue.to_owned())
+                .entry((entry.key.namespace_id.clone(), task_queue.to_owned()))
                 .or_default()
                 .push_front(entry);
             tokeira_storage::notify_hint!(
@@ -709,20 +718,23 @@ impl ActivityDispatchQueue {
         }
     }
 
-    /// Pop the first dispatch on `task_queue` that is due at `now` (its `fire_at` is
-    /// unset or `<= now`), preserving order for the rest. A not-yet-due retry
+    /// Pop the first dispatch on the namespace's `task_queue` that is due at `now`
+    /// (its `fire_at` is unset or `<= now`), preserving order for the rest. A not-yet-due retry
     /// dispatch is left in place (skipped, not removed) so a later poll past its
     /// backoff observes it; this is the pull-side of the backoff-delayed dispatch
     /// (Stage 3.2), so the runtime sweeper does not need to "release" delayed
     /// dispatches separately.
     fn dequeue_due(
         &self,
+        namespace_id: &str,
         task_queue: &str,
         now: i64,
         admitted: Option<&DeploymentVersionTarget>,
     ) -> Option<DispatchEntry> {
         let mut state = self.state.lock().ok()?;
-        let queue = state.queues.get_mut(task_queue)?;
+        let queue = state
+            .queues
+            .get_mut(&(namespace_id.to_owned(), task_queue.to_owned()))?;
         let pos = queue.iter().position(|entry| {
             entry.target.as_ref() == admitted && entry.fire_at.is_none_or(|at| at <= now)
         })?;
@@ -731,29 +743,35 @@ impl ActivityDispatchQueue {
 
     fn has_pollable_activity(
         &self,
+        namespace_id: &str,
         task_queue: &str,
         now: i64,
         admitted: Option<&DeploymentVersionTarget>,
     ) -> bool {
         self.state.lock().is_ok_and(|state| {
-            state.queues.get(task_queue).is_some_and(|queue| {
-                queue.iter().any(|entry| {
-                    entry.target.as_ref() == admitted && entry.fire_at.is_none_or(|at| at <= now)
+            state
+                .queues
+                .get(&(namespace_id.to_owned(), task_queue.to_owned()))
+                .is_some_and(|queue| {
+                    queue.iter().any(|entry| {
+                        entry.target.as_ref() == admitted
+                            && entry.fire_at.is_none_or(|at| at <= now)
+                    })
                 })
-            })
         })
     }
 
-    /// Return the earliest delayed dispatch deadline on `task_queue`.
+    /// Return the earliest delayed dispatch deadline on the namespace's `task_queue`.
     fn next_due_at(
         &self,
+        namespace_id: &str,
         task_queue: &str,
         admitted: Option<&DeploymentVersionTarget>,
     ) -> Option<i64> {
         let state = self.state.lock().ok()?;
         state
             .queues
-            .get(task_queue)?
+            .get(&(namespace_id.to_owned(), task_queue.to_owned()))?
             .iter()
             .filter(|entry| entry.target.as_ref() == admitted)
             .filter_map(|entry| entry.fire_at)
@@ -1369,6 +1387,9 @@ impl ActivityBridge {
     /// recording its start first (the way matching + `RecordActivityTaskStarted`
     /// do server-side). Returns `None` when the queue is empty.
     ///
+    /// `namespace_id` is the namespace that admission resolved for the caller.
+    /// Queues of the same name in other namespaces are never read.
+    ///
     /// Stale entries are reaped, not dispatched: a queued dispatch whose attempt
     /// has advanced, that already left `Scheduled`, or whose execution was deleted
     /// is skipped (validate-then-drop, Requirement 11.7). Pickup is awaited through
@@ -1376,11 +1397,13 @@ impl ActivityBridge {
     /// or a wait deadline.
     pub async fn poll_activity_task(
         &self,
+        namespace_id: &str,
         task_queue: &str,
         worker_identity: &str,
         admitted: Option<&DeploymentVersionTarget>,
     ) -> EdgeResult<Option<PolledActivityTask>> {
         self.poll_activity_task_with_headers(
+            namespace_id,
             task_queue,
             worker_identity,
             admitted,
@@ -1393,6 +1416,7 @@ impl ActivityBridge {
     /// (chasm/lib/activity/statemachine.go:148-151 @ v1.32.0).
     pub(crate) async fn poll_activity_task_with_headers(
         &self,
+        namespace_id: &str,
         task_queue: &str,
         worker_identity: &str,
         admitted: Option<&DeploymentVersionTarget>,
@@ -1410,7 +1434,7 @@ impl ActivityBridge {
         // skipped until its release time, so a worker cannot pick up the next attempt
         // before its backoff elapses (Stage 3.2).
         let now = self.engine.now();
-        while let Some(entry) = queue.dequeue_due(task_queue, now, admitted) {
+        while let Some(entry) = queue.dequeue_due(namespace_id, task_queue, now, admitted) {
             let snapshot = match self.engine.read_component(&entry.key).await {
                 Ok(snapshot) => snapshot,
                 // A deleted execution leaves a dangling dispatch; drop and continue.
@@ -1506,13 +1530,16 @@ impl ActivityBridge {
         Ok(None)
     }
 
-    /// Wait for a due dispatch for this queue and admitted target without claiming it.
+    /// Wait for a due dispatch for this namespace's queue and admitted target
+    /// without claiming it. Every dispatch wakes every waiter, and a waiter goes
+    /// back to waiting unless its own queue has work.
     ///
     /// The shared activity poll may cancel this wait, but never a pickup. Rechecking
     /// after registration closes the empty-check/enqueue race, including a queue's
     /// first dispatch. Both start delay and retry backoff use the CHASM clock.
     pub(crate) async fn wait_for_pollable_activity(
         &self,
+        namespace_id: &str,
         task_queue: &str,
         admitted: Option<&DeploymentVersionTarget>,
     ) -> EdgeResult<()> {
@@ -1527,10 +1554,10 @@ impl ActivityBridge {
             let dispatch_available = queue.dispatch_available.notified();
             tokio::pin!(dispatch_available);
             dispatch_available.as_mut().enable();
-            if queue.has_pollable_activity(task_queue, self.engine.now(), admitted) {
+            if queue.has_pollable_activity(namespace_id, task_queue, self.engine.now(), admitted) {
                 return Ok(());
             }
-            if let Some(due_at) = queue.next_due_at(task_queue, admitted) {
+            if let Some(due_at) = queue.next_due_at(namespace_id, task_queue, admitted) {
                 let remaining = due_at.saturating_sub(self.engine.now());
                 if remaining <= 0 {
                     return Ok(());
@@ -2549,11 +2576,16 @@ mod tests {
     #[tokio::test]
     async fn dispatch_snapshot_is_owned_ordered_and_observational() {
         let queue = ActivityDispatchQueue::new();
-        for (name, id) in [("z", "third"), ("a", "second"), ("a", "first")] {
+        for (namespace, name, id) in [
+            ("ns-2", "a", "fourth"),
+            ("ns-1", "z", "third"),
+            ("ns-1", "a", "second"),
+            ("ns-1", "a", "first"),
+        ] {
             queue.enqueue(
                 name.into(),
                 DispatchEntry {
-                    key: ExecutionKey::new("ns", id, "run"),
+                    key: ExecutionKey::new(namespace, id, "run"),
                     stamp: 1,
                     target: None,
                     fire_at: Some(42),
@@ -2568,7 +2600,12 @@ mod tests {
                 .iter()
                 .map(|entry| (entry.task_queue.as_str(), entry.key.business_id.as_str()))
                 .collect::<Vec<_>>(),
-            vec![("a", "second"), ("a", "first"), ("z", "third")]
+            vec![
+                ("a", "second"),
+                ("a", "first"),
+                ("z", "third"),
+                ("a", "fourth")
+            ]
         );
         assert_eq!(queue.snapshot(), snapshot);
         tokio::select! {
@@ -2580,7 +2617,9 @@ mod tests {
         detached[0].key.business_id = "mutated copy".into();
         assert_eq!(queue.snapshot(), snapshot);
         for entry in snapshot {
-            let picked = queue.dequeue_due(&entry.task_queue, 42, None).unwrap();
+            let picked = queue
+                .dequeue_due(&entry.key.namespace_id, &entry.task_queue, 42, None)
+                .unwrap();
             assert_eq!(picked.key, entry.key);
             assert_eq!(picked.stamp, entry.stamp);
             assert_eq!(picked.fire_at, entry.fire_at);
@@ -2626,15 +2665,15 @@ mod tests {
         };
         queue.enqueue("q".into(), entry.clone());
         queue.enqueue("q".into(), entry.clone());
-        let popped = queue.dequeue_due("q", 0, None).unwrap();
-        assert!(queue.dequeue_due("q", 0, None).is_none());
+        let popped = queue.dequeue_due("ns", "q", 0, None).unwrap();
+        assert!(queue.dequeue_due("ns", "q", 0, None).is_none());
         queue.enqueue("q".into(), entry.clone());
-        assert!(queue.dequeue_due("q", 0, None).is_none());
+        assert!(queue.dequeue_due("ns", "q", 0, None).is_none());
         queue.retry_pickup("q", popped);
-        assert!(queue.dequeue_due("q", 0, None).is_some());
+        assert!(queue.dequeue_due("ns", "q", 0, None).is_some());
         queue.forget(&entry.key);
         queue.enqueue("q".into(), entry.clone());
-        assert!(queue.dequeue_due("q", 0, None).is_some());
+        assert!(queue.dequeue_due("ns", "q", 0, None).is_some());
         queue.enqueue(
             "q".into(),
             DispatchEntry {
@@ -2643,7 +2682,7 @@ mod tests {
             },
         );
         queue.forget(&entry.key);
-        assert!(queue.dequeue_due("q", 0, None).is_none());
+        assert!(queue.dequeue_due("ns", "q", 0, None).is_none());
     }
 
     use tokeira_chasm_activity::ActivityLibrary;
@@ -3630,7 +3669,7 @@ mod tests {
             let queue = req.task_queue.clone();
             bridge.start(req).await.unwrap();
             let task = bridge
-                .poll_activity_task(&queue, "worker", target.as_ref())
+                .poll_activity_task(&key.namespace_id, &queue, "worker", target.as_ref())
                 .await
                 .unwrap()
                 .unwrap();
@@ -3669,7 +3708,7 @@ mod tests {
         let queue = req.task_queue.clone();
         bridge.start(req).await.unwrap();
         let task = bridge
-            .poll_activity_task(&queue, "worker", None)
+            .poll_activity_task(&key.namespace_id, &queue, "worker", None)
             .await
             .unwrap()
             .unwrap();
@@ -3712,13 +3751,14 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
 
         // The committed dispatch task is queued; a worker poll picks it up, which
         // records the start (Scheduled → Started) before returning the task.
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -3745,7 +3785,7 @@ mod tests {
         // The queue is drained — a second poll finds nothing.
         assert!(
             bridge
-                .poll_activity_task(&task_queue, "worker-1", None)
+                .poll_activity_task(&namespace, &task_queue, "worker-1", None)
                 .await
                 .expect("poll empty")
                 .is_none()
@@ -3757,11 +3797,12 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
 
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -3798,7 +3839,7 @@ mod tests {
         let bridge = worker_bridge();
         assert!(
             bridge
-                .poll_activity_task("idle-queue", "worker-1", None)
+                .poll_activity_task("namespace", "idle-queue", "worker-1", None)
                 .await
                 .expect("poll")
                 .is_none()
@@ -3814,11 +3855,12 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
 
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -3890,10 +3932,11 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
         bridge
-            .poll_activity_task(&task_queue, "w", None)
+            .poll_activity_task(&namespace, &task_queue, "w", None)
             .await
             .expect("poll")
             .expect("task");
@@ -3981,10 +4024,11 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
         bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -4015,10 +4059,11 @@ mod tests {
         req.start_to_close_nanos = 7 * SEC;
         req.priority = vec![1, 2];
         req.header = vec![3, 4];
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
         let task = bridge
-            .poll_activity_task(&task_queue, "w", None)
+            .poll_activity_task(&namespace, &task_queue, "w", None)
             .await
             .expect("poll")
             .expect("task");
@@ -4043,10 +4088,11 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -4078,11 +4124,12 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
 
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -4114,11 +4161,12 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
 
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -4181,11 +4229,12 @@ mod tests {
     async fn worker_respond_token_from_other_namespace_is_rejected() {
         let bridge = worker_bridge();
         let req = start_request();
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
 
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -4206,11 +4255,12 @@ mod tests {
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
+        let namespace = req.namespace_id.clone();
         let task_queue = req.task_queue.clone();
         bridge.start(req).await.expect("start");
 
         let task = bridge
-            .poll_activity_task(&task_queue, "worker-1", None)
+            .poll_activity_task(&namespace, &task_queue, "worker-1", None)
             .await
             .expect("poll")
             .expect("a queued task");
@@ -4266,7 +4316,7 @@ mod hint_tests {
                     fire_at: None,
                 },
             );
-            let entry = queue.dequeue_due("queue", 0, None).unwrap();
+            let entry = queue.dequeue_due("ns", "queue", 0, None).unwrap();
             queue.retry_pickup("queue", entry);
         })
         .await;
@@ -4283,6 +4333,6 @@ mod hint_tests {
                 }]
             );
         }
-        assert_eq!(queue.dequeue_due("queue", 0, None).unwrap().key, key);
+        assert_eq!(queue.dequeue_due("ns", "queue", 0, None).unwrap().key, key);
     }
 }

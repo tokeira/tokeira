@@ -228,7 +228,7 @@ async fn delayed_dispatch_probe(stack: &Stack) {
         .unwrap();
     let task = stack
         .bridge
-        .poll_activity_task("delayed-queue", "clock-probe", None)
+        .poll_activity_task(&key().namespace_id, "delayed-queue", "clock-probe", None)
         .await
         .unwrap()
         .unwrap();

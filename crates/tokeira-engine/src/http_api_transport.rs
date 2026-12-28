@@ -83,10 +83,10 @@ where
 
     fn call(&mut self, request: Request<Body>) -> Self::Future {
         let path = request.uri().path().to_owned();
-        // v1.31.0 registers these as GET PathPrefix routes. Its handler passes a
+        // v1.32.0 registers these as GET PathPrefix routes. Its handler passes a
         // content-type argument into the closure but never writes the header, so
         // net/http sniffs both textual documents as `text/plain; charset=utf-8`
-        // (service/frontend/openapi_http_handler.go @ v1.31.0).
+        // (service/frontend/openapi_http_handler.go @ v1.32.0).
         if request.method() == Method::GET {
             let document = if path.starts_with("/swagger.json") {
                 Some(OPENAPI_V2_JSON)
@@ -105,7 +105,7 @@ where
                 });
             }
         }
-        // grpc-gateway v2.27.1 allows HTML forms to avoid long GET URLs by
+        // grpc-gateway v2.29.0 allows HTML forms to avoid long GET URLs by
         // routing POST to GET. An explicit override is applied first; without
         // one, GET is tried only after an ordinary POST miss (`runtime/mux.go`).
         let is_form_post = request.method() == Method::POST
@@ -174,10 +174,10 @@ where
             });
         }
 
-        // v1.31.0's gRPC-Gateway reads `Grpc-Timeout` before any other header, so a
+        // v1.32.0's gRPC-Gateway reads `Grpc-Timeout` before any other header, so a
         // malformed value is refused ahead of a malformed binary header, and the call's
         // deadline runs from here, before the body is read (`annotateContext`,
-        // `runtime/context.go` @ grpc-gateway v2.27.1).
+        // `runtime/context.go` @ grpc-gateway v2.29.0).
         let timeout = match call_timeout(
             request
                 .headers()
@@ -826,7 +826,7 @@ mod tests {
     // A call's `Grpc-Timeout` reaches the service as gRPC's `grpc-timeout`, read as
     // gRPC-Gateway reads it: zero sets no deadline, a negative count has already expired,
     // and a count longer than gRPC's eight digits is still a deadline (`annotateContext`,
-    // `runtime/context.go` @ grpc-gateway v2.27.1).
+    // `runtime/context.go` @ grpc-gateway v2.29.0).
     #[tokio::test(start_paused = true)]
     async fn grpc_timeout_header_sets_the_calls_deadline() {
         let inner = MockInner::default();
@@ -1131,7 +1131,7 @@ mod tests {
 
     // The error body keeps the status's typed details whatever the details' length, so
     // whether or not Tonic's unpadded trailer would need padding
-    // (`service/frontend/http_api_server.go:287-318 @ v1.31.0`). Every field of a
+    // (`service/frontend/http_api_server.go:287-318 @ v1.32.0`). Every field of a
     // detail is rendered, including the AlreadyStarted detail's first run of the
     // chain, which v1.32.0 adds (`service/history/api/workflow_id_dedup.go:252-257`;
     // `service/frontend/http_api_server.go:303-307 @ v1.32.0`).

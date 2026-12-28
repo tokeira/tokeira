@@ -32,7 +32,7 @@ Lanes give us three valuable properties at once:
 A run actor only executes on one lane at a time, and a lane runs at most one activation per run, taking that
 run's commands in the order it accepted them. A lane does not serialise *different* runs: their activations run
 concurrently, up to the node's shared activation slots, the same per-execution exclusion Temporal keeps with one
-lock per workflow context (`ContextImpl.Lock`, `service/history/workflow/context.go @ v1.31.0`). See
+lock per workflow context (`ContextImpl.Lock`, `service/history/workflow/context.go @ v1.32.0`). See
 [lane-run-concurrency](../../.kiro/specs/lane-run-concurrency/design.md).
 
 ### 2. Low coordination overhead

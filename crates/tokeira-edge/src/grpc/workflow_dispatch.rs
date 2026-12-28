@@ -47,7 +47,7 @@ use crate::{
 };
 
 const MAX_START_REQUEST_BYTES: usize = 64 * 1024;
-// common/rpc/grpc.go @ v1.31.0 uses 128 MiB for internode receives.
+// common/rpc/grpc.go @ v1.32.0 uses 128 MiB for internode receives.
 const MAX_START_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 // Start metadata contains bounded identifiers and scalar coordinates, never
 // history or payloads. Reserve ample room beyond the 64 KiB admitted request.

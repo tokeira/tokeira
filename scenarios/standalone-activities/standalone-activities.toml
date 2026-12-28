@@ -1,4 +1,4 @@
-# Minimal tokeirad config that enables standalone (CHASM) activities for the
+# Minimal tokeirad config that sets standalone (CHASM) activities on for the
 # standalone-activities scenario. Pass it explicitly — tokeirad resolves config from
 # `--config <path>`, then the TOKEIRA_CONFIG env var, then built-in defaults; it does
 # not auto-discover this file:

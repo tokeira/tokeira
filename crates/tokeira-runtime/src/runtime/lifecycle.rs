@@ -37,9 +37,9 @@ pub(super) fn reset_sticky_task_queue(now: OffsetDateTime) -> Command {
     Command::ResetSticky(tokeira_kernel::ResetStickyRequest { now })
 }
 
-/// Temporal v1.31.0's eager-workflow-start compatibility value is enabled by
+/// Temporal v1.32.0's eager-workflow-start compatibility value is enabled by
 /// default. Keeping it pinned avoids an operator setting changing API behaviour
-/// (`common/dynamicconfig/constants.go @ v1.31.0`).
+/// (`common/dynamicconfig/constants.go @ v1.32.0`).
 const ENABLE_EAGER_WORKFLOW_START: bool = true;
 
 /// How long one attempt at a signal-with-start may keep losing races. v1.32.0's
@@ -452,7 +452,7 @@ where
     /// Start with an optional Update-with-Start fold: `Some(update_id)` swaps
     /// the submitted command for `Command::StartAndUpdate` so the run creation
     /// and the update admission commit in ONE transition (the fresh-start leg
-    /// of ExecuteMultiOperation; multioperation/api.go @ v1.31.0 admits the
+    /// of ExecuteMultiOperation; multioperation/api.go @ v1.32.0 admits the
     /// update into the new run's registry before the persistence write). All
     /// other start effects (reserved-poller sync match, timeout tracking) are
     /// identical.
@@ -480,7 +480,7 @@ where
         let eager_worker_identity = request.eager_execution_accepted.then(|| {
             // Temporal passes the request identity straight into the eager
             // WorkflowTaskStarted event; the proto string may be empty
-            // (create_workflow_util.go @ v1.31.0).
+            // (create_workflow_util.go @ v1.32.0).
             WorkerIdentity(request.request.caller_identity.clone().unwrap_or_default())
         });
         // Runtime admission owns this direct-delivery identity; never trust a
@@ -552,13 +552,13 @@ where
     }
 
     /// [`Self::start_workflow_with_policy_and_callback_limit`] for a start
-    /// that carries a refusal of Tokeira's own, of a field v1.31.0 does not
+    /// that carries a refusal of Tokeira's own, of a field v1.32.0 does not
     /// check. The refusal is answered as [`NewRunRefused`] only where the
     /// call is about to start a run, after the ID policies and before
     /// anything is written, so TERMINATE_EXISTING leaves the running workflow
     /// alone. A deduplicated request, USE_EXISTING on a running workflow and
-    /// a policy's rejection are answered as v1.31.0 answers them
-    /// (`service/history/api/startworkflow/api.go:329-347, 412-462 @ v1.31.0`).
+    /// a policy's rejection are answered as v1.32.0 answers them
+    /// (`service/history/api/startworkflow/api.go:340-359, 443-494 @ v1.32.0`).
     ///
     /// This is a client's StartWorkflowExecution, so at the same point it
     /// asks the start limit for a place and, without one, answers
@@ -608,9 +608,9 @@ where
             None => Ok(()),
         };
         let mut admitted = false;
-        // v1.31.0 applies the effective first-WFT backoff before eager gating
+        // v1.32.0 applies the effective first-WFT backoff before eager gating
         // and conflict handling, including the request-id retry path
-        // (service/history/api/startworkflow/api.go:144-158 @ v1.31.0).
+        // (service/history/api/startworkflow/api.go:144-158 @ v1.32.0).
         prepare_start_request(&mut request, true)?;
         // Bounded re-resolution loop. `resolve_conflict` is a pre-check that can
         // race a concurrent start: N starts for the same workflow id can all see
@@ -619,7 +619,7 @@ where
         // re-resolve, now seeing the committed incumbent, and apply the request's
         // WorkflowIdConflictPolicy deterministically — exactly one start wins, the
         // rest Fail→Rejected / UseExisting→attach / TerminateExisting→terminate+start
-        // (`ResolveWorkflowIDConflictPolicy @ v1.31.0`). Only a workflow whose
+        // (`ResolveWorkflowIDConflictPolicy @ v1.32.0`). Only a workflow whose
         // current run keeps changing takes more than two rounds.
         for _ in 0..START_ROUNDS {
             let resolution = self
@@ -785,8 +785,8 @@ where
     /// authoring another transition.
     ///
     /// Temporal returns it only while event 3 remains the started first
-    /// attempt (`respondToRetriedRequest`, startworkflow/api.go:538-576 @
-    /// v1.31.0). Tokeira additionally checks the absolute deadline because its
+    /// attempt (`respondToRetriedRequest`, startworkflow/api.go:571-612 @
+    /// v1.32.0). Tokeira additionally checks the absolute deadline because its
     /// non-speculative timeout sweep is coarse: elapsed work is no longer live
     /// even if the timeout transition lands on the next scan.
     async fn reconstruct_retried_eager_workflow_task(
@@ -1937,12 +1937,12 @@ where
             // the retrying WFT is started — otherwise a steady signal stream could
             // keep the close bouncing forever
             // (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()` →
-            // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.31.0).
+            // ErrWorkflowClosing, signal_workflow_util.go:63-70 @ v1.32.0).
             if self.close_attempt_tracking.contains(run_key) {
                 match self.repo.load_run(run_key).await? {
                     LoadedRun::Existing(state) if state.status.is_open() => {
-                        // v1.31.0 checks the count before closing
-                        // (`signal_workflow_util.go:53-70 @ v1.31.0`): a run at the
+                        // v1.32.0 checks the count before closing
+                        // (`signal_workflow_util.go:53-70 @ v1.32.0`): a run at the
                         // limit goes on to the kernel, whose refusal answers
                         // (`signal-update-limits` criterion 2.3). The lane claim isn't
                         // spent here, so the signal keeps its place in the run's
@@ -2001,7 +2001,7 @@ where
         }
     }
 
-    /// Clear a run's sticky affinity (`ResetStickyTaskQueue` @ v1.31.0;
+    /// Clear a run's sticky affinity (`ResetStickyTaskQueue` @ v1.32.0;
     /// sticky raise S5). Any pending sticky-dispatched WFT keeps its
     /// schedule-to-start deadline — the reset only drops the affinity, so a
     /// parked sticky task still times out onto the normal queue.
@@ -2352,15 +2352,15 @@ where
         {
             // Attempt 1 keeps its schedule, including after an attempt reset:
             // applying initial_interval would introduce a spurious delay
-            // (service/history/workflow/activity.go:238-239 @ v1.31.0).
+            // (service/history/workflow/activity.go:229-230 @ v1.32.0).
             let backoff_for = |policy: Option<&tokeira_types::RetryPolicy>| -> Duration {
                 if activity.attempt <= 1 {
                     Duration::ZERO
                 } else {
                     // Options updates recompute for the current attempt, one
                     // exponential step beyond the delay that scheduled it
-                    // (service/history/workflow/activity.go:241,
-                    // common/backoff/retry.go:183-185 @ v1.31.0).
+                    // (service/history/workflow/activity.go:232,
+                    // common/backoff/retry.go:178-183 @ v1.32.0).
                     policy
                         .map(|policy| crate::retry::compute_retry_backoff(policy, activity.attempt))
                         .unwrap_or(Duration::ZERO)
@@ -2377,7 +2377,7 @@ where
             // A timeout does not advance the completion timestamp, so undoing
             // the previous backoff would recover the wrong anchor. Nil reads as
             // the Unix epoch; attempt 1 and nonpositive intervals keep ScheduledTime
-            // (service/history/workflow/activity.go:238-251 @ v1.31.0).
+            // (service/history/workflow/activity.go:229-242 @ v1.32.0).
             let scheduled_at = if activity.attempt > 1 && new_backoff.is_positive() {
                 deadline_after(
                     activity
@@ -2993,8 +2993,8 @@ where
 
 /// Match the history service's replacement event independently of the caller.
 /// The request identity remains caller-selected for durable deduplication.
-/// See service/history/api/workflow_id_dedup.go:202-231 and
-/// common/payloads/payloads.go:15-19 @ v1.31.0.
+/// See service/history/api/workflow_id_dedup.go:207-236 and
+/// common/payloads/payloads.go:15-19 @ v1.32.0.
 pub(crate) fn replacement_termination(
     new_run_id: RunId,
     request: RequestContext,
@@ -3034,7 +3034,7 @@ fn prepare_start_request(request: &mut StartRequest, allow_eager_response: bool)
     // Callback links already carry their correlation onto the started event's
     // callback attributes. Temporal removes equal outer links at admission,
     // before retries/continue-as-new inherit the accepted original inputs
-    // (service/frontend/workflow_handler.go:dedupLinksFromCallbacks @ v1.31.0).
+    // (service/frontend/workflow_handler.go:dedupLinksFromCallbacks @ v1.32.0).
     request.links.retain(|link| {
         !request.completion_callbacks.iter().any(|callback| {
             matches!(callback.spec, tokeira_kernel::CallbackSpec::Nexus { .. })
@@ -3093,9 +3093,9 @@ fn apply_client_cron_signal_backoff(request: &mut SignalWithStartRequest) -> Res
 }
 
 /// Choose a re-dispatch time within the half-open interval `[now, now + jitter)`
-/// when a positive jitter window is supplied, matching v1.31.0's
+/// when a positive jitter window is supplied, matching v1.32.0's
 /// `scheduleTime = now + rand.Int63n(jitter)` for unpause/reset
-/// (`service/history/workflow/activity.go:368-370 @ v1.31.0`). The publisher then
+/// (`service/history/workflow/activity.go:367-369 @ v1.32.0`). The publisher then
 /// holds the offer until this instant. Drawing from the stack source keeps reset
 /// and unpause scheduling reproducible alongside its identities; production
 /// retains UUID v4 entropy. Zero or absent jitter consumes no entropy.
@@ -4078,8 +4078,8 @@ mod tests {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DuplicateOrder {
     /// A repeat of a request the run already applied succeeds whatever the
-    /// refusal, as for SignalWorkflowExecution (`signalworkflow/api.go:40-66 @
-    /// v1.31.0`).
+    /// refusal, as for SignalWorkflowExecution (`signalworkflow/api.go:45-71 @
+    /// v1.32.0`).
     BeforeRefusals,
     /// The refusals stand, as for SignalWithStart's signal to a running run
     /// (`signal_with_start_workflow.go:319-339 @ v1.32.0`).

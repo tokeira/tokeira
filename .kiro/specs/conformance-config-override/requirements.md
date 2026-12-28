@@ -125,7 +125,7 @@ observable effect is inside a conformance build.
   overrides are labelled in test output and listed at the end of each run.
 - An initial wired key (`MaxBufferedQueryCount`) proving the loop, then incremental wiring of
   page-size, long-poll interval, and the reported-problems threshold (unblocking Tier 3.22 leaf 4).
-- Callback admission limits and the structured `component.callbacks.allowedAddresses` rule list are
+- Callback admission limits and the structured `callback.allowedAddresses` rule list are
   wired at the edge for Tier 5.32. The structured form is conformance-only transport; it does not add
   a production config field.
 
@@ -184,8 +184,8 @@ so an override is Unsupported until enforcement lands under another spec.
 | `system.numConsecutiveWorkflowTaskProblemsToTriggerSearchAttribute` (5) | reported-problems (runtime, `reported_problems_threshold()` live-read) | **Overridable — wired (Tier 3.22 proving consumer)** | leaf 4 un-skipped; threshold read live at the derive-on-read consult site (0→2 mid-run). Accessor landed; live two-run verification tracked separately |
 | `frontend.callbackURLMaxLength` (1000) | callback admission (edge) | **Overridable — Tier 5.32** | live-read before validating each Nexus callback URL |
 | `frontend.callbackHeaderMaxLength` (8192) | callback admission (edge) | **Overridable — Tier 5.32** | live-read before validating aggregate callback header size |
-| `system.maxCallbacksPerWorkflow` (32) | callback admission (edge) | **Overridable — Tier 5.32** | live-read before per-callback validation |
-| `component.callbacks.allowedAddresses` | callback admission (edge) | **Overridable — Tier 5.32, structured JSON** | fork serializes the v1.31.0 address-rule list as JSON; production policy remains a separate decision |
+| `callback.maxPerExecution` (2000) | callback admission (edge) | **Overridable — Tier 5.32** | live-read before per-callback validation |
+| `callback.allowedAddresses` | callback admission (edge) | **Overridable — Tier 5.32, structured JSON** | fork serializes the v1.32.0 address-rule list as JSON; production policy remains a separate decision |
 | `history.workflowIdReuseMinimalInterval` (1s) | `CONTINUE_AS_NEW_MIN_INTERVAL` (kernel) | **Kernel-excluded** | separate decision (independent-run build or kernel→runtime move) |
 | `history.maximumBufferedEventsBatch` (100) | `MAX_BUFFERED_EVENTS` (kernel) | **Kernel-excluded** | no corpus leaf overrides it today |
 | `limit.blobSize.error`, `limit.blobSize.warn`, `limit.memoSize.error`, `limit.memoSize.warn`, `frontend.searchAttributesNumberOfKeysLimit`, `frontend.searchAttributesSizeOfValueLimit`, `frontend.searchAttributesTotalSizeLimit` | `grpc/payload_limits.rs` accessors (edge); `workflow_task_completion_limits` (runtime) | **Overridable** | admission checks from [payload-admission-limits](../payload-admission-limits/bugfix.md), and a workflow task's commands from [workflow-task-command-limits](../workflow-task-command-limits/bugfix.md); production builds compile v1.31.0's values |
@@ -403,9 +403,10 @@ so that the loop is validated before breadth is added.
    observed live), once the reported-problems feature itself exists.
 4. Each newly wired key SHALL be reflected in the override-target policy table (this document) so the
    supported set is auditable.
-5. THE callback URL/header/count limits and `component.callbacks.allowedAddresses` SHALL be read live
-   by callback admission in the edge; WHEN no conformance override exists THE three limits SHALL use
-   the v1.31.0 defaults and the production allowed-address posture SHALL remain unchanged.
+5. THE callback URL/header/count limits and `callback.allowedAddresses` SHALL be read live by callback
+   admission in the edge; WHEN no conformance override exists THE three limits SHALL use the v1.32.0
+   defaults (1,000 bytes, 8,192 bytes and, by `callback.maxPerExecution`, 2,000 callbacks) and the
+   production allowed-address posture SHALL remain unchanged.
 
 ## Requirement 8 — Non-regression and testing
 

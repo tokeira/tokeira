@@ -17,7 +17,7 @@
 //! ## Lazy resolution and the two-state field
 //!
 //! Mirroring upstream CHASM's `fieldInternal` (`field.go`,
-//! `field_internal.go @ v1.31.0`), a [`Field`] has two non-empty states: an
+//! `field_internal.go @ v1.32.0`), a [`Field`] has two non-empty states: an
 //! **in-memory value** or a **[`NodeHandle`]** identifying a persisted child.
 //! Keeping the linkage separate from the value avoids requiring every child to
 //! be materialized when its owner is decoded (Requirement 2.7; foundation §1).
@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 /// A path-segment link to a field's persisted tree node.
 ///
 /// Upstream this is the `*Node` pointer inside `fieldInternal`
-/// (`field_internal.go @ v1.31.0`): an *attached* field does not store its value
+/// (`field_internal.go @ v1.32.0`): an *attached* field does not store its value
 /// inline, it points at the child node and the value is deserialized lazily on
 /// access. This handle carries only the **path segment** naming the child under
 /// its owning component. It preserves that identity without retaining a tree or
@@ -68,7 +68,7 @@ impl NodeHandle {
 }
 
 /// The two-state interior of a [`Field`], mirroring upstream `fieldInternal`
-/// (`field_internal.go @ v1.31.0`). A field is empty iff it holds neither an
+/// (`field_internal.go @ v1.32.0`). A field is empty iff it holds neither an
 /// in-memory value nor a node link.
 #[derive(Debug, Serialize, Deserialize)]
 enum FieldState<T> {
@@ -106,7 +106,7 @@ pub struct Field<T> {
 impl<T> Field<T> {
     /// Construct a field holding an in-memory `value` not yet attached to a node
     /// (the state produced inside a transition before close). Mirrors upstream
-    /// `NewDataField`/`NewComponentField` (`field.go @ v1.31.0`).
+    /// `NewDataField`/`NewComponentField` (`field.go @ v1.32.0`).
     pub fn with_value(value: T) -> Self {
         Self {
             state: FieldState::Value(value),
@@ -115,7 +115,7 @@ impl<T> Field<T> {
 
     /// Construct a field linked to its persisted node. The value is resolved
     /// lazily against the tree on access. Mirrors `newFieldInternalWithNode`
-    /// (`field_internal.go @ v1.31.0`).
+    /// (`field_internal.go @ v1.32.0`).
     pub fn attached(handle: NodeHandle) -> Self {
         Self {
             state: FieldState::Node(handle),
@@ -130,7 +130,7 @@ impl<T> Field<T> {
     }
 
     /// True iff the field holds neither an in-memory value nor a node link
-    /// (`fieldInternal.isEmpty @ v1.31.0`). A node-backed field is **not** empty:
+    /// (`fieldInternal.isEmpty @ v1.32.0`). A node-backed field is **not** empty:
     /// its value lives in the tree.
     pub fn is_empty(&self) -> bool {
         matches!(self.state, FieldState::Empty)
@@ -285,11 +285,11 @@ impl<K: Ord, T> Map<K, T> {
 /// [`Map`], its parent pointer must skip past the intervening map node(s) to the
 /// nearest ancestor that is an actual component. This skip-map-nodes ancestry walk
 /// is the one non-obvious behaviour of the parent pointer and is reproduced from
-/// `parent_pointer.go @ v1.31.0` (the upstream `Get` loops while `parent.isMap()`).
+/// `parent_pointer.go @ v1.32.0` (the upstream `Get` loops while `parent.isMap()`).
 ///
 /// A `ParentPtr` is **never serialized as a value** — it is resolved against the
 /// live tree, and is only initialized **after** the transition that creates the
-/// owning component completes (`parent_pointer.go @ v1.31.0`). Hence it derives
+/// owning component completes (`parent_pointer.go @ v1.32.0`). Hence it derives
 /// only `Debug`, not `Serialize`/`Deserialize`. The walk itself is performed by the
 /// node tree (task 5.1); this type models the linkage (the "current node" anchor)
 /// the walk starts from.

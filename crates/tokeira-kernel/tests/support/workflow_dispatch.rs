@@ -32,7 +32,7 @@ proptest! {
             let transition = match action {
                 0 => {
                     // Intervening pause/options history converts a transient
-                    // task back to attempt 1 when it starts (v1.31.0).
+                    // task back to attempt 1 when it starts (v1.32.0).
                     let start_attempt = if old.attempt > 1 && old.scheduled_event_id != state.last_event_id + 1 { 1 } else { old.attempt };
                     let started = kernel.apply(LoadedRun::Existing(state.clone()), offer.clone()).unwrap();
                     let repeated = kernel.apply(LoadedRun::Existing(started.next_state.clone()), offer);

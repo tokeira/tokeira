@@ -1,6 +1,6 @@
 //! `signal-update-limits`: the kernel counts a run's signals once each and
 //! refuses one at the signal limit, checks an update's in-flight count, total
-//! and in-flight payload in Temporal v1.31.0's order, refuses a worker's
+//! and in-flight payload in Temporal v1.32.0's order, refuses a worker's
 //! message about an update the run doesn't hold at the total limit, and
 //! rebuilds both counts when it replays a copied history.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
@@ -419,7 +419,7 @@ proptest! {
         );
     }
 
-    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.31.0 answers it
+    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.32.0 answers it
     #[test]
     fn a_signal_is_refused_exactly_at_the_limit(
         offset in -3i64..=3,
@@ -442,7 +442,7 @@ proptest! {
         }
     }
 
-    // Feature: signal-update-limits, Property 4: Update admission matches v1.31.0's
+    // Feature: signal-update-limits, Property 4: Update admission matches v1.32.0's
     #[test]
     fn update_admission_matches_v1_31_0(
         accepted_updates in 0usize..14,
@@ -517,7 +517,7 @@ proptest! {
         }
     }
 
-    // Feature: signal-update-limits, Property 5: Updates are counted as v1.31.0 counts them
+    // Feature: signal-update-limits, Property 5: Updates are counted as v1.32.0 counts them
     #[test]
     fn updates_are_counted_as_v1_31_0_counts_them(
         rounds in prop::collection::vec(0u8..3, 1..8),
@@ -631,7 +631,7 @@ proptest! {
     }
 }
 
-/// Two re-admissions in one completion each count in flight, as v1.31.0's
+/// Two re-admissions in one completion each count in flight, as v1.32.0's
 /// registry holds the first while it handles the second.
 #[test]
 fn each_resurrection_counts_toward_the_next() {

@@ -1,5 +1,5 @@
 //! Protobuf-encoded sizes of the run's stored memo and search attributes, as
-//! Temporal v1.31.0 measures them (`workflow-task-command-limits` criterion
+//! Temporal v1.32.0 measures them (`workflow-task-command-limits` criterion
 //! 2.12), and of the payloads a buffered event carries (`run-growth-limits`
 //! criterion 2.9).
 //!
@@ -93,15 +93,15 @@ pub fn headers_encoded_len(headers: &Headers) -> usize {
 }
 
 /// A failure's encoded size. The kernel keeps a failure as a payload whose data
-/// is the encoded `Failure`, which is what v1.31.0's event holds.
+/// is the encoded `Failure`, which is what v1.32.0's event holds.
 fn failure_len(failure: &Payload) -> usize {
     failure.data.len()
 }
 
 /// The size of the payloads a buffered event carries: its input, result,
-/// details, failure and header. v1.31.0 sums each buffered event's whole
-/// encoded size (`SizeInBytesOfBufferedEvents`, event_store.go:120-129 @
-/// v1.31.0). The kernel holds domain events, and their payloads are what make
+/// details, failure and header. v1.32.0 sums each buffered event's whole
+/// encoded size (`SizeInBytesOfBufferedEvents`, event_store.go:150-159 @
+/// v1.32.0). The kernel holds domain events, and their payloads are what make
 /// them large, so this errs low by each event's other fields.
 ///
 /// The match is exhaustive, so a new event kind doesn't compile until it is
@@ -249,9 +249,9 @@ pub fn search_attribute_payload_size(value: &SearchAttrValue) -> PayloadSize {
     }
 }
 
-/// The run's search attributes after `patch`, as v1.31.0's `ValidateSize`
-/// measures the merged map (`workflow_task_completed_handler.go:1250-1264 @
-/// v1.31.0`): each value's data length by key, and the map's encoded size.
+/// The run's search attributes after `patch`, as v1.32.0's `ValidateSize`
+/// measures the merged map (`workflow_task_completed_handler.go:1362-1376 @
+/// v1.32.0`): each value's data length by key, and the map's encoded size.
 /// A field the patch sets is measured as the edge measured it in `set_fields`,
 /// or from its value when the edge didn't measure it.
 pub fn merged_search_attribute_sizes(
@@ -290,8 +290,8 @@ pub fn merged_search_attribute_sizes(
     (values, total)
 }
 
-/// The run's memo after `patch`, measured as v1.31.0 measures the merged memo
-/// (`workflow_task_completed_handler.go:1301-1311 @ v1.31.0`). A field the
+/// The run's memo after `patch`, measured as v1.32.0 measures the merged memo
+/// (`workflow_task_completed_handler.go:1413-1423 @ v1.32.0`). A field the
 /// patch sets is measured as the edge measured it in `set_fields`, or from its
 /// payload when the edge didn't measure it.
 pub fn merged_memo_encoded_len(
@@ -324,10 +324,10 @@ pub fn merged_memo_encoded_len(
         .sum()
 }
 
-/// The length of Go's `json.Marshal` of `versions`, which v1.31.0 measures the
+/// The length of Go's `json.Marshal` of `versions`, which v1.32.0 measures the
 /// `TemporalUsedWorkerDeploymentVersions` list by against the search-attribute
-/// value limit (`saveUsedDeploymentVersions`, `mutable_state_impl.go:3696-3722 @
-/// v1.31.0`; `used-deployment-versions` criterion 2.3).
+/// value limit (`saveUsedDeploymentVersions`, `mutable_state_impl.go:3960-3986 @
+/// v1.32.0`; `used-deployment-versions` criterion 2.3).
 pub fn used_deployment_versions_len(versions: &[String]) -> usize {
     if versions.is_empty() {
         return "[]".len();
@@ -342,8 +342,8 @@ pub fn used_deployment_versions_len(versions: &[String]) -> usize {
 
 /// A string's length between the quotes of Go's JSON. Go escapes `<`, `>`, `&`,
 /// U+2028 and U+2029, which JSON allows bare, and has had short escapes for `\b`
-/// and `\f` since Go 1.22 (`encoding/json`'s `appendString`; v1.31.0 builds with
-/// Go 1.26.2).
+/// and `\f` since Go 1.22 (`encoding/json`'s `appendString`; v1.32.0 builds with
+/// Go 1.26.8).
 fn go_json_escaped_len(value: &str) -> usize {
     value
         .chars()

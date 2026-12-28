@@ -640,7 +640,7 @@ impl StartActivityExecutor {
 
     /// Resolve the namespace's name for the unregistered-key refusal, which
     /// names the namespace as the public start does
-    /// (`common/searchattribute/mapper.go:173-207 @ v1.31.0`). Without a
+    /// (`common/searchattribute/mapper.go:185-219 @ v1.32.0`). Without a
     /// handle the refusal carries the namespace's ID.
     pub fn with_namespaces(mut self, namespaces: Arc<dyn NamespaceCache>) -> Self {
         self.namespaces = Some(namespaces);

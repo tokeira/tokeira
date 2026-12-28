@@ -409,7 +409,7 @@ fn schedule_generated(index: usize, scheduled: &Scheduled) -> WorkflowCommand {
         request_eager_execution: false,
         use_workflow_build_id: false,
         retry_policy: Some(RetryPolicy {
-            // A zero uncapped interval stops retries (service/history/workflow/retry.go:100-107 @ v1.31.0).
+            // A zero uncapped interval stops retries (service/history/workflow/retry.go:99-106 @ v1.32.0).
             initial_interval: Duration::nanoseconds(1),
             backoff_coefficient: 1.0,
             maximum_interval: None,

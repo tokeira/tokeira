@@ -107,7 +107,7 @@ A missed offer leaves the row available to the next pass.
 - *Today:* spawned by `DispatchOp::StartChildWorkflow`. A transient error becomes a failed start, and a failed confirmation is only logged (`handle_start_child_workflow` in `crates/tokeira-runtime/src/publisher.rs`). The start is lost on a crash.
 - *Discoverer · executor:* the parent's shard owner · an operation executor.
 - *Incarnation · dedup identity:* the initiated event id · a request id derived from the parent run and the initiated id.
-- *Remover · retry authority:* the parent's started or start-failed transition · the executor, in memory. A failure is recorded only where v1.31.0 records one, for an existing workflow or a missing namespace; transient errors are retried (`service/history/transfer_queue_active_task_executor.go:1050-1074 @ v1.31.0`).
+- *Remover · retry authority:* the parent's started or start-failed transition · the executor, in memory. A failure is recorded only where v1.32.0 records one, for an existing workflow, a missing namespace or an invalid versioning override; transient errors are retried (`service/history/transfer_queue_active_task_executor.go:950-959, 1113-1142 @ v1.32.0`).
 
 **External signal and cancellation.** Derived: `run_operation`.
 
@@ -148,14 +148,14 @@ A missed offer leaves the row available to the next pass.
 
 ### Consequences of a close or reset, in the same execution home
 
-**Successor run: continue-as-new, retry or cron.** Implemented: written in the close's own transaction, as v1.31.0 does (`updateWorkflowExecutionTx`, `common/persistence/sql/execution.go:360-439 @ v1.31.0`). Both runs share an execution home, so this needs only admission on the execution home and a commit that writes two runs; no data moves. An explicit DSQL size refusal alone permits the separate-start fallback; no `run_intent` repair is added here.
+**Successor run: continue-as-new, retry or cron.** Implemented: written in the close's own transaction, as v1.32.0 does (`updateWorkflowExecutionTx`, `common/persistence/sql/execution.go:360-439 @ v1.32.0`). Both runs share an execution home, so this needs only admission on the execution home and a commit that writes two runs; no data moves. An explicit DSQL size refusal alone permits the separate-start fallback; no `run_intent` repair is added here.
 
 - *Today:* both runs and the current-run pointer commit together. The size fallback commits the close alone, then spawns the already-built start past drain admission; its two-transaction gap remains exceptional.
 - *Discoverer · executor:* the successor is immediately discoverable as a committed run; the closing lane publishes its first dispatch, and recovery rebuilds missed effects.
 - *Incarnation · dedup identity:* the successor run id · the request id `continue-as-new:{predecessor}:{successor}`, already in use.
 - *Remover · retry authority:* nothing to remove for the pair · the closing lane retries both on conflict, preserving successor identity. The fallback start uses its lane's bounded OCC retries.
 
-**Reset follow-up.** Target: written with the reset and the new run in one transaction, as v1.31.0 applies post-reset operations before it persists (`service/history/ndc/workflow_resetter.go:239-247, 414 @ v1.31.0`). It has the same home and the same prerequisites as a successor. Until then: intent, with a `run_intent` row on the base run.
+**Reset follow-up.** Target: written with the reset and the new run in one transaction, as v1.32.0 applies post-reset operations before it persists (`service/history/ndc/workflow_resetter.go:260-268, 481 @ v1.32.0`). It has the same home and the same prerequisites as a successor. Until then: intent, with a `run_intent` row on the base run.
 
 - *Today:* spawned by the lane after the reset: post-reset options, then the fork-point failure with the reapplied events. Lost on a crash or an error.
 - *Discoverer · executor, remover · retry authority:* as for a successor.
@@ -240,7 +240,7 @@ never:     WHERE key > durable_cursor
 ```
 
 - **Continuation lives inside one pass.** A row committed late with a better key is at the head on the next pass. One with a worse key isn't due yet.
-- **Paging past held rows** stops a head full of in-flight or version-pinned rows from hiding servable work. v1.31.0 avoids the same problem with a physical queue per version within each partition (`service/matching/physical_task_queue_key.go:24-42 @ v1.31.0`). `activity_dispatch` is already indexed by deployment and build id (V027), and `workflow_dispatch` should be too. Measurement decides whether routing-class index ranges replace paging.
+- **Paging past held rows** stops a head full of in-flight or version-pinned rows from hiding servable work. v1.32.0 avoids the same problem with a physical queue per version within each partition (`service/matching/physical_task_queue_key.go:24-42 @ v1.32.0`). `activity_dispatch` is already indexed by deployment and build id (V027), and `workflow_dispatch` should be too. Measurement decides whether routing-class index ranges replace paging.
 - **Notification** after the commit is the fast path. Losing one costs at most one pass period. On a queue whose waiting polls all have offers, a workflow task's next pass starts once the offers from storage are taken or have expired, which they do after 5 seconds.
 - **Waiting workflow tasks.** The workers set the pace at which a pile
   drains, not the pass period. A pass that stops with tasks left is
@@ -282,7 +282,7 @@ acquire lease ─▶ fenced ─▶ reconcile derived rows ─▶ serving ─▶ 
 ```
 
 - **Invariants while serving, for derived rows:** `WantedRowsExist(shard)`, so no row the state wants is missing, and `RowsAreWanted(shard)`, so no row is stale. Both may be false during acquisition or migration, and both must hold before a shard serves.
-- **The two failures differ.** A missing row can stop work for ever, so `WantedRowsExist` is what liveness rests on. A stale dispatch row costs only an offer that the start transition rejects. A stale operation row is not harmless: it could start a child or send a signal the run no longer wants. So every operation executor re-checks the source's committed state before it acts, as v1.31.0's transfer executors do. That leaves the same narrow race v1.31.0 accepts, where the source changes between the check and the act.
+- **The two failures differ.** A missing row can stop work for ever, so `WantedRowsExist` is what liveness rests on. A stale dispatch row costs only an offer that the start transition rejects. A stale operation row is not harmless: it could start a child or send a signal the run no longer wants. So every operation executor re-checks the source's committed state before it acts, as v1.32.0's transfer executors do. That leaves the same narrow race v1.32.0 accepts, where the source changes between the check and the act.
 - **Tokeira already has this shape.** A shard stays `Sweeping`, refusing commands, until its sweep succeeds (`ShardState` in `crates/tokeira-runtime/src/shard.rs`). The sweep gains the reconcile step.
 - **Intent rows are never reconciled.** A new owner finds them by scanning its shards' `run_intent` rows.
 - **Retention** mustn't delete a run while it has intent rows.
@@ -325,17 +325,17 @@ Expect a small net cost in steady state: about one more statement for each workf
 
 ## What this takes from Temporal, and what it doesn't
 
-Behavioural parity with v1.31.0 stays the goal wherever users can observe it: start fences, which failures are recorded, retry rules and timeouts. The mechanism is deliberately different.
+Behavioural parity with v1.32.0 stays the goal wherever users can observe it: start fences, which failures are recorded, retry rules and timeouts. The mechanism is deliberately different.
 
-| Concern | Temporal v1.31.0 | This design |
+| Concern | Temporal v1.32.0 | This design |
 |---|---|---|
 | Where intent lives | Immutable task rows in per-category queues (transfer, timer, visibility), each with a task id | Mutable rows holding the current desired state, at most one per slot |
-| How work is found | Queue readers load task-id ranges and advance ack levels (`service/history/queues/queue_base.go`, `reader.go @ v1.31.0`) | Level-triggered passes from the head, with no durable cursor anywhere |
+| How work is found | Queue readers load task-id ranges and advance ack levels (`service/history/queues/queue_base.go`, `reader.go @ v1.32.0`) | Level-triggered passes from the head, with no durable cursor anywhere |
 | Stale work | A task is loaded, checked against mutable state, then dropped | The row disappears when the need does |
-| Waiting tasks | Matching persists them again in its own task tables (`service/matching/task_writer.go @ v1.31.0`) | The row is the backlog |
-| Retries | Executables are rescheduled, and a dead-letter queue takes those that keep failing (`service/history/queues/executable.go`, `dlq_writer.go @ v1.31.0`) | Executor memory, or attempts the run records |
-| Start fence | Scheduled event id, stamp and request id (`service/history/api/recordworkflowtaskstarted/api.go:69-111 @ v1.31.0`) | The same identities: `logical_seq`, attempt and stamp |
-| Successor runs | The same transaction, since every run of a workflow id shares a shard (`common/persistence/sql/execution.go:360-439 @ v1.31.0`) | Every run of a workflow id already shares an execution home. The same transaction follows once admission uses that home and a commit can write two runs. Until then, an intent row and an idempotent start. |
+| Waiting tasks | Matching persists them again in its own task tables (`service/matching/task_writer.go @ v1.32.0`) | The row is the backlog |
+| Retries | Executables are rescheduled, and a dead-letter queue takes those that keep failing (`service/history/queues/executable.go`, `dlq_writer.go @ v1.32.0`) | Executor memory, or attempts the run records |
+| Start fence | Scheduled event id, stamp and request id (`service/history/api/recordworkflowtaskstarted/api.go:69-111 @ v1.32.0`) | The same identities: `logical_seq`, attempt and stamp |
+| Successor runs | The same transaction, since every run of a workflow id shares a shard (`common/persistence/sql/execution.go:360-439 @ v1.32.0`) | Every run of a workflow id already shares an execution home. The same transaction follows once admission uses that home and a commit can write two runs. Until then, an intent row and an idempotent start. |
 
 The closer analogy is a level-triggered controller: an event prompts a look, and a periodic resync makes sure that a missed event costs latency, never correctness.
 

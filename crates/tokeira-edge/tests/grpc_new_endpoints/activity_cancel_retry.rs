@@ -364,8 +364,8 @@ async fn started_activity() -> (
 #[tokio::test]
 async fn model_requested_retry_delay_reaches_runtime_by_token_and_id() {
     // The outer application's delay replaces the policy interval AND maximum:
-    // service/history/workflow/retry.go:56-68,96-112 and
-    // service/history/workflow/mutable_state_impl.go:6300-6317 @ v1.31.0.
+    // service/history/workflow/retry.go:55-67,95-111 and
+    // service/history/workflow/mutable_state_impl.go:6824-6841 @ v1.32.0.
     for by_id in [false, true] {
         for delay in [
             prost_types::Duration {
@@ -432,7 +432,7 @@ async fn model_requested_retry_delay_reaches_runtime_by_token_and_id() {
 async fn model_unsolicited_cancel_by_token_and_id_leaves_activity_open() {
     // Token validation precedes the durable cancel-bit check, which changes no state:
     // service/history/api/respondactivitytaskcanceled/api.go:81-95 and
-    // service/history/consts/const.go:48-49 @ v1.31.0.
+    // service/history/consts/const.go:48-49 @ v1.32.0.
     for by_id in [false, true] {
         let (store, grpc, run_id, token, run_key) = started_activity().await;
         let before = store.load_run(run_key).await.unwrap();

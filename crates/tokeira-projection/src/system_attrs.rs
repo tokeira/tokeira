@@ -2,7 +2,7 @@
 //!
 //! The projection plane owns search-attribute typing because both the write-side
 //! sink and read-side filter compiler need the same registry contract. These
-//! tables mirror Temporal's v1.31.0 `sadefs` catalog so the edge can report the
+//! tables mirror Temporal's v1.32.0 `sadefs` catalog so the edge can report the
 //! same legal keys while projection can seed predefined attributes before
 //! workflow histories start upserting them.
 
@@ -20,7 +20,7 @@ pub enum StandardSearchAttrCategory {
     Predefined,
 }
 
-/// One standard search-attribute definition from Temporal v1.31.0.
+/// One standard search-attribute definition from Temporal v1.32.0.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StandardSearchAttr {
     /// Public search-attribute name accepted by Temporal visibility queries.
@@ -31,13 +31,13 @@ pub struct StandardSearchAttr {
     pub category: StandardSearchAttrCategory,
 }
 
-/// Standard attributes returned by `NameTypeMap.System()` in Temporal v1.31.0.
+/// Standard attributes returned by `NameTypeMap.System()` in Temporal v1.32.0.
 ///
 /// `NameTypeMap.System()` merges `sadefs.System()` and `sadefs.Predefined()`;
 /// WorkflowService `GetSearchAttributes` returns `.All()`, and OperatorService
 /// `ListSearchAttributes` returns `.System()` as `system_attributes`
 /// (`common/searchattribute/name_type_map.go` and
-/// `service/frontend/operator_handler.go:499 @ v1.31.0`).
+/// `service/frontend/operator_handler.go:499 @ v1.32.0`).
 pub const STANDARD_SEARCH_ATTRIBUTES: &[StandardSearchAttr] = &[
     StandardSearchAttr {
         name: "WorkflowId",
@@ -212,7 +212,7 @@ pub const STANDARD_SEARCH_ATTRIBUTES: &[StandardSearchAttr] = &[
 /// resolves them before consulting the custom registry, matching Temporal's
 /// split between column-backed `sadefs.System()` fields and map-backed
 /// `sadefs.Predefined()` fields (`common/searchattribute/sadefs/constants.go
-/// @ v1.31.0`).
+/// @ v1.32.0`).
 pub async fn seed_predefined_search_attributes<S>(
     store: &S,
     namespace_id: NamespaceId,

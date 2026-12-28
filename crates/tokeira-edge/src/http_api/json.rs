@@ -535,7 +535,7 @@ mod tests {
     /// A JSON field mask names its paths in lowerCamel, as protojson reads
     /// it: each is turned into the proto name the gRPC call requires, and a
     /// JSON path that already holds `_` is refused
-    /// (google.golang.org/protobuf v1.36.10 encoding/protojson
+    /// (google.golang.org/protobuf v1.36.11 encoding/protojson
     /// `unmarshalFieldMask`). So an HTTP caller's
     /// `priority.priorityKey` reaches UpdateWorkflowExecutionOptions as
     /// `priority.priority_key`.

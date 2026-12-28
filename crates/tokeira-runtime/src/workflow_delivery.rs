@@ -387,7 +387,7 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
     }
     async fn deployment_changed(&self, offer: &WorkflowOffer) -> Result<bool, WorkflowOfferError> {
         // getPhysicalQueuesForAdd, service/matching/task_queue_partition_manager.go
-        // @ v1.31.0: pinned sticky tasks return before deployment comparison;
+        // @ v1.32.0: pinned sticky tasks return before deployment comparison;
         // assigned builds bypass it, and a nil target is not unavailability.
         let target = self.routing_target(offer).await?;
         Ok(offer.directive.behavior != VersioningBehavior::Pinned
@@ -405,7 +405,7 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
         published_deployment_change: Option<bool>,
     ) -> Result<Option<StickyUnavailableReason>, WorkflowOfferError> {
         // AddWorkflowTask checks stickyWorkerAvailable before pm.AddTask reaches
-        // deployment routing (service/matching/matching_engine.go @ v1.31.0).
+        // deployment routing (service/matching/matching_engine.go @ v1.32.0).
         // Missing pollers therefore remain unavailable when policy reads fail.
         let origin = offer
             .hint
@@ -559,7 +559,7 @@ impl<R: RunRepository + 'static> WorkflowDelivery<R> {
         offer.hint.task.sticky_preferred = None;
         offer.hint.task.normal_queue = None;
         // History retries with the sticky TTL; arrival and fallback do not renew it
-        // (service/history/transfer_queue_active_task_executor.go @ v1.31.0).
+        // (service/history/transfer_queue_active_task_executor.go @ v1.32.0).
         offer.hint.task.sticky_deadline = Some(origin.deadline);
         Ok(Some(offer))
     }

@@ -282,7 +282,7 @@ harness can still drive test-sized thresholds.
 #### Acceptance Criteria
 
 3.1 THE runtime SHALL resolve the Size Threshold, Count Threshold, and Update Threshold
-from Pinned Constants equal to the v1.31.0 defaults before each start command.
+from Pinned Constants equal to the v1.32.0 defaults before each start command.
 
 3.2 WHERE the runtime is built with the `conformance` feature, THE runtime SHALL read the
 four keys in the Field Policy through the override read seam, falling back to the Pinned
@@ -294,7 +294,7 @@ change that adds their accessors.
 3.4 WHEN the runtime is built without the `conformance` feature, THE accessors SHALL
 return the Pinned Constants with no override surface.
 
-3.5 THE configuration ledger `docs/conformance/v1.31.0/temporal-configuration.md` SHALL
+3.5 THE configuration ledger `docs/conformance/v1.32.0/temporal-configuration.md` SHALL
 classify the four keys as conformance-only overrides with a wired consult site.
 
 3.6 THE runtime SHALL NOT add a production configuration field for any of the four keys.

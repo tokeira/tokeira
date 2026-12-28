@@ -904,8 +904,8 @@ async fn run_close_notifies_waiting_update_callers() -> Result<()> {
         .await
         .unwrap()
         .expect_err("run close should fail caller");
-    // v1.31.0's AbortedByWorkflowClosingErr: a pre-accepted update aborted by
-    // a successor-less close (errors_failures.go:10-35 @ v1.31.0).
+    // v1.32.0's AbortedByWorkflowClosingErr: a pre-accepted update aborted by
+    // a successor-less close (errors_failures.go:10-35 @ v1.32.0).
     assert!(
         error
             .to_string()

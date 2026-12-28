@@ -1,10 +1,10 @@
 # Edge UNIMPLEMENTED — work to be done
 
-> A flat, current list of public-edge RPCs **in the v1.31.0 surface**
-> ([`supported.md`](../conformance/v1.31.0/supported.md)) that answer `UNIMPLEMENTED` today — i.e. the
+> A flat, current list of public-edge RPCs **in the v1.32.0 surface**
+> ([`supported.md`](../conformance/v1.32.0/supported.md)) that answer `UNIMPLEMENTED` today — i.e. the
 > remaining edge work. Generated from ground truth, not from a tracker. Intentionally-unimplemented RPCs
-> (experimental, deprecated, internal, or absent from v1.31.0) are **not** work and are **not** here —
-> see [`excluded.md`](../conformance/v1.31.0/excluded.md).
+> (experimental, deprecated, internal, or absent from v1.32.0) are **not** work and are **not** here —
+> see [`excluded.md`](../conformance/v1.32.0/excluded.md).
 >
 > **Source of truth:** `Status::unimplemented(...)` and the `deferred_unary!` macro in
 > `crates/tokeira-edge/src/grpc/{workflow_service,operator_service}.rs`.
@@ -13,7 +13,7 @@
 
 ## Work to be done
 
-GA or Public-Preview RPCs in the v1.31.0 surface that still return a stub response. **Spec implemented** is read
+GA or Public-Preview RPCs in the v1.32.0 surface that still return a stub response. **Spec implemented** is read
 from the owning spec's `tasks.md` (checkbox state at this commit): _No spec_ = no `tasks.md` / placeholder
 only; _No (n/N)_ = `tasks.md` exists, n of N tasks checked.
 
@@ -30,7 +30,7 @@ This list is **minimal and complete** when:
   Exclude RPCs listed in `excluded.md` and documented refusals that match Temporal's
   defaults. RPCs that drop fields are `Partial` and tracked in `UNSUPPORTED_FIELDS.md`.
 - **Minimal** — every row maps to a feature area in
-  [`supported.md`](../conformance/v1.31.0/supported.md). Nothing out-of-surface is here.
+  [`supported.md`](../conformance/v1.32.0/supported.md). Nothing out-of-surface is here.
 
 | Entry | supported.md feature area |
 |-------|---------------------------|
@@ -64,6 +64,7 @@ reason for each in-surface `UNIMPLEMENTED` response omitted from this list.
 - The activity by-ID RPCs (`RecordActivityTaskHeartbeatById`, etc.) are **not** here — they were
   implemented via `api-conformance-activity-by-id`.
 - Workflow-rule CRUD is no longer deferred. `TriggerWorkflowRule` is also absent because its exact
-  `UNIMPLEMENTED` response is the behavior Temporal v1.31.0 itself serves, not remaining work.
+  `UNIMPLEMENTED` response is the behavior Temporal v1.32.0 itself serves, not remaining work. The
+  same holds for the other [default refusals](../conformance/v1.32.0/supported.md#default-refusals).
 - `ExecuteMultiOperation` is **not** here — implemented (Update-with-Start) via
   `api-conformance-multi-operation`.

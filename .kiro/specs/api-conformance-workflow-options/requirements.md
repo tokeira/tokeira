@@ -96,7 +96,7 @@ events that name the versioning override and the Priority the run has afterwards
     with the mask `priority.priority_key` gives the new run priority key 2 and keeps the
     fairness key that the base run had at the reset point
     (`service/history/ndc/workflow_resetter.go:1393-1406`,
-    `service/history/api/resetworkflow/api.go:79-84, 272-301 @ v1.32.0`).
+    `service/history/api/resetworkflow/api.go:79-84, 272-295 @ v1.32.0`).
 11. WHEN the mask names `priority` and the request has no value for it, THE update or reset
     SHALL remove the run's Priority and append one event, and doing it again SHALL append
     none. For example, a run started with priority key 2 then runs with the default key 3,
@@ -145,47 +145,47 @@ events that name the versioning override and the Priority the run has afterwards
    SHALL be checked, whatever the mask names. The message is go.temporal.io/api v1.63.5's, the
    one v1.32.0's frontend checks the mask against, so the paths under
    `versioning_override.one_time` and `time_skipping_config` are paths of it
-   (`service/frontend/workflow_handler.go:7089 @ v1.32.0`). A path of the message that the
-   merge does not use (for example `versioning_override.pinned`,
-   `versioning_override.auto_upgrade`, `versioning_override.pinned_version`,
-   `versioning_override.one_time` and `time_skipping_config`) SHALL be accepted and SHALL
-   change nothing; the merge uses `versioning_override`, `versioning_override.behavior` with
+   (`service/frontend/workflow_handler.go:7089 @ v1.32.0`). The merge uses
+   `versioning_override`, `versioning_override.behavior` with
    `versioning_override.deployment`, `priority`, `priority.priority_key`,
-   `priority.fairness_key` and `priority.fairness_weight`
-   (`service/history/api/updateworkflowoptions/api.go:198-262 @ v1.32.0`). v1.32.0 itself
-   refuses a path under `versioning_override` other than `behavior` and `deployment`, and a
-   path under `time_skipping_config`
-   (`service/history/api/updateworkflowoptions/api.go:226-235, 282-287 @ v1.32.0`); those
-   refusals belong to `v132-worker-deployments` and `v132-gated-surfaces`
-   (`temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md`). The HTTP API
+   `priority.fairness_key`, `priority.fairness_weight` and `time_skipping_config`. Any other
+   path under `versioning_override` or `time_skipping_config` SHALL be refused when the merge
+   reaches it, as stated below
+   (`service/history/api/updateworkflowoptions/api.go:198-287 @ v1.32.0`). The HTTP API
    reads a JSON mask's lowerCamel paths into proto names and refuses a JSON path holding `_`,
    as protojson does.
    Once the request's own checks and the namespace's admission have passed, the checks SHALL
    run in this order: a workflow that is not found (criterion 1's run ID check included); a
    workflow that is not running, `NOT_FOUND` `workflow execution already completed`, also for a
    mask that names nothing; the requested versioning override's validation, whatever the mask
-   names, with a pinned version checked against the task queue; and last the two deprecated
+   names, with a pinned version checked against the task queue; then the two deprecated
    override paths named apart, `INVALID_ARGUMENT` `error applying update_options:
-   versioning_override fields must be updated together`
-   (`service/history/api/updateworkflowoptions/api.go:35-90, 189-203 @ v1.31.0`). The
-   requested override SHALL be validated as `api-conformance-start-fields` criterion 6.9 states.
-   v1.31.0 first fills in a pinned override that names a behavior and no version from the
-   workflow's own pinned version, or refuses it as criterion 1.6 states, whatever the mask names
-   (`service/history/api/updateworkflowoptions/api.go:60-79 @ v1.31.0`). Tokeira does that only
-   when the mask names the override; when it does not, Tokeira makes no check of such an
-   override and changes nothing.
-   A reset's post-reset options operation SHALL be checked as v1.31.0's history service checks
+   versioning_override fields must be updated together`; then any other path under
+   `versioning_override`, `error applying update_options: versioning_override doesn't support
+   partial updates`; and last a path under `time_skipping_config`, `error applying
+   update_options: time_skipping_config doesn't support partial update`
+   (`service/history/api/updateworkflowoptions/api.go:55-97, 149-156, 212-235, 282-287 @
+   v1.32.0`). The requested override SHALL be validated as `api-conformance-start-fields`
+   criterion 6.9 states. Before that check, a pinned override that names a behavior and no
+   version SHALL take the version from the workflow's own pinned version, or be refused as
+   criterion 1.6 states, whatever the mask names
+   (`service/history/api/updateworkflowoptions/api.go:55-94 @ v1.32.0`;
+   `v132-worker-deployments` Requirements 3.4 to 3.8).
+   A reset's post-reset options operation SHALL be checked as v1.32.0's history service checks
    it: the requested override first, whatever the mask names and with no version filled in;
    then the mask's paths, with the text `error applying update_options: proto: invalid path
-   ...`; then the two deprecated paths named apart. Its options are not required and its
-   priority is not checked (`service/history/api/resetworkflow/api.go:222-240`;
-   `service/history/ndc/workflow_resetter.go:1181-1193 @ v1.31.0`). In v1.31.0 an operation
+   ...`; then the refusals of the merge in the order above. Its options are not required and
+   its priority is not checked (`service/history/api/resetworkflow/api.go:272-295`;
+   `service/history/ndc/workflow_resetter.go:1393-1406 @ v1.32.0`). In v1.32.0 an operation
    without a mask reaches `util.ParseFieldMask` with no mask, which that function does not
-   handle, and the reset fails (`service/history/api/updateworkflowoptions/api.go:183-187`;
-   `common/util/proto.go:38-48 @ v1.31.0`). Tokeira checks such an operation's override,
-   accepts the operation and changes nothing. A batch's options
-   operation SHALL require its options and its mask (`service/worker/batcher/workflow.go:188-195
-   @ v1.31.0`) and SHALL make the call's checks of them once, when the batch is started.
+   handle, and the reset fails (`service/history/api/updateworkflowoptions/api.go:198-206`;
+   `common/util/proto.go:38-48 @ v1.32.0`). Tokeira checks such an operation's override,
+   accepts the operation and changes nothing. A batch's options operation SHALL require its
+   options and its mask when the batch is started
+   (`service/worker/batcher/workflow.go:246-252 @ v1.32.0`). THE other checks SHALL run for
+   each workflow, and a refusal there SHALL count as that workflow's failure
+   (`service/worker/batcher/activities.go:780-791 @ v1.32.0`;
+   `v132-batch-operations-and-workers` Requirement 16).
 3. Stale or duplicate request ids SHALL follow existing request-dedupe behavior if the RPC carries a request id.
 4. The handler SHALL not use `EdgeError::Internal` for expected validation failures.
 5. A kernel rejection for an unresolved implied pin SHALL map to gRPC

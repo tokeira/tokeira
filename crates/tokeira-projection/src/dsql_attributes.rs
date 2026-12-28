@@ -689,7 +689,7 @@ mod tests {
     use super::*;
     use crate::types::{AttrId, SearchAttrType};
 
-    /// The search-attribute limits Tokeira enforces, as v1.31.0 does.
+    /// The search-attribute limits Tokeira enforces, as v1.32.0 does.
     const MAX_KEYS: usize = 100;
     const MAX_VALUE_BYTES: usize = 2 * 1024;
     const MAX_TOTAL_BYTES: usize = 40 * 1024;

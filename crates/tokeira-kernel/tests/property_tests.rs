@@ -2036,7 +2036,7 @@ fn arb_valid_pair() -> impl Strategy<Value = (LoadedRun, Command)> {
         }),
         arb_activity_resolution().prop_map(move |resolution| {
             let mut state = with_started_activity(make_open_state(now), "activity-1");
-            // Valid cancellation requires a request (service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0).
+            // Valid cancellation requires a request (service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.32.0).
             state
                 .activities
                 .get_mut("activity-1")
@@ -2727,7 +2727,7 @@ proptest! {
     fn property_2_activity_resolution_event_matches_variant(resolution in arb_activity_resolution()) {
         let now = fixed_now();
         let mut state = with_started_activity(make_open_state(now), "activity-1");
-        // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.31.0.
+        // service/history/api/respondactivitytaskcanceled/api.go:85-88 @ v1.32.0.
         state.activities.get_mut("activity-1").unwrap().cancel_requested = matches!(resolution, ActivityResolution::Canceled { .. });
         let transition = kernel().apply(
             LoadedRun::Existing(state),
@@ -3310,7 +3310,7 @@ proptest! {
     ) {
         // Feature: api-conformance-wft-completion, Property: completion metadata and sticky routing.
         // Temporal records completion metering metadata on the completed event and applies sticky
-        // attrs during the same transition; see event_factory.go:150-180 and api.go:200-345 @ v1.31.0.
+        // attrs during the same transition; see event_factory.go:152-182 and api.go:205-368 @ v1.32.0.
         // **Validates: Requirements 1.2, 2.1**
         let now = fixed_now();
         let state = with_pending_wft(make_open_state(now), 30, Some(13), 1);
@@ -3748,7 +3748,7 @@ proptest! {
         // The retry is TRANSIENT (spec transient-wft Req B.1/B.3): its scheduled
         // id is the virtual next-event id (WorkflowTaskFailed landed as event 15
         // -> virtual 16), not the original real Scheduled id
-        // (workflow_task_state_machine.go:376-379 @ v1.31.0).
+        // (workflow_task_state_machine.go:373-376 @ v1.32.0).
         prop_assert_eq!(failed_pending.scheduled_event_id, 16);
         prop_assert_eq!(failed_pending.started_event_id, None);
         prop_assert_eq!(failed_pending.attempt, 2);
@@ -3812,7 +3812,7 @@ proptest! {
         ).unwrap();
         // Transient model (spec transient-wft Req B.1/B.3): the attempt-1 timeout
         // persists WorkflowTaskTimedOut only; the retry's Scheduled event is
-        // virtual (workflow_task_state_machine.go:376-379 @ v1.31.0).
+        // virtual (workflow_task_state_machine.go:373-376 @ v1.32.0).
         prop_assert_eq!(timed_out_transition.history_events.len(), 1);
         prop_assert_eq!(timed_out_transition.dispatch_ops.len(), 1);
         prop_assert_eq!(matches!(timed_out_transition.history_events[0].kind, HistoryEventKind::WorkflowTaskTimedOut { .. }), true);
@@ -5664,7 +5664,7 @@ fn property_23_request_cancel_activity_preserves_activity() {
     );
     // K4: only a STARTED activity survives a cancel request (with the durable
     // cancel bit set); an unstarted one is cancelled immediately and removed
-    // (workflow_task_completed_handler.go:651-665 @ v1.31.0).
+    // (workflow_task_completed_handler.go:701-715 @ v1.32.0).
     let scheduled_event_id = {
         let activity = state.activities.get_mut("activity-1").expect("fixture");
         activity.started_event_id = Some(activity.schedule_event_id + 1);
@@ -6458,7 +6458,7 @@ proptest! {
         prop_assert!(!transition.next_state.pending_updates.contains_key(&req.update_id));
         // Feature: speculative-wft, Property P1 — with no pending WFT the
         // delivery task is SPECULATIVE: no events persist and the ids are
-        // virtual (updateworkflow/api.go:171-186 @ v1.31.0).
+        // virtual (updateworkflow/api.go:182-197 @ v1.32.0).
         prop_assert!(transition.history_events.is_empty());
         let pending = transition.next_state.pending_workflow_task.as_ref().unwrap();
         prop_assert_eq!(pending.task_type, tokeira_kernel::WorkflowTaskType::Speculative);
@@ -7421,7 +7421,7 @@ fn property_63_close_preserves_execution_options() {
 // ---- nexus-async-completion Wave 1 property helpers (P2, P4) ----
 
 /// One terminal close mechanism, paired with the `CallbackCompletionOutcome`
-/// variant the kernel must derive for it (mirrors `GetNexusCompletion @ v1.31.0`).
+/// variant the kernel must derive for it (mirrors `GetNexusCompletion @ v1.32.0`).
 #[derive(Clone, Debug)]
 enum CloseKind {
     Completed(Vec<u8>),
@@ -8073,7 +8073,7 @@ proptest! {
         // Started is non-terminal (the operation stays pending) but IS a
         // workflow-task trigger, so it schedules a WFT to deliver the started
         // event to the worker (`StartedEventDefinition.IsWorkflowTaskTrigger()
-        // -> true`, components/nexusoperations/events.go @ v1.31.0).
+        // -> true`, components/nexusoperations/events.go @ v1.32.0).
         prop_assert!(transition.next_state.pending_workflow_task.is_some());
         prop_assert_eq!(
             transition.dispatch_ops.iter().any(|op| matches!(op, DispatchOp::EnqueueWorkflowTask { .. })),
@@ -8314,8 +8314,8 @@ fn property_70_close_clears_pending_nexus_operations_without_dispatch_ops() {
 // ─── Feature: kernel-event-buffering (Phase 1) ───
 //
 // Buffered-event model + terminate force-close ordering, ground-truthed to
-// v1.31.0 (`bufferEvent` event_store.go:263; `failWorkflowTask` util.go:26;
-// `TerminateWorkflow` util.go:115). Spec: .kiro/specs/kernel-event-buffering.
+// v1.32.0 (`bufferEvent` event_store.go:297; `failWorkflowTask` util.go:27;
+// `TerminateWorkflow` util.go:107). Spec: .kiro/specs/kernel-event-buffering.
 
 fn signal_request(name: &str, now: OffsetDateTime) -> SignalRequest {
     SignalRequest {
@@ -8612,9 +8612,9 @@ proptest! {
     // Feature: kernel-event-buffering, Property 5
     // Terminal cleanliness: closing transitions leave no buffered events —
     // terminate flushes before the terminal event; a worker close command
-    // overtaking a buffered signal drops it, matching v1.31.0
+    // overtaking a buffered signal drops it, matching v1.32.0
     // (`FlushBufferToCurrentBatch` workflowFinished branch,
-    // event_store.go:139). (Req 6.3)
+    // event_store.go:169). (Req 6.3)
     #[test]
     fn property_buffering_5_closed_runs_carry_no_buffered_events(close_via_terminate in any::<bool>()) {
         let now = fixed_now();
@@ -8647,7 +8647,7 @@ proptest! {
         } else {
             // A worker CANNOT close past buffered events — the close command
             // is an UnhandledCommand (Tier 1.6; `hasBufferedEventsOrMessages`
-            // close guards @ v1.31.0). The run stays open with its buffer;
+            // close guards @ v1.32.0). The run stays open with its buffer;
             // only force-closes (terminate branch above) drop it.
             let rejected = kernel.apply(
                 LoadedRun::Existing(buffered.clone()),
@@ -8949,7 +8949,7 @@ fn wft_failed_with_buffered_events_schedules_fresh_normal_task() {
     // Feature: transient-wft, Property 1: a WFT that fails after events buffered
     // during it flushes them and schedules a fresh NORMAL (attempt-1) task with a
     // real WorkflowTaskScheduled — not a re-dispatch of the failed task
-    // (workflow_task_state_machine.go:329-334 @ v1.31.0).
+    // (workflow_task_state_machine.go:326-331 @ v1.32.0).
     let now = fixed_now();
     let state = with_pending_wft(make_open_state(now), 30, Some(13), 1);
     let kernel = kernel();
@@ -9781,7 +9781,7 @@ proptest! {
                 // the kernel does, while a second acceptance of an accepted id
                 // is an invalid transition the kernel refuses. An acceptance or
                 // a rejection for a completed update that isn't in flight again
-                // fails the task, as v1.31.0's registry finds it completed
+                // fails the task, as v1.32.0's registry finds it completed
                 // (`update-refusals` criterion 2.7). So does a rejection of an
                 // accepted one (`v132-lifecycle-fidelity` criterion 20.14).
                 _ => {

@@ -29,7 +29,7 @@ const EDGE_SERVICE_LABEL: &str = "edge";
 
 // Nexus operational metrics owned by the edge. Names are tokeira-prefixed; the conformance
 // metrics bridge renames them to Temporal's (`nexus_completion_requests`,
-// `nexus_task_requests`, …) and passes the labels through. These mirror v1.31.0's Nexus
+// `nexus_task_requests`, …) and passes the labels through. These mirror v1.32.0's Nexus
 // metric surface (`common/metrics/metric_defs.go`, `chasm/lib/nexusoperation/metrics.go`):
 //
 // - completion (inbound `/nexus/callback` handler) → `nexus_completion_*`

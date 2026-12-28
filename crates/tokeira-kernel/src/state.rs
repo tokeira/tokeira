@@ -19,15 +19,15 @@ use tokeira_types::{
 use crate::command::{WorkerVersionStamp, WorkflowTaskFailedCause, WorkflowTaskWorkerVersion};
 
 /// Identity of the last non-transient workflow-task problem, the kernel
-/// analog of v1.31.0's `WorkflowExecutionInfo.LastWorkflowTaskFailure` oneof.
+/// analog of v1.32.0's `WorkflowExecutionInfo.LastWorkflowTaskFailure` oneof.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum WorkflowTaskProblem {
     /// A `WorkflowTaskFailed` event was persisted with this cause.
     Failed(WorkflowTaskFailedCause),
-    /// A `WorkflowTaskTimedOut(StartToClose)` event was persisted. v1.31.0
+    /// A `WorkflowTaskTimedOut(StartToClose)` event was persisted. v1.32.0
     /// only ever stores the start-to-close type — schedule-to-start timeouts
-    /// never set the oneof (`workflow_task_state_machine.go:968, 270-305 @
-    /// v1.31.0`).
+    /// never set the oneof (`workflow_task_state_machine.go:1006, 267-302 @
+    /// v1.32.0`).
     TimedOutStartToClose,
 }
 
@@ -94,13 +94,13 @@ pub struct WorkflowState {
     /// Updates that reached a completed outcome in this run, never a
     /// rejection. Together with the in-flight set it is the operand of the
     /// `TOO_MANY_UPDATES` continue-as-new reason (`registry.completedCount`,
-    /// `service/history/workflow/update/registry.go:92, 220, 382 @ v1.31.0`).
+    /// `service/history/workflow/update/registry.go:92, 220, 382 @ v1.32.0`).
     #[serde(default)]
     pub completed_update_count: u32,
     /// The WorkflowExecutionSignaled events this run has recorded, a buffered
     /// signal counted once, when it was admitted (`SignalCount`,
-    /// `ApplyWorkflowExecutionSignaled`, `mutable_state_impl.go:5662-5668 @
-    /// v1.31.0`). The kernel refuses a signal once it reaches
+    /// `ApplyWorkflowExecutionSignaled`, `mutable_state_impl.go:6156-6161 @
+    /// v1.32.0`). The kernel refuses a signal once it reaches
     /// [`crate::limits::MAXIMUM_SIGNALS_PER_EXECUTION`] (`signal-update-limits`).
     ///
     /// Not part of the positional layout: `#[serde(skip)]` leaves every
@@ -149,18 +149,18 @@ pub struct WorkflowState {
     pub workflow_task_redirect_counter: i64,
     /// Consecutive workflow-task problems (failures and start-to-close
     /// timeouts) since the last successful WFT completion. Advances under
-    /// exactly the same guard as the attempt counter in v1.31.0's
-    /// `failWorkflowTask` (`workflow_task_state_machine.go:1010-1027 @
-    /// v1.31.0`): non-sticky failures and non-sticky start-to-close
+    /// exactly the same guard as the attempt counter in v1.32.0's
+    /// `failWorkflowTask` (`workflow_task_state_machine.go:1048-1065 @
+    /// v1.32.0`): non-sticky failures and non-sticky start-to-close
     /// timeouts, transient or not; never for schedule-to-start timeouts or
     /// while the run's real sticky queue is set. Reset to zero on WFT
     /// completion. Drives the `TemporalReportedProblems` derive on Describe.
     #[serde(default)]
     pub workflow_task_attempts_since_last_success: u32,
     /// Identity of the last NON-TRANSIENT workflow-task problem, mirroring
-    /// v1.31.0's persisted `LastWorkflowTaskFailure` oneof — written only
+    /// v1.32.0's persisted `LastWorkflowTaskFailure` oneof — written only
     /// when the corresponding failed/timed-out event is actually emitted
-    /// (`workflow_task_state_machine.go:907-911, 975-977 @ v1.31.0`).
+    /// (`workflow_task_state_machine.go:945-949, 1013-1015 @ v1.32.0`).
     /// Transient problems advance the counter without touching this, so a
     /// threshold crossed by a transient retry's timeout still reports the
     /// attempt-1 cause. Cleared on WFT completion.
@@ -170,7 +170,7 @@ pub struct WorkflowState {
     ///
     /// This summary has no expiry. Each pending sticky WFT owns its concrete
     /// schedule-to-start deadline; worker availability is disposable runtime
-    /// state (`matching_engine.go:568-581 @ v1.31.0`).
+    /// state (`matching_engine.go:586-603 @ v1.32.0`).
     pub sticky: Option<StickyAffinity>,
     /// Pause metadata when the workflow is paused.
     pub pause_info: Option<PauseInfo>,
@@ -207,7 +207,7 @@ pub struct WorkflowState {
     pub original_execution_run_id: Option<RunId>,
     /// Run ID this run was reset INTO, if it has been reset. Set on the BASE run
     /// of a reset; surfaced as `ExecutionInfo.ResetRunId` via DescribeMutableState
-    /// (`UpdateResetRunID`, mutable_state_impl.go:1010 @ v1.31.0).
+    /// (`UpdateResetRunID`, mutable_state_impl.go:1098 @ v1.32.0).
     pub reset_run_id: Option<RunId>,
     /// Parent run identity if this execution is a child.
     pub parent_run_key: Option<RunKey>,
@@ -262,9 +262,9 @@ pub struct WorkflowState {
     /// The admitted updates a WorkflowExecutionUpdateAdmitted event records:
     /// those a reset reapplied, or that the replay of a copied history
     /// admitted. Each reaches the worker in history rather than as a protocol
-    /// message, and stays in flight across a reload, as v1.31.0 rebuilds it
+    /// message, and stays in flight across a reload, as v1.32.0 rebuilds it
     /// from mutable state without its request (`NewRegistry`,
-    /// `service/history/workflow/update/registry.go:189-204 @ v1.31.0`). Always
+    /// `service/history/workflow/update/registry.go:189-204 @ v1.32.0`). Always
     /// a subset of [`Self::admitted_updates`]: every transition ends by
     /// keeping only the ids still admitted.
     ///
@@ -281,11 +281,11 @@ pub struct WorkflowState {
     pub held_update_callbacks: BTreeMap<String, Vec<crate::WorkflowUpdateOptionsUpdate>>,
     /// The id of each update that has completed in this run: the updates whose
     /// WorkflowExecutionUpdateCompleted event, in either form, is in its
-    /// history. v1.31.0's mutable state keeps every completed update's record,
+    /// history. v1.32.0's mutable state keeps every completed update's record,
     /// so its registry finds a completed update, and a message for one fails the
     /// workflow task (`ExecutionInfo.UpdateInfos`; `GetUpdateOutcome`,
-    /// `mutable_state_impl.go:1412-1442`; `update/update.go:648-656 @
-    /// v1.31.0`). Bounded by the total update limit, as those records are. A
+    /// `mutable_state_impl.go:1535-1576`; `update/update.go:818-826 @
+    /// v1.32.0`). Bounded by the total update limit, as those records are. A
     /// continue-as-new run starts with none; a reset's new run holds those of the
     /// history it copies.
     ///
@@ -358,10 +358,10 @@ pub struct WorkflowState {
     pub request_id_infos: BTreeMap<String, RequestIdInfo>,
     /// Events admitted while a workflow task was started, held here (without
     /// event ids) until the WFT closes and they are flushed into history in
-    /// admission order. Mirrors the v1.31.0 buffered-event model: `bufferEvent`
-    /// decides eligibility (`historybuilder/event_store.go:263 @ v1.31.0`) and
+    /// admission order. Mirrors the v1.32.0 buffered-event model: `bufferEvent`
+    /// decides eligibility (`historybuilder/event_store.go:297 @ v1.32.0`) and
     /// the flush happens at WFT close (`failWorkflowTask`,
-    /// `workflow/util.go:26 @ v1.31.0`). Phase 1 buffers
+    /// `workflow/util.go:27 @ v1.32.0`). Phase 1 buffers
     /// `WorkflowExecutionSignaled` and `WorkflowExecutionCancelRequested`
     /// (spec: `kernel-event-buffering`). Always empty for closed runs.
     #[serde(default)]
@@ -375,14 +375,14 @@ pub struct WorkflowState {
     pub auto_reset_points: Vec<AutoResetPoint>,
 }
 
-/// v1.31.0 default maximum number of retained auto-reset points.
+/// v1.32.0 default maximum number of retained auto-reset points.
 pub const DEFAULT_HISTORY_MAX_AUTO_RESET_POINTS: usize = 20;
 
 /// Replay-derived first-completion boundary for one worker-build pair.
 ///
 /// Fields mirror `temporal.api.workflow.v1.ResetPointInfo`; newly observed
 /// points have no expiry, matching `addResetPointFromCompletion`
-/// (`mutable_state_impl.go:3347-3372 @ v1.31.0`).
+/// (`mutable_state_impl.go:3611-3638 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutoResetPoint {
     /// Deprecated worker binary checksum.
@@ -404,9 +404,9 @@ pub struct AutoResetPoint {
 /// A history event admitted while a workflow task was started, held durably on
 /// [`WorkflowState`] without an event id until the WFT closes and it is
 /// flushed into history (event ids are assigned only at flush). Buffered
-/// events keep their admission timestamp: v1.31.0 buffered events are
+/// events keep their admission timestamp: v1.32.0 buffered events are
 /// fully-formed at admission except for the id
-/// (`EventStore::add`, `historybuilder/event_store.go:74 @ v1.31.0`).
+/// (`EventStore::add`, `historybuilder/event_store.go:85 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BufferedEvent {
     /// Wall-clock time the authoring command was admitted; the flushed
@@ -418,13 +418,13 @@ pub struct BufferedEvent {
     ///
     /// Buffer flush may run under a different worker request, so attribution
     /// must be captured here rather than inherited at flush time
-    /// (`mutable_state_impl.go:7105-7124 @ v1.31.0`).
+    /// (`mutable_state_impl.go:7694-7713 @ v1.32.0`).
     #[serde(default)]
     pub principal: Option<EventPrincipal>,
 }
 
 /// `EventType` wire numbers the kernel authors into [`RequestIdInfo::event_type`].
-/// These mirror `temporal.api.enums.v1.EventType @ v1.31.0`. The kernel already
+/// These mirror `temporal.api.enums.v1.EventType @ v1.32.0`. The kernel already
 /// stores `EventType` i32 values in link references (see
 /// [`LinkWorkflowEventReference`]), so this keeps that convention rather than
 /// taking a `tokeira-proto` dependency (kernel purity, AGENTS §2).
@@ -480,7 +480,7 @@ impl WorkflowState {
     /// Queue named in workflow-task history: the current sticky queue while
     /// affinity is set, otherwise the execution's normal queue. Virtual events
     /// and their later materialization must use the same routing rule
-    /// (`service/history/workflow/workflow_task_state_machine.go:768-770,941-943 @ v1.31.0`).
+    /// (`service/history/workflow/workflow_task_state_machine.go:779-781,979-981 @ v1.32.0`).
     pub fn current_workflow_task_queue(&self) -> &TaskQueueName {
         self.sticky
             .as_ref()
@@ -507,9 +507,9 @@ impl WorkflowState {
 
     /// Whether an admitted update remains that a workflow task must carry as a
     /// protocol message: one outside [`Self::history_admitted_updates`], whose
-    /// updates reach the worker in history. v1.31.0 sends a message only for an
+    /// updates reach the worker in history. v1.32.0 sends a message only for an
     /// update with a request (`needToSend`, `Send`,
-    /// `service/history/workflow/update/update.go:404-437 @ v1.31.0`), and once
+    /// `service/history/workflow/update/update.go:551-584 @ v1.32.0`), and once
     /// the runtime has forgotten the run's lost updates
     /// ([`crate::forget_lost_updates`]), every other admitted update has one.
     pub fn has_admitted_update_to_send(&self) -> bool {
@@ -752,10 +752,10 @@ impl WorkflowState {
     /// until the list's JSON encoding fits it or the list is empty.
     ///
     /// The live completion passes its search-attribute value limit, and replay
-    /// passes none, as v1.31.0's rebuild doesn't trim
+    /// passes none, as v1.32.0's rebuild doesn't trim
     /// (`addUsedDeploymentVersionToLoadedSearchAttribute` and
-    /// `saveUsedDeploymentVersions`, `mutable_state_impl.go:3637-3662, 3696-3722`;
-    /// `workflow_task_state_machine.go:250-257 @ v1.31.0`). An unseeded list is left
+    /// `saveUsedDeploymentVersions`, `mutable_state_impl.go:3903-3926, 3960-3986`;
+    /// `workflow_task_state_machine.go:247-254 @ v1.32.0`). An unseeded list is left
     /// alone: the repository refuses a commit from an unseeded run.
     pub fn add_used_deployment_version(
         &mut self,
@@ -787,7 +787,7 @@ impl WorkflowState {
     /// Start translation also stores deployment versions in `build_id`; those
     /// carry `deployment` and are not Temporal's AssignedBuildId. Completion
     /// version updates live in `versioning_info` and never assign this value
-    /// (`workflow_task_completed_handler.go:489-502 @ v1.31.0`).
+    /// (`workflow_task_completed_handler.go:530-543 @ v1.32.0`).
     pub fn assigned_build_id(&self) -> Option<&BuildId> {
         self.build_id
             .as_ref()
@@ -1006,7 +1006,7 @@ impl WorkflowState {
                     info.versioning_override = None;
                     // Clearing an override returns the workflow to the deployment
                     // last reported by a successful WFT, or to no deployment when
-                    // no versioning state exists. This mirrors the same v1.31.0
+                    // no versioning state exists. This mirrors the same v1.32.0
                     // mutable-state transition cited above.
                     self.worker_deployment_name = info
                         .deployment_version
@@ -1057,7 +1057,7 @@ impl WorkflowState {
     fn compact_versioning_info(&mut self) {
         // Collapse an all-default versioning_info to None so unversioned runs
         // carry no versioning state. worker_deployment_name is a standalone
-        // field (v1.31.0 `executionInfo.WorkerDeploymentName`) and is NOT
+        // field (v1.32.0 `executionInfo.WorkerDeploymentName`) and is NOT
         // cleared here: an unversioned worker that reported a deployment name
         // retains it even when versioning_info compacts away.
         if self
@@ -1113,8 +1113,8 @@ pub struct PendingWorkflowTask {
     pub attempt: u32,
     /// Schedule-to-start deadline for a STICKY dispatch (sticky raise S2);
     /// `None` for normal dispatch (normal WFTs have no schedule-to-start
-    /// timer @ v1.31.0). Captured at schedule time — a sticky RESET does not
-    /// disarm it (the v1.31.0 timer fires regardless; stickytq leaf 2).
+    /// timer @ v1.32.0). Captured at schedule time — a sticky RESET does not
+    /// disarm it (the v1.32.0 timer fires regardless; stickytq leaf 2).
     #[serde(default)]
     pub schedule_to_start_deadline: Option<OffsetDateTime>,
     /// Which task mode this pending WFT runs in. A SPECULATIVE task persists
@@ -1122,7 +1122,7 @@ pub struct PendingWorkflowTask {
     /// materializes late at completion — it is attempt 1, so the transient
     /// `attempt > 1` predicate cannot classify it and an explicit bit is
     /// required (`WORKFLOW_TASK_TYPE_SPECULATIVE`,
-    /// `workflow_task_state_machine.go:676-748 @ v1.31.0`; spec
+    /// `workflow_task_state_machine.go:687-759 @ v1.32.0`; spec
     /// speculative-wft K1). `#[serde(default)]` decodes pre-existing state
     /// as Normal.
     #[serde(default)]
@@ -1153,7 +1153,7 @@ pub struct PendingWorkflowTask {
     /// the values decided at its start rather than a later threshold
     /// (`WorkflowExecutionInfo.workflow_task_suggest_continue_as_new{,_reasons}`,
     /// `workflow_task_history_size_bytes`,
-    /// `proto/internal/temporal/server/api/persistence/v1/executions.proto:90-93 @ v1.31.0`).
+    /// `proto/internal/temporal/server/api/persistence/v1/executions.proto:91-94 @ v1.32.0`).
     #[serde(default)]
     pub advice: RecordedAdvice,
 }
@@ -1207,7 +1207,7 @@ pub enum WorkflowTaskType {
     Normal,
     /// Update-carrying task that persists NOTHING until completion decides
     /// drop (rejection-only) or late materialization
-    /// (`WORKFLOW_TASK_TYPE_SPECULATIVE` @ v1.31.0).
+    /// (`WORKFLOW_TASK_TYPE_SPECULATIVE` @ v1.32.0).
     Speculative,
 }
 
@@ -1379,9 +1379,9 @@ pub struct ActivityState {
     /// Only [`WorkflowState::activity_dispatch_queue`] resolves the empty ID.
     pub build_id: Option<BuildId>,
     /// The position of the input, which lives only in the ActivityTaskScheduled
-    /// event. v1.31.0's activity info likewise holds no input or header, and keeps
+    /// event. v1.32.0's activity info likewise holds no input or header, and keeps
     /// the id of the batch that holds the event to read them from
-    /// (`proto/internal/temporal/server/api/persistence/v1/executions.proto:523-525 @ v1.31.0`).
+    /// (`proto/internal/temporal/server/api/persistence/v1/executions.proto:586-588 @ v1.32.0`).
     pub retired_input: RetiredField<Payloads>,
     /// The position of the header, which lives only in the ActivityTaskScheduled
     /// event, as the input does.
@@ -1425,14 +1425,14 @@ pub struct ActivityState {
     /// `ActivityTaskStarted` event when the activity retries.
     pub last_failure: Option<Payload>,
     /// Identity of the worker that started the current attempt
-    /// (`ai.StartedIdentity` @ v1.31.0; kernel raise K3). NOT cleared on
+    /// (`ai.StartedIdentity` @ v1.32.0; kernel raise K3). NOT cleared on
     /// retry — `UpdateActivityInfoForRetries` copies it into
     /// `retry_last_worker_identity` and leaves it in place
-    /// (`workflow/activity.go:63-97 @ v1.31.0`); the next start overwrites.
+    /// (`workflow/activity.go:59-90 @ v1.32.0`); the next start overwrites.
     #[serde(default)]
     pub started_identity: Option<WorkerIdentity>,
     /// Identity bookkeeping for Describe's `LastWorkerIdentity` fallback
-    /// (`ai.RetryLastWorkerIdentity` @ v1.31.0; kernel raise K3): written by
+    /// (`ai.RetryLastWorkerIdentity` @ v1.32.0; kernel raise K3): written by
     /// heartbeats carrying a non-empty identity
     /// (`recordactivitytaskheartbeat/api.go:79-81`) and by retries from the
     /// failing attempt's `started_identity`.
@@ -1445,15 +1445,15 @@ pub struct ActivityState {
     /// Latest worker heartbeat progress for this activity.
     ///
     /// Temporal stores this on mutable activity info and returns it on the next
-    /// activity task start (`mutable_state_impl.go:1956`,
-    /// `recordactivitytaskstarted/api.go:265 @ v1.31.0`). Keeping it on
+    /// activity task start (`mutable_state_impl.go:2101`,
+    /// `recordactivitytaskstarted/api.go:288 @ v1.32.0`). Keeping it on
     /// `ActivityState` makes heartbeat progress part of the durable run state
     /// rather than volatile timeout tracking.
     #[serde(default)]
     pub heartbeat_details: Option<Payloads>,
     /// A workflow requested cancellation of this (started) activity; the
     /// worker learns via its next heartbeat response and resolves
-    /// cooperatively (`ai.CancelRequested` @ v1.31.0; kernel raise K4). This
+    /// cooperatively (`ai.CancelRequested` @ v1.32.0; kernel raise K4). This
     /// durable bit is the authority — the in-memory tracking flag is only a
     /// delivery aid.
     #[serde(default)]
@@ -1471,14 +1471,14 @@ pub struct ActivityState {
     /// Whether an explicit activity reset applies to the currently running
     /// incarnation. Heartbeat responses project this independently from
     /// cancellation and pause until retry preparation consumes it
-    /// (`ActivityReset`, `service/history/workflow/activity.go @ v1.31.0`).
+    /// (`ActivityReset`, `service/history/workflow/activity.go @ v1.32.0`).
     #[serde(default)]
     pub activity_reset: bool,
     /// Deferred instruction to clear heartbeat details when retry preparation
     /// creates the next incarnation. A reset must not erase progress that the
     /// still-running worker may continue to heartbeat before it completes or
     /// fails (`ResetHeartbeats`, `service/history/workflow/activity.go @
-    /// v1.31.0`).
+    /// v1.32.0`).
     #[serde(default)]
     pub reset_heartbeats: bool,
     /// Raw activity-level Priority override from the schedule command.
@@ -1486,20 +1486,20 @@ pub struct ActivityState {
     /// Effective dispatch Priority is derived field by field against the
     /// workflow Priority. Keeping the raw value matches `ActivityInfo.Priority`
     /// and preserves restore-original behavior
-    /// (`service/history/api/updateactivityoptions/api.go @ v1.31.0`).
+    /// (`service/history/api/updateactivityoptions/api.go @ v1.32.0`).
     #[serde(default)]
     pub priority: Option<Priority>,
     /// When a worker most recently reported failure, recorded by the runtime's
     /// retry commit. Timeouts retain this value, including absence before any
     /// worker failure (`service/history/api/respondactivitytaskfailed/api.go:104`,
-    /// `service/history/workflow/mutable_state_impl.go:6336-6341`,
-    /// `service/history/timer_queue_active_task_executor.go:302 @ v1.31.0`).
+    /// `service/history/workflow/mutable_state_impl.go:6860-6865`,
+    /// `service/history/timer_queue_active_task_executor.go:307 @ v1.32.0`).
     ///
     /// Together with `current_attempt_scheduled_at` this makes the attempt's
     /// `BackoffInterval` rule value derivable from durable state alone —
     /// `ScheduledTime - LastAttemptCompleteTime`, with the Unix epoch for an
     /// absent completion time. The first attempt never matches that predicate
-    /// (`service/history/workflow/matcher/activity_evaluator.go:245-253 @ v1.31.0`).
+    /// (`service/history/workflow/matcher/activity_evaluator.go:245-253 @ v1.32.0`).
     ///
     /// Positional-postcard note: `state_data` rows written before this field
     /// do NOT decode — postcard cannot default missing trailing data (see the
@@ -1509,11 +1509,11 @@ pub struct ActivityState {
     #[serde(default)]
     pub last_attempt_complete_time: Option<OffsetDateTime>,
     /// When this activity's progress was last recorded
-    /// (`LastHeartbeatUpdateTime` @ v1.31.0). The runtime sets it on every
+    /// (`LastHeartbeatUpdateTime` @ v1.32.0). The runtime sets it on every
     /// heartbeat and on a failure that carries heartbeat details
-    /// (`UpdateActivityProgress`, mutable_state_impl.go:1956-1966); a
+    /// (`UpdateActivityProgress`, mutable_state_impl.go:2101-2111); a
     /// heartbeat reset clears it together with `heartbeat_details`
-    /// (activity.go:86-90, 361-365, 401-404). Retries and attempt starts keep
+    /// (activity.go:79-83, 360-364, 404-407). Retries and attempt starts keep
     /// it. The kernel only ever clears it, so it reads no clock.
     ///
     /// Not part of the positional layout: `#[serde(skip)]` leaves every
@@ -1701,7 +1701,7 @@ pub struct ChildWorkflowState {
     pub workflow_type: WorkflowType,
     /// Header the child was started with, retained so the
     /// `ChildWorkflowExecutionStarted` event on the parent carries it
-    /// (child_workflow_execution_started_event @ v1.31.0).
+    /// (child_workflow_execution_started_event @ v1.32.0).
     #[serde(default)]
     pub header: Option<Headers>,
     /// Run ID assigned to the child, once started.
@@ -1779,7 +1779,7 @@ pub struct PendingUpdate {
 /// performs delivery and supplies attempt outcomes/deadlines; the pure kernel only
 /// advances this state and emits derived dispatch effects. The shape mirrors
 /// `NexusOperationCancellationInfo` and the cancellation state machine in
-/// `components/nexusoperations/statemachine.go:524-681 @ v1.31.0`.
+/// `components/nexusoperations/statemachine.go:524-681 @ v1.32.0`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NexusOperationCancellation {
     /// Event ID of the `NexusOperationCancelRequested` history event.
@@ -1790,7 +1790,7 @@ pub struct NexusOperationCancellation {
     /// Current cancellation-delivery lifecycle state.
     pub state: NexusOperationCancellationState,
     /// Completed delivery attempts. Incremented only when an attempt reports an
-    /// outcome, matching v1.31.0's `recordAttempt` ordering.
+    /// outcome, matching v1.32.0's `recordAttempt` ordering.
     pub attempt: u32,
     /// Completion time of the most recent delivery attempt.
     pub last_attempt_complete_time: Option<OffsetDateTime>,
@@ -2130,9 +2130,9 @@ pub enum ContinueAsNewVersioningBehavior {
     UseRampingVersion,
     /// Unknown proto3 numeric value retained for wire-compatible round-trip.
     ///
-    /// v1.31.0 treats every non-zero value except `USE_RAMPING_VERSION` as the
+    /// v1.32.0 treats every non-zero value except `USE_RAMPING_VERSION` as the
     /// non-ramping AutoUpgrade successor path rather than rejecting it
-    /// (`service/history/workflow/mutable_state_impl.go @ v1.31.0`).
+    /// (`service/history/workflow/mutable_state_impl.go @ v1.32.0`).
     Unknown(i32),
 }
 
@@ -2261,7 +2261,7 @@ pub struct CompletionCallback {
     /// Every success or failure records this timestamp so
     /// `DescribeWorkflowExecution.CallbackInfo.last_attempt_complete_time`
     /// reflects the callback executor's latest observation
-    /// (`components/callbacks/statemachine.go @ v1.31.0`). This trailing field
+    /// (`components/callbacks/statemachine.go @ v1.32.0`). This trailing field
     /// preserves the prefix layout of callback state serialized before Tier 5.32.
     #[serde(default)]
     pub last_attempt_complete_time: Option<OffsetDateTime>,
@@ -2357,7 +2357,7 @@ impl Priority {
 /// Merge a raw task override with inherited workflow Priority field by field.
 ///
 /// Temporal treats zero/empty fields as unspecified during inheritance
-/// (`common/priorities/priority_util.go @ v1.31.0`). Band clipping and
+/// (`common/priorities/priority_util.go @ v1.32.0`). Band clipping and
 /// task-queue weight overrides are delivery policy and intentionally remain
 /// outside the kernel.
 #[must_use]
@@ -2832,7 +2832,7 @@ pub(crate) mod tests {
             .expect("revision keeps info non-default");
         assert_eq!(info.behavior, VersioningBehavior::Unspecified);
         assert_eq!(info.deployment_version, None);
-        // v1.31.0 records the reported deployment name even for unversioned
+        // v1.32.0 records the reported deployment name even for unversioned
         // (UNSPECIFIED-behavior) completions.
         assert_eq!(state.worker_deployment_name, Some("deployment".into()));
     }
@@ -2874,10 +2874,10 @@ pub(crate) mod tests {
         let info = state.versioning_info.expect("versioning info");
         assert_eq!(info.version_transition, None);
         assert_eq!(info.deployment_version, Some(transition_version));
-        // v1.31.0 completion updates behavior/deployment and clears a matching
+        // v1.32.0 completion updates behavior/deployment and clears a matching
         // transition, but it does not assign `RevisionNumber`; that field is
-        // set at transition start (`mutable_state_impl.go:9108`) or inherited
-        // at start (`mutable_state_impl.go:2963`).
+        // set at transition start (`mutable_state_impl.go:9789`) or inherited
+        // at start (`mutable_state_impl.go:3165`).
         assert_eq!(info.revision_number, 9);
     }
 

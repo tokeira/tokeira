@@ -48,8 +48,8 @@ pub struct ActivityConfig {
     #[serde(default = "default_enable_standalone")]
     pub enable_standalone: bool,
     /// Expose standalone completion callbacks (`activity.enableCallbacks`,
-    /// `chasm/lib/activity/config.go:37–40 @ v1.32.0`). Default false preserves
-    /// the v1.31.0 wire surface independently of standalone activity admission.
+    /// `chasm/lib/activity/config.go:37–40 @ v1.32.0`). Default false, as
+    /// `activity.enableCallbacks` is in v1.32.0, independently of standalone activity admission.
     #[serde(default)]
     pub enable_callbacks: bool,
     /// How long a poll waits at most before it answers empty. Default 29s.

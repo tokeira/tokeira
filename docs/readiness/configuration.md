@@ -2,11 +2,11 @@
 
 > Release-readiness status for configuration policy and its public documentation.
 > The authoritative operator contract is
-> [`tokeira-configuration.md`](../conformance/v1.31.0/tokeira-configuration.md);
+> [`tokeira-configuration.md`](../conformance/v1.32.0/tokeira-configuration.md);
 > Temporal's complete comparison denominator is
-> [`temporal-configuration.md`](../conformance/v1.31.0/temporal-configuration.md).
+> [`temporal-configuration.md`](../conformance/v1.32.0/temporal-configuration.md).
 
-**Last updated:** 2026-07-26
+**Last updated:** 2026-12-26
 
 ## Release posture
 
@@ -18,7 +18,7 @@ The configuration surface is now machine-accounted rather than estimated:
 - the generated [`config.example.toml`](../../config.example.toml) is parseable and
   resolves to the same Empty Configuration posture;
 - the Feature Catalog is the canonical feature/default/enablement inventory;
-- the verified Temporal v1.31.0 denominator contains 613 production dynamic-setting
+- the verified Temporal v1.32.0 denominator contains 683 production dynamic-setting
   declarations plus 12 relevant static groups;
 - production accepts typed Tokeira policy only. Raw Temporal key names remain confined
   to the conformance-only test bridge.

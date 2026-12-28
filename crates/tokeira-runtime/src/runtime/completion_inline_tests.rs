@@ -700,7 +700,7 @@ async fn inline_speculative_materializes_on_completion_and_timeout() {
         else {
             panic!("materialized start");
         };
-        // v1.31.0 materializes a timed-out speculative start with an empty identity.
+        // v1.32.0 materializes a timed-out speculative start with an empty identity.
         assert_eq!(identity.0, if timeout { "" } else { "a" });
         assert_eq!(
             history

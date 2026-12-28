@@ -1851,7 +1851,7 @@ mod tests {
     #[tokio::test]
     async fn compile_filter_resolves_activity_id_to_business_id_column() {
         // `ActivityId` is the standalone-activity business-id alias
-        // (`WithBusinessIDAlias("ActivityId") @ v1.31.0`); it must resolve to the same
+        // (`WithBusinessIDAlias("ActivityId") @ v1.32.0`); it must resolve to the same
         // business-id column as `WorkflowId` so `CountActivityExecutions` with
         // `ActivityId = '<id>'` matches (TestCountActivityExecutions/CountByActivityId).
         let store = InMemoryVisibilityStore::default();
@@ -1879,7 +1879,7 @@ mod tests {
     async fn compile_filter_resolves_activity_type_to_workflow_type_column() {
         // `ActivityType` is the standalone-activity type keyword SA
         // (`TypeSearchAttribute = NewSearchAttributeKeyword("ActivityType", …)`,
-        // `chasm/lib/activity/activity.go:39 @ v1.31.0`). tokeira stores the activity
+        // `chasm/lib/activity/activity.go:80 @ v1.32.0`). tokeira stores the activity
         // type in the generic execution_type/`WorkflowType` column, so the alias must
         // resolve there for `CountActivityExecutions` with `ActivityType = '<name>'`
         // to match (TestCountActivityExecutions/CountByActivityType).

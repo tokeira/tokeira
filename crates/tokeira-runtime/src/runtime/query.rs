@@ -406,7 +406,7 @@ where
             .into());
         }
 
-        // v1.31.0's pre-dispatch guards (queryworkflow/api.go:116-143): a
+        // v1.32.0's pre-dispatch guards (queryworkflow/api.go:116-143): a
         // query can only ever be answered by a worker that has completed at
         // least one workflow task for this run (the SDK cannot evaluate a
         // handler on a run it has never seen — api.go:153).
@@ -465,7 +465,7 @@ where
         // Direct dispatch requires BOTH a completed workflow task (else no
         // worker can answer) AND a quiescent run — closed, or open with no
         // in-flight WFT (`safeToDispatchDirectly`, queryworkflow/api.go:
-        // 147-183 @ v1.31.0). Everything else buffers behind the barrier and
+        // 147-183 @ v1.32.0). Everything else buffers behind the barrier and
         // rides (or is unblocked by) the next workflow task.
         let safe_to_dispatch_directly = has_completed_any_wft
             && (!state.status.is_open() || state.pending_workflow_task.is_none());
@@ -575,10 +575,10 @@ where
                     QueryDispatchPathLabel::Buffered,
                     QueryDispatchOutcomeLabel::Rejected,
                 );
-                // v1.31.0's `ErrConsistentQueryBufferExceeded` — the edge
+                // v1.32.0's `ErrConsistentQueryBufferExceeded` — the edge
                 // renders RESOURCE_EXHAUSTED with cause BUSY_WORKFLOW and
                 // this exact message (queryworkflow/api.go:191-194
-                // @ v1.31.0).
+                // @ v1.32.0).
                 anyhow::Error::new(crate::errors::ConsistentQueryBufferExceeded)
             })?;
             // The run is read again now that the query is in the buffer. A commit
@@ -755,7 +755,7 @@ where
         // to the in-flight update or replays its outcome — repeated requests
         // sharing an id get one update and one result, and never a second
         // WFT (`FindOrCreate` attach + `GetUpdateOutcome` replay,
-        // registry.go:398-484 @ v1.31.0). A lost update's retry is admitted
+        // registry.go:398-484 @ v1.32.0). A lost update's retry is admitted
         // anew, taking over the id the run still holds.
         let readmit = match lookup {
             UpdateLookup::Found(snapshot) => {
@@ -1201,8 +1201,8 @@ where
                 // A rejection leaves NO durable trace (no history event), so
                 // the snapshot cannot be re-read — the resolution itself IS
                 // the outcome: COMPLETED stage carrying the rejection failure
-                // (WaitLifecycleStage rejection handling, update.go:141-239
-                // @ v1.31.0).
+                // (WaitLifecycleStage rejection handling, update.go:155-253
+                // @ v1.32.0).
                 Ok(UpdateLifecycleSnapshot {
                     workflow_execution: ExecutionRef {
                         run_id: self.resolve_run_id_for_snapshot(run_key, &execution).await,
@@ -1217,7 +1217,7 @@ where
                     }),
                 })
             }
-            // Abort taxonomy per v1.31.0 (abort_reason.go:25-121): pre-accepted
+            // Abort taxonomy per v1.32.0 (abort_reason.go:25-121): pre-accepted
             // aborts surface as typed RPC errors (the edge maps them); an
             // accepted update's close is a NON-error COMPLETED outcome with the
             // server-authored completed-before failure.
@@ -1239,8 +1239,8 @@ where
             }),
             // The server failed the workflow task while this update was Sent
             // (bad-message validation, not an explicit RespondWorkflowTaskFailed):
-            // v1.31.0 aborts with the non-retryable WorkflowNotReady
-            // `workflowTaskFailErr` (abort_reason.go:86-103 @ v1.31.0), which the
+            // v1.32.0 aborts with the non-retryable WorkflowNotReady
+            // `workflowTaskFailErr` (abort_reason.go:86-103 @ v1.32.0), which the
             // edge maps to FAILED_PRECONDITION with `response` nil.
             Ok(Ok(UpdateResolution::AbortedByWftFailure)) => Err(crate::errors::WorkflowNotReady {
                 message: "Unable to perform workflow execution update due to unexpected \
@@ -1346,9 +1346,9 @@ where
     }
 
     /// Refuse an update request to a running workflow, before its id is looked
-    /// up, in v1.31.0's order: a paused workflow, then one whose workflow task
+    /// up, in v1.32.0's order: a paused workflow, then one whose workflow task
     /// keeps failing, then one that is closing (`updateworkflow/api.go:118-155
-    /// @ v1.31.0`). A closed workflow is refused nothing here: its lookup answers
+    /// @ v1.32.0`). A closed workflow is refused nothing here: its lookup answers
     /// with the update's outcome, and otherwise the kernel refuses the request.
     ///
     /// The kernel repeats the pause and task failure checks when it admits
@@ -1436,7 +1436,7 @@ where
                 // speculative-wft K6, Req 7.2): a Success outcome reads as
                 // Completed; a Failure outcome reads as the failure-shaped
                 // outcome — the same caller-visible `Outcome{Failure}` a
-                // rejection produces (v1.31.0 renders both identically on
+                // rejection produces (v1.32.0 renders both identically on
                 // the wire).
                 HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
                     update_id: event_update_id,
@@ -1511,9 +1511,9 @@ where
         if let Some((_accepted_event_id, update_name)) = accepted {
             // An accepted-but-never-completed update on a CLOSED run resolves
             // as COMPLETED with the server-authored completed-before failure —
-            // v1.31.0's registry rebuild aborts the rehydrated Accepted state
-            // with `acceptedUpdateCompletedWorkflowFailure` when the workflow
-            // is no longer running (registry.go:455-484 @ v1.31.0).
+            // v1.32.0's registry rebuild aborts the rehydrated Accepted state
+            // with `AcceptedUpdateCompletedWorkflowFailure` when the workflow
+            // is no longer running (registry.go:455-484 @ v1.32.0).
             if !state.is_open() {
                 return Ok(UpdateLookup::Found(UpdateLifecycleSnapshot {
                     workflow_execution: workflow_execution.clone(),
@@ -1534,9 +1534,9 @@ where
 
         // An admitted update is one whose request this node holds, or one its
         // WorkflowExecutionUpdateAdmitted event delivers. Any other admitted id
-        // is lost: a restart took its request, and v1.31.0, having forgotten it
+        // is lost: a restart took its request, and v1.32.0, having forgotten it
         // on reload, finds no update (`update/registry.go:168-236, 461-480 @
-        // v1.31.0`). The id leaves the run's state with the next command.
+        // v1.32.0`). The id leaves the run's state with the next command.
         if self
             .update_registry
             .contains_registered_update(run_key, update_id)
@@ -1563,7 +1563,7 @@ where
     }
 }
 
-/// One of v1.31.0's refusals of an update request to a running workflow.
+/// One of v1.32.0's refusals of an update request to a running workflow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UpdateRefusal {
     /// The workflow is paused.
@@ -1577,8 +1577,8 @@ enum UpdateRefusal {
 
 impl UpdateRefusal {
     /// The refusal that answers an update request to a run with this `status`,
-    /// workflow task attempt and closing record: the first of v1.31.0's that
-    /// holds, in its order (`updateworkflow/api.go:118-155 @ v1.31.0`), or none.
+    /// workflow task attempt and closing record: the first of v1.32.0's that
+    /// holds, in its order (`updateworkflow/api.go:118-155 @ v1.32.0`), or none.
     /// A closed run gets none, since its lookup answers. Nothing here depends on
     /// the update's id, so a request repeating a known id is refused as a new
     /// one is.
@@ -1615,7 +1615,7 @@ enum UpdateLookup {
     /// An update in history, or one the run holds admitted.
     Found(UpdateLifecycleSnapshot),
     /// An id the run holds admitted whose request a restart lost and that no
-    /// history event delivers: v1.31.0 has forgotten it, so a retry is a new
+    /// history event delivers: v1.32.0 has forgotten it, so a retry is a new
     /// update.
     Lost,
     /// No update with this id.

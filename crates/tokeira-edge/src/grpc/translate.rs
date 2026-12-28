@@ -20,7 +20,7 @@
 
 // Translation mirrors fields Temporal has deprecated but still ships on the wire
 // (e.g. `worker_version_capabilities`, `PendingNexusOperationInfo::operation_id`);
-// reading/writing them is required for v1.31.0 wire compatibility.
+// reading/writing them is required for v1.32.0 wire compatibility.
 #![allow(deprecated)]
 
 use std::{collections::BTreeMap, time::Duration};
@@ -172,14 +172,14 @@ const FRONTEND_VISIBILITY_MAX_PAGE_SIZE_KEY: &str = "frontend.visibilityMaxPageS
 
 const CHASM_INTERNAL_CALLBACK_URL: &str = "temporal://internal";
 // `frontend.maxlinksPerRequest` / `frontend.linkMaxSize` defaults
-// (`common/dynamicconfig/constants.go:1010,1015 @ v1.31.0`). Behavioural limits,
+// (`common/dynamicconfig/constants.go:1105,1110 @ v1.32.0`). Behavioural limits,
 // so source-cited constants per the callback-validation decision note.
 const MAX_LINKS_PER_REQUEST: usize = 10;
 const LINK_MAX_SIZE: usize = 4000;
 
 /// Validate before narrowing: even non-canonical nanos and i64 extremes are total.
 /// The cap, sign precedence and nil semantics follow
-/// common/primitives/timestamp/duration.go:67-88 @ v1.31.0.
+/// common/primitives/timestamp/duration.go:67-88 @ v1.32.0.
 pub(crate) fn validate_and_cap_proto_duration(
     value: Option<&prost_types::Duration>,
 ) -> Result<time::Duration, &'static str> {
@@ -207,7 +207,7 @@ pub(crate) fn proto_duration_to_time(
 /// scheduler intervals/jitter, activity jitter and disabled retry policies.
 /// AsDuration saturates at Go's signed nanosecond range; it does not apply the
 /// 100-year validation cap (common/primitives/timestamp/duration.go:21-26;
-/// service/worker/scheduler/spec.go:236-244 @ v1.31.0).
+/// service/worker/scheduler/spec.go:259-267 @ v1.32.0).
 pub(crate) fn proto_duration_value(
     value: Option<&prost_types::Duration>,
 ) -> Option<time::Duration> {
@@ -215,7 +215,8 @@ pub(crate) fn proto_duration_value(
 }
 
 /// Frontend start validation is also used by schedule actions and multi-operation
-/// starts (service/frontend/workflow_handler.go:3837,6623-6672 @ v1.31.0).
+/// starts (service/frontend/workflow_handler.go:3954,649-651;
+/// chasm/lib/workflow/validator.go:69-85,97-110 @ v1.32.0).
 pub(crate) fn validate_start_durations(
     execution: Option<&prost_types::Duration>,
     run: Option<&prost_types::Duration>,
@@ -237,9 +238,9 @@ pub(crate) fn validate_start_durations(
     Ok(())
 }
 
-/// A client start's three timeouts, in v1.31.0's order
-/// (`validateStartWorkflowTimeouts`, `validateSignalWithStartWorkflowTimeouts`,
-/// service/frontend/workflow_handler.go:6622-6656 @ v1.31.0).
+/// A client start's three timeouts, in v1.32.0's order
+/// (`ValidateWorkflowTimeouts`, chasm/lib/workflow/validator.go:69-85
+/// @ v1.32.0).
 fn validate_start_timeouts(
     execution: Option<&prost_types::Duration>,
     run: Option<&prost_types::Duration>,
@@ -249,9 +250,9 @@ fn validate_start_timeouts(
 }
 
 /// A start's delay: never together with a cron schedule, then a valid duration.
-/// v1.31.0 tests the delay's presence, so a zero delay with a cron schedule is
-/// refused too (`validateWorkflowStartDelay`,
-/// service/frontend/workflow_handler.go:6659-6672; errors.go:63 @ v1.31.0).
+/// v1.32.0 tests the delay's presence, so a zero delay with a cron schedule is
+/// refused too (`ValidateWorkflowStartDelay`, chasm/lib/workflow/validator.go:29,97-110
+/// @ v1.32.0).
 fn validate_start_delay(
     cron_schedule: &str,
     delay: Option<&prost_types::Duration>,
@@ -265,7 +266,7 @@ fn validate_start_delay(
 }
 
 /// The one-attempt exception precedes duration validation in
-/// common/retrypolicy/retry_policy.go:65-77 @ v1.31.0.
+/// common/retrypolicy/retry_policy.go:109-121 @ v1.32.0.
 pub(crate) fn validate_retry_durations(
     policy: Option<&proto_common::RetryPolicy>,
 ) -> Result<(), ProtoConversionError> {
@@ -286,7 +287,7 @@ pub(crate) fn validate_retry_durations(
 }
 
 /// Shared by standalone starts, activity option updates and workflow commands
-/// (chasm/lib/activity/validator.go:149-160 @ v1.31.0).
+/// (chasm/lib/activity/validator.go:158-169 @ v1.32.0).
 pub(crate) fn validate_activity_durations(
     close: Option<&prost_types::Duration>,
     start: Option<&prost_types::Duration>,
@@ -459,8 +460,8 @@ fn start_timeouts(
 /// Translate an **activity** timeout with the same "zero means unset"
 /// convention: the Go SDK always serializes all four activity timeouts, zero
 /// when the user left them unset (`internal_event_handlers.go:616 @ sdk
-/// v1.41.1`), and v1.31.0 creates a timer only for positive durations
-/// (`timer_sequence.go:268-271 @ v1.31.0`). Mapping present-zero to
+/// v1.41.1`), and v1.32.0 creates a timer only for positive durations
+/// (`timer_sequence.go:343-346 @ v1.32.0`). Mapping present-zero to
 /// `Some(ZERO)` had the activity-timeout scanner reaping every activity as an
 /// immediately-due ScheduleToClose.
 fn activity_timeout_to_time(value: Option<&prost_types::Duration>) -> Option<time::Duration> {
@@ -470,8 +471,8 @@ fn activity_timeout_to_time(value: Option<&prost_types::Duration>) -> Option<tim
 /// Translate the **workflow-task** timeout with the same "zero means unset"
 /// convention so the 10s default applies downstream: the Go SDK serializes the
 /// field as a present zero duration when the caller left it unset
-/// (`durationpb.New(0)`), and v1.31.0 replaces any non-positive value with the
-/// namespace default (`common.OverrideWorkflowTaskTimeout` @ v1.31.0). Mapping
+/// (`durationpb.New(0)`), and v1.32.0 replaces any non-positive value with the
+/// namespace default (`common.OverrideWorkflowTaskTimeout` @ v1.32.0). Mapping
 /// present-zero to `Some(ZERO)` put a zero task timeout on the
 /// WorkflowExecutionStarted event, which the SDK reads as its local-activity
 /// heartbeat budget — `0 × 0.8 = fire immediately`, a busy loop of empty
@@ -682,10 +683,10 @@ pub(crate) fn validate_callback_specs(
     Ok(())
 }
 
-/// Builds the link set v1.31.0 validates on admission: the request's own links
+/// Builds the link set v1.32.0 validates on admission: the request's own links
 /// (with any that exactly match a Nexus-callback link removed) followed by every
 /// callback's links. Mirrors `dedupLinksFromCallbacks` + the `allLinks`
-/// assembly in `StartWorkflowExecution` (`service/frontend/workflow_handler.go:6230,675 @ v1.31.0`).
+/// assembly in `StartWorkflowExecution` (`service/frontend/workflow_handler.go:6565,688 @ v1.32.0`).
 fn collect_admission_links(
     links: &[proto_common::Link],
     callbacks: &[proto_common::Callback],
@@ -701,7 +702,7 @@ fn collect_admission_links(
         .flat_map(|cb| cb.links.iter())
         .collect();
     // Dedup is by proto equality, only against Nexus-callback links; prost types
-    // derive structural `PartialEq`, which is the wire-equality v1.31.0 uses.
+    // derive structural `PartialEq`, which is the wire-equality v1.32.0 uses.
     let mut combined: Vec<proto_common::Link> = links
         .iter()
         .filter(|link| !nexus_callback_links.contains(link))
@@ -752,7 +753,7 @@ pub(super) fn validate_links(links: &[proto_common::Link]) -> Result<(), ProtoCo
                     ));
                 }
                 // EVENT_TYPE_UNSPECIFIED == 0; an event ref that names an id but
-                // not a type is rejected (`workflow_handler.go:6285 @ v1.31.0`).
+                // not a type is rejected (`common/links/validator.go:33 @ v1.32.0`).
                 if let Some(proto_common::link::workflow_event::Reference::EventRef(event_ref)) =
                     event.reference.as_ref()
                     && event_ref.event_type == 0
@@ -1048,10 +1049,10 @@ pub(crate) fn priority_from_kernel(priority: &KernelPriority) -> proto_common::P
     }
 }
 
-/// A start's on-conflict options, with v1.31.0's one refusal, made between
+/// A start's on-conflict options, with v1.32.0's one refusal, made between
 /// the ID policies and the search attributes
-/// (`validateOnConflictOptions`, service/frontend/workflow_handler.go:652-654,
-/// 6200-6208 @ v1.31.0).
+/// (`validateOnConflictOptions`, service/frontend/workflow_handler.go:663-665,
+/// 6534-6542 @ v1.32.0).
 fn on_conflict_options_to_edge(
     options: Option<&workflow::OnConflictOptions>,
 ) -> Result<Option<EdgeOnConflictOptions>, ProtoConversionError> {
@@ -1071,7 +1072,8 @@ fn on_conflict_options_to_edge(
 fn activity_retry_classification(failure: &failure_proto::Failure) -> ActivityFailure {
     // Only the outer failure is classified. Keep the exact application type and
     // requested delay, including zero/negative values; causes belong to history
-    // (service/history/workflow/retry.go:56-68,115-151 @ v1.31.0).
+    // (service/history/workflow/retry.go:55-67;
+    // common/retrypolicy/retry_policy.go:27-64 @ v1.32.0).
     match &failure.failure_info {
         Some(failure_proto::failure::FailureInfo::ApplicationFailureInfo(info)) => {
             ActivityFailure::Application {
@@ -1127,8 +1129,8 @@ fn retry_policy_from_domain(value: &RetryPolicy) -> tokeira_proto::common::Retry
 
 /// Default the command's policy without validating or normalizing supplied wire fields.
 /// An absent policy becomes empty before EnsureDefaults, and validation follows it
-/// (service/history/api/command_attr_validator.go:99-110;
-/// chasm/lib/activity/validator.go:128-140 @ v1.31.0).
+/// (service/history/api/command_attr_validator.go:99-115;
+/// chasm/lib/activity/validator.go:138-149 @ v1.32.0).
 fn activity_retry_policy_with_defaults(
     proto: Option<&proto_common::RetryPolicy>,
 ) -> proto_common::RetryPolicy {
@@ -1145,7 +1147,7 @@ fn activity_retry_policy_with_defaults(
         // EnsureDefaults multiplies in Go's signed nanosecond domain after the
         // saturating DurationValue conversion. Wrapping is observable both as a
         // validation error and as recorded history when retries are disabled
-        // (common/retrypolicy/retry_policy.go:49-50,65-77 @ v1.31.0).
+        // (common/retrypolicy/retry_policy.go:93-94,109-121 @ v1.32.0).
         let maximum = (initial.whole_nanoseconds() as i64).wrapping_mul(100);
         policy.maximum_interval = Some(to_proto_duration(time::Duration::nanoseconds(maximum)));
     }
@@ -1303,9 +1305,9 @@ fn extract_reuse_policy(value: i32) -> tokeira_kernel::WorkflowIdReusePolicy {
 
 /// Map the activity `ActivityIdReusePolicy`/`ActivityIdConflictPolicy` request
 /// fields onto the CHASM business-id policy, mirroring `businessIDReusePolicyMap`
-/// / `businessIDConflictPolicyMap` (`chasm/lib/activity/handler.go:19-27 @
-/// v1.31.0`). An unspecified policy is normalized to the v1.31.0 defaults
-/// (`AllowDuplicate`/`Fail`, `validator.go:210 @ v1.31.0`); any value outside the
+/// / `businessIDConflictPolicyMap` (`chasm/lib/activity/handler.go:21-29 @
+/// v1.32.0`). An unspecified policy is normalized to the v1.32.0 defaults
+/// (`AllowDuplicate`/`Fail`, `validator.go:233 @ v1.32.0`); any value outside the
 /// mapped set is rejected with `InvalidArgument`, matching the handler's
 /// "unsupported ID … policy" error. `TerminateExisting` is deliberately absent
 /// from the activity conflict map and so is rejected here.
@@ -1346,7 +1348,7 @@ pub fn activity_id_policy_to_chasm(
 fn validate_workflow_id_policies(reuse: i32, conflict: i32) -> Result<(), ProtoConversionError> {
     // The frontend validates raw values before history migrates legacy reuse;
     // otherwise migration silently discards an explicitly supplied conflict policy
-    // (service/frontend/workflow_handler.go:6184-6197, errors.go:70-71 @ v1.31.0).
+    // (chasm/lib/workflow/validator.go:24-25,111-124 @ v1.32.0).
     if reuse == enums::WorkflowIdReusePolicy::TerminateIfRunning as i32
         && conflict != enums::WorkflowIdConflictPolicy::Unspecified as i32
     {
@@ -1473,7 +1475,7 @@ fn versioning_override_from_wire(
     match override_.behavior {
         behavior if behavior == enums::VersioningBehavior::Pinned as i32 => {
             if let Some(deployment) = override_.deployment {
-                // `ValidateDeployment`, worker_versioning.go:514-530.
+                // `ValidateDeployment`, worker_versioning.go:570-586.
                 if deployment.series_name.is_empty() {
                     return Err(invalid_argument("deployment name cannot be empty"));
                 }
@@ -1508,7 +1510,7 @@ fn versioning_override_from_wire(
                 let (deployment_series, build_id) =
                     deprecated_version_string(&override_.pinned_version).ok_or_else(|| {
                         // `ValidateDeploymentVersionStringV31`,
-                        // worker_versioning.go:587-596.
+                        // worker_versioning.go:643-652.
                         ProtoConversionError::InvalidArgument(format!(
                             "invalid version string {}, expected format is \
                              \"<deployment_name>.<build_id>\"",
@@ -1552,10 +1554,10 @@ fn versioning_override_from_wire(
 /// first `.`, or at its first `:` when a `.` is present and the `:` comes
 /// first; both parts must be non-empty
 /// (`WorkerDeploymentVersionFromStringV31`,
-/// common/worker_versioning/worker_versioning.go:1103-1128 @ v1.31.0). A
+/// common/worker_versioning/worker_versioning.go:1231-1256 @ v1.32.0). A
 /// string with a `:` and no `.` has no build ID by that reading.
 ///
-/// `__unversioned__` names no version. v1.31.0 passes it on to the task queue
+/// `__unversioned__` names no version. v1.32.0 passes it on to the task queue
 /// check as a nil version, which that check cannot read; Tokeira refuses it
 /// here as a string that names no version.
 fn deprecated_version_string(version: &str) -> Option<(String, String)> {
@@ -1675,7 +1677,7 @@ fn is_workflow_execution_options_path(path: &str) -> bool {
 /// types/known/fieldmaskpb). protobuf-go puts U+0020 or U+00A0 after
 /// `proto:`, chosen by a hash of the server's binary so that no caller
 /// compares the text (`internal/errors`, `internal/detrand`); Tokeira always
-/// writes U+0020, one of the two a v1.31.0 build can write.
+/// writes U+0020, one of the two a v1.32.0 build can write.
 fn workflow_execution_options_mask_fault(paths: &[String]) -> Option<String> {
     let path = paths
         .iter()
@@ -2066,7 +2068,7 @@ pub fn start_request_to_edge(
     stage_start_request(req, false)?.into_request()
 }
 
-/// A start that has passed the checks v1.31.0 makes before the search
+/// A start that has passed the checks v1.32.0 makes before the search
 /// attributes, with the first fault of each stage that follows them.
 struct StagedStart {
     /// The translated request. The fields a faulty stage would have produced
@@ -2077,17 +2079,17 @@ struct StagedStart {
     frontend: Option<ProtoConversionError>,
     /// History's checks of a start it is about to make: the input and memo
     /// limits, then the versioning override
-    /// (service/history/api/create_workflow_util.go:262-316;
-    /// service/history/api/startworkflow/api.go:133-142 @ v1.31.0).
+    /// (service/history/api/create_workflow_util.go:265-319;
+    /// service/history/api/startworkflow/api.go:133-142 @ v1.32.0).
     history: Option<ProtoConversionError>,
 }
 
 impl StagedStart {
-    /// The request of a start on its own. The first fault among v1.31.0's
+    /// The request of a start on its own. The first fault among v1.32.0's
     /// checks, in its order, waits behind the search attributes when the
     /// request sent any and is returned at once otherwise: history makes its
     /// checks of a start on every path of the call
-    /// (service/history/api/startworkflow/api.go:119-142, 182-189 @ v1.31.0).
+    /// (service/history/api/startworkflow/api.go:119-142, 182-189 @ v1.32.0).
     fn into_request(self) -> Result<StartWorkflowExecutionRequest, ProtoConversionError> {
         let mut request = self.request;
         let Some(error) = self.frontend.or(self.history) else {
@@ -2107,7 +2109,7 @@ impl StagedStart {
     }
 }
 
-/// Make a start's checks in v1.31.0's order. A fault before the search
+/// Make a start's checks in v1.32.0's order. A fault before the search
 /// attributes is returned; the later stages are each checked and their first
 /// faults kept apart, because ExecuteMultiOperation treats them differently.
 fn stage_start_request(
@@ -2144,7 +2146,7 @@ fn stage_start_request(
         "StartWorkflowExecutionRequest.workflow_start_delay",
     )?;
 
-    // v1.31.0 checks the search attributes here. What follows them is checked
+    // v1.32.0 checks the search attributes here. What follows them is checked
     // now, stage by stage.
     let frontend = (|| {
         let priority = priority_to_edge(req.priority.as_ref())?;
@@ -2164,7 +2166,7 @@ fn stage_start_request(
         refuse_time_skipping(req.time_skipping_config.as_ref())?;
         if multi_operation {
             // The composition's own prohibitions close the frontend's checks
-            // of its start (workflow_handler.go:810-819 @ v1.31.0).
+            // of its start (workflow_handler.go:864-873 @ v1.32.0).
             if cron_schedule.is_some() {
                 return Err(invalid_argument(MULTI_OP_START_CRON));
             }
@@ -2268,7 +2270,7 @@ pub fn signal_request_to_edge(
     req: workflowservice::SignalWorkflowExecutionRequest,
 ) -> Result<SignalWorkflowExecutionRequest, ProtoConversionError> {
     // The execution, the signal name, the request ID's length, then the links
-    // (service/frontend/workflow_handler.go:2212-2228 @ v1.31.0).
+    // (service/frontend/workflow_handler.go:2279-2295 @ v1.32.0).
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
     validate_signal_name(&req.signal_name)?;
     validate_request_id_length(&req.request_id)?;
@@ -2364,7 +2366,7 @@ pub fn poll_request_to_edge(
         .and_then(|options| {
             // Only a versioned worker auto-registers and routes by deployment; an
             // unversioned `deployment_options` carries no `(deployment, build_id)`
-            // identity (`worker_versioning.go` versioning-mode gate @ v1.31.0).
+            // identity (`worker_versioning.go` versioning-mode gate @ v1.32.0).
             let mode =
                 enums::WorkerVersioningMode::try_from(options.worker_versioning_mode).ok()?;
             if mode != enums::WorkerVersioningMode::Versioned {
@@ -2584,11 +2586,11 @@ fn sticky_spec_from_attributes(
     let Some(attrs) = attrs else {
         return Ok(None);
     };
-    // v1.31.0 treats a missing `worker_task_queue` (or an empty queue name) as
+    // v1.32.0 treats a missing `worker_task_queue` (or an empty queue name) as
     // "clear stickiness", NOT an error: `StickyAttributes.WorkerTaskQueue == nil`
     // → `ClearStickyTaskQueue`, and `SetStickyTaskQueue("")` leaves stickiness
-    // unset (respondworkflowtaskcompleted/api.go:324-340 +
-    // mutable_state_impl.go:1328-1339 @ v1.31.0). A worker completing a
+    // unset (respondworkflowtaskcompleted/api.go:347-363 +
+    // mutable_state_impl.go:1451-1462 @ v1.32.0). A worker completing a
     // speculative task without a sticky queue — e.g. a follow-up task delivered
     // inline in the completion response — simply drops its affinity, so this
     // must not fail the completion (`WorkerSkippedProcessing_RejectByServer`).
@@ -2596,7 +2598,7 @@ fn sticky_spec_from_attributes(
         Some(queue) if !queue.name.is_empty() => queue.name.clone(),
         _ => return Ok(None),
     };
-    // v1.31.0 defaults an unset sticky schedule-to-start timeout to 5s
+    // v1.32.0 defaults an unset sticky schedule-to-start timeout to 5s
     // (`stickyScheduleToStartTimeout` handling in matching); 30s was the old
     // tokeira TTL default and is kept — no corpus leaf pins the default.
     let schedule_to_start_timeout = valid_non_negative_duration(
@@ -2682,7 +2684,7 @@ pub fn create_worker_deployment_version_to_edge(
     req: workflowservice::CreateWorkerDeploymentVersionRequest,
     namespace_id: NamespaceId,
 ) -> Result<CreateVersion, ProtoConversionError> {
-    // Create exposes separate v1.31.0 validation errors for an empty deployment
+    // Create exposes separate v1.32.0 validation errors for an empty deployment
     // name and build ID. Preserve the empty fields here so the registry can
     // produce those public messages; the shared selector translator remains
     // strict for RPCs whose contract treats an incomplete pair as one field.
@@ -2761,8 +2763,8 @@ pub fn delete_worker_deployment_version_to_edge(
 
 /// Resolve the target build id for `SetWorkerDeploymentCurrentVersion` /
 /// `SetWorkerDeploymentRampingVersion` from the (deprecated) `version` string and
-/// the `build_id` field, mirroring v1.31.0
-/// (`workflow_handler.go:3967,4012 @ v1.31.0`): the deprecated `version` string
+/// the `build_id` field, mirroring v1.32.0
+/// (`workflow_handler.go:4084,4129 @ v1.32.0`): the deprecated `version` string
 /// takes precedence, then `build_id`. `__unversioned__` or an empty result
 /// resolves to unversioned (`None`). The V31 version string is
 /// `<deployment_name>.<build_id>`; deployment names cannot contain '.', so the
@@ -3080,11 +3082,12 @@ pub fn worker_deployment_info_from_edge(
         name: view.name.0.clone(),
         version_summaries: {
             // DescribeWorkerDeployment returns version summaries sorted by
-            // create_time descending (newest first), matching v1.31.0
-            // `client.go:1784 @ v1.31.0` (`sort.Slice(... CreateTime.After ...)`).
-            // The registry hands them back in build-id order, so re-sort here on
-            // the source records (their `OffsetDateTime` create_time is ordered;
-            // the proto timestamp is not) before mapping.
+            // create_time descending (newest first), matching v1.32.0
+            // `service/worker/workerdeployment/client.go:1851 @ v1.32.0`
+            // (`sort.Slice(... CreateTime.After ...)`). The registry hands them
+            // back in build-id order, so re-sort here on the source records (their
+            // `OffsetDateTime` create_time is ordered; the proto timestamp is not)
+            // before mapping.
             let mut ordered: Vec<_> = view.versions.iter().collect();
             ordered.sort_by(|left, right| {
                 right
@@ -3164,7 +3167,7 @@ pub fn routing_config_from_edge(config: &StoredRoutingConfig) -> deployment_prot
         ramping_version: if config.ramping_to_unversioned {
             // A ramp to unversioned workers carries a nil structured version but the
             // `__unversioned__` sentinel in the deprecated string field
-            // (`ExternalWorkerDeploymentVersionToStringV31` of nil @ v1.31.0).
+            // (`ExternalWorkerDeploymentVersionToStringV31` of nil @ v1.32.0).
             UNVERSIONED_VERSION_ID.to_string()
         } else {
             config
@@ -3233,7 +3236,7 @@ fn invalid_argument(text: &str) -> ProtoConversionError {
     ProtoConversionError::InvalidArgument(text.to_owned())
 }
 
-/// Whether `value` is over `limit.maxIDLength`. v1.31.0 compares Go's
+/// Whether `value` is over `limit.maxIDLength`. v1.32.0 compares Go's
 /// `len(string)`, a byte count, and refuses only a longer value; `str::len` is
 /// the same measure.
 fn exceeds_id_length_limit(value: &str) -> bool {
@@ -3340,8 +3343,8 @@ pub(crate) fn execution_to_edge(
 }
 
 /// A workflow type on a start: set, and within the ID length limit
-/// (service/frontend/workflow_handler.go:625-631, 2291-2297; errors.go:24,34
-/// @ v1.31.0).
+/// (service/frontend/workflow_handler.go:637-643; errors.go:20,27
+/// @ v1.32.0).
 fn validate_workflow_type(
     workflow_type: Option<&proto_common::WorkflowType>,
 ) -> Result<(), ProtoConversionError> {
@@ -3357,8 +3360,8 @@ fn validate_workflow_type(
 }
 
 /// A signal's name: set, and within the ID length limit
-/// (service/frontend/workflow_handler.go:2216-2222, 2283-2289; errors.go:16,37
-/// @ v1.31.0).
+/// (service/frontend/workflow_handler.go:2283-2289; errors.go:14,30
+/// @ v1.32.0).
 fn validate_signal_name(signal_name: &str) -> Result<(), ProtoConversionError> {
     if signal_name.is_empty() {
         return Err(invalid_argument("SignalName is not set on request."));
@@ -3371,7 +3374,7 @@ fn validate_signal_name(signal_name: &str) -> Result<(), ProtoConversionError> {
 
 /// A start's request ID, which only has a length limit: an empty one is
 /// replaced later by a generated ID (`validateRequestId`,
-/// service/frontend/workflow_handler.go:6605-6620; errors.go:39 @ v1.31.0).
+/// service/frontend/workflow_handler.go:6835-6850; errors.go:31 @ v1.32.0).
 fn validate_request_id_length(request_id: &str) -> Result<(), ProtoConversionError> {
     if exceeds_id_length_limit(request_id) {
         return Err(invalid_argument("RequestId length exceeds limit."));
@@ -3453,9 +3456,9 @@ fn validate_enhanced_describe_queue(
     Ok(())
 }
 
-/// Pair a start's search attributes with the outcome of the checks v1.31.0
-/// makes after them (`service/frontend/workflow_handler.go:656-687, 2342-2360
-/// @ v1.31.0`).
+/// Pair a start's search attributes with the outcome of the checks v1.32.0
+/// makes after them (`service/frontend/workflow_handler.go:667-711, 2359-2368;
+/// chasm/lib/workflow/validator.go:210-220 @ v1.32.0`).
 ///
 /// A request without search attributes has nothing left to check at admission,
 /// so a later fault is returned at once. With search attributes, the fault is
@@ -3487,13 +3490,13 @@ fn defer_past_search_attributes<T: Default>(
     }
 }
 
-/// A client start's retry policy, defaulted and validated as v1.31.0's frontend
+/// A client start's retry policy, defaulted and validated as v1.32.0's frontend
 /// does it: an absent policy stays absent, and any other is defaulted in place
 /// and then validated, so history records the defaulted, capped policy
-/// (`validateRetryPolicy`, service/frontend/workflow_handler.go:6594-6603;
-/// common/retrypolicy/retry_policy.go:32-97 @ v1.31.0). Workflows and
+/// (`ValidateRetryPolicy`, chasm/lib/workflow/validator.go:87-95;
+/// common/retrypolicy/retry_policy.go:76-141 @ v1.32.0). Workflows and
 /// activities share `EnsureDefaults` and `Validate`, and the default settings
-/// are the same for both (common/retrypolicy/retry_policy.go:25-30 @ v1.31.0).
+/// are the same for both (common/retrypolicy/retry_policy.go:69-74 @ v1.32.0).
 fn workflow_retry_policy(
     policy: Option<&proto_common::RetryPolicy>,
 ) -> Result<Option<RetryPolicy>, ProtoConversionError> {
@@ -3506,20 +3509,20 @@ fn workflow_retry_policy(
 
 /// Fixed overhead of a worker-deployment version workflow id
 /// (`WorkerDeploymentVersionWorkflowIDInitialSize = 39`,
-/// `common/worker_versioning/worker_versioning.go:59 @ v1.31.0`). The deployment
+/// `common/worker_versioning/worker_versioning.go:59 @ v1.32.0`). The deployment
 /// name and build id share the remaining budget, halved between them.
 const WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_INITIAL_SIZE: usize = 39;
 
 /// Sentinel version string Temporal returns for "no current version" / an
 /// unversioned worker (`worker_versioning.UnversionedVersionId = "__unversioned__"`,
-/// `common/worker_versioning/worker_versioning.go:42 @ v1.31.0`). The deprecated
+/// `common/worker_versioning/worker_versioning.go:42 @ v1.32.0`). The deprecated
 /// `RoutingConfig.current_version` string carries this when no current version is
 /// set, while the structured `current_deployment_version` stays nil
-/// (`client.go:735` + `workflow.go:245 @ v1.31.0`).
+/// (`service/worker/workerdeployment/client.go:775` + `workflow.go:291 @ v1.32.0`).
 const UNVERSIONED_VERSION_ID: &str = "__unversioned__";
 
 /// Workflow-id prefix of the Worker Deployment Version entity workflow
-/// (`GenerateVersionWorkflowID`, `service/worker/workerdeployment/util.go:159 @ v1.31.0`):
+/// (`GenerateVersionWorkflowID`, `service/worker/workerdeployment/util.go:161 @ v1.32.0`):
 /// `temporal-sys-worker-deployment-version:<deployment_name>:<build_id>`. Note the
 /// version string here uses the `:` `WorkerDeploymentVersionDelimiter`
 /// (`ExternalWorkerDeploymentVersionToString`), not the V31 `.` delimiter.
@@ -3527,16 +3530,16 @@ const WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_PREFIX: &str =
     "temporal-sys-worker-deployment-version:";
 
 /// Workflow-id prefix of the Worker Deployment entity workflow
-/// (`GenerateDeploymentWorkflowID`, `service/worker/workerdeployment/util.go:153 @ v1.31.0`):
+/// (`GenerateDeploymentWorkflowID`, `service/worker/workerdeployment/util.go:155 @ v1.32.0`):
 /// `temporal-sys-worker-deployment:<deployment_name>`.
 const WORKER_DEPLOYMENT_WORKFLOW_ID_PREFIX: &str = "temporal-sys-worker-deployment:";
 
 /// Signal name the version entity workflow listens on for drainage updates
-/// (`SyncDrainageSignalName`, `service/worker/workerdeployment/util.go:63 @ v1.31.0`).
+/// (`SyncDrainageSignalName`, `service/worker/workerdeployment/util.go:64 @ v1.32.0`).
 pub const SYNC_DRAINAGE_SIGNAL_NAME: &str = "sync-drainage-status";
 
 /// Signal name both the deployment and version entity workflows accept to force a
-/// continue-as-new (`ForceCANSignalName`, `util.go:62 @ v1.31.0`). Tokeira backs
+/// continue-as-new (`ForceCANSignalName`, `util.go:63 @ v1.32.0`). Tokeira backs
 /// these entities with registry state, so a forced CAN has no durable effect and
 /// is acknowledged as a no-op.
 pub const FORCE_CAN_SIGNAL_NAME: &str = "force-continue-as-new";
@@ -3563,7 +3566,7 @@ pub fn parse_worker_deployment_version_workflow_id(workflow_id: &str) -> Option<
 
 /// Decode the `VersionDrainageStatus` carried by a `sync-drainage-status` signal
 /// payload (a `binary/protobuf`-encoded `VersionDrainageInfo`,
-/// `service/worker/workerdeployment/version_workflow.go:124 @ v1.31.0`).
+/// `service/worker/workerdeployment/version_workflow.go:125 @ v1.32.0`).
 pub fn decode_version_drainage_status(
     input: &Payloads,
 ) -> Result<VersionDrainageStatus, ProtoConversionError> {
@@ -3588,14 +3591,14 @@ pub fn decode_version_drainage_status(
 const WORKER_DEPLOYMENT_FIELD_MAX_LEN: usize =
     (MAX_ID_LENGTH_LIMIT - WORKER_DEPLOYMENT_VERSION_WORKFLOW_ID_INITIAL_SIZE) / 2;
 
-/// Validate a worker-deployment name against the v1.31.0 contract.
+/// Validate a worker-deployment name against the v1.32.0 contract.
 ///
 /// Mirrors the effective `CreateWorkerDeployment` validation order: the handler
 /// rejects an empty name with a bespoke message before the shared field validator
-/// runs (`service/frontend/workflow_handler.go:4154 @ v1.31.0`), then
+/// runs (`service/frontend/workflow_handler.go:4272-4274 @ v1.32.0`), then
 /// `ValidateDeploymentVersionFields` checks length, the `.`/`:` version-string
 /// delimiters, and the reserved `__` prefix
-/// (`common/worker_versioning/worker_versioning.go:555 @ v1.31.0`). Messages are
+/// (`common/worker_versioning/worker_versioning.go:611 @ v1.32.0`). Messages are
 /// reproduced verbatim because the corpus asserts on them
 /// (`tests/worker_deployment_test.go` `TestCreateWorkerDeployment_InvalidDeploymentName`).
 fn validate_deployment_name(name: &str) -> Result<(), ProtoConversionError> {
@@ -3942,8 +3945,8 @@ fn worker_deployment_version_string_from_key(value: &WorkerDeploymentVersionKey)
 
 fn version_string(deployment_name: &DeploymentName, build_id: &DeploymentBuildId) -> String {
     // Deprecated v2 deployment response fields retain the v1.31 external version
-    // string shape (`common/worker_versioning/worker_versioning.go:1057,1082 @
-    // v1.31.0`), while the authoritative fields use `WorkerDeploymentVersion`.
+    // string shape (`common/worker_versioning/worker_versioning.go:1185,1210 @
+    // v1.32.0`), while the authoritative fields use `WorkerDeploymentVersion`.
     format!("{}.{}", deployment_name.0, build_id.0)
 }
 
@@ -4010,7 +4013,7 @@ fn version_drainage_status_to_proto(value: VersionDrainageStatus) -> i32 {
 }
 
 /// Clear buggy SDK eager requests before command translation
-/// (`service/frontend/overrides.go:23-56 @ v1.31.0`).
+/// (`service/frontend/overrides.go:23-56 @ v1.32.0`).
 pub(crate) fn disable_eager_activity_for_buggy_clients(
     request: &mut workflowservice::RespondWorkflowTaskCompletedRequest,
     headers: &http::HeaderMap,
@@ -4502,7 +4505,7 @@ pub(crate) fn translate_checked_completion(
     // look up their corresponding message body. The original request order
     // is preserved separately: messages NOT referenced by any command are
     // processed in request order (`msgs.TakeRemaining`,
-    // workflow_task_completed_handler.go @ v1.31.0).
+    // workflow_task_completed_handler.go @ v1.32.0).
     let message_order: Vec<String> = req.messages.iter().map(|m| m.id.clone()).collect();
     let mut messages_by_id: std::collections::HashMap<String, _> = req
         .messages
@@ -4511,7 +4514,7 @@ pub(crate) fn translate_checked_completion(
         .collect();
 
     // The completing worker's namespace: child commands that omit their own
-    // namespace inherit it (workflow_task_completed_handler.go @ v1.31.0).
+    // namespace inherit it (workflow_task_completed_handler.go @ v1.32.0).
     let request_namespace = req.namespace.clone();
 
     let mut commands = Vec::new();
@@ -4578,8 +4581,8 @@ pub(crate) fn translate_checked_completion(
                 // fails the workflow task with
                 // `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the runtime aborts
                 // the Sent update waiters, exactly as for every other bad update
-                // message (v1.31.0's 'ProtocolMessageCommand referenced absent
-                // message ID', workflow_task_completed_handler.go @ v1.31.0;
+                // message (v1.32.0's 'ProtocolMessageCommand referenced absent
+                // message ID', workflow_task_completed_handler.go @ v1.32.0;
                 // spec speculative-wft Req 6.1). Routing it through the kernel
                 // seam keeps the caller-visible WorkflowNotReady abort uniform
                 // (`TestValidateWorkerMessages/command-reference-missed-message`).
@@ -4728,7 +4731,7 @@ pub(crate) fn translate_checked_completion(
                 {
                     // An answer over the blob size limit fails that query
                     // (`handleBufferedQueries`, respondworkflowtaskcompleted/
-                    // api.go:956-991 @ v1.31.0; `workflow-task-command-limits`
+                    // api.go:1038-1073 @ v1.32.0; `workflow-task-command-limits`
                     // criterion 2.11).
                     enums::QueryResultType::Answered
                         if payload_limits::blob_exceeds_limit(
@@ -4838,7 +4841,7 @@ fn go_decode_reason(error: prost::DecodeError) -> &'static str {
 /// `Failure`; a `Failure` outcome is a COMPLETED update whose handler failed
 /// post-acceptance — NOT a rejection (rejections arrive as `Rejection`
 /// messages; spec speculative-wft Req 7.2,
-/// mutable_state_impl.go:5288-5378 @ v1.31.0). An `Outcome` that is set but
+/// mutable_state_impl.go:5652-5771 @ v1.32.0). An `Outcome` that is set but
 /// holds neither completes the update too: v1.32.0 checks only that it is set
 /// (`validateResponseMsg`, `update/validation.go:80-88 @ v1.32.0`).
 pub(super) fn update_message_body(
@@ -4976,7 +4979,7 @@ pub(super) fn update_message_body(
 pub fn describe_request_to_edge(
     req: workflowservice::DescribeWorkflowExecutionRequest,
 ) -> Result<DescribeWorkflowExecutionRequest, ProtoConversionError> {
-    // service/frontend/workflow_handler.go:3199-3201 @ v1.31.0.
+    // service/frontend/workflow_handler.go:3307-3309 @ v1.32.0.
     let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     Ok(DescribeWorkflowExecutionRequest {
         namespace: req.namespace,
@@ -5016,10 +5019,10 @@ pub fn list_request_to_edge(
 pub fn list_open_request_to_edge(
     req: workflowservice::ListOpenWorkflowExecutionsRequest,
 ) -> Result<ListWorkflowExecutionsRequest, ProtoConversionError> {
-    // v1.31.0 implements legacy visibility by constructing a modern query:
+    // v1.32.0 implements legacy visibility by constructing a modern query:
     // open lists force `ExecutionStatus = Running`, while closed lists force
-    // `ExecutionStatus != Running` (`service/frontend/workflow_handler.go:2492`
-    // and `:2593 @ v1.31.0`). The edge mirrors that wrapper instead of adding
+    // `ExecutionStatus != Running` (`service/frontend/workflow_handler.go:2513`
+    // and `:2614 @ v1.32.0`). The edge mirrors that wrapper instead of adding
     // a separate projection API.
     legacy_list_request_to_edge(
         req.namespace,
@@ -5253,7 +5256,7 @@ pub fn register_namespace_request_to_edge(
     req: workflowservice::RegisterNamespaceRequest,
 ) -> Result<EdgeRegisterNamespaceRequest, ProtoConversionError> {
     // The edge refuses a bad retention, after authorization and after the
-    // global flag (`service/frontend/namespace_handler.go:97-115 @ v1.31.0`).
+    // global flag (`service/frontend/namespace_handler.go:102-120 @ v1.32.0`).
     Ok(EdgeRegisterNamespaceRequest {
         namespace: req.namespace,
         description: req.description,
@@ -5266,8 +5269,8 @@ pub fn register_namespace_request_to_edge(
 
 /// Read a request's retention period for the edge to judge. An absent period
 /// reads as zero and one over 100 years is capped
-/// (`service/frontend/namespace_handler.go:1065-1069`;
-/// `common/primitives/timestamp/duration.go @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:1116-1120`;
+/// `common/primitives/timestamp/duration.go @ v1.32.0`).
 fn requested_retention(value: Option<&prost_types::Duration>) -> RequestedRetention {
     match validate_and_cap_proto_duration(value) {
         Ok(period) => RequestedRetention::Period(period),
@@ -5279,10 +5282,10 @@ fn requested_retention(value: Option<&prost_types::Duration>) -> RequestedRetent
 ///
 /// `update_info` is optional on the wire; when absent the request changes
 /// nothing, which maps to `NamespaceStateUpdate::Unspecified` with no
-/// metadata changes (v1.31.0 `validateStateUpdate` treats `UpdateInfo == nil`
+/// metadata changes (v1.32.0 `validateStateUpdate` treats `UpdateInfo == nil`
 /// as "no change"). Empty descriptions and owner emails leave stored values
 /// unchanged; data is merged by key, with an empty map changing nothing
-/// (`service/frontend/namespace_handler.go:418-430, 930-942 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:456-468, 977-987 @ v1.32.0`).
 pub fn update_namespace_request_to_edge(
     req: workflowservice::UpdateNamespaceRequest,
 ) -> Result<EdgeUpdateNamespaceRequest, ProtoConversionError> {
@@ -5311,7 +5314,7 @@ pub fn update_namespace_request_to_edge(
         ),
     };
     // A config without a retention leaves the stored one alone
-    // (`service/frontend/namespace_handler.go:439-451 @ v1.31.0`).
+    // (`service/frontend/namespace_handler.go:477-489 @ v1.32.0`).
     let retention = req
         .config
         .as_ref()
@@ -5330,8 +5333,8 @@ pub fn update_namespace_request_to_edge(
 
 /// Build the `UpdateNamespaceResponse` proto from the updated namespace.
 ///
-/// v1.31.0 echoes the (possibly-updated) namespace info, config, and
-/// replication config (`service/frontend/namespace_handler.go @ v1.31.0`,
+/// v1.32.0 echoes the (possibly-updated) namespace info, config, and
+/// replication config (`service/frontend/namespace_handler.go @ v1.32.0`,
 /// response construction). We reuse [`namespace_to_proto`] to render the same
 /// `NamespaceInfo`/`NamespaceConfig`/`NamespaceReplicationConfig` shapes used by
 /// `DescribeNamespace`, then project them onto the update response.
@@ -5574,8 +5577,8 @@ pub fn completed_response_to_proto(
 ) -> workflowservice::RespondWorkflowTaskCompletedResponse {
     workflowservice::RespondWorkflowTaskCompletedResponse {
         // Speculative DROP rewind: non-zero only when the completed task
-        // persisted nothing (respondworkflowtaskcompleted/api.go:770 @
-        // v1.31.0; spec speculative-wft E2).
+        // persisted nothing (respondworkflowtaskcompleted/api.go:807 @
+        // v1.32.0; spec speculative-wft E2).
         reset_history_event_id: resp.reset_history_event_id,
         workflow_task: resp.workflow_task.map(poll_response_to_proto),
         activity_tasks: resp
@@ -5670,7 +5673,7 @@ fn workflow_callback_info_to_proto(callback: &KernelCompletionCallback) -> workf
             .as_ref()
             .map(payload_to_failure),
         // When the callback is backing off, the kernel records when its next delivery is
-        // due (`CompletionCallback.next_attempt_at`); surface it as v1.31.0 does for a
+        // due (`CompletionCallback.next_attempt_at`); surface it as v1.32.0 does for a
         // `BackingOff` callback (`CallbackInfo.next_attempt_schedule_time`).
         next_attempt_schedule_time: callback
             .next_attempt_at
@@ -5875,9 +5878,9 @@ fn resolved_activity_to_proto(
             name: act.activity_type.clone(),
         }),
         // Temporal computes CANCEL_REQUESTED first, ahead of started/scheduled
-        // (`GetActivityState`, activity.go:53-61 @ v1.31.0), and the paused
+        // (`GetActivityState`, activity.go:29-37 @ v1.32.0), and the paused
         // adjustment only rewrites SCHEDULED→PAUSED and STARTED→PAUSE_REQUESTED,
-        // explicitly leaving CANCEL_REQUESTED untouched (activity.go:168-178). So
+        // explicitly leaving CANCEL_REQUESTED untouched (activity.go:159-169). So
         // a cancel-requested activity reports CANCEL_REQUESTED even while paused.
         // Below that, a pause does not stop an already-running worker invocation,
         // which is why a paused-but-started activity is PAUSE_REQUESTED (it has
@@ -5903,7 +5906,7 @@ fn resolved_activity_to_proto(
             .as_ref()
             .and_then(payload_to_optional_failure),
         // Present only once a heartbeat has been recorded
-        // (`GetPendingActivityInfo`, activity.go:147-150 @ v1.31.0). A state
+        // (`GetPendingActivityInfo`, activity.go:249-252 @ v1.32.0). A state
         // written before the time was stored can hold details without it; the
         // details are still reported then.
         heartbeat_details: act.heartbeat_details.as_ref().map(payloads_from_domain),
@@ -5959,7 +5962,7 @@ fn pending_wft_to_proto(
         },
         scheduled_time: Some(to_proto_timestamp(wft.scheduled_at)),
         // Describe encodes Go's zero time for an absent origin, not an omitted
-        // timestamp (service/history/api/describeworkflow/api.go:222-226 @ v1.31.0).
+        // timestamp (service/history/api/describeworkflow/api.go:226-230 @ v1.32.0).
         original_scheduled_time: Some(wft.original_scheduled_at.map_or(
             prost_types::Timestamp {
                 seconds: -62_135_596_800,
@@ -6186,7 +6189,7 @@ pub fn count_activity_response_to_proto(
 /// Maps the collapsed API `status_keyword` the index stores (23.7/24.3) to the
 /// `ActivityExecutionStatus` wire enum. `Running` covers the non-terminal run states
 /// (SCHEDULED/STARTED/CANCEL_REQUESTED) — the enum's own RUNNING semantics
-/// (`enums/v1/activity.proto:ACTIVITY_EXECUTION_STATUS_RUNNING @ v1.31.0`); terminals
+/// (`enums/v1/activity.proto:ACTIVITY_EXECUTION_STATUS_RUNNING @ v1.32.0`); terminals
 /// map 1:1.
 fn activity_status_to_proto(status_keyword: &str) -> i32 {
     use enums::ActivityExecutionStatus as Proto;
@@ -6313,8 +6316,8 @@ pub fn namespace_to_proto(
             data: namespace.data,
             id: namespace.namespace_id.unwrap_or_default(),
             capabilities: Some(namespace_proto::namespace_info::Capabilities {
-                // Namespace capability mirrors the v1.31.0 enabled default
-                // (namespace_handler.go:862 @ v1.31.0).
+                // Namespace capability mirrors the v1.32.0 enabled default
+                // (namespace_handler.go:900 @ v1.32.0).
                 eager_workflow_start: true,
                 sync_update: true,
                 async_update: true,
@@ -6330,7 +6333,7 @@ pub fn namespace_to_proto(
                 workflow_pause,
                 // Server-uniform: reported from the effective `activity.enableStandalone`
                 // (the gRPC layer derives it from the activity bridge), not hardcoded.
-                // Ground-truth: `service/frontend/namespace_handler.go:868 @ v1.31.0`.
+                // Ground-truth: `service/frontend/namespace_handler.go:906 @ v1.32.0`.
                 standalone_activities,
                 worker_poll_complete_on_shutdown: false,
                 // Workers may opt in even when the namespace does not
@@ -6367,7 +6370,7 @@ pub fn namespace_to_proto(
                 nanos: namespace.retention.subsec_nanoseconds(),
             }),
             // Empty, not absent: Tokeira stores no bad binaries
-            // (`service/frontend/namespace_handler.go:198, 885 @ v1.31.0`).
+            // (`service/frontend/namespace_handler.go:203, 932 @ v1.32.0`).
             bad_binaries: Some(namespace_proto::BadBinaries::default()),
             history_archival_state: enums::ArchivalState::Disabled as i32,
             history_archival_uri: String::new(),
@@ -6416,7 +6419,7 @@ pub fn list_namespaces_to_proto(
 pub fn get_history_request_to_edge(
     req: workflowservice::GetWorkflowExecutionHistoryRequest,
 ) -> Result<crate::translate::GetWorkflowExecutionHistoryRequest, ProtoConversionError> {
-    // service/frontend/workflow_handler.go:905-907 @ v1.31.0.
+    // service/frontend/workflow_handler.go:959-961 @ v1.32.0.
     let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     Ok(crate::translate::GetWorkflowExecutionHistoryRequest {
         namespace: req.namespace,
@@ -6433,7 +6436,7 @@ pub fn get_history_request_to_edge(
 pub fn get_history_reverse_request_to_edge(
     req: workflowservice::GetWorkflowExecutionHistoryReverseRequest,
 ) -> Result<crate::translate::GetWorkflowExecutionHistoryReverseRequest, ProtoConversionError> {
-    // service/frontend/workflow_handler.go:972-974 @ v1.31.0.
+    // service/frontend/workflow_handler.go:1026-1028 @ v1.32.0.
     let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     Ok(
         crate::translate::GetWorkflowExecutionHistoryReverseRequest {
@@ -6463,7 +6466,7 @@ pub fn get_history_response_to_proto(
         && let Some(ref mut h) = history
     {
         h.events.retain(|event| is_close_event(event.event_type));
-        // FixFollowEvents (`get_history_util.go:555-586 @ v1.31.0`): pre-Sept-2021
+        // FixFollowEvents (`get_history_util.go:555-586 @ v1.32.0`): pre-Sept-2021
         // SDKs cannot follow `new_execution_run_id` off a Failed/TimedOut/Completed
         // close event, so a close-event-only read for a client NOT advertising the
         // `follows-next-run-id` feature rewrites the closing event into a synthetic
@@ -6484,7 +6487,7 @@ pub fn get_history_response_to_proto(
         // with a NON-empty token so the client keeps polling until the close
         // event arrives; only the page delivering the close event (or a
         // non-long-poll exhausted read) ends pagination
-        // (`getworkflowexecutionhistory/api.go:488` @ v1.31.0;
+        // (`getworkflowexecutionhistory/api.go:501` @ v1.32.0;
         // TestGetWorkflowExecutionHistory_Close pins the open-run token).
         next_page_token: resp.next_page_token,
         ..Default::default()
@@ -6522,7 +6525,7 @@ fn fake_continued_as_new_event(
             new_attrs.new_execution_run_id = attrs.new_execution_run_id.clone();
             // The compatibility view preserves NewTimeoutFailure's server origin
             // (service/history/api/get_history_util.go:624-627;
-            // common/failure/failure.go:36-46 @ v1.31.0).
+            // common/failure/failure.go:36-46 @ v1.32.0).
             new_attrs.failure = Some(failure_proto::Failure {
                 message: "workflow timeout".to_string(),
                 source: "Server".into(),
@@ -6798,8 +6801,8 @@ fn task_queue_stats_to_proto(
 }
 
 /// Map the edge task-queue versioning DTO onto the proto message. The deprecated
-/// string fields follow v1.31.0's matching layer
-/// (`task_queue_partition_manager.go:976 @ v1.31.0`): the current-version string is
+/// string fields follow v1.32.0's matching layer
+/// (`task_queue_partition_manager.go:1264 @ v1.32.0`): the current-version string is
 /// `WorkerDeploymentVersionToStringV31` (a nil current renders `__unversioned__`),
 /// while the ramping string/struct are populated only when actually ramping (a nil
 /// ramping renders as empty string / nil struct, not `__unversioned__`).
@@ -6827,7 +6830,7 @@ fn task_queue_versioning_info_to_proto(
     let ramping_version = if info.ramping_to_unversioned {
         // Ramp to unversioned workers: nil structured version, `__unversioned__`
         // in the deprecated string field (`ExternalWorkerDeploymentVersionToStringV31`
-        // of nil @ v1.31.0).
+        // of nil @ v1.32.0).
         UNVERSIONED_VERSION_ID.to_string()
     } else {
         info.ramping_deployment_version
@@ -6915,7 +6918,7 @@ fn rate_limit_config_to_proto(
 pub fn delete_request_to_edge(
     req: workflowservice::DeleteWorkflowExecutionRequest,
 ) -> Result<EdgeDeleteWorkflowExecutionRequest, ProtoConversionError> {
-    // service/frontend/workflow_handler.go:2471-2473 @ v1.31.0.
+    // service/frontend/workflow_handler.go:2491-2493 @ v1.32.0.
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
 
     Ok(EdgeDeleteWorkflowExecutionRequest {
@@ -6929,8 +6932,8 @@ pub fn reset_request_to_edge(
     req: workflowservice::ResetWorkflowExecutionRequest,
 ) -> Result<EdgeResetWorkflowExecutionRequest, ProtoConversionError> {
     // The request ID, set and within the limit, comes before the execution
-    // (service/frontend/workflow_handler.go:2388-2397; errors.go:23,39
-    // @ v1.31.0).
+    // (service/frontend/workflow_handler.go:2398-2407; errors.go:19,31
+    // @ v1.32.0).
     if req.request_id.is_empty() {
         return Err(invalid_argument("RequestId is not set on request."));
     }
@@ -6939,7 +6942,7 @@ pub fn reset_request_to_edge(
 
     // The frontend checks the reapply type after the execution and before
     // inspecting any post-reset operation, even when there are none
-    // (service/frontend/workflow_handler.go:2405-2414 @ v1.32.0, :2395-2402 @ v1.31.0).
+    // (service/frontend/workflow_handler.go:2405-2414 @ v1.32.0).
     let reapply_exclusions =
         reset_reapply_exclusions(req.reset_reapply_type, &req.reset_reapply_exclude_types)
             .map_err(ProtoConversionError::Internal)?;
@@ -7123,8 +7126,8 @@ pub(crate) fn validate_signal_with_start_fields(
     ) {
         // Signal-with-start defaults to USE_EXISTING and refuses FAIL at the
         // frontend, naming the policy
-        // (service/frontend/workflow_handler.go:2279,2332-2336; errors.go:113
-        // @ v1.31.0).
+        // (chasm/lib/workflow/validator.go:23,201-205
+        // @ v1.32.0).
         return Err(invalid_argument(
             "Invalid WorkflowIDConflictPolicy: WORKFLOW_ID_CONFLICT_POLICY_FAIL is not supported \
              for this operation.",
@@ -7170,7 +7173,7 @@ pub(crate) fn signal_with_start_history_request(
     );
 
     let cron_schedule = non_empty(std::mem::take(&mut req.cron_schedule));
-    // v1.31.0 checks the search attributes here. What follows them is checked
+    // v1.32.0 checks the search attributes here. What follows them is checked
     // now, and its first fault waits behind theirs.
     let after_search_attributes = (|| {
         let priority = priority_to_edge(req.priority.as_ref())?;
@@ -7179,7 +7182,7 @@ pub(crate) fn signal_with_start_history_request(
         // (service/frontend/workflow_handler.go:2355-2368 @ v1.32.0).
         refuse_time_skipping(req.time_skipping_config.as_ref())?;
         // History's limits follow the frontend's checks: the start's input and
-        // memo (`signalwithstartworkflow/api.go:68 @ v1.31.0`;
+        // memo (`signalwithstartworkflow/api.go:67 @ v1.32.0`;
         // `payload-admission-limits` criteria 2.2, 2.3).
         payload_limits::check_start_input_and_memo(
             req.input.as_ref(),
@@ -7187,16 +7190,16 @@ pub(crate) fn signal_with_start_history_request(
             "SignalWithStartWorkflowExecution",
         )?;
         // The versioning override follows the start's limits
-        // (service/history/api/signalwithstartworkflow/api.go:68-77
-        // @ v1.31.0).
+        // (service/history/api/signalwithstartworkflow/api.go:67-76
+        // @ v1.32.0).
         let versioning_override = versioning_override_to_edge(req.versioning_override.take())?;
         Ok((priority, links_to_edge(&req.links)?, versioning_override))
     })();
     // History checks the signal's size once the override's pinned version has
     // been checked against the task queue, which the service does: the
     // signal's fault travels with the request
-    // (signalwithstartworkflow/api.go:74; signal_with_start_workflow.go:85
-    // @ v1.31.0).
+    // (signalwithstartworkflow/api.go:73; signal_with_start_workflow.go:106
+    // @ v1.32.0).
     let signal_refusal = payload_limits::check_blob(
         payload_limits::encoded_size(req.signal_input.as_ref()),
         "SignalWithStartWorkflowExecution",
@@ -7330,9 +7333,9 @@ fn search_attributes_patch_to_domain(
 }
 
 #[allow(deprecated)]
-/// What v1.31.0 measures on a workflow task's command, on the proto it
+/// What v1.32.0 measures on a workflow task's command, on the proto it
 /// arrived as (`workflow-task-command-limits` criterion 2.12). A field above
-/// its warn limit is logged; the kernel checks the limits where v1.31.0 does.
+/// its warn limit is logged; the kernel checks the limits where v1.32.0 does.
 pub fn command_payload_sizes(cmd: &command::Command) -> CommandPayloadSizes {
     use command::command::Attributes;
     let mut sizes = CommandPayloadSizes::default();
@@ -7416,7 +7419,7 @@ fn search_attribute_sizes(attributes: &proto_common::SearchAttributes) -> Search
 }
 
 /// An upsert's fields: their key and data lengths summed (`payloadsMapSize`,
-/// workflow_task_completed_handler.go:1318-1326 @ v1.31.0), and each field it
+/// workflow_task_completed_handler.go:1430-1438 @ v1.32.0), and each field it
 /// sets, for the kernel's merged map. A field that removes its key isn't set.
 fn upserted_field_sizes(
     fields: Option<&BTreeMap<String, proto_common::Payload>>,
@@ -7447,8 +7450,8 @@ fn upserted_field_sizes(
 
 /// A protocol message's body: the encoded size of its `Any` and its full
 /// message name (`proto.Size(message.Body)` and `protocol.Identify`,
-/// workflow_task_completed_handler.go:354-365; common/protocol/naming.go:44-63
-/// @ v1.31.0).
+/// workflow_task_completed_handler.go:395-406; common/protocol/naming.go:44-63
+/// @ v1.32.0).
 fn protocol_message_sizes(body: Option<&prost_types::Any>) -> CommandPayloadSizes {
     let Some(body) = body else {
         return CommandPayloadSizes::default();
@@ -8049,7 +8052,7 @@ fn proto_command_to_workflow_command_with_identities(
             })
         }
         Some(Attributes::RequestCancelActivityTaskCommandAttributes(attrs)) => {
-            // The proto command's only key (message.proto:71-74 @ v1.31.0);
+            // The proto command's only key (message.proto:73-76 @ v1.32.0);
             // carried through verbatim (kernel raise K4).
             Ok(WorkflowCommand::RequestCancelActivity {
                 scheduled_event_id: attrs.scheduled_event_id,
@@ -8098,9 +8101,9 @@ fn proto_command_to_workflow_command_with_identities(
         }
         Some(Attributes::ContinueAsNewWorkflowExecutionCommandAttributes(attrs)) => {
             // A CaN command that omits task_queue / workflow_type inherits them
-            // from the previous execution (v1.31.0 ValidateContinueAsNew
+            // from the previous execution (v1.32.0 ValidateContinueAsNew
             // WorkflowExecutionAttributes: "Inherit … from previous execution if
-            // not provided", command_attr_validator.go:397-430). The kernel
+            // not provided", command_attr_validator.go:402-435). The kernel
             // defaults an empty task queue / workflow type to the current run's,
             // so an absent one passes through as empty here.
             let task_queue = attrs
@@ -8166,9 +8169,9 @@ fn proto_command_to_workflow_command_with_identities(
         }
         Some(Attributes::StartChildWorkflowExecutionCommandAttributes(attrs)) => {
             // A child command that omits `task_queue` inherits the parent's
-            // (v1.31.0 ValidateStartChildExecutionAttributes: "Inherit taskqueue
+            // (v1.32.0 ValidateStartChildExecutionAttributes: "Inherit taskqueue
             // from parent workflow execution if not provided", command_attr_
-            // validator.go:80-89 — normalizes against parentInfo.TaskQueue). The
+            // validator.go:83-92 — normalizes against parentInfo.TaskQueue). The
             // kernel defaults an empty child task queue to the parent's, so an
             // absent command task queue passes through as empty here.
             let task_queue = attrs
@@ -8178,8 +8181,9 @@ fn proto_command_to_workflow_command_with_identities(
                 .unwrap_or_default();
             // Preserve the inherited name for history; completion admission
             // binds its stored ID. Temporal fills an omitted child namespace
-            // from the parent (`service/history/api/respondworkflowtaskcompleted/
-            // workflow_task_completed_handler.go:1055 @ v1.31.0`).
+            // from the parent
+            // (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1162
+            // @ v1.32.0`).
             let child_namespace =
                 non_empty(attrs.namespace).unwrap_or_else(|| default_namespace.to_string());
             // Keep the child intact for target namespace resolution and
@@ -8821,7 +8825,7 @@ fn workflow_execution_info_from_description(
         execution_duration,
         history_length: value.history_length,
         // Temporal reads this from execution statistics
-        // (`service/history/api/describeworkflow/api.go:126 @ v1.31.0`); the
+        // (`service/history/api/describeworkflow/api.go:130 @ v1.32.0`); the
         // resolver supplies Tokeira's history-authoritative equivalent.
         history_size_bytes: value.history_size_bytes,
         state_transition_count: value.state_transition_count,
@@ -8877,7 +8881,7 @@ fn workflow_execution_info_from_description(
                 fairness_weight: priority.fairness_weight,
             }),
         // External-payload statistics accumulated over the run's history
-        // (describeworkflow/api.go:166 @ v1.31.0).
+        // (describeworkflow/api.go:170 @ v1.32.0).
         external_payload_count: value.external_payload_count,
         external_payload_size_bytes: value.external_payload_size_bytes,
         ..Default::default()
@@ -8915,7 +8919,7 @@ fn workflow_extended_info_to_proto(
         original_start_time: Some(to_proto_timestamp(value.original_start_time)),
         // request_id_infos maps each request id that authored an event (the start
         // request → STARTED, each UseExisting attach → OPTIONS_UPDATED) to that
-        // event (`WorkflowExecutionExtendedInfo.request_id_infos @ v1.31.0`).
+        // event (`WorkflowExecutionExtendedInfo.request_id_infos @ v1.32.0`).
         request_id_infos: value
             .request_id_infos
             .iter()
@@ -9328,14 +9332,14 @@ pub fn respond_activity_completed_by_id_to_proto()
     workflowservice::RespondActivityTaskCompletedByIdResponse {}
 }
 
-/// `errFailureMustHaveApplicationFailureInfo` (service/frontend/errors.go:52
-/// @ v1.31.0).
+/// `errFailureMustHaveApplicationFailureInfo` (service/frontend/errors.go:42
+/// @ v1.32.0).
 pub(crate) const FAILURE_MUST_HAVE_APPLICATION_FAILURE_INFO: &str =
     "Failure must have ApplicationFailureInfo.";
 
 /// Whether RespondActivityTaskFailed refuses `failure`: one that is present
 /// must be an application failure, and an absent one passes
-/// (service/frontend/workflow_handler.go:1791-1793 @ v1.31.0). The call by ID
+/// (service/frontend/workflow_handler.go:1851-1853 @ v1.32.0). The call by ID
 /// has no such check.
 pub(crate) fn is_non_application_failure(failure: Option<&failure_proto::Failure>) -> bool {
     failure.is_some_and(|failure| {
@@ -9357,7 +9361,7 @@ pub fn respond_activity_failed_to_edge(
             (failure_to_payload(&f), classification)
         }
         // No failure is recorded as none, not as an empty failure
-        // (service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.31.0).
+        // (service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.32.0).
         None => (absent_failure_payload(), ActivityFailure::Other),
     };
     Ok(crate::translate::RespondActivityTaskFailedRequest {
@@ -9562,8 +9566,8 @@ pub(crate) fn retry_interval_checks(
 }
 
 /// Validate only durations selected by the patch; unselected fields and the
-/// restore-only body are ignored before validation (service/history/api/
-/// updateactivityoptions/api.go:37-43,196-207 @ v1.31.0).
+/// restore-only body are ignored before validation
+/// (service/history/api/updateactivityoptions/api.go:39-45,203-220 @ v1.32.0).
 pub(crate) fn activity_options_patch_to_edge(
     value: &activity_proto::ActivityOptions,
     update_mask: &[String],
@@ -9639,8 +9643,8 @@ fn activity_options_to_proto(
 /// The workflow and activity an activity management call names. Only an empty
 /// workflow ID is refused, an absent execution included, then an absent
 /// activity selector; the run ID's form is left to history
-/// (service/frontend/workflow_handler.go:6844-6858, 6882-6895, 6916-6927,
-/// 6947-6960; errors.go:13,15 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:7118-7132, 7156-7169, 7190-7201,
+/// 7221-7234; errors.go:10,13 @ v1.32.0).
 fn validate_activity_target<A>(
     execution: Option<proto_common::WorkflowExecution>,
     activity: Option<A>,
@@ -9938,7 +9942,7 @@ pub fn reset_activity_to_proto() -> workflowservice::ResetActivityResponse {
 pub fn terminate_request_to_edge(
     req: workflowservice::TerminateWorkflowExecutionRequest,
 ) -> Result<crate::translate::TerminateWorkflowExecutionRequest, ProtoConversionError> {
-    // service/frontend/workflow_handler.go:2429-2435 @ v1.31.0.
+    // service/frontend/workflow_handler.go:2450-2456 @ v1.32.0.
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
     validate_links(&req.links)?;
     Ok(crate::translate::TerminateWorkflowExecutionRequest {
@@ -10001,7 +10005,7 @@ pub fn unpause_response_to_proto() -> workflowservice::UnpauseWorkflowExecutionR
 pub fn cancel_request_to_edge(
     req: workflowservice::RequestCancelWorkflowExecutionRequest,
 ) -> Result<crate::translate::RequestCancelWorkflowExecutionRequest, ProtoConversionError> {
-    // service/frontend/workflow_handler.go:2179-2185 @ v1.31.0.
+    // service/frontend/workflow_handler.go:2246-2252 @ v1.32.0.
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
     check_text("RequestId", &req.request_id).map_err(ProtoConversionError::InvalidArgument)?;
     validate_links(&req.links)?;
@@ -10026,7 +10030,7 @@ pub fn query_request_to_edge(
     req: workflowservice::QueryWorkflowRequest,
 ) -> Result<crate::translate::QueryWorkflowRequest, ProtoConversionError> {
     // The execution, then the query's presence
-    // (service/frontend/workflow_handler.go:3131-3137; errors.go:20 @ v1.31.0).
+    // (service/frontend/workflow_handler.go:3239-3245; errors.go:16 @ v1.32.0).
     let (execution, run_id) = validate_execution(req.execution.as_ref())?;
     let query = req
         .query
@@ -10090,7 +10094,7 @@ pub fn update_request_to_edge(
     // The execution, the meta, the update ID's length, the input, then the
     // update's name; an absent request reads as one without a meta
     // (`prepareUpdateWorkflowRequest`,
-    // service/frontend/workflow_handler.go:5243-5265; errors.go @ v1.31.0).
+    // service/frontend/workflow_handler.go:5435-5457; errors.go @ v1.32.0).
     let (execution, run_id) = validate_execution(req.workflow_execution.as_ref())?;
     let request = req.request.as_ref();
     let meta = request.and_then(|request| request.meta.as_ref());
@@ -10172,10 +10176,10 @@ pub fn update_request_to_edge(
     })
 }
 
-/// v1.31.0's server-authored outcome for an update that was ACCEPTED but
+/// v1.32.0's server-authored outcome for an update that was ACCEPTED but
 /// never completed before its workflow closed
-/// (`acceptedUpdateCompletedWorkflowFailure`,
-/// service/history/workflow/update/errors_failures.go:10-35 @ v1.31.0). The
+/// (`AcceptedUpdateCompletedWorkflowFailure`,
+/// service/history/workflow/update/errors_failures.go:10-35 @ v1.32.0). The
 /// corpus asserts message, source, type, and non-retryability verbatim.
 pub(crate) fn accepted_update_completed_workflow_failure() -> failure_proto::Failure {
     failure_proto::Failure {
@@ -10194,10 +10198,10 @@ pub(crate) fn accepted_update_completed_workflow_failure() -> failure_proto::Fai
     }
 }
 
-/// v1.31.0's server-authored outcome for an update the worker was sent but
+/// v1.32.0's server-authored outcome for an update the worker was sent but
 /// completed its workflow task without processing — server-side
 /// RejectUnprocessed (`unprocessedUpdateFailure`,
-/// service/history/workflow/update/errors_failures.go:18-25 @ v1.31.0; spec
+/// service/history/workflow/update/errors_failures.go:18-25 @ v1.32.0; spec
 /// speculative-wft Req 9). The corpus asserts message, source, type, and
 /// non-retryability verbatim (`WorkerSkippedProcessing_RejectByServer`).
 pub(crate) fn unprocessed_update_failure() -> failure_proto::Failure {
@@ -10330,9 +10334,9 @@ fn update_lifecycle_stage_to_i32(stage: crate::translate::UpdateLifecycleStageDt
 
 // ── ExecuteMultiOperation (Update-with-Start) ──
 
-/// Exact v1.31.0 frontend messages for the Update-with-Start gates
-/// (`service/frontend/errors.go:81-83` and the `errMultiOp*` / `errUpdate*`
-/// constants @ v1.31.0 — the corpus asserts them verbatim).
+/// Exact v1.32.0 frontend messages for the Update-with-Start gates
+/// (`service/frontend/errors.go:67-69` and the `errMultiOp*` / `errUpdate*`
+/// constants @ v1.32.0 — the corpus asserts them verbatim).
 const MULTI_OP_NOT_START_AND_UPDATE: &str = "Operations have to be exactly [Start, Update].";
 const MULTI_OP_ABORTED: &str = "Operation was aborted.";
 const MULTI_OP_COULD_NOT_BE_EXECUTED: &str = "Update-with-Start could not be executed.";
@@ -10347,10 +10351,10 @@ const MULTI_OP_WORKFLOW_ID_INCONSISTENT: &str =
 const UPDATE_META_NOT_SET: &str = "Update meta is not set on request.";
 const UPDATE_INPUT_NOT_SET: &str = "Update input is not set on request.";
 const UPDATE_NAME_NOT_SET: &str = "Update name is not set on request.";
-/// v1.31.0's refusal of an update that asks to wait for ADMITTED: a
+/// v1.32.0's refusal of an update that asks to wait for ADMITTED: a
 /// PermissionDenied, the last of the frontend's checks of an update
 /// (`errUpdateWorkflowExecutionAsyncAdmittedNotAllowed`,
-/// service/frontend/errors.go:128; workflow_handler.go:5277-5279 @ v1.31.0).
+/// service/frontend/errors.go:109; workflow_handler.go:5469-5471 @ v1.32.0).
 pub(crate) const UPDATE_ADMITTED_WAIT_NOT_SUPPORTED: &str = "UpdateWorkflowExecution issued \
      asynchronously and waiting on update admitted is not supported.";
 
@@ -10361,7 +10365,7 @@ pub enum MultiOperationRequestError {
     /// The operation list is not exactly `[Start, Update]`. Serialized as a
     /// PLAIN `INVALID_ARGUMENT` with NO multi-operation detail — the frontend
     /// shape gate precedes per-operation status assembly
-    /// (`workflow_handler.go:718-726 @ v1.31.0`; errors.go:82).
+    /// (`workflow_handler.go:768-776 @ v1.32.0`; errors.go:68).
     Shape,
     /// Per-operation validation failed
     /// (service/frontend/workflow_handler.go:817-839 @ v1.32.0). Each
@@ -10371,9 +10375,9 @@ pub enum MultiOperationRequestError {
         update: Option<String>,
     },
     /// The update operation is refused while the start's search attributes
-    /// are still to be checked. v1.31.0 converts each operation on its own and
+    /// are still to be checked. v1.32.0 converts each operation on its own and
     /// reports every operation's fault side by side
-    /// (workflow_handler.go:754-791 @ v1.31.0), so the start's entry is known
+    /// (workflow_handler.go:806-844 @ v1.32.0), so the start's entry is known
     /// only once the service has checked `admission` against the namespace's
     /// registry; [`Self::settle_start`] then gives the final error.
     StartUnsettled {
@@ -10384,7 +10388,7 @@ pub enum MultiOperationRequestError {
     /// The update operation asks to wait for ADMITTED. Its entry is a
     /// `PERMISSION_DENIED` with `update` as its message, beside the start's
     /// own status or, for a clean start, its abort
-    /// (workflow_handler.go:766-785, 837-839, 5277-5279 @ v1.31.0).
+    /// (workflow_handler.go:819-838, 891-893, 5469-5471 @ v1.32.0).
     UpdateDenied {
         start: Option<ProtoConversionError>,
         update: String,
@@ -10400,9 +10404,9 @@ pub enum MultiOperationUpdateRefusal {
     /// The update asks to wait for ADMITTED, which is refused as
     /// `PERMISSION_DENIED` whatever the start's outcome.
     Denied(String),
-    /// The two operations name different workflows. v1.31.0 compares the IDs
+    /// The two operations name different workflows. v1.32.0 compares the IDs
     /// only of operations that converted, so beside a start fault the update
-    /// is aborted instead (workflow_handler.go:766-778 @ v1.31.0).
+    /// is aborted instead (workflow_handler.go:819-831 @ v1.32.0).
     WorkflowIdInconsistent,
 }
 
@@ -10458,7 +10462,7 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
     use workflowservice::execute_multi_operation_request::operation::Operation;
 
     // Shape gate: exactly `[StartWorkflow, UpdateWorkflow]`, in this order
-    // (workflow_handler.go:718-726 @ v1.31.0). Matching the oneof
+    // (workflow_handler.go:768-776 @ v1.32.0). Matching the oneof
     // exhaustively means any future operation arm falls into the same
     // rejection until it is deliberately mapped.
     let mut operations = req.operations.into_iter();
@@ -10477,7 +10481,7 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
 
     // ── Start leg: namespace gate → standalone start translation → the
     //    three multi-op prohibitions, in the frontend's order
-    //    (workflow_handler.go:803-820 @ v1.31.0). ──
+    //    (workflow_handler.go:857-874 @ v1.32.0). ──
     let start_workflow_id = start_op.workflow_id.clone();
 
     let mut start_error = None;
@@ -10528,11 +10532,11 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
 
     // ── Update leg: namespace gate → standard update validation (meta/
     //    input/name presence — `errUpdateMetaNotSet`/`errUpdateInputNotSet`/
-    //    `errUpdateNameNotSet`, errors.go @ v1.31.0 — then the ADMITTED
+    //    `errUpdateNameNotSet`, errors.go @ v1.32.0 — then the ADMITTED
     //    wait-stage refusal, a PermissionDenied) → the two multi-op
-    //    prohibitions (workflow_handler.go:833-842) → workflow-id
+    //    prohibitions (workflow_handler.go:887-896) → workflow-id
     //    consistency, reported on the SECOND op
-    //    (workflow_handler.go:766-778). ──
+    //    (workflow_handler.go:819-831). ──
     let update_workflow_id = update_op
         .workflow_execution
         .as_ref()
@@ -10563,7 +10567,7 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
     } else if let Err(error) = validate_execution(update_op.workflow_execution.as_ref()) {
         // `prepareUpdateWorkflowRequest` opens with the execution, and checks
         // the update ID's length between the meta and the input
-        // (service/frontend/workflow_handler.go:5243-5261 @ v1.31.0).
+        // (service/frontend/workflow_handler.go:5435-5453 @ v1.32.0).
         update_error = Some(error.to_string());
     } else if update_meta.is_none() {
         update_error = Some(UPDATE_META_NOT_SET.to_owned());
@@ -10576,7 +10580,7 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
     } else if admitted_wait {
         // The last of `prepareUpdateWorkflowRequest`'s checks, ahead of the
         // composition's own prohibitions
-        // (workflow_handler.go:837-845, 5277-5279 @ v1.31.0).
+        // (workflow_handler.go:891-899, 5469-5471 @ v1.32.0).
         update_denied = true;
         update_error = Some(UPDATE_ADMITTED_WAIT_NOT_SUPPORTED.to_owned());
     } else if first_execution_run_id_set {
@@ -10589,7 +10593,7 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
             Ok(mut dto) => {
                 // The IDs are compared only when both operations converted:
                 // beside a start fault the update is aborted
-                // (workflow_handler.go:766-778 @ v1.31.0).
+                // (workflow_handler.go:819-831 @ v1.32.0).
                 if start_error.is_none()
                     && update_workflow_id.as_deref() != Some(start_workflow_id.as_str())
                 {
@@ -10652,7 +10656,7 @@ pub(crate) fn multi_operation_request_to_edge_with_identities(
 }
 
 /// Serialize the ordered `[start_response, update_response]` pair (Req 3;
-/// workflow_handler.go:863-895 @ v1.31.0).
+/// workflow_handler.go:917-949 @ v1.32.0).
 pub fn multi_operation_response_to_proto(
     resp: EdgeExecuteMultiOperationResponse,
     namespace: &str,
@@ -10747,7 +10751,7 @@ pub fn multi_operation_request_error_to_status(error: MultiOperationRequestError
 /// SAME status its standalone RPC would produce (typed details included); the
 /// sibling aborts — except a start leg that already durably applied, which
 /// serializes as code OK (`MultiOperationError::UpdateFailed{started}` in the
-/// runtime; multioperation/api.go @ v1.31.0).
+/// runtime; multioperation/api.go @ v1.32.0).
 pub fn multi_operation_failure_to_status(failure: MultiOperationFailure) -> Status {
     match failure {
         MultiOperationFailure::Start(error) => multi_operation_execution_failure_status([
@@ -10797,7 +10801,7 @@ enum MultiOperationLeg {
     Failed(Status),
     /// The non-failing sibling: code `Aborted`, message "Operation was
     /// aborted.", one `MultiOperationExecutionAborted` detail
-    /// (proto failure/v1/message.proto; errors.go:83 @ v1.31.0).
+    /// (proto failure/v1/message.proto; errors.go:69 @ v1.32.0).
     Aborted,
     /// A start leg that durably applied before the update leg failed:
     /// code OK, empty message, no details.
@@ -10805,7 +10809,7 @@ enum MultiOperationLeg {
 }
 
 /// Assemble the top-level gRPC status: code = the FIRST op that actually
-/// failed (`service.proto:116-117 @ v1.31.0`), message "Update-with-Start
+/// failed (`service.proto:117-118 @ v1.32.0`), message "Update-with-Start
 /// could not be executed.", and ONE `MultiOperationExecutionFailure` detail
 /// carrying one `OperationStatus` per op in request order, riding the encoded
 /// `google.rpc.Status` trailer exactly like [`workflow_not_ready_status`]
@@ -11016,7 +11020,7 @@ mod tests {
     fn timed_out_continued_as_new_view_carries_server_failure() {
         // Old clients see the same server-origin timeout as successors
         // (service/history/api/get_history_util.go:624-627;
-        // common/failure/failure.go:36-46 @ v1.31.0).
+        // common/failure/failure.go:36-46 @ v1.32.0).
         let event = tokeira_proto::history::HistoryEvent {
             event_type: enums::EventType::WorkflowExecutionTimedOut as i32,
             attributes: Some(tokeira_proto::history::history_event::Attributes::WorkflowExecutionTimedOutEventAttributes(
@@ -12053,7 +12057,7 @@ mod tests {
         assert!(info.next_attempt_schedule_time.is_none());
     }
 
-    /// The six kernel callback states map 1:1 to the wire enum, in the v1.31.0 order
+    /// The six kernel callback states map 1:1 to the wire enum, in the v1.32.0 order
     /// (`enums::CallbackState`): Standby=1, Scheduled=2, BackingOff=3, Failed=4,
     /// Succeeded=5, Blocked=6.
     #[test]
@@ -12154,7 +12158,7 @@ mod tests {
             .is_err()
         );
         // The call requires the mask and the options to be present
-        // (service/frontend/workflow_handler.go:6811-6817 @ v1.31.0); the
+        // (service/frontend/workflow_handler.go:7082-7088 @ v1.32.0); the
         // reduction a batch or a reset shares reads an absent one as empty.
         let bare = || workflowservice::UpdateWorkflowExecutionOptionsRequest {
             namespace: "ns".to_string(),
@@ -12176,7 +12180,7 @@ mod tests {
             &[],
             "w",
         ))
-        .expect("v1.31.0 treats an empty mask as a successful no-op");
+        .expect("v1.32.0 treats an empty mask as a successful no-op");
         assert!(matches!(
             no_op.versioning_override,
             VersioningOverrideChange::Unchanged
@@ -12229,8 +12233,8 @@ mod tests {
         );
         // The merge's fault travels with the request: history reports it
         // once the workflow is found running
-        // (service/history/api/updateworkflowoptions/api.go:87-90, 189-203
-        // @ v1.31.0).
+        // (service/history/api/updateworkflowoptions/api.go:89-92, 209-223
+        // @ v1.32.0).
         let half = update_workflow_execution_options_request_to_edge(req(
             None,
             &["versioning_override.behavior"],
@@ -12359,9 +12363,9 @@ mod tests {
         // No cron requested is accepted.
         validate_client_cron_schedule(None).unwrap();
 
-        // An unparseable cron is rejected with the verbatim v1.31.0 message and
+        // An unparseable cron is rejected with the verbatim v1.32.0 message and
         // gRPC InvalidArgument — not the old "missing required field" masking
-        // (`backoff.ValidateSchedule @ v1.31.0`).
+        // (`backoff.ValidateSchedule @ v1.32.0`).
         let err = validate_client_cron_schedule(Some("not-a-cron"))
             .expect_err("invalid cron should be rejected");
         let ProtoConversionError::InvalidArgument(ref message) = err else {
@@ -12372,7 +12376,7 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::InvalidArgument);
         assert_eq!(status.message(), "invalid CronSchedule.");
 
-        // A parseable-but-unsatisfiable cron carries the longer v1.31.0 message.
+        // A parseable-but-unsatisfiable cron carries the longer v1.32.0 message.
         let err = validate_client_cron_schedule(Some("0 0 31 2 *"))
             .expect_err("unsatisfiable cron should be rejected");
         let ProtoConversionError::InvalidArgument(message) = err else {
@@ -12756,10 +12760,10 @@ mod tests {
 
     #[test]
     fn validate_deployment_name_matches_v131_messages_and_order() {
-        // Messages and order ground-truthed to v1.31.0: empty (bespoke,
-        // service/frontend/workflow_handler.go:4154) precedes the shared field
+        // Messages and order ground-truthed to v1.32.0: empty (bespoke,
+        // service/frontend/workflow_handler.go:4272-4274) precedes the shared field
         // validator's length / '.' / ':' / '__' checks
-        // (common/worker_versioning/worker_versioning.go:555). The corpus asserts
+        // (common/worker_versioning/worker_versioning.go:611). The corpus asserts
         // on these strings via Contains
         // (tests/worker_deployment_test.go TestCreateWorkerDeployment_InvalidDeploymentName).
         let cases = [
@@ -14013,8 +14017,8 @@ mod tests {
 
     #[test]
     fn respond_completed_request_clears_sticky_when_worker_task_queue_absent() {
-        // v1.31.0 treats a nil worker_task_queue as "clear stickiness", not an
-        // error (respondworkflowtaskcompleted/api.go:324-340 @ v1.31.0): the
+        // v1.32.0 treats a nil worker_task_queue as "clear stickiness", not an
+        // error (respondworkflowtaskcompleted/api.go:347-363 @ v1.32.0): the
         // completion succeeds with no sticky spec. A worker returning a
         // speculative follow-up task inline may omit the sticky queue
         // (`WorkerSkippedProcessing_RejectByServer`).
@@ -15521,7 +15525,7 @@ mod tests {
     #[test]
     fn respond_activity_failed_carries_last_heartbeat_details() {
         // A retry records the details as progress
-        // (respondactivitytaskfailed/api.go:87-94 @ v1.31.0).
+        // (respondactivitytaskfailed/api.go:87-94 @ v1.32.0).
         use tokeira_proto::conversions::common::payloads_from_domain;
         let details = Payloads(vec![tokeira_types::Payload {
             data: b"throttled-progress".to_vec(),
@@ -15797,7 +15801,7 @@ mod tests {
         };
 
         // `GetPendingActivityInfo` reports the time and the details together
-        // (activity.go:147-150 @ v1.31.0).
+        // (activity.go:249-252 @ v1.32.0).
         let heartbeated = pending_activity_to_proto(
             &description(Some(details.clone()), Some(heartbeat_at)),
             OffsetDateTime::UNIX_EPOCH,
@@ -16006,7 +16010,7 @@ mod tests {
 
     /// Req 1.1: anything other than exactly `[Start, Update]` (in order) hits
     /// the shape gate — a PLAIN INVALID_ARGUMENT with the exact frontend
-    /// message and NO multi-operation detail (workflow_handler.go:718-726).
+    /// message and NO multi-operation detail (workflow_handler.go:768-776).
     #[test]
     fn multi_operation_shape_gate_rejects_non_start_update_pairs() {
         // Empty, start-only, and reversed-order compositions all reject.
@@ -16137,7 +16141,7 @@ mod tests {
                 "Operation namespace did not match request's namespace.",
             ),
             // Workflow-id mismatch is reported on the SECOND op; the start
-            // op aborts as the sibling (workflow_handler.go:766-778).
+            // op aborts as the sibling (workflow_handler.go:819-831).
             (
                 multi_op_update("other-wf"),
                 "WorkflowId is not consistent with previous operation(s).",
@@ -16160,8 +16164,8 @@ mod tests {
 
         // Waiting for ADMITTED is the update's own error too, but a
         // PermissionDenied one
-        // (service/frontend/workflow_handler.go:5277-5279;
-        // service/frontend/errors.go:128 @ v1.31.0), and it comes before the
+        // (service/frontend/workflow_handler.go:5469-5471;
+        // service/frontend/errors.go:109 @ v1.32.0), and it comes before the
         // run ID prohibitions.
         let mut admitted_with_run = admitted.clone();
         admitted_with_run.first_execution_run_id =
@@ -16375,8 +16379,8 @@ mod tests {
     /// An update-with-start refused for the in-flight update limit carries the
     /// update's `ResourceExhaustedFailure` (CONCURRENT_LIMIT, NAMESPACE) in its
     /// operation status, the start's being aborted
-    /// (`TestReturnUpdateInFlightLimitError`, `tests/update_workflow_test.go:5806-5858
-    /// @ v1.31.0`).
+    /// (`TestReturnUpdateInFlightLimitError`, `tests/update_workflow_test.go:5818-5870
+    /// @ v1.32.0`).
     #[test]
     fn multi_operation_carries_the_update_limits_detail() {
         use tokeira_proto::public::temporal::api::{
@@ -16629,7 +16633,7 @@ mod tests {
 
         // Cancellation takes precedence over the paused/started projection:
         // Temporal computes CANCEL_REQUESTED first and its pause adjustment does
-        // not rewrite it (activity.go:53-61,168-178 @ v1.31.0).
+        // not rewrite it (activity.go:95-103,270-280 @ v1.32.0).
         for is_started in [false, true] {
             let cancelling = pending_activity_to_proto(
                 &pending_description(true, true, is_started),
@@ -16666,8 +16670,8 @@ mod tests {
     }
 
     /// A child start that names no namespace takes the parent's name, as
-    /// v1.31.0 writes the parent's namespace into the command
-    /// (`workflow_task_completed_handler.go:1045-1058 @ v1.31.0`). A signal or
+    /// v1.32.0 writes the parent's namespace into the command
+    /// (`workflow_task_completed_handler.go:1152-1165 @ v1.32.0`). A signal or
     /// cancel request that names none keeps an empty namespace and the nil id,
     /// which the kernel defaults to the workflow's own. IDs are bound by the
     /// service after admission, including the inherited child namespace.

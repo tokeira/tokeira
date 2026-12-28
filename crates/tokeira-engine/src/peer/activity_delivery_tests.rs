@@ -260,7 +260,7 @@ impl<R: RunRepository + LeaseRepository + 'static> Cluster<R> {
                 request_eager_execution: false,
                 use_workflow_build_id: false,
                 retry_policy: retry.then_some(RetryPolicy {
-                    // Zero uncapped intervals stop retries (service/history/workflow/retry.go:100-107 @ v1.31.0).
+                    // Zero uncapped intervals stop retries (service/history/workflow/retry.go:99-106 @ v1.32.0).
                     initial_interval: time::Duration::nanoseconds(1),
                     backoff_coefficient: self.backoff_coefficient,
                     maximum_interval: None,
@@ -663,7 +663,7 @@ async fn grpc_activity_first_retry_control_and_renewal() {
         .await
         .expect("failed paused attempt");
     let pending = parked(&c.nodes[1], &c.queue).await;
-    // Scheduled unpause regenerates due work: service/history/workflow/activity.go @ v1.31.0.
+    // Scheduled unpause regenerates due work: service/history/workflow/activity.go @ v1.32.0.
     c.nodes[0]
         .runtime
         .unpause_activities(
@@ -983,7 +983,7 @@ async fn lost_start_reply(backoff_coefficient: Option<f64>) {
         observations, 1,
         "fenced receipt observations: {observations}; requests={starts:?}"
     );
-    // Same-request success follows service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // Same-request success follows service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     c.committed_starts(1);
     c.discovery_paused();
     c.stop().await;

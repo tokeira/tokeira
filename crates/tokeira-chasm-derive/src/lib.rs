@@ -3,7 +3,7 @@
 //! This proc-macro crate is one half of the CHASM substrate's answer to the no-runtime-reflection
 //! rule (`AGENTS.md §1`). Temporal's Go CHASM iterates a component's fields by sniffing
 //! `"chasm.Field["` type-name strings and mutating user structs in place via reflection
-//! (`fields_iterator.go`, `tree.go:810 syncSubComponents @ v1.31.0`). Tokeira forbids runtime
+//! (`fields_iterator.go`, `tree.go:916 syncSubComponents @ v1.32.0`). Tokeira forbids runtime
 //! reflection, so it moves that work to compile time: `#[derive(Component)]` reads a struct's
 //! declared `Field` / `Map` / `ParentPtr` members and generates the *static field registry*
 //! (`Component::fields()`) that `tokeira-chasm` consumes — monomorphized, statically-known field

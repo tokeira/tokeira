@@ -483,7 +483,7 @@ async fn competing<R: RunRepository + LeaseRepository + 'static>(
         after.activity_start_receipts
     );
     // Request identity governs repeated success and competing refusal:
-    // service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     for _ in 0..duplicates {
         let reads = Reads::at(c);
         let replay = rpc
@@ -496,7 +496,7 @@ async fn competing<R: RunRepository + LeaseRepository + 'static>(
         expected.replayed = true;
         let task = expected.task.as_mut().expect("winning task");
         // The same-request branch omits execution metadata and retry/heartbeat
-        // details: service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+        // details: service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
         // Compare the complete response after changing only those four fields,
         // retaining token, identity, attempt, times, origin and all other fields.
         task.workflow_namespace.clear();

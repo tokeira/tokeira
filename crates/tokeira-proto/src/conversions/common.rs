@@ -63,9 +63,9 @@ pub fn failure_to_payload(value: &failure_proto::Failure) -> DomainPayload {
 
 /// The stored form of a failure the worker did not send.
 ///
-/// RespondActivityTaskFailed may carry no failure, and v1.31.0 then records an
+/// RespondActivityTaskFailed may carry no failure, and v1.32.0 then records an
 /// ActivityTaskFailed event whose failure is nil
-/// (`service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.31.0`).
+/// (`service/history/api/respondactivitytaskfailed/api.go:99-116 @ v1.32.0`).
 /// A recorded failure always names its encoding, even when the failure itself
 /// is empty and encodes to no bytes, so a payload with neither bytes nor
 /// metadata is free to mean "none" without a new stored shape.
@@ -165,8 +165,8 @@ pub fn search_attributes_to_domain(
             .iter()
             .map(|(name, val)| {
                 // Internal-only predefined attributes are rejected before any
-                // payload handling, with the verbatim v1.31.0 admission text
-                // (`searchattribute/validator.go:118-120 @ v1.31.0`); the
+                // payload handling, with the verbatim v1.32.0 admission text
+                // (`searchattribute/validator.go:135-137 @ v1.32.0`); the
                 // whitelisted predefined set (BatcherUser etc.) stays settable.
                 if tokeira_types::is_banned_predefined_search_attribute(name) {
                     return Err(ProtoConversionError::InvalidArgument(format!(
@@ -267,8 +267,8 @@ pub fn filtered_search_attributes_from_domain(
 
 /// Encode a search-attribute value in the standard Temporal wire format: the
 /// bare JSON value with `encoding=json/plain` plus a `type` metadata key naming
-/// the `IndexedValueType` (`searchattribute/encode_value.go:14-22` +
-/// `sadefs/util.go:22-33 @ v1.31.0`). Datetimes are RFC 3339 strings.
+/// the `IndexedValueType` (`common/searchattribute/sadefs/encode_value.go:15-23` +
+/// `sadefs/util.go:22-33 @ v1.32.0`). Datetimes are RFC 3339 strings.
 pub fn search_attr_value_to_payload(value: &SearchAttrValue) -> common::Payload {
     let (type_name, json) = match value {
         SearchAttrValue::Keyword(v) => ("Keyword", serde_json::json!(v)),
@@ -316,7 +316,7 @@ pub fn search_attr_payload_type(value: &common::Payload) -> Option<&'static str>
 
 /// Decode the standard Temporal search-attribute wire payload: bare JSON data
 /// (`payload.EncodeString` writes `encoding=json/plain` + the JSON value with
-/// NO type metadata, `common/payload/payload.go:19-23 @ v1.31.0`), with the
+/// NO type metadata, `common/payload/payload.go:20-24 @ v1.32.0`), with the
 /// optional `type` metadata key naming the `IndexedValueType` when the writer
 /// knew it (`searchattribute/decode_value.go` reads it). Without a `type`
 /// key the variant is inferred from the JSON shape — strings map to `Keyword`
@@ -493,7 +493,7 @@ mod tests {
 
     // Feature: search-attribute wire codec — the BatcherUser corpus case:
     // payload.EncodeString("1.0.0") = {encoding=json/plain, data=b"\"1.0.0\"",
-    // NO type metadata} must decode as Keyword (payload.go:19-23 @ v1.31.0).
+    // NO type metadata} must decode as Keyword (payload.go:20-24 @ v1.32.0).
     #[test]
     fn search_attribute_decodes_standard_wire_string() {
         let decoded = search_attr_payload_to_domain(&json_payload(br#""1.0.0""#))

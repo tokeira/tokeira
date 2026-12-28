@@ -174,7 +174,7 @@ pub enum TaskQueueConfigError {
 /// Failure from the live task-queue policy facade.
 #[derive(Clone, Debug, Error, PartialEq)]
 pub enum TaskQueueConfigStoreError {
-    /// The public patch violates v1.31.0 validation.
+    /// The public patch violates v1.32.0 validation.
     #[error(transparent)]
     Validation(#[from] TaskQueueConfigError),
     /// The durable repository could not complete an operation.
@@ -188,7 +188,7 @@ pub enum TaskQueueConfigStoreError {
     ConflictExhausted,
 }
 
-/// v1.31.0's maximum fairness-weight override count (default 1000).
+/// v1.32.0's maximum fairness-weight override count (default 1000).
 const MAX_FAIRNESS_WEIGHT_OVERRIDES: usize = 1000;
 
 /// Live limit used by the UpdateTaskQueueConfig admission path.
@@ -891,7 +891,7 @@ mod tests {
                 1,
             )
             .await
-            .expect_err("v1.31.0 counts raw unset entries before deduplication");
+            .expect_err("v1.32.0 counts raw unset entries before deduplication");
 
         assert_eq!(
             error,

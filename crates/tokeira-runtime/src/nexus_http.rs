@@ -986,7 +986,7 @@ async fn completion_response(
 }
 
 /// `OperationInfo` JSON returned on a 201 async start (`OperationInfo` schema,
-/// nexus-rpc SPEC.md; `api.go @ v1.31.0`).
+/// nexus-rpc SPEC.md; `api.go @ v1.32.0`).
 #[derive(Deserialize)]
 struct OperationInfo {
     #[serde(default)]
@@ -1012,7 +1012,7 @@ fn failure_message(bytes: &[u8]) -> Option<String> {
 /// Map a Nexus link `eventType` query value to the kernel's i32 event type.
 ///
 /// Mirrors `enumspb.EventTypeFromString` (`enums/v1/event_type.go-helpers.pb.go @
-/// api-go`), which `link_converter.go @ v1.31.0` uses to decode the link. The
+/// api-go`), which `link_converter.go @ v1.32.0` uses to decode the link. The
 /// quirk: Temporal's `EventType.String()` is **custom** and emits the PascalCase
 /// shorthand (`WorkflowExecutionStarted`), not the protojson SCREAMING_CASE name,
 /// so that is what the link query actually carries. `EventTypeFromString` accepts
@@ -1627,7 +1627,7 @@ fn decode_link_header(encoded: &str) -> Result<(String, String)> {
 }
 
 /// Convert a `temporal://` workflow-event link URL into a kernel `Link`
-/// (`ConvertNexusLinkToLinkWorkflowEvent @ v1.31.0`). Returns `None` if the URL
+/// (`ConvertNexusLinkToLinkWorkflowEvent @ v1.32.0`). Returns `None` if the URL
 /// does not match the `/namespaces/{ns}/workflows/{wf}/{run}/history` shape or the
 /// reference query is unrecognised — the caller treats that as "no kernel link".
 fn nexus_url_to_workflow_event_link(url_str: &str) -> Option<Link> {
@@ -1702,7 +1702,7 @@ mod tests {
 
     // The exact `Nexus-Link` header value Temporal's
     // `ConvertLinkWorkflowEventToNexusLink` produces for the SyncCompletion test's
-    // handler link (`tests/nexus_workflow_test.go @ v1.31.0`): namespace
+    // handler link (`tests/nexus_workflow_test.go @ v1.32.0`): namespace
     // "handler-ns", workflow "handler-wf-id", run "handler-run-id", EventRef with
     // EVENT_TYPE_WORKFLOW_EXECUTION_STARTED and no event id. `url.Values.Encode`
     // sorts keys, so `eventType` precedes `referenceType`. The `eventType` value is
@@ -3008,7 +3008,7 @@ mod tests {
 
     #[test]
     fn completion_status_classification_matches_v1_31_0() {
-        // Retryable 4xx (`retryable4xxErrorTypes`, `nexus_invocation.go:22 @ v1.31.0`).
+        // Retryable 4xx (`retryable4xxErrorTypes`, `nexus_invocation.go:22 @ v1.32.0`).
         assert_eq!(mapped_handler_error_retryable(408), Some(true));
         assert_eq!(mapped_handler_error_retryable(429), Some(true));
         // Terminal mapped handler errors.
@@ -3027,7 +3027,7 @@ mod tests {
                 "{retry} must be retryable"
             );
         }
-        // Unmapped → None: v1.31.0 makes these UnexpectedResponseError → always retryable.
+        // Unmapped → None: v1.32.0 makes these UnexpectedResponseError → always retryable.
         for unmapped in [402u16, 405, 410, 418, 451, 599] {
             assert_eq!(
                 mapped_handler_error_retryable(unmapped),
@@ -3119,7 +3119,7 @@ mod tests {
         let req = rx.await.unwrap();
         let lower = req.to_lowercase();
         // Canceled is delivered as state=canceled with a JSON failure body, NOT failed
-        // (`GetNexusCompletion` canceled arm @ v1.31.0).
+        // (`GetNexusCompletion` canceled arm @ v1.32.0).
         assert!(lower.contains("nexus-operation-state: canceled"));
         assert!(lower.contains("content-type: application/json"));
         assert!(req.contains("operation canceled"));
@@ -3494,9 +3494,9 @@ mod tests {
     }
 
     /// A Nexus `HandlerError` response is recorded using the error text produced by
-    /// the v1.31.0 Nexus failure converter, not as an opaque HTTP status/body dump.
+    /// the v1.32.0 Nexus failure converter, not as an opaque HTTP status/body dump.
     /// This is the value `DescribeWorkflowExecution.CallbackInfo` exposes after a
-    /// retryable callback attempt (`components/callbacks/statemachine.go @ v1.31.0`).
+    /// retryable callback attempt (`components/callbacks/statemachine.go @ v1.32.0`).
     #[tokio::test]
     async fn completion_handler_error_body_surfaces_converted_error_text() {
         let outcome = deliver_against(
@@ -3526,7 +3526,7 @@ mod tests {
     #[tokio::test]
     async fn completion_retryable_header_overrides_terminal_status() {
         // 400 is normally terminal, but `nexus-request-retryable: true` forces a retry
-        // (`retryBehaviorFromHeader`, `nexusrpc/client.go:455 @ v1.31.0`).
+        // (`retryBehaviorFromHeader`, `nexusrpc/client.go:455 @ v1.32.0`).
         let outcome = deliver_against(
             "HTTP/1.1 400 Bad Request\r\nnexus-request-retryable: true\r\nContent-Length: 0\r\n\r\n",
         )
@@ -3539,7 +3539,7 @@ mod tests {
 
     #[tokio::test]
     async fn completion_unmapped_status_ignores_retryable_false_header() {
-        // For an unmapped status v1.31.0 never consults the header (it is not a
+        // For an unmapped status v1.32.0 never consults the header (it is not a
         // HandlerError), so it stays retryable even with `nexus-request-retryable: false`.
         let outcome = deliver_against(
             "HTTP/1.1 418 Teapot\r\nnexus-request-retryable: false\r\nContent-Length: 0\r\n\r\n",

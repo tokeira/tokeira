@@ -153,8 +153,8 @@ impl DsqlChasmNodeRepository {
 
     /// Borrow the canonical path bytes as the DSQL `TEXT` key.
     ///
-    /// Temporal's v1.31.0 path encoder emits a string
-    /// (`chasm/path_encoder.go:25-75 @ v1.31.0`), and Tokeira's equivalent
+    /// Temporal's v1.32.0 path encoder emits a string
+    /// (`chasm/path_encoder.go:25-75 @ v1.32.0`), and Tokeira's equivalent
     /// encoder appends only UTF-8 segment text plus ASCII separators and
     /// escapes. Keeping that representation one-for-one avoids the key-size
     /// expansion of a binary-to-text wrapper under DSQL's 1 KiB combined-key
@@ -689,10 +689,10 @@ impl ChasmNodeRepository for DsqlChasmNodeRepository {
                     }
 
                     // Phase 3 — conditionally advance the pointer in the SAME transaction (the
-                    // analog of v1.31.0's current_executions write inside the entity-create tx),
+                    // analog of v1.32.0's current_executions write inside the entity-create tx),
                     // so the run's root node and its current-run pointer never tear. Archetype
                     // is part of the key upstream too (schema/postgresql/v12/temporal/versioned/
-                    // v1.19/current_chasm_executions.sql @ v1.31.0). A NULL expected run permits
+                    // v1.19/current_chasm_executions.sql @ v1.32.0). A NULL expected run permits
                     // insertion only; a superseding start must replace the exact observed run
                     // and epoch. A miss rolls back node writes, while DSQL OCC rejects a pair
                     // of concurrent writes even if both transactions saw the expected value.

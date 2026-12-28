@@ -28,7 +28,7 @@ pub struct WorkflowExecutionSummary {
     pub status: ExecutionStatus,
     pub start_time: Option<OffsetDateTime>,
     /// Scheduled first-workflow-task time (`start_time + FirstWorkflowTaskBackoff`);
-    /// distinct from `start_time` for cron/delayed/retry starts (v1.31.0
+    /// distinct from `start_time` for cron/delayed/retry starts (v1.32.0
     /// `WorkflowExecutionInfo.execution_time`).
     pub execution_time: Option<OffsetDateTime>,
     pub close_time: Option<OffsetDateTime>,
@@ -181,10 +181,10 @@ pub trait VisibilityApi: Send + Sync + 'static {
     }
 
     /// Look up the type each of `keys` is registered with in the namespace, so
-    /// the edge can check the search attributes a request sets as v1.31.0 does:
+    /// the edge can check the search attributes a request sets as v1.32.0 does:
     /// an unregistered key is refused, and a value is decoded as its key's
-    /// registered type (`common/searchattribute/mapper.go:173-207`,
-    /// `common/searchattribute/validator.go:60-143 @ v1.31.0`).
+    /// registered type (`common/searchattribute/mapper.go:185-219`,
+    /// `common/searchattribute/validator.go:79-198 @ v1.32.0`).
     ///
     /// Only names the namespace registers belong in `keys`: predefined
     /// attributes seeded at registration and custom attributes. System

@@ -59,9 +59,9 @@ impl std::fmt::Debug for JwksKeyProvider {
 impl JwksKeyProvider {
     /// Fetch the initial key set and optionally start an isolated refresh loop.
     ///
-    /// Initial retrieval failure is deliberately non-fatal: v1.31.0 starts with
+    /// Initial retrieval failure is deliberately non-fatal: v1.32.0 starts with
     /// an empty set, causing token verification to fail closed until a refresh
-    /// succeeds (`default_token_key_provider.go:43-53 @ v1.31.0`).
+    /// succeeds (`default_token_key_provider.go:46-56 @ v1.32.0`).
     pub async fn start(jwks_uri: String, refresh_interval: Option<Duration>) -> Arc<Self> {
         let provider = Arc::new(Self {
             jwks_uri,
@@ -771,7 +771,7 @@ mod tests {
     }
 
     // Feature: authorization-foundation, Property 2: the permissive JWT
-    // grammar and strict prevalidated grants union exactly like v1.31.0.
+    // grammar and strict prevalidated grants union exactly like v1.32.0.
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 

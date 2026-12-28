@@ -1,16 +1,16 @@
-//! Temporal v1.31.0's limits on a run's growth, through the in-process gRPC
-//! endpoint on the in-memory store, at v1.31.0's values
+//! Temporal v1.32.0's limits on a run's growth, through the in-process gRPC
+//! endpoint on the in-memory store, at v1.32.0's values
 //! (`run-growth-limits`, Property 2).
 //!
 //! A write that finds the run's History Size over 50 MiB, or would leave its
 //! state over 8 MiB, writes nothing and terminates the run as stored: a
 //! started workflow task is force-closed, the buffered events are flushed, and
 //! the run is terminated by `history-service`; the caller gets
-//! `InvalidArgument` (`service/history/workflow/context.go:1002-1155 @
-//! v1.31.0`). A workflow task's completion over the 4 MiB history batch
+//! `InvalidArgument` (`service/history/workflow/context.go:1288-1445 @
+//! v1.32.0`). A workflow task's completion over the 4 MiB history batch
 //! terminates the run the same way, with the error as details
-//! (`service/history/api/respondworkflowtaskcompleted/api.go:645-674 @
-//! v1.31.0`). A retry gives an oversized failure's cause all 4 KiB
+//! (`service/history/api/respondworkflowtaskcompleted/api.go:681-710 @
+//! v1.32.0`). A retry gives an oversized failure's cause all 4 KiB
 //! (`service/history/workflow/mutable_state_impl.go:7111-7131 @ v1.32.0`).
 
 use std::collections::BTreeMap;
@@ -110,7 +110,7 @@ fn payloads(size: usize) -> Payloads {
     }
 }
 
-/// The largest payloads under v1.31.0's 2 MiB blob limit, with room for the
+/// The largest payloads under v1.32.0's 2 MiB blob limit, with room for the
 /// encoding.
 fn largest_payloads() -> Payloads {
     payloads(2 * MIB - 64)
@@ -321,7 +321,7 @@ fn event_type(event: &HistoryEvent) -> EventType {
     EventType::try_from(event.event_type).unwrap_or(EventType::Unspecified)
 }
 
-/// v1.31.0's force-close of the started task by `history-service`.
+/// v1.32.0's force-close of the started task by `history-service`.
 fn check_force_close(event: &HistoryEvent) -> Result<()> {
     let Some(EventAttributes::WorkflowTaskFailedEventAttributes(failed)) = &event.attributes else {
         anyhow::bail!("expected WorkflowTaskFailed, got {:?}", event_type(event));
@@ -339,7 +339,7 @@ fn check_force_close(event: &HistoryEvent) -> Result<()> {
     Ok(())
 }
 
-/// v1.31.0's termination by `history-service`.
+/// v1.32.0's termination by `history-service`.
 fn check_termination(event: &HistoryEvent, reason: &str) -> Result<Option<Payloads>> {
     let Some(EventAttributes::WorkflowExecutionTerminatedEventAttributes(terminated)) =
         &event.attributes
@@ -508,7 +508,7 @@ async fn a_completion_over_the_batch_limit_terminates_the_run() -> Result<()> {
     let size: usize = message
         .strip_prefix("transaction size of ")
         .and_then(|rest| rest.strip_suffix(" bytes exceeds limit of 4194304 bytes"))
-        .context("v1.31.0's message")?
+        .context("v1.32.0's message")?
         .parse()?;
     ensure!(size > TRANSACTION_SIZE_LIMIT, "size {size}");
 

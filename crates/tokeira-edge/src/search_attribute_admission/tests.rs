@@ -249,7 +249,7 @@ fn a_value_is_checked_against_the_registered_type() {
 
 /// A SQL visibility store never accepts several values for a scalar type
 /// (`common/persistence/visibility/defs.go:19-35`;
-/// `common/searchattribute/sadefs/encode_value.go:105-129 @ v1.31.0`).
+/// `common/searchattribute/sadefs/encode_value.go:106-134 @ v1.32.0`).
 #[test]
 fn a_list_of_several_values_is_refused_for_a_scalar_type() {
     assert_eq!(
@@ -482,7 +482,7 @@ fn instant(text: &str) -> tokeira_types::SearchAttrValue {
 
 /// A value is stored as its key's registered type decodes it, whatever the
 /// payload's own `type` metadata says
-/// (`common/searchattribute/sadefs/encode_value.go:39-129 @ v1.31.0`).
+/// (`common/searchattribute/sadefs/encode_value.go:40-134 @ v1.32.0`).
 #[test]
 fn a_value_is_stored_as_its_registered_type() {
     use SearchAttrType as T;
@@ -661,7 +661,7 @@ fn a_value_is_stored_as_its_registered_type() {
 }
 
 /// A Datetime is read as Go's `time.Time` reads it from JSON under the Go
-/// 1.26.2 that v1.31.0 builds with: whatever `time.Parse(time.RFC3339, text)`
+/// 1.26.8 that v1.32.0 builds with: whatever `time.Parse(time.RFC3339, text)`
 /// accepts, since `parseStrictRFC3339`'s strict checks are switched off, and
 /// from the bytes between the quotes as they are (`time/time.go:1604-1616`,
 /// `time/format_rfc3339.go:154-187`, `time/format.go:1072-1290, 1381-1392`).
@@ -843,7 +843,7 @@ fn a_datetime_with_an_offset_of_a_day_is_kept_in_utc() {
 /// string, and an escape of a surrogate without its pair, into U+FFFD, so
 /// `validateStrings` sees valid text and the value is accepted
 /// (`encoding/json/decode.go` `unquoteBytes`;
-/// `common/searchattribute/sadefs/encode_value.go:71-90 @ v1.31.0`).
+/// `common/searchattribute/sadefs/encode_value.go:72-91 @ v1.32.0`).
 #[test]
 fn a_string_is_read_as_gos_json_reads_it() {
     use tokeira_types::SearchAttrValue as V;

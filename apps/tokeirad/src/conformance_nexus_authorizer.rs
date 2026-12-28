@@ -101,7 +101,7 @@ impl NexusHttpAuthorizer for ConformanceNexusHttpAuthorizer {
             Ok(response) => response,
             Err(error) => {
                 // A configured authorization hook that cannot be reached is an
-                // authorizer failure, not evidence of permission. v1.31.0 fails
+                // authorizer failure, not evidence of permission. v1.32.0 fails
                 // such calls closed; only an explicit bridge 404 means this
                 // namespace has no test hook and retains stock permissive behavior.
                 tracing::warn!(?error, "conformance authorization callback unavailable");

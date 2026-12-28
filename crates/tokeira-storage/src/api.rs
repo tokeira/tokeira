@@ -159,7 +159,7 @@ pub enum CommitResult {
         existing_open: bool,
         /// The incumbent's request-id → authoring-event map, for the
         /// already-started error detail (`WorkflowExecutionInfo.request_ids @
-        /// v1.31.0`). The DSQL store leaves it empty; read the run instead.
+        /// v1.32.0`). The DSQL store leaves it empty; read the run instead.
         request_ids: Vec<(String, RequestIdInfo)>,
     },
     /// The run already holds a record of one of the commit's request IDs, and
@@ -310,9 +310,9 @@ pub struct LeaseFenceLost {
 /// asked for one, so the operation did not run and changed nothing. The caller
 /// may retry after a backoff.
 ///
-/// Temporal v1.31.0 answers spent persistence capacity with RESOURCE_EXHAUSTED,
+/// Temporal v1.32.0 answers spent persistence capacity with RESOURCE_EXHAUSTED,
 /// cause PERSISTENCE_LIMIT, scope SYSTEM
-/// (`common/persistence/persistence_rate_limited_clients.go @ v1.31.0`), and its
+/// (`common/persistence/persistence_rate_limited_clients.go @ v1.32.0`), and its
 /// frontend passes that status through to the client; the edge maps this error
 /// to the same status.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -623,7 +623,7 @@ pub enum WorkflowRuleCreateResult {
     Created,
     /// The namespace already contains the requested rule id.
     AlreadyExists,
-    /// No capacity was available after applying v1.31.0's eviction rule.
+    /// No capacity was available after applying v1.32.0's eviction rule.
     LimitExceeded,
 }
 
@@ -760,7 +760,7 @@ pub struct StoredRoutingConfig {
     pub ramping_version_percentage: f32,
     /// Whether the ramp targets unversioned workers (nil ramping version) at a
     /// non-zero percentage. Distinguishes "ramping to unversioned" from "no ramp":
-    /// both leave `ramping_version` nil, but v1.31.0 renders the deprecated
+    /// both leave `ramping_version` nil, but v1.32.0 renders the deprecated
     /// `ramping_version` string as `__unversioned__` only for the former
     /// (`ExternalWorkerDeploymentVersionToStringV31` of nil, gated on a real ramp).
     #[serde(default)]
@@ -778,7 +778,7 @@ pub struct StoredRoutingConfig {
     /// Dispatch compares this target-specific revision with inherited
     /// AutoUpgrade source state so a later ramp update cannot make an older
     /// Current target appear newer (`chooseTargetQueueByFlag`,
-    /// `task_queue_partition_manager.go:2061-2078 @ v1.31.0`).
+    /// `task_queue_partition_manager.go:2355-2372 @ v1.32.0`).
     #[serde(default)]
     pub current_version_revision_number: i64,
     /// Revision at which the ramping Version or percentage last changed.
@@ -1125,7 +1125,7 @@ pub struct AttributedHistoryEvent {
 /// committed for the run, maintained in the commit that writes each batch. It
 /// is the single number the continue-as-new advice, `DescribeWorkflowExecution`,
 /// and the visibility `HistorySizeBytes` attribute all read
-/// (`ExecutionStats.HistorySize` in `mutable_state_impl.go:6610-6616 @ v1.31.0`).
+/// (`ExecutionStats.HistorySize` in `mutable_state_impl.go:7134-7140 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunHistoryStats {
     /// Encoded bytes of committed history, `0` for a run with no batch yet.
@@ -1673,9 +1673,9 @@ pub trait RunRepository: Send + Sync {
     /// Return whether an exact Deployment-Version task queue has authoritative task
     /// pressure since `rate_window_start`.
     ///
-    /// v1.31.0 protects a current/ramping change only when a target-missing queue has
+    /// v1.32.0 protects a current/ramping change only when a target-missing queue has
     /// backlog or non-zero recent add-rate (`isTaskQueueExpectedInNewVersion`,
-    /// `service/worker/workerdeployment/client.go:1859-1926 @ v1.31.0`). Tokeira
+    /// `service/worker/workerdeployment/client.go:1926-1993 @ v1.32.0`). Tokeira
     /// derives both signals from durable dispatch state rather than its disposable
     /// brokers: currently dispatchable tasks are backlog, while recently committed
     /// enqueue effects are the add-rate window.
@@ -1756,7 +1756,7 @@ pub trait RunRepository: Send + Sync {
     ///
     /// When the namespace is at `max_rules`, the implementation first evicts the stored rule with
     /// the earliest non-null expiration time, matching namespace configuration behavior in
-    /// `service/frontend/namespace_handler.go @ v1.31.0`.
+    /// `service/frontend/namespace_handler.go @ v1.32.0`.
     async fn create_workflow_rule(
         &self,
         _namespace_id: NamespaceId,
@@ -2017,10 +2017,10 @@ pub trait RunRepository: Send + Sync {
     /// `(dispatch_at, insertion)` order.
     ///
     /// This is the DELIVERY query: a retry attempt inside its backoff window
-    /// is durably present but deliberately not returned, mirroring v1.31.0
+    /// is durably present but deliberately not returned, mirroring v1.32.0
     /// where the retry reaches matching only when its durable retry timer
     /// fires (`GenerateActivityRetryTasks` → `executeActivityRetryTimerTask`,
-    /// timer_queue_active_task_executor.go:522-620 @ v1.31.0).
+    /// timer_queue_active_task_executor.go:527-625 @ v1.32.0).
     async fn list_due_dispatchable_activity_tasks(
         &self,
         queue: &QueueKey,
@@ -2616,7 +2616,7 @@ pub struct ActivitySweepEntry {
     /// The schedule-to-start anchor for retries: attempt N's
     /// schedule-to-start clock runs from its own dispatch time, not from the
     /// original schedule (`original_scheduled_at` stays the schedule-to-close
-    /// anchor spanning the whole retry chain, retry.go:108-110 @ v1.31.0).
+    /// anchor spanning the whole retry chain, retry.go:108-110 @ v1.32.0).
     pub current_attempt_scheduled_at: Option<OffsetDateTime>,
     /// When the activity was started (None if not yet
     /// started).
@@ -2727,9 +2727,9 @@ pub fn reconstructible_nexus_deliveries(
 /// remains the authority for the callback's current state and `next_attempt_at`, re-read
 /// at scan time. Both non-terminal states are included so a callback whose first attempt
 /// was lost mid-flight (process crash after `Scheduled` committed but before the attempt
-/// was recorded) is re-driven on recovery — mirroring v1.31.0's `RegenerateTasks`, which
+/// was recorded) is re-driven on recovery — mirroring v1.32.0's `RegenerateTasks`, which
 /// re-issues an invocation task for `CALLBACK_STATE_SCHEDULED` and a backoff task for
-/// `CALLBACK_STATE_BACKING_OFF` (`components/callbacks/statemachine.go:76-96 @ v1.31.0`).
+/// `CALLBACK_STATE_BACKING_OFF` (`components/callbacks/statemachine.go:76-96 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct CompletionCallbackSweepEntry {
     /// Durable storage key for the owning run.
@@ -3150,10 +3150,10 @@ fn projection_context(
                 && !version.deployment_name.is_empty()
                 && !version.build_id.is_empty()
             {
-                // v1.31.0 replaces any prior pinned reachability tag with the
+                // v1.32.0 replaces any prior pinned reachability tag with the
                 // effective pinned version and puts it first
                 // (`addBuildIdToLoadedSearchAttribute`,
-                // mutable_state_impl.go @ v1.31.0). This is visibility state,
+                // mutable_state_impl.go @ v1.32.0). This is visibility state,
                 // so deriving it here avoids mutating authoritative history.
                 build_ids.insert(
                     0,
@@ -3164,7 +3164,7 @@ fn projection_context(
                 // BuildIds is server-managed visibility state, not a user SA and
                 // not part of continue-as-new inheritance. Project it from the
                 // history-derived per-run summary (`updateBuildIdsAndDeploymentSearchAttributes`,
-                // mutable_state_impl.go @ v1.31.0).
+                // mutable_state_impl.go @ v1.32.0).
                 search_attributes.0.insert(
                     "BuildIds".to_owned(),
                     SearchAttrValue::KeywordList(build_ids),
@@ -3242,7 +3242,7 @@ fn projection_context(
             // current workflow/activity pause state on every mutation; batch
             // activity operations discover targets through the same visibility
             // attribute (`buildTemporalPauseInfoEntries`,
-            // mutable_state_impl.go:6431-6475 @ v1.31.0).
+            // mutable_state_impl.go:6955-6999 @ v1.32.0).
             search_attributes.0.insert(
                 "TemporalPauseInfo".to_owned(),
                 SearchAttrValue::KeywordList(pause_entries),
@@ -3279,8 +3279,8 @@ fn projection_context(
         execution_status: state.status,
         start_time: state.started_at,
         update_time,
-        // v1.31.0 derives ExecutionTime from start plus first-WFT backoff
-        // (`mutable_state_impl.go:2859 @ v1.31.0`).
+        // v1.32.0 derives ExecutionTime from start plus first-WFT backoff
+        // (`mutable_state_impl.go:3061 @ v1.32.0`).
         execution_time: Some(state.started_at + state.workflow_start_delay.unwrap_or_default()),
         close_time: state.closed_at,
         history_length: state.last_event_id,

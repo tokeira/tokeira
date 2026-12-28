@@ -21,10 +21,10 @@
   <text x="56" y="168" class="section">THE COMPATIBILITY WORLD — TEMPORAL'S WIRE</text>
   <rect x="56" y="188" width="880" height="470" rx="12" fill="#F6EDE5" stroke="#B85C38" stroke-opacity=".5" stroke-width="1.6"/>
   <text x="84" y="222" class="boxtitle">Vendored, versioned, never extended</text>
-  <text x="84" y="250" class="mono">proto/upstream/ — Temporal API v1.62.11 · tonic + prost</text>
+  <text x="84" y="250" class="mono">proto/upstream/ — Temporal API v1.63.5 · tonic + prost</text>
   <text x="84" y="282" class="small">WorkflowService, OperatorService, and every message SDKs already speak,</text>
   <text x="84" y="302" class="small">compiled exactly as Temporal published them. The behavioural contract is</text>
-  <text x="84" y="322" class="small">pinned to server v1.31.0 and verified by the conformance corpus.</text>
+  <text x="84" y="322" class="small">pinned to server v1.32.0 and verified by the conformance corpus.</text>
   <rect x="84" y="352" width="820" height="90" rx="9" fill="#FFFFFF" stroke="#1B1714" stroke-opacity=".16"/>
   <text x="108" y="382" class="boxtitle" font-size="15">The constitution: fidelity</text>
   <text x="108" y="408" class="small">No Tokeira extension fields, ever — compatibility metadata that needs the wire</text>

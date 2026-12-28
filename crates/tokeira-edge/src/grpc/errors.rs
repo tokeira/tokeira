@@ -94,10 +94,10 @@ impl From<EdgeError> for Status {
                 namespace: _,
                 workflow_id,
             } => {
-                // v1.31.0's current-execution lookup rewrites any missing-
+                // v1.32.0's current-execution lookup rewrites any missing-
                 // workflow NotFound to this exact message — workflow id only,
                 // no namespace, no run id (`GetCurrentExecution`,
-                // common/persistence/execution_manager.go:855-859 @ v1.31.0).
+                // common/persistence/execution_manager.go:897-901 @ v1.32.0).
                 Status::not_found(format!("workflow not found for ID: {workflow_id}"))
             }
             EdgeError::ActivityNotFound {
@@ -231,11 +231,11 @@ fn namespace_state_to_proto(state: NamespaceState) -> i32 {
     }) as i32
 }
 
-/// Build v1.31.0's refusal of a call the namespace's state does not accept:
+/// Build v1.32.0's refusal of a call the namespace's state does not accept:
 /// `FailedPrecondition` with the state, the allowed states, and a typed
 /// `NamespaceInvalidStateFailure` naming all three
-/// (`common/rpc/interceptor/namespace_validator.go:359-379 @ v1.31.0`;
-/// `serviceerror/namespace_invalid_state.go:25-62 @ go.temporal.io/api v1.62.8`).
+/// (`common/rpc/interceptor/namespace_validator.go:366-386 @ v1.32.0`;
+/// `serviceerror/namespace_invalid_state.go:25-62 @ go.temporal.io/api v1.63.5`).
 pub(crate) fn namespace_invalid_state_status(
     namespace: String,
     state: NamespaceState,
@@ -271,7 +271,7 @@ pub(crate) fn namespace_invalid_state_status(
 /// Build v1.32.0's refusal of a client or server version: `FailedPrecondition` with
 /// a typed detail that repeats the versions
 /// (`serviceerror/client_version_not_supported.go:46-62`,
-/// `serviceerror/server_version_not_supported.go:37-50 @ go.temporal.io/api v1.62.8`).
+/// `serviceerror/server_version_not_supported.go:37-50 @ go.temporal.io/api v1.63.5`).
 fn version_not_supported_status(error: EdgeError) -> Status {
     let message = error.to_string();
     let (kind, value) = match error {
@@ -314,10 +314,10 @@ fn version_not_supported_status(error: EdgeError) -> Status {
     )
 }
 
-/// Build v1.31.0's refusal of a registration that names an existing namespace:
+/// Build v1.32.0's refusal of a registration that names an existing namespace:
 /// `AlreadyExists` with a typed, empty `NamespaceAlreadyExistsFailure`
-/// (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`;
-/// `serviceerror/namespace_already_exists.go:28-49 @ go.temporal.io/api v1.62.8`).
+/// (`service/frontend/namespace_handler.go:121-127 @ v1.32.0`;
+/// `serviceerror/namespace_already_exists.go:28-49 @ go.temporal.io/api v1.63.5`).
 pub(crate) fn namespace_already_exists_status(message: String) -> Status {
     let detail = ProtoAny {
         type_url: "type.googleapis.com/temporal.api.errordetails.v1.NamespaceAlreadyExistsFailure"
@@ -337,9 +337,9 @@ pub(crate) fn namespace_already_exists_status(message: String) -> Status {
     )
 }
 
-/// Build v1.31.0's `serviceerror.WorkflowNotReady` status: FAILED_PRECONDITION
+/// Build v1.32.0's `serviceerror.WorkflowNotReady` status: FAILED_PRECONDITION
 /// with an empty `WorkflowNotReadyFailure` detail so the SDK reconstructs the
-/// typed error (`serviceerror/workflow_not_ready.go` @ go.temporal.io/api v1.62).
+/// typed error (`serviceerror/workflow_not_ready.go` @ go.temporal.io/api v1.63.5).
 fn workflow_not_ready_status(message: String) -> Status {
     use prost::Message as _;
     use tokeira_proto::public::temporal::api::errordetails::v1::WorkflowNotReadyFailure;
@@ -362,9 +362,9 @@ fn workflow_not_ready_status(message: String) -> Status {
     )
 }
 
-/// Build v1.31.0's `serviceerror.QueryFailed` status: INVALID_ARGUMENT with a
+/// Build v1.32.0's `serviceerror.QueryFailed` status: INVALID_ARGUMENT with a
 /// `QueryFailedFailure` detail carrying the worker's structured failure
-/// (`serviceerror/query_failed.go` @ go.temporal.io/api v1.62).
+/// (`serviceerror/query_failed.go` @ go.temporal.io/api v1.63.5).
 fn query_failed_status(message: String, failure: Option<tokeira_types::Payload>) -> Status {
     use prost::Message as _;
     use tokeira_proto::public::temporal::api::errordetails::v1::QueryFailedFailure;
@@ -392,9 +392,9 @@ fn query_failed_status(message: String, failure: Option<tokeira_types::Payload>)
     )
 }
 
-/// Build v1.31.0's `consts.ErrWorkflowClosing` gRPC status: code
+/// Build v1.32.0's `consts.ErrWorkflowClosing` gRPC status: code
 /// RESOURCE_EXHAUSTED carrying a `ResourceExhaustedFailure` detail with cause
-/// BUSY_WORKFLOW and scope NAMESPACE (consts/const.go:62-67 @ v1.31.0). The Go
+/// BUSY_WORKFLOW and scope NAMESPACE (consts/const.go:62-67 @ v1.32.0). The Go
 /// SDK reconstructs `serviceerror.ResourceExhausted` — including the Cause the
 /// corpus asserts — from the `google.rpc.Status` detail in the trailer.
 fn workflow_closing_status() -> Status {
@@ -405,8 +405,8 @@ fn workflow_closing_status() -> Status {
 
 /// Build a RESOURCE_EXHAUSTED status carrying a `ResourceExhaustedFailure`
 /// detail with cause BUSY_WORKFLOW and scope NAMESPACE — the shape shared by
-/// v1.31.0's `ErrWorkflowClosing` and `ErrConsistentQueryBufferExceeded`
-/// (consts/const.go:62-77 @ v1.31.0).
+/// v1.32.0's `ErrWorkflowClosing` and `ErrConsistentQueryBufferExceeded`
+/// (consts/const.go:62-77 @ v1.32.0).
 fn busy_workflow_resource_exhausted_status(message: String) -> Status {
     resource_exhausted_status(
         ResourceExhaustedCause::BusyWorkflow,
@@ -493,7 +493,7 @@ fn resource_exhausted_status(
 
 /// Build the typed `WorkflowExecutionAlreadyStarted` gRPC status.
 ///
-/// v1.31.0 returns an id-conflict (`WORKFLOW_ID_CONFLICT_POLICY_FAIL` / a non-reusable
+/// v1.32.0 returns an id-conflict (`WORKFLOW_ID_CONFLICT_POLICY_FAIL` / a non-reusable
 /// id-reuse policy) as code `AlreadyExists` carrying a `WorkflowExecutionAlreadyStartedFailure`
 /// detail (`go.temporal.io/api serviceerror/workflow_execution_already_started.go`). The
 /// client reconstructs the typed `serviceerror.WorkflowExecutionAlreadyStarted` by reading the
@@ -578,15 +578,15 @@ fn activity_already_started_status(
     )
 }
 
-/// Build v1.31.0's stock-default rejection for the deprecated Worker
+/// Build v1.32.0's stock-default rejection for the deprecated Worker
 /// Versioning v0.1 (Version Set-based) data APIs. The gate
 /// (`frontend.workerVersioningDataAPIs`) defaults to **false**
-/// (`common/dynamicconfig/constants.go:1054-1058` @ v1.31.0), so an
+/// (`common/dynamicconfig/constants.go:1159-1163` @ v1.32.0), so an
 /// out-of-the-box server refuses `UpdateWorkerBuildIdCompatibility` and
 /// `GetWorkerBuildIdCompatibility` with this exact PermissionDenied — checked
 /// first within the handler, before any request-field validation
-/// (`service/frontend/workflow_handler.go:5330-5391`,
-/// `service/frontend/errors.go:131`; upstream's namespace-validator
+/// (`service/frontend/workflow_handler.go:5522-5583`,
+/// `service/frontend/errors.go:112`; upstream's namespace-validator
 /// interceptor still runs ahead of the handler, a layer tokeira does not
 /// model). tokeira has no dynamic config, so the gate is permanently off and
 /// this rejection *is* the conformant behaviour.
@@ -596,15 +596,15 @@ pub(crate) fn worker_versioning_v1_disabled_status() -> Status {
     )
 }
 
-/// Build v1.31.0's stock-default rejection for the deprecated Worker
+/// Build v1.32.0's stock-default rejection for the deprecated Worker
 /// Versioning v0.2 (Rules-based) APIs. The rules gate
 /// (`frontend.workerVersioningRuleAPIs`) defaults to **false**
-/// (`common/dynamicconfig/constants.go:1064-1068` @ v1.31.0), refusing
+/// (`common/dynamicconfig/constants.go:1169-1173` @ v1.32.0), refusing
 /// `UpdateWorkerVersioningRules` / `GetWorkerVersioningRules` with this exact
 /// PermissionDenied before any request-field validation.
 /// `GetWorkerTaskReachability` is gated by the **v0.1 data flag** but returns
 /// this **v0.2 message** — a deliberate upstream cross-wiring
-/// (`service/frontend/workflow_handler.go:5491-5493`); with both gates
+/// (`service/frontend/workflow_handler.go:5683-5685`); with both gates
 /// permanently off in tokeira the observable result is this same status.
 pub(crate) fn worker_versioning_v2_disabled_status() -> Status {
     worker_versioning_disabled_status(
@@ -614,7 +614,7 @@ pub(crate) fn worker_versioning_v2_disabled_status() -> Status {
 
 /// PERMISSION_DENIED carrying a `PermissionDeniedFailure` detail with an empty
 /// `reason`, matching `serviceerror.NewPermissionDenied(message, "")`
-/// (`go.temporal.io/api serviceerror/permission_denied.go` @ v1.62.8) so SDK
+/// (`go.temporal.io/api serviceerror/permission_denied.go` @ v1.63.5) so SDK
 /// clients reconstruct the typed `serviceerror.PermissionDenied` from the
 /// `grpc-status-details-bin` trailer.
 fn worker_versioning_disabled_status(message: &'static str) -> Status {
@@ -837,9 +837,9 @@ mod tests {
         }
     }
 
-    /// An update to a paused workflow answers v1.31.0's plain FailedPrecondition,
+    /// An update to a paused workflow answers v1.32.0's plain FailedPrecondition,
     /// and one to a workflow whose task keeps failing its WorkflowNotReady, with
-    /// the typed detail (`updateworkflow/api.go:128-143 @ v1.31.0`).
+    /// the typed detail (`updateworkflow/api.go:128-143 @ v1.32.0`).
     #[test]
     fn update_refusals_answer_as_v1_31_0_does() {
         let paused = Status::from(EdgeError::from(anyhow::Error::from(
@@ -1005,7 +1005,7 @@ mod tests {
 
         // `TestReturnUpdateInFlightLimitError` asserts the reconstructed
         // `serviceerror.ResourceExhausted`'s Cause and Scope
-        // (`tests/update_workflow_test.go:5806-5858 @ v1.31.0`).
+        // (`tests/update_workflow_test.go:5818-5870 @ v1.32.0`).
         let message = "limit on number of concurrent in-flight updates has been reached (1)";
         let status: Status = EdgeError::ConcurrentLimitExceeded(message.to_owned()).into();
         assert_eq!(status.code(), Code::ResourceExhausted);
@@ -1064,7 +1064,7 @@ mod tests {
 
     #[test]
     fn a_busy_run_answers_v1_31_0s_busy_workflow() {
-        // `ErrResourceExhaustedBusyWorkflow` (`service/history/consts/const.go @ v1.31.0`).
+        // `ErrResourceExhaustedBusyWorkflow` (`service/history/consts/const.go @ v1.32.0`).
         let error = EdgeError::from(anyhow::Error::new(tokeira_runtime::WorkflowBusy));
         assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
         let status: Status = error.into();
@@ -1081,7 +1081,7 @@ mod tests {
 
     #[test]
     fn an_overloaded_lane_answers_the_system_overloaded_shape() {
-        // The shape of `ErrCacheFull` (`common/cache/lru.go @ v1.31.0`).
+        // The shape of `ErrCacheFull` (`common/cache/lru.go @ v1.32.0`).
         let error = EdgeError::from(anyhow::Error::new(tokeira_runtime::LaneOverloaded));
         assert_eq!(error.status_code(), http::StatusCode::TOO_MANY_REQUESTS);
         let status: Status = error.into();
@@ -1128,7 +1128,7 @@ mod tests {
         };
 
         // `ErrPersistenceSystemLimitExceeded`
-        // (`common/persistence/persistence_rate_limited_clients.go:23-28 @ v1.31.0`).
+        // (`common/persistence/persistence_rate_limited_clients.go:23-28 @ v1.32.0`).
         let status: Status = EdgeError::PersistenceLimitExceeded.into();
         assert_eq!(status.code(), Code::ResourceExhausted);
         assert_eq!(status.message(), "System Persistence Max QPS Reached.");

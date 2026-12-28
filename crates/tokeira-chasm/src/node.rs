@@ -32,7 +32,7 @@ use crate::{
 
 /// The identity of an Execution: the tuple that names the root of a node tree.
 ///
-/// Mirrors upstream CHASM's `ExecutionKey` (`chasm/ref.go @ v1.31.0`): a
+/// Mirrors upstream CHASM's `ExecutionKey` (`chasm/ref.go @ v1.32.0`): a
 /// `namespace_id`, a user-meaningful `business_id` (e.g. a workflow id or an
 /// activity id), and a `run_id` naming a single instance. The `business_id`
 /// persists across resets/continuation; the `run_id` changes per instance. These
@@ -68,7 +68,7 @@ impl ExecutionKey {
 /// Read-only summary of an execution surfaced to component code through
 /// [`Context`](crate::context::Context).
 ///
-/// Mirrors upstream `ExecutionInfo` (`chasm/context.go @ v1.31.0`): the running
+/// Mirrors upstream `ExecutionInfo` (`chasm/context.go @ v1.32.0`): the running
 /// state-transition count, an approximate persisted size, and the close time once
 /// the execution has closed. `close_time_unix_nanos` is `None` while the execution
 /// is open. Time is carried as a plain `i64` of Unix nanoseconds rather than a

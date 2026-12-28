@@ -7,7 +7,7 @@
 
 A durable execution engine does work that no caller waits for. It fires schedules, works through batch operations, reclaims deleted namespaces, tracks worker deployments, and carries out a closing parent's policy for its children.
 
-Temporal hosts this background processing on its Worker Service.[^temporal-server] Much of it runs there as system workflows: ordinary workflows such as `temporal-sys-delete-namespace-workflow` (`service/worker/deletenamespace/workflow.go @ v1.31.0`).
+Temporal hosts this background processing on its Worker Service.[^temporal-server] Much of it runs there as system workflows: ordinary workflows such as `temporal-sys-delete-namespace-workflow` (`service/worker/deletenamespace/workflow.go @ v1.32.0`).
 
 Tokeira runs no system workflows. This page says where each kind of background work runs instead, where its state lives, and what Tokeira does not provide.
 
@@ -23,7 +23,7 @@ Background state lives in one of three places, chosen by what the work belongs t
 
 History is the authority for every user run ([010-history-as-authority](010-history-as-authority.md)). A system workflow keeps control-plane state in the history of a synthetic run. The platform's own decisions would then share the transition log, storage, admission and failure modes of tenant work, and the engine would depend on its own workflow execution to stay healthy.
 
-A compare-and-set record keeps each control-plane decision small, readable in one place, and independent of workflow execution. The public behaviour still matches v1.31.0; only the mechanism differs.
+A compare-and-set record keeps each control-plane decision small, readable in one place, and independent of workflow execution. The public behaviour still matches v1.32.0; only the mechanism differs.
 
 ## Services beside the engine
 
@@ -55,7 +55,7 @@ Each `tokeirad` runs these background tasks. None of them keeps state that only 
 | Purging deleted runs | A bulk-write record for each run being purged | `crates/tokeira-runtime/src/purge.rs` |
 | Visibility projection | The projection log; one projector per partition | `crates/tokeira-projection/src/projector.rs` |
 
-**Parent close.** Temporal hands a close with many children (at least `ParentClosePolicyThreshold`) to the `parentclosepolicy` system workflow (`service/history/transfer_queue_active_task_executor.go:1792-1833 @ v1.31.0`). Tokeira commits the close's obligation to each child as intent with the close. The close executor works through those obligations in bounded batches, and each is retired only on a definitive outcome (`crates/tokeira-runtime/src/publisher/outbound/close.rs`).
+**Parent close.** Temporal hands a close with many children (at least `ParentClosePolicyThreshold`) to the `parentclosepolicy` system workflow (`service/history/transfer_queue_active_task_executor.go:1867-1908 @ v1.32.0`). Tokeira commits the close's obligation to each child as intent with the close. The close executor works through those obligations in bounded batches, and each is retired only on a definitive outcome (`crates/tokeira-runtime/src/publisher/outbound/close.rs`).
 
 **Workflow deletion.** `DeleteWorkflowExecution`'s first transaction makes the run unreachable and records it for purging. The purger then removes the remaining rows table by table, in transactions small enough for DSQL. Every step is safe to repeat. A node that takes over a shard hands every record it finds back to its purger.
 
@@ -63,7 +63,7 @@ Each `tokeirad` runs these background tasks. None of them keeps state that only 
 
 ### Worker deployments
 
-Temporal runs Worker Deployments as system workflows (`service/worker/workerdeployment/workflow.go @ v1.31.0`).
+Temporal runs Worker Deployments as system workflows (`service/worker/workerdeployment/workflow.go @ v1.32.0`).
 
 Tokeira keeps each deployment as one record in `WorkerDeploymentRepository`, owned by `DeploymentRegistry` (`crates/tokeira-runtime/src/deployment_registry.rs`). Every mutation loads the record with its conflict token, checks every precondition against that exact snapshot, and commits only if the token still matches. A lost race reloads and checks again, so a request that the fresher record would refuse never leaves a partial change.
 
@@ -71,7 +71,7 @@ Version drainage needs no background loop. A describe or list that reads a deplo
 
 ### Namespace deletion
 
-Temporal runs `temporal-sys-delete-namespace-workflow` and its reclaim child (`service/worker/deletenamespace/ @ v1.31.0`).
+Temporal runs `temporal-sys-delete-namespace-workflow` and its reclaim child (`service/worker/deletenamespace/ @ v1.32.0`).
 
 In Tokeira, `DeleteNamespace` marks and renames the namespace, and writes a deletion onto the namespace record, conditioned on the revision it read. The deletion holds the requested delay and, once chosen, the removal deadline. The RPC answers at that point.
 
@@ -86,7 +86,7 @@ Several nodes may work on the same deletion at once. Run deletion and record rem
 
 ### Search attributes
 
-Temporal can run `temporal-sys-add-search-attributes-workflow` for `AddSearchAttributes` (`service/worker/addsearchattributes/workflow.go @ v1.31.0`).
+Temporal can run `temporal-sys-add-search-attributes-workflow` for `AddSearchAttributes` (`service/worker/addsearchattributes/workflow.go @ v1.32.0`).
 
 In Tokeira, `AddSearchAttributes` registers the attribute with the visibility store inside the request, then adds it to the catalog. No background job is involved. The compatibility matrix (`crates/tokeira-compatibility/src/matrix.rs`) records search-attribute administration as experimental.
 
@@ -127,7 +127,7 @@ A batch starts at most 50 attempts a second. While a node is overloaded, all the
 
 - **Archival.** No service exports closed runs to object storage. [075-archival-to-s3](075-archival-to-s3.md) is a proposal, and [005-decisions-and-boundaries](005-decisions-and-boundaries.md) lists archival as deferred.
 - **Retention.** A namespace's retention period is stored and reported, but nothing deletes a closed run when it passes. A closed run stays until `DeleteWorkflowExecution` removes it ([task types](../conformance/task-types.md)).
-- **Scanners.** Nothing corresponds to Temporal's scanner workflows, which scavenge task queues, history and executions (`service/worker/scanner/ @ v1.31.0`). Derived rows are rebuilt from the transition log when a node takes a shard.
+- **Scanners.** Nothing corresponds to Temporal's scanner workflows, which scavenge task queues, history and executions (`service/worker/scanner/ @ v1.32.0`). Derived rows are rebuilt from the transition log when a node takes a shard.
 - **Replication and its DLQ.** Multi-cluster replication is out of scope ([005-decisions-and-boundaries](005-decisions-and-boundaries.md)).
 
 ## Availability

@@ -425,7 +425,7 @@ It checks that an open activity with a started attempt keeps a tracking entry (`
 It checks that a started attempt's entry becomes due no later than the attempt's earliest committed deadline, unless that start's update is still pending, a reload is requested, the scanner is examining the entry, or a lost start awaits the next full pass (`StartedDeadlineTracked`).
 And it checks that a timeout commit applies only to the attempt it was computed for (`TimeoutForObservedAttempt`), and only while the observed timeout still holds for the committed anchors (`TimeoutStillDue`).
 
-Temporal evaluates an activity's timers from mutable state under the workflow lock and skips a timer of an earlier attempt (`service/history/timer_queue_active_task_executor.go @ v1.31.0`).
+Temporal evaluates an activity's timers from mutable state under the workflow lock and skips a timer of an earlier attempt (`service/history/timer_queue_active_task_executor.go @ v1.32.0`).
 Here the fenced commit and its recheck stand in for that lock.
 
 Shard ownership, pause, option updates, cancel requests, resets and eligibility are outside the model.

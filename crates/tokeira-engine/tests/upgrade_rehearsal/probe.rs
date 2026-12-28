@@ -39,7 +39,7 @@ pub(crate) const GAP: Duration = Duration::from_millis(400);
 /// and then the others are asked.
 const ANSWER: Duration = Duration::from_secs(2);
 /// A server refuses the 10,001st signal of a run (`history.maximumSignals
-/// PerExecution`, `common/dynamicconfig/constants.go @ v1.31.0`), which four a
+/// PerExecution`, `common/dynamicconfig/constants.go @ v1.32.0`), which four a
 /// second reach after 41 minutes. A probe that runs longer would report its
 /// own limit as a silence.
 pub(crate) const LONGEST: Duration = Duration::from_secs(30 * 60);

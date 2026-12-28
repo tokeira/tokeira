@@ -1285,7 +1285,7 @@ impl Action {
 
     /// Fixed scoped-Worker operation for this API, when one exists.
     ///
-    /// Activity By-ID aliases are deliberately absent: v1.31.0 exposes them
+    /// Activity By-ID aliases are deliberately absent: v1.32.0 exposes them
     /// as separate public methods, but they carry no server-authored task
     /// token and therefore cannot satisfy exact task-origin authorization.
     pub const fn worker_operation(self) -> Option<WorkerOperation> {
@@ -1460,8 +1460,8 @@ pub(crate) fn check_namespace_lookup(name: &str) -> EdgeResult<()> {
 }
 
 /// Refuse a namespace whose state is not one of `allowed`, with the state and
-/// the allowed states (`common/rpc/interceptor/namespace_validator.go:359-379
-/// @ v1.31.0`).
+/// the allowed states (`common/rpc/interceptor/namespace_validator.go:366-386
+/// @ v1.32.0`).
 pub(crate) fn check_namespace_state(
     namespace: &ResolvedNamespace,
     allowed: &'static [NamespaceState],
@@ -1669,8 +1669,8 @@ impl Authenticator for PolicyAuthenticator {
             .await
             .map(Some)
             .map_err(|error| {
-                // v1.31.0 never exposes claim-mapper diagnostics to callers;
-                // they are retained only in server logs (`interceptor.go @ v1.31.0`).
+                // v1.32.0 never exposes claim-mapper diagnostics to callers;
+                // they are retained only in server logs (`interceptor.go @ v1.32.0`).
                 tracing::warn!(%error, "request authentication failed");
                 Self::denied(None)
             })
@@ -1732,8 +1732,8 @@ pub struct EdgeContext {
 
 impl EdgeContext {
     /// Immutable identity from namespace-scoped admission; translation must not
-    /// derive identity from a name (`service/frontend/workflow_handler.go:546,
-    /// 715,915 @ v1.31.0`). Missing admission returns an internal error so that a
+    /// derive identity from a name (`service/frontend/workflow_handler.go:556,
+    /// 765,969 @ v1.32.0`). Missing admission returns an internal error so that a
     /// handler wiring defect fails only this request, even with abort-on-panic.
     pub fn namespace_id(&self) -> EdgeResult<NamespaceId> {
         self.namespace
@@ -1748,7 +1748,7 @@ impl EdgeContext {
     /// This conversion is the sole attribution source. Request metadata and
     /// client-authored identity fields are intentionally ignored, preserving
     /// Temporal's strip-then-propagate spoofing invariant without introducing
-    /// an internode metadata hop (`interceptor.go:153-155 @ v1.31.0`).
+    /// an internode metadata hop (`interceptor.go:156-158 @ v1.32.0`).
     pub fn event_principal(&self) -> Option<EventPrincipal> {
         self.auth_principal
             .as_ref()
@@ -1769,7 +1769,7 @@ fn principal_propagation_enabled(configured: bool) -> bool {
 #[inline]
 fn principal_propagation_enabled(configured: bool) -> bool {
     // The harness registry is process-global, so Tokeira deliberately
-    // collapses v1.31.0's namespace-scoped gate to one live value.
+    // collapses v1.32.0's namespace-scoped gate to one live value.
     crate::conformance::overrides::reads()
         .get_bool("frontend.enablePrincipalPropagation")
         .unwrap_or(configured)
@@ -2327,10 +2327,10 @@ impl EdgeInterceptors {
     /// run normal authentication and authorization against the current name.
     ///
     /// Callers must decode the token before invoking this method. That preserves
-    /// v1.31.0's empty-namespace precedence: malformed tokens fail before auth,
+    /// v1.32.0's empty-namespace precedence: malformed tokens fail before auth,
     /// while a stable ID resolves ahead of the authorization interceptor
-    /// (`namespace_validator.go:104-148`, `service/frontend/fx.go:256-290 @
-    /// v1.31.0`).
+    /// (`namespace_validator.go:111-155`, `service/frontend/fx.go:285-320 @
+    /// v1.32.0`).
     pub async fn begin_with_task_token_backfill(
         &self,
         headers: &HeaderMap,
@@ -2393,7 +2393,7 @@ impl EdgeInterceptors {
     ///
     /// Cross-namespace workflow commands do not re-run authentication: the
     /// workflow-task completion has one caller, but each distinct target/API
-    /// pair needs its own role decision (`interceptor.go:287-353 @ v1.31.0`).
+    /// pair needs its own role decision (`interceptor.go:351-417 @ v1.32.0`).
     pub(crate) async fn authorize_existing_context(
         &self,
         context: &EdgeContext,
@@ -3118,7 +3118,7 @@ mod tests {
     fn production_auth_gates_equal_their_static_defaults() {
         // Feature: authorization-foundation, Property 7: a production build
         // has no mutable override surface and evaluates only the configured or
-        // v1.31.0-pinned fallback (Requirement 9.2-9.3).
+        // v1.32.0-pinned fallback (Requirement 9.2-9.3).
         assert!(principal_propagation_enabled(true));
         assert!(!principal_propagation_enabled(false));
         assert!(authorizer_errors_exposed(true));
@@ -3460,10 +3460,10 @@ mod tests {
         }
     }
 
-    /// The namespace state check follows v1.31.0's per-call table for every call
+    /// The namespace state check follows v1.32.0's per-call table for every call
     /// admitted with a namespace name
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 252-283, 359-379
-    /// @ v1.31.0`).
+    /// (`common/rpc/interceptor/namespace_validator.go:42-57, 259-290, 366-386
+    /// @ v1.32.0`).
     #[tokio::test]
     async fn begin_checks_the_namespace_state_each_call_accepts() {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());
@@ -3559,7 +3559,7 @@ mod tests {
     }
 
     /// A task token's namespace is resolved by ID and then checked like the
-    /// request's (`common/rpc/interceptor/namespace_validator.go:226-250 @ v1.31.0`).
+    /// request's (`common/rpc/interceptor/namespace_validator.go:233-257 @ v1.32.0`).
     #[tokio::test]
     async fn task_token_backfill_checks_the_namespace_state() {
         let namespaces = Arc::new(crate::namespace_cache::InMemoryNamespaceCache::new());

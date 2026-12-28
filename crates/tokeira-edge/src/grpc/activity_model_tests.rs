@@ -12,7 +12,7 @@ use tokeira_proto::{
 };
 
 fn classification(failure: &Failure, excluded: &[String]) {
-    // service/history/workflow/retry.go:115-151 @ v1.31.0.
+    // common/retrypolicy/retry_policy.go:27-64 @ v1.32.0.
     let actual = activity_retry_classification(failure).is_retryable(excluded);
     assert_eq!(actual, model::retryable(Some(failure), excluded));
 }
@@ -161,7 +161,7 @@ fn model_activity_policy_defaults_table() {
         }
     }
     // EnsureDefaults does not impose Validate's cap, and its multiplication wraps
-    // at signed nanoseconds (common/retrypolicy/retry_policy.go:45-50 @ v1.31.0).
+    // at signed nanoseconds (common/retrypolicy/retry_policy.go:89-94 @ v1.32.0).
     for initial in [
         31_536_000_000_000_000 - 1,
         31_536_000_000_000_000,
@@ -244,7 +244,7 @@ fn model_activity_policy_validation_table() {
     };
     let negative = model::duration(-1);
     // Multiple invalid fields establish first-error precedence, not just isolated
-    // rejection (common/retrypolicy/retry_policy.go:65-94 @ v1.31.0).
+    // rejection (common/retrypolicy/retry_policy.go:109-138 @ v1.32.0).
     for (initial, maximum, coefficient, attempts, excluded, error) in [
         (
             mismatch,

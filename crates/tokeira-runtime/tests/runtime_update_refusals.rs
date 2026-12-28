@@ -3,10 +3,10 @@
 //! An update request to a running workflow is refused, before its id is looked
 //! up, when the workflow is paused, when its workflow task keeps failing, and
 //! when it is closing, in that order (`updateworkflow/api.go:118-155 @
-//! v1.31.0`). A workflow task's completion that carries an acceptance, a
+//! v1.32.0`). A workflow task's completion that carries an acceptance, a
 //! rejection or a response for an update that has completed fails the task
-//! with an invalid state transition (`update/update.go:470, 562, 609, 648-656;
-//! workflow_task_completed_handler.go:383-386 @ v1.31.0`). A request carrying
+//! with an invalid state transition (`update/update.go:617, 716, 779, 818-826;
+//! workflow_task_completed_handler.go:424-427 @ v1.32.0`). A request carrying
 //! completion callbacks without a request id is refused after all of these and,
 //! for a new update, after the update limits (`update/update.go:320-334,
 //! 384-395 @ v1.32.0`).
@@ -42,12 +42,12 @@ const WORKFLOW_ID: &str = "refusals";
 const UPDATE_ID: &str = "update-1";
 const UPDATE_NAME: &str = "handler";
 
-/// v1.31.0's answer to an update request for a paused workflow
-/// (`updateworkflow/api.go:128-130 @ v1.31.0`).
+/// v1.32.0's answer to an update request for a paused workflow
+/// (`updateworkflow/api.go:128-130 @ v1.32.0`).
 const PAUSED: &str = "Workflow is paused. Cannot update the workflow.";
 
-/// v1.31.0's answer to an update request for a workflow whose workflow task
-/// keeps failing (`updateworkflow/api.go:132-143 @ v1.31.0`).
+/// v1.32.0's answer to an update request for a workflow whose workflow task
+/// keeps failing (`updateworkflow/api.go:132-143 @ v1.32.0`).
 const FAILING: &str =
     "Unable to perform workflow execution update due to Workflow Task in failed state.";
 
@@ -328,7 +328,7 @@ async fn a_closing_workflow_refuses_an_update() -> Result<()> {
     Ok(())
 }
 
-/// An update request to a paused workflow is refused with v1.31.0's answer.
+/// An update request to a paused workflow is refused with v1.32.0's answer.
 #[tokio::test]
 async fn a_paused_workflow_refuses_an_update_with_its_answer() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -702,7 +702,7 @@ async fn completed_update(
 }
 
 /// Complete `task` with one update message for the completed update, and check
-/// that the task fails with v1.31.0's invalid state transition for `kind`,
+/// that the task fails with v1.32.0's invalid state transition for `kind`,
 /// writing no event for the message.
 async fn assert_message_fails_the_task(
     runtime: &TokeiraRuntime<InMemoryStore>,
@@ -2111,7 +2111,7 @@ proptest! {
 
     /// Whatever the run's combination of failing tasks, a close attempt and a
     /// pause, and whether the request repeats an update the run holds, the first
-    /// of v1.31.0's refusals that holds answers, paused then failing then
+    /// of v1.32.0's refusals that holds answers, paused then failing then
     /// closing, and a run none holds for takes the request. A refused request
     /// changes nothing: the run's state, its history and its updates.
     #[test]

@@ -122,7 +122,7 @@ pub(crate) fn continue_as_new_start(
             // and priority into continue-as-new start
             // requests so run-chain completion and
             // scheduling intent survive the hop
-            // (`service/history/workflow/mutable_state_impl.go:2480,2573 @ v1.31.0`).
+            // (`service/history/workflow/mutable_state_impl.go:2655,2757 @ v1.32.0`).
             completion_callbacks: new_state.completion_callbacks.clone(),
             // As in the runtime's builder: no later run gets the metadata.
             user_metadata: None,

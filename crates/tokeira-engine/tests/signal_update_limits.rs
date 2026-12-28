@@ -1,19 +1,19 @@
-//! Temporal v1.31.0's limits on a run's signals and updates, through the
-//! in-process gRPC endpoint on the in-memory store, at v1.31.0's values
+//! Temporal v1.32.0's limits on a run's signals and updates, through the
+//! in-process gRPC endpoint on the in-memory store, at v1.32.0's values
 //! (`signal-update-limits`).
 //!
 //! A run that has recorded 10,000 signals refuses another, from a client, from
 //! SignalWithStart or from another workflow, with `InvalidArgument`
 //! (`service/history/api/signal_workflow_util.go:53-61`;
-//! `service/history/consts/const.go:60-61 @ v1.31.0`), and the workflow that
+//! `service/history/consts/const.go:60-61 @ v1.32.0`), and the workflow that
 //! sent the last records the failure with `SIGNAL_COUNT_LIMIT_EXCEEDED`
-//! (`service/history/transfer_queue_active_task_executor.go:683-736 @
-//! v1.31.0`). A run refuses an update while ten are in flight, or when the
+//! (`service/history/transfer_queue_active_task_executor.go:715-786 @
+//! v1.32.0`). A run refuses an update while ten are in flight, or when the
 //! requests it holds would reach 20 MiB with the new one's, with
 //! `ResourceExhausted`, cause `CONCURRENT_LIMIT` and scope `NAMESPACE`
-//! (`service/history/workflow/update/registry.go:398-436 @ v1.31.0`), and an
+//! (`service/history/workflow/update/registry.go:398-436 @ v1.32.0`), and an
 //! update-with-start carries that refusal as its update's error
-//! (`tests/update_workflow_test.go:5806-5858 @ v1.31.0`).
+//! (`tests/update_workflow_test.go:5818-5870 @ v1.32.0`).
 
 use anyhow::{Context as _, Result, bail, ensure};
 use http::{HeaderMap, HeaderValue};

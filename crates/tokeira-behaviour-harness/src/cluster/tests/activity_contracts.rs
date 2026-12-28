@@ -526,7 +526,7 @@ async fn compare_unstarted_status(canceled: bool) {
     // ErrActivityTaskNotFound (service/history/api/respondactivitytaskfailed/api.go:83-85,
     // service/history/api/respondactivitytaskcanceled/api.go:81-83,
     // service/history/api/activity_util.go:58-67 and
-    // service/history/consts/const.go:44-45 @ v1.31.0).
+    // service/history/consts/const.go:44-45 @ v1.32.0).
     assert_eq!(
         reply.outcome.as_ref().unwrap_err().code,
         tonic::Code::NotFound as i32

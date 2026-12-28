@@ -579,7 +579,7 @@ without exposing tenant or credential data.
 6. THE server SHALL log the authenticated subject and bounded denial reason without logging
    bearer tokens or task payloads.
 7. THE Feature Catalog SHALL describe scoped Worker authorization as a Tokeira-native,
-   presence-activated extension rather than Temporal v1.31.0 default behavior.
+   presence-activated extension rather than Temporal v1.32.0 default behavior.
 8. THE public Tokeira configuration guide SHALL document the fixed JWT claim and both static
    mapping forms.
 9. THE public Tokeira configuration guide SHALL state that Worker_Scope attenuates ordinary
@@ -590,7 +590,7 @@ without exposing tenant or credential data.
     minting and rotation.
 12. THE public Tokeira configuration guide SHALL warn that scoped polling requires VERSIONED
     deployment options with the exact deployment name and build ID.
-13. THE implementation SHALL cite the relevant vendored proto or v1.31.0 source beside every
+13. THE implementation SHALL cite the relevant vendored proto or v1.32.0 source beside every
     non-obvious compatibility decision.
 
 ### Requirement 12: Verification and downstream readiness

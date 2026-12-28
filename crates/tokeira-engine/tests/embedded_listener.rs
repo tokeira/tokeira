@@ -220,7 +220,7 @@ async fn respond_update(
         .first()
         .context("update task carries no protocol message")?;
     let update_id = message.protocol_instance_id.clone();
-    // v1.31.0 rejects an acceptance whose sequencing event id is unset, so
+    // v1.32.0 rejects an acceptance whose sequencing event id is unset, so
     // echo the id the server attached to the request message.
     let accepted_request_sequencing_event_id = match message.sequencing_id.as_ref() {
         Some(SequencingId::EventId(event_id)) => *event_id,

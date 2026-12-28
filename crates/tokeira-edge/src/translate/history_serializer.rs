@@ -12,7 +12,7 @@
 
 // History attribute structs carry fields Temporal has deprecated but still ships on
 // the wire (e.g. `*EventAttributes::control`, `ContinuedAsNew::failure`); mirroring
-// them is required for v1.31.0 history compatibility.
+// them is required for v1.32.0 history compatibility.
 #![allow(deprecated)]
 
 use std::collections::BTreeMap;
@@ -170,9 +170,9 @@ pub fn serialize_history_with_principals(
 
 /// Return the public protobuf-encoded size of a complete history.
 ///
-/// Temporal v1.31.0 reads `WorkflowExecutionInfo.history_size_bytes` from a
+/// Temporal v1.32.0 reads `WorkflowExecutionInfo.history_size_bytes` from a
 /// denormalized execution-statistics counter (`service/history/api/
-/// describeworkflow/api.go:126 @ v1.31.0`). Tokeira derives the value from
+/// describeworkflow/api.go:130 @ v1.32.0`). Tokeira derives the value from
 /// authoritative committed history on Describe instead, using the same public
 /// representation returned by `GetWorkflowExecutionHistory` so the count is
 /// meaningful to clients rather than tied to an internal storage codec.
@@ -296,10 +296,10 @@ fn event_task_id(event: &HistoryEvent) -> i64 {
 /// (`internal_event_handlers.go` default arm @ sdk v1.41.1). `WorkflowExecutionOptionsUpdated`
 /// is such an event: the SDK has no handler for it, and it can land in worker-
 /// delivered history (e.g. a UseExisting Nexus-caller attach records an
-/// OPTIONS_UPDATED event against the running handler workflow). v1.31.0 marks the
+/// OPTIONS_UPDATED event against the running handler workflow). v1.32.0 marks the
 /// event ignorable at creation time so replay tolerates it; we mirror that exactly
 /// (`event.WorkerMayIgnore = true` in `CreateWorkflowExecutionOptionsUpdatedEvent`,
-/// service/history/historybuilder/event_factory.go @ v1.31.0).
+/// service/history/historybuilder/event_factory.go @ v1.32.0).
 fn event_worker_may_ignore(event: &HistoryEvent) -> bool {
     matches!(
         event.kind,
@@ -364,25 +364,25 @@ fn event_links(event: &HistoryEvent) -> Vec<proto_common::Link> {
             // Signal links are top-level history metadata, not signaled-event
             // attributes. This mirrors Temporal's event factory and the
             // vendored `HistoryEvent.links = 302` field
-            // (`service/history/historybuilder/event_factory.go @ v1.31.0`).
+            // (`service/history/historybuilder/event_factory.go @ v1.32.0`).
             links.iter().map(link_to_proto).collect()
         }
         HistoryEventKind::WorkflowExecutionCancelRequested { links, .. }
         | HistoryEventKind::WorkflowExecutionTerminated { links, .. } => {
-            // Lifecycle-request links are outer-event metadata in v1.31.0
-            // (`service/history/historybuilder/event_factory.go:578-590` and
-            // `service/history/workflow/util.go:105-145 @ v1.31.0`).
+            // Lifecycle-request links are outer-event metadata in v1.32.0
+            // (`service/history/historybuilder/event_factory.go:586-598` and
+            // `service/history/workflow/util.go:98-123 @ v1.32.0`).
             links.iter().map(link_to_proto).collect()
         }
         // Nexus start/completion links are handler-returned and recorded on the
-        // event, not the attributes (`saveResult` sets `e.Links = links` @ v1.31.0).
+        // event, not the attributes (`saveResult` sets `e.Links = links` @ v1.32.0).
         HistoryEventKind::NexusOperationStarted { links, .. }
         | HistoryEventKind::NexusOperationCompleted { links, .. } => {
             links.iter().map(link_to_proto).collect()
         }
         // OnConflictOptions attach records the attached links on the event, not
         // the attributes (`event.Links = links` in
-        // CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go:419 @ v1.31.0).
+        // CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go:427 @ v1.32.0).
         HistoryEventKind::WorkflowExecutionOptionsUpdated { attached_links, .. } => {
             attached_links.iter().map(link_to_proto).collect()
         }
@@ -1095,9 +1095,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         } => Attributes::WorkflowTaskScheduledEventAttributes(
             history::WorkflowTaskScheduledEventAttributes {
                 task_queue: Some({
-                    // v1.31.0's `CurrentTaskQueue()` stamps `Kind: NORMAL` on the
-                    // scheduled event's task queue (mutable_state_impl.go:1314-1327
-                    // @ v1.31.0). The corpus asserts it on the speculative task
+                    // v1.32.0's `CurrentTaskQueue()` stamps `Kind: NORMAL` on the
+                    // scheduled event's task queue (mutable_state_impl.go:1437-1450
+                    // @ v1.32.0). The corpus asserts it on the speculative task
                     // materialized by a normal-queue schedule-to-start timeout
                     // (`ScheduleToStartTimeoutOnNormalTaskQueue`, event 5 Kind=1).
                     let mut tq = task_queue_from_domain(task_queue);
@@ -1314,7 +1314,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             // A worker may fail an activity without a failure, and the event
             // then has none
             // (service/history/api/respondactivitytaskfailed/api.go:99-116
-            // @ v1.31.0).
+            // @ v1.32.0).
             let failure = payload_to_optional_failure(failure);
             Attributes::ActivityTaskFailedEventAttributes(
                 history::ActivityTaskFailedEventAttributes {
@@ -1342,7 +1342,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 // K2: the event carries the runtime-built timeout failure
                 // verbatim (message per common/util.go:95, the ScheduleToClose
                 // conversion, last_heartbeat_details —
-                // timer_queue_active_task_executor.go:301-345 @ v1.31.0). The
+                // timer_queue_active_task_executor.go:306-350 @ v1.32.0). The
                 // synthesized placeholder below serves only events written
                 // before the field existed.
                 failure: Some(failure.as_ref().map(payload_to_failure).unwrap_or_else(|| {
@@ -1937,7 +1937,7 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
                 request_id: operation_id.clone(),
                 // operation_token (field 5) is the handler-issued token the caller
                 // reads; operation_id (field 3, deprecated) carries the same value
-                // for v0.4-era readers (`@ v1.31.0`).
+                // for v0.4-era readers (`@ v1.32.0`).
                 operation_token: operation_token.clone(),
                 operation_id: operation_token.clone(),
                 ..Default::default()
@@ -2034,9 +2034,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             history::NexusOperationTimedOutEventAttributes {
                 request_id: operation_id.clone(),
                 scheduled_event_id: *scheduled_event_id,
-                // v1.31.0 wraps a "operation timed out" TimeoutFailureInfo cause
+                // v1.32.0 wraps a "operation timed out" TimeoutFailureInfo cause
                 // inside the outer NexusOperationExecutionFailureInfo
-                // (`createNexusOperationFailure` + `recordOperationTimeout` @ v1.31.0);
+                // (`createNexusOperationFailure` + `recordOperationTimeout` @ v1.32.0);
                 // the conformance suite reads `.GetCause().GetTimeoutFailureInfo()`.
                 failure: Some(proto_failure::Failure {
                     message: "nexus operation completed unsuccessfully".to_string(),
@@ -2203,8 +2203,8 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         // speculative-wft K6, Req 7.2): serializes to the SAME public event
         // attributes, with the outcome's oneof carrying Success or Failure
         // (`CreateWorkflowExecutionUpdateCompletedEvent` writes
-        // `Meta`, `Outcome`, `AcceptedEventId`, event_factory.go:442-456
-        // @ v1.31.0).
+        // `Meta`, `Outcome`, `AcceptedEventId`, event_factory.go:450-464
+        // @ v1.32.0).
         HistoryEventKind::WorkflowExecutionUpdateCompletedV2 {
             update_id,
             update_name: _,
@@ -2267,16 +2267,16 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
         } => {
             // Serialize the versioning override — the option `UpdateWorkflowExecutionOptions`
             // mutates. `Set` carries the value; `Clear` records `unset_versioning_override`
-            // (matching v1.31.0's `AddWorkflowExecutionOptionsUpdatedEvent(override, unset…)`).
+            // (matching v1.32.0's `AddWorkflowExecutionOptionsUpdatedEvent(override, unset…)`).
             let (versioning_override, unset_versioning_override) = match versioning_override {
                 FieldChange::Set(value) => (Some(versioning_override_from_kernel(value)), false),
                 FieldChange::Clear => (None, true),
                 FieldChange::Unchanged => (None, false),
             };
-            // v1.31.0 records the fully merged Priority value on every priority
+            // v1.32.0 records the fully merged Priority value on every priority
             // mutation. A whole-field clear is represented by an absent value,
             // while nested clears remain an explicit zero/empty field in the
-            // merged Priority (`updateworkflowoptions.MergeAndApply @ v1.31.0`).
+            // merged Priority (`updateworkflowoptions.MergeAndApply @ v1.32.0`).
             let priority = match priority {
                 FieldChange::Set(value) => Some(priority_to_proto(value)),
                 FieldChange::Clear | FieldChange::Unchanged => None,
@@ -2284,9 +2284,9 @@ fn attributes_for_kind(event: &HistoryEvent) -> Attributes {
             // The on-conflict attachment fields land IN the attributes:
             // `CreateWorkflowExecutionOptionsUpdatedEvent` puts AttachedRequestId
             // and AttachedCompletionCallbacks into the event attributes
-            // (`historybuilder/event_factory.go:413-414 @ v1.31.0`); an empty
+            // (`historybuilder/event_factory.go:418-419 @ v1.32.0`); an empty
             // string means the update attached no request id. Attached links are
-            // event-level (`event.Links = links`, event_factory.go:419) and are
+            // event-level (`event.Links = links`, event_factory.go:427) and are
             // projected by `event_links`, not here. The `completion_callbacks`
             // FieldChange (a full replacement, distinct from attach) has no wire
             // field on these attributes.
@@ -2556,7 +2556,7 @@ fn activity_timeout_type_i32(timeout_type: &str) -> i32 {
 }
 
 /// Map the kernel's typed Nexus timeout to the proto `enums.TimeoutType` carried
-/// in the timeout failure's `TimeoutFailureInfo` (`executors.go:583-608 @ v1.31.0`).
+/// in the timeout failure's `TimeoutFailureInfo` (`executors.go:646-671 @ v1.32.0`).
 fn nexus_timeout_type_i32(timeout_type: &tokeira_kernel::NexusTimeoutType) -> i32 {
     use tokeira_kernel::NexusTimeoutType as N;
     use tokeira_proto::enums::TimeoutType as T;
@@ -3499,8 +3499,8 @@ mod tests {
     // handler, so the worker fails replay with `ErrUnknownHistoryEvent` unless the
     // event is flagged ignorable. A UseExisting Nexus-caller attach records this
     // event against the running handler workflow, where it lands in worker-delivered
-    // history. v1.31.0 sets `WorkerMayIgnore = true` on it
-    // (CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go @ v1.31.0); we
+    // history. v1.32.0 sets `WorkerMayIgnore = true` on it
+    // (CreateWorkflowExecutionOptionsUpdatedEvent, event_factory.go @ v1.32.0); we
     // must too, or the handler workflow never completes.
     #[test]
     fn options_updated_event_is_worker_ignorable() {
@@ -3515,7 +3515,7 @@ mod tests {
     // Feature: on-conflict attach history fidelity — the attach fields land in
     // the event attributes and the attached links on event-level links,
     // mirroring CreateWorkflowExecutionOptionsUpdatedEvent
-    // (event_factory.go:413-419 @ v1.31.0).
+    // (event_factory.go:418-427 @ v1.32.0).
     #[test]
     fn options_updated_event_projects_attach_fields() {
         let callback = tokeira_kernel::CompletionCallback {

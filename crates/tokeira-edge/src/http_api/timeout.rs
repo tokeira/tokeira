@@ -1,8 +1,8 @@
 //! The deadline an HTTP API call takes from its `Grpc-Timeout` header.
 //!
-//! Temporal v1.31.0's HTTP API gives a call a deadline from this one header. gRPC-Gateway
+//! Temporal v1.32.0's HTTP API gives a call a deadline from this one header. gRPC-Gateway
 //! reads it before any other header and sets the handler's context deadline from it
-//! (`annotateContext`, `runtime/context.go` @ grpc-gateway v2.27.1, the version v1.31.0's
+//! (`annotateContext`, `runtime/context.go` @ grpc-gateway v2.29.0, the version v1.32.0's
 //! `go.mod` pins). The handler runs in process, so no other deadline applies. Forwarded
 //! metadata named `grpc-timeout` reaches the handler as an ordinary entry that sets nothing.
 //!
@@ -13,7 +13,7 @@
 //!
 //! The transport hands the deadline to the in-process gRPC service as a `grpc-timeout`
 //! header in gRPC's own format. It writes the header when it dispatches the call, so the
-//! time spent reading the body counts against the deadline, as it does in v1.31.0.
+//! time spent reading the body counts against the deadline, as it does in v1.32.0.
 
 use std::time::Duration;
 

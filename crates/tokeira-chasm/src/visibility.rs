@@ -1,7 +1,7 @@
 //! The built-in visibility provider hook (Requirement 10).
 //!
 //! In CHASM, visibility is a **built-in component concern**, not a bolted-on index
-//! (`chasm/lib/visibility/visibility.go @ v1.31.0`): a component declares the search
+//! (`chasm/lib/visibility/visibility.go @ v1.32.0`): a component declares the search
 //! attributes it contributes, and the engine collects them on transition close and
 //! emits them as derived projection writes — off the correctness path (`AGENTS §3`).
 //!

@@ -1,9 +1,9 @@
 //! Consecutive workflow-task problem accounting (`TemporalReportedProblems`).
 //!
 //! The accumulator and problem identity live on `WorkflowState` and advance
-//! inside the kernel's failed/timed-out transitions under exactly v1.31.0's
-//! `failWorkflowTask` rules (`workflow_task_state_machine.go:1010-1027 @
-//! v1.31.0`): non-sticky failures and non-sticky start-to-close timeouts
+//! inside the kernel's failed/timed-out transitions under exactly v1.32.0's
+//! `failWorkflowTask` rules (`workflow_task_state_machine.go:1048-1065 @
+//! v1.32.0`): non-sticky failures and non-sticky start-to-close timeouts
 //! count (transient or not); a problem while the run's real sticky queue is
 //! set counts nothing, clears the affinity, and retries fresh at attempt 1;
 //! schedule-to-start timeouts never count; completion clears both fields.
@@ -233,8 +233,8 @@ fn transient_failure_counts_without_touching_recorded_cause() {
         .unwrap();
 
     // Counted, no event, and the recorded (attempt-1) cause is untouched —
-    // v1.31.0 only rewrites `LastWorkflowTaskFailure` when the event is
-    // emitted (workflow_task_state_machine.go:907-911 @ v1.31.0).
+    // v1.32.0 only rewrites `LastWorkflowTaskFailure` when the event is
+    // emitted (workflow_task_state_machine.go:945-949 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -262,9 +262,9 @@ fn sticky_failure_counts_nothing_and_retries_fresh_attempt1() {
         )
         .unwrap();
 
-    // No count; the recorded cause IS set (the event was emitted) — v1.31.0's
+    // No count; the recorded cause IS set (the event was emitted) — v1.32.0's
     // sticky rule suppresses only the increments
-    // (workflow_task_state_machine.go:1010-1027 @ v1.31.0).
+    // (workflow_task_state_machine.go:1048-1065 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -428,9 +428,9 @@ fn schedule_to_start_timeout_never_counts() {
         )
         .unwrap();
 
-    // v1.31.0: `failWorkflowTask(false)` — no count, no stored cause
+    // v1.32.0: `failWorkflowTask(false)` — no count, no stored cause
     // (`ApplyWorkflowTaskTimedOutEvent`,
-    // workflow_task_state_machine.go:263-268 @ v1.31.0).
+    // workflow_task_state_machine.go:260-265 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -482,9 +482,9 @@ fn completion_clears_count_and_recorded_problem() {
         )
         .unwrap();
 
-    // v1.31.0 zeroes the accumulator and removes the SA plus its stored
-    // cause on success (workflow_task_state_machine.go:838-846,
-    // mutable_state_impl.go:6530-6541 @ v1.31.0).
+    // v1.32.0 zeroes the accumulator and removes the SA plus its stored
+    // cause on success (workflow_task_state_machine.go:870-878,
+    // mutable_state_impl.go:7054-7065 @ v1.32.0).
     assert_eq!(
         transition
             .next_state
@@ -535,7 +535,7 @@ fn sticky_queue_start_preserves_real_sticky_affinity() {
         )
         .unwrap();
 
-    // v1.31.0 preserves affinity when the task starts on the recorded sticky
+    // v1.32.0 preserves affinity when the task starts on the recorded sticky
     // queue; only an actual normal-queue fallback start clears it.
     let sticky = transition.next_state.sticky.expect("sticky retained");
     assert_eq!(sticky.sticky_queue, TaskQueueName("queue:sticky".into()));

@@ -439,7 +439,7 @@ impl DsqlRunRepository {
             // Namespace reclaim reads the authoritative hot table rather than
             // visibility: deletion must also find runs whose projection row is
             // delayed or missing (`deleteWorkflowExecutions`,
-            // `service/worker/deletenamespace/reclaimresources/workflow.go @ v1.31.0`).
+            // `service/worker/deletenamespace/reclaimresources/workflow.go @ v1.32.0`).
             let rows = sqlx::query_as::<_, (Uuid,)>(
                 "SELECT run_key FROM workflow_hot
                  WHERE namespace_id = $1

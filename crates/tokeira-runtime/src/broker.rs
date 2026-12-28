@@ -10,7 +10,7 @@
 //!
 //! Workflow tasks and direct query tasks share the same poll wake path because
 //! Temporal SDKs only poll `PollWorkflowTaskQueue` for both surfaces
-//! (`service/matching/matching_engine.go:1084 @ v1.31.0`). Work enters a
+//! (`service/matching/matching_engine.go:1116 @ v1.32.0`). Work enters a
 //! *sticky* tier only when that worker has polled recently or is actively
 //! parked. Otherwise publication immediately selects the supplied normal-queue
 //! fallback. A pending WFT deadline is a timeout fence, not an affinity expiry;
@@ -389,7 +389,7 @@ struct ActivityBrokerState {
     /// distinction: older entries in a healthy backlog naturally outlive the
     /// grace window while earlier entries are processed. Temporal keeps such
     /// spooled work in one reader/ack lifecycle until each task is completed
-    /// (`service/matching/backlog_manager.go:165-231 @ v1.31.0`); the
+    /// (`service/matching/backlog_manager.go:165-231 @ v1.32.0`); the
     /// process-local timestamp preserves that progress property across
     /// Tokeira's live-broker/durable-backlog split.
     last_take_at: HashMap<QueueKey, Instant>,
@@ -2565,7 +2565,7 @@ impl InMemoryBroker {
     /// reservation to come back, past both (`reserved-poll-handoff`). A wake on this queue is a
     /// hint to re-derive readiness, never a reason to return empty early. `include_query` mirrors the Temporal
     /// contract that `PollWorkflowTaskQueue` also satisfies a ready direct query
-    /// (`service/matching/matching_engine.go:1084 @ v1.31.0`); the workflow-only
+    /// (`service/matching/matching_engine.go:1116 @ v1.32.0`); the workflow-only
     /// internal path passes `false`.
     async fn poll_workflow_inner(
         &self,
@@ -2626,8 +2626,8 @@ impl InMemoryBroker {
             // run's first workflow task for this poll's identity and delivers it on
             // `parked.hand_off`, or hands the reservation back. Taking other work, or
             // leaving at the deadline, would strand that task until its timeout, so
-            // wait only for the hand-off, as a matched v1.31.0 poller waits for its
-            // one task (`service/matching/pri_matcher.go:587-627 @ v1.31.0`).
+            // wait only for the hand-off, as a matched v1.32.0 poller waits for its
+            // one task (`service/matching/pri_matcher.go:601-645 @ v1.32.0`).
             if !self.holds_waiter(queue, waiter_id).await {
                 crate::scheduled_select::scheduled_select! { self.hint_tasks.is_scheduled();
                     response = &mut parked.hand_off => {
@@ -2693,7 +2693,7 @@ impl InMemoryBroker {
         // cancellation drops the future before here, so it deliberately does
         // not refresh the admission observation
         // (`ctx.Err() != context.Canceled`,
-        // task_queue_partition_manager.go:617-621 @ v1.31.0).
+        // task_queue_partition_manager.go:849-853 @ v1.32.0).
         let _ = self.record_workflow_poller(queue, worker).await;
         result
     }
@@ -2800,7 +2800,7 @@ impl InMemoryBroker {
             task.queue = normal_queue;
             task.sticky_preferred = None;
             // Matching retains the sticky timeout as TTL on a normal fallback
-            // (service/history/transfer_queue_active_task_executor.go @ v1.31.0).
+            // (service/history/transfer_queue_active_task_executor.go @ v1.32.0).
             if speculative {
                 task.sticky_deadline = None;
             }
@@ -3892,7 +3892,7 @@ impl InMemoryActivityBroker {
     /// Admission, take and cleanup share this lock; removing old tokens cannot
     /// erase a replacement admitted after the acquisition ended. A handed-off
     /// start retains its receipt identity and remains authoritative at the owner
-    /// (service/history/api/recordactivitytaskstarted/api.go @ v1.31.0).
+    /// (service/history/api/recordactivitytaskstarted/api.go @ v1.32.0).
     pub(crate) async fn retire_acquisition(
         &self,
         registry: &crate::activity_discovery::ActivityDiscoveryRegistry,

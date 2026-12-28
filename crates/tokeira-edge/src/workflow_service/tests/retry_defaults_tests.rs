@@ -554,44 +554,44 @@ async fn command_run(child: bool, policy: Option<RetryPolicy>, check_history: bo
     assert_eq!(dispatched, Some(retry_key));
 }
 
-// Defaults precede both persisted events: service/history/api/command_attr_validator.go:516,566-578;
-// service/history/historybuilder/event_factory.go:839-855;
-// service/history/transfer_queue_active_task_executor.go:1630-1639 @ v1.31.0.
+// Defaults precede both persisted events: service/history/api/command_attr_validator.go:521,570-582;
+// service/history/historybuilder/event_factory.go:851-867;
+// service/history/transfer_queue_active_task_executor.go:1703-1712 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn child_retry_defaults_reach_history() {
     command_run(true, Some(partial_policy()), true).await;
 }
 
-// The first retry uses the default initial interval: common/retrypolicy/retry_policy.go:32-56;
-// common/backoff/retry.go:180-185 @ v1.31.0.
+// The first retry uses the default initial interval: common/retrypolicy/retry_policy.go:76-100;
+// common/backoff/retry.go:176-183 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn child_retry_defaults_wait_one_second() {
     command_run(true, Some(partial_policy()), false).await;
 }
 
 // The normalized command is the successor's start request:
-// service/history/api/command_attr_validator.go:442,566-578;
-// service/history/workflow/mutable_state_impl.go:2554-2565 @ v1.31.0.
+// service/history/api/command_attr_validator.go:447,570-582;
+// service/history/workflow/mutable_state_impl.go:2738-2749 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn continue_as_new_retry_defaults_reach_history() {
     command_run(false, Some(partial_policy()), true).await;
 }
 
-// common/retrypolicy/retry_policy.go:32-56; common/backoff/retry.go:180-185 @ v1.31.0.
+// common/retrypolicy/retry_policy.go:76-100; common/backoff/retry.go:176-183 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn continue_as_new_retry_defaults_wait_one_second() {
     command_run(false, Some(partial_policy()), false).await;
 }
 
-// An absent command policy disables retries: service/history/api/command_attr_validator.go:570-572;
-// service/history/workflow/mutable_state_impl.go:2554-2565 @ v1.31.0.
+// An absent command policy disables retries: service/history/api/command_attr_validator.go:574-576;
+// service/history/workflow/mutable_state_impl.go:2738-2749 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn commands_without_retry_policy_remain_non_retrying() {
     command_run(true, None, true).await;
     command_run(false, None, true).await;
 }
 
-// EnsureDefaults changes only zero fields: common/retrypolicy/retry_policy.go:40-56 @ v1.31.0.
+// EnsureDefaults changes only zero fields: common/retrypolicy/retry_policy.go:84-100 @ v1.32.0.
 #[test]
 fn workflow_retry_defaults_preserve_explicit_and_unlimited_policies() {
     for child in [false, true] {
@@ -849,15 +849,16 @@ async fn scheduled_retry_defaults(updated: bool, engine: bool) {
 }
 
 // Schedule authoring retains unset fields; firing uses frontend start admission:
-// service/frontend/workflow_handler.go:3761,3812-3861,4528-4532,6594-6602;
-// service/worker/scheduler/activities.go:67-74 @ v1.31.0.
+// service/frontend/workflow_handler.go:3859,3929-3978,4649-4653,625-627;
+// chasm/lib/workflow/validator.go:87-95;
+// service/worker/scheduler/activities.go:67-74 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn created_schedule_retry_defaults_apply_when_fired() {
     scheduled_retry_defaults(false, false).await;
 }
 
-// The updated action follows the same firing path: service/frontend/workflow_handler.go:4528-4532;
-// service/worker/scheduler/activities.go:67-74 @ v1.31.0.
+// The updated action follows the same firing path: service/frontend/workflow_handler.go:4649-4653;
+// service/worker/scheduler/activities.go:67-74 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn updated_schedule_retry_defaults_apply_when_fired() {
     scheduled_retry_defaults(true, false).await;
@@ -865,7 +866,7 @@ async fn updated_schedule_retry_defaults_apply_when_fired() {
 
 // Both scheduler implementations start through frontend admission:
 // service/worker/scheduler/activities.go:67-74;
-// chasm/lib/scheduler/invoker_tasks.go:565-590 @ v1.31.0.
+// chasm/lib/scheduler/invoker_tasks.go:673-698 @ v1.32.0.
 #[tokio::test(start_paused = true)]
 async fn schedule_engine_retry_defaults_apply_when_fired() {
     scheduled_retry_defaults(false, true).await;

@@ -148,7 +148,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     // The HTTP gateway consults the global Host allow-list before body decode
     // on every annotated request (`allowedHostsMiddleware`,
-    // service/frontend/http_api_server.go @ v1.31.0).
+    // service/frontend/http_api_server.go @ v1.32.0).
     KeySpec {
         key: "frontend.httpAllowedHosts",
         value_type: ValueType::Json,
@@ -162,7 +162,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // Task-token namespace mismatch validation is a frontend admission rule
-    // read after authorization, matching the v1.31.0 interceptor gate.
+    // read after authorization, matching the v1.32.0 interceptor gate.
     KeySpec {
         key: "frontend.enableTokenNamespaceEnforcement",
         value_type: ValueType::Bool,
@@ -184,16 +184,16 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // Workflow-task admission consults this namespace policy before invoking
-    // the pure notification transition. v1.31.0 defaults it true
-    // (`common/dynamicconfig/constants.go:931-935 @ v1.31.0`).
+    // the pure notification transition. v1.32.0 defaults it true
+    // (`common/dynamicconfig/constants.go:1020-1024 @ v1.32.0`).
     KeySpec {
         key: "system.enableSendTargetVersionChanged",
         value_type: ValueType::Bool,
         disposition: Disposition::Wired,
     },
     // Workflow-rule CRUD and evaluation are namespace frontend policy. The
-    // v1.31.0 corpus enables the otherwise-false gate in suite setup
-    // (`service/frontend/workflow_handler.go:6985-7088 @ v1.31.0`).
+    // v1.32.0 corpus enables the otherwise-false gate in suite setup
+    // (`service/frontend/workflow_handler.go:7259-7362 @ v1.32.0`).
     KeySpec {
         key: "frontend.workflowRulesAPIsEnabled",
         value_type: ValueType::Bool,
@@ -201,7 +201,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     // Standalone-activity admission is a namespace-scoped frontend policy read
     // live on every activity RPC (`Config.Enabled(namespace)` in
-    // `chasm/lib/activity/frontend.go @ v1.31.0`). The conformance corpus turns
+    // `chasm/lib/activity/frontend.go @ v1.32.0`). The conformance corpus turns
     // it on in suite setup while the production default remains false.
     KeySpec {
         key: "activity.enableStandalone",
@@ -233,7 +233,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // ListActivityExecutions caps each request at this namespace policy
-    // (`chasm/lib/activity/config.go @ v1.31.0`).
+    // (`chasm/lib/activity/config.go @ v1.32.0`).
     KeySpec {
         key: "frontend.visibilityMaxPageSize",
         value_type: ValueType::Int,
@@ -248,10 +248,10 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // WFT completion admission resolves these namespace-scoped policy values
-    // in the runtime immediately before invoking the pure kernel. v1.31.0
+    // in the runtime immediately before invoking the pure kernel. v1.32.0
     // defaults every limit to 2000; non-positive values disable that limit
     // (`common/dynamicconfig/constants.go` and
-    // `respondworkflowtaskcompleted/workflow_size_checker.go @ v1.31.0`).
+    // `respondworkflowtaskcompleted/workflow_size_checker.go @ v1.32.0`).
     KeySpec {
         key: "limit.numPendingChildExecutions.error",
         value_type: ValueType::Int,
@@ -273,17 +273,17 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // The pending Nexus operation limit, resolved with the limits above for a
-    // workflow task's commands (`workflow-task-command-limits`). v1.31.0
+    // workflow task's commands (`workflow-task-command-limits`). v1.32.0
     // defaults it to 30 and has no disabled value
-    // (`components/nexusoperations/config.go:36-43 @ v1.31.0`).
+    // (`components/nexusoperations/config.go:36-43 @ v1.32.0`).
     KeySpec {
         key: "component.nexusoperations.limit.operation.concurrency",
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
-    // Schedule starts are paced at a live runtime consult site. v1.31.0 owns
+    // Schedule starts are paced at a live runtime consult site. v1.32.0 owns
     // this as a namespace-scoped scheduler-worker rate
-    // (`service/worker/scheduler/fx.go:116-133 @ v1.31.0`).
+    // (`service/worker/scheduler/fx.go:128-145 @ v1.32.0`).
     KeySpec {
         key: "worker.schedulerNamespaceStartWorkflowRPS",
         value_type: ValueType::Double,
@@ -297,7 +297,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // Shutdown poll cancellation is a matching/runtime liveness policy. The
-    // v1.31.0 default is false; the task-queue corpus enables it per test.
+    // v1.32.0 default is false; the task-queue corpus enables it per test.
     KeySpec {
         key: "frontend.enableCancelWorkerPollsOnShutdown",
         value_type: ValueType::Bool,
@@ -309,7 +309,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         disposition: Disposition::Wired,
     },
     // These three switches are read live by the runtime delivery-mode provider.
-    // Production remains pinned to v1.31.0's defaults; only conformance builds
+    // Production remains pinned to v1.32.0's defaults; only conformance builds
     // link this registry.
     KeySpec {
         key: "matching.useNewMatcher",
@@ -453,7 +453,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     // Payload limits checked when a request arrives (`payload-admission-limits`),
     // read through the edge's `grpc/payload_limits.rs` accessors, and on a
     // workflow task's commands (`workflow-task-command-limits`), resolved by the
-    // runtime for the kernel. Production builds compile v1.31.0's values; only
+    // runtime for the kernel. Production builds compile v1.32.0's values; only
     // this harness overrides them, so its tests that shrink a limit can run.
     KeySpec {
         key: "limit.blobSize.error",
@@ -492,7 +492,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
     },
     // A run's growth limits (`run-growth-limits`), resolved by the runtime for
     // each commit it makes, and the stored activity failure limit. Production
-    // builds compile v1.31.0's values; only this harness overrides them. The
+    // builds compile v1.32.0's values; only this harness overrides them. The
     // warn values are consulted too, for the logs above them.
     KeySpec {
         key: "limit.historySize.error",
@@ -534,7 +534,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
         value_type: ValueType::Int,
         disposition: Disposition::Wired,
     },
-    // Continue-as-new advice thresholds. Pinned v1.31.0 constants in the
+    // Continue-as-new advice thresholds. Pinned v1.32.0 constants in the
     // runtime, consulted once per workflow-task start through
     // `tokeira_runtime::continue_as_new_advice_policy` (continue-as-new-advice,
     // Requirement 3.3).
@@ -587,7 +587,7 @@ pub static KEY_CLASSIFICATION: &[KeySpec] = &[
 ///
 /// Matching is ASCII-case-insensitive. Temporal dynamic-config keys are
 /// case-insensitive and the fork delivers `setting.Key()` lowercased
-/// (`common/dynamicconfig/key.go` `Key.String()` @ v1.31.0), while this table
+/// (`common/dynamicconfig/key.go` `Key.String()` @ v1.32.0), while this table
 /// spells the keys in the canonical mixed case of `constants.go`. Both spellings
 /// therefore resolve to the same [`KeySpec`], whose `key` is the canonical
 /// storage identity every consult site reads back under.

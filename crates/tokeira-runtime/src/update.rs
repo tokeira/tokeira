@@ -8,7 +8,7 @@
 //! the lane's eventual `notify` — it is purely in-memory because the
 //! caller's connection lifetime, not durable state, determines how long
 //! the entry lives. When a run closes, `drain_for_run` aborts each waiter
-//! per v1.31.0's abort matrix (closing / continuing / accepted-closed)
+//! per v1.32.0's abort matrix (closing / continuing / accepted-closed)
 //! to all waiting callers so they don't hang indefinitely. When a run's shard
 //! leaves this node, `clear_shard` answers them, because the next owner decides
 //! the update.
@@ -34,7 +34,7 @@ use tokeira_types::{
 };
 use tokio::sync::oneshot;
 
-/// An update limit: v1.31.0's value, which only the Temporal functional
+/// An update limit: v1.32.0's value, which only the Temporal functional
 /// harness's build overrides (`signal-update-limits` criterion 2.14;
 /// `conformance-config-override`).
 #[cfg(not(feature = "conformance"))]
@@ -99,20 +99,20 @@ pub enum UpdateOutcome {
         failure: Payload,
     },
     /// The workflow closed after accepting but before completing the update.
-    /// The edge renders v1.31.0's server-authored failure outcome verbatim
-    /// (`acceptedUpdateCompletedWorkflowFailure`: Message "Workflow Update
+    /// The edge renders v1.32.0's server-authored failure outcome verbatim
+    /// (`AcceptedUpdateCompletedWorkflowFailure`: Message "Workflow Update
     /// failed because the Workflow completed before the Update completed.",
     /// Source "Server", ApplicationFailureInfo Type
     /// "AcceptedUpdateCompletedWorkflow" NonRetryable,
-    /// errors_failures.go:10-35 @ v1.31.0).
+    /// errors_failures.go:10-35 @ v1.32.0).
     AcceptedRunClosed,
     /// The update was delivered to a worker that completed its workflow task
-    /// without processing it — v1.31.0's server-side RejectUnprocessed rider
+    /// without processing it — v1.32.0's server-side RejectUnprocessed rider
     /// (spec speculative-wft Req 9). The edge renders the server-authored
     /// `unprocessedUpdateFailure` verbatim (Message "Workflow Update is
     /// rejected because it wasn't processed by worker. …", Source "Server",
     /// ApplicationFailureInfo Type "UnprocessedUpdate" NonRetryable,
-    /// errors_failures.go:18-25 @ v1.31.0). Surfaces as a COMPLETED-stage
+    /// errors_failures.go:18-25 @ v1.32.0). Surfaces as a COMPLETED-stage
     /// response with a failure outcome (no RPC error), never redelivered.
     RejectedUnprocessed,
     /// The worker's response set an outcome that holds neither a success nor a
@@ -161,14 +161,14 @@ pub(crate) enum UpdateResolution {
         failure: Payload,
     },
     /// The run closed with NO successor while the update was still
-    /// admitted/sent — v1.31.0 aborts pre-accepted updates with
+    /// admitted/sent — v1.32.0 aborts pre-accepted updates with
     /// `AbortedByWorkflowClosingErr` (NotFound "workflow update was aborted
-    /// by closing workflow"; abort_reason.go:25-121 @ v1.31.0). An update that
+    /// by closing workflow"; abort_reason.go:25-121 @ v1.32.0). An update that
     /// the worker answered only after the command that closed the run gets it with
     /// a successor too.
     AbortedByClosingWorkflow,
     /// The run closed INTO a successor (continue-as-new / retry / cron)
-    /// while the update was still admitted/sent — v1.31.0 aborts with the
+    /// while the update was still admitted/sent — v1.32.0 aborts with the
     /// retryable `consts.ErrWorkflowClosing` so a retried request lands the
     /// update on the new run (`AbortReasonWorkflowContinuing`).
     WorkflowContinuing,
@@ -177,24 +177,24 @@ pub(crate) enum UpdateResolution {
     /// the server-authored failure outcome "Workflow Update failed because
     /// the Workflow completed before the Update completed."
     /// (`acceptedUpdateCompletedWorkflowFailure`, errors_failures.go:10-35
-    /// @ v1.31.0).
+    /// @ v1.32.0).
     AcceptedRunClosed,
     /// The SERVER failed the workflow task while this update was in the Sent
     /// state (a bad-message validation failure decided during
     /// RespondWorkflowTaskCompleted, not an explicit RespondWorkflowTaskFailed)
-    /// — v1.31.0's `AbortReasonWorkflowTaskFailed` for a Sent update aborts
+    /// — v1.32.0's `AbortReasonWorkflowTaskFailed` for a Sent update aborts
     /// with the non-retryable `workflowTaskFailErr`
     /// (`serviceerror.WorkflowNotReady("Unable to perform workflow execution
     /// update due to unexpected workflow task failure.")`, abort_reason.go:86-103
-    /// and errors_failures.go:14 @ v1.31.0). Surfaces as a FAILED_PRECONDITION
+    /// and errors_failures.go:14 @ v1.32.0). Surfaces as a FAILED_PRECONDITION
     /// RPC error, with `response` nil.
     AbortedByWftFailure,
     /// The update was delivered but the completing worker ignored it — the
     /// server auto-rejects it with the `unprocessedUpdateFailure` server
     /// outcome (RejectUnprocessed, Req 9). The caller receives a COMPLETED
     /// stage with a failure outcome and NO RPC error; never redelivered
-    /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:213-262
-    /// @ v1.31.0).
+    /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:226-275
+    /// @ v1.32.0).
     RejectedUnprocessed,
     /// This node let go of the update while the caller waited: the run's shard
     /// left, or the call that was to admit the update failed. The caller of an
@@ -325,9 +325,9 @@ pub(crate) struct UpdateRegistryEntry {
     /// `admitted_updates` to `pending_updates`). An accepted update has left the
     /// sendable set: it must not be re-offered as a fresh request message on a
     /// later workflow task — the worker resumes the in-flight update via history
-    /// replay. v1.31.0 gates sending on `stateAdmitted`/`stateSent` only and never
+    /// replay. v1.32.0 gates sending on `stateAdmitted`/`stateSent` only and never
     /// re-sends an accepted update (`needToSend`/`Send`/`onAcceptanceMsg`,
-    /// service/history/workflow/update/update.go:404-540 @ v1.31.0). Re-offering it
+    /// service/history/workflow/update/update.go:551-693 @ v1.32.0). Re-offering it
     /// would make the worker re-accept and trip the kernel's `DuplicateUpdateId`
     /// guard, which is exactly the failure seen running the OpenAI sandbox agent's
     /// blocking `pause` update.
@@ -336,9 +336,9 @@ pub(crate) struct UpdateRegistryEntry {
     /// which the edge measured. The in-flight payload limit sums it over a
     /// run's held updates (`signal-update-limits` criterion 2.11).
     pub request_bytes: u64,
-    /// Monotonic admission order within the registry. v1.31.0 sends updates to
+    /// Monotonic admission order within the registry. v1.32.0 sends updates to
     /// the worker sorted by admitted time (`registry.Send` orders by
-    /// `admittedTime`, update/registry.go:341-348 @ v1.31.0), which the corpus
+    /// `admittedTime`, update/registry.go:341-348 @ v1.32.0), which the corpus
     /// asserts (`TestUpdatesAreSentToWorkerInOrderOfAdmission`). The registry's
     /// backing map has no stable order, so each entry records the sequence in
     /// which it was admitted and `drain_pending_updates` sorts by it.
@@ -380,9 +380,9 @@ impl UpdateRegistry {
     /// Get-or-create the entry for an update and attach the caller's waiter.
     /// Returns `true` when this call CREATED the entry (the caller must admit
     /// the update to the kernel) and `false` when it attached to an
-    /// in-flight update — v1.31.0's `FindOrCreate` dedupe: every caller
+    /// in-flight update — v1.32.0's `FindOrCreate` dedupe: every caller
     /// sharing an update id shares one update and one outcome
-    /// (registry.go:398-452 @ v1.31.0). `home` is the run's execution home.
+    /// (registry.go:398-452 @ v1.32.0). `home` is the run's execution home.
     ///
     /// The entry stays when the admission fails, and the caller must then
     /// [`abandon`](Self::abandon) it. That is enough for a run that the same
@@ -541,8 +541,8 @@ impl UpdateRegistry {
     /// The request sizes of the updates of `admitted`, a run's admitted and
     /// unaccepted update ids, that this registry holds requests for, `except`
     /// aside: the in-flight payload limit's operand. An update its history
-    /// event delivers has no request here and adds nothing, as v1.31.0 rebuilds
-    /// it without one (`update/registry.go:189-204 @ v1.31.0`).
+    /// event delivers has no request here and adds nothing, as v1.32.0 rebuilds
+    /// it without one (`update/registry.go:189-204 @ v1.32.0`).
     pub(crate) fn held_request_bytes(
         &self,
         run_key: RunKey,
@@ -822,7 +822,7 @@ impl UpdateRegistry {
                 Some((entry.admitted_seq, entry.request.clone()?))
             })
             .collect();
-        // v1.31.0 delivers updates to the worker in admission order
+        // v1.32.0 delivers updates to the worker in admission order
         // (`TestUpdatesAreSentToWorkerInOrderOfAdmission`); the backing map is
         // unordered, so sort by the admission sequence recorded at register.
         deliverable.sort_by_key(|(seq, _)| *seq);
@@ -891,8 +891,8 @@ impl UpdateRegistry {
     /// that left the run open, every update the worker was sent but neither
     /// accepted nor rejected is auto-rejected with the server-authored
     /// `unprocessedUpdateFailure` and REMOVED (never redelivered)
-    /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:213-262;
-    /// `registry.go:297-316` @ v1.31.0). Runs post-commit, once the lane has
+    /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:226-275;
+    /// `registry.go:297-316` @ v1.32.0). Runs post-commit, once the lane has
     /// marked accepted updates `accepted` and removed completed/rejected ones,
     /// so the remaining Sent, not-accepted entries are exactly the ignored set.
     /// The kernel prunes these from its admitted set in the same completion
@@ -1026,7 +1026,7 @@ impl UpdateRegistry {
     }
 
     /// Abort every in-flight update for a closing run, resolving each waiter
-    /// per v1.31.0's abort matrix (abort_reason.go:25-121): accepted updates
+    /// per v1.32.0's abort matrix (abort_reason.go:25-121): accepted updates
     /// get the non-error completed-before failure outcome regardless of the
     /// close shape; admitted/sent updates get the retryable continuing abort
     /// when the close created a successor run, else the closing-workflow
@@ -1282,10 +1282,10 @@ mod tests {
 
     // Feature: agentic-orchestration (OpenAI sandbox demo). Property: once the
     // worker has accepted an update, it MUST NOT be re-offered as a fresh request
-    // message on a later workflow task. v1.31.0 sends an update request only while
+    // message on a later workflow task. v1.32.0 sends an update request only while
     // it is Admitted/Sent; on acceptance it leaves the sendable set and the worker
     // resumes it via history replay, never a re-sent request
-    // (`needToSend`/`Send`/`onAcceptanceMsg`, service/history/workflow/update/update.go:404-540 @ v1.31.0).
+    // (`needToSend`/`Send`/`onAcceptanceMsg`, service/history/workflow/update/update.go:551-693 @ v1.32.0).
     // Re-offering an accepted update makes the worker re-accept it, which the kernel
     // rejects as `DuplicateUpdateId` — the failure observed running the OpenAI sandbox
     // agent's blocking `pause` update against tokeirad.

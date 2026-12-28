@@ -216,16 +216,16 @@ behaviour has been implemented, measured, and evidenced.
 The current compatibility baseline is defined by two independent pins in
 [`crates/tokeira-build-info/src/pinned.rs`](crates/tokeira-build-info/src/pinned.rs):
 
-- **Temporal server compatibility: v1.31.0** — the release whose public API
+- **Temporal server compatibility: v1.32.0** — the release whose public API
   behaviour Tokeira currently aims to match. Behaviour questions are resolved
   against this release rather than inferred.
-- **Temporal API: v1.62.11** — the vendored protobuf surface against which
+- **Temporal API: v1.63.5** — the vendored protobuf surface against which
   Tokeira builds, held in [`proto/upstream/`](proto/upstream/).
 
 They are independent by design. Protocol definitions can advance without
 silently advancing Tokeira's behavioural compatibility claim.
 
-**v1.31.0 is a checkpoint, not a destination.**
+**v1.32.0 is a checkpoint, not a destination.**
 
 As Temporal releases advance, Tokeira will continue advancing these pins and
 its conformance corpus. The project would rather publish an older,
@@ -261,7 +261,7 @@ See [docs/readiness/corpus-evidence.md](docs/readiness/corpus-evidence.md).
 [docs/readiness/conformance.md](docs/readiness/conformance.md) records what
 has been verified, what is implemented but not yet measured, and what remains
 outstanding. The corresponding
-[docs/conformance/v1.31.0/](docs/conformance/v1.31.0/README.md) corpus defines
+[docs/conformance/v1.32.0/](docs/conformance/v1.32.0/README.md) corpus defines
 what full compatibility with the current baseline means.
 
 ## Architecture

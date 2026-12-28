@@ -1,10 +1,10 @@
 //! `signal-update-limits` through the runtime on the in-memory store.
 //!
-//! A refused signal is answered as Temporal v1.31.0 answers it: a repeat of a
+//! A refused signal is answered as Temporal v1.32.0 answers it: a repeat of a
 //! request the run already applied succeeds, whether the run is closed,
 //! closing or at the signal limit, except SignalWithStart's, whose count and
 //! closing come first. A signal to another workflow resolves its sender with
-//! v1.31.0's cause. The updates whose requests a restart lost stop counting in
+//! v1.32.0's cause. The updates whose requests a restart lost stop counting in
 //! flight, and the total limit also refuses a worker's re-admission of an
 //! update the run doesn't hold.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
@@ -385,7 +385,7 @@ fn sws_answer(result: Result<SignalWithStartResult>) -> Answer {
 proptest! {
     #![proptest_config(ProptestConfig { cases: 24, .. ProptestConfig::default() })]
 
-    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.31.0 answers it
+    // Feature: signal-update-limits, Property 2: A client's signal is answered as v1.32.0 answers it
     #[test]
     fn a_clients_signal_is_answered_as_v1_31_0_answers_it(
         at_limit in any::<bool>(),
@@ -446,7 +446,7 @@ proptest! {
         });
     }
 
-    // Feature: signal-update-limits, Property 7: A signal to another workflow resolves as v1.31.0 resolves it
+    // Feature: signal-update-limits, Property 7: A signal to another workflow resolves as v1.32.0 resolves it
     #[test]
     fn a_signal_to_another_workflow_resolves_as_v1_31_0_resolves_it(
         target in 0u8..5,
@@ -550,9 +550,9 @@ proptest! {
 /// A run whose close bounced off a buffered signal is closing while its retry
 /// task is started. A repeat of an applied signal still succeeds, a new one is
 /// refused as closing, and at the limit the count's refusal comes first; a
-/// SignalWithStart repeat is refused as closing (`signalworkflow/api.go:40-66`;
-/// `signal_workflow_util.go:53-70`; `signal_with_start_workflow.go:273-300 @
-/// v1.31.0`).
+/// SignalWithStart repeat is refused as closing (`signalworkflow/api.go:45-71`;
+/// `signal_workflow_util.go:53-70`; `signal_with_start_workflow.go:312-339 @
+/// v1.32.0`).
 #[tokio::test]
 async fn a_closing_run_answers_repeats_before_closing_and_the_count_before_both() -> Result<()> {
     let store = Arc::new(InMemoryStore::default());
@@ -646,7 +646,7 @@ async fn admit(
 }
 
 /// Ten admitted updates fill the in-flight limit. After a restart has lost
-/// their requests they no longer count, as v1.31.0 forgets admitted updates on
+/// their requests they no longer count, as v1.32.0 forgets admitted updates on
 /// reload, so the run takes a new update (criterion 2.9).
 #[tokio::test]
 async fn updates_whose_requests_a_restart_lost_free_their_slots() -> Result<()> {

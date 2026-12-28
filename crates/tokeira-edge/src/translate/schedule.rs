@@ -58,8 +58,8 @@ use crate::{
     text_admission::check_text,
 };
 
-/// v1.31.0 limits each repeated spec field in the ListSchedules memo view to
-/// ten entries (`service/worker/scheduler/workflow.go:1151-1161 @ v1.31.0`).
+/// v1.32.0 limits each repeated spec field in the ListSchedules memo view to
+/// ten entries (`service/worker/scheduler/workflow.go:1203-1213 @ v1.32.0`).
 const SCHEDULE_LIST_SPEC_FIELD_LIMIT: usize = 10;
 
 /// The most schedules one ListSchedules page holds (the default of

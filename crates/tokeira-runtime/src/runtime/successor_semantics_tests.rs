@@ -442,8 +442,8 @@ async fn zero_timeout_continue_as_new_and_its_successors() {
 
 #[tokio::test(start_paused = true)]
 async fn timed_out_successor_carries_server_failure() {
-    // Retry and cron receive the same timeout failure (timer_queue_active_task_executor.go:680,743-753;
-    // common/failure/failure.go:36-46 @ v1.31.0).
+    // Retry and cron receive the same timeout failure (timer_queue_active_task_executor.go:685,750-760;
+    // common/failure/failure.go:36-46 @ v1.32.0).
     for retry in [true, false] {
         let runtime = runtime().await;
         let mut start = request(vec![1]);
@@ -1839,9 +1839,9 @@ async fn workflow_retry_window_outcome(
 #[tokio::test(start_paused = true)]
 async fn workflow_failure_retry_at_expiration_starts_new_run() {
     // The workflow failure caller uses the inclusive retry deadline
-    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:779-805,
-    // service/history/workflow/mutable_state_impl.go:1638-1648,
-    // service/history/workflow/retry.go:109 @ v1.31.0).
+    // (service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:887-913,
+    // service/history/workflow/mutable_state_impl.go:1773-1783,
+    // service/history/workflow/retry.go:108 @ v1.32.0).
     workflow_retry_window_outcome(
         false,
         retry_window_policy(),
@@ -1876,7 +1876,7 @@ async fn workflow_failure_retry_after_rounded_expiration_ends_chain() {
 #[tokio::test(start_paused = true)]
 async fn workflow_failure_retry_one_nanosecond_before_expiration_starts_new_run() {
     // A next start before expiration remains retryable
-    // (service/history/workflow/retry.go:109-112 @ v1.31.0).
+    // (service/history/workflow/retry.go:108-111 @ v1.32.0).
     workflow_retry_window_outcome(
         false,
         retry_window_policy(),
@@ -1889,9 +1889,9 @@ async fn workflow_failure_retry_one_nanosecond_before_expiration_starts_new_run(
 #[tokio::test(start_paused = true)]
 async fn run_timeout_retry_at_expiration_starts_new_run() {
     // Expiration is still after now; the shared retry check admits equality
-    // for the next run (service/history/timer_queue_active_task_executor.go:685-705,
-    // service/history/workflow/mutable_state_impl.go:1638-1648,
-    // service/history/workflow/retry.go:109 @ v1.31.0).
+    // for the next run (service/history/timer_queue_active_task_executor.go:690-710,
+    // service/history/workflow/mutable_state_impl.go:1773-1783,
+    // service/history/workflow/retry.go:108 @ v1.32.0).
     workflow_retry_window_outcome(
         true,
         retry_window_policy(),
@@ -1926,8 +1926,8 @@ async fn run_timeout_retry_after_rounded_expiration_ends_chain() {
 #[tokio::test(start_paused = true)]
 async fn run_timeout_retry_one_nanosecond_before_expiration_starts_new_run() {
     // The next run remains within the execution's retry window
-    // (service/history/timer_queue_active_task_executor.go:687-699,
-    // service/history/workflow/retry.go:109-112 @ v1.31.0).
+    // (service/history/timer_queue_active_task_executor.go:692-704,
+    // service/history/workflow/retry.go:108-111 @ v1.32.0).
     workflow_retry_window_outcome(
         true,
         retry_window_policy(),

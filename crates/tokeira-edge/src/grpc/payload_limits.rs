@@ -5,12 +5,12 @@
 //! over a limit is recorded as a non-retryable server failure instead. Sizes
 //! include empty map keys and values at every nesting level, as Go's Size does.
 //!
-//! The limits are v1.31.0's values and Tokeira offers no setting to change
+//! The limits are v1.32.0's values and Tokeira offers no setting to change
 //! them. Only the Temporal functional harness's build can override the
 //! accessors below, so that its tests that shrink a limit can run
 //! (`conformance-config-override`).
 
-// v1.31.0's values, defined once in the kernel crate, which the runtime also
+// v1.32.0's values, defined once in the kernel crate, which the runtime also
 // hands to the kernel for a workflow task's commands.
 use tokeira_kernel::limits::{
     BLOB_SIZE_LIMIT_ERROR, BLOB_SIZE_LIMIT_WARN, MEMO_SIZE_LIMIT_ERROR, MEMO_SIZE_LIMIT_WARN,
@@ -27,15 +27,15 @@ use tokeira_proto::{
 };
 use tracing::warn;
 
-/// `common.ErrBlobSizeExceedsLimit` (`common/util.go:118 @ v1.31.0`).
+/// `common.ErrBlobSizeExceedsLimit` (`common/util.go:120 @ v1.32.0`).
 pub(crate) const BLOB_SIZE_EXCEEDS_LIMIT: &str = "Blob data size exceeds limit.";
-/// `common.ErrMemoSizeExceedsLimit` (`common/util.go:120 @ v1.31.0`).
+/// `common.ErrMemoSizeExceedsLimit` (`common/util.go:122 @ v1.32.0`).
 pub(crate) const MEMO_SIZE_EXCEEDS_LIMIT: &str = "Memo size exceeds limit.";
-/// `common.FailureReasonCompleteResultExceedsLimit` (`common/util.go:97 @ v1.31.0`).
+/// `common.FailureReasonCompleteResultExceedsLimit` (`common/util.go:99 @ v1.32.0`).
 pub(crate) const COMPLETE_RESULT_EXCEEDS_LIMIT: &str = "Complete result exceeds size limit.";
-/// `common.FailureReasonCancelDetailsExceedsLimit` (`common/util.go:101 @ v1.31.0`).
+/// `common.FailureReasonCancelDetailsExceedsLimit` (`common/util.go:103 @ v1.32.0`).
 pub(crate) const CANCEL_DETAILS_EXCEED_LIMIT: &str = "Cancel details exceed size limit.";
-/// `common.FailureReasonHeartbeatExceedsLimit` (`common/util.go:103 @ v1.31.0`).
+/// `common.FailureReasonHeartbeatExceedsLimit` (`common/util.go:105 @ v1.32.0`).
 pub(crate) const HEARTBEAT_DETAILS_EXCEED_LIMIT: &str = "Heartbeat details exceed size limit.";
 
 #[cfg(feature = "conformance")]
@@ -124,7 +124,7 @@ pub(crate) fn blob_exceeds_limit(size: usize, operation: &str) -> bool {
 /// the blob size limit. The standalone validator compares the error limit on
 /// its own, where `CheckEventBlobSizeLimit` errors only above the warn limit
 /// too; the two agree unless the error limit is set below the warn limit
-/// (`chasm/lib/activity/validator.go:222-247 @ v1.31.0`).
+/// (`chasm/lib/activity/validator.go:270-295 @ v1.32.0`).
 pub(crate) fn standalone_blob_exceeds_limit(size: usize, operation: &str) -> bool {
     let warn_limit = blob_size_limit_warn();
     if size > warn_limit {
@@ -166,7 +166,7 @@ pub(crate) fn memo_exceeds_limit(size: usize, operation: &str) -> bool {
 }
 
 /// Logs a workflow task command's payload above the blob warn limit, as
-/// v1.31.0 does; the kernel decides whether it is over the limit
+/// v1.32.0 does; the kernel decides whether it is over the limit
 /// (`workflow-task-command-limits` criterion 2.13).
 pub(crate) fn note_blob_size(size: usize, operation: &str) {
     let _ = blob_exceeds_limit(size, operation);
@@ -184,7 +184,7 @@ pub(crate) fn encoded_size<M: GoSize>(message: Option<&M>) -> usize {
 }
 
 /// The key count limit (`validator.Validate`,
-/// `common/searchattribute/validator.go:60-75 @ v1.31.0`).
+/// `common/searchattribute/validator.go:79-94 @ v1.32.0`).
 pub(crate) fn check_search_attribute_count(
     search_attributes: Option<&proto_common::SearchAttributes>,
 ) -> Result<(), String> {
@@ -524,7 +524,7 @@ mod tests {
         }
     }
 
-    // Feature: payload-admission-limits, Property 1: The limits match v1.31.0's
+    // Feature: payload-admission-limits, Property 1: The limits match v1.32.0's
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -537,12 +537,12 @@ mod tests {
             ],
             values in prop::collection::vec(("[a-z]{1,12}", 0usize..3 * 1024), 0..120),
         ) {
-            // `CheckEventBlobSizeLimit` with v1.31.0's defaults: greater than 2 MiB.
+            // `CheckEventBlobSizeLimit` with v1.32.0's defaults: greater than 2 MiB.
             prop_assert_eq!(blob_exceeds_limit(size, "test"), size > 2 * 1024 * 1024);
             prop_assert_eq!(memo_exceeds_limit(size, "test"), size > 2 * 1024 * 1024);
             prop_assert_eq!(standalone_blob_exceeds_limit(size, "test"), size > 2 * 1024 * 1024);
 
-            // The search attribute checks measure what v1.31.0 measures.
+            // The search attribute checks measure what v1.32.0 measures.
             let mut deduped: Vec<(String, usize)> = Vec::new();
             for (name, len) in values {
                 if !deduped.iter().any(|(existing, _)| *existing == name) {
@@ -1063,7 +1063,7 @@ mod tests {
         result
     }
 
-    // Feature: workflow-task-command-limits, Property 3: Sizes match v1.31.0's measurements
+    // Feature: workflow-task-command-limits, Property 3: Sizes match v1.32.0's measurements
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(128))]
 

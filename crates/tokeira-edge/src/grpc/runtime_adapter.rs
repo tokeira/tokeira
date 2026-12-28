@@ -1085,9 +1085,9 @@ where
     ) -> EdgeResult<DeploymentMutationOutcome<DeploymentView>> {
         let registry = self.worker_deployment_registry()?;
         // Capture the name before `req` is consumed: an explicit create collision must
-        // name the deployment in the error, matching v1.31.0
+        // name the deployment in the error, matching v1.32.0
         // `ErrWorkerDeploymentAlreadyExists = "Worker Deployment with name %q already exists"`
-        // (`service/worker/workerdeployment/util.go:105 @ v1.31.0`).
+        // (`service/worker/workerdeployment/util.go:107 @ v1.32.0`).
         let deployment_name = req.deployment_name.0.clone();
         let view = registry.create_deployment(req).await.map_err(|error| match error {
             RegistryError::AlreadyExists => EdgeError::AlreadyExists(format!(

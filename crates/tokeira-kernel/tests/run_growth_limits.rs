@@ -1,4 +1,4 @@
-//! `run-growth-limits`: the kernel marks the events Temporal v1.31.0 numbers
+//! `run-growth-limits`: the kernel marks the events Temporal v1.32.0 numbers
 //! only when it finishes a write, which the history count check leaves out,
 //! and force-closes a started workflow task when its buffered events pass the
 //! count or size limit, whichever kind of event buffered.

@@ -1,10 +1,10 @@
 //! The runtime's part in `signal-update-limits` for signals: answering a signal
-//! the run refused as v1.31.0 answers it.
+//! the run refused as v1.32.0 answers it.
 //!
 //! The kernel refuses a signal to a closed run (`Reject::RunClosed`) and to a run
 //! at the signal limit (`Reject::SignalLimitExceeded`), and the runtime refuses one
-//! to a closing run. v1.31.0 checks a SignalWorkflowExecution's request id before
-//! any of these (`service/history/api/signalworkflow/api.go:40-66 @ v1.31.0`), so a
+//! to a closing run. v1.32.0 checks a SignalWorkflowExecution's request id before
+//! any of these (`service/history/api/signalworkflow/api.go:45-71 @ v1.32.0`), so a
 //! repeat of a signal the run already applied succeeds. Tokeira's stores check
 //! request ids only when they commit, after the kernel, so before a refusal stands
 //! the caller asks whether the run applied a signal with the request id
@@ -15,9 +15,9 @@
 //! signal did, the caller submits the signal again, to be recorded under an id of
 //! its own ([`signal_record_id`]).
 //!
-//! SignalWithStart's signal to a running run never asks: v1.31.0 checks its count
-//! and closing before its request id (`signal_with_start_workflow.go:273-300 @
-//! v1.31.0`).
+//! SignalWithStart's signal to a running run never asks: v1.32.0 checks its count
+//! and closing before its request id (`signal_with_start_workflow.go:312-339 @
+//! v1.32.0`).
 
 use std::cmp::Ordering;
 
@@ -49,9 +49,9 @@ impl SignalRefusal {
     }
 
     /// The cause a signal from another workflow fails with on its sender:
-    /// v1.31.0's target answers a closed run `NotFound` and the signal limit
+    /// v1.32.0's target answers a closed run `NotFound` and the signal limit
     /// `InvalidArgument`, which its transfer executor records as these
-    /// (`transfer_queue_active_task_executor.go:708-736 @ v1.31.0`). The history
+    /// (`transfer_queue_active_task_executor.go:745-786 @ v1.32.0`). The history
     /// serializer renders each name as its enum value.
     pub(crate) fn external_cause(self) -> &'static str {
         match self {

@@ -307,7 +307,7 @@ pub(super) fn noise(len: usize, seed: u64) -> Vec<u8> {
 
 // Feature: large-value-parts, exploratory bug condition checking: visibility memo.
 // One 1.25 MiB payload leaves ample room for protobuf framing under the 2 MiB
-// memo limit (common/dynamicconfig/constants.go @ v1.31.0), while memo_blob's
+// memo limit (common/dynamicconfig/constants.go @ v1.32.0), while memo_blob's
 // postcard encoding exceeds 1 MiB. Applying directly isolates SQLSTATE 54000 at
 // the visibility row from the separate projection_log.context_data limit.
 #[tokio::test]

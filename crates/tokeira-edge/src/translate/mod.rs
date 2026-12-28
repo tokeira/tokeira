@@ -129,10 +129,10 @@ pub struct UpdateWorkflowExecutionOptionsRequest {
     pub versioning_override: VersioningOverrideChange,
     pub priority: PriorityChange,
     pub identity: String,
-    /// The fault of the requested versioning override. v1.31.0's history
+    /// The fault of the requested versioning override. v1.32.0's history
     /// service validates the override whatever the mask names, once the
     /// workflow is found running
-    /// (`service/history/api/updateworkflowoptions/api.go:35-85 @ v1.31.0`).
+    /// (`service/history/api/updateworkflowoptions/api.go:36-88 @ v1.32.0`).
     pub override_fault: Option<String>,
     /// The requested override when it is sound and complete, whatever the
     /// mask names: a pinned version is checked against the task queue.
@@ -141,7 +141,7 @@ pub struct UpdateWorkflowExecutionOptionsRequest {
     /// update mask does not select the override.
     pub implied_pinned: Option<i32>,
     /// The merge's own fault, reported after the override's checks
-    /// (`api.go:87-90, 189-203 @ v1.31.0`).
+    /// (`api.go:89-92, 209-223 @ v1.32.0`).
     pub merge_fault: Option<String>,
 }
 
@@ -231,13 +231,14 @@ pub struct OnConflictOptions {
 /// A start's search attributes, left by the gRPC translation for the service
 /// to check once the namespace is admitted.
 ///
-/// v1.31.0 checks a start's search attributes against the namespace's
+/// v1.32.0 checks a start's search attributes against the namespace's
 /// registered attributes in the middle of its request checks
-/// (`service/frontend/workflow_handler.go:656-665, 2342 @ v1.31.0`).
-/// Translation runs before admission and cannot read the registry, so it
-/// carries the attributes as sent, together with the outcome of the checks
-/// v1.31.0 makes after them. The service refuses a search attribute fault
-/// first and `later_refusal` second, which keeps v1.31.0's order.
+/// (`service/frontend/workflow_handler.go:667-676, 2355;
+/// chasm/lib/workflow/validator.go:210-214 @ v1.32.0`). Translation runs before
+/// admission and cannot read the registry, so it carries the attributes as
+/// sent, together with the outcome of the checks v1.32.0 makes after them. The
+/// service refuses a search attribute fault first and `later_refusal` second,
+/// which keeps v1.32.0's order.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SearchAttributeAdmission {
     /// The search attributes as the client sent them.
@@ -292,7 +293,7 @@ pub struct StartWorkflowExecutionRequest {
     pub on_conflict_options: Option<OnConflictOptions>,
     pub priority: Option<Priority>,
     pub cron_schedule: Option<String>,
-    /// A refusal of Tokeira's own, of a field v1.31.0 does not check, as the
+    /// A refusal of Tokeira's own, of a field v1.32.0 does not check, as the
     /// text of an `InvalidArgument`. It is answered only where the call is
     /// about to start a run, after the ID policies and before any write.
     pub own_refusal: Option<String>,
@@ -310,13 +311,13 @@ pub struct StartWorkflowExecutionResponse {
     pub transition_seq: u64,
     pub last_event_id: i64,
     pub started: bool,
-    /// Status of the workflow execution identified by `run_id` after the start. v1.31.0 sets
+    /// Status of the workflow execution identified by `run_id` after the start. v1.32.0 sets
     /// this to RUNNING for a fresh start and to the incumbent run's status when attaching to an
-    /// existing run (service/history/api/startworkflow/api.go @ v1.31.0).
+    /// existing run (service/history/api/startworkflow/api.go @ v1.32.0).
     pub status: ExecutionStatus,
     /// Request id that authored a `WorkflowExecutionOptionsUpdated` event when this start attached
     /// to a running incumbent via `OnConflictOptions{AttachRequestId}`. `Some` selects the
-    /// RequestIdRef response link (`generateRequestIdRefLink`, startworkflow/api.go:833); `None`
+    /// RequestIdRef response link (`generateRequestIdRefLink`, startworkflow/api.go:877); `None`
     /// keeps the default EventRef-to-WorkflowExecutionStarted link.
     pub attached_request_id: Option<String>,
     pub eager_workflow_task: Option<PollWorkflowTaskQueueResponse>,
@@ -377,7 +378,7 @@ pub struct PollWorkflowTaskQueueRequest {
     pub namespace: String,
     pub task_queue: String,
     /// Whether the request carried a task queue at all. The edge refuses a poll without
-    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// one after its deadline check, where v1.32.0's handler refuses it, so translation
     /// carries the absence rather than refusing the request itself.
     pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
@@ -485,7 +486,7 @@ pub struct RespondWorkflowTaskCompletedRequest {
     pub deployment_version: Option<tokeira_kernel::state::WorkerDeploymentVersionRef>,
     pub worker_deployment_name: Option<String>,
     /// Sticky queue + schedule-to-start timeout from
-    /// `sticky_attributes` (v1.31.0; sticky raise S1). `None` clears sticky.
+    /// `sticky_attributes` (v1.32.0; sticky raise S1). `None` clears sticky.
     pub sticky: Option<tokeira_kernel::StickySpec>,
     pub resource_id: String,
     pub worker_instance_key: String,
@@ -571,7 +572,7 @@ pub struct RespondWorkflowTaskCompletedResponse {
     /// workflow-machine cache to this event id
     /// (`ResetHistoryEventId = LastCompletedWorkflowTaskStartedEventId` iff
     /// no completed event was written, respondworkflowtaskcompleted/
-    /// api.go:770 @ v1.31.0; spec speculative-wft E2).
+    /// api.go:807 @ v1.32.0; spec speculative-wft E2).
     pub reset_history_event_id: i64,
 }
 
@@ -590,8 +591,8 @@ pub struct ExecutionConfigDescription {
     pub default_workflow_task_timeout: time::Duration,
     /// Start-authored summary/details returned by DescribeWorkflowExecution.
     ///
-    /// v1.31.0 reads this from the authoritative start event rather than mutable
-    /// execution properties (`service/history/api/describeworkflow/api.go:98-110`).
+    /// v1.32.0 reads this from the authoritative start event rather than mutable
+    /// execution properties (`service/history/api/describeworkflow/api.go:102-114`).
     pub user_metadata: Option<UserMetadata>,
 }
 
@@ -653,7 +654,7 @@ pub struct WorkflowExecutionDescription {
     /// The persisted History Size: the store's own encoded bytes of every
     /// committed history batch, maintained at commit. It is the same number
     /// the run's workflow tasks were told and the visibility `HistorySizeBytes`
-    /// attribute carries (`ExecutionStats.HistorySize` @ v1.31.0).
+    /// attribute carries (`ExecutionStats.HistorySize` @ v1.32.0).
     pub history_size_bytes: i64,
     pub state_transition_count: i64,
     pub parent_namespace_id: Option<String>,
@@ -697,7 +698,7 @@ pub struct WorkflowExecutionDescription {
     pub reset_run_id: Option<RunId>,
     /// Count of external-payload references across the run's history
     /// (`executionStats.ExternalPayloadCount` surfaced by Describe,
-    /// describeworkflow/api.go:166 @ v1.31.0).
+    /// describeworkflow/api.go:170 @ v1.32.0).
     pub external_payload_count: i64,
     /// Total declared size of those external payloads in bytes.
     pub external_payload_size_bytes: i64,
@@ -724,7 +725,7 @@ pub struct PendingActivityDescription {
     /// Whether cancellation has been requested for this still-pending activity
     /// (`ActivityInfo.CancelRequested`). Temporal's `GetActivityState` reports
     /// `CANCEL_REQUESTED` ahead of started/scheduled and the pause adjustment
-    /// leaves it untouched (`workflow/activity.go:53-61,168-178 @ v1.31.0`), so
+    /// leaves it untouched (`workflow/activity.go:29-37,159-169 @ v1.32.0`), so
     /// this takes precedence over the paused/started state.
     pub cancel_requested: bool,
     pub attempt: u32,
@@ -734,16 +735,16 @@ pub struct PendingActivityDescription {
     pub last_failure: Option<Payload>,
     /// Latest worker heartbeat progress, surfaced only once a heartbeat has
     /// been recorded (`GetPendingActivityInfo` gates `HeartbeatDetails` on a
-    /// recorded heartbeat, `service/history/workflow/activity.go:147-150 @
-    /// v1.31.0`).
+    /// recorded heartbeat, `service/history/workflow/activity.go:138-141 @
+    /// v1.32.0`).
     pub heartbeat_details: Option<Payloads>,
     /// `LastHeartbeatTime`: when the activity's progress was last recorded
-    /// (`GetPendingActivityInfo`, activity.go:147-150 @ v1.31.0).
+    /// (`GetPendingActivityInfo`, activity.go:138-141 @ v1.32.0).
     pub last_heartbeat_at: Option<OffsetDateTime>,
     /// `LastWorkerIdentity`: the starting worker's identity, falling back —
     /// only under a retry policy — to the retry bookkeeping identity written
     /// by heartbeats/retries (`GetPendingActivityInfo`,
-    /// `workflow/activity.go:159-166 @ v1.31.0`). Empty = never reported.
+    /// `workflow/activity.go:150-157 @ v1.32.0`). Empty = never reported.
     pub last_worker_identity: String,
     /// Observed deployment and legacy assignment, retained across retries.
     pub worker_versioning: tokeira_kernel::state::ActivityVersioning,
@@ -872,9 +873,9 @@ pub struct NexusOperationCancellationDescription {
 /// Project pending Nexus operations from authoritative run state in chronological
 /// schedule order.
 ///
-/// Temporal v1.31.0 obtains this list by iterating the HSM collection's Go map and
-/// promises no order (`service/history/hsm/tree.go:643-657` and
-/// `service/history/api/describeworkflow/api.go:289-320 @ v1.31.0`). Tokeira uses
+/// Temporal v1.32.0 obtains this list by iterating the HSM collection's Go map and
+/// promises no order (`service/history/hsm/tree.go:657-671` and
+/// `service/history/api/describeworkflow/api.go:655-698 @ v1.32.0`). Tokeira uses
 /// the immutable scheduled-event ID as a stable order so repeated Describe calls
 /// and corpus assertions cannot inherit `HashMap` iteration randomness.
 pub fn describe_pending_nexus_operations(
@@ -985,7 +986,7 @@ pub struct NamespaceDescription {
     pub description: String,
     pub owner_email: String,
     /// Stored caller metadata returned unchanged by Describe, List, and Update
-    /// (`service/frontend/namespace_handler.go:853-858 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:891-896 @ v1.32.0`).
     pub data: BTreeMap<String, String>,
     pub cluster_name: String,
     pub custom_search_attribute_aliases: BTreeMap<String, String>,
@@ -998,8 +999,8 @@ pub struct NamespaceDescription {
 /// A retention period as a namespace request carried it.
 ///
 /// The edge decides whether it is acceptable, after authorization and in
-/// v1.31.0's place among the other checks
-/// (`service/frontend/namespace_handler.go:1065-1081 @ v1.31.0`).
+/// v1.32.0's place among the other checks
+/// (`service/frontend/namespace_handler.go:1116-1132 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestedRetention {
     /// Negative, or with seconds and nanoseconds of opposite signs.
@@ -1022,7 +1023,7 @@ pub struct RegisterNamespaceRequest {
     /// request without one asks for zero, which is refused.
     pub retention: RequestedRetention,
     /// The request asks for a global namespace, which Tokeira's single cluster
-    /// refuses (`service/frontend/namespace_handler.go:97-102 @ v1.31.0`).
+    /// refuses (`service/frontend/namespace_handler.go:102-107 @ v1.32.0`).
     pub is_global_namespace: bool,
 }
 
@@ -1030,8 +1031,8 @@ pub struct RegisterNamespaceRequest {
 ///
 /// The edge stays proto-free: the gRPC layer maps Temporal's `NamespaceState`
 /// enum onto this small set. `Unspecified` means "do not change state" (the
-/// proto default), matching v1.31.0 `validateStateUpdate`
-/// (`service/frontend/namespace_handler.go @ v1.31.0`).
+/// proto default), matching v1.32.0 `validateStateUpdate`
+/// (`service/frontend/namespace_handler.go @ v1.32.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub enum NamespaceStateUpdate {
     /// No state change requested (proto default / `NAMESPACE_STATE_UNSPECIFIED`).
@@ -1055,22 +1056,22 @@ pub struct UpdateNamespaceRequest {
     /// Requested new lifecycle state. `Unspecified` leaves the state unchanged.
     pub state: NamespaceStateUpdate,
     /// Non-empty descriptions replace the stored value; `None` or empty leaves it
-    /// unchanged (`service/frontend/namespace_handler.go:418-421 @ v1.31.0`).
+    /// unchanged (`service/frontend/namespace_handler.go:456-459 @ v1.32.0`).
     pub description: Option<String>,
     /// Non-empty owner emails replace the stored value; `None` or empty leaves it
-    /// unchanged (`service/frontend/namespace_handler.go:422-425 @ v1.31.0`).
+    /// unchanged (`service/frontend/namespace_handler.go:460-463 @ v1.32.0`).
     pub owner_email: Option<String>,
     /// Merge by key, overwriting sent values and retaining every other key. An empty
-    /// map changes nothing (`service/frontend/namespace_handler.go:426-430, 930-942
-    /// @ v1.31.0`).
+    /// map changes nothing (`service/frontend/namespace_handler.go:464-468, 977-987
+    /// @ v1.32.0`).
     pub data: BTreeMap<String, String>,
     /// `config.workflow_execution_retention_ttl` when the request carries one;
     /// `None` leaves the stored retention unchanged
-    /// (`service/frontend/namespace_handler.go:439-451 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:477-489 @ v1.32.0`).
     pub retention: Option<RequestedRetention>,
     /// The request asks to promote the namespace to a global one, which
     /// Tokeira's single cluster refuses
-    /// (`service/frontend/namespace_handler.go:368, 520-533 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:406, 558-571 @ v1.32.0`).
     pub promote_namespace: bool,
 }
 
@@ -1087,7 +1088,7 @@ pub struct PollActivityTaskQueueRequest {
     pub namespace: String,
     pub task_queue: String,
     /// Whether the request carried a task queue at all. The edge refuses a poll without
-    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// one after its deadline check, where v1.32.0's handler refuses it, so translation
     /// carries the absence rather than refusing the request itself.
     pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
@@ -1182,8 +1183,8 @@ pub struct RespondActivityTaskFailedRequest {
     pub last_heartbeat_details: Option<Payloads>,
     pub identity: String,
     /// Whether the worker sent a failure that has no ApplicationFailureInfo.
-    /// v1.31.0 refuses one once the task token is admitted
-    /// (service/frontend/workflow_handler.go:1791-1793 @ v1.31.0), so the
+    /// v1.32.0 refuses one once the task token is admitted
+    /// (service/frontend/workflow_handler.go:1851-1853 @ v1.32.0), so the
     /// verdict travels with the request and the service raises it there. It is
     /// judged on the worker's own failure: a server failure that replaces an
     /// oversized result, heartbeat or failure is never refused.
@@ -1373,7 +1374,7 @@ pub struct UpdateWorkflowExecutionRequest {
     pub wait_policy: UpdateWaitPolicyDto,
     pub timeout: Duration,
     /// The update's `temporal.api.update.v1.Request` as received, measured by
-    /// its protobuf-encoded size, which is what v1.31.0's `req.Size()` returns.
+    /// its protobuf-encoded size, which is what v1.32.0's `req.Size()` returns.
     /// The runtime sums it over a run's held updates for the in-flight payload
     /// limit (`signal-update-limits` criterion 2.11).
     pub request_bytes: u64,
@@ -1429,12 +1430,12 @@ pub enum UpdateOutcomeDto {
         failure: Payload,
     },
     /// Workflow closed after accepting but before completing the update;
-    /// serialized as v1.31.0's `acceptedUpdateCompletedWorkflowFailure`
-    /// (errors_failures.go:10-35 @ v1.31.0).
+    /// serialized as v1.32.0's `AcceptedUpdateCompletedWorkflowFailure`
+    /// (errors_failures.go:10-35 @ v1.32.0).
     AcceptedRunClosed,
     /// The worker completed its workflow task without processing this Sent
-    /// update; serialized as v1.31.0's server-authored `unprocessedUpdateFailure`
-    /// (errors_failures.go:18-25 @ v1.31.0; spec speculative-wft Req 9).
+    /// update; serialized as v1.32.0's server-authored `unprocessedUpdateFailure`
+    /// (errors_failures.go:18-25 @ v1.32.0; spec speculative-wft Req 9).
     RejectedUnprocessed,
     /// The worker's response set an outcome that holds neither a success nor a
     /// failure; serialized as an `Outcome` with no value, not as an absent one
@@ -1551,7 +1552,7 @@ pub struct SignalWithStartWorkflowExecutionRequest {
     pub signal_name: String,
     pub signal_input: Payloads,
     /// A fault of the signal's size, as the text of an `InvalidArgument`.
-    /// v1.31.0 checks it after the override's pinned version, so the service
+    /// v1.32.0 checks it after the override's pinned version, so the service
     /// answers it there.
     pub signal_refusal: Option<String>,
 }
@@ -1568,8 +1569,8 @@ pub struct SignalWithStartWorkflowExecutionResponse {
 
 /// Edge request for `ExecuteMultiOperation` — exactly the Update-with-Start
 /// `[Start, Update]` composition, the only operation list the RPC accepts at
-/// v1.31.0 (proto `ExecuteMultiOperationRequest.Operation` is a two-arm oneof;
-/// `workflow_handler.go:718-726 @ v1.31.0` rejects any other shape). Shape and
+/// v1.32.0 (proto `ExecuteMultiOperationRequest.Operation` is a two-arm oneof;
+/// `workflow_handler.go:768-776 @ v1.32.0` rejects any other shape). Shape and
 /// per-operation field validation happen at the gRPC boundary
 /// (`multi_operation_request_to_edge`), so this DTO only exists for a
 /// composition that passed every pre-mutation gate (Req 1, Property 1).
@@ -1595,14 +1596,14 @@ pub struct ExecuteMultiOperationRequest {
 /// Ordered Update-with-Start success payload: the start leg's
 /// `run_id`/`started`/`status` triple plus the update leg serialized exactly
 /// like standalone `UpdateWorkflowExecution` (Req 3;
-/// `workflow_handler.go:863-895 @ v1.31.0`).
+/// `workflow_handler.go:917-949 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExecuteMultiOperationResponse {
     pub run_id: RunId,
     /// Chain head of the resolved execution.
     pub first_execution_run_id: RunId,
     /// Whether the start leg created a new run (false on attach/dedup/replay
-    /// paths — `multioperation/api.go @ v1.31.0`).
+    /// paths — `multioperation/api.go @ v1.32.0`).
     pub started: bool,
     /// The update had already completed when the request arrived, so the
     /// response reports the stored outcome and carries no link on either leg
@@ -1619,7 +1620,7 @@ pub struct ExecuteMultiOperationResponse {
 /// the wire shape needs the failing leg's own typed error *plus* which sibling
 /// aborts; the gRPC layer serializes it as the top-level status carrying the
 /// `MultiOperationExecutionFailure` detail (Req 4;
-/// `serviceerror.MultiOperationExecution.Status()` @ v1.31.0).
+/// `serviceerror.MultiOperationExecution.Status()` @ v1.32.0).
 #[derive(Debug)]
 pub enum ExecuteMultiOperationOutcome {
     Completed(ExecuteMultiOperationResponse),
@@ -1707,7 +1708,7 @@ pub struct ListTaskQueuePartitionsRequest {
 }
 
 /// One task-queue partition's metadata, mirroring `TaskQueuePartitionMetadata @
-/// v1.31.0`: `key` is the partition's RPC name and `owner_host_name` the matching
+/// v1.32.0`: `key` is the partition's RPC name and `owner_host_name` the matching
 /// host that owns it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TaskQueuePartition {
@@ -1779,7 +1780,7 @@ pub struct WorkerDeploymentVersionId {
 /// refs, percentage, and update time; the gRPC layer derives the deprecated
 /// `current_version`/`ramping_version` strings (a nil current renders as
 /// `__unversioned__`, a nil ramping as empty) per
-/// `task_queue_partition_manager.go:976 @ v1.31.0`.
+/// `task_queue_partition_manager.go:1264 @ v1.32.0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskQueueVersioningInfo {
     pub current_deployment_version: Option<WorkerDeploymentVersionId>,
@@ -1984,7 +1985,7 @@ pub struct ResetActivityResponse;
 /// Sum the external-payload references across a run's history events.
 ///
 /// Mirrors `CalculateExternalPayloadSize` (`proxy.VisitPayloads` over every
-/// event, `service/history/workflow/external_payload_size.go @ v1.31.0`):
+/// event, `service/history/workflow/external_payload_size.go @ v1.32.0`):
 /// every `Payload` anywhere in an event contributes its `external_payloads`
 /// count and declared byte sizes. Rather than enumerating every
 /// payload-bearing field of every event variant (which would silently go
@@ -1992,7 +1993,7 @@ pub struct ResetActivityResponse;
 /// `Payload` is the ONLY type that serializes an `external_payloads` array
 /// (and only when non-empty), so each occurrence is exactly one payload's
 /// details. Search attributes are typed values — never `Payload` — so they
-/// are naturally excluded, matching v1.31.0's `SkipSearchAttributes`.
+/// are naturally excluded, matching v1.32.0's `SkipSearchAttributes`.
 pub fn external_payload_stats(events: &[tokeira_kernel::HistoryEvent]) -> (i64, i64) {
     events.iter().fold((0, 0), |(count, size), event| {
         let (event_count, event_size) = tokeira_kernel::external_payload_stats_for_event(event);

@@ -661,7 +661,7 @@ fn timeout_failure(heartbeat: bool) -> Payload {
         TimeoutType::StartToClose
     };
     // Paused retries keep NewTimeoutFailure's origin just like scheduled retries
-    // (common/failure/failure.go:36-46 @ v1.31.0).
+    // (common/failure/failure.go:36-46 @ v1.32.0).
     failure_to_payload(&Failure {
         source: "Server".into(),
         message: format!(
@@ -908,8 +908,8 @@ async fn retry_after_timeout(
 async fn timeout_preserves_completion(worker_failed_first: bool, heartbeat: bool) {
     // Only worker failure records completion; timeout retry preserves it
     // (service/history/api/respondactivitytaskfailed/api.go:104,
-    // service/history/workflow/mutable_state_impl.go:6336-6341,
-    // service/history/timer_queue_active_task_executor.go:302 @ v1.31.0).
+    // service/history/workflow/mutable_state_impl.go:6860-6865,
+    // service/history/timer_queue_active_task_executor.go:307 @ v1.32.0).
     let (mut f, completed_at) = retry_after_timeout(worker_failed_first, heartbeat).await;
     let expected_attempt = if worker_failed_first { 3 } else { 2 };
     let activity = &f.state().await.activities[&f.token.activity_id];
@@ -965,7 +965,7 @@ async fn heartbeat_timeout_preserves_worker_failure_completion_and_starts_retry(
 async fn timeout_backoff_rule(worker_failed_first: bool, at_start: bool) {
     // BackoffInterval is ScheduledTime minus the last worker failure, or the
     // Unix epoch when absent, truncated to seconds
-    // (service/history/workflow/matcher/activity_evaluator.go:245-253 @ v1.31.0).
+    // (service/history/workflow/matcher/activity_evaluator.go:245-253 @ v1.32.0).
     let (f, completed_at) = retry_after_timeout(worker_failed_first, false).await;
     let activity = &f.state().await.activities[&f.token.activity_id];
     let scheduled = activity.current_attempt_scheduled_at.unwrap();
@@ -1356,8 +1356,8 @@ async fn update_retry_options(f: &Fixture, coefficient: f64) {
 async fn timeout_options_anchor(worker_failed_first: bool) {
     // GetNextScheduledTime anchors retries on LastAttemptCompleteTime.AsTime(),
     // including the Unix epoch when nil. Coefficient 1 isolates that anchor
-    // (service/history/workflow/activity.go:238-248,
-    // service/history/api/updateactivityoptions/api.go:401 @ v1.31.0).
+    // (service/history/workflow/activity.go:229-239,
+    // service/history/api/updateactivityoptions/api.go:314 @ v1.32.0).
     let (f, completed_at) = retry_after_timeout(worker_failed_first, false).await;
     update_retry_options(&f, 1.0).await;
     assert_eq!(
@@ -1381,8 +1381,8 @@ async fn timeout_options_reschedule_from_previous_worker_failure() {
 async fn options_reschedule_backoff_uses_current_attempt_exponent() {
     // An options update at attempt 2 gives 4 * 2^(2 - 1), capped to 5 seconds,
     // even though that attempt's original retry wait used the preceding exponent
-    // (service/history/workflow/activity.go:241-248,
-    // common/backoff/retry.go:183-185 @ v1.31.0).
+    // (service/history/workflow/activity.go:232-239,
+    // common/backoff/retry.go:178-183 @ v1.32.0).
     let f = Fixture::new(Some(policy()), false).await;
     let completed_at = f.runtime.clock.now();
     f.fail(false, "retryable").await;

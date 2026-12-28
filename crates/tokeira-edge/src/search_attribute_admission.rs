@@ -10,21 +10,19 @@
 //! StartWorkflowExecution, SignalWithStartWorkflowExecution, the start
 //! operation of ExecuteMultiOperation and StartActivityExecution all check
 //! their search attributes the same way, in two stages
-//! (`service/frontend/workflow_handler.go:656-665, 715-728, 2342`;
-//! `chasm/lib/activity/validator.go:248-271 @ v1.31.0`;
-//! `service/frontend/workflow_handler.go:667-676, 862, 2355`;
-//! `chasm/lib/workflow/validator.go:126-146, 210-214`;
+//! (`service/frontend/workflow_handler.go:667-676,
+//! 862, 2355`; `chasm/lib/workflow/validator.go:126-146, 210-214`;
 //! `chasm/lib/activity/validator.go:297-319 @ v1.32.0`):
 //!
-//! 1. **Un-alias** every key (`common/searchattribute/mapper.go:173-207
-//!    @ v1.31.0`; `common/searchattribute/mapper.go:185-223 @ v1.32.0`).
-//!    System and predefined names pass through. Any other name the namespace
-//!    has not registered is refused before anything else is looked at.
-//! 2. **Validate** (`common/searchattribute/validator.go:60-177 @ v1.31.0`;
-//!    `common/searchattribute/validator.go:79-232 @ v1.32.0`): the key
-//!    count; then per key, that it is not a system attribute, that it is not a
-//!    predefined attribute reserved to the server, and that its value decodes
-//!    as the key's registered type; then each value's size and the map's size.
+//! 1. **Un-alias** every key (`common/searchattribute/mapper.go:185-223
+//!    @ v1.32.0`). System and predefined names pass through. Any other name the
+//!    namespace has not registered is refused before anything else is looked
+//!    at.
+//! 2. **Validate** (`common/searchattribute/validator.go:79-232
+//!    @ v1.32.0`): the key count; then per key, that it is not a system
+//!    attribute, that it is not a predefined attribute reserved to the server,
+//!    and that its value decodes as the key's registered type; then each
+//!    value's size and the map's size.
 //!
 //! This module owns that order. The registry belongs to the projection plane
 //! and is read through [`VisibilityApi::search_attribute_types`], one read per
@@ -33,8 +31,8 @@
 //! no custom attribute's type; the checks that need no registry still apply.
 //!
 //! Go visits a map's keys in random order, so with several faulty keys the key
-//! v1.31.0 names varies from call to call. Keys are visited here in their
-//! sorted order, which is one of the orders v1.31.0 can take.
+//! v1.32.0 names varies from call to call. Keys are visited here in their
+//! sorted order, which is one of the orders v1.32.0 can take.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -60,16 +58,13 @@ use crate::{
 };
 
 /// Whether a list of several values is accepted for a search attribute of a
-/// scalar type. v1.31.0 decides it by the visibility store: a SQL store never
+/// scalar type. v1.32.0 decides it by the visibility store: a SQL store never
 /// allows it, and only another store consults `system.visibilityAllowList`
 /// (`common/persistence/visibility/defs.go:19-35`;
-/// `service/frontend/workflow_handler.go:366-369 @ v1.31.0`). v1.32.0 decides
-/// it the same way (`common/persistence/visibility/defs.go:19-35`;
-/// `common/resource/fx.go:215-218 @ v1.32.0`). Tokeira's visibility is SQL,
-/// so it is off: an empty list and a list of one value are accepted, a longer
-/// list is refused
-/// (`common/searchattribute/sadefs/encode_value.go:105-129 @ v1.31.0`;
-/// `common/searchattribute/sadefs/encode_value.go:106-134 @ v1.32.0`).
+/// `common/resource/fx.go:215-218 @ v1.32.0`). Tokeira's visibility is SQL, so
+/// it is off: an empty list and a list of one value are accepted, a longer list
+/// is refused (`common/searchattribute/sadefs/encode_value.go:106-134 @
+/// v1.32.0`).
 const SCALAR_TYPES_ALLOW_LISTS: bool = false;
 
 /// Standard names have a type even without a namespace registry.
@@ -148,9 +143,9 @@ fn check_strings(
 
 /// The keys of `attributes` the namespace's registry must be asked about, in
 /// the order [`validate`] expects their answers: every key that is neither a
-/// system nor a predefined name. Those two kinds are not mappable in v1.31.0
+/// system nor a predefined name. Those two kinds are not mappable in v1.32.0
 /// and never reach the namespace's mapper
-/// (`common/searchattribute/sadefs/constants.go:298-306 @ v1.31.0`).
+/// (`common/searchattribute/sadefs/constants.go:314-322 @ v1.32.0`).
 pub(crate) fn registry_keys(attributes: &proto_common::SearchAttributes) -> Vec<String> {
     mappable_keys(attributes.indexed_fields.keys())
 }
@@ -165,7 +160,7 @@ pub(crate) fn mappable_keys<'a>(names: impl Iterator<Item = &'a String>) -> Vec<
         .collect()
 }
 
-/// Check `attributes` in v1.31.0's order and return its first fault's text.
+/// Check `attributes` in v1.32.0's order and return its first fault's text.
 /// `lookup` is the registry's answer for [`registry_keys`] of the same map.
 pub(crate) fn validate(
     namespace: &str,
@@ -173,7 +168,7 @@ pub(crate) fn validate(
     lookup: &SearchAttributeLookup,
 ) -> Result<(), String> {
     // Un-aliasing comes first, so an unregistered key outranks the key count
-    // (`common/namespace/namespace.go:348-356 @ v1.31.0`).
+    // (`common/namespace/namespace.go:365-373 @ v1.32.0`).
     if let SearchAttributeLookup::Unknown(key) = lookup {
         return Err(missing_mapping(namespace, key));
     }
@@ -203,7 +198,7 @@ fn validate_values(
         {
             // A banned predefined name always has a type, so its refusal is
             // never preceded by a type lookup error
-            // (`common/searchattribute/validator.go:87-121 @ v1.31.0`).
+            // (`common/searchattribute/validator.go:106-138 @ v1.32.0`).
             return Err(format!("{name} attribute can't be set in SearchAttributes"));
         }
         let attr_type = standard
@@ -243,7 +238,7 @@ fn registered_types(
 }
 
 /// Read the registry for `attributes` and check them, as a request's error.
-/// An absent map passes every stage, as a nil map does in v1.31.0. The
+/// An absent map passes every stage, as a nil map does in v1.32.0. The
 /// registry's answer is returned for [`to_stored`], so one read serves both.
 pub(crate) async fn admit(
     visibility: &dyn VisibilityApi,
@@ -273,12 +268,12 @@ pub(crate) async fn admit(
 /// the registry's answer [`admit`] returned for the same map.
 ///
 /// A value is read as its key's type, the registered one or a standard
-/// attribute's own, as v1.31.0 decodes it; the payload's `type` metadata is
+/// attribute's own, as v1.32.0 decodes it; the payload's `type` metadata is
 /// consulted only where no type is known, which here is a custom key in a
 /// deployment without a registry
-/// (`common/searchattribute/sadefs/encode_value.go:39-69 @ v1.31.0`). What
+/// (`common/searchattribute/sadefs/encode_value.go:40-70 @ v1.32.0`). What
 /// that decoding yields is what is stored
-/// (`encode_value.go:105-129 @ v1.31.0`): a list of one value for a scalar
+/// (`encode_value.go:106-134 @ v1.32.0`): a list of one value for a scalar
 /// type as the value, a null element as the type's zero value, and a
 /// KeywordList given as a list holding one list as the inner list.
 ///
@@ -667,8 +662,8 @@ fn is_negative_zero_literal(data: &[u8]) -> bool {
     inner == "-0"
 }
 
-/// Parse a time as Go's `time.Time` reads it from JSON under the Go 1.26.2
-/// that v1.31.0 builds with (`go.mod:3 @ v1.31.0`). `Time.UnmarshalJSON`
+/// Parse a time as Go's `time.Time` reads it from JSON under the Go 1.26.8
+/// that v1.32.0 builds with (`go.mod:3 @ v1.32.0`). `Time.UnmarshalJSON`
 /// hands the text between the quotes to `parseStrictRFC3339`, whose strict
 /// checks are switched off, so whatever `time.Parse(time.RFC3339, text)`
 /// accepts is accepted (`time/time.go:1604-1616`,
@@ -682,7 +677,7 @@ fn is_negative_zero_literal(data: &[u8]) -> bool {
 ///
 /// A value whose offset is 24 hours or more is returned in UTC, so that it
 /// can be written back as RFC 3339. Tokeira refuses one whose instant in UTC
-/// falls in a year outside 0000 to 9999, which v1.31.0 accepts.
+/// falls in a year outside 0000 to 9999, which v1.32.0 accepts.
 fn go_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
     let digit = |bytes: &[u8], index: usize| -> Option<u32> {
         bytes
@@ -789,7 +784,7 @@ fn go_rfc3339(text: &str) -> Option<time::OffsetDateTime> {
 /// `serde_json`: inside a string, a byte that is not valid UTF-8 and an
 /// escape of a surrogate without its pair each become U+FFFD instead of
 /// failing the document (`encoding/json/decode.go` `unquoteBytes` in the Go
-/// toolchain v1.31.0 builds with).
+/// toolchain v1.32.0 builds with).
 fn go_json(data: &[u8]) -> Option<serde_json::Value> {
     // One U+FFFD for each invalid byte, as `utf8.DecodeRune` reports them.
     let mut text = String::with_capacity(data.len());
@@ -881,7 +876,7 @@ fn encoding(value: &proto_common::Payload) -> Option<&[u8]> {
 }
 
 /// Whether `value` decodes as `attr_type`, as `sadefs.DecodeValue` judges it
-/// (`common/searchattribute/sadefs/encode_value.go:39-129 @ v1.31.0`). Only the
+/// (`common/searchattribute/sadefs/encode_value.go:40-134 @ v1.32.0`). Only the
 /// registered type counts: the payload's own `type` metadata is ignored.
 ///
 /// The value is decoded by its `encoding` metadata. `binary/null` is a nil
@@ -953,14 +948,14 @@ fn json_scalar_is(json: &serde_json::Value, attr_type: SearchAttrType) -> bool {
     }
 }
 
-/// The refused value as v1.31.0 prints it: the payload decoded without a type
+/// The refused value as v1.32.0 prints it: the payload decoded without a type
 /// and formatted with Go's `%v`
-/// (`common/searchattribute/validator.go:124-128 @ v1.31.0`).
+/// (`common/searchattribute/validator.go:156-160 @ v1.32.0`).
 ///
 /// A payload that does not decode at all is printed there as the payload's
 /// protobuf text form, whose spacing Go deliberately varies between builds.
 /// That case is written here in the same form with single spaces, so it is
-/// close to, not equal to, v1.31.0's text.
+/// close to, not equal to, v1.32.0's text.
 fn invalid_value_text(value: &proto_common::Payload) -> String {
     match encoding(value) {
         Some(b"binary/null") => "<nil>".to_owned(),
@@ -1080,8 +1075,8 @@ fn go_value_text(json: &serde_json::Value) -> String {
 /// Go's `%v` of a `float64`, which is `strconv.FormatFloat(value, 'g', -1, 64)`:
 /// the shortest digits that read back as the value, in exponent form when the
 /// decimal exponent is below -4 or at least 6, with an exponent of at least two
-/// digits (`fmt/print.go`, `strconv/ftoa.go` in the Go toolchain that v1.31.0
-/// builds with, `go.mod:3 @ v1.31.0`). A whole number from JSON is a `float64`
+/// digits (`fmt/print.go`, `strconv/ftoa.go` in the Go toolchain that v1.32.0
+/// builds with, `go.mod:3 @ v1.32.0`). A whole number from JSON is a `float64`
 /// too, so 1234567 prints as `1.234567e+06`.
 fn go_float_text(value: f64) -> String {
     if value == 0.0 {

@@ -98,9 +98,9 @@ target, so that an engine defect cannot validate itself.
 
 #### Acceptance Criteria
 
-1. WHEN a model rule is introduced, THE Model SHALL derive its behaviour from v1.31.0 source independently of Tokeira code and specifications, separately from engine fixes.
+1. WHEN a model rule is introduced, THE Model SHALL derive its behaviour from v1.32.0 source independently of Tokeira code and specifications, separately from engine fixes.
 2. WHEN model dependencies are checked, THE Model SHALL reject dependencies on Tokeira kernel, runtime, edge, storage, and compatibility policy.
-3. WHEN a rule catalog is validated, THE Model SHALL require each rule's source function, path, inclusive existing line range at v1.31.0, matching source digest, and evidence for every decision row.
+3. WHEN a rule catalog is validated, THE Model SHALL require each rule's source function, path, inclusive existing line range at v1.32.0, matching source digest, and evidence for every decision row.
 4. WHEN an action lacks a calibrated or source-only model rule, THE Harness SHALL mark that action's coverage as invariants-only rather than model agreement.
 5. WHEN a rule that a recording can reach is used for behavioural evidence, THE Harness SHALL require successful calibration against the recorded corpus first.
 6. WHEN no recording can reach a rule's inputs, such as an exact instant, THE Harness SHALL accept the rule's cited source alone, with the stated reason, and label that evidence source-only.
@@ -193,7 +193,7 @@ so that the model and worker are checked against actual server behaviour.
 
 #### Acceptance Criteria
 
-1. WHEN a corpus case is recorded, THE Recorder SHALL use Temporal built from v1.31.0 in the local fork with the tag's SQLite configuration and retain source/configuration provenance.
+1. WHEN a corpus case is recorded, THE Recorder SHALL use Temporal built from v1.32.0 in the local fork with the tag's SQLite configuration and retain source/configuration provenance.
 2. WHEN a sequential scenario is recorded, THE Recorder SHALL use the same worker and explicit observable mappings for clock/pass steps, marking unmappable cases unrecordable without claiming corpus coverage.
 3. WHEN a recording is written, THE Recorder SHALL use the versioned UTF-8 line format in Design §8 with one history event per line and distinct header/response records.
 4. WHEN normalization runs, THE Recorder SHALL omit generated IDs, tokens, and absolute times only through the field-path allowlist while preserving order, logical relationships, durations, and other semantic data.

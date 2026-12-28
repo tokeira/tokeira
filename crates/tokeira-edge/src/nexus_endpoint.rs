@@ -1,8 +1,8 @@
 //! The Nexus endpoint admin: the OperatorService `*NexusEndpoint(s)` CRUD/list
-//! operations, ground-truthed to Temporal `v1.31.0` (`AGENTS §8`).
+//! operations, ground-truthed to Temporal `v1.32.0` (`AGENTS §8`).
 //!
 //! This is the thin admission/translation seam over the stored endpoints. It
-//! validates requests (the verbatim v1.31.0 issues), translates the public Nexus
+//! validates requests (the verbatim v1.32.0 issues), translates the public Nexus
 //! API spec to the stored form and back, and maps the store's outcomes to the
 //! exact gRPC codes. It owns no durable state and implements no dispatch.
 //!
@@ -41,7 +41,7 @@ use crate::{
 };
 
 /// `^[a-zA-Z][a-zA-Z0-9\-]*[a-zA-Z0-9]$` — the endpoint-name regex
-/// (`EndpointNameRegex @ v1.31.0`). Matched by hand (no `regex` dep): first char
+/// (`EndpointNameRegex @ v1.32.0`). Matched by hand (no `regex` dep): first char
 /// ASCII-alpha, last char ASCII-alphanumeric, interior ASCII-alphanumeric or `-`,
 /// minimum length 2.
 fn endpoint_name_matches_regex(name: &str) -> bool {
@@ -69,10 +69,10 @@ fn endpoint_name_matches_regex(name: &str) -> bool {
 const EMPTY_DESCRIPTION: &[u8] = &[0x12, 0];
 
 /// The six Nexus endpoint admin limits (the runtime values; the config surface that
-/// carries the v1.31.0-faithful defaults lives in `tokeira-config`, mapped in at the
+/// carries the v1.32.0-faithful defaults lives in `tokeira-config`, mapped in at the
 /// bootstrap so the edge stays config-agnostic — the same pattern as the activity
 /// `max_id_length`). Defaults here mirror `common/dynamicconfig/constants.go @
-/// v1.31.0` so a directly-constructed admin (tests) is still faithful.
+/// v1.32.0` so a directly-constructed admin (tests) is still faithful.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NexusEndpointLimits {
     pub name_max_length: usize,
@@ -177,7 +177,7 @@ impl NexusEndpointAdmin {
         }
     }
 
-    /// Create an endpoint (`Create @ v1.31.0`): validate the spec, translate, then
+    /// Create an endpoint (`Create @ v1.32.0`): validate the spec, translate, then
     /// the store authors the id/version and returns the persisted entry.
     pub async fn create(
         &self,
@@ -194,7 +194,7 @@ impl NexusEndpointAdmin {
         })
     }
 
-    /// Read an endpoint by id (`Get @ v1.31.0`, read-after-write).
+    /// Read an endpoint by id (`Get @ v1.32.0`, read-after-write).
     pub async fn get(
         &self,
         req: operatorservice::GetNexusEndpointRequest,
@@ -211,7 +211,7 @@ impl NexusEndpointAdmin {
         })
     }
 
-    /// Update an endpoint (`Update @ v1.31.0`): validate the spec, then the store
+    /// Update an endpoint (`Update @ v1.32.0`): validate the spec, then the store
     /// applies the mutation iff the supplied version matches.
     pub async fn update(
         &self,
@@ -228,10 +228,10 @@ impl NexusEndpointAdmin {
         })
     }
 
-    /// Delete an endpoint (`Delete @ v1.31.0`): validate id + `version > 0`, then
-    /// delete by id. The version is **not** CAS-checked — v1.31.0's matching delete
+    /// Delete an endpoint (`Delete @ v1.32.0`): validate id + `version > 0`, then
+    /// delete by id. The version is **not** CAS-checked — v1.32.0's matching delete
     /// removes by id without comparing the version (`service/matching/
-    /// nexus_endpoint_client.go:200-220 @ v1.31.0`); the `> 0` guard is the only
+    /// nexus_endpoint_client.go:200-220 @ v1.32.0`); the `> 0` guard is the only
     /// version rule.
     pub async fn delete(
         &self,
@@ -245,7 +245,7 @@ impl NexusEndpointAdmin {
         Ok(operatorservice::DeleteNexusEndpointResponse {})
     }
 
-    /// List endpoints (`List @ v1.31.0`). A non-empty `name` is the list-and-filter
+    /// List endpoints (`List @ v1.32.0`). A non-empty `name` is the list-and-filter
     /// path: it ignores `page_size`/`next_page_token` and returns the single match
     /// or an empty list. Otherwise it paginates by id with the page-size bounds.
     pub async fn list(
@@ -273,8 +273,9 @@ impl NexusEndpointAdmin {
         } else {
             self.validate_page_size(req.page_size)?
         };
-        // The next-page token is the last-returned endpoint id, as raw bytes
-        // (`[]byte(entry.Id)`, `service/matching/nexus_endpoint_client.go:289 @ v1.31.0`).
+        // The token is the ID of the last endpoint of a full page, and the next page begins
+        // after it (`common/persistence/sql/nexus_endpoint_store.go:157-168 @ v1.32.0`).
+        // Temporal wraps that ID in JSON. Clients don't look into a token, so it can be plain here.
         let start_after = if req.next_page_token.is_empty() {
             None
         } else {
@@ -304,7 +305,7 @@ impl NexusEndpointAdmin {
     /// The name of the first endpoint, in ID order, whose Worker target is the
     /// namespace `namespace_id`, or `None`. `DeleteNamespace` refuses such a
     /// namespace, paging through the whole registry at the default page size
-    /// (`service/worker/deletenamespace/activities.go:106-134 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/activities.go:106-134 @ v1.32.0`).
     pub async fn endpoint_targeting_namespace(
         &self,
         namespace_id: &str,
@@ -332,7 +333,7 @@ impl NexusEndpointAdmin {
         }
     }
 
-    /// `validateUpsertSpec @ v1.31.0`: accumulate name/target/description issues into
+    /// `validateUpsertSpec @ v1.32.0`: accumulate name/target/description issues into
     /// a single `INVALID_ARGUMENT` (not fail-fast), then translate the spec to the
     /// stored form. The one exception is the Worker namespace-existence check, which
     /// returns `FAILED_PRECONDITION` immediately rather than accumulating.
@@ -431,7 +432,7 @@ impl NexusEndpointAdmin {
         }
 
         // Description: opaque encoded Payload bytes; the size limit is the proto
-        // `Size()` of the Payload (`spec.GetDescription().Size() @ v1.31.0`).
+        // `Size()` of the Payload (`spec.GetDescription().Size() @ v1.32.0`).
         let given = spec.description.as_ref();
         let size = given.map_or(0, |payload| payload.encoded_len());
         let description = match given {
@@ -457,7 +458,7 @@ impl NexusEndpointAdmin {
         })
     }
 
-    /// `validatePageSize @ v1.31.0`: a negative page size is rejected, and one over
+    /// `validatePageSize @ v1.32.0`: a negative page size is rejected, and one over
     /// the max is rejected; otherwise the (positive) size is used as-is.
     fn validate_page_size(&self, page_size: i32) -> EdgeResult<usize> {
         if page_size < 0 {
@@ -473,7 +474,7 @@ impl NexusEndpointAdmin {
     }
 
     /// Translate a stored record to the external `Endpoint`
-    /// (`endpointPersistedEntryToExternalAPI @ v1.31.0`): the Worker target echoes
+    /// (`endpointPersistedEntryToExternalAPI @ v1.32.0`): the Worker target echoes
     /// the stored namespace *name*; `last_modified_time` is set only when the
     /// endpoint has been modified (`version > 1`); `url_prefix` is the dispatch route
     /// for the id.
@@ -521,7 +522,7 @@ impl NexusEndpointAdmin {
 
 /// Which operation a store error came from — selects the verbatim "not found"
 /// message, which differs between update and delete (`service/matching/
-/// nexus_endpoint_client.go:152,218 @ v1.31.0`).
+/// nexus_endpoint_client.go:152,218 @ v1.32.0`).
 #[derive(Clone, Copy)]
 enum StoreOp<'a> {
     Create,
@@ -558,7 +559,7 @@ fn map_store_error(error: NexusEndpointStoreError, op: StoreOp<'_>) -> EdgeError
             };
             EdgeError::NotFound(message)
         }
-        // Version mismatch is FAILED_PRECONDITION — never ABORTED (`:155-156 @ v1.31.0`).
+        // Version mismatch is FAILED_PRECONDITION — never ABORTED (`:155-156 @ v1.32.0`).
         NexusEndpointStoreError::VersionMismatch { received, expected } => {
             EdgeError::FailedPrecondition(format!(
                 "nexus endpoint version mismatch. received: {received} expected {expected}"
@@ -592,7 +593,7 @@ fn map_store_error(error: NexusEndpointStoreError, op: StoreOp<'_>) -> EdgeError
 /// `service/frontend/nexus_endpoint_client.go:212 @ v1.32.0`.
 const LIST_FAILED: &str = "error listing Nexus endpoints";
 
-/// `getEndpointIDIssues @ v1.31.0`: id non-empty and a parseable UUID.
+/// `getEndpointIDIssues @ v1.32.0`: id non-empty and a parseable UUID.
 fn validate_endpoint_id(id: &str) -> EdgeResult<()> {
     let mut issues: Vec<String> = Vec::new();
     if id.is_empty() {
@@ -607,7 +608,7 @@ fn validate_endpoint_id(id: &str) -> EdgeResult<()> {
     }
 }
 
-/// `validateDeleteRequest @ v1.31.0`: id issues plus `version > 0`.
+/// `validateDeleteRequest @ v1.32.0`: id issues plus `version > 0`.
 fn validate_delete_request(req: &operatorservice::DeleteNexusEndpointRequest) -> EdgeResult<()> {
     let mut issues: Vec<String> = Vec::new();
     if req.id.is_empty() {
@@ -625,7 +626,7 @@ fn validate_delete_request(req: &operatorservice::DeleteNexusEndpointRequest) ->
     }
 }
 
-/// Mirror of `common/tqid.Validate(taskQueue, maxLength) @ v1.31.0`: non-empty,
+/// Mirror of `common/tqid.Validate(taskQueue, maxLength) @ v1.32.0`: non-empty,
 /// length-bounded, and not starting with the reserved `/_sys/` prefix. Returns the
 /// inner message Go produces (the endpoint client wraps it as
 /// `invalid target task queue: %q`). Client starts share it for the name's
@@ -672,7 +673,7 @@ fn validate_external_url(url: &str, max_length: usize) -> Result<(), String> {
 }
 
 /// Join accumulated validation issues into one `INVALID_ARGUMENT`
-/// (`RequestIssues.GetError() @ v1.31.0` joins with ", ").
+/// (`RequestIssues.GetError() @ v1.32.0` joins with ", ").
 fn invalid_argument(issues: Vec<String>) -> EdgeError {
     EdgeError::BadRequest(issues.join(", "))
 }

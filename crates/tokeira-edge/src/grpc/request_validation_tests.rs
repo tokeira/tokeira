@@ -1,7 +1,7 @@
-//! The request checks of calls that start a workflow or name a run: v1.31.0's
+//! The request checks of calls that start a workflow or name a run: v1.32.0's
 //! texts, its limits, and the order in which it makes them
 //! (`service/frontend/workflow_handler.go`, `service/frontend/validators.go`,
-//! `service/frontend/errors.go @ v1.31.0`).
+//! `service/frontend/errors.go @ v1.32.0`).
 
 use super::*;
 use crate::{
@@ -119,10 +119,10 @@ fn bad_link() -> proto_common::Link {
     }
 }
 
-/// StartWorkflowExecution's checks in v1.31.0's order, the search attributes
+/// StartWorkflowExecution's checks in v1.32.0's order, the search attributes
 /// left out: they are checked between the ID policies and the priority, by the
 /// service (`prepareStartWorkflowRequest`,
-/// service/frontend/workflow_handler.go:593-687 @ v1.31.0).
+/// service/frontend/workflow_handler.go:604-737 @ v1.32.0).
 fn start_faults() -> Vec<Fault<Start>> {
     vec![
         Fault {
@@ -141,7 +141,7 @@ fn start_faults() -> Vec<Fault<Start>> {
                 if request.cron_schedule.is_empty() {
                     request.cron_schedule = "* * * * *".into();
                 }
-                // A zero delay counts: v1.31.0 tests the field's presence.
+                // A zero delay counts: v1.32.0 tests the field's presence.
                 request.workflow_start_delay = Some(seconds(0));
             },
             text: "CronSchedule and WorkflowStartDelay may not be used together.",
@@ -553,7 +553,7 @@ fn id_lengths_are_measured_in_bytes_and_refused_only_over_the_limit() {
 
 /// `tqid.NormalizeAndValidateUserDefined`'s rules, in its order
 /// (common/tqid/task_queue_validator.go:76-145;
-/// common/primitives/task_queues.go:30-45 @ v1.31.0).
+/// common/primitives/task_queues.go:57-72 @ v1.32.0).
 #[test]
 fn a_starts_task_queue_is_checked_rule_by_rule() {
     let sticky = |name: &str, normal_name: &str| taskqueue_proto::TaskQueue {
@@ -699,9 +699,9 @@ fn update(workflow_id: &str) -> workflowservice::UpdateWorkflowExecutionRequest 
 
 /// The start operation of ExecuteMultiOperation makes a start's frontend
 /// checks: the same fault is that operation's error, and the update is aborted
-/// (service/frontend/workflow_handler.go:758-831 @ v1.31.0). The input limit
+/// (service/frontend/workflow_handler.go:811-885 @ v1.32.0). The input limit
 /// is history's check, made only when the call starts a new run
-/// (service/history/api/multioperation/api.go:186-236 @ v1.31.0), so its fault
+/// (service/history/api/multioperation/api.go:183-233 @ v1.32.0), so its fault
 /// travels with the converted request.
 #[test]
 fn the_multi_operation_start_makes_a_starts_checks() {
@@ -746,15 +746,15 @@ fn the_multi_operation_start_makes_a_starts_checks() {
         // The update is aborted beside every start fault. The two workflow
         // IDs are compared only when both operations converted, so a start
         // without one leaves the update aborted too
-        // (workflow_handler.go:766-778 @ v1.31.0).
+        // (workflow_handler.go:819-831 @ v1.32.0).
         assert_eq!(failure.statuses[1].code, tonic::Code::Aborted as i32);
         assert_eq!(failure.statuses[1].message, "Operation was aborted.");
     }
 }
 
-/// v1.31.0 converts each operation on its own and reports every fault side by
+/// v1.32.0 converts each operation on its own and reports every fault side by
 /// side (`convertToHistoryMultiOperationRequest`,
-/// service/frontend/workflow_handler.go:754-791 @ v1.31.0). A start that sent
+/// service/frontend/workflow_handler.go:806-844 @ v1.32.0). A start that sent
 /// search attributes is settled by the service's check of them.
 #[test]
 fn a_multi_operation_reports_each_operations_fault() {
@@ -867,7 +867,7 @@ fn a_multi_operation_reports_each_operations_fault() {
 /// the input and memo limits, so it waits behind the search attributes; on a
 /// signal-with-start it precedes the signal input's limit
 /// (service/history/api/startworkflow/api.go:133-142;
-/// service/history/api/signalwithstartworkflow/api.go:68-77 @ v1.31.0).
+/// service/history/api/signalwithstartworkflow/api.go:67-76 @ v1.32.0).
 #[test]
 fn the_versioning_override_follows_the_search_attributes() {
     const OVERRIDE_FAULT: &str = "must provide version if override is pinned.";
@@ -953,7 +953,7 @@ fn the_versioning_override_follows_the_search_attributes() {
 
 /// The on-conflict options' one refusal, between the ID policies and the
 /// search attributes (`validateOnConflictOptions`,
-/// service/frontend/workflow_handler.go:652-654, 6200-6208 @ v1.31.0).
+/// service/frontend/workflow_handler.go:663-665, 6534-6542 @ v1.32.0).
 #[test]
 fn on_conflict_options_require_the_request_id_for_callbacks() {
     const TEXT: &str = "attaching request ID is required for attaching completion callbacks";
@@ -985,7 +985,7 @@ fn on_conflict_options_require_the_request_id_for_callbacks() {
     assert!(start_request_to_edge(request).is_ok());
 }
 
-/// With search attributes on the request, a fault among the checks v1.31.0
+/// With search attributes on the request, a fault among the checks v1.32.0
 /// makes after them is carried for the service to report after them; one
 /// among the earlier checks is still refused at once.
 #[test]
@@ -1089,12 +1089,12 @@ fn faults_after_the_search_attributes_wait_behind_them() {
 
 /// ExecuteMultiOperation's frontend checks come before history's. The three
 /// prohibitions close the frontend's conversion of the start
-/// (service/frontend/workflow_handler.go:803-819 @ v1.31.0); the input and
+/// (service/frontend/workflow_handler.go:857-873 @ v1.32.0); the input and
 /// memo limits and the versioning override are history's
-/// (service/history/api/create_workflow_util.go:212-316,
-/// service/history/api/startworkflow/api.go:133-142 @ v1.31.0), which checks
+/// (service/history/api/create_workflow_util.go:215-319,
+/// service/history/api/startworkflow/api.go:133-142 @ v1.32.0), which checks
 /// the start only when the call starts a new run
-/// (service/history/api/multioperation/api.go:186-236, 360-368 @ v1.31.0).
+/// (service/history/api/multioperation/api.go:183-233, 344-352 @ v1.32.0).
 #[test]
 fn a_multi_operation_makes_the_frontend_checks_before_historys() {
     let attributes = || {
@@ -1320,7 +1320,7 @@ const INVALID_RUN_ID: &str = "Invalid RunId.";
 const RUN_ID: &str = "0198c1a4-7c3e-7d2a-9c1b-5e6f7a8b9c0d";
 
 /// `validateExecution`'s three refusals, in its order, and what it accepts
-/// (service/frontend/validators.go:15-28 @ v1.31.0).
+/// (service/frontend/validators.go:15-28 @ v1.32.0).
 fn assert_execution_table<T: std::fmt::Debug>(
     call: &str,
     translate: impl Fn(Option<proto_common::WorkflowExecution>) -> Result<T, ProtoConversionError>,
@@ -1452,7 +1452,7 @@ fn an_execution_run_id_reads_back_in_the_standard_form() {
 }
 
 /// SignalWorkflowExecution: the execution, the signal name, the request ID,
-/// then the links (service/frontend/workflow_handler.go:2205-2264 @ v1.31.0).
+/// then the links (service/frontend/workflow_handler.go:2272-2333 @ v1.32.0).
 #[test]
 fn signal_checks_the_execution_then_the_name_the_request_id_and_the_links() {
     let signal = |workflow_execution| workflowservice::SignalWorkflowExecutionRequest {
@@ -1510,7 +1510,7 @@ fn signal_checks_the_execution_then_the_name_the_request_id_and_the_links() {
 }
 
 /// QueryWorkflow: the execution, then the query
-/// (service/frontend/workflow_handler.go:3123-3140 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:3231-3248 @ v1.32.0).
 #[test]
 fn query_checks_the_execution_then_the_query() {
     let query = |execution, with_query: bool| workflowservice::QueryWorkflowRequest {
@@ -1549,7 +1549,7 @@ fn query_checks_the_execution_then_the_query() {
 
 /// UpdateWorkflowExecution: the execution, then the update ID's length
 /// (`prepareUpdateWorkflowRequest`,
-/// service/frontend/workflow_handler.go:5236-5287 @ v1.31.0).
+/// service/frontend/workflow_handler.go:5428-5479 @ v1.32.0).
 #[test]
 fn update_checks_the_execution_then_the_update_id() {
     let request = |workflow_execution, update_id: &str| {
@@ -1595,7 +1595,7 @@ fn update_checks_the_execution_then_the_update_id() {
 /// UpdateWorkflowExecution after the execution: the meta, the update ID's
 /// length, the input, then the update's name; an empty update ID is accepted
 /// (`prepareUpdateWorkflowRequest`,
-/// service/frontend/workflow_handler.go:5247-5265; errors.go:85-88 @ v1.31.0).
+/// service/frontend/workflow_handler.go:5439-5457; errors.go:71-74 @ v1.32.0).
 #[test]
 fn update_checks_the_meta_the_input_and_the_name_in_order() {
     let long = "u".repeat(OVER_LIMIT);
@@ -1677,8 +1677,8 @@ fn update_checks_the_meta_the_input_and_the_name_in_order() {
 
 /// The update operation of ExecuteMultiOperation: the execution, the meta,
 /// the update ID's length, the input and its name, then the operation's own
-/// run ID prohibition (service/frontend/workflow_handler.go:832-856,
-/// 5236-5287 @ v1.31.0).
+/// run ID prohibition (service/frontend/workflow_handler.go:886-910,
+/// 5428-5479 @ v1.32.0).
 #[test]
 fn the_multi_operation_update_checks_the_execution_first() {
     let update_error = |request: workflowservice::UpdateWorkflowExecutionRequest| {
@@ -1734,7 +1734,7 @@ fn the_multi_operation_update_checks_the_execution_first() {
 }
 
 /// ResetWorkflowExecution: the request ID, set and within the limit, then the
-/// execution (service/frontend/workflow_handler.go:2382-2400 @ v1.31.0).
+/// execution (service/frontend/workflow_handler.go:2392-2410 @ v1.32.0).
 #[test]
 fn reset_checks_the_request_id_then_the_execution() {
     let reset =
@@ -1761,7 +1761,7 @@ fn reset_checks_the_request_id_then_the_execution() {
 /// UpdateWorkflowExecutionOptions: the workflow ID, an absent execution
 /// included, then the mask, then the options. The run ID's form is left to
 /// history, and a mask that is present and empty is accepted
-/// (service/frontend/workflow_handler.go:6805-6817 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:7076-7088 @ v1.32.0).
 #[test]
 fn update_workflow_execution_options_checks_the_workflow_id_the_mask_then_the_options() {
     let request = |workflow_execution, mask: bool, options: bool| {
@@ -2115,8 +2115,8 @@ fn invalid_mask_path(prefix: &str, quoted: &str) -> String {
 /// UpdateWorkflowExecutionOptions refuses the first path of the mask that is
 /// not a path of the options message, with protobuf-go's text: each segment
 /// must be the proto name of a field of the message before it
-/// (service/frontend/workflow_handler.go:6818-6821 @ v1.31.0;
-/// google.golang.org/protobuf v1.36.10 types/known/fieldmaskpb `Append`,
+/// (service/frontend/workflow_handler.go:7089-7092 @ v1.32.0;
+/// google.golang.org/protobuf v1.36.11 types/known/fieldmaskpb `Append`,
 /// `numValidPaths`, `rangeFields`).
 #[test]
 fn update_workflow_execution_options_refuses_a_path_that_is_not_the_messages() {
@@ -2293,9 +2293,9 @@ fn the_mask_path_table_is_the_options_messages_descriptor() {
 /// The frontend checks the priority on every call, after the mask, whatever
 /// the mask names; history's checks of the override and the merge's own fault
 /// travel with the request, because they follow the workflow's lookup
-/// (service/frontend/workflow_handler.go:6818-6824;
-/// service/history/api/updateworkflowoptions/api.go:35-90, 189-203
-/// @ v1.31.0).
+/// (service/frontend/workflow_handler.go:7089-7095;
+/// service/history/api/updateworkflowoptions/api.go:36-92, 209-223
+/// @ v1.32.0).
 #[test]
 fn update_workflow_execution_options_checks_the_priority_whatever_the_mask_names() {
     let bad_priority = || workflow::WorkflowExecutionOptions {
@@ -2415,14 +2415,14 @@ fn update_workflow_execution_options_checks_the_priority_whatever_the_mask_names
     ));
 }
 
-/// A reset's post-reset options operation: v1.31.0 validates the requested
+/// A reset's post-reset options operation: v1.32.0 validates the requested
 /// override before the reset, whatever the mask names and without filling in
 /// a version, meets the mask's faults when the merge runs, with the merge's
 /// prefix, and makes no check of the priority or of the operation's presence
-/// (service/history/api/resetworkflow/api.go:222-240;
-/// service/history/ndc/workflow_resetter.go:1180-1193;
-/// service/history/api/updateworkflowoptions/api.go:128-142, 183-203
-/// @ v1.31.0).
+/// (service/history/api/resetworkflow/api.go:272-295;
+/// service/history/ndc/workflow_resetter.go:1393-1406;
+/// service/history/api/updateworkflowoptions/api.go:142-156, 202-223
+/// @ v1.32.0).
 #[test]
 fn a_resets_options_operation_is_checked_as_history_checks_it() {
     let reset = |options: Option<workflow::WorkflowExecutionOptions>, paths: Option<&[&str]>| {
@@ -2957,7 +2957,7 @@ fn a_versioning_override_is_read_as_v1_32_0_validates_it() {
             deprecated(PINNED, None, "a\"b\n"),
             invalid_version(r#""a\"b\n""#),
         ),
-        // Tokeira's own: the name v1.31.0 reads as no version.
+        // Tokeira's own: the name v1.32.0 reads as no version.
         (
             "unversioned",
             deprecated(PINNED, None, "__unversioned__"),
@@ -3068,8 +3068,8 @@ fn signal_refusal_travels_with_the_signal_with_start_request() {
 
 /// The activity management calls: an empty workflow ID, an absent execution
 /// included, then an absent activity selector
-/// (service/frontend/workflow_handler.go:6844-6858, 6882-6895, 6947-6960
-/// @ v1.31.0).
+/// (service/frontend/workflow_handler.go:7118-7132, 7156-7169, 7221-7234
+/// @ v1.32.0).
 #[test]
 fn activity_management_calls_check_the_workflow_id_then_the_selector() {
     const SELECTOR_NOT_SET: &str = "Either Activity.Id or Activity.Type should be set on request.";
@@ -3150,8 +3150,8 @@ fn activity_management_calls_check_the_workflow_id_then_the_selector() {
 
 /// A client start's retry policy is defaulted and then validated like an
 /// activity's (`validateRetryPolicy`,
-/// service/frontend/workflow_handler.go:6594-6603;
-/// common/retrypolicy/retry_policy.go:32-97 @ v1.31.0).
+/// chasm/lib/workflow/validator.go:87-95;
+/// common/retrypolicy/retry_policy.go:76-141 @ v1.32.0).
 #[test]
 fn a_starts_retry_policy_is_defaulted_and_validated() {
     type Policy = proto_common::RetryPolicy;

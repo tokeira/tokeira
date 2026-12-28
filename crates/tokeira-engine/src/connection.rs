@@ -1,17 +1,17 @@
 //! Fixed connection policy for the engine's TCP listeners.
 //!
-//! Temporal uses plain TCP listeners (`common/rpc/rpc.go @ v1.31.0`) and Go 1.26.2
-//! (`go.mod @ v1.31.0`), so Go's accepted-socket defaults are part of the baseline.
+//! Temporal uses plain TCP listeners (`common/rpc/rpc.go @ v1.32.0`) and Go 1.26.8
+//! (`go.mod @ v1.32.0`), so Go's accepted-socket defaults are part of the baseline.
 //! Tonic 0.14.9 applies its server TCP options only when it binds the listener;
 //! our pre-bound listeners must apply them through [`TcpIncoming`] instead.
 //! [`tcp_incoming`] does that, and keeps a listener going when an accept fails.
 //!
 //! The gRPC listeners also take the frontend's keepalive pings and connection age limit
-//! (`service/frontend/fx.go` and `common/dynamicconfig/constants.go @ v1.31.0`),
+//! (`service/frontend/fx.go` and `common/dynamicconfig/constants.go @ v1.32.0`),
 //! including on the peer routes that share them; Temporal's separate internode
 //! servers disable keepalive by default
 //! (`system.enableInternodeServerKeepAlive`, `common/dynamicconfig/constants.go
-//! @ v1.31.0`). At its age a connection receives a GOAWAY, finishes the calls it
+//! @ v1.32.0`). At its age a connection receives a GOAWAY, finishes the calls it
 //! carries and closes. Node-to-node calls use [`tokeira_edge::grpc::PeerChannel`] to
 //! retry once when a retiring connection cancels a call before sending it.
 //! Four frontend policies are not applied:
@@ -57,16 +57,16 @@ use tokio_util::sync::CancellationToken;
 use tonic::transport::{Server, server::TcpIncoming};
 
 /// Disable Nagle buffering, as Go does in `newTCPConn`
-/// (`src/net/tcpsock.go @ go1.26.2`).
+/// (`src/net/tcpsock.go @ go1.26.8`).
 const TCP_NODELAY: bool = true;
 /// Idle time before TCP probes: `defaultTCPKeepAliveIdle`
-/// (`src/net/dial.go @ go1.26.2`).
+/// (`src/net/dial.go @ go1.26.8`).
 const TCP_KEEPALIVE_IDLE: Duration = Duration::from_secs(15);
 /// Time between TCP probes: `defaultTCPKeepAliveInterval`
-/// (`src/net/dial.go @ go1.26.2`).
+/// (`src/net/dial.go @ go1.26.8`).
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
 /// Unanswered TCP probes before failure: `defaultTCPKeepAliveCount`
-/// (`src/net/dial.go @ go1.26.2`).
+/// (`src/net/dial.go @ go1.26.8`).
 const TCP_KEEPALIVE_RETRIES: u32 = 9;
 
 /// Fixed frontend policy, grouped so transport tests can exercise short lifetimes.
@@ -91,13 +91,13 @@ impl Http2Limits {
 /// Temporal's frontend defaults, also used on the peer routes sharing our listeners.
 pub(crate) const FRONTEND_HTTP2_LIMITS: Http2Limits = Http2Limits {
     // `frontend.keepAliveTime` (`service/frontend/fx.go`,
-    // `common/dynamicconfig/constants.go @ v1.31.0`).
+    // `common/dynamicconfig/constants.go @ v1.32.0`).
     keepalive_interval: Duration::from_secs(60),
     // `frontend.keepAliveTimeout` (`service/frontend/fx.go`,
-    // `common/dynamicconfig/constants.go @ v1.31.0`).
+    // `common/dynamicconfig/constants.go @ v1.32.0`).
     keepalive_timeout: Duration::from_secs(10),
     // `frontend.keepAliveMaxConnectionAge` (`service/frontend/fx.go`,
-    // `common/dynamicconfig/constants.go @ v1.31.0`).
+    // `common/dynamicconfig/constants.go @ v1.32.0`).
     max_connection_age: Duration::from_secs(5 * 60),
 };
 

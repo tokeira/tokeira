@@ -289,7 +289,7 @@ records, stale or absent rule digests, missing test declarations, ignore mismatc
 unknown RPC references, catalog/descriptor ownership drift and changed generated
 blocks. It also requires the `behaviour-ledger` profile's `default-filter` to match
 the sorted unique comparison names exactly, ignoring whitespace. A mismatch prints
-the expected filter for replacement. Until `corpus/v1.31.0/` exists, it rejects
+the expected filter for replacement. Until `corpus/v1.32.0/` exists, it rejects
 any catalog calibration claim, even one naming a non-empty case key. It needs no
 local Temporal checkout.
 

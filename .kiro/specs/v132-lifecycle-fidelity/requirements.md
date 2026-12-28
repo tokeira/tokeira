@@ -1294,7 +1294,7 @@ through this delta.
    fork's synchronized close-history read; the in-process
    `HTTPServiceRequests` metric assertion requires a namespace-tagged sample from the
    metrics bridge (`tests/http_api_test.go:100-114`, `tests/testcore/test_env.go:576-578 @ v1.32.0`).
-3. THE `TestHTTPAPIHeaders` leaf SHALL stay `expected-until-flip`.
+3. THE `TestHTTPAPIHeaders` leaf SHALL pass.
 
 ### Requirement 18: Registry and ledger dispositions
 

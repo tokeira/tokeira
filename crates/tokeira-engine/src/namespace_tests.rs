@@ -824,8 +824,8 @@ async fn namespace_manual_startup_does_not_resume_a_deletion() -> Result<()> {
 /// An update stores the deleted state and starts nothing: a restart with
 /// background work leaves the namespace and its runs in place, and only a
 /// `DeleteNamespace` reclaims them
-/// (`service/frontend/namespace_handler.go:434-440`;
-/// `service/worker/deletenamespace/workflow.go:140-188 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:472-478`;
+/// `service/worker/deletenamespace/workflow.go:140-188 @ v1.32.0`).
 #[tokio::test(start_paused = true)]
 async fn namespace_marked_deleted_by_an_update_keeps_its_runs_across_a_restart() -> Result<()> {
     let clock = Arc::new(TestClock::new());

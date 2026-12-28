@@ -6,7 +6,7 @@ It provides an in-process RPC endpoint suitable for
 listener, while `tokeirad` uses the same construction path with network transports.
 
 The crate is under active development and currently targets Temporal Server
-v1.31.0 behaviour.
+v1.32.0 behaviour.
 
 ## Explicit background progress in tests
 

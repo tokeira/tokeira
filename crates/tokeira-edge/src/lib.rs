@@ -26,10 +26,10 @@
 //!
 //! Every observable behaviour — field semantics, error code/message mapping,
 //! defaulting, validation, lifecycle ordering — is pinned to the targeted Temporal
-//! release (`TEMPORAL_SERVER_COMPAT`, currently `v1.31.0`; `AGENTS §8`). Where a
+//! release (`TEMPORAL_SERVER_COMPAT`, currently `v1.32.0`; `AGENTS §8`). Where a
 //! handler reproduces Temporal behaviour it cites the verifying source inline
 //! (a proto path, or a server source path + tag). A handler whose justification is
-//! "it makes the test pass" rather than "v1.31.0 does X, verified at `<path>@tag`"
+//! "it makes the test pass" rather than "v1.32.0 does X, verified at `<path>@tag`"
 //! is incomplete. Wire shape is ground-truthed against `proto/upstream/`, never the
 //! generated artifacts under `target/`.
 //!
@@ -53,7 +53,7 @@
 //! errors become gRPC status codes (`BadRequest → InvalidArgument`,
 //! `NotFound → NotFound`, `AlreadyExists → AlreadyExists`,
 //! `FailedPrecondition → FailedPrecondition`, …). Keeping that mapping in one place
-//! is what lets handlers carry the exact v1.31.0 message in the error and trust the
+//! is what lets handlers carry the exact v1.32.0 message in the error and trust the
 //! code is assigned consistently.
 //!
 //! ## Cross-cutting contracts a reader must respect

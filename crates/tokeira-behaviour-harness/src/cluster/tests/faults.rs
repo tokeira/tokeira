@@ -228,7 +228,7 @@ fn recorded_store_faults_apply_once_and_count_where_they_happen() {
                 );
             } else if fault == "ambiguous-after-apply" {
                 // A repeated Start request ID returns the existing execution:
-                // service/history/api/startworkflow/api.go, Starter.handleConflict @ v1.31.0.
+                // service/history/api/startworkflow/api.go, Starter.handleConflict @ v1.32.0.
                 assert!(
                     run.faults[0].followups.iter().any(|(_, followup)| matches!(
                         followup,

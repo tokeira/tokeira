@@ -215,28 +215,28 @@ pub use tokeira_storage::reported_problems::{
     REPORTED_PROBLEMS_THRESHOLD, WorkflowTaskReportedProblem, reported_problem_from_state,
 };
 
-/// v1.31.0 defaults worker-shutdown poll cancellation off
-/// (`common/dynamicconfig/constants.go:3207-3212 @ v1.31.0`).
+/// v1.32.0 defaults worker-shutdown poll cancellation off
+/// (`common/dynamicconfig/constants.go:3597-3602 @ v1.32.0`).
 const CANCEL_WORKER_POLLS_ON_SHUTDOWN: bool = false;
 
 /// Time a polled task's start may take once matching has handed it to the poll,
-/// independent of what remains of the poll's wait. v1.31.0 gives a matched task's
+/// independent of what remains of the poll's wait. v1.32.0 gives a matched task's
 /// `Record*TaskStarted` call a fresh context of this length under the caller's context,
 /// because the long poll's own budget is unsuitable for the start
 /// (`recordTaskStartedDefaultTimeout`, `newRecordTaskStartedContext` in
-/// `service/matching/matching_engine.go @ v1.31.0`). Without it a task matched in the
+/// `service/matching/matching_engine.go @ v1.32.0`). Without it a task matched in the
 /// poll's last moments fails to start.
 ///
-/// v1.31.0 shortens this to one second for a sync-matched task, whose producer blocks
+/// v1.32.0 shortens this to one second for a sync-matched task, whose producer blocks
 /// on the poll's reply (`recordTaskStartedSyncMatchTimeout`, `isSyncMatchTask` in
-/// `service/matching/task.go @ v1.31.0`). Tokeira has no such producer: publication to
+/// `service/matching/task.go @ v1.32.0`). Tokeira has no such producer: publication to
 /// the broker never waits for a poll to start the task, and the reserved-poll hand-off
 /// delivers a task its producer already started. Every start a poll makes is therefore
 /// the backlog case, and takes this budget.
 const POLLED_TASK_START_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The instant a polled task's start must finish by: [`POLLED_TASK_START_BUDGET`] from
-/// `now`, but never past the caller's deadline, since v1.31.0 derives the start's context
+/// `now`, but never past the caller's deadline, since v1.32.0 derives the start's context
 /// from the caller's.
 fn polled_task_start_deadline(
     now: tokio::time::Instant,
@@ -532,8 +532,8 @@ pub enum StartWorkflowResult {
 }
 
 /// Why a start (or signal-with-start) was rejected against the incumbent run.
-/// The edge renders each as v1.31.0's exact `WorkflowExecutionAlreadyStarted`
-/// message (`workflow_id_dedup.go:95-129 @ v1.31.0`) — the corpus asserts the
+/// The edge renders each as v1.32.0's exact `WorkflowExecutionAlreadyStarted`
+/// message (`workflow_id_dedup.go:99-134 @ v1.32.0`) — the corpus asserts the
 /// policy-specific suffixes verbatim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StartRejectReason {
@@ -548,7 +548,7 @@ pub enum StartRejectReason {
 
 /// Result of the composed Update-with-Start (`ExecuteMultiOperation`,
 /// exactly `[Start, Update]`): both legs' outcomes plus whether the start
-/// created a new run (`multioperation/api.go @ v1.31.0`).
+/// created a new run (`multioperation/api.go @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct MultiOperationResult {
     pub run_key: RunKey,
@@ -582,9 +582,9 @@ pub struct NewRunRefusals {
     /// Whether to check, after `history` and on the same paths, that the
     /// start's pinned version is present in its task queue: the last of
     /// history's checks of a start
-    /// (`common/worker_versioning/worker_versioning.go:685-706 @ v1.31.0`).
+    /// (`common/worker_versioning/worker_versioning.go:762-787 @ v1.32.0`).
     pub pinned_version_membership: bool,
-    /// A refusal of Tokeira's own, of a field v1.31.0 does not check. It is
+    /// A refusal of Tokeira's own, of a field v1.32.0 does not check. It is
     /// answered only where a run is about to be started, after the ID
     /// policies and before any write.
     pub own: Option<String>,
@@ -604,7 +604,7 @@ pub struct NewRunRefused {
 /// own error, the sibling carries Aborted + `MultiOperationExecutionAborted`,
 /// the top-level code is the first failing op's, and the message is
 /// "Update-with-Start could not be executed."
-/// (`serviceerror.MultiOperationExecution.Status()` @ v1.31.0).
+/// (`serviceerror.MultiOperationExecution.Status()` @ v1.32.0).
 #[derive(Debug, thiserror::Error)]
 pub enum MultiOperationError {
     /// The START leg was rejected by conflict/reuse policy; the update leg
@@ -1727,7 +1727,7 @@ where
 
     /// Share one typed startup delivery policy with workflow and activity brokers.
     ///
-    /// Nexus task transport has no public `Priority` metadata in the v1.31.0
+    /// Nexus task transport has no public `Priority` metadata in the v1.32.0
     /// surface, so it continues to consume only its live task-queue rate policy.
     pub fn with_delivery_mode_provider(
         self,
@@ -1859,11 +1859,11 @@ where
     }
 
     /// Cancel outstanding polls and refuse new ones for thirty seconds, for a
-    /// shutting-down worker, when the v1.31.0 feature flag is enabled.
+    /// shutting-down worker, when the v1.32.0 feature flag is enabled.
     ///
     /// The broker wake makes parked long polls return normally with an empty
     /// response; correctness state is untouched because polls are disposable
-    /// matching state (`workflow_handler.go:3050-3118 @ v1.31.0`).
+    /// matching state (`workflow_handler.go:3072-3129 @ v1.32.0`).
     pub async fn cancel_outstanding_worker_polls(
         &self,
         namespace_id: NamespaceId,
@@ -2379,9 +2379,9 @@ pub struct StartedWorkflowTask {
     pub previous_started_event_id: i64,
     /// The run's last persisted event id when this task started. The poll
     /// response reads history only up to here, so an event committed after the
-    /// start cannot reach it; v1.31.0 reads `[firstEventID, nextEventID)` with
+    /// start cannot reach it; v1.32.0 reads `[firstEventID, nextEventID)` with
     /// `nextEventID` fixed when the task starts
-    /// (recordworkflowtaskstarted/api.go:272-276, 419 @ v1.31.0).
+    /// (recordworkflowtaskstarted/api.go:273-277, 420 @ v1.32.0).
     pub last_event_id_at_start: i64,
     /// Whether this task was delivered to the worker that owns sticky cache.
     pub is_sticky_match: bool,
@@ -2409,9 +2409,9 @@ pub struct StartedWorkflowTask {
 
 /// Work returned from the Temporal-compatible workflow poll path.
 ///
-/// Temporal v1.31.0 matches direct legacy queries through the same worker poll
-/// RPC as workflow tasks (`service/matching/matching_engine.go:1084 @
-/// v1.31.0`). Keeping this as an explicit enum prevents query-only activations
+/// Temporal v1.32.0 matches direct legacy queries through the same worker poll
+/// RPC as workflow tasks (`service/matching/matching_engine.go:1116 @
+/// v1.32.0`). Keeping this as an explicit enum prevents query-only activations
 /// from being mistaken for started workflow tasks that advanced history.
 #[derive(Debug)]
 pub enum WorkflowActivation {
@@ -2457,7 +2457,7 @@ pub struct ActivityTaskOffer {
 #[derive(Clone, Debug, PartialEq)]
 pub struct StartedActivityTask {
     /// Same-request recovery has the narrower public response of Temporal's
-    /// duplicate-start branch (`recordactivitytaskstarted/api.go @ v1.31.0`).
+    /// duplicate-start branch (`recordactivitytaskstarted/api.go @ v1.32.0`).
     pub replayed: bool,
     /// Workflow/activity priority merged at the authoritative start observation.
     pub priority: Option<tokeira_kernel::Priority>,
@@ -2759,9 +2759,9 @@ pub(crate) mod tests {
         // The kernel carries the accumulator across task rescheduling and
         // zeroes it (plus the problem identity) on completion; the derive
         // publishes only while BOTH survive. A count with no recorded
-        // non-transient problem publishes nothing — v1.31.0's SA composer
+        // non-transient problem publishes nothing — v1.32.0's SA composer
         // renders nothing when `LastWorkflowTaskFailure` is nil
-        // (`mutable_state_impl.go:6478-6491 @ v1.31.0`).
+        // (`mutable_state_impl.go:7002-7015 @ v1.32.0`).
         let above_threshold = REPORTED_PROBLEMS_THRESHOLD + 2;
         let state = reported_problem_state(
             above_threshold,
@@ -3062,7 +3062,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn eager_start_retry_reconstructs_live_task_and_omits_expired() {
         // Feature: edge-eager-dispatch, Property 6: Request-ID retry reconstruction.
-        // v1.31.0 returns the first eager WFT only while attempt 1 remains live;
+        // v1.32.0 returns the first eager WFT only while attempt 1 remains live;
         // reconstructing an elapsed task before its timeout commits would hand
         // the SDK an already-invalid token.
         let repo = Arc::new(InMemoryStore::default());
@@ -3591,8 +3591,8 @@ pub(crate) mod tests {
             }
         );
         // A worker-flagged non-retryable failure stops retries even when its
-        // type is not in the policy's list (`isRetryable` checks the flag
-        // before the list, retry.go:139-147 @ v1.31.0).
+        // type is not in the policy's list (`IsRetryableFailure` checks the flag
+        // before the list, common/retrypolicy/retry_policy.go:53-62 @ v1.32.0).
         assert_eq!(
             evaluate_activity_retry(
                 &policy,
@@ -3608,7 +3608,7 @@ pub(crate) mod tests {
             }
         );
         // Next attempt would begin past the schedule-to-close expiration →
-        // terminal Timeout (retry.go:108-110 @ v1.31.0).
+        // terminal Timeout (retry.go:108-110 @ v1.32.0).
         assert_eq!(
             evaluate_activity_retry(
                 &policy,
@@ -4117,7 +4117,7 @@ pub(crate) mod tests {
             None
         );
 
-        // A zero timeout means "no deadline" for Nexus (v1.31.0 only emits the
+        // A zero timeout means "no deadline" for Nexus (v1.32.0 only emits the
         // task when the duration is non-zero), so it must not fire.
         let zero = PendingNexusOperation {
             schedule_to_close_timeout: Some(Duration::ZERO),

@@ -80,7 +80,7 @@ mod outbound;
 mod temporal_failure;
 
 /// Invoke a Nexus completion with the workflow plane's header and local-listener
-/// rules (`components/callbacks/nexus_invocation.go @ v1.31.0`). Classification and
+/// rules (`components/callbacks/nexus_invocation.go @ v1.32.0`). Classification and
 /// attempt persistence remain with the calling state machine.
 pub async fn invoke_nexus_callback(
     client: &dyn NexusCompletionClient,
@@ -91,8 +91,8 @@ pub async fn invoke_nexus_callback(
 ) -> Result<CompletionDeliveryOutcome> {
     // Look the token header up case-INSENSITIVELY. HTTP header names are
     // case-insensitive, and the inbound `StartWorkflowExecution` path lowercases
-    // every callback header key (`callback_to_edge`, mirroring v1.31.0's
-    // `nexus.Header`, `common/nexus/nexusrpc/api.go:56,110 @ v1.31.0`) — so a callback
+    // every callback header key (`callback_to_edge`, mirroring v1.32.0's
+    // `nexus.Header`, `common/nexus/nexusrpc/api.go:56,110 @ v1.32.0`) — so a callback
     // attached by a Worker handler is stored as `temporal-callback-token`, while a
     // callback tokeira authors directly uses the mixed-case `Temporal-Callback-Token`
     // const. A case-sensitive `get` would miss the lowercased form and fire with an
@@ -611,7 +611,7 @@ where
     /// commits, so this load observes behavior and Version reported by that same
     /// completion. Cross-task-queue compatibility is resolved through the runtime
     /// registry; neither observation enters the pure kernel
-    /// (`transfer_queue_active_task_executor.go:915-979 @ v1.31.0`).
+    /// (`transfer_queue_active_task_executor.go:960-1042 @ v1.32.0`).
     async fn child_versioning_from_state(
         &self,
         parent: &tokeira_kernel::WorkflowState,
@@ -876,8 +876,8 @@ where
     /// `outcome`, POST it to the callback URL (resolving `temporal://system` to the
     /// configured local listener), and record the attempt outcome on the closed run via
     /// `CompletionCallbackAttempted`. Reused by the dispatch loop (first attempt) and the
-    /// retry scanner (re-fire). Mirrors v1.31.0's callbacks-component invocation
-    /// (`components/callbacks/nexus_invocation.go @ v1.31.0`).
+    /// retry scanner (re-fire). Mirrors v1.32.0's callbacks-component invocation
+    /// (`components/callbacks/nexus_invocation.go @ v1.32.0`).
     pub(crate) async fn deliver_completion_callback(
         &self,
         run_key: RunKey,
@@ -1382,7 +1382,7 @@ fn attempt_failure_payload(detail: &str, non_retryable: bool) -> Payload {
 /// Map the kernel outcome onto the wire completion, synthesizing the Nexus failure body for
 /// the non-success kinds (the kernel forwards bare variants; the runtime owns failure
 /// synthesis — kernel `transition.rs` `CallbackCompletionOutcome` doc). Mirrors
-/// `GetNexusCompletion @ v1.31.0`. See [`completion_failure_body`] for `url` and
+/// `GetNexusCompletion @ v1.32.0`. See [`completion_failure_body`] for `url` and
 /// `upgrade_unfinished`.
 fn nexus_completion(
     outcome: &CallbackCompletionOutcome,
@@ -1417,7 +1417,7 @@ fn nexus_completion(
 
 /// Synthesize the failure `Payload` for a canceled handler workflow
 /// (`CanceledFailureInfo` carrying the cancel details, `GetNexusCompletion` canceled arm
-/// @ v1.31.0).
+/// @ v1.32.0).
 fn synth_canceled_failure(details: &Option<Payloads>) -> Payload {
     failure_to_payload(&failure_proto::Failure {
         message: "operation canceled".to_string(),
@@ -1432,7 +1432,7 @@ fn synth_canceled_failure(details: &Option<Payloads>) -> Payload {
 }
 
 /// Synthesize the failure `Payload` for a terminated handler workflow
-/// (`TerminatedFailureInfo`, `GetNexusCompletion` @ v1.31.0).
+/// (`TerminatedFailureInfo`, `GetNexusCompletion` @ v1.32.0).
 fn synth_terminated_failure() -> Payload {
     failure_to_payload(&failure_proto::Failure {
         message: "operation terminated".to_string(),
@@ -1446,9 +1446,9 @@ fn synth_terminated_failure() -> Payload {
 }
 
 /// Synthesize the failure `Payload` for a timed-out handler workflow. Verbatim from
-/// `GetNexusCompletion`'s timed-out arm (`service/history/workflow/mutable_state_impl.go:124-133
-/// @ v1.31.0`): message `"operation exceeded internal timeout"` with an **empty**
-/// `TimeoutFailureInfo` — v1.31.0 deliberately does not fill the timeout type ("it's not
+/// `GetNexusCompletion`'s timed-out arm (`service/history/workflow/mutable_state_impl.go:950-961
+/// @ v1.32.0`): message `"operation exceeded internal timeout"` with an **empty**
+/// `TimeoutFailureInfo` — v1.32.0 deliberately does not fill the timeout type ("it's not
 /// particularly interesting to a Nexus caller").
 fn synth_timed_out_failure() -> Payload {
     failure_to_payload(&failure_proto::Failure {
@@ -1460,7 +1460,7 @@ fn synth_timed_out_failure() -> Payload {
     })
 }
 
-/// Synthesize the failure `Payload` for a continued-as-new handler workflow. v1.31.0's
+/// Synthesize the failure `Payload` for a continued-as-new handler workflow. v1.32.0's
 /// `GetNexusCompletion` returns an internal error here; tokeira deliberately maps it to a
 /// `failed` completion so the caller resolves rather than hanging (documented deviation,
 /// nexus-async-completion task 1.1).
@@ -1663,9 +1663,9 @@ where
                             // Re-resolve the normal queue without the sticky
                             // offer's deployment fields. A Current change makes the
                             // old versioned sticky partition unavailable in
-                            // v1.31.0, and history retries on the newly routed normal
-                            // queue (`task_queue_partition_manager.go:1918-1930` and
-                            // `mutable_state_impl.go:9084-9093 @ v1.31.0`). Tokeira
+                            // v1.32.0, and history retries on the newly routed normal
+                            // queue (`task_queue_partition_manager.go:2212-2224` and
+                            // `mutable_state_impl.go:9765-9774 @ v1.32.0`). Tokeira
                             // performs the equivalent derived-routing decision here;
                             // no queue observation becomes authoritative state.
                             let normal = QueueKey {
@@ -2065,7 +2065,7 @@ pub(crate) async fn scan_completion_callbacks_at<R>(
             // lost invocation; normal close publication reaches this branch on
             // full passes. The attempt permit protects a first call still in flight.
             // Mirrors RegenerateTasks re-issuing an invocation for SCHEDULED:
-            // `components/callbacks/statemachine.go:76-96 @ v1.31.0`.
+            // `components/callbacks/statemachine.go:76-96 @ v1.32.0`.
             CallbackState::Scheduled => {}
             // `BackingOff` is re-fired only once its backoff deadline has passed.
             CallbackState::BackingOff => match callback.next_attempt_at {
@@ -2135,12 +2135,12 @@ pub(crate) async fn scan_completion_callbacks_at<R>(
         );
         // Retry deliveries must have the same concurrency shape as first-attempt
         // dispatch. A callback handler may wait until it has received every callback in
-        // a batch before replying to any of them (the v1.31.0 callbacks corpus does
+        // a batch before replying to any of them (the v1.32.0 callbacks corpus does
         // exactly this). Awaiting one HTTP exchange here would therefore prevent the
         // scanner from issuing the remaining callbacks and deadlock the batch. Temporal
         // executes each invocation task independently; spawn the derived delivery effect
         // just as `DispatchCompletionCallback` does above
-        // (`components/callbacks/executors.go @ v1.31.0`).
+        // (`components/callbacks/executors.go @ v1.32.0`).
         let callback = callback.clone();
         let publisher = RuntimeDispatchPublisher::clone(publisher);
         let run_key = entry.run_key;

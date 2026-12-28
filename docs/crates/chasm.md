@@ -33,7 +33,7 @@ A library registers behaviour for a task type through one of two traits, each bo
 to a single materializable root component:
 
 - `PureTaskHandler` validates, then mutates the component inside the fenced
-  transition. It mirrors `chasm/task.go` and `chasm/registrable_task.go @ v1.31.0`.
+  transition. It mirrors `chasm/task.go` and `chasm/registrable_task.go @ v1.32.0`.
 - `SideEffectTaskHandler` validates, then applies an external result through
   `on_outcome`. It deliberately omits upstream's side-effect `Execute`/`Discard`:
   the I/O belongs to a runtime executor, so the substrate stays pure.

@@ -744,7 +744,7 @@ async fn undecodable_token_is_bad_request_and_does_not_resolve() {
 async fn wrong_version_token_is_bad_request() {
     let runtime = FakeRuntime::new(Behavior::Accepted);
     // A well-formed `{v,d}` envelope carrying an unsupported version: the envelope parses
-    // but the version check fails (`DecodeCallbackToken` → InvalidArgument @ v1.31.0).
+    // but the version check fails (`DecodeCallbackToken` → InvalidArgument @ v1.32.0).
     let valid = encoded_token(RunKey::new(), "op-6", 23);
     let wrong_version = valid.replace("\"v\":1", "\"v\":2");
     assert_ne!(valid, wrong_version, "the version substitution took effect");

@@ -317,7 +317,7 @@ proptest! {
             WorkflowCommand::ScheduleActivity { .. } => {
                 let proto = workflow_command_to_proto(&cmd).unwrap();
                 let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
-                // v1.31.0 ensure-defaults the activity retry policy on decode —
+                // v1.32.0 ensure-defaults the activity retry policy on decode —
                 // activities always carry one (`EnsureDefaults`; see
                 // `grpc/translate.rs` `activity_retry_policy_with_defaults`). The
                 // generator authors `retry_policy: None`, so the round-trip is
@@ -501,7 +501,7 @@ proptest! {
         let proto = workflow_command_to_proto(&cmd).unwrap();
         let roundtrip = proto_command_to_workflow_command(proto, "").unwrap();
         // The eager-execution flag must survive the round-trip. The retry policy
-        // is ensure-defaulted on decode (v1.31.0: activities always carry one),
+        // is ensure-defaulted on decode (v1.32.0: activities always carry one),
         // so compare against the authored command with that default filled in.
         let mut expected = cmd.clone();
         if let WorkflowCommand::ScheduleActivity { retry_policy, .. } = &mut expected {
@@ -1538,7 +1538,7 @@ fn arb_workflow_command() -> impl Strategy<Value = WorkflowCommand> {
 }
 
 fn ensured_activity_retry_policy() -> tokeira_types::RetryPolicy {
-    // v1.31.0 `EnsureDefaults` for an omitted activity retry policy
+    // v1.32.0 `EnsureDefaults` for an omitted activity retry policy
     // (`common/retrypolicy/retry_policy.go`): InitialInterval 1s,
     // BackoffCoefficient 2.0, MaximumInterval 100×InitialInterval, MaximumAttempts
     // 0 (unlimited). Mirrors `grpc/translate.rs` `activity_retry_policy_with_defaults(None)`.

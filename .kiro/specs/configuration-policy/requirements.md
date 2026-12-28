@@ -4,8 +4,8 @@ Feature: Configuration Policy
 
 ## Introduction
 
-Tokeira claims observable compatibility with Temporal server v1.31.0 while deliberately
-offering a much smaller operator configuration surface. Temporal v1.31.0 defines hundreds
+Tokeira claims observable compatibility with Temporal server v1.32.0 while deliberately
+offering a much smaller operator configuration surface. Temporal v1.32.0 defines hundreds
 of production dynamic settings across its source tree plus a multi-service static YAML
 topology. Tokeira has a typed, strict `tokeirad.toml`, release-pinned behavioral constants,
 internally owned mechanical settings, public runtime policy APIs, and a feature-gated
@@ -17,12 +17,12 @@ This feature turns the owner-approved
 [`configuration-policy-proposal.md`](./reference/configuration-policy-proposal.md)
 into an executable product contract. Tokeira conforms to Temporal's observable configured
 behavior, not to Temporal's dynamic-configuration control plane or raw key spelling. Empty
-production configuration preserves stock v1.31.0 behavior for every supported compatibility
+production configuration preserves stock v1.32.0 behavior for every supported compatibility
 feature. Production variability remains typed and intentionally small.
 
-The compatibility authority is Temporal server `v1.31.0` under root `AGENTS.md §8`. The
+The compatibility authority is Temporal server `v1.32.0` under root `AGENTS.md §8`. The
 current Temporal denominator is
-[`temporal-configuration.md`](../../../docs/conformance/v1.31.0/temporal-configuration.md),
+[`temporal-configuration.md`](../../../docs/conformance/v1.32.0/temporal-configuration.md),
 which this feature corrects through a source-aware extraction of
 production setting declarations. Dynamic defaults and scopes were verified against
 production `New*Setting` declarations throughout the v1.31.0 source tree; public task-queue
@@ -294,14 +294,14 @@ as follows:
 ### Requirement 1: Govern Observable Configuration Compatibility
 
 **User Story:** As a compatibility owner, I want one configuration doctrine, so that
-Tokeira can match v1.31.0 behavior without reproducing Temporal's control plane.
+Tokeira can match v1.32.0 behavior without reproducing Temporal's control plane.
 
 #### Acceptance Criteria
 
 1. THE Compatibility Policy SHALL define Behavioral Compatibility as the governing
    configuration claim.
 2. THE Compatibility Policy SHALL exclude Configuration Mechanism Compatibility from
-   the v1.31.0 claim.
+   the v1.32.0 claim.
 3. WHEN Empty Configuration is loaded, THE Effective Policy SHALL select the Stock
    Default for every supported compatibility feature.
 4. IF a Tokeira default intentionally differs from a Stock Default, THEN THE
@@ -323,9 +323,9 @@ choice.
 
 1. THE Classification Ledger SHALL contain exactly one record for each unique
    production dynamic setting declared through a `New*Setting` constructor in the
-   Temporal v1.31.0 source tree.
+   Temporal v1.32.0 source tree.
 2. THE Classification Ledger SHALL contain one record for each relevant static
-   configuration field group in `common/config/config.go @ v1.31.0`.
+   configuration field group in `common/config/config.go @ v1.32.0`.
 3. THE Classification Ledger SHALL assign exactly one primary disposition to every
    record.
 4. THE Classification Ledger SHALL encode every field defined by the ledger-record
@@ -528,8 +528,10 @@ be exercised by the conformance campaign.
 
 1. THE Feature Catalog SHALL assign every vendored WorkflowService and OperatorService
    RPC to exactly one feature record.
-2. THE Feature Catalog SHALL distinguish the 121 RPCs in the v1.31.0 behavioral target
-   from the 8 RPCs present only in the newer vendored wire API.
+2. THE Feature Catalog SHALL count the 135 RPCs in the v1.32.0 behavioral target, 123 of
+   WorkflowService and 12 of OperatorService, and SHALL keep apart any RPC present only in
+   a newer vendored wire API. An RPC that v1.32.0 refuses by default counts too. Today the
+   vendored API is the one v1.32.0 ships, so no RPC is kept apart.
 3. THE Feature Catalog SHALL include public Temporal features whose observable surface
    is not fully represented by RPC ownership.
 4. THE Feature Catalog SHALL include every public Tokeira-Native Extension.
@@ -537,7 +539,7 @@ be exercised by the conformance campaign.
    policy table.
 6. THE Feature Catalog SHALL state the Tokeira support state separately from its
    default enablement.
-7. THE Feature Catalog SHALL state both the Temporal v1.31.0 default and the Tokeira
+7. THE Feature Catalog SHALL state both the Temporal v1.32.0 default and the Tokeira
    Empty Configuration default.
 8. WHERE an available feature is not enabled by default, THE Feature Catalog SHALL
    provide its exact Enablement Mechanism.
@@ -562,9 +564,9 @@ without mistaking historical deliberation for current product truth.
 
 #### Acceptance Criteria
 
-1. THE public v1.31.0 conformance `README.md` SHALL state the approved
+1. THE public v1.32.0 conformance `README.md` SHALL state the approved
    behavioral-compatibility doctrine.
-2. THE public v1.31.0 conformance `README.md` SHALL state the empty-configuration
+2. THE public v1.32.0 conformance `README.md` SHALL state the empty-configuration
    guarantee.
 3. THE supported-surface record SHALL describe `UpdateTaskQueueConfig` as durable only
    after durable enforcement lands.
@@ -573,7 +575,7 @@ without mistaking historical deliberation for current product truth.
 5. THE existing upstream configuration reference SHALL be renamed
    `temporal-configuration.md`.
 6. THE Temporal configuration reference SHALL enumerate every source-aware production
-   dynamic setting and every relevant static configuration group at v1.31.0.
+   dynamic setting and every relevant static configuration group at v1.32.0.
 7. THE repository SHALL contain a separate `tokeira-configuration.md` as the canonical
    operator-facing Tokeira configuration reference.
 8. THE Tokeira configuration reference SHALL enumerate every production configuration
@@ -595,16 +597,17 @@ without mistaking historical deliberation for current product truth.
 18. THE canonical example SHALL identify Tokeira-native extensions.
 19. THE canonical example SHALL warn that JWT issuer routing requires an exact match
     to the token's signed `iss` value.
-20. THE canonical example SHALL warn that the Nexus system callback URL must be
-    reachable from Nexus workers.
+20. THE canonical example SHALL state that only nodes connect to the Nexus system
+    callback URL, so that its loopback default also serves workers on other hosts.
 21. THE canonical example SHALL state that absent task-queue fairness policy preserves
     priority while disabling User Fairness.
 22. THE readiness documentation SHALL link the generated complete classification as
     evidence for the close-to-zero configuration claim.
-23. THE public v1.31.0 conformance folder SHALL retain `README.md`, `supported.md`,
+23. THE public v1.32.0 conformance folder SHALL retain `README.md`, `supported.md`,
     `excluded.md`, `temporal-configuration.md`, and `tokeira-configuration.md` as its
-    authoritative core.
-24. WHEN a release conformance report is published, THE public v1.31.0 conformance
+    authoritative core. THE folder of v1.31.0 SHALL stay as the record of the earlier
+    claim, and its `README.md` SHALL point to the new one.
+24. WHEN a release conformance report is published, THE public v1.32.0 conformance
     folder SHALL admit it as measured authoritative evidence.
 25. THE configuration policy Deliberation Record SHALL move to
     `.kiro/specs/configuration-policy/reference/configuration-policy-proposal.md`.

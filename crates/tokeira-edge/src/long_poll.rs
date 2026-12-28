@@ -158,25 +158,25 @@ impl PollJitter {
 }
 
 /// Time a task poll leaves before the caller's deadline to answer empty instead of letting
-/// that deadline fire. v1.31.0 applies the same second twice: the frontend answers empty
+/// that deadline fire. v1.32.0 applies the same second twice: the frontend answers empty
 /// at once when less than this remains (`longPollTailRoom`,
-/// `service/frontend/workflow_handler.go @ v1.31.0`), and matching ends the wait this long
+/// `service/frontend/workflow_handler.go @ v1.32.0`), and matching ends the wait this long
 /// before the deadline (`returnEmptyTaskTimeBudget`,
-/// `service/matching/physical_task_queue_manager.go @ v1.31.0`).
+/// `service/matching/physical_task_queue_manager.go @ v1.32.0`).
 pub(crate) const TASK_POLL_TAIL_ROOM: Duration = Duration::from_secs(1);
 
 /// Least time a task poll's caller deadline may leave when the poll is admitted:
-/// v1.31.0's `MinLongPollTimeout` (`common/constants.go:36 @ v1.31.0`).
+/// v1.32.0's `MinLongPollTimeout` (`common/constants.go:42 @ v1.32.0`).
 pub(crate) const MIN_TASK_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Refuse a task poll whose caller set no deadline with v1.31.0's `InvalidArgument`
+/// Refuse a task poll whose caller set no deadline with v1.32.0's `InvalidArgument`
 /// "Context timeout is not set." (`ValidateLongPollContextTimeoutIsSet`,
-/// `common/util.go:637-651 @ v1.31.0`), and one whose deadline leaves less than
+/// `common/util.go:663-677 @ v1.32.0`), and one whose deadline leaves less than
 /// [`MIN_TASK_POLL_TIMEOUT`] with its `FailedPrecondition` "Context timeout is too short."
-/// (`ValidateLongPollContextTimeout`, `common/util.go:612-633 @ v1.31.0`).
+/// (`ValidateLongPollContextTimeout`, `common/util.go:638-659 @ v1.32.0`).
 ///
-/// v1.31.0's workflow, activity and Nexus poll handlers make this check first
-/// (`service/frontend/workflow_handler.go:1017,1287,5943 @ v1.31.0`), once interceptors
+/// v1.32.0's workflow, activity and Nexus poll handlers make this check first
+/// (`service/frontend/workflow_handler.go:1071,1341,6287 @ v1.32.0`), once interceptors
 /// such as namespace validation, authorization and the concurrent-poll limit have run.
 /// Callers therefore make it straight after the poll takes its place under
 /// [`LongPollGate`], before the poll records its worker, heartbeats or poller. The
@@ -204,8 +204,8 @@ pub(crate) fn validate_task_poll_timeout(
 }
 
 /// A long poll's wait: `Min(caller_remaining - buffer, timeout)`, floored at zero, or the
-/// full `timeout` when the caller sent no deadline. This is v1.31.0's
-/// `contextutil.WithDeadlineBuffer` (`common/contextutil/deadline.go @ v1.31.0`): with no
+/// full `timeout` when the caller sent no deadline. This is v1.32.0's
+/// `contextutil.WithDeadlineBuffer` (`common/contextutil/deadline.go @ v1.32.0`): with no
 /// parent deadline the buffer is not reserved, because nothing will fire after the wait.
 pub(crate) fn long_poll_budget(
     caller_remaining: Option<Duration>,
@@ -222,10 +222,10 @@ pub(crate) fn long_poll_budget(
 ///
 /// With a caller deadline the wait ends [`TASK_POLL_TAIL_ROOM`] before it, capped at
 /// `timeout`; with none, after `timeout`. When no more than the tail room remains the
-/// poll answers empty without waiting — v1.31.0's frontend returns an empty response
+/// poll answers empty without waiting — v1.32.0's frontend returns an empty response
 /// once `now + longPollTailRoom` passes the deadline, and matching's buffered wait is zero
 /// at exactly one second, so both boundaries answer empty
-/// (`service/frontend/workflow_handler.go`, `contextNearDeadline` @ v1.31.0). An empty
+/// (`service/frontend/workflow_handler.go`, `contextNearDeadline` @ v1.32.0). An empty
 /// answer is a success the SDK re-polls at once; an expired deadline is an error it backs
 /// off from.
 pub(crate) fn task_poll_deadline(
@@ -258,10 +258,10 @@ pub(crate) fn task_poll_deadline(
 /// what the whole process holds open.
 ///
 /// Each poll handler takes its place straight after namespace validation and
-/// authorization, before any check of the poll's own. That is where both releases count
+/// authorization, before any check of the poll's own. That is where v1.32.0 counts
 /// a poll: the limiter interceptor runs after the namespace-validation, authorization and
 /// namespace-state interceptors and before the handler
-/// (`service/frontend/fx.go:265-277 @ v1.31.0`, `:294-306 @ v1.32.0`). A poll over the cap
+/// (`service/frontend/fx.go:294-306 @ v1.32.0`). A poll over the cap
 /// is therefore refused whatever its deadline or task queue, and before it records a
 /// heartbeat, a polled deployment or a poller, or claims a task.
 ///

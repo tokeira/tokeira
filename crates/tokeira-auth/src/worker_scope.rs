@@ -283,8 +283,8 @@ pub enum WorkerTarget<'a> {
     ///
     /// The namespace is the whole target. A by-ID request never produces this
     /// shape: it names no namespace for the scope to match, exactly as
-    /// v1.31.0 takes the authorization namespace from the request's
-    /// `namespace` field alone (`common/authorization/interceptor.go:161`).
+    /// v1.32.0 takes the authorization namespace from the request's
+    /// `namespace` field alone (`common/authorization/interceptor.go:164`).
     Namespace,
     /// One normal task queue, used by readiness and shutdown.
     TaskQueue {

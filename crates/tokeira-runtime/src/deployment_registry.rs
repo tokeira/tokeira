@@ -110,16 +110,16 @@ const VERSION_REACTIVATION_ENABLED: bool = true;
 const TASK_ADD_RATE_WINDOW: Duration = Duration::seconds(30);
 /// Reserved version string for unversioned workers; a `version` field carrying this
 /// (or empty) resolves to a nil Version rather than a real `(deployment, build_id)`
-/// pair (`common/worker_versioning/worker_versioning.go:1103 @ v1.31.0`).
+/// pair (`common/worker_versioning/worker_versioning.go:1231 @ v1.32.0`).
 const UNVERSIONED_VERSION_SENTINEL: &str = "__unversioned__";
 
 /// Request-id prefix stamped on deployments and versions created lazily by a
 /// versioned worker poll (rather than an explicit `CreateWorkerDeployment`).
 ///
-/// v1.31.0 uses this prefix so a later explicit create that collides with an
+/// v1.32.0 uses this prefix so a later explicit create that collides with an
 /// auto-created deployment can report the "(auto-created from worker polls)"
-/// provenance (`service/worker/workerdeployment/util.go:108` +
-/// `client.go:1230 @ v1.31.0`).
+/// provenance (`service/worker/workerdeployment/util.go:110` +
+/// `client.go:1296 @ v1.32.0`).
 const AUTO_CREATE_REQUEST_ID_PREFIX: &str = "_auto_create_";
 
 #[cfg(not(feature = "conformance"))]
@@ -1059,7 +1059,7 @@ impl DeploymentRegistry {
     ///
     /// Continue-as-New uses absence as a normal non-inheritance decision,
     /// unlike explicit pinned admission, which maps it to FAILED_PRECONDITION.
-    /// Both paths share v1.31.0's positive/negative membership cache so their
+    /// Both paths share v1.32.0's positive/negative membership cache so their
     /// observations have the same staleness window.
     pub(crate) async fn version_has_workflow_task_queue(
         &self,
@@ -1524,7 +1524,7 @@ impl DeploymentRegistry {
 
     /// Apply a drainage-status update for one version, mirroring the
     /// `sync-drainage-status` signal handled by Temporal's version entity
-    /// workflow (`service/worker/workerdeployment/version_workflow.go:119 @ v1.31.0`).
+    /// workflow (`service/worker/workerdeployment/version_workflow.go:120 @ v1.32.0`).
     ///
     /// Tokeira presents the version entity-workflow *surface* (callers can signal
     /// `temporal-sys-worker-deployment-version:<name>.<build>`), but backs it with
@@ -1552,7 +1552,7 @@ impl DeploymentRegistry {
                 return Ok(RegistryMutation::Unchanged(()));
             }
             // A Current or Ramping version cannot be draining; the entity workflow
-            // drops a late drainage signal in that case (`version_workflow.go:127`).
+            // drops a late drainage signal in that case (`version_workflow.go:128`).
             let is_routing = matches!(
                 &record.routing_config.current_version,
                 Some(version) if version.build_id == build_id
@@ -2081,7 +2081,7 @@ impl DeploymentRegistry {
                 .map_err(RegistryError::from_storage_error)?
             else {
                 // Deleting an absent deployment is a success no-op, not NOT_FOUND
-                // (`client.go:1089 @ v1.31.0`).
+                // (`client.go:1155 @ v1.32.0`).
                 return Ok(());
             };
 
@@ -2198,8 +2198,8 @@ impl DeploymentRegistry {
 
         let key = cmd.key();
         // Default an empty request_id to a generated UUID so the dedupe set always has a
-        // stable key, matching the server-side defaulting in `workflow_handler.go:185 @
-        // v1.31.0`.
+        // stable key, matching the server-side defaulting in `workflow_handler.go:198 @
+        // v1.32.0`.
         let effective_request_id = effective_request_id(&cmd.request_id, self.identities.as_ref());
         let max_versions = max_versions_per_deployment();
         let created = self
@@ -2207,7 +2207,7 @@ impl DeploymentRegistry {
                 // Versions are only created under an existing parent deployment — Temporal
                 // uses plain update (not update-with-start) here, so a missing parent is
                 // NOT_FOUND rather than an implicit deployment create
-                // (`client.go:1238` + `util.go updateWorkflow @ v1.31.0`).
+                // (`client.go:1304` + `util.go updateWorkflow @ v1.32.0`).
                 let Some(record) = loaded else {
                     return Err(RegistryError::NotFound);
                 };
@@ -3459,7 +3459,7 @@ impl RegisterPolledDeployment {
 /// `current_version`/`ramping_version` are `None` when the task queue routes to
 /// unversioned workers (no current/ramping version includes it); the edge renders
 /// the deprecated string form of a nil current as `__unversioned__` and a nil
-/// ramping as empty, matching `task_queue_partition_manager.go:976 @ v1.31.0`.
+/// ramping as empty, matching `task_queue_partition_manager.go:1264 @ v1.32.0`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TaskQueueVersioningView {
     /// Current version routing this task queue, or `None` for unversioned.
@@ -3895,10 +3895,10 @@ pub fn format_legacy_version_string(
 
 /// Format the structured v0.32 deployment-version identity used by current APIs.
 ///
-/// v1.31.0 retains the dot-separated deprecated string field, but public errors
+/// v1.32.0 retains the dot-separated deprecated string field, but public errors
 /// from the v0.32 version-management RPCs render `<deployment>:<build>` via
 /// `WorkerDeploymentVersionToStringV32` (`service/worker/workerdeployment/util.go
-/// @ v1.31.0`). Keeping the formatter separate prevents legacy wire fields from
+/// @ v1.32.0`). Keeping the formatter separate prevents legacy wire fields from
 /// silently changing representation.
 pub fn format_external_version_string(
     deployment_name: &DeploymentName,
@@ -3936,9 +3936,9 @@ pub fn parse_legacy_version_string(
         return Ok(None);
     }
 
-    // v1.31.0 accepts both `<deployment>.<build_id>` and `<deployment>:<build_id>`;
+    // v1.32.0 accepts both `<deployment>.<build_id>` and `<deployment>:<build_id>`;
     // a string with neither delimiter is malformed
-    // (`common/worker_versioning/worker_versioning.go:1103 @ v1.31.0`).
+    // (`common/worker_versioning/worker_versioning.go:1231 @ v1.32.0`).
     let Some((deployment, build_id)) = version.split_once('.').or_else(|| version.split_once(':'))
     else {
         return Err(RegistryError::InvalidArgument(format!(
@@ -4027,7 +4027,7 @@ fn task_queue_limit_error(task_queue: &str, max_task_queues: usize) -> RegistryE
 ///
 /// Temporal tries Versions in ascending creation order when an add reaches the
 /// configured cap. The internal deletion bypasses manager identity but retains
-/// routing, active-poller, and drainage gates (`workflow.go:1485-1504 @ v1.31.0`).
+/// routing, active-poller, and drainage gates (`workflow.go:1574-1593 @ v1.32.0`).
 /// Selection and removal happen inside the caller's CAS closure so a racing write
 /// causes the entire delete-plus-insert decision to be re-evaluated.
 ///
@@ -4243,9 +4243,9 @@ fn due_drainage_build_ids(
             {
                 return None;
             }
-            // v1.31.0 distinguishes the first check by equal changed/checked
+            // v1.32.0 distinguishes the first check by equal changed/checked
             // timestamps: visibility gets one grace period to catch up; later checks
-            // use the regular refresh interval (`version_workflow.go:1020-1052`).
+            // use the regular refresh interval (`version_workflow.go:1086-1118`).
             let interval = if info.last_checked_time == info.last_changed_time {
                 visibility_grace_period
             } else {
@@ -4801,9 +4801,9 @@ fn effective_request_id(
 }
 
 /// Whether a deployment record was created lazily by a versioned worker poll
-/// rather than an explicit `CreateWorkerDeployment`. v1.31.0 keys this off the
+/// rather than an explicit `CreateWorkerDeployment`. v1.32.0 keys this off the
 /// stored create request id carrying [`AUTO_CREATE_REQUEST_ID_PREFIX`]
-/// (`client.go:1228 @ v1.31.0`).
+/// (`client.go:1294 @ v1.32.0`).
 fn is_auto_created(record: &StoredWorkerDeployment) -> bool {
     record
         .create_request_ids
@@ -4925,7 +4925,7 @@ fn validate_manager_identity(
 
 fn clamp_page_size(page_size: i32) -> usize {
     // Non-positive and over-max page sizes are clamped to the server max rather than
-    // rejected, matching `workflow_handler.go:4078 @ v1.31.0`.
+    // rejected, matching `workflow_handler.go:4195 @ v1.32.0`.
     match usize::try_from(page_size) {
         Ok(size) if (1..=MAX_DEPLOYMENT_PAGE_SIZE).contains(&size) => size,
         _ => MAX_DEPLOYMENT_PAGE_SIZE,
@@ -7773,7 +7773,7 @@ mod tests {
                             // A nil target with percentage > 0 ramps to *unversioned*
                             // workers (distinct from a nil target at 0%, which clears the
                             // ramp). It collides with an unversioned (nil) current and is
-                            // rejected with FAILED_PRECONDITION (workflow.go @ v1.31.0).
+                            // rejected with FAILED_PRECONDITION (workflow.go @ v1.32.0).
                             let to_unversioned = target.is_none() && percentage > 0.0;
                             if to_unversioned && current.is_none() {
                                 let error = result.unwrap_err();
@@ -8764,7 +8764,7 @@ mod tests {
                 )
                 .await
                 .is_err(),
-            "a worker poll does not invalidate v1.31.0's negative membership cache"
+            "a worker poll does not invalidate v1.32.0's negative membership cache"
         );
 
         clock.advance(Duration::seconds(1));

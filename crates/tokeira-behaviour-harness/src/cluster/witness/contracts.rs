@@ -393,7 +393,7 @@ pub(super) fn check(
             };
         }
         // A closed, distinct current reset participant carries a new persistence
-        // version but no public change (service/history/ndc/workflow_resetter.go:391-428 @ v1.31.0).
+        // version but no public change (service/history/ndc/workflow_resetter.go:458-495 @ v1.32.0).
         let unchanged_current = !required.contains(&current)
             && after.get(&current).is_some_and(|image| {
                 image.status == before.status

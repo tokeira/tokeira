@@ -26,12 +26,12 @@ pub struct WorkflowRuleRecord {
     pub actions: Vec<WorkflowRuleAction>,
     /// Time after which automatic evaluation ignores the rule.
     ///
-    /// Expiration does not itself delete the record. Temporal v1.31.0 retains expired namespace
+    /// Expiration does not itself delete the record. Temporal v1.32.0 retains expired namespace
     /// entries for CRUD reads and considers them only for capacity eviction.
     pub expiration_time: Option<OffsetDateTime>,
 }
 
-/// Supported Workflow Rule trigger variants at the v1.31.0 compatibility target.
+/// Supported Workflow Rule trigger variants at the v1.32.0 compatibility target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkflowRuleTrigger {
     /// Evaluate the SQL-like predicate against an activity about to start.
@@ -39,16 +39,16 @@ pub enum WorkflowRuleTrigger {
         /// Activity predicate preserved exactly as supplied by the caller.
         predicate: String,
     },
-    /// A newer or unknown trigger that v1.31.0 cannot execute.
+    /// A newer or unknown trigger that v1.32.0 cannot execute.
     Unsupported,
 }
 
-/// Supported Workflow Rule action variants at the v1.31.0 compatibility target.
+/// Supported Workflow Rule action variants at the v1.32.0 compatibility target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkflowRuleAction {
     /// Pause the matching activity before dispatch.
     ActivityPause,
-    /// A newer or unknown action that v1.31.0 cannot execute.
+    /// A newer or unknown action that v1.32.0 cannot execute.
     Unsupported,
 }
 

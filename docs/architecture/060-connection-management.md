@@ -136,7 +136,7 @@ An operation is admitted only while the node holds a connection for it, and a co
 
 An admission travels with its connection. When an operation finishes, its admission is released only once the connection is back on the ready stack or retired. When its caller gives up in the middle of a statement, or a checkout's ping is cut short, the admission is released only once the settler has returned or closed the connection, at most five seconds later. Until then other callers wait in line. If the admission came back first, the next caller of that class could be admitted while the connection it needs is still on its way back, and find the reservoir empty.
 
-An empty reservoir reaches the client as `RESOURCE_EXHAUSTED`, with cause `RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT` and scope `RESOURCE_EXHAUSTED_SCOPE_SYSTEM`: the director marks the error `PersistenceCapacityExhausted`, and the frontend answers it the way Temporal answers a persistence rate limit (`common/persistence/persistence_rate_limited_clients.go` @ v1.31.0). SDKs retry it with backoff.
+An empty reservoir reaches the client as `RESOURCE_EXHAUSTED`, with cause `RESOURCE_EXHAUSTED_CAUSE_PERSISTENCE_LIMIT` and scope `RESOURCE_EXHAUSTED_SCOPE_SYSTEM`: the director marks the error `PersistenceCapacityExhausted`, and the frontend answers it the way Temporal answers a persistence rate limit (`common/persistence/persistence_rate_limited_clients.go` @ v1.32.0). SDKs retry it with backoff.
 
 The classes match the runtime `DbClass` enum:
 

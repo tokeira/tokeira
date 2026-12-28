@@ -602,7 +602,7 @@ pub fn derive_close_intents(
     // A historical reset link alone does not suppress a later ordinary close.
     // Temporal checks the terminating identity as well as the link; the pinned
     // AllowResetWithPendingChildren default is true (transfer_queue_active_task_executor.go,
-    // ndc/workflow_resetter.go, common/dynamicconfig/constants.go @ v1.31.0).
+    // ndc/workflow_resetter.go, common/dynamicconfig/constants.go @ v1.32.0).
     let reset_termination = matches!(&terminal.kind,
         HistoryEventKind::WorkflowExecutionTerminated { identity, .. } if identity == "history-resetter");
     if !(reset_termination && state.reset_run_id.is_some()) {
@@ -682,7 +682,7 @@ pub fn derive_close_intents(
             } => new_execution_run_id.is_some(),
             _ => false,
         };
-        // transfer_queue_active_task_executor.go @ v1.31.0: a retry/cron/CAN
+        // transfer_queue_active_task_executor.go @ v1.32.0: a retry/cron/CAN
         // intermediate close must not resolve the parent's pending child.
         if let Some(parent_run) = state.parent_run_key
             && !continues

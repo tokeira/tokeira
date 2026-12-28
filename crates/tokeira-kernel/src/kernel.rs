@@ -91,10 +91,10 @@ mod reset;
 pub use reset::{ReappliedEvent, ResetFork};
 
 /// Pinned schedule-to-start timeout for a SPECULATIVE workflow task dispatched
-/// on the normal task queue — v1.31.0's `SpeculativeWorkflowTaskScheduleToStart
+/// on the normal task queue — v1.32.0's `SpeculativeWorkflowTaskScheduleToStart
 /// Timeout = 5 * time.Second` (chosen to match the sticky queue's 5s default so
 /// a lost speculative task reschedules a normal attempt-1 task,
-/// service/history/tasks/workflow_task_timer.go:14-19 @ v1.31.0).
+/// service/history/tasks/workflow_task_timer.go:14-19 @ v1.32.0).
 const SPECULATIVE_WFT_SCHEDULE_TO_START_TIMEOUT: Duration = Duration::seconds(5);
 
 /// SQL stores task identity as a signed BIGINT. Reserve exhaustion before any
@@ -135,9 +135,9 @@ fn renew_pending_workflow_task_incarnation(
 
 /// Derive the completion-callback outcome from a run's terminal event.
 ///
-/// Mirrors v1.31.0's `GetNexusCompletion`, which switches on the workflow
+/// Mirrors v1.32.0's `GetNexusCompletion`, which switches on the workflow
 /// completion event type to build the Nexus completion
-/// (`service/history/workflow/mutable_state_impl.go @ v1.31.0`): completed → the
+/// (`service/history/workflow/mutable_state_impl.go @ v1.32.0`): completed → the
 /// first result payload; failed → the failure; canceled → cancellation details;
 /// terminated/timed-out → a synthesized failure (synthesis happens in the runtime,
 /// so the kernel only marks the variant). A continuation close yields `None`:
@@ -145,7 +145,7 @@ fn renew_pending_workflow_task_incarnation(
 /// successor instead of completing them. This is the split enforced by
 /// `ApplyWorkflowExecutionContinuedAsNewEvent`, `ApplyWorkflowExecutionFailedEvent`,
 /// and `ApplyWorkflowExecutionTimedoutEvent`
-/// (`service/history/workflow/mutable_state_impl.go @ v1.31.0`). Any other
+/// (`service/history/workflow/mutable_state_impl.go @ v1.32.0`). Any other
 /// non-terminal event also yields `None`.
 ///
 /// Public so the runtime's completion-callback retry scanner re-derives a re-fired
@@ -278,7 +278,7 @@ fn positive_start_delay(delay: Option<time::Duration>) -> Option<time::Duration>
     delay.filter(|delay| *delay > time::Duration::ZERO)
 }
 
-/// Minimal interval between continue-as-new generations, the v1.31.0
+/// Minimal interval between continue-as-new generations, the v1.32.0
 /// `WorkflowIdReuseMinimalInterval` default (1s). Not an override — the DEFAULT.
 const CONTINUE_AS_NEW_MIN_INTERVAL: time::Duration = time::Duration::seconds(1);
 
@@ -592,7 +592,7 @@ impl BasicKernel {
     /// durable kernel state from already-recorded history events, plus the
     /// non-historical envelope fields supplied by [`ReplayContext`].
     /// The used-versions list starts empty and ready, and gains each replayed
-    /// completion's version, untrimmed, as v1.31.0's reset rebuild does
+    /// completion's version, untrimmed, as v1.32.0's reset rebuild does
     /// (`used-deployment-versions` criterion 2.4).
     pub fn replay_history_prefix(
         &self,
@@ -830,7 +830,7 @@ impl BasicKernel {
         // start the first WFT for an inline worker. This is intentionally a
         // one-way clamp: a rejected candidate can never become accepted here
         // (`startworkflow/api.go:144-157` and `create_workflow_util.go`
-        // @ v1.31.0).
+        // @ v1.32.0).
         let eager_execution_accepted = req.eager_execution_accepted
             && !(req.parent_run_key.is_some() && req.continued_execution_run_id.is_none())
             && positive_start_delay(req.workflow_start_delay).is_none()
@@ -954,7 +954,7 @@ impl BasicKernel {
         let mut builder = TransitionBuilder::new(initial, req.now, req.request.principal.clone());
         // Transfer confirms Started in the parent before creating the child's
         // first task (processStartChildExecution,
-        // service/history/transfer_queue_active_task_executor.go @ v1.31.0).
+        // service/history/transfer_queue_active_task_executor.go @ v1.32.0).
         // Successors already belong to a confirmed chain and need no new gate.
         if let Some(parent_run_key) = req.parent_run_key
             && req.continued_execution_run_id.is_none()
@@ -1024,7 +1024,7 @@ impl BasicKernel {
         // (just emitted, so it is `last_event_id`). Recorded for
         // DescribeWorkflowExecution.WorkflowExtendedInfo.request_id_infos and for
         // the already-started error detail on a later conflicting start
-        // (`WorkflowExecutionInfo.request_ids @ v1.31.0`). The request id was
+        // (`WorkflowExecutionInfo.request_ids @ v1.32.0`). The request id was
         // moved into the started event above, so reuse the captured copy.
         builder.state.request_id_infos.insert(
             start_request_id,
@@ -1207,7 +1207,7 @@ impl BasicKernel {
             eager_execution_accepted: false,
         ));
         // Every started event records its request for Describe and subsequent
-        // start deduplication (service/history/workflow/mutable_state_impl.go:2795-2796 @ v1.31.0).
+        // start deduplication (service/history/workflow/mutable_state_impl.go:2995-2996 @ v1.32.0).
         builder.state.request_id_infos.insert(
             req.request.request_id.0.clone(),
             RequestIdInfo {
@@ -1224,10 +1224,10 @@ impl BasicKernel {
             request_id: req.request.request_id.0,
             identity: req.request.caller_identity,
         });
-        // The new run's count starts at its own signal, which v1.31.0 records
+        // The new run's count starts at its own signal, which v1.32.0 records
         // before it checks the count, so a signal-with-start that starts a run
-        // is never refused at the fixed limit (`create_workflow_util.go:76-88`;
-        // `signal_with_start_workflow.go:85-94 @ v1.31.0`).
+        // is never refused at the fixed limit (`create_workflow_util.go:76-89`;
+        // `signal_with_start_workflow.go:106-115 @ v1.32.0`).
         builder.state.signal_count = 1;
         if let Some(delay) = positive_start_delay(req.workflow_start_delay) {
             let timer = TimerState {
@@ -1251,10 +1251,10 @@ impl BasicKernel {
     /// raised + accepted in `.kiro/specs/api-conformance-multi-operation`;
     /// the `SignalWithStart` atomicity precedent). The start applies exactly
     /// as a standalone start (same events, same first WFT); the admission is
-    /// pure state — v1.31.0 writes no update event here, and the first
+    /// pure state — v1.32.0 writes no update event here, and the first
     /// workflow task delivers the update
     /// (`workflowLeaseCallback` admission before the persistence write,
-    /// multioperation/api.go @ v1.31.0).
+    /// multioperation/api.go @ v1.32.0).
     fn apply_start_and_update(
         &self,
         loaded: LoadedRun,
@@ -1270,8 +1270,8 @@ impl BasicKernel {
     /// "at most one outstanding WFT" invariant comment below.
     fn apply_signal(&self, loaded: LoadedRun, req: SignalRequest) -> Result<Transition, Reject> {
         let state = expect_open(loaded)?;
-        // v1.31.0 refuses a signal once the run has recorded the limit's worth
-        // (`ValidateSignal`, `signal_workflow_util.go:53-61 @ v1.31.0`). A
+        // v1.32.0 refuses a signal once the run has recorded the limit's worth
+        // (`ValidateSignal`, `signal_workflow_util.go:53-61 @ v1.32.0`). A
         // duplicate of a request the run already applied is answered before
         // this by the caller, which looks the request id up after the refusal,
         // since Tokeira's store checks request ids only at commit
@@ -1280,10 +1280,10 @@ impl BasicKernel {
             return Err(Reject::SignalLimitExceeded);
         }
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
-        // Counted on admission, buffered or not: v1.31.0 applies the count when
+        // Counted on admission, buffered or not: v1.32.0 applies the count when
         // it adds the event, not when it flushes a buffered one
-        // (`AddWorkflowExecutionSignaledEvent`, `mutable_state_impl.go:5635-5668
-        // @ v1.31.0`).
+        // (`AddWorkflowExecutionSignaledEvent`, `mutable_state_impl.go:6127-6161
+        // @ v1.32.0`).
         builder.state.signal_count = builder.state.signal_count.saturating_add(1);
         // The dedupe op is emitted at *admission* even when the event is
         // buffered below: idempotency of `SignalWorkflowExecution` is anchored
@@ -1325,8 +1325,8 @@ impl BasicKernel {
         // has ever existed) records the signal but does NOT create a workflow
         // task; the backoff timer schedules the first WFT when it fires
         // (`CreateWorkflowTask := !IsWorkflowPendingOnWorkflowTaskBackoff`,
-        // signalworkflow/api.go:70-74 + mutable_state_impl.go:2368-2374
-        // @ v1.31.0).
+        // signalworkflow/api.go:75-79 + mutable_state_impl.go:2532-2538
+        // @ v1.32.0).
         if builder.state.pending_workflow_task.is_none()
             && !builder
                 .state
@@ -1351,9 +1351,9 @@ impl BasicKernel {
             return Err(Reject::DuplicateUpdateId(req.update_id));
         }
         // A client's retry of an update whose request a restart lost is a new
-        // update: v1.31.0 finds no update for the id after its reload and
+        // update: v1.32.0 finds no update for the id after its reload and
         // creates one (`FindOrCreate`, `update/registry.go:226-236, 461-480 @
-        // v1.31.0`). Only the runtime knows the request was lost, so it says
+        // v1.32.0`). Only the runtime knows the request was lost, so it says
         // so with `readmit`; by now the retry's own request is held, and the
         // id is still admitted. An update its event delivers is never lost.
         let readmitted = req.readmit
@@ -1362,14 +1362,14 @@ impl BasicKernel {
         if state.admitted_updates.contains(&req.update_id) && !readmitted {
             return Err(Reject::DuplicateUpdateId(req.update_id));
         }
-        // A new id meets v1.31.0's update limits, in its order: in flight,
+        // A new id meets v1.32.0's update limits, in its order: in flight,
         // total, then payload (`FindOrCreate` then `Admit`,
-        // `update/registry.go:226-236`, `update/update.go:301-311 @ v1.31.0`).
+        // `update/registry.go:226-236`, `update/update.go:320-330 @ v1.32.0`).
         // In flight are the run's accepted and admitted updates. The runtime
         // forgot its lost updates before this command, so the admitted ones are
         // those whose requests the owner holds and those an event delivers:
-        // v1.31.0's `len(r.updates)` after a reload (`update/registry.go:189-204,
-        // 367-369 @ v1.31.0`). A re-admitted update is the one being admitted,
+        // v1.32.0's `len(r.updates)` after a reload (`update/registry.go:189-204,
+        // 367-369 @ v1.32.0`). A re-admitted update is the one being admitted,
         // so it is left out.
         let in_flight =
             state.admitted_updates.len() - usize::from(readmitted) + state.pending_updates.len();
@@ -1404,17 +1404,17 @@ impl BasicKernel {
         if builder.state.pending_workflow_task.is_none() {
             // Owner amendment F3 (spec speculative-wft K2): buffered events
             // with NO pending WFT at the update call site is an
-            // INCONSISTENCY, not a downgrade case — v1.31.0 treats a
+            // INCONSISTENCY, not a downgrade case — v1.32.0 treats a
             // non-speculative schedule result here as
             // `ErrWorkflowTaskStateInconsistent`
-            // (updateworkflow/api.go:180-186).
+            // (updateworkflow/api.go:191-197).
             if !builder.state.buffered_events.is_empty() {
                 return Err(Reject::WorkflowTaskStateInconsistent);
             }
             // An update with no pending WFT creates a SPECULATIVE task: no
             // persisted events, direct-to-matching dispatch; the completion
             // decides drop vs late materialization
-            // (updateworkflow/api.go:171-186 @ v1.31.0).
+            // (updateworkflow/api.go:182-197 @ v1.32.0).
             builder.schedule_speculative_workflow_task();
         }
 
@@ -1466,9 +1466,9 @@ impl BasicKernel {
             links: req.links,
         };
         // `cancel_requested` flips at admission even when the event buffers:
-        // v1.31.0 mutates the execution info immediately while the event sits
-        // in the buffer (`ReplicateWorkflowExecutionCancelRequestedEvent`,
-        // mutable_state_impl.go @ v1.31.0).
+        // v1.32.0 mutates the execution info immediately while the event sits
+        // in the buffer (`ApplyWorkflowExecutionCancelRequestedEvent`,
+        // mutable_state_impl.go:5007-5012 @ v1.32.0).
         builder.state.cancel_requested = true;
         // Buffered while a WFT is started; otherwise appended after a
         // scheduled speculative task converts, like a signal.
@@ -1479,9 +1479,9 @@ impl BasicKernel {
         {
             // Cancellation can create the first task before parent confirmation:
             // service/history/api/requestcancelworkflow/api.go:82-86 and
-            // service/history/api/update_workflow_util.go:80-90 @ v1.31.0.
+            // service/history/api/update_workflow_util.go:80-90 @ v1.32.0.
             // A later first-task release is then a no-op, as in
-            // service/history/api/scheduleworkflowtask/api.go:40-44 @ v1.31.0.
+            // service/history/api/scheduleworkflowtask/api.go:40-44 @ v1.32.0.
             // Keep the original delay timer, just as for a non-child cancellation.
             if let Some(gate) = builder
                 .state
@@ -1504,7 +1504,7 @@ impl BasicKernel {
     /// When a WFT is started, it is force-failed first (cause
     /// `ForceCloseCommand`) and buffered events flush before the terminated
     /// event, matching `TerminateWorkflow`
-    /// (`service/history/workflow/util.go:115 @ v1.31.0`).
+    /// (`service/history/workflow/util.go:107 @ v1.32.0`).
     fn apply_terminate(
         &self,
         loaded: LoadedRun,
@@ -1524,7 +1524,7 @@ impl BasicKernel {
 
     /// Force-close-then-terminate driven by `RespondWorkflowTaskFailed` with
     /// cause `GRPC_MESSAGE_TOO_LARGE`
-    /// (`respondworkflowtaskfailed/api.go:88 @ v1.31.0`): instead of the WFT
+    /// (`respondworkflowtaskfailed/api.go:88 @ v1.32.0`): instead of the WFT
     /// retry path, the started WFT is failed with `ForceCloseCommand`,
     /// buffered events flush, and the run terminates. Fencing matches the
     /// WFT-failed path so a stale task token is rejected (spec:
@@ -1891,7 +1891,7 @@ impl BasicKernel {
                     .activities
                     .get_mut(&activity_id)
                     .expect("selected activity must exist");
-                // v1.31.0 skips already-unpaused matches rather than failing
+                // v1.32.0 skips already-unpaused matches rather than failing
                 // the whole type-targeted request
                 // (`processUnpauseActivityRequest`, unpauseactivity/api.go).
                 if activity.pause_info.is_none() {
@@ -1907,7 +1907,7 @@ impl BasicKernel {
                 }
                 if req.reset_heartbeat {
                     // Details and their time clear together
-                    // (`UnpauseActivity`, activity.go:401-404 @ v1.31.0).
+                    // (`UnpauseActivity`, activity.go:404-407 @ v1.32.0).
                     activity.heartbeat_details = None;
                     activity.last_heartbeat_at = None;
                 }
@@ -1965,8 +1965,8 @@ impl BasicKernel {
                 if req.reset_heartbeat {
                     // The current running instance may continue heartbeating;
                     // retry preparation consumes this flag and clears details
-                    // for the next instance (activity.go:63-97,286-379 @
-                    // v1.31.0).
+                    // for the next instance (activity.go:59-90,279-378 @
+                    // v1.32.0).
                     activity.reset_heartbeats = true;
                 }
 
@@ -1983,7 +1983,7 @@ impl BasicKernel {
                     );
                     // Restoring options invalidates their timers separately
                     // from any scheduled-reset regeneration
-                    // (`ResetActivity`, activity.go:326-343 @ v1.31.0).
+                    // (`ResetActivity`, activity.go:321-338 @ v1.32.0).
                     activity.invalidate_offer();
                 }
 
@@ -2004,7 +2004,7 @@ impl BasicKernel {
                         // No worker owns a scheduled activity, so there is no
                         // current-instance heartbeat stream to preserve; the
                         // details and their time clear together
-                        // (`ResetActivity`, activity.go:361-365 @ v1.31.0).
+                        // (`ResetActivity`, activity.go:360-364 @ v1.32.0).
                         activity.heartbeat_details = None;
                         activity.last_heartbeat_at = None;
                     }
@@ -2027,7 +2027,7 @@ impl BasicKernel {
     /// Fork the workflow history at a prior event, closing this run
     /// and pointing to a new run that will replay from the fork point.
     fn apply_reset(&self, loaded: LoadedRun, req: ResetRequest) -> Result<Transition, Reject> {
-        // Reset forks a run regardless of its status — v1.31.0 routinely resets a
+        // Reset forks a run regardless of its status — v1.32.0 routinely resets a
         // CLOSED run to an earlier point (workflow_resetter.go replays the base
         // branch with no open-check). Only the fork matters here; terminating the
         // current run (if it is running) is handled below and is skipped when the
@@ -2065,7 +2065,7 @@ impl BasicKernel {
 
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
         // The base run of a reset records the run it was reset INTO
-        // (`ExecutionInfo.ResetRunId`, mutable_state_impl.go:1010 @ v1.31.0),
+        // (`ExecutionInfo.ResetRunId`, mutable_state_impl.go:1098 @ v1.32.0),
         // surfaced via DescribeMutableState. This holds whether the base is the
         // run being terminated (base == current, running) or a closed base.
         builder.state.reset_run_id = Some(req.new_run_id);
@@ -2086,7 +2086,7 @@ impl BasicKernel {
         });
         // Events buffered while the base's WFT was started flush onto the BASE
         // right after its reset marker ("failWorkflowTask fails then flushes",
-        // service/history/workflow/util.go:26 @ v1.31.0). They land post-fork,
+        // service/history/workflow/util.go:27 @ v1.32.0). They land post-fork,
         // which is exactly what makes a buffered signal visible to the reapply
         // scan (TestBufferedSignalIsReappliedOnReset) — or droppable under the
         // exclude bits — instead of dying with the terminated base.
@@ -2094,10 +2094,10 @@ impl BasicKernel {
         // A RUNNING base (base == current, running) is terminated by the reset;
         // a base that is already closed keeps its terminal status — only the
         // `ResetRunId` link (set above) is recorded. Child parent-close-policy is
-        // NOT applied on reset: v1.31.0 reconnects the base's children onto the new
+        // NOT applied on reset: v1.32.0 reconnects the base's children onto the new
         // run rather than terminating them. The terminated base keeps its pending
-        // activities, as on any terminate: v1.31.0 closes it through
-        // `TerminateWorkflow` (workflow_resetter.go:629-642 @ v1.31.0).
+        // activities, as on any terminate: v1.32.0 closes it through
+        // `TerminateWorkflow` (workflow_resetter.go:698-711 @ v1.32.0).
         if was_open {
             builder.close(ExecutionStatus::Terminated);
             take_children_at_close(&mut builder.state);
@@ -2131,8 +2131,8 @@ impl BasicKernel {
             // The total must be checked against the state loaded inside the
             // lane's OCC loop. A preflight count would race another attachment
             // and could admit more callbacks than the configured maximum
-            // (`addCompletionCallbacksHsm`, mutable_state_impl.go:3154-3161
-            // @ v1.31.0).
+            // (`addCompletionCallbacksHsm`, mutable_state_impl.go:3418-3425
+            // @ v1.32.0).
             if !req.attached_completion_callbacks.is_empty()
                 && req.attached_completion_callbacks.len() > limit.saturating_sub(existing)
             {
@@ -2170,7 +2170,7 @@ impl BasicKernel {
 
         // `MergeAndApply` returns Noop and authors no event when the merged
         // options equal current state (`updateworkflowoptions/api.go @
-        // v1.31.0`). Attached conflict-policy data shares this command, so the
+        // v1.32.0`). Attached conflict-policy data shares this command, so the
         // fast path is valid only when every other mutation channel is empty.
         if !options_changed
             && matches!(completion_callbacks, FieldChange::Unchanged)
@@ -2254,7 +2254,7 @@ impl BasicKernel {
         // A workflow-level timeout is a forced close like terminate: a started
         // WFT is failed first (ForceCloseCommand) and buffered events flush
         // before the timed-out event (`TimeoutWorkflow`,
-        // `service/history/workflow/util.go:71 @ v1.31.0`).
+        // `service/history/workflow/util.go:72 @ v1.32.0`).
         builder.force_close_started_workflow_task();
         builder.flush_buffered();
         builder.emit(HistoryEventKind::WorkflowExecutionTimedOut {
@@ -2400,7 +2400,7 @@ impl BasicKernel {
         }
 
         // Refuse after token validation, without mutating paused state
-        // (respondworkflowtaskcompleted/api.go:209-214 @ v1.31.0).
+        // (respondworkflowtaskcompleted/api.go:214-219 @ v1.32.0).
         if state.status == ExecutionStatus::Paused && req.force_new_workflow_task {
             return Err(Reject::ForcedWorkflowTaskWhilePaused);
         }
@@ -2499,19 +2499,19 @@ impl BasicKernel {
         // counts — nothing processed ≡ all-rejections) DROPS without trace:
         // no events persist, the pending task clears, and the SDK rewinds via
         // ResetHistoryEventId (`skipWorkflowTaskCompletedEvent`,
-        // workflow_task_state_machine.go:676-748 @ v1.31.0). The rejection
+        // workflow_task_state_machine.go:687-759 @ v1.32.0). The rejection
         // messages arrive as kernel-owned `UpdateProtocolBody` values decoded
         // at the edge (owner amendment F1) so "rejection-only" is classified
         // without any proto dependency. The events-window guards the rewind:
         // interleaved events appended since the last completed workflow task
         // block the drop — none allowed without the client capability, up to
         // 10 (`DiscardSpeculativeWorkflowTaskMaximumEventsCount`, pinned
-        // v1.31.0 default) with `discard_speculative_workflow_task_with_events`
-        // (`:725`, constants.go:2447 @ v1.31.0).
-        // Buffered events also block the drop (K4/Req 4.2): in v1.31.0 the
+        // v1.32.0 default) with `discard_speculative_workflow_task_with_events`
+        // (`:725`, constants.go:2718 @ v1.32.0).
+        // Buffered events also block the drop (K4/Req 4.2): in v1.32.0 the
         // buffering transaction's close already CONVERTED the speculative
         // task to normal (`closeTransactionHandleSpeculativeWorkflowTask`,
-        // mutable_state_impl.go:7238-7251 @ v1.31.0), so its completion can
+        // mutable_state_impl.go:7832-7845 @ v1.32.0), so its completion can
         // never skip. Tokeira buffers without an intermediate transaction, so
         // the equivalent check lands here: a rejection-only completion with a
         // buffered signal materializes Scheduled/Started/Completed and the
@@ -2587,7 +2587,7 @@ impl BasicKernel {
                 builder.state.workflow_task_build = None;
                 builder.state.workflow_task_redirect_counter = 0;
                 // M.1: the speculative task was discarded without a trace —
-                // count a rollback (SpeculativeWorkflowTaskRollbacks @ v1.31.0).
+                // count a rollback (SpeculativeWorkflowTaskRollbacks @ v1.32.0).
                 builder
                     .dispatch_ops
                     .push(DispatchOp::RecordSpeculativeOutcome {
@@ -2598,8 +2598,8 @@ impl BasicKernel {
                 // K7: updates admitted while this task ran still need a
                 // delivery vehicle — schedule a follow-up task. An
                 // update its event delivers needs none: it reaches the worker
-                // in history (`needToSend`, `update/update.go:404-437 @
-                // v1.31.0`).
+                // in history (`needToSend`, `update/update.go:551-584 @
+                // v1.32.0`).
                 if builder
                     .state
                     .versioning_info
@@ -2634,10 +2634,10 @@ impl BasicKernel {
         // Scheduled/Started events were never persisted; the whole retry chain
         // materializes exactly once — real WorkflowTaskScheduled +
         // WorkflowTaskStarted immediately before WorkflowTaskCompleted, with
-        // contiguous ids (workflow_task_state_machine.go:750-800 @ v1.31.0).
+        // contiguous ids (workflow_task_state_machine.go:761-811 @ v1.32.0).
         // With signals buffered during the started task the real ids equal the
         // virtual ones; if other events advanced history, fresh real ids are
-        // assigned (v1.31.0 re-wires ids the same way at flush).
+        // assigned (v1.32.0 re-wires ids the same way at flush).
         let (scheduled_event_id, started_event_id) =
             if pending.attempt > 1 || pending.task_type == WorkflowTaskType::Speculative {
                 // The materialized pair carries the task's ACTUAL schedule/start
@@ -2646,7 +2646,7 @@ impl BasicKernel {
                 // events, and the corpus asserts the persisted WorkflowTaskStarted
                 // time equals what the worker saw (`workflowTask.ScheduledTime` /
                 // `workflowTask.StartedTime` in `AddWorkflowTaskCompletedEvent`,
-                // workflow_task_state_machine.go:768-800 @ v1.31.0).
+                // workflow_task_state_machine.go:779-811 @ v1.32.0).
                 let scheduled = builder.emit_at(
                     pending.scheduled_at,
                     HistoryEventKind::WorkflowTaskScheduled {
@@ -2673,8 +2673,8 @@ impl BasicKernel {
                         // Materialization copies the Advice decided at the
                         // attempt's start; it never recomputes it against the
                         // thresholds in force now (stored task info,
-                        // workflow_task_state_machine.go:790-794, 881-885, 954-958
-                        // @ v1.31.0).
+                        // workflow_task_state_machine.go:801-805, 919-923, 992-996
+                        // @ v1.32.0).
                         history_size_bytes: pending.advice.history_size_bytes,
                         suggest_continue_as_new: pending.advice.suggest_continue_as_new,
                         suggest_continue_as_new_reasons: pending
@@ -2728,11 +2728,11 @@ impl BasicKernel {
         builder.state.workflow_task_build = None;
         builder.state.workflow_task_redirect_counter = 0;
         // A successful completion clears the consecutive-problem accumulator
-        // and the recorded problem identity — v1.31.0's
+        // and the recorded problem identity — v1.32.0's
         // `afterAddWorkflowTaskCompletedEvent` zeroes
         // `AttemptsSinceLastSuccess` and removes the reported-problems SA
-        // plus its stored cause (`workflow_task_state_machine.go:838-846`,
-        // `mutable_state_impl.go:6530-6541 @ v1.31.0`).
+        // plus its stored cause (`workflow_task_state_machine.go:870-878`,
+        // `mutable_state_impl.go:7054-7065 @ v1.32.0`).
         builder.state.workflow_task_attempts_since_last_success = 0;
         builder.state.last_workflow_task_problem = None;
         builder.state.pending_workflow_task = None;
@@ -2776,10 +2776,10 @@ impl BasicKernel {
             }
             // An invalid command REJECTS the completion; the runtime then
             // fails the WORKFLOW TASK with the carried cause and surfaces
-            // InvalidArgument to the worker — mirroring v1.31.0's split
+            // InvalidArgument to the worker — mirroring v1.32.0's split
             // between the command handler (collects `wtFailedCause`) and the
             // API layer (`failWorkflowTask` + error return,
-            // respondworkflowtaskcompleted/api.go:455-485,739-742).
+            // respondworkflowtaskcompleted/api.go:487-515,776-779).
             if let WorkflowCommand::ScheduleActivity {
                 activity_id,
                 request_eager_execution,
@@ -2789,7 +2789,7 @@ impl BasicKernel {
             {
                 // Completed has already recorded the worker stamp. Deployment
                 // versioning alone does not disable eager starts
-                // (workflow_task_completed_handler.go:489-502 @ v1.31.0).
+                // (workflow_task_completed_handler.go:530-543 @ v1.32.0).
                 let old_versioned = builder.state.effective_behavior()
                     == crate::state::VersioningBehavior::Unspecified
                     && builder
@@ -2857,14 +2857,14 @@ impl BasicKernel {
         }
 
         // Flush buffered events after the completion's command events and
-        // before any follow-up WFT is scheduled: v1.31.0 flushes at the next
+        // before any follow-up WFT is scheduled: v1.32.0 flushes at the next
         // `AddWorkflowTaskScheduledEvent` / transaction close, so buffered
         // events land after command events and before the follow-up
         // WorkflowTaskScheduled (`AddWorkflowTaskScheduledEventAsHeartbeat`
-        // flushes first, workflow_task_state_machine.go @ v1.31.0). If a close
+        // flushes first, workflow_task_state_machine.go @ v1.32.0). If a close
         // command finished the run, `close()` already dropped the buffer —
-        // v1.31.0 discards buffered events once the workflow finished
-        // (`FlushBufferToCurrentBatch`, event_store.go:139 @ v1.31.0).
+        // v1.32.0 discards buffered events once the workflow finished
+        // (`FlushBufferToCurrentBatch`, event_store.go:169 @ v1.32.0).
         let flushed = builder.flush_buffered();
 
         // R.4 (spec speculative-wft Req 9): server-side RejectUnprocessed. On a
@@ -2878,7 +2878,7 @@ impl BasicKernel {
         // to drive the K7 follow-up. Heartbeat completions never re-sent the
         // already-sent updates, so they are exempt
         // (`rejectUnprocessedUpdates` guards, workflow_task_completed_handler.go
-        // :224-238 @ v1.31.0).
+        // :237-251 @ v1.32.0).
         if !req.force_new_workflow_task && builder.state.is_open() {
             for update_id in &req.delivered_update_ids {
                 builder.state.admitted_updates.remove(update_id);
@@ -2912,14 +2912,14 @@ impl BasicKernel {
         }
 
         // K7 (spec speculative-wft): updates admitted while this task ran
-        // still need a delivery vehicle — v1.31.0 creates a SPECULATIVE task
+        // still need a delivery vehicle — v1.32.0 creates a SPECULATIVE task
         // once the running task completes when admitted updates remain
         // unsent, or a NORMAL one when the worker did not ask for the next
         // task in its response; buffered-event/heartbeat triggers above
         // already produced a NORMAL task instead
-        // (respondworkflowtaskcompleted/api.go:512-541 @ v1.31.0). An update
+        // (respondworkflowtaskcompleted/api.go:541-575 @ v1.32.0). An update
         // its event delivers is never sent as a message (`needToSend`,
-        // `update/update.go:404-437 @ v1.31.0`), so it causes none.
+        // `update/update.go:551-584 @ v1.32.0`), so it causes none.
         if builder.state.is_open()
             && builder.state.pending_workflow_task.is_none()
             && builder.state.has_admitted_update_to_send()
@@ -2941,7 +2941,7 @@ impl BasicKernel {
 
         // M.1: a speculative task that reached the materialize path (rather than
         // the rejection-only drop at the top) committed into history — count a
-        // commit (SpeculativeWorkflowTaskCommits @ v1.31.0). Keyed off the
+        // commit (SpeculativeWorkflowTaskCommits @ v1.32.0). Keyed off the
         // ORIGINAL task type, which the completion's late materialization has
         // already converted to Normal in state.
         if pending.task_type == WorkflowTaskType::Speculative {
@@ -3003,8 +3003,8 @@ impl BasicKernel {
         let mut transition = if fabricated {
             // A stale lane image may lose to a real worker start. OCC reruns this
             // choice on the new image, preserving that worker's start instead of
-            // fabricating a second one (service/history/api/respondactivitytaskcompleted/api.go:90-128
-            // @ v1.31.0). Neither intermediate state escapes the kernel.
+            // fabricating a second one (service/history/api/respondactivitytaskcompleted/api.go:90-130
+            // @ v1.32.0). Neither intermediate state escapes the kernel.
             let mut start = self.apply_activity_started(
                 LoadedRun::Existing(state),
                 ActivityStartRequest {
@@ -3053,7 +3053,7 @@ impl BasicKernel {
         // Check the cancel bit on the transition's fenced base, before even
         // materializing a transient start. A stale runtime read cannot authorize
         // an unsolicited response (service/history/api/respondactivitytaskcanceled/api.go:81-88
-        // @ v1.31.0).
+        // @ v1.32.0).
         if matches!(req.resolution, ActivityResolution::Canceled { .. })
             && !activity.cancel_requested
         {
@@ -3062,10 +3062,10 @@ impl BasicKernel {
 
         let mut builder = TransitionBuilder::new(state, req.now, req.request.principal.clone());
         // Activities carrying a retry policy do not persist Started at poll time:
-        // v1.31.0 keeps a transient start in mutable activity info and materializes
+        // v1.32.0 keeps a transient start in mutable activity info and materializes
         // it only when a terminal activity event is authored
         // (`addStartedEventForTransientActivity`,
-        // mutable_state_impl.go:4039-4079 @ v1.31.0). A retryable failure never
+        // mutable_state_impl.go:4303-4343 @ v1.32.0). A retryable failure never
         // enters this terminal transition, so its transient start consumes no
         // history event. If a WFT is currently running, ordinary event buffering
         // still applies and `flush_buffered` wires the eventual real event ID.
@@ -3073,7 +3073,7 @@ impl BasicKernel {
             if activity.started_event_id == Some(TRANSIENT_ACTIVITY_STARTED_EVENT_ID) {
                 // Late materialization keeps the original event time, including
                 // through a running WFT's buffer (mutable_state_impl.go,
-                // addStartedEventForTransientActivity @ v1.31.0).
+                // addStartedEventForTransientActivity @ v1.32.0).
                 builder.append_external_at(
                     activity.started_at.unwrap_or(req.now),
                     activity.start_event(
@@ -3095,13 +3095,13 @@ impl BasicKernel {
             } else if matches!(req.resolution, ActivityResolution::TimedOut { .. }) {
                 // Only a timeout ends an attempt no worker started, and its
                 // event carries the empty started event ID
-                // (service/history/timer_queue_active_task_executor.go:350-356
-                // @ v1.31.0).
+                // (service/history/timer_queue_active_task_executor.go:355-361
+                // @ v1.32.0).
                 0
             } else {
                 // A worker's response reaches this transition only after the
                 // check that its attempt started, made against this same state
-                // (service/history/api/activity_util.go:58-67 @ v1.31.0). An
+                // (service/history/api/activity_util.go:58-67 @ v1.32.0). An
                 // unstarted attempt here is a caller's fault, never an event
                 // with an empty started event ID.
                 return Err(Reject::ActivityResponseBeforeStart(
@@ -3129,7 +3129,7 @@ impl BasicKernel {
                     identity: req.worker_identity.clone(),
                     // Carried from the caller's retry evaluation — the kernel
                     // does not re-derive it (`AddActivityTaskFailedEvent(...,
-                    // retryState)` @ v1.31.0; kernel raise K1).
+                    // retryState)` @ v1.32.0; kernel raise K1).
                     retry_state,
                     failure,
                 });
@@ -3462,10 +3462,10 @@ impl BasicKernel {
             .ok_or(Reject::UnknownExternalSignal(req.initiated_event_id))?;
 
         // The command's namespace name when it gave one; otherwise the name the
-        // runtime looked up for the target namespace id, as v1.31.0 records the
+        // runtime looked up for the target namespace id, as v1.32.0 records the
         // name of the namespace it looks up from the initiated event's id
-        // (`processSignalExecution`, transfer_queue_active_task_executor.go:610-700
-        // @ v1.31.0).
+        // (`processSignalExecution`, transfer_queue_active_task_executor.go:637-737
+        // @ v1.32.0).
         let namespace = pending.target_namespace.clone().or(req.target_namespace);
         match req.result {
             ExternalSignalResult::Signaled => {
@@ -3541,7 +3541,7 @@ impl BasicKernel {
             .ok_or(Reject::UnknownExternalCancel(req.initiated_event_id))?;
 
         // As for a signal (`processCancelExecution`,
-        // transfer_queue_active_task_executor.go:484-560 @ v1.31.0).
+        // transfer_queue_active_task_executor.go:511-587 @ v1.32.0).
         let namespace = pending.target_namespace.clone().or(req.target_namespace);
         match req.result {
             ExternalCancelResult::CancelRequested => {
@@ -3730,7 +3730,7 @@ impl BasicKernel {
                 }
                 // NexusOperationStarted is a workflow-task trigger
                 // (`StartedEventDefinition.IsWorkflowTaskTrigger() -> true`,
-                // components/nexusoperations/events.go @ v1.31.0): the async-started
+                // components/nexusoperations/events.go @ v1.32.0): the async-started
                 // transition must deliver a task so the worker observes the started
                 // event, exactly like the terminal resolutions below.
                 if builder.state.pending_workflow_task.is_none() {
@@ -3772,7 +3772,7 @@ impl BasicKernel {
                 next_attempt_at,
             } => {
                 // Retryable attempt failure: the operation stays pending and backs
-                // off (v1.31.0 `SCHEDULED -> BACKING_OFF`, `statemachine.go:268-289`).
+                // off (v1.32.0 `SCHEDULED -> BACKING_OFF`, `statemachine.go:268-289`).
                 // Record the handler failure + next-attempt time and bump the attempt
                 // count, but emit NO history event and schedule NO workflow task — this
                 // is internal backoff state the retry scanner reads, not a caller-visible
@@ -3964,7 +3964,7 @@ impl BasicKernel {
 
     /// Advance the durable cancellation child after one runtime-owned delivery
     /// attempt. Retryable failures mutate only cancellation state; successful and
-    /// non-retryable outcomes additionally emit the v1.31.0 history event that
+    /// non-retryable outcomes additionally emit the v1.32.0 history event that
     /// wakes workflow code. The operation itself remains pending in every case.
     fn apply_nexus_cancellation_attempted(
         &self,
@@ -4062,7 +4062,7 @@ impl BasicKernel {
 
     /// Re-dispatch a cancellation whose retry deadline was selected by the runtime.
     /// The scheduled/requested IDs fence concurrent scanner ticks and late outcomes;
-    /// no history event is emitted because v1.31.0's reschedule is internal HSM state.
+    /// no history event is emitted because v1.32.0's reschedule is internal HSM state.
     fn apply_nexus_cancellation_retry(
         &self,
         loaded: LoadedRun,
@@ -4131,9 +4131,9 @@ impl BasicKernel {
             .ok_or(Reject::NoPendingWorkflowTask)?;
         let is_reset = req.failure_cause == WorkflowTaskFailedCause::ResetWorkflow;
         // A reset boundary can fail a fork-point WFT that is scheduled-not-started
-        // (the copied prefix ends at its `WorkflowTaskScheduled`): v1.31.0
+        // (the copied prefix ends at its `WorkflowTaskScheduled`): v1.32.0
         // synthesizes its `WorkflowTaskStarted` first (`AddWorkflowTaskStartedEvent`,
-        // workflow_resetter.go:532 @ v1.31.0). Every other caller requires an
+        // workflow_resetter.go:600 @ v1.32.0). Every other caller requires an
         // already-started task.
         let reset_synthesize_started = is_reset && pending.started_event_id.is_none();
         let started_event_id = match pending.started_event_id {
@@ -4174,14 +4174,14 @@ impl BasicKernel {
                 };
             }
         }
-        // v1.31.0's sticky rule in `failWorkflowTask`: a failure while the
+        // v1.32.0's sticky rule in `failWorkflowTask`: a failure while the
         // run's REAL sticky queue is set (raise S1 — the poll-side hint's
         // empty queue name does not qualify) clears the affinity and retries
         // a fresh attempt-1 task on the normal queue WITHOUT counting:
         // neither the attempt nor the attempts-since-last-success accumulator
         // advances ("clear sticky task queue first and try again before
         // creating transient workflow task",
-        // workflow_task_state_machine.go:1010-1027 @ v1.31.0; sticky raise
+        // workflow_task_state_machine.go:1048-1065 @ v1.32.0; sticky raise
         // S4). Captured before any mutation below.
         let sticky_was_set = builder
             .state
@@ -4234,8 +4234,8 @@ impl BasicKernel {
                     // Materialization copies the Advice decided at the
                     // attempt's start; it never recomputes it against the
                     // thresholds in force now (stored task info,
-                    // workflow_task_state_machine.go:790-794, 881-885, 954-958
-                    // @ v1.31.0).
+                    // workflow_task_state_machine.go:801-805, 919-923, 992-996
+                    // @ v1.32.0).
                     history_size_bytes: pending.advice.history_size_bytes,
                     suggest_continue_as_new: pending.advice.suggest_continue_as_new,
                     suggest_continue_as_new_reasons: pending
@@ -4263,7 +4263,7 @@ impl BasicKernel {
             // synthesize only its Started, then the failed event below fails it.
             // This start is real, not a materialization, so its Advice is
             // derived afresh from the successor's History Size and the
-            // thresholds in force (`workflow_resetter.go:533-550 @ v1.31.0`).
+            // thresholds in force (`workflow_resetter.go:601-619 @ v1.32.0`).
             let in_flight_updates =
                 builder.state.admitted_updates.len() + builder.state.pending_updates.len();
             let advice = crate::advice::continue_as_new_advice(
@@ -4311,7 +4311,7 @@ impl BasicKernel {
         // Only the attempt-1 failure persists a WorkflowTaskFailed event; a
         // transient (attempt>1) failure writes nothing — the retry chain lives
         // off-history ("Only emit WorkflowTaskFailedEvent if workflow task is
-        // not transient", workflow_task_state_machine.go:892-895 @ v1.31.0;
+        // not transient", workflow_task_state_machine.go:930-933 @ v1.32.0;
         // spec transient-wft Req B.3).
         if pending.attempt == 1 {
             builder.emit(HistoryEventKind::WorkflowTaskFailed {
@@ -4327,19 +4327,19 @@ impl BasicKernel {
                 fork_event_id: reset.map(|fork| fork.request.fork_event_id),
             });
             // The persisted (non-transient) failure records the problem
-            // identity — v1.31.0 sets `LastWorkflowTaskFailure` only when the
+            // identity — v1.32.0 sets `LastWorkflowTaskFailure` only when the
             // event is actually emitted (`workflow_task_state_machine.go:
-            // 907-911 @ v1.31.0`), so transient retries keep reporting this
+            // 945-949 @ v1.32.0`), so transient retries keep reporting this
             // cause while only the counter below advances.
             builder.state.last_workflow_task_problem =
                 Some(WorkflowTaskProblem::Failed(reported_cause));
         }
         // The consecutive-problem accumulator advances under the same guard
-        // as v1.31.0's attempt counter: every non-sticky failure counts,
+        // as v1.32.0's attempt counter: every non-sticky failure counts,
         // transient or not, independent of event emission; a sticky-dispatched
         // failure counts nothing and drops the affinity instead
-        // (`failWorkflowTask`, workflow_task_state_machine.go:1010-1027
-        // @ v1.31.0).
+        // (`failWorkflowTask`, workflow_task_state_machine.go:1048-1065
+        // @ v1.32.0).
         if sticky_was_set {
             builder.state.sticky = None;
         } else {
@@ -4355,7 +4355,7 @@ impl BasicKernel {
         if let Some(reset) = reset {
             // The fork task has failed. Activity failures and post-reset options
             // must be real events before the fresh task is scheduled, never
-            // buffered behind that old task (workflow_resetter.go @ v1.31.0).
+            // buffered behind that old task (workflow_resetter.go @ v1.32.0).
             builder.state.pending_workflow_task = None;
             builder.state.workflow_task_redirect_counter = 0;
             reset.fail_inflight_activities(&mut builder)?;
@@ -4397,9 +4397,9 @@ impl BasicKernel {
                             .insert(update_id.clone());
                     }
                     // A reapplied signal counts, and is never refused for the
-                    // count: v1.31.0's reapply adds it without `ValidateSignal`
-                    // (`reapplyEvents`, `ndc/workflow_resetter.go:865-878 @
-                    // v1.31.0`; `signal-update-limits` criterion 2.7).
+                    // count: v1.32.0's reapply adds it without `ValidateSignal`
+                    // (`reapplyEvents`, `ndc/workflow_resetter.go:954-968 @
+                    // v1.32.0`; `signal-update-limits` criterion 2.7).
                     HistoryEventKind::WorkflowExecutionSignaled { .. } => {
                         builder.state.signal_count = builder.state.signal_count.saturating_add(1);
                     }
@@ -4510,7 +4510,7 @@ impl BasicKernel {
                     child.started_event_id = Some(event_id);
                 }
                 // Request ids attached to mutable state follow the reset in
-                // v1.31.0, so the new run answers a retry of the start that
+                // v1.32.0, so the new run answers a retry of the start that
                 // attached this one, and the start doesn't attach again.
                 if let Some(attached_request_id) = attached_request_id {
                     builder.state.request_id_infos.insert(
@@ -4528,8 +4528,8 @@ impl BasicKernel {
         // reset successor was replayed from the copied prefix, which reconstructs
         // each pending activity's STATE but not its dispatch; re-enqueue every
         // not-started pending activity so it is pollable on the reset run —
-        // v1.31.0's post-reset `taskRefresher.Refresh` regenerates exactly these
-        // activity transfer tasks (state_rebuilder.go:141 @ v1.31.0).
+        // v1.32.0's post-reset `taskRefresher.Refresh` regenerates exactly these
+        // activity transfer tasks (state_rebuilder.go:141 @ v1.32.0).
         if is_reset {
             let pending_activities: Vec<_> = builder
                 .state
@@ -4544,11 +4544,11 @@ impl BasicKernel {
         }
         // Buffered events flush immediately after the WFT-failed event, before
         // the retry re-dispatch (`failWorkflowTask` fails then flushes,
-        // `service/history/workflow/util.go:26 @ v1.31.0`).
+        // `service/history/workflow/util.go:27 @ v1.32.0`).
         let flushed = builder.flush_buffered();
         // A command over a size limit terminates the workflow after the
         // failure and the buffered events, and schedules no workflow task
-        // (respondworkflowtaskcompleted/api.go:489-510 @ v1.31.0;
+        // (respondworkflowtaskcompleted/api.go:519-539 @ v1.32.0;
         // `workflow-task-command-limits` criterion 2.8). The failed task is no
         // longer pending, so the terminate tail writes no force-close event.
         if let Some(reason) = req.terminate_reason {
@@ -4563,19 +4563,19 @@ impl BasicKernel {
         }
         let paused = builder.state.status == ExecutionStatus::Paused;
         // A reset re-drives from the fork point on a FRESH normal attempt-1 task
-        // with a real `WorkflowTaskScheduled` (v1.31.0 `ScheduleWorkflowTask` after
-        // the reset failure, workflow_resetter.go:243) — never the transient
+        // with a real `WorkflowTaskScheduled` (v1.32.0 `ScheduleWorkflowTask` after
+        // the reset failure, workflow_resetter.go:264) — never the transient
         // attempt-2 retry the ordinary WFT-failure path takes. A
-        // sticky-dispatched failure takes the same fresh-task path: v1.31.0
+        // sticky-dispatched failure takes the same fresh-task path: v1.32.0
         // resets the attempt to 1 and, with the affinity cleared above, the
         // retry lands on the NORMAL queue as a real scheduled task
-        // (workflow_task_state_machine.go:1011-1018 @ v1.31.0; raise S4).
+        // (workflow_task_state_machine.go:1049-1056 @ v1.32.0; raise S4).
         if paused {
             // Closing a failed task flushes its buffer even while paused, but
             // only scheduling with buffered events resets the attempt. There is
             // no replacement task until unpause (service/history/workflow/
-            // workflow_task_state_machine.go:329-335,1003-1028 and
-            // service/history/workflow/util.go:52-69 @ v1.31.0).
+            // workflow_task_state_machine.go:326-332,1041-1066 and
+            // service/history/workflow/util.go:53-70 @ v1.32.0).
             builder.state.workflow_task_attempt = if sticky_was_set || is_reset {
                 1
             } else {
@@ -4585,10 +4585,10 @@ impl BasicKernel {
             builder.state.workflow_task_redirect_counter = 0;
         } else if flushed > 0 || is_reset || sticky_was_set {
             // Events buffered during the WFT invalidate any continuously-failing
-            // (transient) suffix: v1.31.0 resets the next task to a NORMAL,
+            // (transient) suffix: v1.32.0 resets the next task to a NORMAL,
             // attempt-1 task with a REAL WorkflowTaskScheduled — the flushed events
             // must be delivered on a fresh, persisted task, not re-dispatched onto
-            // the failed one (`workflow_task_state_machine.go:329-334 @ v1.31.0`;
+            // the failed one (`workflow_task_state_machine.go:326-331 @ v1.32.0`;
             // spec transient-wft Req A.1, generalized by B.4 rule (i)).
             // `schedule_workflow_task` reads `workflow_task_attempt` for the emitted
             // event, so reset it to 1 first.
@@ -4599,7 +4599,7 @@ impl BasicKernel {
             // No new events: preserve transient event suppression
             // and virtual IDs, but fence delayed offers from the failed attempt.
             // The new internal generation does not change Temporal's attempts
-            // (service/history/workflow/workflow_task_state_machine.go @ v1.31.0).
+            // (service/history/workflow/workflow_task_state_machine.go @ v1.32.0).
             let logical_seq = renew_pending_workflow_task_incarnation(&mut builder.state)?;
             let sticky_preferred = builder
                 .state
@@ -4620,12 +4620,12 @@ impl BasicKernel {
             builder.state.workflow_task_redirect_counter = 0;
             // A failed attempt starts a fresh scheduling/heartbeat window even
             // when its Scheduled event is suppressed
-            // (workflow_task_state_machine.go:357-391 @ v1.31.0).
+            // (workflow_task_state_machine.go:354-388 @ v1.32.0).
             current.scheduled_at = req.now;
             current.original_scheduled_at = Some(req.now);
             // A retained transient retry is a fresh schedule for advice
             // purposes: the next start recomputes it (Requirement 2.7;
-            // workflow_task_state_machine.go:98-99, 158-159 @ v1.31.0).
+            // workflow_task_state_machine.go:98-99, 158-159 @ v1.32.0).
             current.advice = RecordedAdvice::default();
             builder.state.workflow_task_attempt += 1;
             current.attempt = builder.state.workflow_task_attempt;
@@ -4635,7 +4635,7 @@ impl BasicKernel {
             // conversion rule detect genuinely-new events) — keeping the stale
             // attempt-1 real id would misread every retry as "new events landed"
             // (`scheduledEventID = m.ms.GetNextEventID()`,
-            // workflow_task_state_machine.go:376-379 @ v1.31.0; Req B.1/B.3).
+            // workflow_task_state_machine.go:373-376 @ v1.32.0; Req B.1/B.3).
             current.scheduled_event_id = virtual_scheduled_event_id;
             builder.dispatch_ops.push(DispatchOp::EnqueueWorkflowTask {
                 speculative: false,
@@ -4658,9 +4658,9 @@ impl BasicKernel {
     /// Record a WFT timeout. Clears sticky affinity so the retry
     /// goes to the normal queue — the sticky worker is presumed dead.
     /// Clear the run's sticky affinity (`ResetStickyTaskQueue` →
-    /// `ClearStickyTaskQueue` @ v1.31.0; sticky raise S5). Deliberately does
+    /// `ClearStickyTaskQueue` @ v1.32.0; sticky raise S5). Deliberately does
     /// NOT touch a pending sticky-dispatched WFT or its schedule-to-start
-    /// deadline: the v1.31.0 timer keeps ticking after a reset and still
+    /// deadline: the v1.32.0 timer keeps ticking after a reset and still
     /// fires (stickytq leaf 2). No history events.
     fn apply_reset_sticky(
         &self,
@@ -4727,8 +4727,8 @@ impl BasicKernel {
             .ok_or(Reject::NoPendingWorkflowTask)?;
 
         // Sticky raise S3: schedule-to-start fires only on an UNSTARTED
-        // sticky dispatch (the v1.31.0 timer guard no-ops once started,
-        // timer_queue_active_task_executor.go:439-457) — a started or
+        // sticky dispatch (the v1.32.0 timer guard no-ops once started,
+        // timer_queue_active_task_executor.go:444-462) — a started or
         // superseded task makes the firing stale, surfaced as a reject the
         // scanner drops.
         if req.timeout_type == WorkflowTaskTimeoutType::ScheduleToStart {
@@ -4743,14 +4743,14 @@ impl BasicKernel {
             }
             let mut builder = TransitionBuilder::new(state, req.now, None);
             // A SPECULATIVE scheduled task persists its Scheduled event NOW,
-            // immediately before the timed-out event — v1.31.0's
+            // immediately before the timed-out event — v1.32.0's
             // `AddWorkflowTaskScheduleToStartTimeoutEvent` creates "the
             // corresponding WorkflowTaskScheduled event for speculative WT"
-            // first (workflow_task_state_machine.go:270-305 @ v1.31.0; spec
+            // first (workflow_task_state_machine.go:267-302 @ v1.32.0; spec
             // speculative-wft K4, Req 5.2/5.3). Fires for both the sticky
             // deadline and the runtime's in-memory 5s normal-queue timer
             // (`SpeculativeWorkflowTaskScheduleToStartTimeout`,
-            // workflow_task_timer.go:15-19 @ v1.31.0). No-op for a normal
+            // workflow_task_timer.go:15-19 @ v1.32.0). No-op for a normal
             // sticky task, whose Scheduled event is already real.
             builder.materialize_scheduled_speculative();
             let scheduled_event_id = builder
@@ -4762,7 +4762,7 @@ impl BasicKernel {
             // Always a REAL event
             // (`AddWorkflowTaskScheduleToStartTimeoutEvent` emits
             // WorkflowTaskTimedOut(scheduled, EmptyEventID, SCHEDULE_TO_START),
-            // workflow_task_state_machine.go:270-305 @ v1.31.0).
+            // workflow_task_state_machine.go:267-302 @ v1.32.0).
             builder.emit(HistoryEventKind::WorkflowTaskTimedOut {
                 logical_seq: pending.logical_seq,
                 scheduled_event_id,
@@ -4773,7 +4773,7 @@ impl BasicKernel {
             // NOT increment the attempt ("Do not increment workflow task
             // attempt in the case of sticky timeout to prevent creating next
             // workflow task as transient",
-            // workflow_task_state_machine.go:263-268 @ v1.31.0) — the
+            // workflow_task_state_machine.go:260-265 @ v1.32.0) — the
             // reschedule is a real attempt-1 task routed to the NORMAL queue
             // now that the affinity is gone.
             builder.state.sticky = None;
@@ -4831,8 +4831,8 @@ impl BasicKernel {
         // A listing can outlive cancellation and replacement under the same id.
         // Compare floored milliseconds like IsTimeExpired in
         // service/history/queues/queue_scheduled.go:286-301, with the precision in
-        // common/constants.go:46, used by the user timer executor in
-        // service/history/timer_queue_active_task_executor.go:163-175 @ v1.31.0.
+        // common/constants.go:52, used by the user timer executor in
+        // service/history/timer_queue_active_task_executor.go:168-180 @ v1.32.0.
         // DSQL rows keep microseconds while state keeps nanoseconds; since the
         // scanner submits only rows at or before fired_at, this comparison accepts
         // current timers despite storage truncation. Euclidean division floors
@@ -4968,8 +4968,8 @@ impl BasicKernel {
     /// history — and no dispatch op; re-firing a `BackingOff` callback is the runtime
     /// scanner's job. The transition still bumps `transition_seq` so the durable
     /// callback state is fenced like any other commit. Mirrors the lifecycle the
-    /// v1.31.0 callbacks component drives
-    /// (`components/callbacks/statemachine.go @ v1.31.0`).
+    /// v1.32.0 callbacks component drives
+    /// (`components/callbacks/statemachine.go @ v1.32.0`).
     fn apply_completion_callback_attempted(
         &self,
         loaded: LoadedRun,
@@ -5000,7 +5000,7 @@ impl BasicKernel {
         // Attempt counts and completion time advance for every executor result,
         // including success. Temporal's callback state machine increments the
         // attempt before recording the result, and Describe exposes both values
-        // (`components/callbacks/statemachine.go @ v1.31.0`).
+        // (`components/callbacks/statemachine.go @ v1.32.0`).
         callback.attempt += 1;
         callback.last_attempt_complete_time = Some(req.now);
         match req.outcome {
@@ -5031,9 +5031,9 @@ impl BasicKernel {
             HistoryEventKind::WorkflowExecutionStarted { .. }
             | HistoryEventKind::WorkflowExecutionStartedV2 { .. }
             | HistoryEventKind::WorkflowExecutionStartedV3 { .. } => {}
-            // A reset run counts the copied history's signals, as v1.31.0's
-            // rebuild applies each one (`mutable_state_rebuilder.go:511-516 @
-            // v1.31.0`; `signal-update-limits` criterion 2.7).
+            // A reset run counts the copied history's signals, as v1.32.0's
+            // rebuild applies each one (`mutable_state_rebuilder.go:517-522 @
+            // v1.32.0`; `signal-update-limits` criterion 2.7).
             HistoryEventKind::WorkflowExecutionSignaled { .. } => {
                 state.signal_count = state.signal_count.saturating_add(1);
             }
@@ -5155,8 +5155,8 @@ impl BasicKernel {
                     target_revision_number: *target_revision_number,
                     target_deployment_version: target_deployment_version.clone(),
                     // Rebuild copies the recorded Advice; it never recomputes it
-                    // and reads no thresholds (`mutable_state_rebuilder.go:235-239
-                    // @ v1.31.0`; Requirements 6.1, 6.2).
+                    // and reads no thresholds (`mutable_state_rebuilder.go:242-246
+                    // @ v1.32.0`; Requirements 6.1, 6.2).
                     advice: RecordedAdvice {
                         history_size_bytes: *history_size_bytes,
                         suggest_continue_as_new: *suggest_continue_as_new,
@@ -5192,7 +5192,7 @@ impl BasicKernel {
                     event.event_id,
                     event.happened_at,
                 );
-                // Replay adds each completion's version untrimmed, as v1.31.0's
+                // Replay adds each completion's version untrimmed, as v1.32.0's
                 // rebuild does (`used-deployment-versions` criterion 2.4).
                 state.add_used_deployment_version(deployment_version.as_ref(), None);
                 state.previous_started_event_id = *started_event_id;
@@ -5201,7 +5201,7 @@ impl BasicKernel {
                 state.workflow_task_redirect_counter = 0;
                 // Mirror the hot-path completion reset: success zeroes the
                 // consecutive-problem accumulator and the recorded problem
-                // (v1.31.0's rebuilder funnels the same
+                // (v1.32.0's rebuilder funnels the same
                 // `afterAddWorkflowTaskCompletedEvent` bookkeeping).
                 state.workflow_task_attempts_since_last_success = 0;
                 state.last_workflow_task_problem = None;
@@ -5233,12 +5233,12 @@ impl BasicKernel {
                     close_replayed_run(state, ExecutionStatus::Terminated, event.happened_at);
                 } else {
                     // A persisted failure is non-transient by construction:
-                    // count it and record its cause, as v1.31.0's rebuilder
+                    // count it and record its cause, as v1.32.0's rebuilder
                     // does via `ApplyWorkflowTaskFailedEvent` →
-                    // `failWorkflowTask(true)` (mutable_state_rebuilder.go:284
-                    // @ v1.31.0). Transient problems left no event, so a
+                    // `failWorkflowTask(true)` (mutable_state_rebuilder.go:290
+                    // @ v1.32.0). Transient problems left no event, so a
                     // replay-reconstructed count undercounts them exactly as
-                    // v1.31.0's rebuild does.
+                    // v1.32.0's rebuild does.
                     state.workflow_task_attempts_since_last_success = state
                         .workflow_task_attempts_since_last_success
                         .saturating_add(1);
@@ -5255,7 +5255,7 @@ impl BasicKernel {
                     state.pending_workflow_task = Some(PendingWorkflowTask {
                         // No Scheduled event exists for this reconstructed transient retry.
                         // ApplyTransientWorkflowTaskScheduled leaves its origin absent
-                        // (workflow_task_state_machine.go:141-163 @ v1.31.0).
+                        // (workflow_task_state_machine.go:141-163 @ v1.32.0).
                         original_scheduled_at: None,
                         advice: Default::default(),
                         task_type: WorkflowTaskType::Normal,
@@ -5288,10 +5288,10 @@ impl BasicKernel {
                 ..
             } => {
                 // Only a start-to-close timeout counts as a problem; a
-                // schedule-to-start timeout maps to v1.31.0's
+                // schedule-to-start timeout maps to v1.32.0's
                 // `failWorkflowTask(false)` and never sets the stored cause
                 // (`ApplyWorkflowTaskTimedOutEvent`,
-                // workflow_task_state_machine.go:263-268 @ v1.31.0).
+                // workflow_task_state_machine.go:260-265 @ v1.32.0).
                 if *timeout_type == WorkflowTaskTimeoutType::StartToClose {
                     state.workflow_task_attempts_since_last_success = state
                         .workflow_task_attempts_since_last_success
@@ -5310,7 +5310,7 @@ impl BasicKernel {
                 state.pending_workflow_task = Some(PendingWorkflowTask {
                     // No Scheduled event exists for this reconstructed transient retry.
                     // ApplyTransientWorkflowTaskScheduled leaves its origin absent
-                    // (workflow_task_state_machine.go:141-163 @ v1.31.0).
+                    // (workflow_task_state_machine.go:141-163 @ v1.32.0).
                     original_scheduled_at: None,
                     advice: Default::default(),
                     task_type: WorkflowTaskType::Normal,
@@ -5650,7 +5650,7 @@ impl BasicKernel {
                         started: false,
                         started_at: None,
                         // Backoff state is not carried on any history event
-                        // (v1.31.0 records none for an attempt failure), so a
+                        // (v1.32.0 records none for an attempt failure), so a
                         // replay-from-history op starts un-backed-off; the live
                         // persisted projection is the authority while running.
                         attempt: 0,
@@ -5792,8 +5792,8 @@ impl BasicKernel {
                 // — reconstruct that registry entry on cold replay so recovery
                 // re-delivers it (mirrors the accepted arm above for pending).
                 // Its event delivers it, so it stays in flight with no request
-                // held for it, as v1.31.0's rebuilt registry keeps it
-                // (`update/registry.go:189-204 @ v1.31.0`).
+                // held for it, as v1.32.0's rebuilt registry keeps it
+                // (`update/registry.go:189-204 @ v1.32.0`).
                 state.admitted_updates.insert(update_id.clone());
                 state.history_admitted_updates.insert(update_id.clone());
                 if let HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { request, .. } =
@@ -5814,9 +5814,9 @@ impl BasicKernel {
                 apply_search_attributes_patch(&mut state.search_attributes, patch);
             }
             // A completion counts toward the total and the continue-as-new
-            // advice, as v1.31.0's rebuilt registry counts each completed
-            // `UpdateInfo` (`mutable_state_rebuilder.go:654-657`;
-            // `update/registry.go:219-221 @ v1.31.0`; `signal-update-limits`
+            // advice, as v1.32.0's rebuilt registry counts each completed
+            // `UpdateInfo` (`mutable_state_rebuilder.go:660-663`;
+            // `update/registry.go:219-221 @ v1.32.0`; `signal-update-limits`
             // criterion 2.7). A rejection never does.
             HistoryEventKind::WorkflowExecutionUpdateCompleted { update_id, .. }
             | HistoryEventKind::WorkflowExecutionUpdateCompletedV2 { update_id, .. }
@@ -5947,8 +5947,8 @@ fn close_replayed_run(
     state.sticky = None;
     state.pause_info = None;
     // Pending activities stay, as in a live close (`TransitionBuilder::close`):
-    // v1.31.0's rebuilder applies a close event (mutable_state_rebuilder.go:538,
-    // 570, 602 @ v1.31.0) without deleting the run's activity infos.
+    // v1.32.0's rebuilder applies a close event (mutable_state_rebuilder.go:544,
+    // 576, 608 @ v1.32.0) without deleting the run's activity infos.
     state.timers.clear();
     take_children_at_close(state);
     state.pending_external_signals.clear();
@@ -6677,7 +6677,7 @@ fn reject_if_pending_limit_reached(
             // commands earlier in this same completion count, while a later
             // rejection still discards the entire candidate transition
             // (`workflow_size_checker.go` and
-            // `workflow_task_completed_handler.go @ v1.31.0`).
+            // `workflow_task_completed_handler.go @ v1.32.0`).
             message: Some(format!(
                 "the number of pending {resource}, {count}, has reached the per-workflow limit of \
                  {limit}"
@@ -6690,7 +6690,7 @@ fn reject_if_pending_limit_reached(
 /// A command's field over its size limit terminates the workflow
 /// (`checkIfPayloadSizeExceedsLimit` and `terminateWorkflow`,
 /// workflow_size_checker.go:54-105 and workflow_task_completed_handler.go:
-/// 1477-1491 @ v1.31.0; `workflow-task-command-limits` criteria 2.1-2.6).
+/// 1589-1603 @ v1.32.0; `workflow-task-command-limits` criteria 2.1-2.6).
 /// An unmeasured field is not checked.
 fn reject_if_over_limit(
     size: Option<usize>,
@@ -6709,7 +6709,7 @@ fn reject_if_over_limit(
 
 /// Search attributes over the value or total limit terminate the workflow
 /// with `cause` and `ValidateSize`'s messages, values in key order
-/// (`common/searchattribute/validator.go:148-177 @ v1.31.0`).
+/// (`common/searchattribute/validator.go:203-232 @ v1.32.0`).
 fn reject_if_search_attributes_too_large(
     value_sizes: &BTreeMap<String, usize>,
     total: usize,
@@ -6760,8 +6760,8 @@ fn reject_search_attribute_count(
 }
 
 /// ContinueAsNew's and StartChild's input, memo and search attribute sizes, in
-/// that order (workflow_task_completed_handler.go:983-1006, 1106-1129 @
-/// v1.31.0).
+/// that order (workflow_task_completed_handler.go:1091-1114, 1218-1241 @
+/// v1.32.0).
 fn reject_if_start_payloads_too_large(
     sizes: Option<&CommandPayloadSizes>,
     limits: &WorkflowTaskCompletionLimits,
@@ -6807,7 +6807,7 @@ fn evolve_auto_reset_points(
         .unwrap_or_default();
     // Worker Deployment metadata has precedence over the deprecated worker
     // stamp for this completion (`afterAddWorkflowTaskCompletedEvent`,
-    // workflow_task_state_machine.go:1369-1378 @ v1.31.0).
+    // workflow_task_state_machine.go:1409-1418 @ v1.32.0).
     let build_id = deployment_version
         .map(|deployment| deployment.build_id.clone())
         .or_else(|| {
@@ -6905,7 +6905,7 @@ fn normalize_activity_command(
     // Temporal caps every activity window by the current run timeout after
     // deriving omitted values, then caps heartbeat by start-to-close
     // (`validateAndNormalizeTimeouts`, chasm/lib/activity/validator.go
-    // @ v1.31.0). Doing it once here makes history, durable pending state,
+    // @ v1.32.0). Doing it once here makes history, durable pending state,
     // dispatch, and timeout scans agree on the authoritative values.
     if let Some(run_timeout) = run_timeout {
         schedule_to_close_timeout =
@@ -6941,8 +6941,8 @@ fn normalize_activity_command(
 
 // Anchor timer timeouts in the same transition that records TimerStarted, so
 // translation latency cannot shorten the recorded timeout
-// (service/history/api/command_attr_validator.go:149-154
-// and service/history/workflow/mutable_state_impl.go:5037-5056 @ v1.31.0).
+// (service/history/api/command_attr_validator.go:154-159
+// and service/history/workflow/mutable_state_impl.go:5388-5407 @ v1.32.0).
 fn apply_start_timer(
     builder: &mut TransitionBuilder,
     timer_id: String,
@@ -7091,7 +7091,7 @@ fn apply_workflow_command(
             let start_to_close_timeout = normalized.start_to_close_timeout;
             let heartbeat_timeout = normalized.heartbeat_timeout;
             // The input after attribute validation, before the pending count
-            // (workflow_task_completed_handler.go:472-481 @ v1.31.0).
+            // (workflow_task_completed_handler.go:513-522 @ v1.32.0).
             reject_if_over_limit(
                 sizes.and_then(|sizes| sizes.payload),
                 limits.blob_size_limit,
@@ -7167,7 +7167,7 @@ fn apply_workflow_command(
                         .scheduled_activity_build_id(use_workflow_build_id)
                 }),
                 // The scheduled event above is the input's and header's only
-                // store, as in v1.31.0 (`activity-inputs-from-history`).
+                // store, as in v1.32.0 (`activity-inputs-from-history`).
                 retired_input: RetiredField::default(),
                 retired_header: RetiredField::default(),
                 attempt: 1,
@@ -7196,7 +7196,7 @@ fn apply_workflow_command(
                 .activity_ops
                 .push(ActivityOp::Upsert(activity.clone()));
             // Paused runs suppress generation; unpause re-enqueues pending work
-            // (workflow_task_completed_handler.go:504-509 @ v1.31.0).
+            // (workflow_task_completed_handler.go:545-550 @ v1.32.0).
             if builder.state.status != ExecutionStatus::Paused {
                 enqueue_activity_dispatch(builder, &activity);
             }
@@ -7221,7 +7221,7 @@ fn apply_workflow_command(
         }
         WorkflowCommand::UpsertMemoPatch(patch) => {
             // The upserted fields, then the merged memo
-            // (workflow_task_completed_handler.go:1292-1311 @ v1.31.0).
+            // (workflow_task_completed_handler.go:1404-1423 @ v1.32.0).
             if let Some(upserted) = sizes.and_then(|sizes| sizes.upserted_fields.as_ref()) {
                 reject_if_over_limit(
                     Some(upserted.fields_size),
@@ -7388,9 +7388,9 @@ fn apply_workflow_command(
         } => {
             // An empty marker name FAILS THE WORKFLOW TASK with
             // BadRecordMarkerAttributes (`ValidateRecordMarkerAttributes`,
-            // command_attr_validator.go:194-211 @ v1.31.0); the corpus asserts
+            // command_attr_validator.go:199-216 @ v1.32.0); the corpus asserts
             // the rendered wire message verbatim
-            // (tests/workflow_failures_test.go:373 @ v1.31.0).
+            // (tests/workflow_failures_test.go:373 @ v1.32.0).
             if marker_name.is_empty() {
                 return Err(Reject::InvalidCommandAttributes {
                     cause: WorkflowTaskFailedCause::BadRecordMarkerAttributes,
@@ -7416,7 +7416,7 @@ fn apply_workflow_command(
             // A close command with buffered events is an UnhandledCommand:
             // the workflow must observe the buffered events before closing
             // (`hasBufferedEventsOrMessages` guards in the close handlers,
-            // workflow_task_completed_handler.go @ v1.31.0). No causeErr —
+            // workflow_task_completed_handler.go @ v1.32.0). No causeErr —
             // the API layer renders the bare cause name, and the corpus
             // asserts err.Error() == "UnhandledCommand".
             if !builder.state.buffered_events.is_empty() {
@@ -7425,9 +7425,9 @@ fn apply_workflow_command(
                     message: None,
                 });
             }
-            // v1.31.0 reports an oversized result with
+            // v1.32.0 reports an oversized result with
             // BAD_SCHEDULE_ACTIVITY_ATTRIBUTES
-            // (workflow_task_completed_handler.go:705-711 @ v1.31.0).
+            // (workflow_task_completed_handler.go:813-819 @ v1.32.0).
             reject_if_over_limit(
                 sizes.and_then(|sizes| sizes.payload),
                 limits.blob_size_limit,
@@ -7437,7 +7437,7 @@ fn apply_workflow_command(
             // A cron run closes with its REAL outcome carrying the successor
             // run id (`WorkflowExecutionCompleted.NewExecutionRunId`), NOT a
             // ContinueAsNew — the successor is a separate run the runtime starts
-            // post-commit (workflow_task_completed_handler.go:730-738 @ v1.31.0).
+            // post-commit (workflow_task_completed_handler.go:838-846 @ v1.32.0).
             builder.state.close_result = Some(result.clone());
             builder.emit(HistoryEventKind::WorkflowExecutionCompleted {
                 workflow_task_completed_event_id,
@@ -7452,7 +7452,7 @@ fn apply_workflow_command(
             // A close command with buffered events is an UnhandledCommand:
             // the workflow must observe the buffered events before closing
             // (`hasBufferedEventsOrMessages` guards in the close handlers,
-            // workflow_task_completed_handler.go @ v1.31.0). No causeErr —
+            // workflow_task_completed_handler.go @ v1.32.0). No causeErr —
             // the API layer renders the bare cause name, and the corpus
             // asserts err.Error() == "UnhandledCommand".
             if !builder.state.buffered_events.is_empty() {
@@ -7471,7 +7471,7 @@ fn apply_workflow_command(
             let attempt = builder.state.attempt;
             // Precedence is resolved in the runtime, which supplies at most one
             // of {retry_continuation, cron_continuation} for a FailWorkflow —
-            // retry is evaluated before cron (`retry.go @ v1.31.0`). A declined
+            // retry is evaluated before cron (`retry.go @ v1.32.0`). A declined
             // retry can still select cron, retaining that retry state. The kernel
             // only records the already-decided outcome so replay reconstructs the
             // same close deterministically (retry evaluation is wall-clock- and
@@ -7499,7 +7499,7 @@ fn apply_workflow_command(
                 // successor run id (NOT ContinueAsNew); the runtime prepares a paired
                 // successor carrying this failure as its
                 // continued_failure + the last SUCCESSFUL completion result
-                // (workflow_task_completed_handler.go:788,handleCron @ v1.31.0;
+                // (workflow_task_completed_handler.go:896,handleCron @ v1.32.0;
                 // TestCronWorkflowCompletionStates case 3 reads both).
                 builder.state.close_failure = Some(failure.clone());
                 builder.emit(HistoryEventKind::WorkflowExecutionFailed {
@@ -7542,7 +7542,7 @@ fn apply_workflow_command(
             memo,
             search_attributes,
             // The execution timeout is always inherited from the chain, never
-            // taken from the command (v1.31.0's ContinueAsNew has no such field).
+            // taken from the command (v1.32.0's ContinueAsNew has no such field).
             workflow_execution_timeout: _,
             workflow_run_timeout,
             workflow_task_timeout,
@@ -7554,7 +7554,7 @@ fn apply_workflow_command(
             // A close command with buffered events is an UnhandledCommand:
             // the workflow must observe the buffered events before closing
             // (`hasBufferedEventsOrMessages` guards in the close handlers,
-            // workflow_task_completed_handler.go @ v1.31.0). No causeErr —
+            // workflow_task_completed_handler.go @ v1.32.0). No causeErr —
             // the API layer renders the bare cause name, and the corpus
             // asserts err.Error() == "UnhandledCommand".
             if !builder.state.buffered_events.is_empty() {
@@ -7564,8 +7564,8 @@ fn apply_workflow_command(
                 });
             }
             // Inherit task queue / workflow type from the current run when the
-            // command omits them (v1.31.0 ValidateContinueAsNewWorkflow
-            // ExecutionAttributes, command_attr_validator.go:397-430).
+            // command omits them (v1.32.0 ValidateContinueAsNewWorkflow
+            // ExecutionAttributes, command_attr_validator.go:402-435).
             let task_queue = if task_queue.0.is_empty() {
                 builder.state.task_queue.clone()
             } else {
@@ -7577,7 +7577,7 @@ fn apply_workflow_command(
                 workflow_type
             };
             // The workflow EXECUTION timeout is fixed at the chain's first run
-            // and always inherited — v1.31.0's ContinueAsNew command carries no
+            // and always inherited — v1.32.0's ContinueAsNew command carries no
             // execution-timeout field, so the deadline spans the whole
             // continue-as-new chain (anchored on first_run_started_at). Without
             // this the successor loses the deadline and the chain never times
@@ -7696,7 +7696,7 @@ fn apply_workflow_command(
             // A close command with buffered events is an UnhandledCommand:
             // the workflow must observe the buffered events before closing
             // (`hasBufferedEventsOrMessages` guards in the close handlers,
-            // workflow_task_completed_handler.go @ v1.31.0). No causeErr —
+            // workflow_task_completed_handler.go @ v1.32.0). No causeErr —
             // the API layer renders the bare cause name, and the corpus
             // asserts err.Error() == "UnhandledCommand".
             if !builder.state.buffered_events.is_empty() {
@@ -7717,7 +7717,7 @@ fn apply_workflow_command(
             // Keyed by scheduled_event_id — the proto command's only field
             // (kernel raise K4). Invalid requests FAIL THE WORKFLOW TASK
             // (`handleCommandRequestCancelActivity`,
-            // workflow_task_completed_handler.go:626-668 @ v1.31.0), never
+            // workflow_task_completed_handler.go:677-762 @ v1.32.0), never
             // reject the completion.
             let target = builder
                 .state
@@ -7727,10 +7727,10 @@ fn apply_workflow_command(
                 .cloned();
             let Some(activity) = target else {
                 // The activity may have finished while this WFT ran — its
-                // terminal event is buffered. v1.31.0 still records the
+                // terminal event is buffered. v1.32.0 still records the
                 // CancelRequested event and takes no further action
                 // (`AddActivityTaskCancelRequestedEvent`,
-                // mutable_state_impl.go:4364-4376 @ v1.31.0).
+                // mutable_state_impl.go:4633-4645 @ v1.32.0).
                 if builder.state.buffered_events.iter().any(|buffered| {
                     activity_finish_scheduled_event_id(&buffered.kind) == Some(scheduled_event_id)
                 }) {
@@ -7757,7 +7757,7 @@ fn apply_workflow_command(
                 // Started: set the durable cancel bit; the worker learns via
                 // its next heartbeat response and resolves cooperatively
                 // (`ai.CancelRequested = true` in
-                // ApplyActivityTaskCancelRequestedEvent @ v1.31.0).
+                // ApplyActivityTaskCancelRequestedEvent @ v1.32.0).
                 let snapshot = {
                     let activity = builder
                         .state
@@ -7771,9 +7771,9 @@ fn apply_workflow_command(
             } else {
                 // Not started: cancel immediately with the canonical details
                 // payload and wake the workflow
-                // (workflow_task_completed_handler.go:651-665; the constant
-                // `activityCancellationMsgActivityNotStarted` at :48
-                // @ v1.31.0). Command-generated inline event — never buffered
+                // (workflow_task_completed_handler.go:701-715; the constant
+                // `activityCancellationMsgActivityNotStarted` at :50
+                // @ v1.32.0). Command-generated inline event — never buffered
                 // (the completing WFT already cleared its pending task).
                 builder.emit(HistoryEventKind::ActivityTaskCanceled {
                     activity_id: activity.activity_id.clone(),
@@ -7805,10 +7805,10 @@ fn apply_workflow_command(
                 return Ok(false);
             }
             // The timer may have fired DURING this started WFT — its fired
-            // event is buffered. v1.31.0 lets the cancel win: the buffered
+            // event is buffered. v1.32.0 lets the cancel win: the buffered
             // TimerFired is deleted and only TimerCanceled reaches history
             // (`GetAndRemoveTimerFireEvent` in `AddTimerCanceledEvent`,
-            // mutable_state_impl.go @ v1.31.0). The timer itself already left
+            // mutable_state_impl.go @ v1.32.0). The timer itself already left
             // durable state when it fired.
             if let Some(position) = builder.state.buffered_events.iter().position(|buffered| {
                 matches!(
@@ -8094,7 +8094,7 @@ fn apply_workflow_command(
             // An empty namespace in the command (the edge's nil id) means the
             // workflow's own, as for a cancel request or a child start
             // (`handleCommandSignalExternalWorkflow`,
-            // workflow_task_completed_handler.go:1155-1168 @ v1.31.0). The
+            // workflow_task_completed_handler.go:1267-1280 @ v1.32.0). The
             // initiated event still records the command's namespace as given.
             let target_namespace_id = if target_namespace_id.0.is_nil() {
                 builder.state.namespace_id
@@ -8193,7 +8193,7 @@ fn apply_workflow_command(
             // string from the SDK means "same namespace"), matching the
             // handler's default of the source namespace id
             // (`handleCommandRequestCancelExternalWorkflow`,
-            // workflow_task_completed_handler.go:870-880 @ v1.31.0). Also
+            // workflow_task_completed_handler.go:978-988 @ v1.32.0). Also
             // keeps the publisher's self-cancel guard honest for
             // namespace-less self-cancels.
             let target_namespace_id = if target_namespace_id.0.is_nil() {
@@ -8557,7 +8557,7 @@ fn apply_workflow_command(
             body,
         } => {
             // The body before the message is processed
-            // (workflow_task_completed_handler.go:358-365 @ v1.31.0).
+            // (workflow_task_completed_handler.go:399-406 @ v1.32.0).
             if let Some(message) = sizes.and_then(|sizes| sizes.protocol_message.as_ref()) {
                 reject_if_over_limit(
                     Some(message.body),
@@ -8599,7 +8599,7 @@ fn apply_workflow_command(
                         // (event_factory.go:424-440 records it unvalidated) and
                         // the reset conformance corpus sends -1 as a deliberate
                         // fake (reset_workflow_test.go:474 @ tokeira/conformance-
-                        // v1.31.0). No v1.31.0 analogue message;
+                        // v1.31.0). No v1.32.0 analogue message;
                         // invalid-argument flavor.
                         return Err(Reject::BadUpdateMessage {
                             message: format!(
@@ -8714,7 +8714,7 @@ fn apply_workflow_command(
                     // Failure-capable outcome (Req 7.2): a Response whose
                     // Outcome is a Failure lands as Completed-with-failure —
                     // the handler failed AFTER acceptance; it is not a
-                    // rejection (mutable_state_impl.go:5288-5378 @ v1.31.0).
+                    // rejection (mutable_state_impl.go:5652-5771 @ v1.32.0).
                     let outcome = match failure {
                         Some(failure) => UpdateEventOutcome::Failure(failure),
                         None => UpdateEventOutcome::Success(result),
@@ -8747,7 +8747,7 @@ fn apply_workflow_command(
                 } => reject_update(builder, &update_id, has_request, limits.total_updates)?,
                 UpdateProtocolBody::UnresolvedMessage { message_id } => {
                     // A ProtocolMessageCommand referenced a message id absent
-                    // from the completion's message set. v1.31.0 fails the WFT
+                    // from the completion's message set. v1.32.0 fails the WFT
                     // with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE` and the exact
                     // InvalidArgument below; routed through the same seam as the
                     // other bad update messages so the runtime persists the
@@ -9007,7 +9007,7 @@ fn complete_update(
     });
     builder.state.pending_updates.remove(&update_id);
     // Every outcome is a completion for the `TOO_MANY_UPDATES` operand; a
-    // rejection never is (`registry.go:220, 382, 496-505 @ v1.31.0`).
+    // rejection never is (`registry.go:220, 382, 496-505 @ v1.32.0`).
     builder.state.completed_update_count = builder.state.completed_update_count.saturating_add(1);
     builder.state.completed_updates.insert(update_id);
     Ok(())
@@ -9098,16 +9098,16 @@ fn check_update_response(
 ) -> Result<(), Reject> {
     builder.check_unsettled(update_id, "Response")?;
     if !builder.state.pending_updates.contains_key(update_id) {
-        // v1.31.0 splits the not-accepted cases: an update the
+        // v1.32.0 splits the not-accepted cases: an update the
         // task DELIVERED but the worker never accepted is in
         // state Sent — `checkStateSet` renders the
         // invalid-state-transition error (update/update.go:
-        // 611-615,648-656; corpus "complete-without-accept");
+        // 781-785,818-826; corpus "complete-without-accept");
         // an id the server never admitted is not in the
         // registry and a Response is NOT a resurrect source
         // (`TryResurrect` handles only Acceptance/Rejection,
         // update/registry.go:254-262) → NotFound
-        // (workflow_task_completed_handler.go:381 @ v1.31.0).
+        // (workflow_task_completed_handler.go:422 @ v1.32.0).
         if builder.state.admitted_updates.contains(update_id) {
             return Err(invalid_update_transition(update_id, "Response", "Sent"));
         }
@@ -9197,13 +9197,13 @@ fn accepted_update_message(
     invalid_update_transition(update_id, message_type, state_name)
 }
 
-/// v1.31.0's answer to an update message for an update that has completed: a
+/// v1.32.0's answer to an update message for an update that has completed: a
 /// completed update's state machine takes no acceptance, rejection or response.
-/// v1.31.0's registry finds the completed update, so the message never rebuilds
+/// v1.32.0's registry finds the completed update, so the message never rebuilds
 /// it, and the workflow task fails with `BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE`
-/// (`checkStateSet`, `update/update.go:470, 562, 609, 648-656`;
-/// `update/state.go:45-46`; `workflow_task_completed_handler.go:375-386 @
-/// v1.31.0`). `message_type` names the message as Go's `%T` prints it,
+/// (`checkStateSet`, `update/update.go:617, 716, 779, 818-826`;
+/// `update/state.go:45-46`; `workflow_task_completed_handler.go:416-427 @
+/// v1.32.0`). `message_type` names the message as Go's `%T` prints it,
 /// `Acceptance`, `Rejection` or `Response`.
 fn completed_update_message(
     builder: &TransitionBuilder,
@@ -9212,8 +9212,8 @@ fn completed_update_message(
 ) -> Reject {
     // Responses take effect only on commit. A later message in this same
     // completion still sees ProvisionallyCompleted; a prior task's response
-    // sees Completed (service/history/workflow/update/update.go:619-624 and
-    // registry.go:455-459 @ v1.31.0).
+    // sees Completed (service/history/workflow/update/update.go:789-794 and
+    // registry.go:455-459 @ v1.32.0).
     let state_name = if builder.completed_here(update_id) {
         "ProvisionallyCompleted"
     } else {
@@ -9260,8 +9260,8 @@ pub fn completed_update_ids<'a>(
 ///
 /// See `docs/architecture/020-kernel.md` §Transition builder.
 /// Whether `kind` must be held in `buffered_events` rather than appended,
-/// given the run's current WFT state. Mirrors the v1.31.0 `bufferEvent`
-/// predicate (`service/history/historybuilder/event_store.go:263 @ v1.31.0`):
+/// given the run's current WFT state. Mirrors the v1.32.0 `bufferEvent`
+/// predicate (`service/history/historybuilder/event_store.go:297 @ v1.32.0`):
 /// workflow state-change events, workflow-task events, and events generated
 /// directly from a worker command or protocol message are never buffered;
 /// other externally-originated events buffer while a WFT is *started* (a
@@ -9270,10 +9270,10 @@ pub fn completed_update_ids<'a>(
 /// so no new external event can bypass buffering by omission
 /// (spec: kernel-event-buffering Req 2.1).
 /// Sentinel event id stamped on a bufferable event that has not yet been
-/// flushed — mirrors v1.31.0's `common.BufferedEventID` (`-123`). A resolution
+/// flushed — mirrors v1.32.0's `common.BufferedEventID` (`-123`). A resolution
 /// event whose matching `*Started` also buffered carries this in its
 /// `started_event_id` until `TransitionBuilder::flush_buffered` back-patches
-/// the real id (`wireEventIDs`, event_store.go:339-406 @ v1.31.0). Public so
+/// the real id (`wireEventIDs`, event_store.go:381-454 @ v1.32.0). Public so
 /// the runtime's direct-construct activity-start path can buffer with the same
 /// sentinel when a WFT is started.
 pub const BUFFERED_EVENT_ID: i64 = -123;
@@ -9283,8 +9283,8 @@ pub const BUFFERED_EVENT_ID: i64 = -123;
 /// deferred until terminal resolution.
 ///
 /// This matches Temporal's `common.TransientEventID` (`common/constants.go:23`
-/// and `AddActivityTaskStartedEvent`, mutable_state_impl.go:4082-4152 @
-/// v1.31.0). It is distinct from [`BUFFERED_EVENT_ID`]: a transient start may
+/// and `AddActivityTaskStartedEvent`, mutable_state_impl.go:4346-4421 @
+/// v1.32.0). It is distinct from [`BUFFERED_EVENT_ID`]: a transient start may
 /// remain off-history across many transactions, whereas a buffered event is
 /// waiting for the currently started workflow task to close.
 pub const TRANSIENT_ACTIVITY_STARTED_EVENT_ID: i64 = -124;
@@ -9429,8 +9429,8 @@ pub fn is_internal_per_ns_task_queue(task_queue: &str) -> bool {
 }
 
 /// Whether an event kind records something that happened outside the workflow
-/// task — and so buffers while a task is started — following v1.31.0's
-/// `bufferEvent` (event_store.go:263-318 @ v1.31.0): every kind buffers except
+/// task — and so buffers while a task is started — following v1.32.0's
+/// `bufferEvent` (event_store.go:297-360 @ v1.32.0): every kind buffers except
 /// run start and close events, workflow-task events, events written from a
 /// worker command, and events written from an update message.
 ///
@@ -9481,7 +9481,7 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
 
         // A timer firing buffers, so a CancelTimer in the started task's
         // completion can still win by deleting the buffered fired event
-        // (`GetAndRemoveTimerFireEvent` @ v1.31.0;
+        // (`GetAndRemoveTimerFireEvent` @ v1.32.0;
         // TestCancelTimer_CancelFiredAndBuffered).
         HistoryEventKind::TimerFired { .. }
         | HistoryEventKind::WorkflowExecutionSignaled { .. }
@@ -9516,7 +9516,7 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         | HistoryEventKind::NexusOperationCancelRequestFailed { .. }
         // A pause buffers so a task in flight when the workflow is paused can
         // still complete; the unpause buffers with it to keep their order
-        // (named explicitly in `bufferEvent` @ v1.31.0).
+        // (named explicitly in `bufferEvent` @ v1.32.0).
         | HistoryEventKind::WorkflowExecutionPaused { .. }
         | HistoryEventKind::WorkflowExecutionUnpaused { .. }
         // Drives the TestBufferedEvents RequestIdInfo {Buffered:true} →
@@ -9524,10 +9524,10 @@ fn is_externally_originated(kind: &HistoryEventKind) -> bool {
         | HistoryEventKind::WorkflowExecutionOptionsUpdated { .. }
         | HistoryEventKind::WorkflowUpdateCallbacksAttached { .. }
         // Written only when a reset reapplies an update onto the new run, where
-        // no task is started; v1.31.0's default branch buffers it.
+        // no task is started; v1.32.0's default branch buffers it.
         | HistoryEventKind::WorkflowExecutionUpdateAdmitted { .. }
         | HistoryEventKind::WorkflowExecutionUpdateAdmittedV2 { .. }
-        // Decode-only — never written. Classified by v1.31.0's default branch.
+        // Decode-only — never written. Classified by v1.32.0's default branch.
         | HistoryEventKind::WorkflowExecutionUpdateRejected { .. } => true,
     }
 }
@@ -9544,9 +9544,9 @@ fn should_buffer(state: &WorkflowState, kind: &HistoryEventKind) -> bool {
     workflow_task_started && is_externally_originated(kind)
 }
 
-/// A buffered event of the completion class — v1.31.0's `reorderBuffer`
+/// A buffered event of the completion class — v1.32.0's `reorderBuffer`
 /// bucket that sorts after all other buffered events on flush
-/// (event_store.go:413-443 @ v1.31.0), so a completion always lands after its
+/// (event_store.go:461-491 @ v1.32.0), so a completion always lands after its
 /// matching `*Started`.
 fn is_buffered_resolution_class(kind: &HistoryEventKind) -> bool {
     matches!(
@@ -9589,7 +9589,7 @@ struct TransitionBuilder {
     /// used as the optimistic concurrency fence.
     expected_seq: TransitionSeq,
     /// Where this transition's finishing events begin in `history_events`:
-    /// the run of events at its end that v1.31.0 numbers only when it
+    /// the run of events at its end that v1.32.0 numbers only when it
     /// finishes the write, after its growth checks (`run-growth-limits`
     /// criterion 2.2).
     finishing_from: Option<usize>,
@@ -9673,10 +9673,10 @@ impl OffersInMatching {
 /// longer holds, and that no WorkflowExecutionUpdateAdmitted event records.
 ///
 /// A restart, or a move of the run to another node, loses the requests of the
-/// updates the run admitted, while their ids stay in this state. v1.31.0 keeps
+/// updates the run admitted, while their ids stay in this state. v1.32.0 keeps
 /// such an update only in memory and forgets it when it reloads the run
 /// (`NewRegistry`, `service/history/workflow/update/registry.go:168-224 @
-/// v1.31.0`), so a client's retry is admitted as a new update. The runtime
+/// v1.32.0`), so a client's retry is admitted as a new update. The runtime
 /// calls this on the state it loaded, with its view of the requests it holds,
 /// immediately before the kernel applies a command, so the change lands in
 /// that command's transition and records no event. A request is held from
@@ -9686,8 +9686,8 @@ impl OffersInMatching {
 /// run as the next command will.
 ///
 /// A speculative workflow task that no worker has started and that has no
-/// update left to carry goes too: v1.31.0 keeps speculative tasks only in
-/// memory, so a reload drops it (`updateworkflow/api.go:216-251 @ v1.31.0`).
+/// update left to carry goes too: v1.32.0 keeps speculative tasks only in
+/// memory, so a reload drops it (`updateworkflow/api.go:227-262 @ v1.32.0`).
 /// A started one stays, so that its worker's completion can still be taken. If it
 /// can't, [`Command::ForgetLostWorkflowTask`] drops the task.
 pub fn forget_lost_updates(state: &mut WorkflowState, held: impl Fn(&str) -> bool) {
@@ -9728,8 +9728,8 @@ struct UpdateSlots {
 impl UpdateSlots {
     /// The slots a completion starts from. The runtime forgot the run's lost
     /// updates before the completion, so its admitted updates are the ones
-    /// v1.31.0 still holds after a reload (`update/registry.go:189-204 @
-    /// v1.31.0`).
+    /// v1.32.0 still holds after a reload (`update/registry.go:189-204 @
+    /// v1.32.0`).
     fn at_completion(state: &WorkflowState) -> Self {
         Self {
             in_flight: state.admitted_updates.len() + state.pending_updates.len(),
@@ -9745,7 +9745,7 @@ impl TransitionBuilder {
         let expected_seq = state.transition_seq;
         // Upstream suppresses only a principal whose type AND name are empty;
         // a half-empty authenticated identity remains attributable
-        // (`common/headers/headers.go:148-162 @ v1.31.0`).
+        // (`common/headers/headers.go:148-162 @ v1.32.0`).
         let principal = principal.filter(|principal| !principal.is_empty());
         let offers_in_matching = OffersInMatching::capture(&state, now);
         Self {
@@ -9772,12 +9772,12 @@ impl TransitionBuilder {
     }
 
     /// The total limit's check for a worker's message about an update the run
-    /// holds neither admitted nor accepted. v1.31.0 makes it first, whatever
+    /// holds neither admitted nor accepted. v1.32.0 makes it first, whatever
     /// the message, before it looks for a request to re-admit the update from
     /// (`TryResurrect`, `update/registry.go:238-249`; its error returns from
     /// the completion without failing the task because it isn't an
-    /// `InvalidArgument`, `workflow_task_completed_handler.go:367-376,
-    /// 1450-1459 @ v1.31.0`).
+    /// `InvalidArgument`, `workflow_task_completed_handler.go:408-417,
+    /// 1562-1571 @ v1.32.0`).
     fn check_resurrection(&self, total_limit: usize) -> Result<(), Reject> {
         crate::limits::check_update_total(
             total_limit,
@@ -9802,7 +9802,7 @@ impl TransitionBuilder {
     }
 
     /// [`Self::check_resurrection`], then count the re-admitted update in
-    /// flight for the rest of the completion, as v1.31.0's registry holds it
+    /// flight for the rest of the completion, as v1.32.0's registry holds it
     /// until the completion commits.
     fn resurrect_update(&mut self, total_limit: usize) -> Result<(), Reject> {
         self.check_resurrection(total_limit)?;
@@ -9887,12 +9887,12 @@ impl TransitionBuilder {
         true
     }
 
-    /// Track where this transition's finishing events begin. v1.31.0 numbers
+    /// Track where this transition's finishing events begin. v1.32.0 numbers
     /// an externally originated event only when it flushes it
-    /// (event_store.go:74-95 @ v1.31.0), and it runs its finishing steps when
+    /// (event_store.go:85-106 @ v1.32.0), and it runs its finishing steps when
     /// it closes the transaction, after the growth checks
-    /// (mutable_state_impl.go:7086-7100, 7191-7250 @ v1.31.0). Any other event
-    /// was numbered while handling the request, and since v1.31.0 numbers
+    /// (mutable_state_impl.go:7667-7689, 7785-7844 @ v1.32.0). Any other event
+    /// was numbered while handling the request, and since v1.32.0 numbers
     /// events in order, so was every event before it.
     fn track_finishing(&mut self, kind: &HistoryEventKind) {
         if self.finishing_step || is_externally_originated(kind) {
@@ -9902,7 +9902,7 @@ impl TransitionBuilder {
         }
     }
 
-    /// Run `step` as a finishing step, whose events v1.31.0 writes when it
+    /// Run `step` as a finishing step, whose events v1.32.0 writes when it
     /// closes the transaction.
     fn finishing<T>(&mut self, step: impl FnOnce(&mut Self) -> T) -> T {
         let outer = std::mem::replace(&mut self.finishing_step, true);
@@ -9923,7 +9923,7 @@ impl TransitionBuilder {
     /// schedule/start times, not the completion time
     /// (`workflowTask.ScheduledTime` / `workflowTask.StartedTime` in
     /// `AddWorkflowTaskCompletedEvent`,
-    /// workflow_task_state_machine.go:768-800 @ v1.31.0).
+    /// workflow_task_state_machine.go:779-811 @ v1.32.0).
     fn emit_at(&mut self, happened_at: OffsetDateTime, kind: HistoryEventKind) -> i64 {
         self.track_finishing(&kind);
         let event_id = self.state.last_event_id + 1;
@@ -9965,13 +9965,13 @@ impl TransitionBuilder {
     /// While a workflow task is started the event is buffered and the
     /// [`BUFFERED_EVENT_ID`] sentinel is returned, so a caller that records a
     /// started-event id (`ActivityTaskStarted`, `ChildWorkflowExecutionStarted`)
-    /// stores the sentinel and the flush wires the real id in later — v1.31.0's
-    /// `EventStore::add` split (event_store.go:74-93 @ v1.31.0). Otherwise a
+    /// stores the sentinel and the flush wires the real id in later — v1.32.0's
+    /// `EventStore::add` split (event_store.go:85-104 @ v1.32.0). Otherwise a
     /// scheduled speculative task is converted first, so its Scheduled event
-    /// takes the id the task reserved and the event follows it; v1.31.0 gets
+    /// takes the id the task reserved and the event follows it; v1.32.0 gets
     /// the same order by converting at transaction close before flushing its
     /// buffer (`closeTransactionHandleSpeculativeWorkflowTask`,
-    /// mutable_state_impl.go:7238-7251 @ v1.31.0), while this builder numbers
+    /// mutable_state_impl.go:7832-7845 @ v1.32.0), while this builder numbers
     /// each event as it is appended, so the conversion has to come first here.
     /// Returns the event's real id when it is appended.
     fn append_external(&mut self, kind: HistoryEventKind) -> i64 {
@@ -9997,14 +9997,14 @@ impl TransitionBuilder {
     /// contiguous event ids continuing from the last emitted event, and
     /// return how many events were flushed. Called at every WFT-close site
     /// (completed / failed / timed-out / forced close). Flushed events keep
-    /// their admission timestamps (v1.31.0 buffered events are fully formed
-    /// at admission except the id; `EventStore::add`, event_store.go:74).
-    /// The flush applies v1.31.0's `reorderBuffer` (event_store.go:413-443):
+    /// their admission timestamps (v1.32.0 buffered events are fully formed
+    /// at admission except the id; `EventStore::add`, event_store.go:85).
+    /// The flush applies v1.32.0's `reorderBuffer` (event_store.go:461-491):
     /// a stable partition that moves completion/resolution-class events
     /// ([`is_buffered_resolution_class`]) after all other buffered events, so a
     /// resolution always follows its matching `*Started`. Ids are assigned in
     /// that order (`FlushBufferToCurrentBatch` allocates AFTER reordering,
-    /// event_store.go:131-168), then `wireEventIDs` (event_store.go:339-406)
+    /// event_store.go:161-200), then `wireEventIDs` (event_store.go:381-454)
     /// back-patches each resolution's `started_event_id` from the real id its
     /// buffered `*Started` just received (keyed by the activity's scheduled id
     /// or the child's initiated id).
@@ -10178,8 +10178,8 @@ impl TransitionBuilder {
         count
     }
 
-    /// v1.31.0's `closeTransactionHandleBufferedEventsLimit`
-    /// (mutable_state_impl.go:8191-8231): when the buffered batch exceeds
+    /// v1.32.0's `closeTransactionHandleBufferedEventsLimit`
+    /// (mutable_state_impl.go:8855-8895): when the buffered batch exceeds
     /// [`limits::MAXIMUM_BUFFERED_EVENTS_BATCH`] events, or
     /// [`limits::MAXIMUM_BUFFERED_EVENTS_SIZE_IN_BYTES`] of the payloads they
     /// carry (`run-growth-limits` criterion 2.7), while a workflow task is
@@ -10210,14 +10210,14 @@ impl TransitionBuilder {
             return false;
         };
         // Only an attempt-1 task persists a WorkflowTaskFailed event (transient
-        // retries write none — workflow_task_state_machine.go:892-895 @ v1.31.0).
+        // retries write none — workflow_task_state_machine.go:930-933 @ v1.32.0).
         if pending.attempt == 1 {
             // A started SPECULATIVE task has written neither its Scheduled nor
             // its Started event: write them at the reserved ids first, so the
-            // Failed event names events that exist. v1.31.0 fails the task
-            // through `failWorkflowTask` (workflow/util.go:26-48), whose
+            // Failed event names events that exist. v1.32.0 fails the task
+            // through `failWorkflowTask` (workflow/util.go:27-49), whose
             // `AddWorkflowTaskFailedEvent` does the same for a speculative task
-            // (workflow_task_state_machine.go:865-891 @ v1.31.0).
+            // (workflow_task_state_machine.go:903-929 @ v1.32.0).
             let (scheduled_event_id, started_event_id) =
                 if pending.task_type == WorkflowTaskType::Speculative {
                     self.write_started_speculative(&pending)
@@ -10241,8 +10241,8 @@ impl TransitionBuilder {
             ));
         }
         // This force-fail funnels through the same `failWorkflowTask(true)`
-        // bookkeeping as an explicit failure in v1.31.0
-        // (mutable_state_impl.go:8220 @ v1.31.0): a non-sticky occurrence
+        // bookkeeping as an explicit failure in v1.32.0
+        // (mutable_state_impl.go:8884 @ v1.32.0): a non-sticky occurrence
         // advances the consecutive-problem accumulator; a sticky one drops
         // the affinity instead.
         let sticky_was_set = self
@@ -10261,7 +10261,7 @@ impl TransitionBuilder {
         // The failure flushes before scheduling, so scheduling sees no buffer
         // that could reset the attempt. This also preserves the failure attempt
         // while paused, until unpause schedules the retry (service/history/workflow/
-        // util.go:26-69 and workflow_task_state_machine.go:332-337,1003-1028 @ v1.31.0).
+        // util.go:27-70 and workflow_task_state_machine.go:329-334,1041-1066 @ v1.32.0).
         self.flush_buffered();
         self.state.workflow_task_attempt = if sticky_was_set {
             1
@@ -10286,14 +10286,14 @@ impl TransitionBuilder {
     /// `BecauseOfSignal`), and the same for a child, activity, Nexus or timer
     /// event.
     ///
-    /// v1.31.0 equivalent: any transaction close with a pending speculative
+    /// v1.32.0 equivalent: any transaction close with a pending speculative
     /// WFT converts it, and the conversion's WT events are deliberately
     /// ordered ahead of the flushed buffer ("WT related events (WTScheduled,
     /// in particular) need to go first",
     /// `closeTransactionHandleSpeculativeWorkflowTask`,
-    /// mutable_state_impl.go:7238-7251 +
+    /// mutable_state_impl.go:7832-7845 +
     /// `convertSpeculativeWorkflowTaskToNormal`,
-    /// workflow_task_state_machine.go:1466-1530 @ v1.31.0 — the scheduled
+    /// workflow_task_state_machine.go:1517-1581 @ v1.32.0 — the scheduled
     /// event must land at the task's virtual id, hence before any other
     /// append). A STARTED speculative task is untouched here: bufferable
     /// events buffer against it and the completion/timeout paths late-
@@ -10329,9 +10329,9 @@ impl TransitionBuilder {
 
     /// Write a started SPECULATIVE task's `WorkflowTaskScheduled` and
     /// `WorkflowTaskStarted` at its reserved ids, ahead of an event that
-    /// closes it here — the materialization v1.31.0's
+    /// closes it here — the materialization v1.32.0's
     /// `AddWorkflowTaskFailedEvent` performs for a speculative task
-    /// (workflow_task_state_machine.go:865-891 @ v1.31.0). Both carry the
+    /// (workflow_task_state_machine.go:903-929 @ v1.32.0). Both carry the
     /// task's own schedule and start times. Returns the two ids.
     fn write_started_speculative(&mut self, pending: &PendingWorkflowTask) -> (i64, i64) {
         let scheduled = self.emit_at(
@@ -10355,8 +10355,8 @@ impl TransitionBuilder {
                 request_id: format!("transient-materialize-{}", pending.logical_seq.0),
                 // Materialization copies the Advice decided at the attempt's
                 // start; it never recomputes it against the thresholds in force
-                // now (stored task info, workflow_task_state_machine.go:790-794,
-                // 881-885, 954-958 @ v1.31.0).
+                // now (stored task info, workflow_task_state_machine.go:801-805,
+                // 919-923, 992-996 @ v1.32.0).
                 history_size_bytes: pending.advice.history_size_bytes,
                 suggest_continue_as_new: pending.advice.suggest_continue_as_new,
                 suggest_continue_as_new_reasons: pending
@@ -10377,9 +10377,9 @@ impl TransitionBuilder {
     /// a forced workflow close (terminate / workflow timeout), so the close
     /// batch's first event is the resulting `WorkflowTaskFailed`
     /// (`failWorkflowTask` via `TerminateWorkflow`/`TimeoutWorkflow`,
-    /// `service/history/workflow/util.go:26,71,115 @ v1.31.0`). No-op when no
+    /// `service/history/workflow/util.go:27,72,107 @ v1.32.0`). No-op when no
     /// WFT is started. The identity is the internal history-service identity
-    /// (`consts.IdentityHistoryService`, const.go:13 @ v1.31.0).
+    /// (`consts.IdentityHistoryService`, const.go:13 @ v1.32.0).
     fn force_close_started_workflow_task(&mut self) {
         let Some(pending) = self.state.pending_workflow_task.clone() else {
             return;
@@ -10387,11 +10387,11 @@ impl TransitionBuilder {
         let Some(started_event_id) = pending.started_event_id else {
             return;
         };
-        // v1.31.0's terminate tail still runs `failWorkflowTask(true)`
+        // v1.32.0's terminate tail still runs `failWorkflowTask(true)`
         // bookkeeping for the force-closed task (event or not), so the
         // consecutive-problem accumulator advances under the usual
         // non-sticky rule even though the run closes right after
-        // (workflow/util.go:115-130 @ v1.31.0).
+        // (workflow/util.go:107-113 @ v1.32.0).
         let sticky_was_set = self
             .state
             .sticky
@@ -10407,8 +10407,8 @@ impl TransitionBuilder {
         }
         // Force-closing a TRANSIENT (attempt>1) task writes nothing — its
         // Scheduled/Started were never persisted, so there is no event to fail
-        // ("Failing transient WT doesn't create any events at all and
-        // wtFailedEvent is nil", workflow/util.go:118-120 @ v1.31.0; Req B.5).
+        // (`failWorkflowTask`: the failed event "can be nil ... if WT
+        // is transient", workflow/util.go:33 @ v1.32.0).
         // The close batch's first event is then the terminal event itself.
         if pending.attempt > 1 {
             self.state.pending_workflow_task = None;
@@ -10446,7 +10446,7 @@ impl TransitionBuilder {
     /// Shared terminate tail: force-close a started WFT, flush buffered
     /// events, emit `WorkflowExecutionTerminated`, close as `Terminated`
     /// (deleting the timers and keeping the activities), and apply the parent
-    /// close policy. Ordering per `TerminateWorkflow` (util.go:115 @ v1.31.0):
+    /// close policy. Ordering per `TerminateWorkflow` (util.go:107 @ v1.32.0):
     /// WorkflowTaskFailed(ForceCloseCommand) → flushed buffered events →
     /// WorkflowExecutionTerminated.
     fn terminate_run(
@@ -10488,11 +10488,11 @@ impl TransitionBuilder {
         self.schedule_workflow_task_typed(WorkflowTaskType::Normal);
     }
 
-    /// Schedule a workflow task for a Nexus operation's event. v1.31.0 does it
+    /// Schedule a workflow task for a Nexus operation's event. v1.32.0 does it
     /// when it closes the transaction, for every event a state machine marks
     /// as a workflow task trigger (`closeTransactionHandleWorkflowTaskScheduling`,
-    /// mutable_state_impl.go:7209-7236;
-    /// `components/nexusoperations/events.go @ v1.31.0`).
+    /// mutable_state_impl.go:7803-7830;
+    /// `components/nexusoperations/events.go @ v1.32.0`).
     fn schedule_workflow_task_on_close(&mut self) {
         self.finishing(Self::schedule_workflow_task);
     }
@@ -10610,8 +10610,8 @@ impl TransitionBuilder {
     /// schedule/start — the scheduled id is virtual (last_event_id + 1,
     /// like a transient task) and the completion decides drop vs late
     /// materialization (`AddWorkflowTaskScheduledEvent(false, SPECULATIVE)`,
-    /// updateworkflow/api.go:176 + workflow_task_state_machine.go:309-410
-    /// @ v1.31.0; spec speculative-wft K2).
+    /// updateworkflow/api.go:190 + workflow_task_state_machine.go:306-407
+    /// @ v1.32.0; spec speculative-wft K2).
     fn schedule_speculative_workflow_task(&mut self) {
         self.schedule_workflow_task_typed(WorkflowTaskType::Speculative);
     }
@@ -10641,21 +10641,21 @@ impl TransitionBuilder {
             self.state.workflow_task_build = None;
         }
         self.state.workflow_task_redirect_counter = 0;
-        // A continuously-failing workflow task (attempt > 1) is *transient*: v1.31.0
+        // A continuously-failing workflow task (attempt > 1) is *transient*: v1.32.0
         // does not persist its WorkflowTaskScheduled event. The scheduled id is the
         // virtual next-event id (last_event_id + 1) and `last_event_id` is NOT
         // advanced; the event materializes only if the task later succeeds (see
         // apply_workflow_task_completed) or is converted back to normal at start time
-        // when new events arrived (`IsTransientWorkflowTask`, mutable_state_impl.go:2250;
+        // when new events arrived (`IsTransientWorkflowTask`, mutable_state_impl.go:2400;
         // `createWorkflowTaskScheduledEvent = !IsTransientWorkflowTask()`,
-        // workflow_task_state_machine.go:326,368-379 @ v1.31.0). Buffered events at
+        // workflow_task_state_machine.go:323,365-376 @ v1.32.0). Buffered events at
         // scheduling reset to a normal attempt-1 task before reaching here (the
         // flush-reset branch in apply_workflow_task_failed / _timed_out).
         // Sticky raise S2: while a sticky affinity (with a queue) holds, the
         // next WFT is scheduled ON the sticky queue with a per-dispatch
         // schedule-to-start deadline (the scheduled event records the sticky
-        // queue, mirroring `CurrentTaskQueue()` @ v1.31.0). Guarded to
-        // attempt-1: v1.31.0 clears sticky on any WFT failure before a
+        // queue, mirroring `CurrentTaskQueue()` @ v1.32.0). Guarded to
+        // attempt-1: v1.32.0 clears sticky on any WFT failure before a
         // transient retry could exist — implemented by the failed/timed-out
         // transitions (raise S4) — and pre-S1 encodings (empty queue name)
         // degrade to a normal-queue sync-match hint.
@@ -10677,7 +10677,7 @@ impl TransitionBuilder {
             // pinned 5s schedule-to-start timeout so a task no worker picks up
             // reschedules a normal attempt-1 task; the timed-out Scheduled event
             // records the normal queue kind (SpeculativeWorkflowTaskSchedule
-            // ToStartTimeout = 5s, workflow_task_timer.go:14-19 @ v1.31.0; spec
+            // ToStartTimeout = 5s, workflow_task_timer.go:14-19 @ v1.32.0; spec
             // speculative-wft Req 5.3). The runtime arms this as an in-memory
             // timer (no durable timer record).
             None if task_type == WorkflowTaskType::Speculative => {
@@ -10711,7 +10711,7 @@ impl TransitionBuilder {
             target_revision_number: 0,
             target_deployment_version: None,
             // Cleared at schedule so the next start recomputes it
-            // (workflow_task_state_machine.go:98-99, 158-159 @ v1.31.0).
+            // (workflow_task_state_machine.go:98-99, 158-159 @ v1.32.0).
             advice: RecordedAdvice::default(),
         });
         self.dispatch_ops.push(DispatchOp::EnqueueWorkflowTask {
@@ -10781,10 +10781,10 @@ impl TransitionBuilder {
             attempt,
         );
         // The count operand is the id the next event would receive at this
-        // moment (`GetNextEventID()`, workflow_task_state_machine.go:1452 @
-        // v1.31.0): the started id for a persisted start and the virtual
+        // moment (`GetNextEventID()`, workflow_task_state_machine.go:1503 @
+        // v1.32.0): the started id for a persisted start and the virtual
         // scheduled id for a suppressed one. It is fixed before anything is
-        // emitted so the conversion branch below matches v1.31.0, which decides
+        // emitted so the conversion branch below matches v1.32.0, which decides
         // before adding its events. In-flight updates are the admitted set plus
         // the accepted set; acceptance moves an id from one to the other, so
         // the sum never double-counts.
@@ -10799,16 +10799,16 @@ impl TransitionBuilder {
         );
         // Transient (attempt>1) and SPECULATIVE starts persist no
         // WorkflowTaskStarted event: the started id is virtual
-        // (scheduled_event_id + 1) and last_event_id is unchanged — v1.31.0
+        // (scheduled_event_id + 1) and last_event_id is unchanged — v1.32.0
         // suppresses the pair for both modes with one predicate
         // (`!IsTransientWorkflowTask() && Type != SPECULATIVE`,
-        // workflow_task_state_machine.go:556-558 @ v1.31.0; spec
+        // workflow_task_state_machine.go:568-570 @ v1.32.0; spec
         // speculative-wft, one predicate / three modes per Invariant I.2).
         // Conversion (rule ii): if new events landed after the virtual
         // scheduling — the virtual scheduled id no longer equals
         // last_event_id + 1 — convert back to a NORMAL attempt-1 task with
         // real Scheduled + Started, since the frozen virtual suffix is now
-        // invalid (workflow_task_state_machine.go:559-576 @ v1.31.0; the same
+        // invalid (workflow_task_state_machine.go:571-588 @ v1.32.0; the same
         // branch also flips a speculative task's `Type` to NORMAL).
         let suppressed = attempt > 1 || pending.task_type == WorkflowTaskType::Speculative;
         let new_events_since_schedule = !redirect.converts
@@ -10905,13 +10905,13 @@ impl TransitionBuilder {
         if converted_scheduled.is_some() {
             // The conversion branch persisted real Scheduled/Started — the
             // task is normal from here on (`workflowTask.Type = NORMAL`,
-            // workflow_task_state_machine.go:564-566 @ v1.31.0).
+            // workflow_task_state_machine.go:576-578 @ v1.32.0).
             current.task_type = WorkflowTaskType::Normal;
         }
 
         // Sticky metadata survives an unavailable-worker fallback and clears
         // only when the derived task actually starts outside the sticky queue
-        // (`recordworkflowtaskstarted/api.go:115-149 @ v1.31.0`).
+        // (`recordworkflowtaskstarted/api.go:115-149 @ v1.32.0`).
         if self.state.sticky.as_ref().is_some_and(|sticky| {
             !sticky.sticky_queue.0.is_empty() && sticky.sticky_queue != req.polled_task_queue
         }) {
@@ -10941,9 +10941,9 @@ impl TransitionBuilder {
         // Same sticky rule as the failure path (raise S4): a start-to-close
         // timeout while the run's REAL sticky queue is set clears the
         // affinity and retries fresh at attempt 1 without counting —
-        // v1.31.0's `failWorkflowTask` applies its sticky override to
+        // v1.32.0's `failWorkflowTask` applies its sticky override to
         // timeout-driven calls identically
-        // (workflow_task_state_machine.go:1010-1027 @ v1.31.0).
+        // (workflow_task_state_machine.go:1048-1065 @ v1.32.0).
         let sticky_was_set = self
             .state
             .sticky
@@ -10951,10 +10951,10 @@ impl TransitionBuilder {
             .is_some_and(|sticky| !sticky.sticky_queue.0.is_empty());
         // A started SPECULATIVE task persists Scheduled + Started LATE, at
         // its real schedule/start times, immediately before the timed-out
-        // event — v1.31.0's `AddWorkflowTaskTimedOutEvent` creates "the
+        // event — v1.32.0's `AddWorkflowTaskTimedOutEvent` creates "the
         // corresponding WorkflowTaskScheduled and WorkflowTaskStarted events
-        // for speculative WT" first (workflow_task_state_machine.go:934-960
-        // @ v1.31.0; spec speculative-wft K4, Req 5.1). Corpus shape:
+        // for speculative WT" first (workflow_task_state_machine.go:972-998
+        // @ v1.32.0; spec speculative-wft K4, Req 5.1). Corpus shape:
         // 5 WorkflowTaskScheduled, 6 WorkflowTaskStarted,
         // 7 WorkflowTaskTimedOut, then the attempt-2 retry stays virtual
         // (`TestSpeculativeWorkflowTask_StartToCloseTimeout`).
@@ -10982,8 +10982,8 @@ impl TransitionBuilder {
                         // Materialization copies the Advice decided at the
                         // attempt's start; it never recomputes it against the
                         // thresholds in force now (stored task info,
-                        // workflow_task_state_machine.go:790-794, 881-885, 954-958
-                        // @ v1.31.0).
+                        // workflow_task_state_machine.go:801-805, 919-923, 992-996
+                        // @ v1.32.0).
                         history_size_bytes: pending.advice.history_size_bytes,
                         suggest_continue_as_new: pending.advice.suggest_continue_as_new,
                         suggest_continue_as_new_reasons: pending
@@ -11011,7 +11011,7 @@ impl TransitionBuilder {
             };
         // Only the attempt-1 timeout persists a WorkflowTaskTimedOut event; a
         // transient (attempt>1) timeout writes nothing
-        // (workflow_task_state_machine.go:965-967 @ v1.31.0; Req B.3).
+        // (workflow_task_state_machine.go:1003-1005 @ v1.32.0; Req B.3).
         if pending.attempt == 1 {
             self.emit(HistoryEventKind::WorkflowTaskTimedOut {
                 logical_seq: pending.logical_seq,
@@ -11020,17 +11020,17 @@ impl TransitionBuilder {
                 timeout_type: WorkflowTaskTimeoutType::StartToClose,
             });
             // The persisted (non-transient) timeout records the problem
-            // identity; v1.31.0 stores only the start-to-close type and only
+            // identity; v1.32.0 stores only the start-to-close type and only
             // when the event is emitted (`workflow_task_state_machine.go:
-            // 966-979 @ v1.31.0`), so a transient retry's timeout keeps
+            // 1004-1017 @ v1.32.0`), so a transient retry's timeout keeps
             // reporting the earlier attempt-1 cause.
             self.state.last_workflow_task_problem = Some(WorkflowTaskProblem::TimedOutStartToClose);
         }
         // A non-sticky start-to-close timeout advances the
         // consecutive-problem accumulator exactly like a non-sticky explicit
-        // failure — both funnel into v1.31.0's `failWorkflowTask(true)`
+        // failure — both funnel into v1.32.0's `failWorkflowTask(true)`
         // (`ApplyWorkflowTaskTimedOutEvent`,
-        // workflow_task_state_machine.go:263-268, 1017-1027 @ v1.31.0). The
+        // workflow_task_state_machine.go:260-265, 1055-1065 @ v1.32.0). The
         // sticky case counts nothing (the affinity is dropped below either
         // way).
         if !sticky_was_set {
@@ -11042,7 +11042,7 @@ impl TransitionBuilder {
         // Flushing at close is not scheduling: while paused it preserves the
         // incremented attempt. Sticky still resets to 1, even without a retry
         // schedule (service/history/workflow/workflow_task_state_machine.go:
-        // 329-335,1003-1028 @ v1.31.0).
+        // 326-332,1041-1066 @ v1.32.0).
         let flushed = self.flush_buffered();
         let paused = self.state.status == ExecutionStatus::Paused;
         if sticky_was_set || (flushed > 0 && !paused) {
@@ -11106,12 +11106,12 @@ impl TransitionBuilder {
             .get_mut(&req.activity_id)
             .expect("activity was read from this state above");
         // The stamp bump fences any other outstanding offer for this attempt
-        // (`ObsoleteMatchingTask`, recordactivitytaskstarted/api.go @ v1.31.0).
+        // (`ObsoleteMatchingTask`, recordactivitytaskstarted/api.go @ v1.32.0).
         started.stamp += 1;
         started.started_event_id = Some(started_event_id);
         started.started_at = Some(req.now);
         // `ai.StartedIdentity` — Describe's primary `LastWorkerIdentity`
-        // source (workflow/activity.go:159 @ v1.31.0). Stored verbatim, even
+        // source (workflow/activity.go:149 @ v1.32.0). Stored verbatim, even
         // when empty.
         started.started_identity = Some(req.identity);
         started.worker_versioning.started(
@@ -11172,7 +11172,7 @@ impl TransitionBuilder {
             return Ok(());
         }
         // No runtime start gate is involved: workflow rules only match ordinary
-        // starts and retries (workflow_task_completed_handler.go:533-565 @ v1.31.0).
+        // starts and retries (workflow_task_completed_handler.go:574-613 @ v1.32.0).
         self.start_activity(ActivityStartRequest {
             activity_id: activity_id.to_owned(),
             request_id: Some(request_id),
@@ -11229,7 +11229,7 @@ impl TransitionBuilder {
         // The stamp gate is only for Normal successors. An old stamp without
         // an assigned build is deliberately not a start operand; recording it
         // on Completed must not assign a build
-        // (service/history/api/respondworkflowtaskcompleted/api.go:547-568,708-713 @ v1.31.0).
+        // (service/history/api/respondworkflowtaskcompleted/api.go:581-602,744-749 @ v1.32.0).
         if pending.task_type == WorkflowTaskType::Normal {
             let stamp = worker_version.and_then(|version| version.stamp.as_ref());
             if self
@@ -11350,7 +11350,7 @@ impl TransitionBuilder {
         // Publication consumes explicit ops, so final-state row derivation alone
         // cannot prevent the poll race. Remove the only offer-producing effect
         // before this transition can commit
-        // (service/history/api/respondworkflowtaskcompleted/api.go:533-604 @ v1.31.0).
+        // (service/history/api/respondworkflowtaskcompleted/api.go:567-639 @ v1.32.0).
         self.dispatch_ops.retain(|op| !matches!(op, DispatchOp::EnqueueWorkflowTask { logical_seq: seq, .. } if *seq == logical_seq));
         Ok(())
     }
@@ -11370,8 +11370,8 @@ impl TransitionBuilder {
             return Ok(());
         }
         let attempt = pending.attempt.max(1);
-        // A fresh run has committed no history batch yet, so v1.31.0 records a
-        // zero size on an eager first task (`create_workflow_util.go:106`); the
+        // A fresh run has committed no history batch yet, so v1.32.0 records a
+        // zero size on an eager first task (`create_workflow_util.go:107`); the
         // count and update reasons still follow the common rule.
         let in_flight_updates =
             self.state.admitted_updates.len() + self.state.pending_updates.len();
@@ -11471,11 +11471,11 @@ impl TransitionBuilder {
     /// and prevents stale callbacks from matching.
     ///
     /// Pending activities stay, on every close including the forced ones
-    /// (terminate, workflow timeout, reset): v1.31.0 keeps a closed run's
+    /// (terminate, workflow timeout, reset): v1.32.0 keeps a closed run's
     /// activity infos in mutable state (`DeleteActivity` runs only when an
-    /// activity's resolution event is applied, mutable_state_impl.go:2066 @
-    /// v1.31.0) and Describe still lists them (describeworkflow/api.go:202 @
-    /// v1.31.0). The kernel's activity ops mirror state, so their rows stay
+    /// activity's resolution event is applied, mutable_state_impl.go:2216 @
+    /// v1.32.0) and Describe still lists them (describeworkflow/api.go:206 @
+    /// v1.32.0). The kernel's activity ops mirror state, so their rows stay
     /// too: refusing to act on a closed run's activities is the runtime's job.
     fn close(&mut self, status: ExecutionStatus) {
         self.state.status = status;
@@ -11501,9 +11501,9 @@ impl TransitionBuilder {
             .collect();
         self.state.pending_nexus_operations.clear();
         // Buffered events that survive to a close are dropped, not flushed:
-        // once the workflow finished they can never be delivered, and v1.31.0
+        // once the workflow finished they can never be delivered, and v1.32.0
         // discards them the same way (`FlushBufferToCurrentBatch`
-        // workflowFinished branch, event_store.go:139 @ v1.31.0). Forced
+        // workflowFinished branch, event_store.go:169 @ v1.32.0). Forced
         // closes (terminate / workflow timeout) flush *before* their terminal
         // event, so this only drops events overtaken by a worker close
         // command. Keeps closed runs buffer-free (Req 6.3).
@@ -11516,10 +11516,10 @@ impl TransitionBuilder {
     /// A closed run's timer can never fire, but its row would still come due:
     /// the scanner would submit it on every pass, the kernel would reject it,
     /// and a shard whose oldest due rows are all stale fires no timer again.
-    /// v1.31.0 discards such a task when it runs (the timer executor returns
-    /// `ErrWorkflowCompleted`, timer_queue_active_task_executor.go:178-181, and
-    /// the queue completes a task that fails NotFound, queues/executable.go:401
-    /// @ v1.31.0). Deleting the rows in the closing commit means none come due.
+    /// v1.32.0 discards such a task when it runs (the timer executor returns
+    /// `ErrWorkflowCompleted`, timer_queue_active_task_executor.go:183-186, and
+    /// the queue completes a task that fails NotFound, queues/executable.go:443
+    /// @ v1.32.0). Deleting the rows in the closing commit means none come due.
     fn release_timers(&mut self) {
         let timers = std::mem::take(&mut self.state.timers);
         // A timer started earlier in this same transition has only a queued
@@ -11539,8 +11539,8 @@ impl TransitionBuilder {
     fn schedule_completion_callbacks(&mut self) {
         // The completion event is the last event emitted in this closing transition
         // (close() runs immediately after the terminal event). Derive the outcome
-        // once and convey it on every fired callback, mirroring v1.31.0's
-        // GetNexusCompletion reading the completion event (mutable_state_impl.go @ v1.31.0).
+        // once and convey it on every fired callback, mirroring v1.32.0's
+        // GetNexusCompletion reading the completion event (mutable_state_impl.go @ v1.32.0).
         let outcome = self
             .history_events
             .last()
@@ -11802,9 +11802,9 @@ pub fn implied_pinned_version(
 }
 
 fn implied_pinned_reject(state: &WorkflowState, behavior: VersioningBehavior) -> Reject {
-    // v1.31.0 interpolates the public enum's generated String value, whose
+    // v1.32.0 interpolates the public enum's generated String value, whose
     // user-facing spelling is CamelCase rather than its protobuf constant name
-    // (`service/history/api/updateworkflowoptions/api.go @ v1.31.0`).
+    // (`service/history/api/updateworkflowoptions/api.go @ v1.32.0`).
     let behavior = match behavior {
         VersioningBehavior::Unspecified => "Unspecified",
         VersioningBehavior::Pinned => "Pinned",
@@ -11818,7 +11818,7 @@ fn implied_pinned_reject(state: &WorkflowState, behavior: VersioningBehavior) ->
 
 /// The `ActivityTaskScheduled` event id a buffered terminal activity event
 /// resolves, if `kind` is one (used by the cancel command's already-finished
-/// tolerance, `hBuilder.HasActivityFinishEvent` @ v1.31.0).
+/// tolerance, `hBuilder.HasActivityFinishEvent` @ v1.32.0).
 fn activity_finish_scheduled_event_id(kind: &HistoryEventKind) -> Option<i64> {
     match kind {
         HistoryEventKind::ActivityTaskCompleted {
@@ -11865,7 +11865,7 @@ fn nexus_terminal_scheduled_event_id(kind: &HistoryEventKind) -> Option<i64> {
 /// The canonical details payload for an immediately-cancelled unstarted
 /// activity: `payloads.EncodeString("ACTIVITY_ID_NOT_STARTED")` — a single
 /// json/plain payload (`activityCancellationMsgActivityNotStarted`,
-/// workflow_task_completed_handler.go:48,659 @ v1.31.0).
+/// workflow_task_completed_handler.go:50,708 @ v1.32.0).
 fn activity_id_not_started_details() -> Payloads {
     let mut metadata = std::collections::BTreeMap::new();
     metadata.insert("encoding".to_string(), b"json/plain".to_vec());
@@ -11914,26 +11914,26 @@ pub enum Reject {
     #[error("unable to mark activity as canceled without activity being request canceled first")]
     ActivityCancelNotRequested,
 
-    /// A workflow command carried invalid attributes. v1.31.0 FAILS THE
+    /// A workflow command carried invalid attributes. v1.32.0 FAILS THE
     /// WORKFLOW TASK with `cause` instead of rejecting the completion call
     /// (`failWorkflowTaskOnInvalidArgument`,
     /// respondworkflowtaskcompleted/workflow_task_completed_handler.go @
-    /// v1.31.0); the completion applier converts this variant into a
+    /// v1.32.0); the completion applier converts this variant into a
     /// WFT-failed transition, so it never surfaces as a command reject.
     ///
-    /// `message` mirrors v1.31.0's nullable `causeErr`: the API layer renders
+    /// `message` mirrors v1.32.0's nullable `causeErr`: the API layer renders
     /// the wire message as `"{cause}: {message}"`, or the bare cause name when
     /// `None` (`workflowTaskFailedCause.Message()`,
-    /// workflow_task_completed_handler.go:1502-1510 @ v1.31.0).
+    /// workflow_task_completed_handler.go:1614-1622 @ v1.32.0).
     #[error("invalid command attributes ({cause:?}): {}", message.as_deref().unwrap_or("<none>"))]
     InvalidCommandAttributes {
         cause: WorkflowTaskFailedCause,
         message: Option<String>,
     },
     /// A workflow command's payload, memo or search attributes are over a
-    /// size limit. v1.31.0 fails the workflow task with `cause` and
+    /// size limit. v1.32.0 fails the workflow task with `cause` and
     /// TERMINATES the workflow (`terminateWorkflow`,
-    /// workflow_task_completed_handler.go:1477-1491 @ v1.31.0); the runtime
+    /// workflow_task_completed_handler.go:1589-1603 @ v1.32.0); the runtime
     /// records both through `WorkflowTaskFailedRequest::terminate_reason`
     /// (`workflow-task-command-limits` criterion 2.8). The wire message is
     /// `"{cause}: {message}"`.
@@ -11978,7 +11978,7 @@ pub enum Reject {
     DeploymentAlreadyEffective,
     /// An execution-options mutation is structurally valid but incompatible
     /// with authoritative run state. The edge maps this state-dependent reject
-    /// to `FAILED_PRECONDITION`, matching updateworkflowoptions at v1.31.0.
+    /// to `FAILED_PRECONDITION`, matching updateworkflowoptions at v1.32.0.
     #[error("{0}")]
     InvalidVersioningOverride(String),
     /// A pinned run can lack a deployment. Inference then passes and
@@ -11989,7 +11989,7 @@ pub enum Reject {
     /// Append-only callback attachment would exceed the configured per-run
     /// limit. Temporal evaluates the total against mutable state and returns
     /// `FAILED_PRECONDITION` (`addCompletionCallbacksHsm`,
-    /// `service/history/workflow/mutable_state_impl.go:3154-3161 @ v1.31.0`).
+    /// `service/history/workflow/mutable_state_impl.go:3418-3425 @ v1.32.0`).
     #[error(
         "cannot attach more than {limit} callbacks to a workflow ({existing} callbacks already attached)"
     )]
@@ -12083,7 +12083,7 @@ pub enum Reject {
     DuplicateUpdateId(String),
     /// The run has recorded the signal limit's worth of signals
     /// (`consts.ErrSignalsLimitExceeded`, `signal_workflow_util.go:53-61 @
-    /// v1.31.0`). The edge answers `InvalidArgument` with
+    /// v1.32.0`). The edge answers `InvalidArgument` with
     /// [`crate::limits::SIGNAL_LIMIT_EXCEEDED_MESSAGE`]; a signal from another
     /// workflow fails on its sender with `SIGNAL_COUNT_LIMIT_EXCEEDED`
     /// (`signal-update-limits` criteria 2.1, 2.5).
@@ -12165,8 +12165,8 @@ pub enum Reject {
     ForcedWorkflowTaskWhilePaused,
     /// An update request reached a running workflow whose workflow task keeps
     /// failing: its attempt is [`crate::limits::FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT`]
-    /// or more. v1.31.0 answers `WorkflowNotReady` at once
-    /// (`updateworkflow/api.go:132-143 @ v1.31.0`).
+    /// or more. v1.32.0 answers `WorkflowNotReady` at once
+    /// (`updateworkflow/api.go:132-143 @ v1.32.0`).
     #[error("workflow task keeps failing")]
     UpdateWorkflowTaskFailing,
     /// A pause was requested but the workflow is already
@@ -12191,9 +12191,9 @@ pub enum Reject {
     CommandsAfterClose { index: usize },
     /// Mutable state is inconsistent at the update call site: buffered
     /// events exist with no pending workflow task — "no pending WFT implies
-    /// no buffered events"; v1.31.0 surfaces
+    /// no buffered events"; v1.32.0 surfaces
     /// `ErrWorkflowTaskStateInconsistent` (Unavailable "Workflow task state
-    /// is inconsistent.", updateworkflow/api.go:180-186; spec
+    /// is inconsistent.", updateworkflow/api.go:191-197; spec
     /// speculative-wft owner amendment F3).
     #[error("Workflow task state is inconsistent.")]
     WorkflowTaskStateInconsistent,
@@ -12206,16 +12206,16 @@ pub enum Reject {
     /// amendment F5). Like [`Reject::InvalidCommandAttributes`], this aborts
     /// the completion transition; the runtime then FAILS THE WORKFLOW TASK
     /// with cause `BadUpdateWorkflowExecutionMessage` and errors the
-    /// completion call — v1.31.0 routes every bad update message through
+    /// completion call — v1.32.0 routes every bad update message through
     /// `failWorkflowTask(BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE, causeErr)`
-    /// (workflow_task_completed_handler.go:375-425 @ v1.31.0).
+    /// (workflow_task_completed_handler.go:416-466 @ v1.32.0).
     ///
-    /// `message` is the v1.31.0 `causeErr` rendering, asserted by the corpus
+    /// `message` is the v1.32.0 `causeErr` rendering, asserted by the corpus
     /// as substrings: "update {id} wasn't found on the server…"
-    /// (workflow_task_completed_handler.go:381), "invalid state transition
+    /// (workflow_task_completed_handler.go:422), "invalid state transition
     /// attempted for Update {id}: …" (`checkStateSet`,
-    /// update/update.go:648-656), or the `validateAcceptanceMsg` shapes
-    /// (update/validation.go:62-68). `not_found` marks the unknown-update
+    /// update/update.go:818-826), or the `validateAcceptanceMsg` shapes
+    /// (update/validation.go:72-78). `not_found` marks the unknown-update
     /// case, which the spec (Req 6.2) surfaces as NotFound; the wrong-state
     /// and bad-sequencing cases surface as InvalidArgument.
     #[error("bad update workflow execution message: {message}")]
@@ -12225,9 +12225,9 @@ pub enum Reject {
     /// until it closes, and no other event takes a workflow task's reserved
     /// ids (the transition check, `integrity.rs`). Nothing is committed. No
     /// correct path reaches it — it marks a kernel defect, and it surfaces as
-    /// INTERNAL, as v1.31.0's error for a speculative task whose Scheduled id
+    /// INTERNAL, as v1.32.0's error for a speculative task whose Scheduled id
     /// disagrees with its reserved one does
-    /// (workflow_task_state_machine.go:1501-1503 @ v1.31.0).
+    /// (workflow_task_state_machine.go:1552-1554 @ v1.32.0).
     #[error("transition breaks history integrity: {0}")]
     HistoryIntegrity(String),
 }

@@ -244,7 +244,8 @@ reviews each PR against Target_Release before the integration seat merges. Delta
     - _Requirements: 11.5_
   - [ ] 7.5 Re-verify the `deployment_registry.rs` behaviour citations at `v1.32.0`.
     - _Requirements: 11.6_
-  - [ ] 7.6 Re-target the Ledger and the tracker header (123 RPCs at `v1.63.5`).
+  - [ ] 7.6 Re-target the Ledger and the tracker header (135 RPCs at `v1.63.5`: 123 of
+    WorkflowService and 12 of OperatorService).
     - _Requirements: 11.5_
   - [ ] 7.7 Checkpoint: the `ci` Dagger module's monotonicity and `bumpTrailer` checks
     and Property 2 (target equals claim) green; bar green.

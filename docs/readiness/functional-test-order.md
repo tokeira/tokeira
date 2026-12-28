@@ -1,8 +1,8 @@
 # Functional conformance — suite test order
 
 > The order in which to drive Temporal's functional Go test suites (the Tier-2 corpus) against
-> `tokeirad`. The first ten tiers follow the [v1.31.0 scope](../conformance/v1.31.0/README.md).
-> For v1.32.0, rows 4.24, 5.30 and 5.32 pair additional entrypoints with their original suites.
+> `tokeirad`. The first ten tiers follow the [v1.32.0 scope](../conformance/v1.32.0/README.md).
+> Rows 4.24, 5.30 and 5.32 pair the entrypoints that v1.32.0 added with their original suites.
 > Tiers 11–15 cover the other suites marked `new-suite` in the
 > [per-suite comparison](../../.kiro/specs/temporal-v1.32-compatibility/reference/FINDINGS-v1.32.0.md#per-suite-comparison).
 > A tier identifies the suite and its owner. The fork's skip registry can exclude individual
@@ -41,7 +41,7 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 | 5 | `TestUserTimersTestSuite`, `TestWorkflowTimerTestSuite` | Timer start/fire/cancel. |
 | 6 | `TestTransientTaskSuite` | Transient WFT / retry. |
 | 7 | `TestWorkflowFailuresTestSuite` | Failure propagation + `Failure` object fidelity. |
-| 8 | `TestGetHistoryFunctionalSuite`, `TestRawHistorySuite`, `TestRawHistoryClientSuite` | History read + pagination + long-poll. |
+| 8 | `TestGetHistorySuite_DisableTransitionHistory`, `TestGetHistorySuite_EnableTransitionHistory`, `TestRawHistorySuite` | History read + pagination + long-poll. |
 
 ### Tier 2 — Messaging & control
 
@@ -121,7 +121,7 @@ dependency then cost. Run the rows in table order. Their numbers stay fixed so t
 
 | # | Suite | Exercises |
 |---|-------|-----------|
-| 43 | `TestHttpApiTestSuite` | HTTP API and namespace-tagged request metrics (`v132-lifecycle-fidelity`). Only `TestHTTPAPIHeaders` fails (`expected-until-flip`). 9 / 1 / 0 / 0. |
+| 43 | `TestHttpApiTestSuite` | HTTP API and namespace-tagged request metrics (`v132-lifecycle-fidelity`). 10 / 0 / 0 / 0. |
 | 44 | `TestClientMiscTestSuite`, `TestClientDataConverterTestSuite` | Client-visible misc + data-converter passthrough. |
 
 ### Tier 10 — Task-queue delivery policy
@@ -194,9 +194,9 @@ startup. This separate entrypoint has 0 / 0 / 0 / 0.
 | 66 | `TestSignalWithStartFromWorkflowTestSuite` | Signal-with-start through `__temporal_system` with the conformance override enabled (`v132-nexus`). The corpus skips one SDK visibility case. 12 / 0 / 1 / 0. |
 | 67 | `TestNexusWorkflowUpdateTestSuite` | Workflow updates through Nexus (`v132-nexus`). The registry excludes nine cases requiring registered callbacks. 6 / 0 / 0 / 0. |
 
-## Deferred — in v1.31.0 but blocked on a decision/research
+## Deferred — in v1.32.0 but blocked on a decision/research
 
-No public v1.31.0 functional suite is currently deferred on a surface decision. Task Queue Priority
+No public v1.32.0 functional suite is currently deferred on a surface decision. Task Queue Priority
 and Fairness moved into Tier 10 after the delivery-plane decision; its internal matcher-topology
 leaves are classified individually rather than deferring the public ordering surface.
 
@@ -204,12 +204,12 @@ leaves are classified individually rather than deferring the public ordering sur
 resolved V1/V2 decision (`.kiro/specs/worker-deployments/reference/v1-v2-conformance-decision.md`): the suite only passes
 against stock after flipping non-default dynamic config
 (`frontend.workerVersioningDataAPIs`/`frontend.workerVersioningRuleAPIs`), a surface a
-default-configuration v1.31.0 server refuses and tokeira, by design, does not expose. The five V1/V2
+default-configuration v1.32.0 server refuses and tokeira, by design, does not expose. The five V1/V2
 RPCs conform as stock-default `PERMISSION_DENIED` rejections instead.
 
 ## Out of public scope — do not run
 
-Reason in parentheses; see [`excluded.md`](../conformance/v1.31.0/excluded.md).
+Reason in parentheses; see [`excluded.md`](../conformance/v1.32.0/excluded.md).
 
 - **Multi-cluster / replication** (internal): `TestNDCFuncTestSuite`, `TestStreamBasedReplicationTestSuite`,
   `TestHistoryReplicationSignalsAndUpdatesTestSuite`, `TestHistoryReplicationDLQSuite`,

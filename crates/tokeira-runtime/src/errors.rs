@@ -23,7 +23,7 @@ pub const MAX_SERVICE_ERROR_MESSAGE_BYTES: usize = 4_000;
 
 /// A heartbeat-only completion committed its timeout and successor. This is an
 /// error response after durable success, never a pre-commit rejection
-/// (respondworkflowtaskcompleted/api.go:731-737 @ v1.31.0).
+/// (respondworkflowtaskcompleted/api.go:768-774 @ v1.32.0).
 #[derive(Clone, Debug, Error)]
 #[error("workflow task heartbeat timeout")]
 pub struct WorkflowTaskHeartbeatTimedOut;
@@ -117,12 +117,12 @@ pub struct WorkflowDeletionNotFound {
 /// authoritative state: the run or activity is gone, or the token's identity
 /// (`schedule_event_id`, `attempt`) no longer matches the live activity.
 ///
-/// This is the typed form of v1.31.0's `ErrActivityTaskNotFound` — the edge
+/// This is the typed form of v1.32.0's `ErrActivityTaskNotFound` — the edge
 /// maps it to the fixed NotFound message `"invalid activityID or activity
 /// already timed out or invoking workflow is completed"`
 /// (`service/history/consts/const.go:44-45` +
 /// `IsActivityTaskNotFoundForToken`, `service/history/api/activity_util.go:58`
-/// @ v1.31.0) regardless of `reason`, which exists for diagnostics only.
+/// @ v1.32.0) regardless of `reason`, which exists for diagnostics only.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("activity task not found: {reason}")]
 pub struct ActivityTaskNotFound {
@@ -136,7 +136,7 @@ pub struct ActivityTaskNotFound {
 ///
 /// A response by ID names no attempt, so one refused because the attempt
 /// changed applies to the attempt that is current instead; a response by token
-/// is refused either way (`service/history/api/activity_util.go:58-79 @ v1.31.0`).
+/// is refused either way (`service/history/api/activity_util.go:58-79 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ActivityTaskNotFoundCause {
     /// The activity exists, and its current attempt is not the one named.
@@ -156,7 +156,7 @@ pub enum ActivityTokenResolutionError {
     #[error("run not found while resolving activity token: {run_key:?}")]
     RunNotFound { run_key: RunKey },
 
-    /// The run is closed. v1.31.0 refuses a by-id call on a closed run before
+    /// The run is closed. v1.32.0 refuses a by-id call on a closed run before
     /// it looks the activity up, so this holds whether or not the activity
     /// exists or has started; the edge renders it as `ErrWorkflowCompleted`.
     #[error("run is closed while resolving activity token: {run_key:?}")]
@@ -221,33 +221,33 @@ pub enum WorkflowTaskPageError {
 /// was failed with the command's cause (already persisted) and the completion
 /// call errors with INVALID_ARGUMENT carrying `message`
 /// ("Mutable state was already persisted … although error is returned",
-/// respondworkflowtaskcompleted/api.go:739-742 @ v1.31.0).
+/// respondworkflowtaskcompleted/api.go:776-779 @ v1.32.0).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
 pub struct InvalidWorkflowCommand {
     /// Buffered query answers are deliverable only after the task failure commits.
     pub task_failed: bool,
-    /// The v1.31.0 `wtFailedCause.Message()` — e.g. "UnhandledCommand".
+    /// The v1.32.0 `wtFailedCause.Message()` — e.g. "UnhandledCommand".
     pub message: String,
 }
 
 /// Signal admission rejected because the workflow already ATTEMPTED to close
 /// (a close command bounced off buffered events with `UnhandledCommand`) and
-/// a started workflow task is in flight retrying that close — v1.31.0's
+/// a started workflow task is in flight retrying that close — v1.32.0's
 /// `consts.ErrWorkflowClosing`: RESOURCE_EXHAUSTED with cause BUSY_WORKFLOW,
 /// scope NAMESPACE, and this exact message
 /// (`IsWorkflowCloseAttempted() && HasStartedWorkflowTask()`,
-/// signal_workflow_util.go:63-70 + consts/const.go:62-67 @ v1.31.0).
+/// signal_workflow_util.go:63-70 + consts/const.go:62-67 @ v1.32.0).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("workflow operation can not be applied because workflow is closing")]
 pub struct WorkflowClosing;
 
 /// A submit refused because its run already holds its share of its lane's
 /// pending commands: the run produces work faster than its own commits retire
-/// it. v1.31.0 answers the same condition, a caller that cannot get a busy
+/// it. v1.32.0 answers the same condition, a caller that cannot get a busy
 /// execution's lock in time, with `ErrResourceExhaustedBusyWorkflow`:
 /// RESOURCE_EXHAUSTED with cause BUSY_WORKFLOW, scope NAMESPACE, and this exact
-/// message (`service/history/consts/const.go @ v1.31.0`).
+/// message (`service/history/consts/const.go @ v1.32.0`).
 ///
 /// Nothing about the run changed, so the caller may retry after a backoff.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
@@ -255,9 +255,9 @@ pub struct WorkflowClosing;
 pub struct WorkflowBusy;
 
 /// A submit refused because its lane holds its whole budget of pending
-/// commands across its runs. The shape is v1.31.0's `ErrCacheFull` for a host
+/// commands across its runs. The shape is v1.32.0's `ErrCacheFull` for a host
 /// cache full of locked executions: RESOURCE_EXHAUSTED with cause
-/// SYSTEM_OVERLOADED and scope SYSTEM (`common/cache/lru.go @ v1.31.0`). The
+/// SYSTEM_OVERLOADED and scope SYSTEM (`common/cache/lru.go @ v1.32.0`). The
 /// message is Tokeira's own, saying what to do next.
 ///
 /// Nothing about the run changed, so the caller may retry after a backoff.
@@ -275,9 +275,9 @@ impl From<crate::lane::LaneRefusal> for anyhow::Error {
 }
 
 /// Query or update admission rejected because the workflow cannot take it right
-/// now — v1.31.0's `serviceerror.WorkflowNotReady` (gRPC FAILED_PRECONDITION
+/// now — v1.32.0's `serviceerror.WorkflowNotReady` (gRPC FAILED_PRECONDITION
 /// with a `WorkflowNotReadyFailure` detail). The message is one of the three
-/// pre-dispatch guard messages from `queryworkflow/api.go:116-143 @ v1.31.0`,
+/// pre-dispatch guard messages from `queryworkflow/api.go:116-143 @ v1.32.0`,
 /// asserted verbatim by the corpus, or [`UPDATE_WORKFLOW_TASK_FAILING`].
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("{message}")]
@@ -287,7 +287,7 @@ pub struct WorkflowNotReady {
 
 /// The message of the [`WorkflowNotReady`] an update request gets when its
 /// running workflow's task keeps failing (`updateworkflow/api.go:132-143 @
-/// v1.31.0`).
+/// v1.32.0`).
 pub const UPDATE_WORKFLOW_TASK_FAILING: &str =
     "Unable to perform workflow execution update due to Workflow Task in failed state.";
 
@@ -299,9 +299,9 @@ pub const UPDATE_WORKFLOW_TASK_FAILING: &str =
 #[error("{}", tokeira_kernel::UPDATE_CALLBACKS_WITHOUT_REQUEST_ID)]
 pub struct UpdateCallbacksWithoutRequestId;
 
-/// An update request reached a paused workflow — v1.31.0's
+/// An update request reached a paused workflow — v1.32.0's
 /// `serviceerror.FailedPrecondition` with this exact message
-/// (`updateworkflow/api.go:128-130 @ v1.31.0`).
+/// (`updateworkflow/api.go:128-130 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 #[error("Workflow is paused. Cannot update the workflow.")]
 pub struct UpdatePaused;
@@ -309,16 +309,16 @@ pub struct UpdatePaused;
 /// A closed pinned workflow targets a drained Worker Deployment Version whose
 /// workflow task queue has no pollers capable of answering a query.
 ///
-/// v1.31.0 rejects this before dispatch with FAILED_PRECONDITION instead of
+/// v1.32.0 rejects this before dispatch with FAILED_PRECONDITION instead of
 /// leaving the query to time out (`ErrBlackholedQuery` and
 /// `checkQueryBlackholed`, `service/matching/{physical_task_queue_manager,
-/// task_queue_partition_manager}.go @ v1.31.0`).
+/// task_queue_partition_manager}.go @ v1.32.0`).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error(
     "You are trying to query a closed Workflow that is PINNED to Worker Deployment Version {version}, but {version} is drained and has no pollers to answer the query. Immediately: You can re-deploy Workers in this Deployment Version to take those queries, or you can workflow update-options to change your workflow to AUTO_UPGRADE. For the future: In your infrastructure, consider waiting longer after the last queried timestamp as reported in Describe Deployment before you sunset Workers. Or mark this workflow as AUTO_UPGRADE."
 )]
 pub struct BlackholedQuery {
-    /// Build identifier rendered by v1.31.0's current deployment-data format.
+    /// Build identifier rendered by v1.32.0's current deployment-data format.
     pub version: String,
 }
 
@@ -331,17 +331,17 @@ pub struct NoRecentQueryPoller;
 /// A query waited out its deadline without any worker answering — the
 /// frontend rewrites context-deadline errors to
 /// `DeadlineExceeded("query timed out before a worker could process it")`
-/// (`workflow_handler.go:3178-3180 @ v1.31.0`).
+/// (`workflow_handler.go:3286-3288 @ v1.32.0`).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("query timed out before a worker could process it")]
 pub struct QueryTimedOut;
 
 /// A query could not be buffered because the run's consistent-query buffer is
-/// at capacity — v1.31.0's `consts.ErrConsistentQueryBufferExceeded`:
+/// at capacity — v1.32.0's `consts.ErrConsistentQueryBufferExceeded`:
 /// RESOURCE_EXHAUSTED with cause BUSY_WORKFLOW, scope NAMESPACE, and this
 /// exact message (queryworkflow/api.go:191-194 + consts/const.go:72-77
-/// @ v1.31.0; buffer capacity `history.MaxBufferedQueryCount` default 1,
-/// constants.go:2477-2480). The corpus asserts type and message
+/// @ v1.32.0; buffer capacity `history.MaxBufferedQueryCount` default 1,
+/// constants.go:2748-2751). The corpus asserts type and message
 /// (`TestSpeculativeWorkflowTask_QueryFailureClearsWFContext`).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error(
@@ -351,9 +351,9 @@ pub struct QueryTimedOut;
 pub struct ConsistentQueryBufferExceeded;
 
 /// A pre-accepted (admitted/sent) update was aborted because its run closed
-/// with no successor — v1.31.0's `update.AbortedByWorkflowClosingErr`, a
+/// with no successor — v1.32.0's `update.AbortedByWorkflowClosingErr`, a
 /// gRPC NotFound with this exact message (errors_failures.go:10-35 +
-/// abort_reason.go:25-121 @ v1.31.0).
+/// abort_reason.go:25-121 @ v1.32.0).
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("workflow update was aborted by closing workflow")]
 pub struct UpdateAbortedByClosingWorkflow;
@@ -396,7 +396,7 @@ pub struct UpdateWithStartRetryExhausted;
 /// surfaces NotFound with the exact message "update {id} wasn't found on the
 /// server. This is most likely a transient error which will be resolved
 /// automatically by retries" (`handleMessage`,
-/// workflow_task_completed_handler.go:381 @ v1.31.0; spec speculative-wft
+/// workflow_task_completed_handler.go:422 @ v1.32.0; spec speculative-wft
 /// Req 6.2 / K5). Distinct from [`InvalidWorkflowCommand`], whose bad-message
 /// siblings map to INVALID_ARGUMENT.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
@@ -404,7 +404,7 @@ pub struct UpdateWithStartRetryExhausted;
 pub struct UpdateMessageNotFound {
     /// A repeated transient failure can be dropped without committing the task.
     pub task_failed: bool,
-    /// The v1.31.0 causeErr rendering, returned verbatim on the wire.
+    /// The v1.32.0 causeErr rendering, returned verbatim on the wire.
     pub message: String,
 }
 

@@ -11,7 +11,7 @@ use crate::{
 };
 
 /// Validation and mutation for a task executed inside a fenced transition.
-/// Mirrors `chasm/task.go` and `chasm/registrable_task.go @ v1.31.0`:
+/// Mirrors `chasm/task.go` and `chasm/registrable_task.go @ v1.32.0`:
 /// validation gates execution, which must perform no I/O.
 pub trait PureTaskHandler: Send + Sync + 'static {
     /// Materializable execution root owning the task.
@@ -30,7 +30,7 @@ pub trait PureTaskHandler: Send + Sync + 'static {
 }
 
 /// Validation and outcome mutation for externally executed work.
-/// Unlike `chasm/task.go` and `chasm/registrable_task.go @ v1.31.0`, this
+/// Unlike `chasm/task.go` and `chasm/registrable_task.go @ v1.32.0`, this
 /// contract deliberately omits side-effect `Execute`/`Discard`: runtime executors
 /// own I/O (extension-archetypes decision D3), preserving substrate purity.
 pub trait SideEffectTaskHandler: Send + Sync + 'static {

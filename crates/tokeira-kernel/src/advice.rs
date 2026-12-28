@@ -8,9 +8,9 @@
 //! event is materialized or synthesized later. Nothing in the engine acts on the
 //! advice; it is information for the workflow.
 //!
-//! Ground truth: `service/history/workflow/workflow_task_state_machine.go:487-491,
-//! 1440-1466` and `service/history/workflow/update/registry.go:182-184, 496-505
-//! @ v1.31.0`.
+//! Ground truth: `service/history/workflow/workflow_task_state_machine.go:485-489,
+//! 1491-1517` and `service/history/workflow/update/registry.go:182-184, 496-505
+//! @ v1.32.0`.
 
 use crate::{
     command::ContinueAsNewAdvicePolicy, event::SuggestContinueAsNewReason, state::RecordedAdvice,
@@ -19,7 +19,7 @@ use crate::{
 /// Derive the Advice for a workflow task that is about to start.
 ///
 /// `next_event_id` is the id the next history event would receive at the moment
-/// of the decision (`GetNextEventID()` in v1.31.0): the started event's own id
+/// of the decision (`GetNextEventID()` in v1.32.0): the started event's own id
 /// for a normal task, and the virtual scheduled id for a transient or
 /// speculative one whose events are not persisted. `in_flight_updates` counts
 /// updates admitted or accepted but not yet resolved; `completed_update_count`
@@ -42,7 +42,7 @@ pub fn continue_as_new_advice(
     if next_event_id >= policy.history_count_threshold {
         reasons.push(SuggestContinueAsNewReason::TooManyHistoryEvents);
     }
-    // `registry.go:496-505 @ v1.31.0`: `inFlight + completed >= ceil(max ×
+    // `registry.go:496-505 @ v1.32.0`: `inFlight + completed >= ceil(max ×
     // threshold)`, with a zero threshold meaning the reason is off. The sum is
     // widened so a pathological in-flight count cannot wrap.
     if policy.total_updates_suggest_threshold > 0 {

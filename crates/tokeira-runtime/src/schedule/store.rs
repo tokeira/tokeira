@@ -811,7 +811,7 @@ impl ScheduleStore {
     ///
     /// Temporal applies `worker.schedulerNamespaceStartWorkflowRPS` to the scheduler's
     /// start activity and divides it among the workers of the namespace
-    /// (`service/worker/scheduler/activities.go:68-99`, `fx.go:116-133 @ v1.31.0`). Here
+    /// (`service/worker/scheduler/activities.go:68-99`, `fx.go:128-145 @ v1.32.0`). Here
     /// each node has all of it. It bounds load only, never whether an action is correct,
     /// and it is not stored.
     pub async fn acquire_start_permit(&self, namespace_id: NamespaceId) {

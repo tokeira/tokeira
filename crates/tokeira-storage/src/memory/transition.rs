@@ -428,7 +428,7 @@ impl InMemoryStore {
         );
         // Even a closed or absent pointer is not permission to replace another
         // lineage. Temporal compares the exact predecessor id in the same
-        // transaction (common/persistence/sql/execution_util.go:966-1009 @ v1.31.0).
+        // transaction (common/persistence/sql/execution_util.go:966-1010 @ v1.32.0).
         if store.current_execution.get(&workflow_key) != Some(&run_key) {
             return Ok(PairCommitResult::Conflict {
                 reason: "current execution no longer names closing run".into(),

@@ -18,11 +18,11 @@ pub enum FeatureState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum FeatureOrigin {
-    /// Public behavior present in Temporal server v1.31.0.
-    TemporalV1_31,
+    /// Public behavior present in Temporal server v1.32.0.
+    TemporalV1_32,
     /// Wire shape present only in the newer vendored API.
     NewerVendoredWire,
-    /// Public Tokeira extension with no Temporal v1.31.0 equivalent.
+    /// Public Tokeira extension with no Temporal v1.32.0 equivalent.
     TokeiraNative,
 }
 
@@ -30,18 +30,18 @@ impl FeatureOrigin {
     /// Stable operator-facing label.
     pub const fn label(self) -> &'static str {
         match self {
-            Self::TemporalV1_31 => "temporal-v1.31.0",
+            Self::TemporalV1_32 => "temporal-v1.32.0",
             Self::NewerVendoredWire => "newer-vendored-wire",
             Self::TokeiraNative => "tokeira-native",
         }
     }
 }
 
-/// Whether a feature participates in the v1.31.0 compatibility claim.
+/// Whether a feature participates in the v1.32.0 compatibility claim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ConformanceDisposition {
-    /// The feature is part of the claimed v1.31.0 behavior surface.
+    /// The feature is part of the claimed v1.32.0 behavior surface.
     InSurface,
     /// The feature is deliberately outside the claim.
     OutOfSurface,
@@ -74,7 +74,7 @@ pub enum TemporalMaturity {
     Deprecated,
     /// Internal Temporal-only surface.
     Internal,
-    /// Feature absent from v1.31.0.
+    /// Feature absent from v1.32.0.
     Absent,
     /// Tokeira-native feature.
     NotApplicable,
@@ -237,9 +237,9 @@ pub struct FeatureEnablement {
 pub struct FeatureCatalogMetadata {
     /// Feature lineage.
     pub origin: FeatureOrigin,
-    /// Relationship to the v1.31.0 claim.
+    /// Relationship to the v1.32.0 claim.
     pub conformance: ConformanceDisposition,
-    /// Temporal maturity at v1.31.0.
+    /// Temporal maturity at v1.32.0.
     pub temporal_maturity: TemporalMaturity,
     /// Temporal stock default.
     pub temporal_default: DefaultPosture,
@@ -353,7 +353,7 @@ impl FeatureEntry {
 /// Successful canonical feature-catalog verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VerifiedFeatureCatalog {
-    /// RPCs belonging to Temporal v1.31.0/API v1.62.8.
+    /// RPCs belonging to Temporal v1.32.0/API v1.63.5.
     pub target_rpc_count: usize,
     /// RPCs present only in the newer vendored API.
     pub newer_wire_rpc_count: usize,
@@ -444,7 +444,7 @@ pub fn verify_feature_catalog(
         let expected_origin = if newer.contains(rpc) {
             FeatureOrigin::NewerVendoredWire
         } else {
-            FeatureOrigin::TemporalV1_31
+            FeatureOrigin::TemporalV1_32
         };
         if owner.catalog.origin != expected_origin {
             return Err(FeatureCatalogError::InvalidMetadata {
@@ -475,7 +475,7 @@ pub(crate) fn validate_feature_metadata(entry: &FeatureEntry) -> Result<(), Feat
     }
 
     match entry.catalog.origin {
-        FeatureOrigin::TemporalV1_31 => {
+        FeatureOrigin::TemporalV1_32 => {
             if entry.catalog.conformance == ConformanceDisposition::NotApplicable
                 || matches!(
                     entry.catalog.temporal_maturity,

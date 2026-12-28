@@ -277,7 +277,7 @@ pub(crate) async fn resolve_callback(
         Ok(true) => CallbackResponse::accepted(),
         // The kernel rejected the command: the run is absent, or the operation is stale /
         // already resolved. Idempotent — report not-found and record no second event,
-        // matching v1.31.0's `serviceerror.NewNotFound` for `ErrInvalidTransition`.
+        // matching v1.32.0's `serviceerror.NewNotFound` for `ErrInvalidTransition`.
         Ok(false) => CallbackResponse::not_found(),
         // A malformed cause is visible only after history matches a live
         // operation (service/frontend/nexus_completion_http_handler.go:236-249

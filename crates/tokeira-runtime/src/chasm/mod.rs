@@ -95,7 +95,7 @@ pub struct StartRequest {
     /// The business-id reuse/conflict policy governing whether this Start may
     /// supersede an existing current run for `key`'s business id. Enforced by the
     /// engine against the current-run pointer (`WithBusinessIDPolicy` analog,
-    /// `chasm_engine.go @ v1.31.0`); defaults to `AllowDuplicate`/`Fail`.
+    /// `chasm_engine.go @ v1.32.0`); defaults to `AllowDuplicate`/`Fail`.
     pub policy: BusinessIdPolicy,
     /// The component's typed visibility contribution for the creating transition,
     /// or `None` if it contributes nothing. Forwarded to the visibility sink
@@ -108,8 +108,8 @@ pub struct StartRequest {
 /// `created` distinguishes a freshly-created run from an existing run returned by
 /// the business-id policy (`UseExisting`, or same-`request_id` idempotent retry).
 /// It maps directly to the `started` field of the targeted release's
-/// `StartActivityExecutionResponse` (`chasm/lib/activity/handler.go:101` →
-/// `result.Created @ v1.31.0`): callers (e.g. the activity bridge) must NOT run the
+/// `StartActivityExecutionResponse` (`chasm/lib/activity/handler.go:179` →
+/// `result.Created @ v1.32.0`): callers (e.g. the activity bridge) must NOT run the
 /// post-create `Scheduled` transition when `created` is `false`, since the returned
 /// run is already live.
 #[derive(Debug, Clone)]

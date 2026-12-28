@@ -18,10 +18,10 @@ async fn child_replacement_live_all_or_nothing() -> Result<()> {
     let (_, old, closing, successor, guard) = seed(repo).await?;
     let child = successor.next_state.run_key;
     let history = repo.read_history(old.run_key, 0, 100).await?;
-    // A run's first write skips the state checks, as in v1.31.0, but every write's
+    // A run's first write skips the state checks, as in v1.32.0, but every write's
     // history batch is checked. The close is written first, so this refuses the
     // child after the close is staged (`common/persistence/history_manager.go:362-373
-    // @ v1.31.0`).
+    // @ v1.32.0`).
     let mut refused = successor.clone();
     refused.growth_limits = Some(RunGrowthLimits {
         transaction_size: 1,

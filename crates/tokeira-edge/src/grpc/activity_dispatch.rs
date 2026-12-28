@@ -476,7 +476,7 @@ fn duration(value: Option<prost_types::Duration>) -> Result<Option<time::Duratio
 }
 
 // Disabled retries bypass admission validation on the owner as well as at the
-// receiving node (common/retrypolicy/retry_policy.go:65-68 @ v1.31.0).
+// receiving node (common/retrypolicy/retry_policy.go:109-112 @ v1.32.0).
 fn retry_duration(
     value: Option<prost_types::Duration>,
     maximum_attempts: i32,

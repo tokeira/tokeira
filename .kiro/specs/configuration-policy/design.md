@@ -944,7 +944,8 @@ SHALL occur exactly once in the configuration-field catalog.
 - **Fixed ground-truth examples:** assert the 613-declaration v1.31.0 snapshot,
   `matching.useNewMatcher=true`, `matching.enableFairness=false`, five priority
   levels, `activity.enableStandalone=false`, exact Standalone Activities TOML
-  enablement, JWT `iss` routing warning, and Nexus callback reachability warning.
+  enablement, JWT `iss` routing warning, and the statement that only nodes connect to
+  the Nexus callback URL.
 - **Architectural checks:** retain dependency-graph tests proving the kernel depends
   on neither configuration nor conformance crates, and inspect that no storage await
   occurs while a broker lock is held.

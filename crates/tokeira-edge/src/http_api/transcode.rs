@@ -409,8 +409,8 @@ fn parse_scalar(kind: Kind, value: &str) -> Result<Value, HttpApiError> {
     }
 }
 
-/// Decode a `bytes` path or query value as v1.31.0's gRPC-Gateway decodes it
-/// (`runtime.Bytes`, `runtime/convert.go` @ grpc-gateway v2.27.1): Go's padded standard
+/// Decode a `bytes` path or query value as v1.32.0's gRPC-Gateway decodes it
+/// (`runtime.Bytes`, `runtime/convert.go` @ grpc-gateway v2.29.0): Go's padded standard
 /// alphabet first, then its padded URL-safe alphabet. Go's decoder skips line breaks
 /// wherever they fall, so they are removed first.
 fn decode_bytes_value(value: &str) -> Result<Vec<u8>, base64::DecodeError> {
@@ -501,7 +501,7 @@ mod tests {
         }
     }
 
-    // A URL-safe page token in the query reaches the request, as v1.31.0 accepts it.
+    // A URL-safe page token in the query reaches the request, as v1.32.0 accepts it.
     #[test]
     fn query_bytes_accept_the_url_safe_alphabet() {
         let catalog = HttpApiCatalog::pinned().expect("catalog");

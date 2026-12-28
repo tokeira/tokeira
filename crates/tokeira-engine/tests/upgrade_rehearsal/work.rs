@@ -570,7 +570,7 @@ fn answer_update(update: &Message) -> Result<[(String, Message); 2]> {
     };
     let accepted = Acceptance {
         accepted_request_message_id: update.id.clone(),
-        // v1.31.0 refuses an acceptance without the event the server named.
+        // v1.32.0 refuses an acceptance without the event the server named.
         accepted_request_sequencing_event_id: match update.sequencing_id {
             Some(SequencingId::EventId(event)) => event,
             _ => bail!("update {id} names no event"),

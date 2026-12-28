@@ -279,7 +279,7 @@ control-plane feature, so that empty configuration never starts external capacit
    workflow event, system Workflow, lane-affinity rule, or projection prerequisite.
 6. THE Tokeira_Config SHALL reject unknown fields under `policy.worker_compute`.
 7. THE Feature_Catalog SHALL classify `worker-compute-controller` as experimental,
-   outside the v1.31.0 conformance surface, disabled by Temporal default, and disabled
+   outside the v1.32.0 conformance surface, disabled by Temporal default, and disabled
    by Empty Configuration.
 8. THE generated Tokeira configuration reference SHALL document the exact enablement
    TOML and the requirement that `ComputeProvider.nexus_endpoint` name a reachable

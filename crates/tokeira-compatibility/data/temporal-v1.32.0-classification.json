@@ -72,7 +72,7 @@
     {
       "temporal_key": "activity.startDelayEnabled",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target default true: nonzero standalone activity start_delay is allowed. The standalone-activity delta owns this behavior; this inventory does not enable it.",
+      "tokeira_treatment": "Default true: a standalone activity can be started with a start_delay, and Tokeira accepts it. It has no switch of its own for it.",
       "owner": ".kiro/specs/v132-standalone-activities",
       "conformance_override": "none",
       "evidence": [
@@ -215,12 +215,13 @@
       "temporal_key": "callback.retryPolicy.initialInterval",
       "temporal_default": "time.Second",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.retry_initial_interval_ms.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "chasm/lib/callback/config.go:29 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -228,12 +229,13 @@
       "temporal_key": "callback.retryPolicy.maxInterval",
       "temporal_default": "time.Hour",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.retry_max_interval_ms.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "chasm/lib/callback/config.go:35 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -268,12 +270,13 @@
       "temporal_key": "component.callbacks.retryPolicy.initialInterval",
       "temporal_default": "time.Second",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.retry_initial_interval_ms.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "components/callbacks/config.go:24 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -281,12 +284,13 @@
       "temporal_key": "component.callbacks.retryPolicy.maxInterval",
       "temporal_default": "time.Hour",
       "temporal_scope": "Global",
-      "classification": "auto-tuned-mechanical-setting",
-      "tokeira_treatment": "No production raw-key control; Tokeira runtime defaults or adaptive delivery/storage mechanics own this concern.",
-      "owner": "crates/tokeira-runtime",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_completion.retry_max_interval_ms.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "components/callbacks/config.go:30 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -449,7 +453,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -514,7 +518,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -527,7 +531,7 @@
       "temporal_default": "1",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -540,7 +544,7 @@
       "temporal_default": "1",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -553,7 +557,7 @@
       "temporal_default": "1000",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -581,7 +585,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -638,7 +642,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -651,7 +655,7 @@
       "temporal_default": "[]string(nil)",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -704,7 +708,7 @@
       "temporal_default": "4",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -717,7 +721,7 @@
       "temporal_default": "100",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -730,7 +734,7 @@
       "temporal_default": "1000",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -743,7 +747,7 @@
       "temporal_default": "0 * time.Hour",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -756,7 +760,7 @@
       "temporal_default": "256",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -766,13 +770,14 @@
     },
     {
       "temporal_key": "frontend.deleteNamespaceUseChasmDeleteExecution",
-      "classification": "architecturally-irrelevant-or-excluded",
-      "tokeira_treatment": "Temporal worker/history API rollout switch has no analog in Tokeira's namespace deletion path.",
-      "owner": "docs/architecture/000-overview.md",
+      "classification": "pinned-behavioral-constant",
+      "tokeira_treatment": "Default false: the standalone activities of a deleted namespace are deleted at once, without being closed first, and a callback that has not been sent by then is lost. Tokeira does the same and has no switch for it.",
+      "owner": ".kiro/specs/api-conformance-namespace-full",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:1175 @ v1.32.0",
-        "docs/architecture/000-overview.md"
+        "service/worker/deletenamespace/deleteexecutions/activities.go:189-215 @ v1.32.0",
+        ".kiro/specs/api-conformance-namespace-full"
       ],
       "added_in": "v1.32.0",
       "temporal_default": "false",
@@ -783,7 +788,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -811,7 +816,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -864,7 +869,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -877,7 +882,7 @@
       "temporal_default": "os.Getenv(\"TEMPORAL_VERSION_CHECK_DISABLED\") == \"\"",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -903,7 +908,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -916,7 +921,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -956,7 +961,7 @@
       "temporal_default": "0",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -969,7 +974,7 @@
       "temporal_default": "0",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -982,7 +987,7 @@
       "temporal_default": "10",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -995,7 +1000,7 @@
       "temporal_default": "0",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1022,7 +1027,7 @@
       "temporal_default": "50",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1035,7 +1040,7 @@
       "temporal_default": "0",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1048,7 +1053,7 @@
       "temporal_default": "0.5",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1061,7 +1066,7 @@
       "temporal_default": "0.05",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1074,7 +1079,7 @@
       "temporal_default": "primitives.GetHistoryMaxPageSize",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1100,7 +1105,7 @@
       "temporal_default": "5 * time.Minute",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1113,7 +1118,7 @@
       "temporal_default": "70 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1126,7 +1131,7 @@
       "temporal_default": "2 * time.Minute",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1139,7 +1144,7 @@
       "temporal_default": "10 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1152,7 +1157,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1165,7 +1170,7 @@
       "temporal_default": "1 * time.Minute",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1178,7 +1183,7 @@
       "temporal_default": "10 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1191,7 +1196,7 @@
       "temporal_default": "4000",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1204,7 +1209,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1217,7 +1222,7 @@
       "temporal_default": "10",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1230,7 +1235,7 @@
       "temporal_default": "10",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1243,7 +1248,7 @@
       "temporal_default": "10",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1256,7 +1261,7 @@
       "temporal_default": "2",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1269,7 +1274,7 @@
       "temporal_default": "10",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1282,7 +1287,7 @@
       "temporal_default": "1",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1295,7 +1300,7 @@
       "temporal_default": "1200",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1308,7 +1313,7 @@
       "temporal_default": "2400",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1321,7 +1326,7 @@
       "temporal_default": "1",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1334,7 +1339,7 @@
       "temporal_default": "10",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1347,7 +1352,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1360,7 +1365,7 @@
       "temporal_default": "util.MustWildCardStringsToRegexp([]string{\n\t\"accept-encoding\",\n\t\"x-forwarded-for\",\n\t\"xdc-redirection\",\n\t\"xdc-redirection-api\",\n\t\"temporal-nexus-failure-support\",\n})",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1373,7 +1378,7 @@
       "temporal_default": "DefaultDynamicRateLimitingParams",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1386,7 +1391,7 @@
       "temporal_default": "0",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1399,7 +1404,7 @@
       "temporal_default": "0",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1412,7 +1417,7 @@
       "temporal_default": "2000",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1425,7 +1430,7 @@
       "temporal_default": "0",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1452,7 +1457,7 @@
       "temporal_default": "5 * time.Minute",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1465,7 +1470,7 @@
       "temporal_default": "2400",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1478,7 +1483,7 @@
       "temporal_default": "20",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1536,7 +1541,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1549,7 +1554,7 @@
       "temporal_default": "0 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1562,7 +1567,7 @@
       "temporal_default": "0 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1575,7 +1580,7 @@
       "temporal_default": "20",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1588,7 +1593,7 @@
       "temporal_default": "10000",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1614,7 +1619,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1627,7 +1632,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1640,7 +1645,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1679,7 +1684,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1692,7 +1697,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1705,7 +1710,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1718,7 +1723,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1744,7 +1749,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1757,7 +1762,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1770,7 +1775,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1783,7 +1788,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -1887,7 +1892,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2369,7 +2374,7 @@
       "temporal_default": "false",
       "temporal_scope": "NamespaceID",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2382,7 +2387,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2408,7 +2413,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2473,7 +2478,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2724,7 +2729,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2791,7 +2796,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2870,7 +2875,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2910,7 +2915,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2923,7 +2928,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2953,7 +2958,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -2966,7 +2971,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3055,7 +3060,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3082,7 +3087,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3095,7 +3100,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3108,7 +3113,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3149,7 +3154,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3162,7 +3167,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3175,7 +3180,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3218,7 +3223,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3245,7 +3250,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3258,7 +3263,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3271,7 +3276,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3301,7 +3306,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3314,7 +3319,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3343,7 +3348,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3395,7 +3400,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3526,7 +3531,7 @@
       "temporal_default": "20 * 1024 * 1024",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -3594,7 +3599,7 @@
       "temporal_default": "100",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "kernel-excluded",
       "evidence": [
@@ -3607,7 +3612,7 @@
       "temporal_default": "2 * 1024 * 1024",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "kernel-excluded",
       "evidence": [
@@ -3635,7 +3640,7 @@
       "temporal_default": "10000",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "kernel-excluded",
       "evidence": [
@@ -3871,7 +3876,7 @@
       "temporal_default": "true",
       "temporal_scope": "Destination",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -4262,7 +4267,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -4275,7 +4280,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -4288,7 +4293,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -4496,7 +4501,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -4509,7 +4514,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -4522,7 +4527,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -4834,7 +4839,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5031,7 +5036,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5044,7 +5049,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5226,7 +5231,7 @@
       "temporal_default": "1 * time.Second",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "kernel-excluded",
       "evidence": [
@@ -5396,12 +5401,14 @@
       "temporal_key": "limit.endpointDescriptionMaxSize",
       "temporal_default": "20000",
       "temporal_scope": "Namespace",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_endpoint_limits.description_max_size. Endpoints belong to no namespace, so one value holds for all of them, as in v1.32.0. No value allows more than 983040 bytes.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:625 @ v1.32.0",
+        "service/frontend/nexus_endpoint_client.go:55-67 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -5409,12 +5416,14 @@
       "temporal_key": "limit.endpointExternalURLMaxLength",
       "temporal_default": "4 * 1024",
       "temporal_scope": "Global",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_endpoint_limits.external_url_max_length. No value allows more than 983040 bytes.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:620 @ v1.32.0",
+        "service/frontend/nexus_endpoint_client.go:55-67 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -5422,12 +5431,14 @@
       "temporal_key": "limit.endpointListDefaultPageSize",
       "temporal_default": "100",
       "temporal_scope": "Global",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_endpoint_limits.list_default_page_size.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:630 @ v1.32.0",
+        "service/frontend/nexus_endpoint_client.go:55-67 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -5435,12 +5446,14 @@
       "temporal_key": "limit.endpointListMaxPageSize",
       "temporal_default": "1000",
       "temporal_scope": "Global",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_endpoint_limits.list_max_page_size.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:635 @ v1.32.0",
+        "service/frontend/nexus_endpoint_client.go:55-67 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -5448,12 +5461,14 @@
       "temporal_key": "limit.endpointNameMaxLength",
       "temporal_default": "200",
       "temporal_scope": "Global",
-      "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
-      "owner": ".kiro/specs/configuration-policy",
+      "classification": "deployment-policy",
+      "tokeira_treatment": "Set policy.nexus_endpoint_limits.name_max_length.",
+      "owner": "crates/tokeira-config",
       "conformance_override": "none",
       "evidence": [
         "common/dynamicconfig/constants.go:615 @ v1.32.0",
+        "service/frontend/nexus_endpoint_client.go:55-67 @ v1.32.0",
+        "crates/tokeira-config/src/lib.rs",
         ".kiro/specs/configuration-policy/requirements.md"
       ]
     },
@@ -5503,7 +5518,7 @@
       "temporal_default": "primitives.GetHistoryMaxPageSize",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5557,7 +5572,7 @@
       "temporal_default": "1000",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5614,7 +5629,7 @@
       "temporal_default": "2 * 1024",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5655,7 +5670,7 @@
       "temporal_default": "16",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5720,7 +5735,7 @@
       "temporal_default": "5",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5733,7 +5748,7 @@
       "temporal_default": "20",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5746,7 +5761,7 @@
       "temporal_default": "20",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5759,7 +5774,7 @@
       "temporal_default": "20000",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5772,7 +5787,7 @@
       "temporal_default": "400",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5785,7 +5800,7 @@
       "temporal_default": "100",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5798,7 +5813,7 @@
       "temporal_default": "10",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5811,7 +5826,7 @@
       "temporal_default": "255",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5824,7 +5839,7 @@
       "temporal_default": "100",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5837,7 +5852,7 @@
       "temporal_default": "500",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -5850,7 +5865,7 @@
       "temporal_default": "50",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -6682,7 +6697,7 @@
       "temporal_default": "5",
       "temporal_scope": "TaskQueue",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Pinned to five priority bands for the v1.31.0 profile.",
+      "tokeira_treatment": "Pinned to five priority bands for the v1.32.0 profile.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7420,7 +7435,7 @@
       "temporal_default": "time.Minute",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7433,7 +7448,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7446,7 +7461,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7459,7 +7474,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7472,7 +7487,7 @@
       "temporal_default": "60 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7485,7 +7500,7 @@
       "temporal_default": "10",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7512,7 +7527,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7544,7 +7559,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7586,7 +7601,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7599,7 +7614,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7612,7 +7627,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7625,7 +7640,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7638,7 +7653,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7651,7 +7666,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7664,7 +7679,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7677,7 +7692,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7690,7 +7705,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7703,7 +7718,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7716,7 +7731,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7729,7 +7744,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7755,7 +7770,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7768,7 +7783,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7781,7 +7796,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7808,7 +7823,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7835,7 +7850,7 @@
       "temporal_default": "\"\"",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7876,7 +7891,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7917,7 +7932,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7960,7 +7975,7 @@
     {
       "temporal_key": "system.maxServiceErrorMessageLength",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Target truncates service error messages at 4000 bytes. The lifecycle delta owns status/message fidelity; this ledger does not change runtime errors.",
+      "tokeira_treatment": "v1.32.0 truncates service error messages at 4000 bytes, and Tokeira does the same. It has no switch for it.",
       "owner": ".kiro/specs/v132-lifecycle-fidelity",
       "conformance_override": "none",
       "evidence": [
@@ -7976,7 +7991,7 @@
       "temporal_default": "2 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -7989,7 +8004,7 @@
       "temporal_default": "24 * time.Hour",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8002,7 +8017,7 @@
       "temporal_default": "time.Hour",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8015,7 +8030,7 @@
       "temporal_default": "defaultHTTPClientTraceConfig",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8028,7 +8043,7 @@
       "temporal_default": "100",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8041,7 +8056,7 @@
       "temporal_default": "30 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8067,7 +8082,7 @@
       "temporal_default": "0.2",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8080,7 +8095,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8093,7 +8108,7 @@
       "temporal_default": "5000",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8134,7 +8149,7 @@
       "temporal_default": "true",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8175,7 +8190,7 @@
       "temporal_default": "10 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8188,7 +8203,7 @@
       "temporal_default": "1.0",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8220,7 +8235,7 @@
       "temporal_default": "5 * time.Minute",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8233,7 +8248,7 @@
       "temporal_default": "1 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8260,7 +8275,7 @@
       "temporal_default": "3 * time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8273,7 +8288,7 @@
       "temporal_default": "100",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8286,7 +8301,7 @@
       "temporal_default": "\"off\"",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8299,7 +8314,7 @@
       "temporal_default": "false",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8326,7 +8341,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8355,7 +8370,7 @@
       "temporal_default": "\"\"",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8368,7 +8383,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8381,7 +8396,7 @@
       "temporal_default": "true",
       "temporal_scope": "Namespace",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8394,7 +8409,7 @@
       "temporal_default": "false",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8424,7 +8439,7 @@
       "temporal_default": "9000",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8437,7 +8452,7 @@
       "temporal_default": "9000",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -8450,7 +8465,7 @@
       "temporal_default": "time.Second",
       "temporal_scope": "Global",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.31.0 profile or the feature is unavailable as documented in the Feature Catalog.",
+      "tokeira_treatment": "No production raw-key control; behavior is fixed at the v1.32.0 profile or the feature is unavailable as documented in the Feature Catalog.",
       "owner": ".kiro/specs/configuration-policy",
       "conformance_override": "none",
       "evidence": [
@@ -9382,11 +9397,11 @@
     {
       "group": "archival",
       "classification": "architecturally-irrelevant-or-excluded",
-      "tokeira_treatment": "Archival is excluded from the v1.31.0 conformance surface.",
-      "owner": "docs/conformance/v1.31.0/excluded.md",
+      "tokeira_treatment": "Archival is excluded from the v1.32.0 conformance surface.",
+      "owner": "docs/conformance/v1.32.0/excluded.md",
       "evidence": [
         "common/config/config.go @ v1.32.0",
-        "docs/conformance/v1.31.0/excluded.md"
+        "docs/conformance/v1.32.0/excluded.md"
       ]
     },
     {
@@ -9403,10 +9418,10 @@
       "group": "dcRedirectionPolicy",
       "classification": "architecturally-irrelevant-or-excluded",
       "tokeira_treatment": "Temporal cross-cluster redirection is outside the compatibility surface.",
-      "owner": "docs/conformance/v1.31.0/excluded.md",
+      "owner": "docs/conformance/v1.32.0/excluded.md",
       "evidence": [
         "common/config/config.go @ v1.32.0",
-        "docs/conformance/v1.31.0/excluded.md"
+        "docs/conformance/v1.32.0/excluded.md"
       ]
     },
     {
@@ -9442,7 +9457,7 @@
     {
       "group": "namespaceDefaults",
       "classification": "pinned-behavioral-constant",
-      "tokeira_treatment": "Supported namespace defaults follow the v1.31.0 profile unless a public Namespace API owns mutation.",
+      "tokeira_treatment": "Supported namespace defaults follow the v1.32.0 profile unless a public Namespace API owns mutation.",
       "owner": "crates/tokeira-edge",
       "evidence": [
         "common/config/config.go @ v1.32.0",

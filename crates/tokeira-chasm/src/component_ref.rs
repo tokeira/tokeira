@@ -5,7 +5,7 @@
 //! how a side-effect task, a callback, or an external caller names *which node*
 //! to deliver a result to and *as of when*, so a result for a node that has since
 //! moved or closed is detected rather than misapplied. It mirrors upstream CHASM's
-//! `ComponentRef` (`chasm/ref.go:16 @ v1.31.0`).
+//! `ComponentRef` (`chasm/ref.go:26 @ v1.32.0`).
 //!
 //! It carries five things (Requirement 8.4):
 //! - the [`ExecutionKey`] naming the execution,
@@ -29,7 +29,7 @@
 //! encoding (it reuses [`VersionedTransition`] and [`path`] for its
 //! sub-encodings); byte-compatibility with Temporal's `ChasmComponentRef` is not
 //! required because the token is internal to tokeira, but the round-trip and
-//! staleness semantics match `ref.go @ v1.31.0`.
+//! staleness semantics match `ref.go @ v1.32.0`.
 
 use prost::Message as _;
 use serde::{Deserialize, Serialize};

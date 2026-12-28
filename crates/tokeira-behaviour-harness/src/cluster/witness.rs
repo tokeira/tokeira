@@ -415,7 +415,7 @@ fn request_key(run: RunKey, request: &str) -> String {
 
 fn effect_keys(call: &StoreCall) -> BTreeSet<String> {
     // Temporal stores signal IDs on the run's mutable state, not on the
-    // workflow name (service/history/api/signalworkflow/api.go @ v1.31.0).
+    // workflow name (service/history/api/signalworkflow/api.go @ v1.32.0).
     // A new run may therefore reuse an ID. Equal OCC versions on one run,
     // in contrast, can name competing requests and cannot identify retries.
     call.resources

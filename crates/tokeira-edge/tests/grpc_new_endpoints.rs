@@ -1,7 +1,7 @@
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
 // Wire-roundtrip tests construct prost messages with `..Default::default()`
-// (forward-compat) and exercise deprecated-but-still-on-wire fields for v1.31.0.
+// (forward-compat) and exercise deprecated-but-still-on-wire fields for v1.32.0.
 #![allow(clippy::needless_update, deprecated)]
 
 use std::sync::Arc;
@@ -995,12 +995,12 @@ async fn worker_deployment_registry_roundtrip_via_grpc() {
         .worker_deployment_version_info
         .expect("version info");
     let drainage = version.drainage_info.expect("drainage info");
-    // A just-demoted version is `Draining`, not `Drained`: v1.31.0 marks it draining on
+    // A just-demoted version is `Draining`, not `Drained`: v1.32.0 marks it draining on
     // the routing change and only transitions it to `Drained` later, via the version
     // entity workflow's delayed drainage check / `sync-drainage-status` signal — never
     // synchronously at the routing mutation (see `apply_version_drainage_status` /
     // `refresh_version_routing_state` in `tokeira-runtime/src/deployment_registry.rs`,
-    // `version_workflow.go:127 @ v1.31.0`). Reporting `Drained` here would be premature.
+    // `version_workflow.go:128 @ v1.32.0`). Reporting `Drained` here would be premature.
     assert_eq!(
         drainage.status,
         enums::VersionDrainageStatus::Draining as i32
@@ -2335,7 +2335,7 @@ async fn register_namespace_retains_the_local_empty_name_error() {
             ..Default::default()
         }))
         .await
-        .expect("v1.31.0 accepts these names");
+        .expect("v1.32.0 accepts these names");
     }
 }
 

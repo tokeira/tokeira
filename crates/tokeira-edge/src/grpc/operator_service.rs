@@ -919,8 +919,8 @@ mod tests {
 
     /// An update that marks a namespace deleted starts no reclaim, and a later
     /// delete renames it and applies its delay like any other
-    /// (`service/frontend/namespace_handler.go:434-440`;
-    /// `service/worker/deletenamespace/workflow.go:140-188 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:472-478`;
+    /// `service/worker/deletenamespace/workflow.go:140-188 @ v1.32.0`).
     #[tokio::test(start_paused = true)]
     async fn delete_of_a_namespace_an_update_marked_deleted_renames_and_applies_the_delay() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
@@ -971,7 +971,7 @@ mod tests {
     /// A delete repeated while the reclaim is in progress replaces it: the new
     /// delay applies from a fresh deadline, and the earlier deadline removes
     /// nothing (`service/worker/deletenamespace/workflow.go:63-70, 170-188
-    /// @ v1.31.0`).
+    /// @ v1.32.0`).
     #[tokio::test(start_paused = true)]
     async fn repeated_delete_restarts_the_reclaim_with_the_new_delay() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());
@@ -1031,7 +1031,7 @@ mod tests {
 
     /// A namespace that a Nexus endpoint targets is refused, by the endpoint's
     /// name, before anything is marked
-    /// (`service/worker/deletenamespace/activities.go:106-134 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/activities.go:106-134 @ v1.32.0`).
     #[tokio::test(start_paused = true)]
     async fn delete_refuses_a_namespace_a_nexus_endpoint_targets() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());

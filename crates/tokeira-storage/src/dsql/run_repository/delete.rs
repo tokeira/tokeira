@@ -140,7 +140,7 @@ impl DsqlRunRepository {
 
                 // Temporal deletes visibility/current/mutable/history in that
                 // order, each stage safe to retry
-                // (`service/history/shard/context_impl.go:941-963 @ v1.31.0`).
+                // (`service/history/shard/context_impl.go:908-932 @ v1.32.0`).
                 // This transaction is the first three stages at once; the
                 // purge is the fourth, history after the rows derived from it,
                 // and the parts of the run's values after history.

@@ -8,9 +8,9 @@ This is a product-from-scratch. The architecture is informed by Temporal but the
 
 ### Compatibility Target
 
-- **Temporal server compatibility: v1.31.0.** This is the release whose public API *behaviour* Tokeira claims to match. It is the authority for every API-behaviour question (see §8). Pinned as `TEMPORAL_SERVER_COMPAT` in `crates/tokeira-build-info/src/pinned.rs`.
-- **Temporal API: v1.62.11.** This is the vendored proto surface Tokeira builds against (`proto/upstream/`, mirrored by `proto/UPSTREAM_VERSION`). Pinned as `TEMPORAL_PROTO_VERSION`.
-- These pins are independent and tracked ahead on purpose: the vendored API `v1.62.11` is newer than the API version Temporal server `1.31.0` ships (`v1.62.8`). RPCs present only in `v1.62.11` (e.g. Nexus operation execution) are **not** part of the `1.31.0` behavioural claim and are tracked separately in the api-conformance tracker. Do not bump the server compatibility claim just because the vendored proto version moved.
+- **Temporal server compatibility: v1.32.0.** This is the release whose public API *behaviour* Tokeira claims to match. It is the authority for every API-behaviour question (see §8). Pinned as `TEMPORAL_SERVER_COMPAT` in `crates/tokeira-build-info/src/pinned.rs`.
+- **Temporal API: v1.63.5.** This is the vendored proto surface Tokeira builds against (`proto/upstream/`, mirrored by `proto/UPSTREAM_VERSION`). Pinned as `TEMPORAL_PROTO_VERSION`.
+- These pins are independent. Today they agree: the vendored API `v1.63.5` is the one Temporal server `1.32.0` ships. RPCs that only a newer vendored API has are **not** part of the behavioural claim and are tracked separately in the api-conformance tracker. Do not bump the server compatibility claim just because the vendored proto version moved.
 
 ---
 
@@ -175,14 +175,14 @@ targeted release does**, verified against ground truth in this order:
 
    ```bash
    TEMPORAL="$(git rev-parse --path-format=absolute --git-common-dir)/../../temporal"
-   git -C "$TEMPORAL" show v1.31.0:<path>   # grep: git -C "$TEMPORAL" grep <pattern> v1.31.0
+   git -C "$TEMPORAL" show v1.32.0:<path>   # grep: git -C "$TEMPORAL" grep <pattern> v1.32.0
    ```
 
    Offline, pinned, grep-able. Do NOT
    web-search for Temporal source when the local checkout is available. Read the actual
    code (`service/history/...`, `service/worker/...`, `common/...`) — never infer
    behaviour from proto doc comments, SDK docs, blog posts, or memory. Cite by
-   repo-relative path + tag (e.g. `service/frontend/workflow_handler.go @ v1.31.0`);
+   repo-relative path + tag (e.g. `service/frontend/workflow_handler.go @ v1.32.0`);
    never hardcode an absolute developer-machine path in committed specs, code, or docs.
 
 Rules:
@@ -214,7 +214,7 @@ readers to skip comments. Delete such comments when you see them.
 // increment the revision number
 // GOOD — explains why this is safe/necessary:
 // Bump the revision so any task dispatched against the prior routing decision
-// is fenced as stale at start time (recordworkflowtaskstarted/api.go @ v1.31.0).
+// is fenced as stale at start time (recordworkflowtaskstarted/api.go @ v1.32.0).
 info.revision_number += 1;
 ```
 
@@ -525,8 +525,8 @@ run -p <crate> -E 'test(<name>)'` isolates one test per process and kills hangs 
 Behavioural conformance is validated separately from `cargo test` by replaying
 Temporal's functional Go corpus (pinned at `TEMPORAL_SERVER_COMPAT`) over the real gRPC
 wire against a running `tokeirad`. Operator-invoked from the sibling fork's branch
-`tokeira/conformance-v1.31.0` — never assume it runs under `cargo test`. The runbook (build `tokeirad`, run the full corpus or one suite, distil
-outcomes) and the conventions binding any fix derived from a run (v1.31.0 ground truth,
+`tokeira/conformance-v1.32.0` — never assume it runs under `cargo test`. The runbook (build `tokeirad`, run the full corpus or one suite, distil
+outcomes) and the conventions binding any fix derived from a run (v1.32.0 ground truth,
 no kernel additions, config-as-constant, feature modes as independent runs, raise
 ambiguity):
 [docs/testing/functional-conformance-harness.md](docs/testing/functional-conformance-harness.md).
@@ -579,6 +579,6 @@ carries the full agreement, including the baseline-cut signal.
 - `.kiro/specs/*/` — feature specs.
 - [deployment-definitions.md](docs/provisioning/deployment-definitions.md) — programming
   `.tkd` deployment definitions and understanding the `tkp` interpretation contract.
-- Temporal ground truth (§8): `proto/upstream/` (API `v1.62.11`) and the server source
-  at tag `v1.31.0` — the local reference checkout (sibling of the main checkout, §8), or
-  [github.com/temporalio/temporal @ v1.31.0](https://github.com/temporalio/temporal/tree/v1.31.0).
+- Temporal ground truth (§8): `proto/upstream/` (API `v1.63.5`) and the server source
+  at tag `v1.32.0` — the local reference checkout (sibling of the main checkout, §8), or
+  [github.com/temporalio/temporal @ v1.32.0](https://github.com/temporalio/temporal/tree/v1.32.0).

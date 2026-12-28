@@ -1,7 +1,7 @@
 //! Translate admitted requests into runtime commands and queue keys.
 //!
 //! Namespace identity comes from admission's stored record, never its display
-//! name (`service/frontend/workflow_handler.go:546,715,915 @ v1.31.0`).
+//! name (`service/frontend/workflow_handler.go:556,765,969 @ v1.32.0`).
 
 use anyhow::Result;
 use time::OffsetDateTime;
@@ -85,7 +85,7 @@ pub(crate) fn start_request_with_identities(
         reuse_policy: req.reuse_policy,
         // A fresh client start is UNSPECIFIED unless it carries a cron schedule,
         // in which case its own WorkflowExecutionStarted.Initiator is
-        // CRON_SCHEDULE (v1.31.0 first cron run; TestCronWorkflowCompletionStates
+        // CRON_SCHEDULE (v1.32.0 first cron run; TestCronWorkflowCompletionStates
         // asserts `Initiator:3` on the initial run). Successors set their own.
         initiator: req
             .cron_schedule
@@ -192,7 +192,7 @@ pub(crate) fn signal_with_start_request_with_identities(
         reuse_policy: req.reuse_policy,
         // A fresh client start is UNSPECIFIED unless it carries a cron schedule,
         // in which case its own WorkflowExecutionStarted.Initiator is
-        // CRON_SCHEDULE (v1.31.0 first cron run; TestCronWorkflowCompletionStates
+        // CRON_SCHEDULE (v1.32.0 first cron run; TestCronWorkflowCompletionStates
         // asserts `Initiator:3` on the initial run). Successors set their own.
         initiator: req
             .cron_schedule
@@ -684,7 +684,7 @@ pub fn cancel_request(
             request_id: CoreRequestId(context.request_id.as_str().to_string()),
             // The request identity lands on the WorkflowExecutionCancelRequested
             // event verbatim (`Identity: request.CancelRequest.Identity`,
-            // event_factory.go:578-590 @ v1.31.0).
+            // event_factory.go:586-598 @ v1.32.0).
             caller_identity: Some(req.identity),
             principal: context.event_principal(),
             received_at: now,

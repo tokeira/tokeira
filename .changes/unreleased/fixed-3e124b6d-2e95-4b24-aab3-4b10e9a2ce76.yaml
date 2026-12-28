@@ -1,5 +1,0 @@
-kind: fixed
-body: During an upgrade, a workflow's Nexus callback waits for the upgrade to finish if only the new release can read its failure within the body limit.
-time: 2026-12-27T11:16:22+00:00
-custom:
-    Slice: 3e124b6d-2e95-4b24-aab3-4b10e9a2ce76

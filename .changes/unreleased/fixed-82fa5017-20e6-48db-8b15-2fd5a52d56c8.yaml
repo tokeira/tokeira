@@ -1,5 +1,0 @@
-kind: fixed
-body: A task queue that a routing change doesn't reach keeps its ramp. Nexus tasks follow the endpoint's queue, for pinned callers too. DSQL holds no deployment record over 1 MiB.
-time: 2026-12-15T12:02:08+00:00
-custom:
-    Slice: 82fa5017-20e6-48db-8b15-2fd5a52d56c8

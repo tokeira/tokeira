@@ -1,5 +1,0 @@
-kind: fixed
-body: Without a free file, the listeners for clients and Nexus completions no longer keep a processor busy. They wait a moment after a failed accept, and warn at most once a minute.
-time: 2026-12-26T20:18:31+00:00
-custom:
-    Slice: b4b0c6e6-3b03-41d9-9ecf-19d2163dc6e6

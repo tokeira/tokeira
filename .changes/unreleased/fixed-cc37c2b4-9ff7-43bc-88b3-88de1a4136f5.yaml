@@ -1,5 +1,0 @@
-kind: fixed
-body: Shutting down an embedded engine also ends the namespace deletions and batch operations begun on it, instead of leaving them at work in the host process.
-time: 2026-12-25T16:33:25+00:00
-custom:
-    Slice: cc37c2b4-9ff7-43bc-88b3-88de1a4136f5

@@ -1,5 +1,0 @@
-kind: fixed
-body: A schedule can be created without an action, as in v1.32.0. It starts nothing until an update brings one.
-time: 2026-12-26T15:15:00+00:00
-custom:
-    Slice: 5c0f6f2e-3b0d-4d0a-9a5e-6b1f7c2f84d1

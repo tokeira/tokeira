@@ -1,5 +1,0 @@
-kind: fixed
-body: A start that fails before it records its migrations no longer keeps the earlier release off the DSQL store. A node takes shards only once it can serve.
-time: 2026-12-22T21:00:00+00:00
-custom:
-    Slice: b840a42a-60f3-4aaa-890a-52683cda992b

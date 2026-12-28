@@ -1,5 +1,0 @@
-kind: fixed
-body: An in-memory server with many stored workflows stands still for a sixth of the time when it needs more room for them, 0.13 seconds instead of 0.75 at 230,000 workflows.
-time: 2026-12-25T18:40:23+00:00
-custom:
-    Slice: d1378581-419d-4edb-853e-c8f538581e77

@@ -1,5 +1,0 @@
-kind: fixed
-body: A server that has no DSQL connection yet at its start now waits up to 80 seconds more for one. It used to give up after one second.
-time: 2026-12-25T16:22:01+00:00
-custom:
-    Slice: ff5dbaa0-f11d-4cb1-af38-736c79c2aa30

@@ -1,5 +1,0 @@
-kind: fixed
-body: A node keeps at most 100 Nexus starts and 100 cancellations open for each namespace and endpoint, as v1.32.0 does. The others wait without using up an attempt.
-time: 2026-12-23T19:14:36+00:00
-custom:
-    Slice: 8b065986-2f67-4c30-bc2e-200bd8e784c6

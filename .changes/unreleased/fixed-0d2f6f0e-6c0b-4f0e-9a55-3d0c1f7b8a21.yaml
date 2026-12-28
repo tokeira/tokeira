@@ -1,5 +1,0 @@
-kind: fixed
-body: A node that stops because its routes contradict its configuration releases its shards first, so other nodes take them at once.
-time: 2026-12-22T22:30:00+00:00
-custom:
-    Slice: 0d2f6f0e-6c0b-4f0e-9a55-3d0c1f7b8a21

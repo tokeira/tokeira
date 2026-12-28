@@ -1,5 +1,0 @@
-kind: fixed
-body: Repeating a namespace deletion gives other nodes time to notice it even when both deletions have the same removal deadline.
-time: 2026-12-27T15:03:49+00:00
-custom:
-    Slice: 9dfbdb2c-24ab-444c-a924-bb1ababbcc5a

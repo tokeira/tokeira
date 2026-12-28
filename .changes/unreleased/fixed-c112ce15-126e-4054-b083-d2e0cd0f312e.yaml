@@ -1,5 +1,0 @@
-kind: fixed
-body: A worker's poll ends empty within a second when its task queue has moved to another node, so the worker polls again and reaches the new home.
-time: 2026-12-23T17:13:27+00:00
-custom:
-    Slice: c112ce15-126e-4054-b083-d2e0cd0f312e

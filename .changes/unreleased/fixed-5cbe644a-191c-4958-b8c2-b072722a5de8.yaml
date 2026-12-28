@@ -1,5 +1,0 @@
-kind: fixed
-body: A damaged history, run or standalone activity now returns UNAVAILABLE with the message “internal history service error”.
-time: 2026-12-26T15:54:27+00:00
-custom:
-    Slice: 5cbe644a-191c-4958-b8c2-b072722a5de8

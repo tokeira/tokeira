@@ -1,5 +1,0 @@
-kind: fixed
-body: Disconnecting during termination does not cancel deletion. If termination commits but the server cannot confirm removal, a warning gives you the run ID to retry.
-time: 2026-12-27T12:24:06+00:00
-custom:
-    Slice: 1597dff9-b609-412b-875c-0234da9a9170

@@ -1,5 +1,0 @@
-kind: fixed
-body: The placement controller's gauge of draining nodes no longer counts a node that went away before its drain ended.
-time: 2026-12-22T20:20:00+00:00
-custom:
-    Slice: df98318c-2cf6-4c6d-8104-bc63a543dc5c

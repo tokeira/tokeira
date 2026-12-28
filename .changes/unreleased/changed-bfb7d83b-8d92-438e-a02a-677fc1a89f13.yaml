@@ -1,5 +1,0 @@
-kind: changed
-body: Back up the store and read docs/operations/upgrades.md before you upgrade. Schedules and running batch operations of 0.9.x end with their process, and no backup holds them.
-time: 2026-12-22T00:00:00Z
-custom:
-    Slice: bfb7d83b-8d92-438e-a02a-677fc1a89f13

@@ -1,5 +1,0 @@
-kind: fixed
-body: A standalone activity that DeleteActivityExecution deleted no longer shows in ListActivityExecutions and CountActivityExecutions.
-time: 2026-12-24T11:41:09+00:00
-custom:
-    Slice: 1c1fbfb2-47c3-4db9-ad54-ca570e815da8

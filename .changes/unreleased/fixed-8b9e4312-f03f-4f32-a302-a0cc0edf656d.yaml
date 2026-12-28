@@ -1,5 +1,0 @@
-kind: fixed
-body: Workflow queries wait up to 30 seconds or your shorter deadline. Only a queue without a waiting worker or a recent poll returns FailedPrecondition one second early.
-time: 2026-12-26T21:49:19+00:00
-custom:
-    Slice: 8b9e4312-f03f-4f32-a302-a0cc0edf656d

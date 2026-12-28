@@ -1,5 +1,0 @@
-kind: fixed
-body: Failed and cancelled Nexus operations send Temporal's failure body and completion headers. A local callback can still use the older form if only that form fits.
-time: 2026-12-26T19:45:00+00:00
-custom:
-    Slice: 7d0a7985-b3f6-4321-a104-c8a7cd273fdc

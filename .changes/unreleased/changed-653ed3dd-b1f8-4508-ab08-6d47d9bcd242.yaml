@@ -1,5 +1,0 @@
-kind: changed
-body: Workflow tasks that pile up now reach the workers as fast as these take them, not at most 64 a second per task queue. Older tasks of a priority go first, as in Temporal.
-time: 2026-12-25T17:08:24+00:00
-custom:
-    Slice: 653ed3dd-b1f8-4508-ab08-6d47d9bcd242

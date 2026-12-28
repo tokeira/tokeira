@@ -1,5 +1,0 @@
-kind: fixed
-body: Schedule calls don't wait for the workflows they start, and a start goes on if the caller disconnects. Only attempted starts spend an action.
-time: 2026-12-18T01:43:20+00:00
-custom:
-    Slice: 47761e04-3893-4745-81b2-63f353539b9a

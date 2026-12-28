@@ -1,5 +1,0 @@
-kind: fixed
-body: A call that reaches a node without the run's shard now gets UNAVAILABLE, which SDKs retry, with v1.32.0's text and before the node reads the run. Some got ABORTED or INTERNAL.
-time: 2026-12-22T12:00:00+00:00
-custom:
-    Slice: 196caf19-2431-40b2-aafa-1c3d388d3871

@@ -1,5 +1,0 @@
-kind: added
-body: A standalone DSQL server hands over to a newer server that asks and serves again if nobody takes the claim within 10 seconds.
-time: 2026-12-25T13:48:31+00:00
-custom:
-    Slice: b80ea3a8-2f6d-4485-bdcb-fcdf06f5376e

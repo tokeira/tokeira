@@ -1,5 +1,0 @@
-kind: added
-body: The readiness answer of a node says how far an upgrade has got and what it waits for.
-time: 2026-12-22T00:00:00+00:00
-custom:
-    Slice: 6518933f-cb93-4734-ba3d-4b7d8dab9872

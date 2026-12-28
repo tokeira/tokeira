@@ -1,5 +1,0 @@
-kind: changed
-body: History keeps the event group markers and user metadata of a worker's commands, and the number of a workflow task failure cause that Tokeira doesn't know.
-time: 2026-12-13T22:58:44+00:00
-custom:
-    Slice: 6c8c8ed8-457f-4220-b565-c48c924368c9

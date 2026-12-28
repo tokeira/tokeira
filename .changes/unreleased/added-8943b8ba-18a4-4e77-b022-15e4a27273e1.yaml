@@ -1,5 +1,0 @@
-kind: added
-body: A server that waits for the running one to stop listens and reports ready meanwhile, so a platform can then stop the old one.
-time: 2026-12-24T19:30:00+00:00
-custom:
-    Slice: 8943b8ba-18a4-4e77-b022-15e4a27273e1

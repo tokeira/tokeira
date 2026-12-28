@@ -1,5 +1,0 @@
-kind: changed
-body: With migration_policy = "validate_only", the first new node stops if the store needs preparation. Set it to "automatic" or run tkr schema setup --yes first.
-time: 2026-12-26T13:55:14+00:00
-custom:
-    Slice: 54cdb8b2-26f4-4dd0-8c04-0077ecc7f9ea

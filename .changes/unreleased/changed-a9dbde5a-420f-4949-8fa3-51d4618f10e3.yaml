@@ -1,5 +1,0 @@
-kind: changed
-body: During an upgrade from 0.9.1, moving a ramp from unversioned workers to a build that lacks a task queue of the current version answers UNAVAILABLE until it finishes.
-time: 2026-12-24T11:19:00+00:00
-custom:
-    Slice: a9dbde5a-420f-4949-8fa3-51d4618f10e3

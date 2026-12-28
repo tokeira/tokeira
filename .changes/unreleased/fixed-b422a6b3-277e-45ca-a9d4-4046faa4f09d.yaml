@@ -1,5 +1,0 @@
-kind: fixed
-body: When a 0.9.x node stops early in an upgrade, the others get its shards one at a time and once each. A repeated offer made such a node recover a shard again that it already served.
-time: 2026-12-27T12:33:59+00:00
-custom:
-    Slice: b422a6b3-277e-45ca-a9d4-4046faa4f09d

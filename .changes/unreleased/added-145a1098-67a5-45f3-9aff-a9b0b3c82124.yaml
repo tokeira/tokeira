@@ -1,5 +1,0 @@
-kind: added
-body: A controller records the end of an upgrade when every shard has moved and is serving, and no older node is left.
-time: 2026-12-24T10:32:09+00:00
-custom:
-    Slice: 145a1098-67a5-45f3-9aff-a9b0b3c82124

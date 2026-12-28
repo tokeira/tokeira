@@ -1,5 +1,0 @@
-kind: fixed
-body: A starting node sends itself a Nexus callback only once it has the shard of the run that waits for it, so none uses up an attempt or delays other work.
-time: 2026-12-23T14:30:37+00:00
-custom:
-    Slice: c46a5360-9ff2-4618-9186-ef24f2e3b81f

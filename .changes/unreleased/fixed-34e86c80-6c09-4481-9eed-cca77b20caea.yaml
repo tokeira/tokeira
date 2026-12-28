@@ -1,5 +1,0 @@
-kind: fixed
-body: A node that meets stored data in a form from a newer release now asks the caller to retry with UNAVAILABLE, and passes over that run when it takes over a shard.
-time: 2026-12-22T12:00:00+00:00
-custom:
-    Slice: 34e86c80-6c09-4481-9eed-cca77b20caea

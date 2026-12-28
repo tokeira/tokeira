@@ -1,5 +1,0 @@
-kind: fixed
-body: Unpinned workflows can move to unversioned workers, for example after the current version of their worker deployment is unset.
-time: 2026-12-15T21:22:29+00:00
-custom:
-    Slice: 1be27218-6049-4ac9-a0c8-03027ed8b1a8

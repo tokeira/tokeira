@@ -1,5 +1,0 @@
-kind: fixed
-body: A node connects to a placement controller again after every end of its stream, and a stopping controller ends the streams of its nodes at once.
-time: 2026-12-22T13:32:00.000000+00:00
-custom:
-    Slice: 7b46020d-3c66-4daf-92dc-89a191d2bed8

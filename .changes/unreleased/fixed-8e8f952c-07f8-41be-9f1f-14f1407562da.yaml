@@ -1,5 +1,0 @@
-kind: fixed
-body: A damaged workflow run no longer blocks recovery of its shard or hides other tasks on the queue. The log identifies the affected run.
-time: 2026-12-26T17:56:58+00:00
-custom:
-    Slice: 8e8f952c-07f8-41be-9f1f-14f1407562da

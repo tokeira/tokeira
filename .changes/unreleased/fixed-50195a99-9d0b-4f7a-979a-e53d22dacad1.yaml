@@ -1,5 +1,0 @@
-kind: fixed
-body: Before an upgrade moves shards, the controller gives another 0.9.x node a turn if the first keeps sending heartbeats without taking a free shard.
-time: 2026-12-27T15:03:49+00:00
-custom:
-    Slice: 50195a99-9d0b-4f7a-979a-e53d22dacad1

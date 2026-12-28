@@ -1,5 +1,0 @@
-kind: added
-body: tokeirad storage visibility-upgrade lists the runs whose Text values could not be restored and repairs them once their data is back, while nodes serve.
-time: 2026-12-23T17:33:55+00:00
-custom:
-    Slice: d78ba585-dd84-4dcc-ae8e-0d051d9bf80c

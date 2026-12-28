@@ -1,5 +1,0 @@
-kind: fixed
-body: Client and worker requests are now checked in v1.32.0's order, with its error texts and status codes.
-time: 2026-12-09T00:00:00+00:00
-custom:
-    Slice: f662b82b-7f28-4b9c-a260-128117b87e60

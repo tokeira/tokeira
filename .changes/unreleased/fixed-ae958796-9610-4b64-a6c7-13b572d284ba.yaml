@@ -1,5 +1,0 @@
-kind: fixed
-body: A Nexus task reaches a worker that polls at any node of a fleet, and the worker can answer at any node. It no longer times out because its caller is on another node.
-time: 2026-12-23T19:14:37+00:00
-custom:
-    Slice: ae958796-9610-4b64-a6c7-13b572d284ba

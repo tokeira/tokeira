@@ -1,5 +1,0 @@
-kind: changed
-body: A pinned workflow that declined a new version is told of it again after a later routing change of its task queue, even if that change names the same version.
-time: 2026-12-14T21:16:17+00:00
-custom:
-    Slice: 171ffc38-a9b3-47b3-a667-4de5dd7021a5

@@ -76,7 +76,7 @@ pub enum Command {
     },
     /// A worker completed a workflow task whose terminal `FailWorkflow` command
     /// triggers a retry-policy continuation. The runtime evaluated the retry
-    /// decision (`service/history/workflow/retry.go @ v1.31.0`) and supplies the
+    /// decision (`service/history/workflow/retry.go @ v1.32.0`) and supplies the
     /// outcome; the kernel only records it. Mutually exclusive with
     /// `WorkflowTaskCompletedWithCron` per completion — the runtime selects at
     /// most one (retry is evaluated before cron).
@@ -95,7 +95,7 @@ pub enum Command {
     WorkflowTaskTimedOut(WorkflowTaskTimedOutRequest),
     /// `ResetStickyTaskQueue`: clear the run's sticky affinity. The pending
     /// sticky-dispatched WFT (if any) keeps its schedule-to-start deadline —
-    /// v1.31.0's reset only calls `ClearStickyTaskQueue`; the dispatched
+    /// v1.32.0's reset only calls `ClearStickyTaskQueue`; the dispatched
     /// task's timer still fires (sticky raise S5).
     ResetSticky(ResetStickyRequest),
     /// An activity reached a terminal state.
@@ -212,8 +212,8 @@ pub struct ExternalResolutionMetadata {
 ///
 /// The runtime computes `next_attempt_at` from the configured backoff policy and the
 /// attempt count and passes it in, so the kernel performs no backoff math and reads
-/// no config (purity). Mirrors the lifecycle the v1.31.0 callbacks component drives
-/// (`components/callbacks/statemachine.go @ v1.31.0`).
+/// no config (purity). Mirrors the lifecycle the v1.32.0 callbacks component drives
+/// (`components/callbacks/statemachine.go @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum CallbackAttemptOutcome {
     /// Delivery succeeded; the callback becomes terminal `Succeeded`.
@@ -295,7 +295,7 @@ pub struct PostResetOptions {
 ///
 /// Temporal treats a JSON-null payload as deletion and otherwise merges each
 /// supplied key into the existing memo (`payload.MergeMapOfPayload`,
-/// `common/payload/payload.go @ v1.31.0`). Keeping the three-way change in the
+/// `common/payload/payload.go @ v1.32.0`). Keeping the three-way change in the
 /// authoritative command preserves that distinction through history and replay.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct MemoPatch(pub BTreeMap<String, FieldChange<Payload>>);
@@ -304,7 +304,7 @@ pub struct MemoPatch(pub BTreeMap<String, FieldChange<Payload>>);
 ///
 /// The patch is persisted on `UpsertWorkflowSearchAttributes`; replay applies
 /// the same set/delete operations rather than treating an upsert as replacement
-/// (`updateSearchAttributes`, `mutable_state_impl.go @ v1.31.0`).
+/// (`updateSearchAttributes`, `mutable_state_impl.go @ v1.32.0`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct SearchAttributesPatch(pub BTreeMap<String, FieldChange<SearchAttrValue>>);
 
@@ -374,11 +374,11 @@ pub enum WorkflowTaskFailedCause {
     BadStartTimerAttributes,
     /// The `CancelTimer` command referenced a timer that is neither running
     /// nor fired-and-buffered (`AddTimerCanceledEvent` caller error,
-    /// mutable_state_impl.go @ v1.31.0).
+    /// mutable_state_impl.go @ v1.32.0).
     BadCancelTimerAttributes,
     /// The `RecordMarker` command carried invalid or missing attributes
-    /// (`ValidateRecordMarkerAttributes`, command_attr_validator.go:194-211
-    /// @ v1.31.0).
+    /// (`ValidateRecordMarkerAttributes`, command_attr_validator.go:199-216
+    /// @ v1.32.0).
     BadRecordMarkerAttributes,
     /// The worker returned a command the kernel does not
     /// recognise or cannot process in the current state.
@@ -399,19 +399,19 @@ pub enum WorkflowTaskFailedCause {
     /// close batch to the resulting `WorkflowTaskFailed` event
     /// (`WORKFLOW_TASK_FAILED_CAUSE_FORCE_CLOSE_COMMAND = 17`,
     /// `failed_cause.proto`; `TerminateWorkflow`,
-    /// `service/history/workflow/util.go:115 @ v1.31.0`).
+    /// `service/history/workflow/util.go:107-115 @ v1.32.0`).
     ForceCloseCommand,
     /// The worker could not ship its WFT response because it exceeded the
     /// gRPC message size limit; `RespondWorkflowTaskFailed` with this cause
     /// terminates the run instead of retrying the task
     /// (`WORKFLOW_TASK_FAILED_CAUSE_GRPC_MESSAGE_TOO_LARGE = 36`,
     /// `failed_cause.proto`;
-    /// `service/history/api/respondworkflowtaskfailed/api.go:88 @ v1.31.0`).
+    /// `service/history/api/respondworkflowtaskfailed/api.go:88 @ v1.32.0`).
     GrpcMessageTooLarge,
     /// The `RequestCancelExternalWorkflowExecution` command carried invalid
     /// attributes — including start-and-cancel of the same child workflow in
     /// one workflow task (`ValidateCancelExternalWorkflowExecutionAttributes`,
-    /// command_attr_validator.go:250-293 @ v1.31.0;
+    /// command_attr_validator.go:255-298 @ v1.32.0;
     /// `WORKFLOW_TASK_FAILED_CAUSE_BAD_REQUEST_CANCEL_EXTERNAL_WORKFLOW_EXECUTION_ATTRIBUTES
     /// = 10`, `failed_cause.proto`).
     ///
@@ -425,7 +425,7 @@ pub enum WorkflowTaskFailedCause {
     /// complete-before-accept), or an invalid acceptance sequencing id
     /// (`WORKFLOW_TASK_FAILED_CAUSE_BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE
     /// = 30`, `failed_cause.proto`; `handleMessage` failing the WFT with this
-    /// cause, workflow_task_completed_handler.go:375-425 @ v1.31.0; spec
+    /// cause, workflow_task_completed_handler.go:416-466 @ v1.32.0; spec
     /// speculative-wft K5). Appended LAST per the postcard positional
     /// discipline above.
     BadUpdateWorkflowExecutionMessage,
@@ -434,7 +434,7 @@ pub enum WorkflowTaskFailedCause {
     /// per-namespace worker task queue
     /// (`WORKFLOW_TASK_FAILED_CAUSE_BAD_START_CHILD_EXECUTION_ATTRIBUTES`,
     /// `ValidateStartChildExecutionAttributes` + `CheckInternalPerNsTaskQueue`
-    /// Allowed`, command_attr_validator.go + task_queues.go @ v1.31.0;
+    /// Allowed`, command_attr_validator.go + task_queues.go @ v1.32.0;
     /// TestStartChildWorkflowWithInternalTaskQueue_Blocked). Appended LAST per
     /// the postcard positional discipline above.
     BadStartChildExecutionAttributes,
@@ -444,7 +444,7 @@ pub enum WorkflowTaskFailedCause {
     /// (`WORKFLOW_TASK_FAILED_CAUSE_BAD_CONTINUE_AS_NEW_ATTRIBUTES`,
     /// `ValidateContinueAsNewWorkflowExecutionAttributes` +
     /// `CheckInternalPerNsTaskQueueAllowed`, command_attr_validator.go +
-    /// task_queue_validator.go @ v1.31.0;
+    /// task_queue_validator.go @ v1.32.0;
     /// TestContinueAsNewWithInternalTaskQueue_Blocked). Appended LAST per the
     /// postcard positional discipline above.
     BadContinueAsNewAttributes,
@@ -466,22 +466,22 @@ pub enum WorkflowTaskFailedCause {
     PendingRequestCancelLimitExceeded,
     /// A `FailWorkflowExecution` command's failure is over the blob size
     /// limit (`WORKFLOW_TASK_FAILED_CAUSE_BAD_FAIL_WORKFLOW_EXECUTION_ATTRIBUTES
-    /// = 8`, `failed_cause.proto`; workflow_task_completed_handler.go:760-766
-    /// @ v1.31.0). Appended to preserve every existing postcard discriminant.
+    /// = 8`, `failed_cause.proto`; workflow_task_completed_handler.go:868-874
+    /// @ v1.32.0). Appended to preserve every existing postcard discriminant.
     BadFailWorkflowExecutionAttributes,
     /// A `ModifyWorkflowProperties` command's memo is over a limit
     /// (`WORKFLOW_TASK_FAILED_CAUSE_BAD_MODIFY_WORKFLOW_PROPERTIES_ATTRIBUTES
-    /// = 25`; workflow_task_completed_handler.go:1292-1311 @ v1.31.0).
+    /// = 25`; workflow_task_completed_handler.go:1404-1423 @ v1.32.0).
     /// Appended to preserve every existing postcard discriminant.
     BadModifyWorkflowPropertiesAttributes,
     /// A `ScheduleNexusOperation` command's input is over the blob size limit
     /// (`WORKFLOW_TASK_FAILED_CAUSE_BAD_SCHEDULE_NEXUS_OPERATION_ATTRIBUTES =
-    /// 32`; components/nexusoperations/workflow/commands.go:144-150 @
-    /// v1.31.0). Appended to preserve every existing postcard discriminant.
+    /// 32`; components/nexusoperations/workflow/commands.go:154-160 @
+    /// v1.32.0). Appended to preserve every existing postcard discriminant.
     BadScheduleNexusOperationAttributes,
     /// The completion would exceed the pending Nexus operation limit
     /// (`WORKFLOW_TASK_FAILED_CAUSE_PENDING_NEXUS_OPERATIONS_LIMIT_EXCEEDED =
-    /// 33`; commands.go:173-181 @ v1.31.0). Appended to preserve every
+    /// 33`; commands.go:183-191 @ v1.32.0). Appended to preserve every
     /// existing postcard discriminant.
     PendingNexusOperationsLimitExceeded,
     /// Worker-supplied number without a named kernel variant. Keep this after
@@ -496,7 +496,7 @@ impl WorkflowTaskFailedCause {
     /// (enums/v1/failed_cause.pb.go:205-298 in go.temporal.io/api v1.63.5).
     pub fn as_str(&self) -> Cow<'static, str> {
         Cow::Borrowed(match self {
-            // v1.31.0's proto value is NON_DETERMINISTIC_ERROR; the variant
+            // v1.32.0's proto value is NON_DETERMINISTIC_ERROR; the variant
             // name predates the corpus campaign and stays.
             Self::NonDeterminismError => "NonDeterministicError",
             Self::BadScheduleActivityAttributes => "BadScheduleActivityAttributes",
@@ -559,20 +559,20 @@ pub enum WorkflowTaskTimeoutType {
     StartToClose,
     /// A sticky-dispatched task was not started within the sticky
     /// schedule-to-start window (`AddWorkflowTaskScheduleToStartTimeoutEvent`,
-    /// workflow_task_state_machine.go:270-305 @ v1.31.0; sticky raise S3).
+    /// workflow_task_state_machine.go:267-302 @ v1.32.0; sticky raise S3).
     ScheduleToStart,
 }
 
 /// Which Nexus operation timeout fired.
 ///
-/// The three timeouts are independent deadlines, mirroring v1.31.0's three
-/// `hsm.Task`s (`components/nexusoperations/statemachine.go:144-167 @ v1.31.0`):
+/// The three timeouts are independent deadlines, mirroring v1.32.0's three
+/// `hsm.Task`s (`components/nexusoperations/statemachine.go:144-167 @ v1.32.0`):
 /// schedule-to-close is anchored at the scheduled time; schedule-to-start is
 /// anchored at the scheduled time but only applies while the operation has not
 /// yet started; start-to-close is anchored at the started time and only applies
 /// once the operation has started. The fired type is carried verbatim into the
 /// `NexusOperationTimedOut` event's `TimeoutFailureInfo` so the describe/poll
-/// outcome reports the correct timeout type (`executors.go:583-608 @ v1.31.0`).
+/// outcome reports the correct timeout type (`executors.go:646-671 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum NexusTimeoutType {
     /// Schedule-to-close deadline (scheduled time + timeout) was exceeded.
@@ -637,15 +637,15 @@ pub enum WorkflowIdConflictPolicy {
 /// Policy for handling workflow ID reuse with closed workflows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WorkflowIdReusePolicy {
-    /// v1.31.0's default reuse policy (`ALLOW_DUPLICATE`).
+    /// v1.32.0's default reuse policy (`ALLOW_DUPLICATE`).
     #[default]
     AllowDuplicate,
     AllowDuplicateFailedOnly,
     RejectDuplicate,
     /// Deprecated `TERMINATE_IF_RUNNING`: terminate a currently-running
     /// same-id execution and start a new run. Migrated on the start path to a
-    /// TERMINATE_EXISTING conflict policy (workflow_id_dedup.go:251-262 @
-    /// v1.31.0). Appended LAST per postcard positional discipline.
+    /// TERMINATE_EXISTING conflict policy (workflow_id_dedup.go:260-271 @
+    /// v1.32.0). Appended LAST per postcard positional discipline.
     TerminateIfRunning,
 }
 
@@ -773,7 +773,7 @@ pub struct StartRequest {
     /// The kernel may preserve `true` only when this same transition starts the
     /// first workflow task for an inline worker. It never promotes `false`
     /// (`service/history/api/startworkflow/api.go` and
-    /// `service/history/historybuilder/event_factory.go @ v1.31.0`).
+    /// `service/history/historybuilder/event_factory.go @ v1.32.0`).
     #[serde(default)]
     pub eager_execution_accepted: bool,
     /// Worker identity reserved by the runtime for synchronous first-WFT delivery.
@@ -792,7 +792,7 @@ pub struct StartRequest {
 /// run without its update or an admitted update without its run (the
 /// `Command::SignalWithStart` atomicity precedent; raised and accepted in
 /// `.kiro/specs/api-conformance-multi-operation`). Admission is pure state —
-/// v1.31.0 writes NO update event on this path (the corpus pins UWS histories
+/// v1.32.0 writes NO update event on this path (the corpus pins UWS histories
 /// starting `1 WorkflowExecutionStarted / 2 WorkflowTaskScheduled` with no
 /// admitted event), and the first workflow task is the delivery vehicle.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -873,7 +873,7 @@ pub struct SignalRequest {
     ///
     /// Temporal stores signal links on the outer `HistoryEvent.links`, not in
     /// `WorkflowExecutionSignaledEventAttributes`
-    /// (`service/history/historybuilder/event_factory.go @ v1.31.0`).
+    /// (`service/history/historybuilder/event_factory.go @ v1.32.0`).
     pub links: Vec<Link>,
     /// Caller-supplied request context for dedupe and tracing.
     pub request: RequestContext,
@@ -916,7 +916,7 @@ pub struct UpdateRequest {
     pub in_flight_request_bytes: u64,
     /// Whether the runtime found the id admitted with no request held for it,
     /// a restart having lost the request: the kernel then admits this update
-    /// as a new one, as v1.31.0 admits a retry after a reload
+    /// as a new one, as v1.32.0 admits a retry after a reload
     /// ([`crate::forget_lost_updates`]). Without it, an admitted id is a
     /// duplicate.
     #[serde(default)]
@@ -955,7 +955,7 @@ pub struct CancelRequest {
     /// The initiator's `RequestCancelExternalWorkflowExecutionInitiated`
     /// event id, recorded on the target's `WorkflowExecutionCancelRequested`
     /// event (`ExternalInitiatedEventId: task.InitiatedEventID`,
-    /// transfer_queue_active_task_executor.go:1552-1567 @ v1.31.0). Zero for
+    /// transfer_queue_active_task_executor.go:1620-1635 @ v1.32.0). Zero for
     /// direct RPC cancels.
     #[serde(default)]
     pub external_initiated_event_id: i64,
@@ -1153,8 +1153,8 @@ impl ActivityPriorityPatch {
     /// Apply the transport field-mask intent to one activity's raw Priority.
     ///
     /// A nested update against an absent Priority begins from the proto's
-    /// zero-valued message, matching `mergeActivityOptions`
-    /// (`service/history/api/updateactivityoptions/api.go @ v1.31.0`).
+    /// zero-valued message, matching `MergeActivityOptions`
+    /// (`common/activityoptions/merge.go:15-129 @ v1.32.0`).
     pub fn apply_to(&self, priority: &mut Option<Priority>) {
         match self {
             Self::Unchanged => {}
@@ -1442,11 +1442,11 @@ pub struct UpdateExecutionOptionsRequest {
 /// handed to the kernel as operands so the pure transition reads no
 /// configuration (continue-as-new-advice, Requirement 2.12).
 ///
-/// The v1.31.0 defaults are `limit.historySize.suggestContinueAsNew` (4 MiB),
+/// The v1.32.0 defaults are `limit.historySize.suggestContinueAsNew` (4 MiB),
 /// `limit.historyCount.suggestContinueAsNew` (4096), and
 /// ceil(`history.maxTotalUpdates` × `history.maxTotalUpdates.suggestContinueAsNewThreshold`)
-/// = ceil(2000 × 0.9) = 1800 (`common/dynamicconfig/constants.go:370-375, 412-417,
-/// 2299-2308 @ v1.31.0`); the runtime pins them.
+/// = ceil(2000 × 0.9) = 1800 (`common/dynamicconfig/constants.go:441-446, 483-488,
+/// 2561-2570 @ v1.32.0`); the runtime pins them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ContinueAsNewAdvicePolicy {
     /// `HISTORY_SIZE_TOO_LARGE` when the History Size reaches this many bytes.
@@ -1454,7 +1454,7 @@ pub struct ContinueAsNewAdvicePolicy {
     /// `TOO_MANY_HISTORY_EVENTS` when the next event id reaches this value.
     pub history_count_threshold: i64,
     /// `TOO_MANY_UPDATES` when in-flight plus completed updates reach this
-    /// value; `0` disables the reason (`registry.go:497-500 @ v1.31.0`).
+    /// value; `0` disables the reason (`registry.go:497-500 @ v1.32.0`).
     pub total_updates_suggest_threshold: u32,
     /// Namespace notification setting for starts that bypass matching.
     /// Inline, eager and synthetic reset starts still evaluate the target
@@ -1463,9 +1463,9 @@ pub struct ContinueAsNewAdvicePolicy {
 }
 
 impl ContinueAsNewAdvicePolicy {
-    /// The v1.31.0 defaults: 4 MiB, 4096 events, and ceil(2000 × 0.9) = 1800
-    /// updates (`common/dynamicconfig/constants.go:370-375, 412-417, 2299-2308
-    /// @ v1.31.0`). The kernel also reads the notification setting when a
+    /// The v1.32.0 defaults: 4 MiB, 4096 events, and ceil(2000 × 0.9) = 1800
+    /// updates (`common/dynamicconfig/constants.go:441-446, 483-488, 2561-2570
+    /// @ v1.32.0`). The kernel also reads the notification setting when a
     /// task starts without matching. It defaults to enabled
     /// (`common/dynamicconfig/constants.go:1020-1024 @ v1.32.0`).
     pub const V1_31_0: Self = Self {
@@ -1501,7 +1501,7 @@ pub struct StartWorkflowTaskRequest {
     /// Queue from which the runtime delivered this task.
     ///
     /// A task starting outside the recorded sticky queue clears sticky
-    /// affinity (`recordworkflowtaskstarted/api.go:115-149 @ v1.31.0`).
+    /// affinity (`recordworkflowtaskstarted/api.go:115-149 @ v1.32.0`).
     pub polled_task_queue: TaskQueueName,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1520,7 +1520,7 @@ pub struct StartWorkflowTaskRequest {
 }
 
 /// Request to clear a run's sticky affinity (`ResetStickyTaskQueue`
-/// @ v1.31.0; sticky raise S5).
+/// @ v1.32.0; sticky raise S5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ResetStickyRequest {
     /// Wall-clock time the command was accepted.
@@ -1528,7 +1528,7 @@ pub struct ResetStickyRequest {
 }
 
 /// Sticky execution attributes from a workflow-task completion
-/// (`StickyExecutionAttributes` @ v1.31.0; sticky raise S1).
+/// (`StickyExecutionAttributes` @ v1.32.0; sticky raise S1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StickySpec {
     /// The completion's version came only from the deprecated deployment field.
@@ -1553,7 +1553,7 @@ pub struct StickySpec {
 /// authoritative state mutation in one fenced transition. This keeps the
 /// activity-start path aligned with Temporal's mutable-state contract without
 /// letting runtime code mutate per-run correctness state directly
-/// (`service/history/api/recordactivitytaskstarted/api.go:75 @ v1.31.0`).
+/// (`service/history/api/recordactivitytaskstarted/api.go:234 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StartDeploymentTransitionRequest {
     /// The poller's target, including a move to unversioned workers.
@@ -1563,8 +1563,8 @@ pub struct StartDeploymentTransitionRequest {
     /// This is the activity dispatch revision, not a freshly-loaded registry
     /// revision. Temporal uses the dispatch-time revision to distinguish a
     /// non-backlogged activity from one that is ahead of the workflow-task
-    /// target (`service/history/api/recordactivitytaskstarted/api.go:188 @
-    /// v1.31.0`).
+    /// target (`service/history/api/recordactivitytaskstarted/api.go:231-234 @
+    /// v1.32.0`).
     pub revision_number: i64,
     /// Wall-clock time the command was accepted.
     pub now: OffsetDateTime,
@@ -1575,12 +1575,12 @@ pub struct StartDeploymentTransitionRequest {
 /// Cron parsing and wall-clock calendar math stay in runtime. The kernel only
 /// records the already-decided successor identity and first-WFT delay in
 /// history, matching Temporal's cron continuation handoff
-/// (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1383 @ v1.31.0`).
+/// (`service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:1495 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CronContinuation {
     /// Retry decision retained on a failed close even when cron continues the chain.
     /// Successful completion ignores this value; callers use `RetryPolicyNotSet`.
-    /// See `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:779-809 @ v1.31.0`.
+    /// See `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go:887-917 @ v1.32.0`.
     pub failure_retry_state: RetryState,
     /// Run ID authored into the predecessor's Completed or Failed close event.
     pub new_run_id: RunId,
@@ -1597,7 +1597,7 @@ pub struct CronContinuation {
 /// The retry *evaluation* — non-retryable error-type match, maximum attempts,
 /// execution-expiration cap, and backoff magnitude — is wall-clock- and
 /// policy-dependent and stays in the runtime (`service/history/workflow/retry.go`
-/// @ v1.31.0), mirroring how [`CronContinuation`] keeps calendar math out of the
+/// @ v1.32.0), mirroring how [`CronContinuation`] keeps calendar math out of the
 /// kernel. The kernel only records the outcome on `WorkflowExecutionFailed`:
 /// either the successor run id (retry continues) or the terminal `RetryState`.
 ///
@@ -1696,7 +1696,7 @@ impl WorkerVersionStamp {
 
 /// Legacy worker-build metadata retained on a workflow-task completion.
 ///
-/// v1.31.0 persists both fields on the completed event. Keeping the stamp
+/// v1.32.0 persists both fields on the completed event. Keeping the stamp
 /// separate from `binary_checksum` preserves the distinction when an older SDK
 /// supplies only the checksum (`history/v1/message.proto`,
 /// `WorkflowTaskCompletedEventAttributes` fields 4-5).
@@ -1738,13 +1738,13 @@ pub struct WorkflowTaskCompletionLimits {
     /// `frontend.searchAttributesTotalSizeLimit`.
     #[serde(default = "default_search_attributes_total_size_limit")]
     pub search_attributes_total_size_limit: usize,
-    /// Maximum pending Nexus operations. v1.31.0 has no disabled value: a
-    /// limit of 0 refuses every operation (`commands.go:173-181 @ v1.31.0`).
+    /// Maximum pending Nexus operations. v1.32.0 has no disabled value: a
+    /// limit of 0 refuses every operation (`commands.go:183-191 @ v1.32.0`).
     #[serde(default = "default_pending_nexus_operations")]
     pub pending_nexus_operations: usize,
     /// The total update limit, checked when the worker accepts or rejects an
     /// update the run holds neither admitted nor accepted; 0 disables it
-    /// (`TryResurrect`, `update/registry.go:238-249 @ v1.31.0`;
+    /// (`TryResurrect`, `update/registry.go:238-249 @ v1.32.0`;
     /// `signal-update-limits` criterion 2.13).
     #[serde(default = "default_total_updates")]
     pub total_updates: usize,
@@ -1804,8 +1804,8 @@ impl Default for WorkflowTaskCompletionLimits {
 }
 
 /// What the edge measured on one command of a workflow-task completion, as
-/// Temporal v1.31.0 measures it (`workflow-task-command-limits` criterion
-/// 2.12). The kernel checks these where v1.31.0 checks them. Command input
+/// Temporal v1.32.0 measures it (`workflow-task-command-limits` criterion
+/// 2.12). The kernel checks these where v1.32.0 checks them. Command input
 /// only, never retained in workflow state.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommandPayloadSizes {
@@ -1824,10 +1824,10 @@ pub struct CommandPayloadSizes {
 }
 
 /// A command's search attributes as `ValidateSize` measures them
-/// (`common/searchattribute/validator.go:148-177 @ v1.31.0`).
+/// (`common/searchattribute/validator.go:203-232 @ v1.32.0`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchAttributeSizes {
-    /// The number of keys (`validator.go:60-75 @ v1.31.0`).
+    /// The number of keys (`validator.go:79-94 @ v1.32.0`).
     pub keys: usize,
     /// Each value's data length, by key.
     pub value_sizes: BTreeMap<String, usize>,
@@ -1839,8 +1839,8 @@ pub struct SearchAttributeSizes {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpsertedFieldSizes {
     /// Each field's key length plus its payload's data length, summed
-    /// (`payloadsMapSize`, workflow_task_completed_handler.go:1318-1326 @
-    /// v1.31.0).
+    /// (`payloadsMapSize`, workflow_task_completed_handler.go:1430-1438 @
+    /// v1.32.0).
     pub fields_size: usize,
     /// Each field the command sets, by key.
     pub set_fields: BTreeMap<String, PayloadSize>,
@@ -1855,8 +1855,8 @@ pub struct PayloadSize {
     pub encoded: usize,
 }
 
-/// A protocol message's body (`workflow_task_completed_handler.go:358-365 @
-/// v1.31.0`).
+/// A protocol message's body (`workflow_task_completed_handler.go:399-406 @
+/// v1.32.0`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProtocolMessageSize {
     /// The encoded size of the body's `Any`.
@@ -1907,7 +1907,7 @@ pub struct CompletionActivityStarts {
 }
 
 /// Fixed heartbeat-only workflow-task limit; only the harness may override it
-/// (common/dynamicconfig/constants.go:2427-2431 @ v1.31.0).
+/// (common/dynamicconfig/constants.go:2698-2702 @ v1.32.0).
 pub const WORKFLOW_TASK_HEARTBEAT_TIMEOUT: Duration = Duration::minutes(30);
 
 /// Completion operands resolved before submission and reused across OCC retries.
@@ -1957,10 +1957,10 @@ pub struct WorkflowTaskCompletedRequest {
     /// Token that proves the worker held the correct task.
     pub token: WorkflowTaskToken,
     /// SDK capability `discard_speculative_workflow_task_with_events`: widens
-    /// the speculative-drop events-window from 0 to the pinned v1.31.0
+    /// the speculative-drop events-window from 0 to the pinned v1.32.0
     /// default of 10 interleaved events
-    /// (`DiscardSpeculativeWorkflowTaskMaximumEventsCount`, constants.go:2447
-    /// @ v1.31.0; spec speculative-wft Req 3.3).
+    /// (`DiscardSpeculativeWorkflowTaskMaximumEventsCount`, constants.go:2718
+    /// @ v1.32.0; spec speculative-wft Req 3.3).
     #[serde(default)]
     pub client_discards_speculative_with_events: bool,
     /// Identity of the completing worker.
@@ -1985,11 +1985,11 @@ pub struct WorkflowTaskCompletedRequest {
     pub worker_deployment_name: Option<String>,
     /// Sticky execution TTL requested by the completing worker.
     ///
-    /// Mirrors `RespondWorkflowTaskCompleted.sticky_attributes` @ v1.31.0:
+    /// Mirrors `RespondWorkflowTaskCompleted.sticky_attributes` @ v1.32.0:
     /// the sticky queue the worker polls plus the per-dispatch
     /// schedule-to-start timeout (sticky raise S1). `None` clears any
     /// existing affinity (a completion without sticky attributes calls
-    /// `ClearStickyTaskQueue` @ v1.31.0).
+    /// `ClearStickyTaskQueue` @ v1.32.0).
     #[serde(default)]
     pub sticky: Option<StickySpec>,
     /// Ordered list of workflow commands produced by the
@@ -2025,8 +2025,8 @@ pub struct WorkflowTaskCompletedRequest {
     /// part of the server-side RejectUnprocessed (Req 9), so the follow-up task
     /// carries only updates admitted while this task ran (K7). Updates admitted
     /// mid-task are absent from this set and survive
-    /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:213-262
-    /// @ v1.31.0; spec speculative-wft Req 9).
+    /// (`rejectUnprocessedUpdates`, workflow_task_completed_handler.go:226-275
+    /// @ v1.32.0; spec speculative-wft Req 9).
     #[serde(default)]
     pub delivered_update_ids: Vec<String>,
     /// Authenticated request context for worker-authored event attribution.
@@ -2070,7 +2070,7 @@ pub struct WorkflowTaskFailedRequest {
     /// Persisted History Size of the run this command applies to. Used only
     /// when a reset synthesizes the started event of a fork-point task that
     /// was scheduled but not started, which derives a fresh Advice
-    /// (`workflow_resetter.go:533-550 @ v1.31.0`).
+    /// (`workflow_resetter.go:601-619 @ v1.32.0`).
     pub history_size_bytes: i64,
     /// Thresholds in force for that synthesized start.
     pub advice_policy: ContinueAsNewAdvicePolicy,
@@ -2078,7 +2078,7 @@ pub struct WorkflowTaskFailedRequest {
     /// failure and the buffered events, the run is terminated with this
     /// reason, no details and the `history-service` identity, and no
     /// workflow task is scheduled (`respondworkflowtaskcompleted/api.go:
-    /// 489-510 @ v1.31.0`; `workflow-task-command-limits` criterion 2.8).
+    /// 519-539 @ v1.32.0`; `workflow-task-command-limits` criterion 2.8).
     #[serde(default)]
     pub terminate_reason: Option<String>,
 }
@@ -2087,7 +2087,7 @@ pub struct WorkflowTaskFailedRequest {
 /// cause `GRPC_MESSAGE_TOO_LARGE`: instead of the normal WFT retry path, the
 /// run is force-close-terminated — the started WFT is failed with cause
 /// `ForceCloseCommand`, buffered events flush, and the run terminates
-/// (`respondworkflowtaskfailed/api.go:88` + `workflow/util.go:115 @ v1.31.0`;
+/// (`respondworkflowtaskfailed/api.go:88` + `workflow/util.go:107 @ v1.32.0`;
 /// spec: `kernel-event-buffering` Req 4.2). Carries the same WFT fencing as
 /// [`WorkflowTaskFailedRequest`] so a stale task token is rejected.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -2096,14 +2096,14 @@ pub struct TerminateOnWorkflowTaskFailedRequest {
     pub logical_seq: LogicalTaskSeq,
     /// Event ID of the `WorkflowTaskStarted` event.
     pub started_event_id: i64,
-    /// Terminate reason recorded on `WorkflowExecutionTerminated`. v1.31.0
+    /// Terminate reason recorded on `WorkflowExecutionTerminated`. v1.32.0
     /// passes `request.GetCause().String()`, which renders as
     /// `"GrpcMessageTooLarge"` (`WorkflowTaskFailedCause::String`,
-    /// `enums/v1/failed_cause.pb.go @ go.temporal.io/api v1.62.8`).
+    /// `enums/v1/failed_cause.pb.go @ go.temporal.io/api v1.63.5`).
     pub reason: String,
-    /// Identity recorded on the terminated event; v1.31.0 uses the internal
+    /// Identity recorded on the terminated event; v1.32.0 uses the internal
     /// history-service identity (`consts.IdentityHistoryService =
-    /// "history-service"`, `service/history/consts/const.go:13 @ v1.31.0`).
+    /// "history-service"`, `service/history/consts/const.go:13 @ v1.32.0`).
     pub identity: String,
     /// Caller-supplied request context for dedupe and tracing.
     pub request: RequestContext,
@@ -2372,7 +2372,7 @@ pub enum NexusResolution {
     Started {
         /// Handler-issued token for the running async operation, surfaced to the
         /// caller as `NexusOperationExecution.OperationToken` and recorded on the
-        /// `NexusOperationStarted` event (`operation_token` field 5 @ v1.31.0).
+        /// `NexusOperationStarted` event (`operation_token` field 5 @ v1.32.0).
         operation_token: String,
         /// Links the handler returned on the start response.
         links: Vec<Link>,
@@ -2388,7 +2388,7 @@ pub enum NexusResolution {
     /// `NexusOperationFailureInfo`-wrapped chain recorded on `NexusOperationFailed`.
     Failed { failure: Payload },
     /// A retryable invocation attempt failed; the operation stays pending and backs
-    /// off. Mirrors v1.31.0's `EventAttemptFailed` (`SCHEDULED → BACKING_OFF`,
+    /// off. Mirrors v1.32.0's `EventAttemptFailed` (`SCHEDULED → BACKING_OFF`,
     /// `components/nexusoperations/statemachine.go:268-289`): records the attempt
     /// failure and the next-attempt time, emits **no** history event, and schedules
     /// **no** workflow task. `failure` is the handler's own failure
@@ -2410,7 +2410,7 @@ pub enum NexusResolution {
     /// original start call, this may race ahead of the async-start response. The kernel
     /// uses `operation_token` to record the missing started event before the terminal
     /// event in the same transition (`fabricateStartedEventIfMissing`,
-    /// `components/nexusoperations/completion.go @ v1.31.0`).
+    /// `components/nexusoperations/completion.go @ v1.32.0`).
     CompletionReceived {
         /// The authorized namespace, including for a callback issued without workflow identity.
         namespace_id: Option<NamespaceId>,
@@ -2578,9 +2578,9 @@ pub enum UpdateProtocolBody {
         /// Worker-provided `accepted_request_sequencing_event_id`, recorded
         /// verbatim on the `WorkflowExecutionUpdateAccepted` event
         /// (`CreateWorkflowExecutionUpdateAcceptedEvent`,
-        /// event_factory.go:424-440 @ v1.31.0). Bounds-checked by the kernel
+        /// event_factory.go:432-448 @ v1.32.0). Bounds-checked by the kernel
         /// per owner amendment F5 (spec speculative-wft K6); zero fails
-        /// v1.31.0's `validateAcceptanceMsg` (update/validation.go:62-68).
+        /// v1.32.0's `validateAcceptanceMsg` (update/validation.go:72-78).
         #[serde(default)]
         sequencing_event_id: i64,
     },
@@ -2588,7 +2588,7 @@ pub enum UpdateProtocolBody {
     /// is either Success or Failure. A Failure outcome is a COMPLETED update
     /// whose handler failed post-acceptance, NOT a rejection
     /// (`Outcome.Failure` on `updatepb.Response`; validateResponseMsg,
-    /// update/validation.go:70-78 @ v1.31.0; spec speculative-wft Req 7.2).
+    /// update/validation.go:80-88 @ v1.32.0; spec speculative-wft Req 7.2).
     Completed {
         update_id: String,
         /// Success payloads; empty when `failure` is set.
@@ -2626,7 +2626,7 @@ pub enum UpdateProtocolBody {
     /// `BadUpdateWorkflowExecutionMessage` so it flows through the same
     /// WFT-failure seam as every other bad update message (waiter abort +
     /// InvalidArgument "…referenced absent message ID", Req 6.1;
-    /// workflow_task_completed_handler.go @ v1.31.0).
+    /// workflow_task_completed_handler.go @ v1.32.0).
     UnresolvedMessage { message_id: String },
     /// A worker's response with no `outcome`. The kernel makes the checks a
     /// [`Self::Completed`] gets, then fails the workflow task, as `1.32.0`
@@ -2788,7 +2788,7 @@ pub enum WorkflowCommand {
     CancelWorkflow {
         /// Worker-supplied cancellation details, carried verbatim onto the
         /// `WorkflowExecutionCanceled` event (`Details: command.Details`,
-        /// event_factory.go:592-604 @ v1.31.0).
+        /// event_factory.go:600-612 @ v1.32.0).
         details: Option<Payloads>,
     },
     /// Request cancellation of a pending activity. The
@@ -2796,7 +2796,7 @@ pub enum WorkflowCommand {
     RequestCancelActivity {
         /// The `ActivityTaskScheduled` event id — the proto command's ONLY
         /// key (`RequestCancelActivityTaskCommandAttributes`,
-        /// temporal/api/command/v1/message.proto:71-74 @ v1.31.0; kernel
+        /// temporal/api/command/v1/message.proto:73-76 @ v1.32.0; kernel
         /// raise K4).
         scheduled_event_id: i64,
     },
@@ -2824,7 +2824,7 @@ pub enum WorkflowCommand {
         parent_close_policy: ParentClosePolicy,
         /// Reuse policy for the child workflow id. The deprecated
         /// `TERMINATE_IF_RUNNING` migrates to a TERMINATE_EXISTING conflict on
-        /// the child start (workflow_id_dedup.go:251-262 @ v1.31.0).
+        /// the child start (workflow_id_dedup.go:260-271 @ v1.32.0).
         #[serde(default)]
         reuse_policy: WorkflowIdReusePolicy,
         /// Raw child-level Priority override.
@@ -2914,7 +2914,7 @@ pub enum WorkflowCommand {
     ///
     /// Validation depends on the namespace registry and therefore remains at
     /// the compatibility edge; this sentinel lets the pure kernel author the
-    /// durable v1.31.0 failure event atomically with WFT rescheduling.
+    /// durable v1.32.0 failure event atomically with WFT rescheduling.
     InvalidSearchAttributes { message: String },
     /// Preserve wire validation errors that the typed command cannot represent
     /// (durations, text refusals and child override shape) until the kernel can

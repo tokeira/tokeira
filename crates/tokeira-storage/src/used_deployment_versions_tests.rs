@@ -1,5 +1,5 @@
 //! A run's `TemporalUsedWorkerDeploymentVersions` list on the in-memory store, as
-//! v1.31.0 keeps it: only a recorded workflow task completion adds to it, a live one
+//! v1.32.0 keeps it: only a recorded workflow task completion adds to it, a live one
 //! trims it to the search-attribute value limit, and a reset replays the copied
 //! completions (`used-deployment-versions`).
 

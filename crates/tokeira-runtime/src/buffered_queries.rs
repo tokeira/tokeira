@@ -29,11 +29,11 @@ use tokio::sync::oneshot;
 use crate::QueryResult;
 use tokeira_observability::QueryBufferOutcomeLabel;
 
-/// Per-run consistent-query buffer capacity — v1.31.0's
+/// Per-run consistent-query buffer capacity — v1.32.0's
 /// `history.MaxBufferedQueryCount` default of **1**
 /// (`len(queryReg.GetBufferedIDs()) >= MaxBufferedQueryCount()` →
 /// `ErrConsistentQueryBufferExceeded`, queryworkflow/api.go:191-194 +
-/// constants.go:2477-2480 @ v1.31.0). The corpus overflows a two-query race and
+/// constants.go:2748-2751 @ v1.32.0). The corpus overflows a two-query race and
 /// asserts exactly one gets the buffer-full ResourceExhausted
 /// (`TestSpeculativeWorkflowTask_QueryFailureClearsWFContext`).
 const MAX_BUFFERED_QUERIES_PER_RUN: usize = 1;
@@ -105,7 +105,7 @@ impl BufferedQueryRegistry {
 
     /// Buffer without the capacity gate — test-only, to exercise the
     /// multi-entry drain semantics that a raised `MaxBufferedQueryCount`
-    /// (dynamic config in v1.31.0) would reach in production.
+    /// (dynamic config in v1.32.0) would reach in production.
     #[cfg(test)]
     fn buffer_unchecked(&self, run_key: RunKey, query: BufferedQuery) {
         self.inner
@@ -118,7 +118,7 @@ impl BufferedQueryRegistry {
 
     /// Snapshot queries without moving their waiters. Lost responses and failed
     /// starts leave them available to the next delivery attempt (Temporal
-    /// recordworkflowtaskstarted/api.go, GetBufferedIDs @ v1.31.0).
+    /// recordworkflowtaskstarted/api.go, GetBufferedIDs @ v1.32.0).
     pub fn snapshot(&self, run_key: RunKey) -> Vec<BufferedQueryTransport> {
         self.inner
             .lock()

@@ -49,7 +49,7 @@ impl ResetFork {
         builder: &mut TransitionBuilder,
     ) -> Result<(), Reject> {
         // Temporal fails started activities and refreshes both schedule anchors
-        // for unstarted ones (ndc/workflow_resetter.go @ v1.31.0). Iterating the
+        // for unstarted ones (ndc/workflow_resetter.go @ v1.32.0). Iterating the
         // ordered state map makes construction deterministic across retries.
         let activities = builder
             .state

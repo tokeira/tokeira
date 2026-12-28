@@ -172,8 +172,8 @@ pub struct StartActivity {
     /// Originating request id, if supplied.
     pub request_id: Option<String>,
     /// Business-id reuse/conflict policy mapped from the request's
-    /// `ActivityIdReusePolicy`/`ActivityIdConflictPolicy` (`handler.go:19-25 @
-    /// v1.31.0`). Governs whether a new Start may supersede the current run.
+    /// `ActivityIdReusePolicy`/`ActivityIdConflictPolicy` (`handler.go:21-27 @
+    /// v1.32.0`). Governs whether a new Start may supersede the current run.
     pub policy: BusinessIdPolicy,
     /// Encoded `Header` from the Start request (opaque; echoed on describe). Empty
     /// when unset.
@@ -182,7 +182,7 @@ pub struct StartActivity {
     /// Empty when unset.
     pub retry_policy: Vec<u8>,
     /// Retry-policy initial interval in nanoseconds, with Temporal's defaults already
-    /// applied at the edge (`retrypolicy.EnsureDefaults @ v1.31.0`: `1s` when unset).
+    /// applied at the edge (`retrypolicy.EnsureDefaults @ v1.32.0`: `1s` when unset).
     /// Folded out of `retry_policy` so the pure retry decision stays proto-free.
     pub retry_initial_interval_nanos: i64,
     /// Retry-policy backoff coefficient, defaulted to `2.0` when unset.
@@ -208,7 +208,7 @@ pub struct StartActivity {
 /// Outcome of [`ActivityBridge::start`].
 ///
 /// `started` mirrors the targeted release's `StartActivityExecutionResponse.started`
-/// (`result.Created` @ v1.31.0): `true` when a fresh run was created and scheduled,
+/// (`result.Created` @ v1.32.0): `true` when a fresh run was created and scheduled,
 /// `false` when the reuse/conflict policy (`UseExisting`) or request-id idempotency
 /// returned an already-live run.
 #[derive(Debug, Clone)]
@@ -339,7 +339,7 @@ pub struct PolledActivityTask {
     pub attempt: i32,
     /// Schedule-to-close timeout in nanoseconds (`0` = unset) — echoed on the poll
     /// response so the worker sees the same timeouts it started with
-    /// (`standalone_activity_test.go:326`).
+    /// (`activity_standalone_test.go:528`).
     pub schedule_to_close_nanos: i64,
     /// Start-to-close timeout in nanoseconds (`0` = unset) — `poll.start_to_close_timeout`.
     pub start_to_close_nanos: i64,
@@ -372,7 +372,7 @@ pub(crate) struct ActivityTaskToken {
     version_target: Option<DeploymentVersionTarget>,
     /// Top-level `Task.namespace_id` (field 1) — the namespace-validator
     /// interceptor's check (`errTaskTokenNamespaceMismatch`,
-    /// `common/rpc/interceptor/namespace_validator.go:354 @ v1.31.0`). Issued equal
+    /// `common/rpc/interceptor/namespace_validator.go:361 @ v1.32.0`). Issued equal
     /// to the component ref's namespace; the corpus tampers them apart.
     namespace_id: String,
     /// The component ref's namespace (`ChasmComponentRef.namespace_id`) — the
@@ -443,7 +443,7 @@ impl ActivityTaskToken {
     /// or `None` if the bytes are not a standalone-activity token. A standalone
     /// token is positively keyed on a present, well-formed `component_ref` with a
     /// namespace and business id (mirrors Temporal's `len(GetComponentRef()) > 0`
-    /// routing, `service/frontend/workflow_handler.go:1402 @ v1.31.0`); this is what
+    /// routing, `service/frontend/workflow_handler.go:1456 @ v1.32.0`); this is what
     /// distinguishes it from the workflow-activity token sharing the same RPC.
     fn decode_proto(bytes: &[u8]) -> Option<(ProtoTaskToken, ProtoComponentRef)> {
         let task = ProtoTaskToken::decode(bytes).ok()?;
@@ -513,7 +513,7 @@ struct ProtoTaskToken {
 }
 
 /// Minimal mirror of `temporal.server.api.persistence.v1.ChasmComponentRef`
-/// (`chasm.proto @ v1.31.0`), the value of the task token's `component_ref`. Only
+/// (`chasm.proto @ v1.32.0`), the value of the task token's `component_ref`. Only
 /// the identity fields are carried; the namespace is what `validateActivityTaskToken`
 /// checks, and `archetype_id` keeps the ref faithful to what `ComponentRef.Serialize`
 /// emits (`chasm/ref.go:150-159 @ v1.32.0`).
@@ -867,8 +867,8 @@ impl ActivityBridge {
     }
 
     /// The configured max length for user-supplied ids (activity id, run id),
-    /// used by the edge admission validators. Mirrors v1.31.0's
-    /// `MaxIDLengthLimit` (`chasm/lib/activity/validator.go @ v1.31.0`).
+    /// used by the edge admission validators. Mirrors v1.32.0's
+    /// `MaxIDLengthLimit` (`chasm/lib/activity/validator.go @ v1.32.0`).
     pub fn max_id_length(&self) -> usize {
         self.max_id_length
     }
@@ -1301,7 +1301,7 @@ impl ActivityBridge {
     /// full encoded `Failure` proto so the describe outcome round-trips it exactly;
     /// `last_heartbeat_details` is the encoded `Payloads` of the worker's last
     /// heartbeat (empty when none), recorded so describe echoes them on
-    /// `info.heartbeat_details` (`statemachine.go:220 @ v1.31.0`).
+    /// `info.heartbeat_details` (`activity.go:629-632 @ v1.32.0`).
     pub async fn record_failed(
         &self,
         key: ExecutionKey,
@@ -1810,7 +1810,7 @@ impl ActivityBridge {
     /// Record a heartbeat for a standalone activity addressed by id (the
     /// `RecordActivityTaskHeartbeatById` path), returning `cancel_requested`.
     /// Synthesizes the by-id token and reuses the by-token heartbeat path; see
-    /// `by_id_token` for the v1.31.0 fidelity notes.
+    /// `by_id_token` for the v1.32.0 fidelity notes.
     pub async fn heartbeat_by_id(
         &self,
         namespace_id: &str,
@@ -1824,13 +1824,13 @@ impl ActivityBridge {
 
     /// Encode the describe long-poll token: a serialized `ComponentRef` to the
     /// activity root carrying the execution key and the current execution VT — the
-    /// shape `ctx.Ref(a)` produces in v1.31.0 (`chasm/lib/activity/activity.go:723`).
+    /// shape `ctx.Ref(a)` produces in v1.32.0 (`chasm/lib/activity/activity.go:1916`).
     /// The embedded VT is the point a follow-on long-poll resumes waiting from; the
     /// embedded key is what [`decode_describe_token`](Self::decode_describe_token)
     /// validates the request against. This is deliberately NOT a bare
     /// `VersionedTransition`: a bare clock cannot be validated against the requested
     /// execution, which is what `LongPollTokenFromWrongExecution` /
-    /// `LongPollTokenFromDifferentNamespace` require (`standalone_activity_test.go:4068,4108`).
+    /// `LongPollTokenFromDifferentNamespace` require (`activity_standalone_test.go:4417,4457`).
     pub fn encode_describe_token(
         &self,
         key: &ExecutionKey,
@@ -1854,7 +1854,7 @@ impl ActivityBridge {
     /// Decode and validate a describe long-poll token against the requested
     /// execution, returning the execution VT to resume the wait from. Mirrors the
     /// two `chasm.ExecutionStateChanged` failure modes
-    /// (`chasm/lib/activity/handler.go:147-150 @ v1.31.0`):
+    /// (`chasm/lib/activity/handler.go:225-228 @ v1.32.0`):
     /// - bytes that are not a well-formed `ComponentRef` → `InvalidArgument
     ///   "invalid long poll token"` (`ErrMalformedComponentRef`);
     /// - a ref whose execution key names a different execution than the request →
@@ -2025,10 +2025,10 @@ impl ActivityBridge {
     ///
     /// - schedule-to-start / schedule-to-close → `TimedOut` directly (these never
     ///   retry — `activity_tasks.go` `scheduleToStart`/`scheduleToClose` `Execute @
-    ///   v1.31.0` apply `TransitionTimedOut`);
+    ///   v1.32.0` apply `TransitionTimedOut`);
     /// - start-to-close / heartbeat → `tryReschedule` first, falling back to
     ///   `TimedOut` when no retry is possible (`startToClose`/`heartbeat` `Execute @
-    ///   v1.31.0`).
+    ///   v1.32.0`).
     ///
     /// The decision is recomputed inside the closure against committed state, so a
     /// timeout that is no longer due (a heartbeat raced in, the attempt advanced) is a
@@ -2270,8 +2270,8 @@ pub(crate) async fn start_activity(
     let admitted = AtomicBool::new(start_limit.is_none());
     let refused = AtomicBool::new(false);
     let (admitted, refused) = (&admitted, &refused);
-    // Both pinned handlers schedule inside StartExecution, not in a later commit
-    // (`chasm/lib/activity/handler.go @ v1.31.0` and `@ v1.32.0`). An attach
+    // The handler schedules inside StartExecution, not in a later commit
+    // (`chasm/lib/activity/handler.go @ v1.32.0`). An attach
     // rejection aborts creation; idempotent starts never reapply this initializer.
     let outcome = typed
         .start_with(
@@ -2447,7 +2447,7 @@ fn map_chasm_err(error: ChasmError) -> EdgeError {
         // Surface the targeted release's typed ActivityExecutionAlreadyStarted: the
         // edge encodes code AlreadyExists + the ActivityExecutionAlreadyStartedFailure
         // detail (RunId/StartRequestId) so the SDK's ErrorAs recovers it
-        // (`chasm/lib/activity/handler.go:91 @ v1.31.0`).
+        // (`chasm/lib/activity/handler.go:117 @ v1.32.0`).
         ChasmError::BusinessIdAlreadyStarted {
             run_id,
             request_id,
@@ -2813,8 +2813,8 @@ mod tests {
     // Feature: activity-executions-first-class, task 1.3 (conflict policy, live run):
     // Fail rejects a second Start with AlreadyStarted naming the current run; the
     // same request id is idempotent; UseExisting returns the live run without
-    // creating one. Ground truth: chasm_engine.go:1014-1045 + standalone_activity_test.go
-    // TestIDConflictPolicy @ v1.31.0.
+    // creating one. Ground truth: chasm_engine.go:1021-1052 + activity_standalone_test.go
+    // TestIDConflictPolicy @ v1.32.0.
     #[tokio::test]
     async fn conflict_policy_against_live_run() {
         use tokeira_chasm::{BusinessIdConflictPolicy, BusinessIdReusePolicy};
@@ -3057,7 +3057,7 @@ mod tests {
 
     // Feature: activity-executions-first-class, task 1.3 (reuse policy, terminal run):
     // against a completed run, RejectDuplicate rejects while AllowDuplicate creates a
-    // fresh run. Ground truth: chasm_engine.go:1063-1090 + TestIDReusePolicy @ v1.31.0.
+    // fresh run. Ground truth: chasm_engine.go:1070-1097 + TestIDReusePolicy @ v1.32.0.
     #[tokio::test]
     async fn reuse_policy_against_terminal_run() {
         use tokeira_chasm::{BusinessIdConflictPolicy, BusinessIdReusePolicy};
@@ -3321,8 +3321,8 @@ mod tests {
     async fn start_indexes_activity_for_count_by_activity_id() {
         // Repro for TestCountActivityExecutions/CountByActivityId: a started activity
         // must be queryable by `ActivityId = '<id>'` (the chasm business-id alias,
-        // `WithBusinessIDAlias("ActivityId")`, `chasm/lib/activity/library.go:66 @
-        // v1.31.0`).
+        // `WithBusinessIDAlias("ActivityId")`, `chasm/lib/activity/library.go:67 @
+        // v1.32.0`).
         let (bridge, query) = listed_bridge();
         let namespace_id = uuid::Uuid::new_v4().to_string();
         let mut req = start_request();
@@ -3352,8 +3352,8 @@ mod tests {
         // round-trip returns the embedded VT; a token for a different execution is
         // rejected "long poll token does not match execution", and malformed bytes
         // are rejected "invalid long poll token" — the two
-        // `chasm.ExecutionStateChanged` failure modes (handler.go:147-150 @ v1.31.0,
-        // standalone_activity_test.go:4068/4108/4029).
+        // `chasm.ExecutionStateChanged` failure modes (handler.go:225-228 @ v1.32.0,
+        // activity_standalone_test.go:4417/4457/4378).
         let bridge = bridge(true);
         let key = ExecutionKey::new(
             uuid::Uuid::new_v4().to_string(),
@@ -3390,8 +3390,8 @@ mod tests {
     #[tokio::test]
     async fn fail_with_heartbeat_details_is_echoed_on_describe() {
         // RespondActivityTaskFailed.LastHeartbeatDetails is recorded onto the activity
-        // and echoed on info.heartbeat_details (statemachine.go:220 / activity.go:215
-        // @ v1.31.0; standalone_activity_test.go:4908). A fail without details leaves
+        // and echoed on info.heartbeat_details (activity.go:629-632,338
+        // @ v1.32.0; activity_standalone_test.go:9825). A fail without details leaves
         // the field empty (the `details != nil` guard).
         let bridge = bridge(true);
         let mut req = start_request();
@@ -3460,7 +3460,7 @@ mod tests {
     async fn start_carries_describe_echo_fields() {
         // The Start request's header / retry policy / priority / search attributes /
         // user metadata are stored opaque and returned verbatim by describe (Req 5):
-        // DescribeActivityExecution must echo them (standalone_activity_test.go:3122).
+        // DescribeActivityExecution must echo them (activity_standalone_test.go:4100).
         let bridge = bridge(true);
         let mut req = start_request();
         req.header = vec![1, 2, 3];
@@ -3543,7 +3543,7 @@ mod tests {
 
         bridge.delete(key.clone()).await.expect("delete");
         // Describe and a repeat delete on the now-missing activity both surface the
-        // v1.31.0 NotFound message that names the activity id (map_activity_not_found),
+        // v1.32.0 NotFound message that names the activity id (map_activity_not_found),
         // and a delete on a missing activity is a NotFound, not a silent no-op.
         let describe_err = bridge.describe(key.clone()).await.unwrap_err();
         assert!(
@@ -3780,7 +3780,7 @@ mod tests {
             .await
             .expect("terminate");
         // A response to a terminal activity is rejected NotFound — the attempt the
-        // token named no longer exists (token validation, v1.31.0).
+        // token named no longer exists (token validation, v1.32.0).
         let err = bridge
             .respond_activity_task_completed(
                 &task.task_token,
@@ -3808,8 +3808,8 @@ mod tests {
     #[tokio::test]
     async fn worker_heartbeat_records_details_and_reports_cancel_requested() {
         // RecordActivityTaskHeartbeat records details (status-preserving) and reports
-        // cancel_requested once a cancel is pending (standalone_activity_test.go:4387,
-        // 4406). Poll to Started, heartbeat (false + details echoed), request cancel,
+        // cancel_requested once a cancel is pending (activity_standalone_test.go:5644,
+        // 5663). Poll to Started, heartbeat (false + details echoed), request cancel,
         // heartbeat again (true).
         let bridge = worker_bridge();
         let req = start_request();
@@ -3977,7 +3977,7 @@ mod tests {
     #[tokio::test]
     async fn heartbeat_by_id_records_details_on_current_run() {
         // RecordActivityTaskHeartbeatById resolves the run by id (attempt-1 token) and
-        // records details, returning cancel_requested (standalone_activity_test.go:4716).
+        // records details, returning cancel_requested (activity_standalone_test.go:6102).
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -4009,7 +4009,7 @@ mod tests {
     #[tokio::test]
     async fn polled_task_carries_timeouts_and_times() {
         // The dispatched task echoes the started activity's timeouts and times so the
-        // worker can honor them (standalone_activity_test.go:322-329).
+        // worker can honor them (activity_standalone_test.go:524-531).
         let bridge = worker_bridge();
         let mut req = start_request();
         req.start_to_close_nanos = 7 * SEC;
@@ -4039,7 +4039,7 @@ mod tests {
     #[tokio::test]
     async fn worker_heartbeat_on_terminal_activity_is_not_found() {
         // A heartbeat with a stale token (the activity already completed) is the same
-        // NotFound the terminal responses give (standalone_activity_test.go:4179).
+        // NotFound the terminal responses give (activity_standalone_test.go:5379).
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -4073,8 +4073,8 @@ mod tests {
     #[tokio::test]
     async fn worker_respond_canceled_acknowledges_cancel_request() {
         // RespondActivityTaskCanceled drives CANCEL_REQUESTED → CANCELED
-        // (`TransitionCanceled`, legal only from CANCEL_REQUESTED, `statemachine.go:307
-        // @ v1.31.0`): poll to Started, request cancel, then the worker acknowledges.
+        // (`TransitionCanceled`, legal only from CANCEL_REQUESTED, `statemachine.go:355
+        // @ v1.32.0`): poll to Started, request cancel, then the worker acknowledges.
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);
@@ -4110,7 +4110,7 @@ mod tests {
     async fn worker_respond_canceled_with_stale_token_is_rejected() {
         // The cancel respond path shares `worker_update`: a token for an attempt
         // that already resolved (here, completed) is NotFound — the attempt the
-        // token named no longer exists (`TestCancel/StaleToken @ v1.31.0`).
+        // token named no longer exists (`TestCancel/StaleToken @ v1.32.0`).
         let bridge = worker_bridge();
         let req = start_request();
         let key = key_of(&req);

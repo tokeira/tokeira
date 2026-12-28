@@ -42,7 +42,7 @@ type sourceFile struct {
 
 var (
 	repository = flag.String("repo", "", "path to the Temporal Git checkout")
-	tag        = flag.String("tag", "v1.31.0", "Git tag to inspect")
+	tag        = flag.String("tag", "v1.32.0", "Git tag to inspect")
 	output     = flag.String("output", "-", "output JSON path, or - for stdout")
 )
 

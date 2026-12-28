@@ -10,7 +10,7 @@ publish = false
 # (StartActivityExecution / PollActivityExecution / the SA worker path) do not exist
 # in any published SDK yet — their vendored protos predate the surface. So it drives
 # the server through Tokeira's own generated tonic client (`tokeira-proto`, vendored
-# API v1.62.11), which is still a genuine over-the-wire gRPC consumer. See README.md
+# API v1.63.5), which is still a genuine over-the-wire gRPC consumer. See README.md
 # for the flow and run steps.
 [dependencies]
 tokeira-proto = { path = "../../crates/tokeira-proto" }

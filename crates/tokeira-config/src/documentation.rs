@@ -587,7 +587,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "\"http://127.0.0.1:7253\"",
         false,
         Some("nexus-task-transport"),
-        "Callback URL that must be reachable from Nexus workers."
+        "Address to which a node posts the results of Nexus operations that workers handle, on the port of http_addr. Workers never connect to it, so loopback also serves workers on other hosts."
     ),
     field!(
         "policy.nexus_completion.retry_initial_interval_ms",
@@ -619,7 +619,7 @@ pub const CONFIG_FIELD_CATALOG: &[ConfigFieldDocumentation] = &[
         "0",
         false,
         Some("nexus-task-transport"),
-        "Zero preserves v1.31.0's unbounded retry horizon; positive values impose a safety cap."
+        "Zero preserves v1.32.0's unbounded retry horizon; positive values impose a safety cap."
     ),
     field!(
         "policy.http_api.allowed_hosts",
@@ -975,7 +975,7 @@ list_max_page_size = 1000
 
 [policy.nexus_completion]
 http_addr = "127.0.0.1:7253"
-# This URL must be reachable from Nexus workers.
+# Nodes post Nexus results here, on the port of http_addr. Workers never connect to it.
 system_callback_url = "http://127.0.0.1:7253"
 callback_url_template = "https://frontend.example/namespaces/{{.NamespaceName}}/nexus/callback"
 retry_initial_interval_ms = 1000

@@ -331,7 +331,7 @@ mod tests {
             .iter()
             .find(|feature| feature.id == "activity-executions")
             .expect("standalone activity feature");
-        assert_eq!(standalone.origin, "temporal-v1.31.0");
+        assert_eq!(standalone.origin, "temporal-v1.32.0");
         assert_eq!(standalone.temporal_maturity, "general-availability");
         assert_eq!(standalone.temporal_default, "enabled");
         assert_eq!(standalone.tokeira_default, "enabled");

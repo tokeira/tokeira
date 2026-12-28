@@ -11,8 +11,9 @@ use tokeira_types::RetryPolicy;
 /// Retry-relevant fields of the outer worker failure, or a server timeout.
 ///
 /// Causes remain in the opaque history payload but never influence this decision
-/// (service/history/workflow/retry.go:56-68,115-151 @ v1.31.0). This is request
-/// data, not durable state; the edge preserves duration conversion semantics.
+/// (service/history/workflow/retry.go:55-67;
+/// common/retrypolicy/retry_policy.go:27-64 @ v1.32.0). This is request data,
+/// not durable state; the edge preserves duration conversion semantics.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum ActivityFailure {
     /// Missing failures and unrecognized outer kinds are retryable.
@@ -43,11 +44,11 @@ pub enum ActivityFailure {
 impl ActivityFailure {
     /// Whether the outer failure permits retry under the policy's exclusions.
     /// Schedule timeouts additionally carry terminal `RetryState::Timeout` in
-    /// the runtime (service/history/workflow/mutable_state_impl.go:6260-6269
-    /// @ v1.31.0).
+    /// the runtime (service/history/workflow/mutable_state_impl.go:6787-6796
+    /// @ v1.32.0).
     pub fn is_retryable(&self, excluded: &[String]) -> bool {
         // Only application and eligible timeout kinds consult the type list:
-        // service/history/workflow/retry.go:115-151 @ v1.31.0.
+        // common/retrypolicy/retry_policy.go:27-64 @ v1.32.0.
         match self {
             Self::Other => true,
             Self::Canceled | Self::Terminated => false,
@@ -79,13 +80,13 @@ impl ActivityFailure {
 /// Callers must preserve `None` policies. Zero attempts remain unlimited, and
 /// explicit nonzero fields are retained. Admission validates wire durations;
 /// this function does not validate policies or decide whether a failure retries.
-/// Defaults follow common/retrypolicy/retry_policy.go:32-56 @ v1.31.0. The default
+/// Defaults follow common/retrypolicy/retry_policy.go:76-100 @ v1.32.0. The default
 /// maximum is 100 times the initial interval. It can be negative, or longer than the
 /// longest interval. [`scheduled_retry_policy`] then refuses it or cuts it.
 ///
 /// Schedules retain unset fields at create/update and default a copy at firing:
-/// service/frontend/workflow_handler.go:3812-3861,4528-4532;
-/// service/worker/scheduler/activities.go:67-74 @ v1.31.0.
+/// service/frontend/workflow_handler.go:3929-3978,4649-4653;
+/// service/worker/scheduler/activities.go:67-74 @ v1.32.0.
 pub fn workflow_retry_policy_with_defaults(mut policy: RetryPolicy) -> RetryPolicy {
     if policy.initial_interval.is_zero() {
         policy.initial_interval = Duration::seconds(1);
@@ -172,20 +173,20 @@ pub fn scheduled_retry_policy(policy: RetryPolicy) -> Result<RetryPolicy, String
     Ok(policy)
 }
 
-/// Why a retry chain ended, mirroring the v1.31.0 `RetryState` derivation in
-/// `nextBackoffInterval` / `RetryActivity` (`service/history/workflow/retry.go:70-113`,
-/// `mutable_state_impl.go:6243-6270`). Carried so terminal resolutions can
+/// Why a retry chain ended, mirroring the v1.32.0 `RetryState` derivation in
+/// `nextBackoffInterval` / `RetryActivity` (`service/history/workflow/retry.go:69-112`,
+/// `mutable_state_impl.go:6770-6797`). Carried so terminal resolutions can
 /// report the correct `retry_state` instead of a collapsed generic value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RetryExhaustedReason {
     /// The failure type is in the policy's non-retryable list (or the worker
     /// flagged the failure non-retryable).
     NonRetryableFailure,
-    /// `maximum_attempts` was reached (`retry.go:96-98`).
+    /// `maximum_attempts` was reached (`retry.go:95-97`).
     MaximumAttemptsReached,
     /// The interval is nonpositive without a maximum, or the next attempt begins
-    /// strictly after retry expiration (service/history/workflow/retry.go:100-110
-    /// @ v1.31.0).
+    /// strictly after retry expiration (service/history/workflow/retry.go:99-109
+    /// @ v1.32.0).
     Timeout,
 }
 
@@ -202,7 +203,7 @@ pub enum RetryDecision {
 }
 
 /// Evaluate whether a failed activity should be retried, mirroring
-/// `nextBackoffInterval` (service/history/workflow/retry.go:70-113 @ v1.31.0):
+/// `nextBackoffInterval` (service/history/workflow/retry.go:69-112 @ v1.32.0):
 /// classify the outer failure, enforce the attempt limit, then test the interval
 /// and exact expiration. An application's requested delay replaces policy timing.
 /// The caller owns no-policy, cancel, schedule-timeout and pause precedence.
@@ -227,8 +228,8 @@ pub fn evaluate_activity_retry(
 
     // A requested delay replaces both interval and maximum after the attempt
     // limit. Negative delays deliberately survive: a nonzero maximum replaces
-    // a nonpositive interval with itself (service/history/workflow/mutable_state_impl.go:6300-6317;
-    // service/history/workflow/retry.go:96-107 @ v1.31.0).
+    // a nonpositive interval with itself (service/history/workflow/mutable_state_impl.go:6824-6841;
+    // service/history/workflow/retry.go:95-106 @ v1.32.0).
     let (backoff, maximum) = match failure {
         ActivityFailure::Application {
             next_retry_delay: Some(delay),
@@ -244,7 +245,7 @@ pub fn evaluate_activity_retry(
             reason: RetryExhaustedReason::Timeout,
         };
     }
-    // Equality permits retry (service/history/workflow/retry.go:109 @ v1.31.0).
+    // Equality permits retry (service/history/workflow/retry.go:108 @ v1.32.0).
     // Do not saturate this comparison: overflow past the latest stored date
     // is still after expiration, not equality with that date.
     if let Some(expiration) = expiration
@@ -267,9 +268,8 @@ pub fn evaluate_activity_retry(
 /// A nonzero maximum replaces both nonpositive and over-maximum results.
 pub fn compute_retry_backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
     // The interval domain is signed nanoseconds, including conversion of legacy
-    // stored inputs. Rust's float cast saturates overflow; this selects the
-    // saturating interpretation of the architecture-dependent Go conversion
-    // (common/backoff/retry.go:183-185 @ v1.31.0).
+    // stored inputs. Rust's float cast saturates overflow, which is where
+    // Temporal clamps it (common/backoff/retry.go:178-184 @ v1.32.0).
     let initial = policy
         .initial_interval
         .whole_nanoseconds()
@@ -292,8 +292,8 @@ pub fn compute_retry_backoff(policy: &RetryPolicy, attempt: u32) -> Duration {
 }
 
 // Match Go's low-bit multiplication order so platform powf/powi rounding cannot
-// change the truncated nanosecond interval (common/backoff/retry.go:183-185
-// @ v1.31.0; Go src/math/pow.go:131-156 @ go1.26.2).
+// change the truncated nanosecond interval (common/backoff/retry.go:180-182
+// @ v1.32.0; Go src/math/pow.go:131-156 @ go1.26.8).
 fn integer_retry_power(mut factor: f64, mut exponent: u32) -> f64 {
     let mut result = 1.0;
     while exponent != 0 {
@@ -314,7 +314,7 @@ mod duration_tests {
     #[test]
     fn retry_backoff_matches_go_integer_power_rounding() {
         // Expected intervals come from Go's math.Pow and the nanosecond conversion
-        // in common/backoff/retry.go:183-185 @ v1.31.0, without a maximum masking rounding.
+        // in common/backoff/retry.go:180-182 @ v1.32.0, without a maximum masking rounding.
         let actual = [
             (1.01, 4, Duration::seconds(1)),
             (1.2, 4, Duration::seconds(1)),
@@ -510,37 +510,37 @@ mod duration_tests {
         };
         let latest = time::PrimitiveDateTime::MAX.assume_utc();
         for (case, now, expiration, expected) in [
-            // service/history/workflow/retry.go:105-109 @ v1.31.0: cap before comparing; equality retries.
+            // service/history/workflow/retry.go:104-108 @ v1.32.0: cap before comparing; equality retries.
             (
                 "exactly at expiration",
                 now,
                 Some(now + backoff),
                 retry.clone(),
             ),
-            // service/history/workflow/retry.go:109 @ v1.31.0: one nanosecond after expires.
+            // service/history/workflow/retry.go:108 @ v1.32.0: one nanosecond after expires.
             (
                 "one nanosecond after",
                 now,
                 Some(now + backoff - Duration::nanoseconds(1)),
                 exhausted.clone(),
             ),
-            // service/history/workflow/retry.go:109 @ v1.31.0: one nanosecond before retries.
+            // service/history/workflow/retry.go:108 @ v1.32.0: one nanosecond before retries.
             (
                 "one nanosecond before",
                 now,
                 Some(now + backoff + Duration::nanoseconds(1)),
                 retry.clone(),
             ),
-            // service/history/workflow/retry.go:109 @ v1.31.0: nil expiration imposes no time limit.
+            // service/history/workflow/retry.go:108 @ v1.32.0: nil expiration imposes no time limit.
             ("no expiration", now, None, retry.clone()),
-            // service/history/workflow/retry.go:109 @ v1.31.0: equality also retries at the latest stored date.
+            // service/history/workflow/retry.go:108 @ v1.32.0: equality also retries at the latest stored date.
             (
                 "exactly at latest date",
                 latest - backoff,
                 Some(latest),
                 retry,
             ),
-            // service/history/workflow/retry.go:109 @ v1.31.0: saturation must not turn a later time into equality.
+            // service/history/workflow/retry.go:108 @ v1.32.0: saturation must not turn a later time into equality.
             (
                 "beyond latest date",
                 latest - backoff + Duration::nanoseconds(1),

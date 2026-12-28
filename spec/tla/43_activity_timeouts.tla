@@ -61,7 +61,7 @@ The model checks four invariants:
 
 Temporal evaluates an activity's timers from its current mutable state under
 the workflow lock and skips a timer of an earlier attempt
-(service/history/timer_queue_active_task_executor.go @ v1.31.0). Here the
+(service/history/timer_queue_active_task_executor.go @ v1.32.0). Here the
 fenced commit and its recheck stand in for that lock.
 
 HOW IT MAPS TO THE CODE

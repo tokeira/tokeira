@@ -297,8 +297,8 @@
   - [x] 10.4 Generate the canonical `config.example.toml`
     - Produce a strict, parseable, annotated example.
     - Show optional sensitive/enforcing sections without enabling them by default.
-    - Include exact JWT `iss`, Nexus callback reachability, and User Fairness
-      warnings.
+    - Include exact JWT `iss` and User Fairness warnings, and state that only nodes
+      connect to the Nexus callback URL.
     - _Requirements: 11.14–11.21_
   - [x] 10.5 Property test: Property 7 — deterministic documentation projection
     - Generate permutations of verified input catalogs and assert byte-identical

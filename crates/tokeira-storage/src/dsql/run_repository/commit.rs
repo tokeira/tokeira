@@ -147,11 +147,11 @@ impl DsqlRunRepository {
                         "dedupe_check",
                         started.elapsed(),
                     );
-                    // Request-id dedupe is scoped to the RUN, mirroring v1.31.0
+                    // Request-id dedupe is scoped to the RUN, mirroring v1.32.0
                     // where request ids live in the run's mutable state: a
                     // request id reused against a NEW run (e.g. signal-with-start
                     // after the prior run closed) is fresh, not a duplicate
-                    // (mutable_state_impl.go:2361-2398 @ v1.31.0). Dedupe is
+                    // (mutable_state_impl.go:2511-2568 @ v1.32.0). Dedupe is
                     // checked before any state mutation so idempotent retries
                     // short-circuit without turning into conflicts.
                     if row.is_some_and(|(run_id,)| run_id == state.run_id.0) {

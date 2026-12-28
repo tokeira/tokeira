@@ -85,7 +85,7 @@ pub enum NodePersistOutcome {
 /// `run_id`) request to a concrete run. `status` is advisory for scans; the Start
 /// path reads the live root for reuse/conflict policy. `vt_epoch` is the run's committing
 /// `VersionedTransition` — the optimistic fence for a superseding advance, the analog
-/// of v1.31.0's `last_write_version` conditional update on the current-execution row.
+/// of v1.32.0's `last_write_version` conditional update on the current-execution row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurrentRun {
     /// The current run's id.
@@ -95,8 +95,8 @@ pub struct CurrentRun {
     /// (a) idempotently return the existing run when a retried Start carries the same
     /// request id, and (b) populate the `StartRequestId` of the targeted release's
     /// `ActivityExecutionAlreadyStarted` error on a rejected conflicting Start
-    /// (the analog of v1.31.0's `currentExecutionInfo.createRequestID`,
-    /// `service/history/chasm_engine.go` @ v1.31.0).
+    /// (the analog of v1.32.0's `currentExecutionInfo.createRequestID`,
+    /// `service/history/chasm_engine.go` @ v1.32.0).
     pub request_id: String,
     /// The current run's lifecycle status (live vs terminal — see [`LifecycleState`]).
     /// Advisory: it records the status at the time the pointer was last written, not
@@ -255,7 +255,7 @@ pub trait ChasmNodeRepository: Send + Sync {
     /// Persist the dirty-node batch for a **new run** and set the
     /// `(namespace_id, archetype_id, business_id)` current-run pointer to it, in one atomic unit
     /// (`activity-executions-first-class` Req 1, 2). The pointer write is
-    /// co-transactional with the node batch — the analog of v1.31.0 writing the
+    /// co-transactional with the node batch — the analog of v1.32.0 writing the
     /// `current_executions` row inside the entity-create transaction — so a run's
     /// nodes and its current-run pointer never tear. Node fences behave exactly as in
     /// [`persist_dirty`](Self::persist_dirty); on a node conflict nothing is written
@@ -1113,7 +1113,7 @@ pub(crate) mod pointer_tests {
                 &business,
                 Uuid::from_u128(step as u128 + 100).to_string(),
             );
-            // service/history/chasm_engine.go @ v1.31.0: request-id idempotence
+            // service/history/chasm_engine.go @ v1.32.0: request-id idempotence
             // precedes the live-conflict / terminal-reuse matrix.
             let expected = match model.get(&(archetype, business.clone())) {
                 None => Outcome::Created,

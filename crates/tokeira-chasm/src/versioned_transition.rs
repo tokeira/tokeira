@@ -2,17 +2,17 @@
 //!
 //! A `VersionedTransition` (VT) is the monotonic per-execution logical clock
 //! `{ namespace_failover_version, transition_count }` that stamps every dirty node
-//! on transition close (`hsm.proto:114 @ v1.31.0`; Requirement 5.4). It is the
+//! on transition close (`hsm.proto:114 @ v1.32.0`; Requirement 5.4). It is the
 //! single primitive underpinning long-poll change detection and
 //! [`ComponentRef`](crate::component_ref) staleness.
 //!
 //! Invariants this module upholds:
 //! - [`VersionedTransition::staleness_check`] yields **exactly one** of
 //!   `Advanced`/`Same`/`Behind`, comparing `namespace_failover_version` first and
-//!   then `transition_count` (`transition_history.go:9 @ v1.31.0`; Requirement 5.5).
+//!   then `transition_count` (`transition_history.go:9 @ v1.32.0`; Requirement 5.5).
 //! - The VT is logical, not a wall clock, and **round-trips through its protobuf
 //!   wire encoding without loss** to preserve SDK long-poll compatibility
-//!   (`hsm.proto:114 @ v1.31.0`; Requirement 5.6).
+//!   (`hsm.proto:114 @ v1.32.0`; Requirement 5.6).
 
 use prost::Message as _;
 use serde::{Deserialize, Serialize};
@@ -29,7 +29,7 @@ use crate::error::ChasmError;
 /// It is a logical clock, **not** a wall clock: only its order carries meaning.
 ///
 /// The wire shape mirrors `persistence.v1.VersionedTransition` (`hsm.proto:114 @
-/// v1.31.0`) — two `int64` fields at tags 1 and 2 — so [`encode`](Self::encode)
+/// v1.32.0`) — two `int64` fields at tags 1 and 2 — so [`encode`](Self::encode)
 /// output is byte-compatible with the targeted release and round-trips without
 /// loss (Requirement 5.6).
 ///
@@ -52,7 +52,7 @@ pub struct VersionedTransition {
 /// receiver is `Advanced` past, at the `Same` point as, or `Behind` the argument.
 ///
 /// Exactly one variant is returned for any pair (Requirement 5.5). This is the
-/// `-1 / 0 / 1` contract of `transition_history.go:9 @ v1.31.0` named for the
+/// `-1 / 0 / 1` contract of `transition_history.go:9 @ v1.32.0` named for the
 /// reader: `Behind` corresponds to `-1`, `Same` to `0`, `Advanced` to `1`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Staleness {
@@ -79,7 +79,7 @@ impl VersionedTransition {
     ///
     /// `namespace_failover_version` is compared first and `transition_count` only
     /// when the failover versions are equal, reproducing
-    /// `transitionhistory.Compare` (`transition_history.go:9 @ v1.31.0`): there,
+    /// `transitionhistory.Compare` (`transition_history.go:9 @ v1.32.0`): there,
     /// `Compare(a, b)` returns `-1`/`0`/`1` ordering by failover version then
     /// transition count. Here `self` plays the role of the live clock and `other`
     /// the compared token, so `self > other` is reported as [`Staleness::Advanced`]
@@ -100,7 +100,7 @@ impl VersionedTransition {
     }
 
     /// Encode to the `persistence.v1.VersionedTransition` protobuf wire form
-    /// (`hsm.proto:114 @ v1.31.0`). Infallible — protobuf encoding into an owned
+    /// (`hsm.proto:114 @ v1.32.0`). Infallible — protobuf encoding into an owned
     /// buffer cannot fail.
     pub fn encode(&self) -> Vec<u8> {
         VersionedTransitionProto {
@@ -111,7 +111,7 @@ impl VersionedTransition {
     }
 
     /// Decode from the `persistence.v1.VersionedTransition` protobuf wire form
-    /// (`hsm.proto:114 @ v1.31.0`).
+    /// (`hsm.proto:114 @ v1.32.0`).
     ///
     /// Returns [`ChasmError::Validation`] when `bytes` is not a well-formed
     /// encoding — a malformed long-poll/ref token is bad input, not a substrate
@@ -128,7 +128,7 @@ impl VersionedTransition {
     }
 }
 
-/// Wire mirror of `persistence.v1.VersionedTransition` (`hsm.proto:114 @ v1.31.0`).
+/// Wire mirror of `persistence.v1.VersionedTransition` (`hsm.proto:114 @ v1.32.0`).
 ///
 /// Kept private so the protobuf field tags are an implementation detail of
 /// [`VersionedTransition::encode`]/[`VersionedTransition::decode`] rather than

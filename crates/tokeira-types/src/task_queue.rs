@@ -149,7 +149,7 @@ pub struct QueuePartitionKey {
 pub struct StickyAffinity {
     /// Identity of the worker that holds cached run state.
     pub worker_identity: WorkerIdentity,
-    /// The sticky task queue name the worker polls (v1.31.0
+    /// The sticky task queue name the worker polls (v1.32.0
     /// `executionInfo.StickyTaskQueue`; sticky raise S1). While set, the next
     /// WFT is dispatched onto THIS queue, not the workflow's normal queue. An
     /// empty name means no affinity. Volatile synchronous-match preference
@@ -158,7 +158,7 @@ pub struct StickyAffinity {
     pub sticky_queue: TaskQueueName,
     /// Per-dispatch schedule-to-start deadline for sticky WFTs
     /// (`sticky_attributes.schedule_to_start_timeout`;
-    /// `executionInfo.StickyScheduleToStartTimeout` @ v1.31.0). A sticky WFT
+    /// `executionInfo.StickyScheduleToStartTimeout` @ v1.32.0). A sticky WFT
     /// unstarted past this window times out with
     /// `WorkflowTaskTimedOut(SCHEDULE_TO_START)` and reschedules on the
     /// normal queue.

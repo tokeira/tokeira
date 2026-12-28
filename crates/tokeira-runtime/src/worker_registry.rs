@@ -89,10 +89,10 @@ impl WorkerRegistry {
     /// Remove one worker's liveness observation after an explicit worker-shutdown
     /// request.
     ///
-    /// Ordinary client cancellation does not call this method: v1.31.0 retains a
+    /// Ordinary client cancellation does not call this method: v1.32.0 retains a
     /// poll admission for `PollerHistoryTTL`, which is observable by deployment
     /// deletion and scavenging. `CancelOutstandingWorkerPolls` is the distinct
-    /// eager-removal path (`service/matching/matching_engine.go @ v1.31.0`).
+    /// eager-removal path (`service/matching/matching_engine.go @ v1.32.0`).
     pub fn remove_worker(
         &self,
         namespace_id: NamespaceId,

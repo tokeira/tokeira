@@ -44,9 +44,9 @@ This feature completes that behavior in Tokeira's architecture:
 - the edge validates and translates the public contract without owning scheduling
   policy.
 
-The compatibility authority is Temporal server `v1.31.0` under root
+The compatibility authority is Temporal server `v1.32.0` under root
 `AGENTS.md §8`. Wire shape comes from `proto/upstream/`; behavioral details were
-verified against the local Temporal checkout at tag `v1.31.0`. The implementation is
+verified against the local Temporal checkout at tag `v1.32.0`. The implementation is
 original and SHALL NOT reproduce Temporal's internal matching-service or partition
 architecture.
 

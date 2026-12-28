@@ -1980,10 +1980,10 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
         })
         .await?;
 
-    // v1.31.0 decouples cancellation-delivery acknowledgement from operation
+    // v1.32.0 decouples cancellation-delivery acknowledgement from operation
     // resolution. The acknowledgement completes the cancellation child and emits
     // NexusOperationCancelRequestCompleted; it does not resolve the parent operation
-    // (`components/nexusoperations/statemachine.go:424,668 @ v1.31.0`).
+    // (`components/nexusoperations/statemachine.go:424,668 @ v1.32.0`).
     wait_for_history(&store, run_key, |history| {
         history.iter().any(|event| {
             matches!(
@@ -2037,7 +2037,7 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
             HistoryEventKind::NexusOperationCanceled { .. }
                 | HistoryEventKind::NexusOperationCanceledWithFailure { .. }
         )),
-        "cancel-ack must not emit NexusOperationCanceled (v1.31.0 decoupling)"
+        "cancel-ack must not emit NexusOperationCanceled (v1.32.0 decoupling)"
     );
     let state = match store.load_run(run_key).await? {
         tokeira_kernel::LoadedRun::Existing(state) => state,
@@ -2070,8 +2070,8 @@ async fn nexus_cancel_requests_without_resolving() -> Result<()> {
 async fn nexus_schedule_to_start_times_out_via_scanner() -> Result<()> {
     // A Worker-target operation that no worker ever polls never starts, so the
     // schedule-to-start deadline (scheduled time + timeout) must fire on its own
-    // and produce a NexusOperationTimedOut event — mirroring v1.31.0's
-    // ScheduleToStartTimeoutTask (components/nexusoperations/statemachine.go @ v1.31.0).
+    // and produce a NexusOperationTimedOut event — mirroring v1.32.0's
+    // ScheduleToStartTimeoutTask (components/nexusoperations/statemachine.go @ v1.32.0).
     // Isolates schedule-to-start firing from the gRPC long-poll path.
     let store = Arc::new(InMemoryStore::default());
     let client = Arc::new(MockNexusClient::new(
@@ -3604,7 +3604,7 @@ namespace_id: None, workflow_id: None,
             operation: String::new(),
         };
         let encoded = token.encode().expect("encode succeeds");
-        // The wire envelope is a `{v,d}` JSON object (mirrors callback_token.go @ v1.31.0).
+        // The wire envelope is a `{v,d}` JSON object (mirrors callback_token.go @ v1.32.0).
         prop_assert!(encoded.contains("\"v\":"), "envelope carries a version field: {encoded}");
         prop_assert!(encoded.contains("\"d\":"), "envelope carries a data field: {encoded}");
         let decoded = NexusCompletionToken::decode(&encoded).expect("decode succeeds");
@@ -3614,7 +3614,7 @@ namespace_id: None, workflow_id: None,
 
 /// A `{v,d}` envelope whose version != `COMPLETION_TOKEN_VERSION` is rejected, mirroring
 /// `DecodeCallbackToken`'s `codes.InvalidArgument "unsupported token version"`
-/// (`common/nexus/callback_token.go @ v1.31.0`).
+/// (`common/nexus/callback_token.go @ v1.32.0`).
 #[test]
 fn completion_token_decode_rejects_wrong_version() {
     use base64::Engine as _;
@@ -4872,7 +4872,7 @@ async fn completion_callback_delivered_on_close_succeeds() -> Result<()> {
 
 /// Regression: a callback attached via the real `StartWorkflowExecution` path is stored
 /// with a **lowercased** header key (`callback_to_edge` lowercases keys to mirror
-/// v1.31.0's `nexus.Header`). The firing path must still find the token — a case-sensitive
+/// v1.32.0's `nexus.Header`). The firing path must still find the token — a case-sensitive
 /// lookup would miss it, fire with an empty token, and the inbound listener would 400, so
 /// the caller's async op would never resolve (the multiple-callers conformance timeout).
 #[tokio::test]

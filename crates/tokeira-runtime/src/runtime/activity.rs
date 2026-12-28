@@ -75,7 +75,7 @@ pub(super) fn activity_start_response(
     // Matching builds a duplicate-start response from the scheduled event;
     // history's early same-request branch omits these fresh-only fields.
     // service/matching/matching_engine.go createPollActivityTaskQueueResponse
-    // and service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // and service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     StartedActivityTask {
         replayed,
         priority: merge_priority(state.priority.as_ref(), activity.priority.as_ref()),
@@ -186,22 +186,22 @@ pub(crate) fn activity_start_rejected_by_in_flight_transition(state: &WorkflowSt
 
 /// Refuse to act on an activity of a closed run.
 ///
-/// A closed run keeps its pending activities in state, as v1.31.0 keeps their
-/// infos for Describe, so finding the activity proves nothing. Every v1.31.0
+/// A closed run keeps its pending activities in state, as v1.32.0 keeps their
+/// infos for Describe, so finding the activity proves nothing. Every v1.32.0
 /// activity API checks that the workflow is running before it looks at the
 /// activity and answers `ErrWorkflowCompleted` otherwise
 /// (recordactivitytaskheartbeat/api.go:51-53, respondactivitytaskcompleted/api.go:60,
 /// respondactivitytaskfailed/api.go:61, respondactivitytaskcanceled/api.go:59
-/// @ v1.31.0); the edge renders `RunClosed` as that error.
+/// @ v1.32.0); the edge renders `RunClosed` as that error.
 /// The attempt a worker's response answers: what its task token names, and
 /// that a worker started it.
 ///
 /// The response's lane checks this against the state the response will change,
-/// as v1.31.0 checks the token under the workflow lock
+/// as v1.32.0 checks the token under the workflow lock
 /// (`IsActivityTaskNotFoundForToken`, service/history/api/activity_util.go:58-79;
 /// service/history/api/respondactivitytaskcompleted/api.go:84-86;
 /// service/history/api/respondactivitytaskfailed/api.go:83-85;
-/// service/history/api/respondactivitytaskcanceled/api.go:81-83 @ v1.31.0).
+/// service/history/api/respondactivitytaskcanceled/api.go:81-83 @ v1.32.0).
 /// That function's version checks compare failover versions, which exist only
 /// for replication across clusters; Tokeira has none, so they have no
 /// counterpart here.
@@ -240,7 +240,7 @@ impl ActivityResponseCheck {
 }
 
 /// Whether `activity`'s current attempt is the started attempt a token names
-/// (service/history/api/activity_util.go:58-67 @ v1.31.0).
+/// (service/history/api/activity_util.go:58-67 @ v1.32.0).
 fn activity_answers_token(
     activity: &tokeira_kernel::ActivityState,
     schedule_event_id: i64,
@@ -276,7 +276,7 @@ fn ensure_run_open(state: &WorkflowState) -> Result<()> {
 
 /// Map the runtime's retry-exhaustion reason onto the wire `RetryState`
 /// carried by terminal activity resolutions (`nextBackoffInterval`,
-/// retry.go:96-110 @ v1.31.0).
+/// retry.go:95-109 @ v1.32.0).
 pub(crate) fn exhausted_reason_to_retry_state(reason: RetryExhaustedReason) -> RetryState {
     match reason {
         RetryExhaustedReason::NonRetryableFailure => RetryState::NonRetryableFailure,
@@ -348,8 +348,8 @@ pub(crate) fn activity_retry_decision(
         } => ActivityRetryDecision::Terminal(RetryState::NonRetryableFailure),
         // Rules need storage and must see the reloaded attempt under OCC. Budget
         // exhaustion alone cannot end a retryable failure: pause precedes both
-        // budget checks (service/history/workflow/mutable_state_impl.go:6268-6317,
-        // service/history/workflow/retry.go:96-111 @ v1.31.0).
+        // budget checks (service/history/workflow/mutable_state_impl.go:6795-6841,
+        // service/history/workflow/retry.go:95-110 @ v1.32.0).
         RetryDecision::Exhausted { reason } => ActivityRetryDecision::Retry {
             next_attempt: activity.attempt.saturating_add(1),
             backoff: ActivityRetryBackoff::Exhausted(reason),
@@ -430,7 +430,7 @@ where
     /// Long-poll for an activity task for up to `timeout_after`, then atomically
     /// mark it as started within the caller's deadline.
     ///
-    /// The wait and the start have separate budgets, as in v1.31.0: the wait ends
+    /// The wait and the start have separate budgets, as in v1.32.0: the wait ends
     /// at `timeout_after`, and a task matched before then gets
     /// `POLLED_TASK_START_BUDGET` to start, capped at `caller_deadline`. A start
     /// that needs a fresh offer goes back to waiting for `rewait()`, which the
@@ -516,9 +516,9 @@ where
                 request_id: offer.request_id,
                 worker: worker_identity.clone(),
             };
-            // One budget covers every owner attempt, as v1.31.0 makes one
+            // One budget covers every owner attempt, as v1.32.0 makes one
             // RecordActivityTaskStarted call under it (`recordActivityTaskStarted`
-            // in `service/matching/matching_engine.go @ v1.31.0`). Bounding the start
+            // in `service/matching/matching_engine.go @ v1.32.0`). Bounding the start
             // by the wait instead would fail a task matched as the wait ends.
             let start_deadline =
                 super::polled_task_start_deadline(tokio::time::Instant::now(), caller_deadline);
@@ -615,7 +615,7 @@ where
     /// Poll matching without committing the Started transition.
     ///
     /// The edge uses this narrow seam to evaluate namespace workflow rules at
-    /// the same "about to start" point as v1.31.0. The offer remains only a
+    /// the same "about to start" point as v1.32.0. The offer remains only a
     /// delivery premise; the subsequent start call still revalidates durable
     /// run state and commits atomically.
     ///
@@ -941,12 +941,12 @@ where
     ///
     /// `last_heartbeat_details` are the progress a worker reports with the
     /// failure. A retry records them, and their time, as a heartbeat does
-    /// (respondactivitytaskfailed/api.go:87-94 @ v1.31.0); a terminal failure
+    /// (respondactivitytaskfailed/api.go:87-94 @ v1.32.0); a terminal failure
     /// removes the activity, so they have nowhere to go.
     /// `failure_classification` must describe the outer `failure`, including its
-    /// requested delay; causes never affect retryability (service/history/workflow/retry.go:56-68,115-151 @ v1.31.0).
-    /// `RespondActivityTaskFailedById` passes `None`: v1.31.0's frontend drops
-    /// them on that path (frontend/workflow_handler.go:1965-1969).
+    /// requested delay; causes never affect retryability (service/history/workflow/retry.go:55-67;
+    /// common/retrypolicy/retry_policy.go:27-64 @ v1.32.0). `RespondActivityTaskFailedById` passes
+    /// them as well (service/frontend/workflow_handler.go:2028-2033 @ v1.32.0).
     pub async fn fail_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -1025,7 +1025,7 @@ where
         };
         // Terminal failure: the resolution carries why retries stopped
         // (`RetryActivity` → `AddActivityTaskFailedEvent(..., retryState)`,
-        // respondactivitytaskfailed/api.go:105-118 @ v1.31.0). A cancel that
+        // respondactivitytaskfailed/api.go:105-118 @ v1.32.0). A cancel that
         // committed before the retry could ends the attempt the same way, with
         // the worker's failure, through the same fenced lane transition.
         let result = self
@@ -1064,7 +1064,7 @@ where
     /// Resolve an activity as cancelled and notify the owning workflow.
     ///
     /// Rejects an unsolicited response against the fenced durable cancel bit,
-    /// before recording any history (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.31.0).
+    /// before recording any history (service/history/api/respondactivitytaskcanceled/api.go:81-95 @ v1.32.0).
     /// `details` are the worker-reported cancellation payloads recorded on the
     /// resolution. Like the other resolutions, the in-memory tracking entry is
     /// only removed once the kernel actually applies the transition (Applied or
@@ -1123,7 +1123,7 @@ where
     /// The heartbeat persists progress on durable activity state without
     /// emitting history, matching Temporal's mutable activity-info update.
     /// Its response returns cancel, pause, and reset independently
-    /// (`recordactivitytaskheartbeat/api.go:103-105 @ v1.31.0`).
+    /// (`recordactivitytaskheartbeat/api.go:103-105 @ v1.32.0`).
     /// Volatile tracking remains responsible only for timeout and cooperative
     /// cancellation liveness.
     pub async fn record_activity_heartbeat(
@@ -1151,10 +1151,10 @@ where
         let mut attempts = 0u32;
         loop {
             // Identity failures are the typed [`ActivityTaskNotFound`] —
-            // v1.31.0 heartbeats reject stale/unknown tokens AND
+            // v1.32.0 heartbeats reject stale/unknown tokens AND
             // not-yet-started activities with `ErrActivityTaskNotFound`
             // (recordactivitytaskheartbeat/api.go:73-75 +
-            // IsActivityTaskNotFoundForToken, activity_util.go:58 @ v1.31.0).
+            // IsActivityTaskNotFoundForToken, activity_util.go:58 @ v1.32.0).
             let LoadedRun::Existing(state) = self.repo.load_run(token.run_key).await? else {
                 return Err(ActivityTaskNotFound {
                     reason: "run not found for activity heartbeat",
@@ -1204,7 +1204,7 @@ where
             let mut next_activity = current;
             next_activity.heartbeat_details = details.clone();
             // `UpdateActivityProgress` records the time with the details
-            // (mutable_state_impl.go:1964-1966 @ v1.31.0). The same instant
+            // (mutable_state_impl.go:2109-2111 @ v1.32.0). The same instant
             // goes to volatile tracking below, so the deadline the owning node
             // evaluates and the one a new owner restores agree.
             let now = self.clock.now();
@@ -1212,7 +1212,7 @@ where
             // A heartbeat carrying a non-empty identity updates the retry
             // bookkeeping identity, Describe's `LastWorkerIdentity` fallback
             // (`ai.RetryLastWorkerIdentity = req.HeartbeatRequest.Identity`,
-            // recordactivitytaskheartbeat/api.go:79-81 @ v1.31.0; K3).
+            // recordactivitytaskheartbeat/api.go:79-81 @ v1.32.0; K3).
             if let Some(identity) = identity.clone().filter(|identity| !identity.0.is_empty()) {
                 next_activity.retry_last_worker_identity = Some(identity);
             }
@@ -1275,7 +1275,7 @@ where
                     // durable state loaded above — the kernel's
                     // `cancel_requested` bit is the authority
                     // (`cancelRequested = ai.CancelRequested`,
-                    // recordactivitytaskheartbeat/api.go:83 @ v1.31.0; K4).
+                    // recordactivitytaskheartbeat/api.go:82 @ v1.32.0; K4).
                     let tracking_cancel = match &committed {
                         CommitResult::Applied { new_state } => new_state
                             .activities
@@ -1343,7 +1343,7 @@ where
         // (recordactivitytaskheartbeat/api.go:51-53,
         // respondactivitytaskcompleted/api.go:60-61,
         // respondactivitytaskfailed/api.go:61-62,
-        // respondactivitytaskcanceled/api.go:59-60 @ v1.31.0).
+        // respondactivitytaskcanceled/api.go:59-60 @ v1.32.0).
         if !state.is_open() {
             return Err(ActivityTokenResolutionError::RunClosed { run_key });
         }
@@ -1400,12 +1400,12 @@ where
 
     /// Complete the activity's current attempt, addressed by ID.
     ///
-    /// A response by ID names no attempt: v1.31.0 finds the activity by its ID
+    /// A response by ID names no attempt: v1.32.0 finds the activity by its ID
     /// under the workflow lock and skips the attempt comparison, so the
     /// response applies to whichever attempt is current when it is written,
     /// and a completion fabricates the start of an attempt no worker started
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/respondactivitytaskcompleted/api.go:84-110 @ v1.31.0`).
+    /// `service/history/api/respondactivitytaskcompleted/api.go:84-112 @ v1.32.0`).
     /// The token resolved here only carries the response to its lane; when a
     /// retry moves the attempt on first, the response resolves again.
     pub async fn complete_activity_task_by_id(
@@ -1471,7 +1471,7 @@ where
     /// Fail the activity's current attempt, addressed by ID. An attempt no
     /// worker started refuses the failure
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/respondactivitytaskfailed/api.go:83-85 @ v1.31.0`).
+    /// `service/history/api/respondactivitytaskfailed/api.go:83-85 @ v1.32.0`).
     /// Each resolution decides the retry from the attempt it resolved.
     ///
     /// `last_heartbeat_details` is the progress the worker reports with the
@@ -1539,7 +1539,7 @@ where
     /// Cancel the activity's current attempt, addressed by ID. An attempt no
     /// worker started refuses the cancellation
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0`).
+    /// `service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.32.0`).
     pub async fn cancel_activity_task_by_id(
         &self,
         run_key: RunKey,
@@ -1589,7 +1589,7 @@ where
     /// Record a heartbeat for the activity's current attempt, addressed by ID.
     /// An attempt no worker started refuses the heartbeat
     /// (`service/history/api/activity_util.go:58-79`;
-    /// `service/history/api/recordactivitytaskheartbeat/api.go:73-75 @ v1.31.0`).
+    /// `service/history/api/recordactivitytaskheartbeat/api.go:73-75 @ v1.32.0`).
     pub async fn record_activity_heartbeat_by_id(
         &self,
         run_key: RunKey,
@@ -1627,9 +1627,9 @@ where
     /// token for the (now started) activity.
     ///
     /// `RespondActivityTaskCompletedById` on an unstarted activity does not
-    /// reject: v1.31.0 adds a started event carrying the *completing
+    /// reject: v1.32.0 adds a started event carrying the *completing
     /// caller's* identity and then completes
-    /// (`respondactivitytaskcompleted/api.go:89-105 @ v1.31.0`; the
+    /// (`respondactivitytaskcompleted/api.go:89-107 @ v1.32.0`; the
     /// `isCompletedByID` escape in `IsActivityTaskNotFoundForToken`,
     /// activity_util.go:58-67). Only the completed-by-id verb gets this —
     /// failed/canceled/heartbeat pass a nil `isCompletedByID` and reject.
@@ -1704,7 +1704,7 @@ where
             // started, appended after a scheduled speculative task converts —
             // and passes the transition check. The fabricated start carries the
             // completing caller's identity (respondactivitytaskcompleted/api.go:96
-            // @ v1.31.0).
+            // @ v1.32.0).
             let mut transition = BasicKernel
                 .apply_activity_started(
                     LoadedRun::Existing(state.clone()),
@@ -2145,7 +2145,7 @@ where
                 // Temporal checks same-request identity before pause/stamp gates.
                 // Control edits can advance the current stamp after this start;
                 // only the receipt's consumed stamp binds the original request.
-                // service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+                // service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
                 let matching = state
                     .activity_start_receipts
                     .get(&task.activity_id)
@@ -2215,7 +2215,7 @@ where
             // an ephemeral broker offer may already be in flight. Recheck the
             // authoritative pause bits before starting so that stale offer is
             // consumed without defeating either workflow- or activity-level
-            // pause (`PauseActivity`, activity.go:263-284 @ v1.31.0).
+            // pause (`PauseActivity`, activity.go:254-277 @ v1.32.0).
             if state.status == ExecutionStatus::Paused || current.pause_info.is_some() {
                 return Ok(ActivityStartOutcome::Suppressed);
             }
@@ -2229,8 +2229,8 @@ where
             // and options updates (including a task-queue move or a lengthened
             // retry backoff) — bumps the stamp, so an offer published before the
             // change carries a stale stamp and must not start the activity. This
-            // is v1.31.0's `ObsoleteMatchingTask` stamp check
-            // (recordactivitytaskstarted/api.go @ v1.31.0).
+            // is v1.32.0's `ObsoleteMatchingTask` stamp check
+            // (recordactivitytaskstarted/api.go @ v1.32.0).
             if current.stamp != task.stamp {
                 return Ok(ActivityStartOutcome::Stale);
             }
@@ -2241,7 +2241,7 @@ where
             // Ordinary local and forwarded polls evaluate rules immediately
             // before Started. Completion-owned eager starts bypass this gate.
             // Reading durable rules here avoids the frontend admission race and mirrors
-            // `recordactivitytaskstarted/api.go:332-372 @ v1.31.0`. The
+            // `recordactivitytaskstarted/api.go:355-392 @ v1.32.0`. The
             // backoff interval is derived from durable state so a
             // `BackoffInterval` rule created after publication but before
             // start is still enforced.
@@ -2325,7 +2325,7 @@ where
             // and passes the transition check. A retry-policy start stays
             // transient, with no event until the activity resolves. The polling
             // worker's identity becomes `started_identity`, Describe's primary
-            // `LastWorkerIdentity` source (workflow/activity.go:159 @ v1.31.0).
+            // `LastWorkerIdentity` source (workflow/activity.go:149 @ v1.32.0).
             let now = self.clock.now();
             let mut transition = BasicKernel
                 .apply_activity_started(
@@ -2367,9 +2367,9 @@ where
                 .expect("the kernel keeps the activity it just started");
 
             // Every check that can refuse the start has passed, so a refused
-            // start reads nothing. The read precedes the commit, as v1.31.0 reads
+            // start reads nothing. The read precedes the commit, as v1.32.0 reads
             // the event before it records the start
-            // (`recordactivitytaskstarted/api.go:139-145, 242 @ v1.31.0`). The
+            // (`recordactivitytaskstarted/api.go:139-145, 261 @ v1.32.0`). The
             // event never changes, so a retry after a conflict keeps what the
             // first pass read.
             if scheduled.is_none() {
@@ -2461,9 +2461,9 @@ where
     /// When the read fails, or the history holds no such event, the start
     /// commits nothing: the task goes back to its queue, as when the start's
     /// commit retries run out, and the start answers the read's error, or an
-    /// internal error for the missing event, as v1.31.0 answers
-    /// `ErrMissingActivityScheduledEvent` (`mutable_state_impl.go:109-110,
-    /// 1476-1481 @ v1.31.0`; criterion 2.4).
+    /// internal error for the missing event, as v1.32.0 answers
+    /// `ErrMissingActivityScheduledEvent` (`mutable_state_impl.go:113-114,
+    /// 1609-1614 @ v1.32.0`; criterion 2.4).
     async fn read_scheduled_input(
         &self,
         task: &DispatchableActivityTask,
@@ -2528,10 +2528,10 @@ where
     ///
     /// Identity failures (gone run/activity, stale `schedule_event_id` or
     /// `attempt`, an attempt no worker started) are the typed
-    /// [`ActivityTaskNotFound`] so the edge can surface v1.31.0's
+    /// [`ActivityTaskNotFound`] so the edge can surface v1.32.0's
     /// `ErrActivityTaskNotFound` (`RespondActivityTask*` /
     /// `RecordActivityTaskHeartbeat` all funnel token mismatches there via
-    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58-79 @ v1.31.0).
+    /// `IsActivityTaskNotFoundForToken`, activity_util.go:58-79 @ v1.32.0).
     ///
     /// A home that another node holds is [`NotShardOwner`], which the worker
     /// retries. It is judged before the identity, because only the owner answers
@@ -2740,8 +2740,8 @@ pub(crate) enum ActivityRetryOutcome {
 /// eligibility tracking evaluates rules and routes delivery at the deadline; discovery
 /// reconstructs offers. The timeout scanner uses the same transition when a
 /// fired attempt timeout is retryable (`RetryActivity` →
-/// `UpdateActivityInfoForRetries`, service/history/workflow/mutable_state_impl.go:6322-6333,
-/// service/history/workflow/activity.go:63-97 @ v1.31.0). The reload-and-recheck OCC loop guards against a concurrent
+/// `UpdateActivityInfoForRetries`, service/history/workflow/mutable_state_impl.go:6846-6857,
+/// service/history/workflow/activity.go:59-90 @ v1.32.0). The reload-and-recheck OCC loop guards against a concurrent
 /// resolution: if the target no longer matches the current `(attempt,
 /// schedule_event_id)` the retry is abandoned with an error, and a commit
 /// conflict is retried up to `max_occ_retries`.
@@ -2759,7 +2759,7 @@ where
     let run_key = target.run_key;
     let activity_id = target.activity_id;
     // The failure is stored cut to the stored activity failure limit, as
-    // v1.31.0 stores it, before anything reads it (`run-growth-limits`
+    // v1.32.0 stores it, before anything reads it (`run-growth-limits`
     // criterion 2.8).
     let failure = failure.map(|failure| {
         crate::run_growth::stored_activity_failure(
@@ -2795,7 +2795,7 @@ where
             // names. This reload is the transition's base, fenced by its
             // sequence, so the check holds for the state the retry changes
             // (service/history/api/respondactivitytaskfailed/api.go:83-85,
-            // service/history/api/activity_util.go:58-67 @ v1.31.0).
+            // service/history/api/activity_util.go:58-67 @ v1.32.0).
             activity_answers_token(
                 &current,
                 target.expected_schedule_event_id,
@@ -2810,7 +2810,7 @@ where
         // after the caller decided to retry. The caller then resolves this
         // attempt with its original failure kind, through its own terminal
         // fence, instead of advancing it (`RetryActivity` checks the cancel
-        // first, mutable_state_impl.go:6246-6248 @ v1.31.0).
+        // first, mutable_state_impl.go:6773-6775 @ v1.32.0).
         if current.cancel_requested {
             return Ok(ActivityRetryOutcome::CancelRequested);
         }
@@ -2821,8 +2821,8 @@ where
         // Worker failure first records completion time; the timeout caller does
         // not. Neither has advanced ScheduledTime or Attempt at this point
         // (service/history/api/respondactivitytaskfailed/api.go:104-105,
-        // service/history/timer_queue_active_task_executor.go:300-302,
-        // service/history/workflow/matcher/activity_evaluator.go:240-260 @ v1.31.0).
+        // service/history/timer_queue_active_task_executor.go:305-307,
+        // service/history/workflow/matcher/activity_evaluator.go:240-260 @ v1.32.0).
         if target.timeout.is_none() {
             next_activity.last_attempt_complete_time = Some(completed_at);
         }
@@ -2844,7 +2844,7 @@ where
         // budget can reach terminal resolution only after this reloaded state
         // proves no pause applies; that path writes nothing here and uses the
         // caller's original terminal fence, just as the cancellation recheck does
-        // (service/history/workflow/mutable_state_impl.go:6272-6319 @ v1.31.0).
+        // (service/history/workflow/mutable_state_impl.go:6799-6843 @ v1.32.0).
         let backoff = match backoff {
             ActivityRetryBackoff::Delay(delay) => delay,
             ActivityRetryBackoff::Exhausted(reason) if !paused => {
@@ -2865,8 +2865,8 @@ where
         // the last worker-reported completion, even if absent. BackoffInterval
         // rules and options updates read that separate durable anchor
         // (service/history/api/respondactivitytaskfailed/api.go:104,
-        // service/history/timer_queue_active_task_executor.go:302,
-        // service/history/workflow/activity.go:74,248 @ v1.31.0).
+        // service/history/timer_queue_active_task_executor.go:307,
+        // service/history/workflow/activity.go:70,239 @ v1.32.0).
         let dispatch_at = deadline_after(completed_at, backoff);
         // A pause suppresses dispatch via pause_info. Keep the last schedule
         // for Describe until unpause supplies a new one
@@ -2877,29 +2877,29 @@ where
         // The failed attempt's failure is durable retry bookkeeping,
         // surfaced by Describe as LastFailure and by the next
         // ActivityTaskStarted's last_failure (`RetryLastFailure`,
-        // activity.go:82 @ v1.31.0).
+        // activity.go:75 @ v1.32.0).
         if let Some(failure) = failure.clone() {
             next_activity.last_failure = Some(failure);
         }
         // `ai.RetryLastWorkerIdentity = ai.StartedIdentity` — the FAILING
         // attempt's starter, not the request identity; `started_identity`
         // itself is deliberately NOT cleared
-        // (`UpdateActivityInfoForRetries`, activity.go:81 @ v1.31.0).
+        // (`UpdateActivityInfoForRetries`, activity.go:74 @ v1.32.0).
         next_activity.retry_last_worker_identity = next_activity.started_identity.clone();
         // A failure that carries heartbeat details records them as a
         // heartbeat does, before the retry applies any pending heartbeat reset
         // (`UpdateActivityProgress` ahead of `RetryActivity`,
-        // respondactivitytaskfailed/api.go:87-105 @ v1.31.0).
+        // respondactivitytaskfailed/api.go:87-105 @ v1.32.0).
         if let Some(details) = progress.clone() {
             next_activity.heartbeat_details = Some(details);
             next_activity.last_heartbeat_at = Some(completed_at);
         }
         // Reset-heartbeat applies to the NEXT instance, never destructively to
         // a still-running worker. Retry preparation is the point at which
-        // v1.31.0 clears those details and their time, then always consumes
+        // v1.32.0 clears those details and their time, then always consumes
         // both reset flags so a later retry cannot repeat the reset side
-        // effects (`UpdateActivityInfoForRetries`, activity.go:63-97 @
-        // v1.31.0). Without a reset, the retry keeps both.
+        // effects (`UpdateActivityInfoForRetries`, activity.go:59-90 @
+        // v1.32.0). Without a reset, the retry keeps both.
         if next_activity.reset_heartbeats {
             next_activity.heartbeat_details = None;
             next_activity.last_heartbeat_at = None;
@@ -2915,7 +2915,7 @@ where
         let dispatch_ops = match &dispatch_task {
             // A retryable failure advances and clears the running attempt, but
             // a paused activity is parked without a retry timer or dispatch
-            // (`RetryActivity`, mutable_state_impl.go:6278-6289 @ v1.31.0).
+            // (`RetryActivity`, mutable_state_impl.go:6805-6813 @ v1.32.0).
             None => SmallVec::new(),
             Some(task) => smallvec![DispatchOp::EnqueueActivityTask {
                 queue: task.queue.clone(),
@@ -2926,7 +2926,7 @@ where
                 stamp: task.stamp,
                 // The durable eligibility time: storage keeps the row from the
                 // commit but the delivery queries surface it only once due —
-                // the persisted analog of v1.31.0's retry timer firing time.
+                // the persisted analog of v1.32.0's retry timer firing time.
                 dispatch_at,
                 schedule_to_close_timeout: next_activity.schedule_to_close_timeout,
                 schedule_to_start_timeout: next_activity.schedule_to_start_timeout,
@@ -3082,17 +3082,17 @@ pub(crate) enum ActivityDispatchPreparation {
 
 /// The attempt's backoff interval, derived from durable state alone.
 ///
-/// `ScheduledTime - LastAttemptCompleteTime`, exactly how v1.31.0 evaluates
+/// `ScheduledTime - LastAttemptCompleteTime`, exactly how v1.32.0 evaluates
 /// `BackoffInterval` rules from mutable state; the first attempt is a
 /// recognized-but-absent value (every `BackoffInterval` predicate is a clean
 /// non-match, `compareBackoffInterval` returns `(false, nil)` before
 /// reading `LastAttemptCompleteTime`, service/history/workflow/matcher/activity_evaluator.go:245-253
-/// @ v1.31.0). NEVER substitute zero for `None`: `BackoffInterval = 0` would
+/// @ v1.32.0). NEVER substitute zero for `None`: `BackoffInterval = 0` would
 /// then incorrectly match. Later attempts measure whole seconds from the last
 /// worker failure, or the Unix epoch when no worker has reported a failure:
 /// a timeout preserves the completion timestamp, and nil `AsTime()` is the epoch
-/// (service/history/timer_queue_active_task_executor.go:302,
-/// service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+/// (service/history/timer_queue_active_task_executor.go:307,
+/// service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
 /// The same nil-to-epoch conversion applies to the scheduled timestamp. This
 /// matcher does not validate whether the activity has enough state to dispatch;
 /// the storage dispatch derivation checks that independently.
@@ -3223,7 +3223,7 @@ async fn prepare_activity_dispatch<R: RunRepository + 'static>(
                 .await?;
             captured.validate(&deps.shard_owner)?;
             // The retry timer supplies matching at its due time
-            // (service/history/workflow/task_generator.go:567-577 @ v1.31.0).
+            // (service/history/workflow/task_generator.go:570-580 @ v1.32.0).
             // Discovery remains the durable backstop; broker deduplication
             // tolerates either path arriving first.
             if let Some(delivery) = &deps.delivery {
@@ -3641,8 +3641,8 @@ pub(crate) mod tests {
         }
         let run_key = state.run_key;
         // Anchor at real time: the retry path measures the schedule-to-close
-        // retry-expiration against `OffsetDateTime::now_utc()` (retry.go:108-110
-        // @ v1.31.0), so a fixed-epoch anchor would classify every retry as
+        // retry-expiration against `OffsetDateTime::now_utc()` (retry.go:107-109
+        // @ v1.32.0), so a fixed-epoch anchor would classify every retry as
         // expired.
         let scheduled_at = OffsetDateTime::now_utc();
         let started_at = scheduled_at + Duration::seconds(1);
@@ -4547,7 +4547,7 @@ pub(crate) mod tests {
             let (state, token, _queue) = seed_started_activity(&runtime, &repo, None).await;
             // The rule matches the failed first attempt. A non-retryable
             // failure ends the activity before rules are evaluated
-            // (service/history/workflow/mutable_state_impl.go:6268-6275 @ v1.31.0).
+            // (service/history/workflow/mutable_state_impl.go:6795-6802 @ v1.32.0).
             repo.create_workflow_rule(
                 state.namespace_id,
                 pause_rule("retry-pause", "Attempts = 1"),
@@ -4681,7 +4681,7 @@ pub(crate) mod tests {
 
         // Feature: activity-dispatch, Property 10
         // An epoch-based nonmatching prefix larger than one quantum cannot hide later eligibility obligations
-        // (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+        // (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
         #[test]
         fn activity_eligibility_absent_completion_prefix_is_bounded(prefix in 65usize..90, tail in 1usize..15) {
             tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async {
@@ -5071,12 +5071,12 @@ pub(crate) mod tests {
         assert_eq!(retried.attempt, 2);
         assert_eq!(retried.heartbeat_details, Some(details.clone()));
         // A retry without a heartbeat reset keeps the time
-        // (`UpdateActivityInfoForRetries`, activity.go:86-90 @ v1.31.0).
+        // (`UpdateActivityInfoForRetries`, activity.go:79-83 @ v1.32.0).
         assert_eq!(retried.last_heartbeat_at, heartbeat_at);
         assert!(retried.current_attempt_scheduled_at.is_some());
 
         // The retried attempt is published only after the 1s retry backoff
-        // (v1.31.0 dispatches retries on a retry timer, `activity.go:74` +
+        // (v1.32.0 dispatches retries on a retry timer, `activity.go:70` +
         // `GenerateActivityRetryTasks`), so the poll window must cover it.
         let started = runtime
             .poll_activity_task(
@@ -5560,7 +5560,7 @@ pub(crate) mod tests {
             .expect("retryable failure should re-dispatch activity");
 
         // The failure's details become the activity's progress, timed by the
-        // retry commit (respondactivitytaskfailed/api.go:87-94 @ v1.31.0).
+        // retry commit (respondactivitytaskfailed/api.go:87-94 @ v1.32.0).
         let retried = seeded_activity(&repo, &token).await;
         assert_eq!(retried.attempt, 2);
         assert_eq!(retried.heartbeat_details, Some(reported));
@@ -5619,7 +5619,7 @@ pub(crate) mod tests {
 
         // Progress is recorded first and the pending reset then clears it,
         // the order of `UpdateActivityProgress` and `RetryActivity`
-        // (respondactivitytaskfailed/api.go:87-105 @ v1.31.0).
+        // (respondactivitytaskfailed/api.go:87-105 @ v1.32.0).
         let retried = seeded_activity(&repo, &token).await;
         assert!(retried.heartbeat_details.is_none());
         assert!(retried.last_heartbeat_at.is_none());
@@ -5876,9 +5876,9 @@ pub(crate) mod tests {
 
     #[test]
     fn backoff_interval_is_absent_for_first_attempt_and_exact_for_retries() {
-        // v1.31.0 first-attempt semantics: recognized-but-absent, so every
+        // v1.32.0 first-attempt semantics: recognized-but-absent, so every
         // BackoffInterval predicate is a clean non-match — never zero
-        // (matcher/activity_evaluator.go:245-253 @ v1.31.0).
+        // (matcher/activity_evaluator.go:245-253 @ v1.32.0).
         let first = backoff_fixture_activity(1);
         assert_eq!(activity_backoff_interval_seconds(&first), None);
 
@@ -5888,7 +5888,7 @@ pub(crate) mod tests {
         assert_eq!(activity_backoff_interval_seconds(&retry), Some(5));
 
         // A nil completion timestamp reads as the Unix epoch, including after
-        // a timeout (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+        // a timeout (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
         let mut missing_completed = backoff_fixture_activity(2);
         missing_completed.current_attempt_scheduled_at = Some(now());
         assert_eq!(
@@ -5898,7 +5898,7 @@ pub(crate) mod tests {
         let mut missing_scheduled = backoff_fixture_activity(2);
         missing_scheduled.last_attempt_complete_time = Some(now());
         // Both timestamp operands use nil-safe AsTime(), so a nil ScheduledTime
-        // also means the epoch (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.31.0).
+        // also means the epoch (service/history/workflow/matcher/activity_evaluator.go:251 @ v1.32.0).
         assert_eq!(
             activity_backoff_interval_seconds(&missing_scheduled),
             Some(-now().unix_timestamp())
@@ -6871,7 +6871,7 @@ pub(crate) mod tests {
     }
 
     // A response to an attempt no worker started is a missing task, whatever
-    // the response (service/history/api/activity_util.go:58-67 @ v1.31.0).
+    // the response (service/history/api/activity_util.go:58-67 @ v1.32.0).
     #[tokio::test]
     async fn no_response_by_token_applies_to_an_unstarted_attempt() {
         let repo = Arc::new(InMemoryStore::default());
@@ -6903,9 +6903,9 @@ pub(crate) mod tests {
     }
 
     // A reset returns a running activity to attempt 1
-    // (service/history/workflow/activity.go:322-325 @ v1.31.0), so the token of
+    // (service/history/workflow/activity.go:315-320 @ v1.32.0), so the token of
     // the attempt that was running names another attempt
-    // (service/history/api/activity_util.go:68-70 @ v1.31.0).
+    // (service/history/api/activity_util.go:68-70 @ v1.32.0).
     #[tokio::test]
     async fn a_reset_running_attempts_token_cannot_complete_fail_or_cancel() {
         let repo = Arc::new(InMemoryStore::default());
@@ -6957,7 +6957,7 @@ pub(crate) mod tests {
     // The read before the lane is not the check: a retry can commit after it.
     // The lane refuses the response against the state it would change, even
     // when its cached image still shows the attempt the token names
-    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.31.0).
+    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.32.0).
     #[tokio::test]
     async fn a_response_read_before_a_retry_committed_is_refused_in_its_lane() {
         for resolution in ["completed", "failed", "canceled"] {
@@ -7198,7 +7198,7 @@ pub(crate) mod tests {
 
     // A response by ID names no attempt, so one that resolved the activity
     // before a retry committed applies to the attempt running when it is
-    // written (service/history/api/activity_util.go:58-79 @ v1.31.0).
+    // written (service/history/api/activity_util.go:58-79 @ v1.32.0).
     #[tokio::test]
     async fn a_response_by_id_held_while_a_retry_commits_applies_to_the_next_attempt() {
         for resolution in ["completed", "failed", "canceled"] {
@@ -7280,7 +7280,7 @@ pub(crate) mod tests {
 
     // A heartbeat by ID held the same way records progress on the attempt
     // that is running (service/history/api/recordactivitytaskheartbeat/api.go:73-75
-    // @ v1.31.0).
+    // @ v1.32.0).
     #[tokio::test]
     async fn a_heartbeat_by_id_held_while_a_retry_commits_applies_to_the_next_attempt() {
         let repo = Arc::new(InMemoryStore::default());
@@ -7309,8 +7309,8 @@ pub(crate) mod tests {
 
     // A completion by ID fabricates the start of an attempt no worker started,
     // also when it resolved the activity before the retry that left it
-    // unstarted (service/history/api/respondactivitytaskcompleted/api.go:84-110
-    // @ v1.31.0).
+    // unstarted (service/history/api/respondactivitytaskcompleted/api.go:84-112
+    // @ v1.32.0).
     #[tokio::test]
     async fn a_completion_by_id_held_while_a_retry_commits_fabricates_the_next_start() {
         let repo = Arc::new(InMemoryStore::default());
@@ -7349,7 +7349,7 @@ pub(crate) mod tests {
 
     // Failure, cancellation and heartbeat by ID refuse an attempt no worker
     // started, also when they resolved the activity before the retry that left
-    // it unstarted (service/history/api/activity_util.go:58-67 @ v1.31.0).
+    // it unstarted (service/history/api/activity_util.go:58-67 @ v1.32.0).
     #[tokio::test]
     async fn other_responses_by_id_held_while_a_retry_commits_refuse_the_unstarted_attempt() {
         for response in ["failed", "canceled", "heartbeat"] {

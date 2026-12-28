@@ -65,7 +65,7 @@ mod places;
 pub(crate) use places::{NoPlace, WorkerCallPlace, WorkerCallPlaces};
 
 /// Currently-supported completion-callback token envelope version. Mirrors
-/// `TokenVersion = 1` (`common/nexus/callback_token.go:15 @ v1.31.0`); `decode`
+/// `TokenVersion = 1` (`common/nexus/callback_token.go:17 @ v1.32.0`); `decode`
 /// rejects any other value (the version check is the token's only validation —
 /// it is opaque + version-checked, not signed).
 pub const COMPLETION_TOKEN_VERSION: u8 = 1;
@@ -73,7 +73,7 @@ pub const COMPLETION_TOKEN_VERSION: u8 = 1;
 /// HTTP header carrying the completion-callback token on the outbound
 /// `StartOperation` request and on the inbound completion `POST`. Verbatim from
 /// `CallbackTokenHeader = "Temporal-Callback-Token"`
-/// (`common/nexus/callback_token.go:17 @ v1.31.0`).
+/// (`common/nexus/callback_token.go:19 @ v1.32.0`).
 pub const TEMPORAL_CALLBACK_TOKEN_HEADER: &str = "Temporal-Callback-Token";
 
 /// A returned token must fit the same byte bound as an asynchronous
@@ -83,12 +83,12 @@ pub const MAX_NEXUS_OPERATION_TOKEN_LENGTH: usize = 4096;
 /// HTTP header carrying the handler-issued operation token on a completion callback.
 /// The receiver uses it to record a missing started event when completion beats the
 /// async-start response (`nexus.HeaderOperationToken`,
-/// `common/nexus/nexusrpc/completion.go @ v1.31.0`).
+/// `common/nexus/nexusrpc/completion.go @ v1.32.0`).
 pub const NEXUS_OPERATION_TOKEN_HEADER: &str = "Nexus-Operation-Token";
 
 /// HTTP header carrying the terminal operation state (`succeeded`/`failed`/`canceled`)
 /// on a completion `POST`. Verbatim from `headerOperationState = "nexus-operation-state"`
-/// (`common/nexus/nexusrpc/api.go:23 @ v1.31.0`). The firing client sets it; the inbound
+/// (`common/nexus/nexusrpc/api.go:23 @ v1.32.0`). The firing client sets it; the inbound
 /// `/nexus/callback` server reads it to select the resolution shape.
 pub const NEXUS_OPERATION_STATE_HEADER: &str = "nexus-operation-state";
 
@@ -241,7 +241,7 @@ pub enum NexusCancelResult {
         /// Status/header-derived retry decision.
         retryable: bool,
     },
-    /// An HTTP status outside the Nexus handler-error mapping. v1.31.0 treats
+    /// An HTTP status outside the Nexus handler-error mapping. v1.32.0 treats
     /// this as a retryable unexpected-response call error.
     UnexpectedResponse {
         /// Diagnostic error text retained in attempt state.
@@ -456,12 +456,14 @@ pub trait SystemNexusHandler: Send + Sync {
 
 /// Worker-visible Nexus task token.
 ///
-/// The field numbers are the exact `temporal.server.api.token.v1.NexusTask`
-/// wire contract from `proto/internal/temporal/server/api/token/v1/message.proto
-/// @ v1.31.0`. That server-internal proto is not part of Tokeira's vendored public
-/// API tree, so the compatible prost message lives beside the broker that authors it.
-/// Private workflow routing is deliberately absent and retained in
-/// [`NexusTaskCorrelation`] instead.
+/// The field numbers are those of `temporal.server.api.token.v1.NexusTask`
+/// in `proto/internal/temporal/server/api/token/v1/message.proto
+/// @ v1.32.0`. Its field 4, the queue's kind, is left out: Temporal needs it to route
+/// the answer to the queue's partition, and the broker finds a task by its ID alone.
+/// That server-internal proto is not part of Tokeira's vendored public API tree, so
+/// the compatible prost message lives beside the broker that authors it. Private
+/// workflow routing is deliberately absent and retained in [`NexusTaskCorrelation`]
+/// instead.
 #[derive(Clone, PartialEq, Message)]
 pub struct NexusTaskToken {
     /// Stable namespace UUID of the worker target.
@@ -481,7 +483,8 @@ impl NexusTaskToken {
         Ok(self.encode_to_vec())
     }
 
-    /// Decode the Temporal v1.31.0 protobuf token shape.
+    /// Decode the protobuf token. A field that it does not know, such as the
+    /// queue's kind, is skipped.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         <Self as Message>::decode(bytes)
             .map_err(|error| anyhow!("Error deserializing task token.: {error}"))
@@ -805,7 +808,7 @@ pub struct NexusCompletionToken {
 }
 
 /// Outer `{v,d}` envelope. Mirrors `CallbackToken { Version int json:"v"; Data string
-/// json:"d" }` (`common/nexus/callback_token.go @ v1.31.0`): `d` is base64url of the
+/// json:"d" }` (`common/nexus/callback_token.go @ v1.32.0`): `d` is base64url of the
 /// serialized inner token.
 #[derive(Serialize, Deserialize)]
 struct CompletionTokenEnvelope {
@@ -820,7 +823,7 @@ impl NexusCompletionToken {
     /// `Temporal-Callback-Token` header.
     ///
     /// `d = base64url(serde_json(inner))`; outer = `serde_json(envelope)`. Mirrors
-    /// `Tokenize` (`common/nexus/callback_token.go @ v1.31.0`) which is
+    /// `Tokenize` (`common/nexus/callback_token.go @ v1.32.0`) which is
     /// `base64.URLEncoding(proto.Marshal(..))` then `json.Marshal({v,d})`. The inner
     /// codec is `serde_json` rather than `proto.Marshal` (the inner type carries a
     /// tokeira `RunKey`, not the proto identity tuple; matches the existing
@@ -843,7 +846,7 @@ impl NexusCompletionToken {
     ///
     /// Validates the envelope version before decoding the inner payload, matching
     /// `DecodeCallbackToken`'s `status.Errorf(codes.InvalidArgument, "unsupported token
-    /// version: %d")` (`common/nexus/callback_token.go @ v1.31.0`). The
+    /// version: %d")` (`common/nexus/callback_token.go @ v1.32.0`). The
     /// `InvalidArgument`→`BadRequest` mapping for the wire response lives at the inbound
     /// `/nexus/callback` handler (Wave 5); here a wrong version is simply a decode
     /// failure whose message contains `"unsupported nexus completion token version"`.
@@ -975,7 +978,7 @@ pub(crate) fn prepare_callback(
 
 /// A terminal Nexus operation completion to deliver. The `Nexus-Operation-State` header
 /// value and the body are a **single discriminator** — mirroring `applyToHTTPRequest`'s
-/// `Error != nil` branch (`common/nexus/nexusrpc/completion.go @ v1.31.0`) — so an
+/// `Error != nil` branch (`common/nexus/nexusrpc/completion.go @ v1.32.0`) — so an
 /// inconsistent state/body pair (e.g. `succeeded` carrying a failure body) is
 /// unrepresentable. There is no terminal `running` completion, so it is excluded.
 #[derive(Clone, Debug, PartialEq)]
@@ -987,13 +990,13 @@ pub enum NexusCompletion {
     /// (built by the Wave 4 firing handler), sent with `Content-Type: application/json`.
     Failed(Vec<u8>),
     /// `Nexus-Operation-State: canceled` — the JSON-marshaled Nexus failure body, sent as
-    /// state `canceled` (NOT `failed`), per `GetNexusCompletion`'s canceled arm @ v1.31.0.
+    /// state `canceled` (NOT `failed`), per `GetNexusCompletion`'s canceled arm @ v1.32.0.
     Canceled(Vec<u8>),
 }
 
 impl NexusCompletion {
     /// The exact `Nexus-Operation-State` header value (lowercase, American spelling),
-    /// matching the nexus-rpc SDK `OperationState` consts used by `completion.go @ v1.31.0`.
+    /// matching the nexus-rpc SDK `OperationState` consts used by `completion.go @ v1.32.0`.
     pub fn operation_state(&self) -> &'static str {
         match self {
             NexusCompletion::Succeeded(_) => "succeeded",
@@ -1128,7 +1131,7 @@ pub enum CompletionDeliveryOutcome {
 
 /// Delivers an async Nexus operation completion to a callback URL over the Nexus
 /// completion HTTP protocol. Mirrors `nexusrpc.CompletionHTTPClient.CompleteOperation`
-/// (`common/nexus/nexusrpc/completion.go @ v1.31.0`).
+/// (`common/nexus/nexusrpc/completion.go @ v1.32.0`).
 #[async_trait]
 pub trait NexusCompletionClient: Send + Sync {
     /// `POST {url}` a Nexus operation `completion`.
@@ -1449,7 +1452,7 @@ fn operation_header_duration(value: &str) -> Option<Duration> {
 ///
 /// Deployment coordinates are absent together for unversioned work. They are
 /// deliberately excluded from [`NexusTaskToken`], whose public bytes remain the
-/// v1.31.0 namespace/queue/task-ID contract.
+/// v1.32.0 namespace/queue/task-ID contract.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NexusQueueKey {
     /// Namespace containing the task queue.
@@ -3595,7 +3598,7 @@ pub(crate) fn nexus_timeout_due_at(entry: &NexusTimeoutEntry) -> Option<OffsetDa
 
 fn nexus_deadline(scheduled_at: OffsetDateTime, cache: NexusTimeouts) -> Option<OffsetDateTime> {
     // Nexus timers are inclusive, unlike activity timeouts. Zero disables a timer
-    // (components/nexusoperations/statemachine.go:144-167 @ v1.31.0).
+    // (components/nexusoperations/statemachine.go:144-167 @ v1.32.0).
     let due = |anchor, timeout: Option<Duration>| {
         timeout
             .filter(|t| !t.is_zero())
@@ -4083,7 +4086,7 @@ pub struct NexusCompletionRuntimeConfig {
     pub retry_max_interval: Duration,
     /// Per-attempt backoff multiplier.
     pub retry_backoff_coefficient: f64,
-    /// Max delivery attempts; `0` = unbounded (v1.31.0 `NoInterval` semantics).
+    /// Max delivery attempts; `0` = unbounded (v1.32.0 `NoInterval` semantics).
     pub retry_max_attempts: u32,
 }
 
@@ -4141,17 +4144,17 @@ impl Default for NexusCompletionDeps {
 /// `CallbackAttemptOutcome` doc); the runtime computes this and passes `next_attempt_at`
 /// into `CompletionCallbackAttempted`.
 ///
-/// Jitter: the interval is scaled by a factor in `[0.8, 1.0)`, mirroring v1.31.0's
+/// Jitter: the interval is scaled by a factor in `[0.8, 1.0)`, mirroring v1.32.0's
 /// `addJitter` (`nextInterval*0.8 + rand(0..0.2*nextInterval)`,
-/// `common/backoff/retrypolicy.go:178-187 @ v1.31.0`) — same anti-synchronized-retry-storm
+/// `common/backoff/retrypolicy.go:178-185 @ v1.32.0`) — same anti-synchronized-retry-storm
 /// goal. The factor is **deterministic** (a hash of `(jitter_seed, attempt)`), not random:
 /// tokeira has no `rand` dependency and a deterministic, sleep-free-testable scanner is
 /// preferred; different callbacks still de-correlate via distinct seeds. Mechanism
 /// deviation only (no randomness), not a goal or wire-contract deviation.
 ///
 /// The result is floored at a strictly positive minimum so the scanner can never hot-loop
-/// on a zero/negative deadline (v1.31.0 stops retrying on a non-positive interval,
-/// `retrypolicy.go:154-170 @ v1.31.0`; tokeira returns a plain `Duration`, so a
+/// on a zero/negative deadline (v1.32.0 stops retrying on a non-positive interval,
+/// `retrypolicy.go:154-170 @ v1.32.0`; tokeira returns a plain `Duration`, so a
 /// misconfigured non-positive `initial` degrades to retrying at the floor). Under the
 /// validated config (`tokeira_config::NexusCompletionConfig`: `initial > 0`,
 /// `coefficient >= 1.0`, `max >= initial`) the floor is a no-op.

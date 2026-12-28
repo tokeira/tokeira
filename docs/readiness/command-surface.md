@@ -1,6 +1,6 @@
-# Command Surface — Temporal v1.31.0 (definition)
+# Command Surface — Temporal v1.32.0 (definition)
 
-> Related to [the v1.31.0 conformance definition](../conformance/v1.31.0/README.md). This page maps the
+> Related to [the v1.32.0 conformance definition](../conformance/v1.32.0/README.md). This page maps the
 > **state-mutating command and history-event surface** to its engine realisation: every Temporal
 > history-service state mutation, the tokeira command that realises it, the history events emitted, and
 > the operations deliberately excluded (with rationale). It is engine-implementation-oriented (kernel
@@ -9,12 +9,12 @@
 >
 > The mappings below are verified at the kernel level (golden + property tests). The broader RPC
 > *behaviour* (errors, defaulting, lifecycle ordering) is defined per the README's ground-truth rule:
-> the contract is whatever Temporal **v1.31.0** does, verified against `proto/upstream/` (wire) and the
-> v1.31.0 server source (behaviour).
+> the contract is whatever Temporal **v1.32.0** does, verified against `proto/upstream/` (wire) and the
+> v1.32.0 server source (behaviour).
 
 ## Ground-truth sources
 
-- **Temporal:** `service/history/interfaces/engine.go` (Engine interface), `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go` (workflow command switch), `components/nexusoperations/workflow/commands.go` (Nexus command registration), `service/history/historybuilder/history_builder.go` (event factory), `service/history/interfaces/mutable_state.go` — all at tag `v1.31.0`.
+- **Temporal:** `service/history/interfaces/engine.go` (Engine interface), `service/history/api/respondworkflowtaskcompleted/workflow_task_completed_handler.go` (workflow command switch), `components/nexusoperations/workflow/commands.go` (Nexus command registration), `service/history/historybuilder/history_builder.go` (event factory), `service/history/interfaces/mutable_state.go` — all at tag `v1.32.0`.
 - **Tokeira:** `crates/tokeira-kernel/src/command.rs` (Command + WorkflowCommand), `crates/tokeira-kernel/src/event.rs` (HistoryEventKind), `crates/tokeira-kernel/src/kernel.rs` (BasicKernel::apply).
 - **Classification:** each Temporal API is a kernel command (state-mutating, produces transitions), a runtime concern (no kernel involvement), or a deliberate exclusion with rationale.
 
@@ -28,7 +28,7 @@ These are operations invoked on the history engine that mutate workflow executio
 |---|---|---|---|---|
 | 1 | `StartWorkflowExecution` | `Command::Start` | ✅ Implemented | F1. Emits WorkflowExecutionStarted + WorkflowTaskScheduled. |
 | 2 | `SignalWorkflowExecution` | `Command::Signal` | ✅ Implemented | F1. Emits WorkflowExecutionSignaled, coalesces WFT. |
-| 3 | `UpdateWorkflowExecution` | `Command::Update` | ✅ Implemented | F7. Emits WorkflowExecutionUpdateAccepted, tracks pending. Rejects paused workflows (F11). |
+| 3 | `UpdateWorkflowExecution` | `Command::Update` | ✅ Implemented | F7. Admits the update; its acceptance by the worker writes WorkflowExecutionUpdateAccepted. Rejects paused workflows (F11). |
 | 4 | `RequestCancelWorkflowExecution` | `Command::Cancel` | ✅ Implemented | F3. Cooperative two-phase cancel. |
 | 5 | `TerminateWorkflowExecution` | `Command::Terminate` | ✅ Implemented | F3. Hard stop with entity cleanup. |
 | 6 | `ResetWorkflowExecution` | `Command::Reset` | ✅ Implemented | F10. Emits WorkflowTaskFailed with RESET_WORKFLOW cause. |
@@ -53,7 +53,7 @@ These are operations invoked on the history engine that mutate workflow executio
 | 25 | `PauseActivity` | `Command::PauseActivity` | ✅ Implemented | F11. Sets ActivityPauseInfo, bumps stamp. |
 | 26 | `UnpauseActivity` | `Command::UnpauseActivity` | ✅ Implemented | F11. Clears pause, conditional dispatch. |
 | 27 | `ResetActivity` | `Command::ResetActivity` | ✅ Implemented | F11. Resets attempt, conditional dispatch. |
-| 28 | `ExecuteMultiOperation` (fresh-start leg) | `Command::StartAndUpdate` | ✅ Implemented | F7. Folds WorkflowExecutionStarted + update admission + WorkflowTaskScheduled into ONE transition (SignalWithStart atomicity precedent; `multioperation/api.go @ v1.31.0`). Attach paths reuse `Command::Update`. |
+| 28 | `ExecuteMultiOperation` (fresh-start leg) | `Command::StartAndUpdate` | ✅ Implemented | F7. Folds WorkflowExecutionStarted + update admission + WorkflowTaskScheduled into ONE transition (SignalWithStart atomicity precedent; `multioperation/api.go @ v1.32.0`). Attach paths reuse `Command::Update`. |
 
 **Top-level command coverage: 28/28 (100%)**
 
@@ -105,7 +105,7 @@ Cross-reference of Temporal's HistoryBuilder event factory methods against Tokei
 | 7 | `AddWorkflowExecutionPausedEvent` | `WorkflowExecutionPaused` | ✅ |
 | 8 | `AddWorkflowExecutionUnpausedEvent` | `WorkflowExecutionUnpaused` | ✅ |
 | 9 | `AddActivityTaskScheduledEvent` | `ActivityTaskScheduled` | ✅ |
-| 10 | `AddActivityTaskStartedEvent` | — | ⚠️ See note 1 |
+| 10 | `AddActivityTaskStartedEvent` | `ActivityTaskStarted` | ✅ See note 1 |
 | 11 | `AddActivityTaskCompletedEvent` | `ActivityTaskCompleted` | ✅ |
 | 12 | `AddActivityTaskFailedEvent` | `ActivityTaskFailed` | ✅ |
 | 13 | `AddActivityTaskTimedOutEvent` | `ActivityTaskTimedOut` | ✅ |
@@ -116,7 +116,7 @@ Cross-reference of Temporal's HistoryBuilder event factory methods against Tokei
 | 18 | `AddWorkflowExecutionOptionsUpdatedEvent` | `WorkflowExecutionOptionsUpdated` | ✅ |
 | 19 | `AddWorkflowExecutionUpdateAcceptedEvent` | `WorkflowExecutionUpdateAccepted` | ✅ |
 | 20 | `AddWorkflowExecutionUpdateCompletedEvent` | `WorkflowExecutionUpdateCompleted` | ✅ |
-| 21 | `AddWorkflowExecutionUpdateAdmittedEvent` | — | ⚠️ See note 2 |
+| 21 | `AddWorkflowExecutionUpdateAdmittedEvent` | `WorkflowExecutionUpdateAdmitted` | ✅ See note 2 |
 | 22 | `AddContinuedAsNewEvent` | `WorkflowExecutionContinuedAsNew` | ✅ |
 | 23 | `AddTimerStartedEvent` | `TimerStarted` | ✅ |
 | 24 | `AddTimerFiredEvent` | `TimerFired` | ✅ |
@@ -145,8 +145,8 @@ Cross-reference of Temporal's HistoryBuilder event factory methods against Tokei
 | 47 | `AddChildWorkflowExecutionTimedOutEvent` | `ChildWorkflowExecutionTimedOut` | ✅ |
 
 **Notes:**
-1. `ActivityTaskStarted` — In Temporal, this event is emitted by `RecordActivityTaskStarted` in the history service. Tokeira does not model activity task start as a kernel command because activity start is a delivery-layer concern (matching service records it). The kernel tracks activities from schedule to resolution. This is a deliberate architectural choice, not a gap.
-2. `WorkflowExecutionUpdateAdmitted` — This is a Temporal-specific event for update admission ordering that is separate from acceptance. Tokeira's kernel combines admission and acceptance into a single `Update` command that emits `WorkflowExecutionUpdateAccepted`. The admitted event is an internal buffering mechanism in Temporal that Tokeira does not need because the kernel processes updates synchronously.
+1. `ActivityTaskStarted` — The kernel writes it when an activity without a retry policy starts, and otherwise together with the activity's result, as v1.32.0 does. The start of a polled task isn't a `Command`: the kernel computes it in `BasicKernel::apply_activity_started`, and the runtime commits it outside the run's lane.
+2. `WorkflowExecutionUpdateAdmitted` — A reset writes it for each update that it reapplies to the new run, as v1.32.0 does. Any other update is admitted without an event, and its acceptance writes `WorkflowExecutionUpdateAccepted`.
 
 ---
 
@@ -179,7 +179,7 @@ These Temporal history engine APIs are not kernel commands. Each exclusion has a
 ### Delivery-Layer Concerns
 | API | Rationale |
 |---|---|
-| `RecordActivityTaskStarted` | Activity start is a delivery/matching concern. Kernel tracks schedule→resolution. |
+| `RecordActivityTaskStarted` | Not a `Command`. The kernel computes the start, and the runtime commits it outside the run's lane. |
 | `RecordActivityTaskHeartbeat` | High-frequency runtime bookkeeping. Updates activity state without history events. Not a kernel transition. |
 | `ScheduleWorkflowTask` | Runtime scheduling concern. Kernel schedules WFTs as part of other transitions. |
 | `ResetStickyTaskQueue` | Delivery routing concern. Not a state transition. |
@@ -244,13 +244,11 @@ Areas where Tokeira's kernel makes deliberate design choices that differ from Te
 
 | Area | Temporal Behaviour | Tokeira Behaviour | Rationale |
 |---|---|---|---|
-| Activity task start | `RecordActivityTaskStarted` is a history service API that emits `ActivityTaskStarted` event | Not a kernel command. Activity lifecycle is schedule→resolution. | Delivery-layer concern. Kernel doesn't need to track activity start. |
-| Update admission | Separate `UpdateAdmitted` event for buffered updates | Combined admission+acceptance in single `Update` command | Kernel processes synchronously; no buffering needed. |
+| Activity task start | `RecordActivityTaskStarted` is an API of the history service | Not a `Command`. The kernel computes the start, and the runtime commits it outside the run's lane | The runtime reloads the run, checks that the offer is still current, and commits only if the run hasn't changed. |
+| Update admission | The registry in memory holds an admitted update; mutable state records it only once it is accepted or a reset reapplies it | `Command::Update` records the update's ID in the run's state; the runtime holds the request in memory until its acceptance | The kernel refuses a duplicate ID and checks the limits in the transition that admits the update. |
 | Heartbeat recording | `RecordActivityTaskHeartbeat` mutates activity state | Not a kernel command | High-frequency runtime bookkeeping. |
-| Concurrency limits | Temporal enforces per-entity pending limits (activities, timers, children, signals) | No per-entity ceilings | Deliberate rejection of arbitrary caps. |
 | WFT stamp on pause | `WorkflowTaskStamp` on `ExecutionInfo` | `wft_stamp` on `WorkflowState` | Same semantics, different field location. |
-| Cron scheduling | Handled in `RespondWorkflowTaskCompleted` handler | Not implemented | Cron is a runtime concern, not a kernel state transition. |
-| Eager activity dispatch | Eligible activities start in the WFT completion transition and return inline | Implemented; deployment-wide setting, off by default | Default-off typed deployment policy; harness override; no count cap, dispatch row or offer; eager first starts bypass workflow rules. [Contract](../../.kiro/specs/activity-dispatch/requirements.md#requirement-9-start-eager-activities-inside-completion). |
+| Eager activity dispatch | Eligible activities start in the WFT completion transition and return inline | Implemented; on by default, as in v1.32.0 | Typed deployment policy; harness override; no count cap, dispatch row or offer; eager first starts bypass workflow rules. [Contract](../../.kiro/specs/activity-dispatch/requirements.md#requirement-9-start-eager-activities-inside-completion). |
 
 ---
 
@@ -260,7 +258,7 @@ Areas where Tokeira's kernel makes deliberate design choices that differ from Te
 |---|---|---|---|
 | Top-level commands | 27 | 25 | 25/27 (93%) — 2 are delivery-layer |
 | Workflow commands | 20 | 20 | 20/20 (100%) |
-| History event types | 47 | 45 | 45/47 (96%) — 2 deliberate exclusions |
+| History event types | 47 | 47 | 47/47 (100%) |
 | Deliberately excluded APIs | 38 | — | All documented with rationale |
 
-The Tokeira kernel covers the complete Temporal workflow state machine command surface. The two top-level "gaps" (RecordActivityTaskStarted, RecordActivityTaskHeartbeat) and two event type "gaps" (ActivityTaskStarted, WorkflowExecutionUpdateAdmitted) are deliberate architectural choices documented above.
+The Tokeira kernel covers the complete Temporal workflow state machine command surface. The two top-level "gaps" (RecordActivityTaskStarted, RecordActivityTaskHeartbeat) are deliberate architectural choices documented above.

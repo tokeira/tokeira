@@ -475,7 +475,7 @@ async fn cron_terminal_completion_authors_delayed_successor_run() -> Result<()> 
         })
         .await?;
 
-    // v1.31.0 cron closes the run with its real outcome — `WorkflowExecutionCompleted`
+    // v1.32.0 cron closes the run with its real outcome — `WorkflowExecutionCompleted`
     // carrying `new_execution_run_id` — not a `WorkflowExecutionContinuedAsNew`. The
     // delayed cron backoff now lives on the successor's start event, not the close.
     let history = store.read_history(predecessor.run_key, 0, 16).await?;
@@ -710,7 +710,7 @@ async fn restart_preserves_cron_state_before_terminal_successor() -> Result<()> 
         .await?;
 
     // The reloaded runtime must close the cron run with its real outcome
-    // (`WorkflowExecutionCompleted` naming the successor), matching v1.31.0's
+    // (`WorkflowExecutionCompleted` naming the successor), matching v1.32.0's
     // model rather than authoring a `WorkflowExecutionContinuedAsNew`.
     let history = store.read_history(predecessor.run_key, 0, 16).await?;
     let successor_run_id = history
@@ -867,7 +867,7 @@ async fn restart_preserves_wft_completion_routing_metadata() -> Result<()> {
             .logical_seq
     );
     // Normal fallback sends full history even while the pending task's sticky
-    // origin is retained until start (recordworkflowtaskstarted/api.go @ v1.31.0).
+    // origin is retained until start (recordworkflowtaskstarted/api.go @ v1.32.0).
     assert!(!recovered_task.is_sticky_match);
 
     Ok(())

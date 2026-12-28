@@ -270,7 +270,7 @@ fn equal_timer_deadlines_ignore_insertion_order() {
     run_paused(async || {
         // Tokeira currently orders equal deadlines by timer ID. Temporal orders by
         // started-event ID (service/history/workflow/timer_sequence.go,
-        // TimerSequenceIDs.Less @ v1.31.0); keep that difference visible.
+        // TimerSequenceIDs.Less @ v1.32.0); keep that difference visible.
         for reverse in [false, true] {
             let case = ReplayCase::new(equal_timers(reverse), 27);
             let execution = replay_host(&case, reverse).await;

@@ -12,9 +12,9 @@ use tokeira_types::{RunKey, WorkflowId};
 
 use crate::lane::KernelRejected;
 
-/// v1.31.0's `CreateTaskReschedulePolicy`: the first retry waits 1 s, each later one 1.1
-/// times longer, up to 3 minutes, with no expiry (`common/util.go:69-71, 225-230 @
-/// v1.31.0`).
+/// v1.32.0's `CreateTaskReschedulePolicy`: the first retry waits 1 s, each later one 1.1
+/// times longer, up to 3 minutes, with no expiry (`common/util.go:69-71, 251-256 @
+/// v1.32.0`).
 #[derive(Clone, Debug)]
 pub(crate) struct TaskRescheduleBackoff {
     next: Duration,

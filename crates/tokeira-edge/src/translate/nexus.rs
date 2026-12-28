@@ -1,5 +1,5 @@
 // Nexus translation mirrors upstream's deprecated-but-still-on-wire `operation_id`
-// fields, required for v1.31.0 wire compatibility.
+// fields, required for v1.32.0 wire compatibility.
 #![allow(deprecated)]
 
 use std::collections::BTreeMap;
@@ -34,7 +34,7 @@ pub struct PollNexusTaskQueueRequest {
     pub worker_identity: String,
     pub task_queue: String,
     /// Whether the request carried a task queue at all. The edge refuses a poll without
-    /// one after its deadline check, where v1.31.0's handler refuses it, so translation
+    /// one after its deadline check, where v1.32.0's handler refuses it, so translation
     /// carries the absence rather than refusing the request itself.
     pub task_queue_present: bool,
     /// Declared normal queue for a sticky poll; absent for normal queues.
@@ -91,7 +91,7 @@ pub struct RespondNexusTaskFailedRequest {
     pub error: Option<nexus_v1::HandlerError>,
     /// v1.62 structured handler failure (`RespondNexusTaskFailedRequest.failure`,
     /// field 5). A `temporal.api.failure.v1.Failure` that MUST contain a
-    /// `NexusHandlerFailureInfo` (`workflow_handler.go:6096 @ v1.31.0`). This is
+    /// `NexusHandlerFailureInfo` (`workflow_handler.go:6476-6478 @ v1.32.0`). This is
     /// what modern SDKs send; preferred over `error` when present.
     pub failure: Option<failure_proto::Failure>,
 }
@@ -197,9 +197,9 @@ pub fn completed_request_to_edge(
 }
 
 // v1.62-sync: prefers the structured `failure` field (5) that modern SDKs send;
-// falls back to the deprecated `error` field (4) for v0.4-era handlers. v1.31.0's
+// falls back to the deprecated `error` field (4) for v0.4-era handlers. v1.32.0's
 // frontend requires one of them and that `failure`, if set, carries a
-// `NexusHandlerFailureInfo` (`workflow_handler.go:6096 @ v1.31.0`); that check is
+// `NexusHandlerFailureInfo` (`workflow_handler.go:6476-6478 @ v1.32.0`); that check is
 // enforced in `respond_nexus_task_failed`, not here, so the DTO stays neutral.
 #[allow(deprecated)]
 pub fn failed_request_to_edge(
@@ -348,8 +348,8 @@ pub fn nexus_task_to_proto_request(
 /// Translate a worker's `RespondNexusTaskCompleted` response into a caller-op resolution.
 ///
 /// Returns `None` for a `CancelOperation` response: a cancel-ack does NOT resolve the
-/// operation. v1.31.0 decouples the two — `EventCancelationSucceeded`
-/// (`components/nexusoperations/statemachine.go:671 @ v1.31.0`) only advances the cancelation
+/// operation. v1.32.0 decouples the two — `EventCancelationSucceeded`
+/// (`components/nexusoperations/statemachine.go:671 @ v1.32.0`) only advances the cancelation
 /// sub-machine; the operation resolves solely via its completion when the backing workflow
 /// closes (`GetNexusCompletion`), and a completion that already resolved the op wins over a
 /// later cancel (`statemachine.go:424`). Resolving on cancel-ack would race the completion
@@ -450,7 +450,7 @@ fn worker_failure(
 // v1.62-sync: reads deprecated `start_operation_response::Async::operation_id`
 // for wire-compat with v0.4-era Nexus clients. v1.62 renames to
 // `operation_token`. The handler-authored token is intentionally independent
-// of Tokeira's private scheduled-operation key: v1.31.0 accepts and persists
+// of Tokeira's private scheduled-operation key: v1.32.0 accepts and persists
 // the handler value without comparing the two.
 #[allow(deprecated)]
 pub fn proto_start_response_to_resolution(
@@ -553,14 +553,14 @@ pub fn legacy_handler_error_to_failure(
 
 /// `failure_source` metric-tag values for an outbound Nexus request. `worker` marks a
 /// failure the handler/worker reported; otherwise the tag defaults to `_unknown_`
-/// (`common/nexus/failure.go:25-26`, `common/metrics/tags.go:66,264-268 @ v1.31.0`).
+/// (`common/nexus/failure.go:26-27`, `common/metrics/tags.go:67,261-265 @ v1.32.0`).
 pub const FAILURE_SOURCE_WORKER: &str = "worker";
 pub const FAILURE_SOURCE_UNKNOWN: &str = "_unknown_";
 
 /// The `nexus_outbound_requests` / `nexus_outbound_latency` tag triple for one caller-side
-/// Nexus request, mirroring v1.31.0's `metrics.NexusMethodTag` + `startCallOutcomeTag` +
-/// `metrics.FailureSourceTag` (`components/nexusoperations/executors.go:320-331,899-933 @
-/// v1.31.0`).
+/// Nexus request, mirroring v1.32.0's `metrics.NexusMethodTag` + `startCallOutcomeTag` +
+/// `metrics.FailureSourceTag` (`components/nexusoperations/executors.go:318-329,962-996 @
+/// v1.32.0`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct NexusOutboundTags {
     /// `StartOperation` or `CancelOperation`.
@@ -577,8 +577,8 @@ pub struct NexusOutboundTags {
 /// the terminal outcome of a dispatched StartOperation/CancelOperation. `None` when the
 /// response variant is absent (the handler rejects that as `BadRequest` before resolving,
 /// so no outbound outcome is recorded). Mirrors `startCallOutcomeTag`'s non-error arms plus
-/// the `OperationError` → `operation-unsuccessful:<state>` mapping (`executors.go:920-922,
-/// 930-933 @ v1.31.0`).
+/// the `OperationError` → `operation-unsuccessful:<state>` mapping (`executors.go:983-985,
+/// 993-996 @ v1.32.0`).
 pub fn nexus_completed_outbound_tags(response: &nexus_v1::Response) -> Option<NexusOutboundTags> {
     match response.variant.as_ref()? {
         nexus_v1::response::Variant::CancelOperation(_) => Some(NexusOutboundTags {
@@ -630,7 +630,7 @@ pub fn nexus_completed_outbound_tags(response: &nexus_v1::Response) -> Option<Ne
 }
 
 /// Derive the outbound-metric tags for a worker's `RespondNexusTaskFailed` — always a
-/// handler error (`handler-error:<TYPE>`, `executors.go:925-927 @ v1.31.0`), with the
+/// handler error (`handler-error:<TYPE>`, `executors.go:988-990 @ v1.32.0`), with the
 /// failure attributed to the `worker`. The type comes from the modern `failure`'s
 /// `NexusHandlerFailureInfo` or the deprecated `error.error_type`.
 ///
@@ -658,7 +658,7 @@ fn outbound_operation_state(state: &str) -> &str {
 
 /// The handler-error type string for an outbound `handler-error:<TYPE>` outcome, read from
 /// the modern `failure`'s `NexusHandlerFailureInfo.type` first, then the deprecated
-/// `HandlerError.error_type`, defaulting to `INTERNAL` (v1.31.0 treats an unclassified
+/// `HandlerError.error_type`, defaulting to `INTERNAL` (v1.32.0 treats an unclassified
 /// handler failure as internal).
 fn handler_error_type(
     failure: Option<&failure_proto::Failure>,
@@ -680,8 +680,8 @@ fn handler_error_type(
 
 /// True when a `temporal.api.failure.v1.Failure` carries a `NexusHandlerFailureInfo`.
 ///
-/// v1.31.0's frontend rejects a `RespondNexusTaskFailedRequest.failure` that does
-/// not contain one (`workflow_handler.go:6096 @ v1.31.0`).
+/// v1.32.0's frontend rejects a `RespondNexusTaskFailedRequest.failure` that does
+/// not contain one (`workflow_handler.go:6476-6478 @ v1.32.0`).
 pub fn failure_has_nexus_handler_info(failure: &failure_proto::Failure) -> bool {
     matches!(
         failure.failure_info,
@@ -689,13 +689,13 @@ pub fn failure_has_nexus_handler_info(failure: &failure_proto::Failure) -> bool 
     )
 }
 
-/// Whether a worker-reported handler failure is retryable, mirroring v1.31.0
+/// Whether a worker-reported handler failure is retryable, mirroring v1.32.0
 /// `HandlerError.Retryable()` (`github.com/nexus-rpc/sdk-go@v0.6.0/nexus/errors.go:255-279`,
-/// pinned at `v1.31.0:go.mod:40`): an explicit `retry_behavior` overrides, else the per-type
+/// pinned at `v1.32.0:go.mod:42`): an explicit `retry_behavior` overrides, else the per-type
 /// default — `BAD_REQUEST / UNAUTHENTICATED / UNAUTHORIZED / NOT_FOUND / NOT_IMPLEMENTED /
 /// CONFLICT` are terminal, everything else retryable. This drives `BACKING_OFF` vs terminal on
-/// `StartOperation` (`components/nexusoperations/executors.go:499-532 @ v1.31.0`). A failure
-/// without a `NexusHandlerFailureInfo` is treated as retryable (v1.31.0's non-`HandlerError`
+/// `StartOperation` (`components/nexusoperations/executors.go:543-576 @ v1.32.0`). A failure
+/// without a `NexusHandlerFailureInfo` is treated as retryable (v1.32.0's non-`HandlerError`
 /// default).
 pub fn nexus_handler_failure_retryable(failure: &failure_proto::Failure) -> bool {
     use tokeira_proto::public::temporal::api::enums::v1::NexusHandlerErrorRetryBehavior;
@@ -740,9 +740,9 @@ pub fn legacy_nexus_handler_error_retryable(error: &nexus_v1::HandlerError) -> b
 
 /// Build the caller-facing `NexusResolution::Failed` for a worker handler failure,
 /// wrapping the handler's `failure` (the cause) in a `NexusOperationFailureInfo`,
-/// exactly as v1.31.0 records it on the `NexusOperationFailed` event
+/// exactly as v1.32.0 records it on the `NexusOperationFailed` event
 /// (`createNexusOperationFailure`, `components/nexusoperations/executors.go @
-/// v1.31.0`: outer message "nexus operation completed unsuccessfully", a
+/// v1.32.0`: outer message "nexus operation completed unsuccessfully", a
 /// `NexusOperationFailureInfo{endpoint, service, operation, scheduled_event_id}`,
 /// and `cause` = the handler failure). The result is stored as the opaque
 /// `temporal/failure+proto` payload the history serializer round-trips verbatim,
@@ -941,7 +941,7 @@ mod tests {
         };
         assert!(failure_has_nexus_handler_info(&with));
         // A bare failure (no NexusHandlerFailureInfo) must be rejected, matching
-        // v1.31.0's frontend validation.
+        // v1.32.0's frontend validation.
         let without = failure_proto::Failure {
             message: "boom".to_string(),
             ..Default::default()
@@ -1144,7 +1144,7 @@ mod tests {
             "handler-error:NOT_FOUND"
         );
 
-        // Neither present → defaults to INTERNAL (v1.31.0 treats an unclassified handler
+        // Neither present → defaults to INTERNAL (v1.32.0 treats an unclassified handler
         // failure as internal).
         assert_eq!(
             nexus_failed_outbound_tags(None, None).outcome,
@@ -1407,7 +1407,7 @@ mod tests {
                     nexus_v1::CancelOperationResponse {},
                 )),
             };
-            // A cancel-ack does not resolve the operation (v1.31.0 decouples cancel-ack from
+            // A cancel-ack does not resolve the operation (v1.32.0 decouples cancel-ack from
             // resolution; the op resolves via its completion).
             prop_assert_eq!(
                 proto_response_to_resolution(cancel, &NexusOperationContext::default()).expect("cancel"),

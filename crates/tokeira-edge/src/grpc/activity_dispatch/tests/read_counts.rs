@@ -436,7 +436,7 @@ async fn case<R: RunRepository + LeaseRepository + 'static>(
         panic!("after")
     };
     // Same-request replay preserves the committed start and event sequence:
-    // service/history/api/recordactivitytaskstarted/api.go @ v1.31.0.
+    // service/history/api/recordactivitytaskstarted/api.go @ v1.32.0.
     assert_eq!(after.transition_seq, started_state.transition_seq);
     assert_eq!(
         after.activities["activity-1"].started_at,

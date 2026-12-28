@@ -49,8 +49,8 @@ pub async fn poll_response(
     // The history as it stood when the task started. The runtime commits the
     // start before this read, so without the bound an event committed in
     // between would reach the worker ahead of the synthesized pair below;
-    // v1.31.0 reads `[firstEventID, nextEventID)` with `nextEventID` fixed when
-    // the task starts (recordworkflowtaskstarted/api.go:272-276, 419 @ v1.31.0).
+    // v1.32.0 reads `[firstEventID, nextEventID)` with `nextEventID` fixed when
+    // the task starts (recordworkflowtaskstarted/api.go:273-277, 420 @ v1.32.0).
     let limit = usize::try_from(
         started
             .last_event_id_at_start
@@ -111,9 +111,9 @@ fn poll_history(
     // (attempt>1) task's Scheduled/Started events are never persisted — the
     // poll response synthesizes them at the virtual ids so the worker's
     // history matches the task token it must respond with
-    // (`GetTransientWorkflowTaskInfo`, mutable_state_impl.go:1189-1250;
-    // `response.TransientWorkflowTask`, recordworkflowtaskstarted/api.go:430
-    // @ v1.31.0). Nothing is persisted; ids continue past the last real event.
+    // (`GetTransientWorkflowTaskInfo`, workflow_task_state_machine.go:1226-1284;
+    // `response.TransientWorkflowTask`, recordworkflowtaskstarted/api.go:431
+    // @ v1.32.0). Nothing is persisted; ids continue past the last real event.
     // A started id beyond the history at start marks the task virtual —
     // transient (attempt>1) or speculative; a normal attempt-1 task's started
     // event is persisted and never trips this.
@@ -124,10 +124,10 @@ fn poll_history(
         .unwrap_or(after_event_id);
     let synthesize = started.token.started_event_id > history_end;
     // The pair goes on only when it continues exactly from the history read;
-    // otherwise the worker would get two events with one id or a gap. v1.31.0
+    // otherwise the worker would get two events with one id or a gap. v1.32.0
     // likewise skips a suffix that fails `ValidateTransientWorkflowTaskEvents`
     // without failing the request (get_history_util.go:118-128, 234-246,
-    // 438-457 @ v1.31.0). The kernel's transition check keeps the reserved ids
+    // 438-457 @ v1.32.0). The kernel's transition check keeps the reserved ids
     // free, so this firing means stored history and run state disagree.
     let continues = scheduled_event_id == history_end + 1 && last_read == history_end;
     if synthesize && !continues {
@@ -223,7 +223,7 @@ pub fn completed_response(
 /// `workflow_namespace` is the admitted current namespace name, while
 /// `namespace_id` is sealed only into the task-token envelope. Keeping those
 /// inputs distinct prevents stable identity from leaking into the SDK-visible
-/// namespace field (`recordactivitytaskstarted/api.go:270 @ v1.31.0`).
+/// namespace field (`recordactivitytaskstarted/api.go:293 @ v1.32.0`).
 pub fn poll_activity_response(
     started: tokeira_runtime::StartedActivityTask,
     namespace_id: NamespaceId,

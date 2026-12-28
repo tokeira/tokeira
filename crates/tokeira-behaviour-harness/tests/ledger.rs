@@ -23,7 +23,7 @@ fn behavioural_ledger_matches_evidence() {
     catalog.validate(&SourceIndex::checked_in()).unwrap();
     check_calibration(
         &catalog,
-        root.join("crates/tokeira-behaviour-harness/corpus/v1.31.0")
+        root.join("crates/tokeira-behaviour-harness/corpus/v1.32.0")
             .is_dir(),
     )
     .unwrap();

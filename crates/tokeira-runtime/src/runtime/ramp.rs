@@ -2,7 +2,7 @@
 //!
 //! The sending node, receiving node, and task-start path must select the same
 //! target from the same routing config; this threshold is computed, never stored.
-//! Selection follows `common/worker_versioning/worker_versioning.go @ v1.31.0`.
+//! Selection follows `common/worker_versioning/worker_versioning.go @ v1.32.0`.
 //! Fingerprint32 follows `farmhashmk.go`, `farmhashcc.go`, and `basics.go` in
 //! github.com/dgryski/go-farm v0.0.0-20240924180020-3414d57e47da, whose
 //! `fp_generic.go` maps Fingerprint32 to farmhashmk's unseeded Hash32.
@@ -41,7 +41,7 @@ const C2: u32 = 0x1b873593;
 ///
 /// Nonpositive percentages select current; exactly 100 selects ramping; otherwise
 /// compare inclusively with the f32 percentage widened exactly to f64, as in
-/// `common/worker_versioning/worker_versioning.go @ v1.31.0`.
+/// `common/worker_versioning/worker_versioning.go @ v1.32.0`.
 pub(super) fn selects_ramping(workflow_id: &str, percentage: f32) -> bool {
     if percentage <= 0.0 {
         false
@@ -54,9 +54,9 @@ pub(super) fn selects_ramping(workflow_id: &str, percentage: f32) -> bool {
 
 /// Compute the workflow's threshold in [0, 100), dividing in f64 before multiplying.
 ///
-/// v1.31.0 gives an empty ID a random threshold but refuses it before routing
-/// (`common/worker_versioning/worker_versioning.go @ v1.31.0` and
-/// `service/frontend/workflow_handler.go @ v1.31.0`); here an empty ID is hashed
+/// v1.32.0 gives an empty ID a random threshold but refuses it before routing
+/// (`common/worker_versioning/worker_versioning.go @ v1.32.0` and
+/// `service/frontend/workflow_handler.go @ v1.32.0`); here an empty ID is hashed
 /// like any other so every node chooses alike.
 pub(super) fn threshold(workflow_id: &str) -> f64 {
     100.0 * (f64::from(fingerprint32(workflow_id.as_bytes())) / (f64::from(u32::MAX) + 1.0))
@@ -66,7 +66,7 @@ pub(super) fn threshold(workflow_id: &str) -> f64 {
 ///
 /// All arithmetic wraps at 32 bits, including the length, matching go-farm
 /// v0.0.0-20240924180020-3414d57e47da independently of host endianness or CPU.
-/// Also used for frontend error correlation (`common/util.go @ v1.31.0`).
+/// Also used for frontend error correlation (`common/util.go @ v1.32.0`).
 pub fn fingerprint32(mut bytes: &[u8]) -> u32 {
     let len = bytes.len();
     match len {

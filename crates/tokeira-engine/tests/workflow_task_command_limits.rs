@@ -1,12 +1,12 @@
-//! Temporal v1.31.0's limits on a workflow task's commands, through the
+//! Temporal v1.32.0's limits on a workflow task's commands, through the
 //! in-process gRPC endpoint on the in-memory store
 //! (`workflow-task-command-limits`, Property 2).
 //!
-//! A command over a size limit terminates the workflow: v1.31.0 records
+//! A command over a size limit terminates the workflow: v1.32.0 records
 //! WorkflowTaskFailed with the command's cause, the buffered events and
 //! WorkflowExecutionTerminated, and answers the worker `InvalidArgument`
-//! (`service/history/api/respondworkflowtaskcompleted/api.go:470-512, 739-743
-//! @ v1.31.0`). On a later attempt nothing is persisted. An oversized query
+//! (`service/history/api/respondworkflowtaskcompleted/api.go:502-541, 776-780
+//! @ v1.32.0`). On a later attempt nothing is persisted. An oversized query
 //! result fails that query.
 
 use std::{collections::BTreeMap, time::Duration};
@@ -219,7 +219,7 @@ fn command(command_type: CommandType, attributes: Attributes) -> Command {
     }
 }
 
-/// A command one byte or more over a size limit, with v1.31.0's cause and
+/// A command one byte or more over a size limit, with v1.32.0's cause and
 /// message for it.
 fn oversized(kind: usize, over: usize) -> (Command, WorkflowTaskFailedCause, &'static str) {
     use WorkflowTaskFailedCause as C;
@@ -256,7 +256,7 @@ fn oversized(kind: usize, over: usize) -> (Command, WorkflowTaskFailedCause, &'s
                     },
                 ),
             ),
-            // v1.31.0's own choice of cause.
+            // v1.32.0's own choice of cause.
             C::BadScheduleActivityAttributes,
             "CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.",
         ),
@@ -379,7 +379,7 @@ async fn check_termination(
     if buffered && CLOSE_KINDS.contains(&kind) {
         // A close command with buffered events fails with UnhandledCommand
         // before its size is checked (workflow_task_completed_handler.go:
-        // 693-695, 748-750 @ v1.31.0).
+        // 801-803, 856-858 @ v1.32.0).
         ensure!(
             status.message() == "UnhandledCommand",
             "{}",
@@ -446,7 +446,7 @@ trait PascalName {
 }
 
 impl PascalName for WorkflowTaskFailedCause {
-    /// v1.31.0's `String()` rendering: `WORKFLOW_TASK_FAILED_CAUSE_BAD_X` as
+    /// v1.32.0's `String()` rendering: `WORKFLOW_TASK_FAILED_CAUSE_BAD_X` as
     /// `BadX`.
     fn as_str_name_pascal(&self) -> String {
         self.as_str_name()
@@ -465,7 +465,7 @@ impl PascalName for WorkflowTaskFailedCause {
     }
 }
 
-// Feature: workflow-task-command-limits, Property 2: A terminating failure is recorded as v1.31.0 records it
+// Feature: workflow-task-command-limits, Property 2: A terminating failure is recorded as v1.32.0 records it
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(2))]
 
@@ -668,7 +668,7 @@ async fn oversized_query_results_fail_the_query() -> Result<()> {
     ensure!(status.message() == "Blob data size exceeds limit.");
 
     // A workflow task is outstanding: the query is buffered and rides it
-    // (`safeToDispatchDirectly`, queryworkflow/api.go:147-183 @ v1.31.0).
+    // (`safeToDispatchDirectly`, queryworkflow/api.go:147-183 @ v1.32.0).
     signal(&endpoint, name, "query-signal").await?;
     let waiting = tokio::spawn(query(endpoint.clone(), name.to_owned()));
     // Let the query reach the runtime before the task is polled.

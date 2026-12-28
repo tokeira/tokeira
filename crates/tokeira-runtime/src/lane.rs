@@ -5,9 +5,9 @@
 //! enters its run's queue on the run's lane, and the lane applies each run's
 //! commands one at a time in the order it accepted them: a run has at most
 //! one activation in flight, and that activation takes the run's commands
-//! from the front of its queue. That is the per-execution exclusion v1.31.0
+//! from the front of its queue. That is the per-execution exclusion v1.32.0
 //! keeps with a weight-one lock on each workflow context (`ContextImpl.Lock`,
-//! `service/history/workflow/context.go @ v1.31.0`), so no other per-run
+//! `service/history/workflow/context.go @ v1.32.0`), so no other per-run
 //! locking is needed. The start of a workflow task is the one command that a
 //! lane may leave out: if its poll has gone away before the commit begins, the
 //! lane goes on with the run's next command.
@@ -20,8 +20,8 @@
 //!
 //! Admission is bounded and never waits. A lane holds at most 1024
 //! accepted-but-unstarted commands, and a run at most half of that. Past either
-//! bound a submit is refused at once with v1.31.0's matching overload shape
-//! (`service/history/consts/const.go`, `common/cache/lru.go @ v1.31.0`).
+//! bound a submit is refused at once with v1.32.0's matching overload shape
+//! (`service/history/consts/const.go`, `common/cache/lru.go @ v1.32.0`).
 //! Internal submitters treat a refusal as transient and retry from their
 //! durable source.
 //!
@@ -2283,7 +2283,7 @@ async fn run_activation_with_cache<K, R, P, C>(
                                         }
                                         // A COMPLETED update whose outcome is a
                                         // Failure resolves waiters exactly like a
-                                        // rejection: v1.31.0's caller-visible
+                                        // rejection: v1.32.0's caller-visible
                                         // Outcome carries the same Failure value
                                         // either way — rejected and
                                         // completed-with-failure are
@@ -3169,7 +3169,7 @@ where
         };
         // A replacement must re-resolve a displaced or closed incumbent at the
         // facade. Reapplying terminate to it would turn a pointer race into a
-        // false kernel refusal (startworkflow/api.go:523-529 @ v1.31.0).
+        // false kernel refusal (startworkflow/api.go:556-562 @ v1.32.0).
         if replacement.is_some()
             && !matches!(&loaded, LoadedRun::Existing(state) if state.status.is_open())
         {
@@ -3334,8 +3334,8 @@ where
             // A refusal writes nothing, so no sequence check tells a cached
             // image from the stored state. A response refused on a cached image
             // is judged again on the stored state, where the attempt check
-            // comes first, as it does under v1.31.0's workflow lock
-            // (service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.31.0).
+            // comes first, as it does under v1.32.0's workflow lock
+            // (service/history/api/respondactivitytaskcanceled/api.go:81-88 @ v1.32.0).
             //
             // A worker's workflow-task reply is judged the same way. A node that
             // lost the home without noticing keeps the images it cached, and the
@@ -3423,7 +3423,7 @@ where
             // A state-equivalent options update is linearized by this lane
             // load/apply turn but has no durable write set. Temporal returns
             // `Noop=true` without persisting mutable state in the equivalent
-            // lease-protected path (`updateworkflowoptions/api.go @ v1.31.0`).
+            // lease-protected path (`updateworkflowoptions/api.go @ v1.32.0`).
             // Ownership was checked above, so returning the authoritative
             // loaded state cannot bypass shard routing or a fencing decision.
             return Ok(LaneOutcome::bare(CommitResult::Applied {
@@ -3457,11 +3457,12 @@ where
         }
         let commit_result = if replacement.is_some() || successor_start.is_some() {
             // Temporal rejects a completion whose new run cannot be set up:
-            // workflow_task_completed_handler.go:1029-1039, 1354-1369 @ v1.31.0.
-            // Replacements have the same all-or-none boundary (service/history/api/
-            // startworkflow/api.go:464-530 and signalwithstartworkflow/
-            // signal_with_start_workflow.go:193-214 @ v1.31.0). Apply before
-            // committing either run, so rejection cannot strand a close.
+            // workflow_task_completed_handler.go:1137-1146, 1466-1481 @ v1.32.0.
+            // Replacements have the same all-or-none boundary
+            // (service/history/api/startworkflow/api.go:496-563 and
+            // signalwithstartworkflow/signal_with_start_workflow.go:217-238 @
+            // v1.32.0). Apply before committing either run, so rejection cannot
+            // strand a close.
             let expiration = transition
                 .next_state
                 .execution_expiration(successor_plan.and_then(SuccessorPlan::recorded_expiration));
@@ -3712,7 +3713,7 @@ fn storage_commit_span(
 /// Display is identical to the old stringified form ("kernel rejected
 /// command: …") so every existing string matcher keeps working, while the
 /// typed reject stays downcastable — the completion path needs
-/// [`tokeira_kernel::Reject::InvalidCommandAttributes`] to run v1.31.0's
+/// [`tokeira_kernel::Reject::InvalidCommandAttributes`] to run v1.32.0's
 /// fail-the-WFT-then-error contract.
 #[derive(Debug, thiserror::Error)]
 #[error("kernel rejected command: {0}")]
@@ -4017,10 +4018,10 @@ fn history_event_type_name(event: &HistoryEvent) -> &'static str {
 
 /// Whether a close authored by this transition continues into a SUCCESSOR
 /// run — continue-as-new, or a retry/cron chain successor named on the close
-/// event. Distinguishes v1.31.0's `AbortReasonWorkflowContinuing` (in-flight
+/// event. Distinguishes v1.32.0's `AbortReasonWorkflowContinuing` (in-flight
 /// updates abort RETRYABLE so a retried request lands on the new run) from
 /// `AbortReasonWorkflowCompleted` (abort_reason.go:25-121,
-/// respondworkflowtaskcompleted/api.go:681-700 @ v1.31.0).
+/// respondworkflowtaskcompleted/api.go:717-736 @ v1.32.0).
 fn close_continues_into_successor(history_events: &[HistoryEvent]) -> bool {
     history_events.iter().any(|event| match &event.kind {
         HistoryEventKind::WorkflowExecutionContinuedAsNew { .. } => true,
@@ -7759,7 +7760,7 @@ mod tests {
     // while a retry commits outside the lane. The lane checks the response's
     // attempt against the state it would change, so the response is refused
     // and the retry stands
-    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.31.0).
+    // (service/history/api/respondactivitytaskcompleted/api.go:84-86 @ v1.32.0).
     #[tokio::test]
     async fn a_response_held_in_its_lane_while_a_retry_commits_is_refused() {
         let run_key = RunKey::new();

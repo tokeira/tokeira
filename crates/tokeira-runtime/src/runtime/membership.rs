@@ -119,8 +119,8 @@ where
     /// runs. The sweep still must: the previous process's offered workflow
     /// tasks and timeout tracking ended with it, and Temporal likewise rebuilds
     /// a shard's pending work from its persisted task queues whenever the shard
-    /// loads (`newQueueBase`, `service/history/queues/queue_base.go:104-132 @
-    /// v1.31.0`; runtime-sweeper-recovery Requirement 11.6).
+    /// loads (`newQueueBase`, `service/history/queues/queue_base.go:105-133 @
+    /// v1.32.0`; runtime-sweeper-recovery Requirement 11.6).
     ///
     /// If the sweep fails, or the shard's earlier writers haven't ended after 30
     /// seconds, the shard is dropped locally, so it admits nothing, and the error

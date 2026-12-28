@@ -344,7 +344,7 @@ fn map_summary(row: crate::types::ExecutionRow) -> WorkflowExecutionSummary {
         // APIs return it just as Describe does; dropping it here made indexed
         // filtering succeed while the matching execution's public payload was
         // empty (`ListWorkflowExecutions` response construction,
-        // visibility_manager_impl.go @ v1.31.0).
+        // visibility_manager_impl.go @ v1.32.0).
         search_attributes: row.search_attributes,
     }
 }

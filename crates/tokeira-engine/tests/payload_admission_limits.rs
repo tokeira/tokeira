@@ -1,4 +1,4 @@
-//! Temporal v1.31.0's payload limits on a worker's responses, through the
+//! Temporal v1.32.0's payload limits on a worker's responses, through the
 //! in-process gRPC endpoint on the in-memory store (`payload-admission-limits`,
 //! Property 3).
 //!
@@ -7,9 +7,9 @@
 //! while the call succeeds, by task token or by id; a failure is replaced by a
 //! server failure whose cause is the original truncated, for an activity or a
 //! workflow task; last heartbeat details are dropped
-//! (`service/frontend/workflow_handler.go:1231-1245, 1406-1435, 1510-1540,
-//! 1603-1640, 1705-1735, 1804-1838, 1927-1962, 2012-2040, 2112-2145 @
-//! v1.31.0`). Within the limit, nothing changes.
+//! (`service/frontend/workflow_handler.go:1285-1299, 1460-1489, 1567-1597,
+//! 1660-1697, 1765-1795, 1864-1898, 1990-2025, 2076-2104, 2179-2212 @
+//! v1.32.0`). Within the limit, nothing changes.
 
 use std::collections::BTreeMap;
 

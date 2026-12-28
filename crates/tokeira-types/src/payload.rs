@@ -48,7 +48,7 @@ pub struct Payload {
     /// dereferences these; they round-trip opaquely and feed the
     /// execution's external-payload statistics
     /// (`CalculateExternalPayloadSize`,
-    /// service/history/workflow/external_payload_size.go @ v1.31.0).
+    /// service/history/workflow/external_payload_size.go @ v1.32.0).
     ///
     /// NOTE: no `skip_serializing_if` — payloads persist through the DSQL
     /// postcard codec, which is positional: a field skipped on encode but

@@ -2,7 +2,7 @@
 //!
 //! The kernel records raw/effective Temporal Priority metadata on declarative
 //! dispatch effects. This module is the first delivery-policy boundary: it
-//! resolves stock defaults, clips public values to the configured v1.31.0
+//! resolves stock defaults, clips public values to the configured v1.32.0
 //! bands, assigns queue-local fair passes, and allocates deterministic
 //! insertion tie-breakers. The resulting [`DeliveryOrder`] is disposable
 //! policy metadata; workflow state and history remain authoritative.
@@ -22,7 +22,7 @@ use tokeira_types::QueueKey;
 
 use crate::task_queue_config::TaskQueueConfigEntry;
 
-/// Number of priority bands enabled by v1.31.0's stock configuration.
+/// Number of priority bands enabled by v1.32.0's stock configuration.
 pub const PRIORITY_LEVELS: i32 = 5;
 /// Priority band used when a task supplies zero or no priority key.
 pub const DEFAULT_PRIORITY_KEY: i32 = 3;
@@ -59,7 +59,7 @@ pub enum PriorityValidationError {
 /// Validate raw public Priority without resolving its zero/empty markers.
 ///
 /// Error text and the 64-byte boundary follow
-/// `common/priorities/priority_util.go @ v1.31.0`.
+/// `common/priorities/priority_util.go @ v1.32.0`.
 pub fn validate_priority(priority: Option<&Priority>) -> Result<(), PriorityValidationError> {
     let Some(priority) = priority else {
         return Ok(());
@@ -79,10 +79,10 @@ pub fn validate_priority(priority: Option<&Priority>) -> Result<(), PriorityVali
 /// Resolve delivery defaults, clipping, and task-queue weight precedence.
 ///
 /// The queue override wins over a positive task weight, then weight defaults to
-/// one. The effective range follows the public proto contract; v1.31.0's stride
+/// one. The effective range follows the public proto contract; v1.32.0's stride
 /// calculation independently floors stride at one, producing the same upper
 /// scheduling bound (`service/matching/fairness_util.go` and
-/// `fair_task_writer.go @ v1.31.0`).
+/// `fair_task_writer.go @ v1.32.0`).
 ///
 /// A weight that is not a number counts as one, like zero and a negative weight. This
 /// differs from v1.32.0 on purpose. There it ends at the smallest stride, so its tasks
@@ -180,7 +180,7 @@ pub trait DeliveryModeProvider: Send + Sync + 'static {
 
 /// Typed startup policy for queue-local delivery.
 ///
-/// Priority remains part of the pinned v1.31.0 baseline, so production
+/// Priority remains part of the pinned v1.32.0 baseline, so production
 /// construction supplies only the separately gated User Fairness choice.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StaticDeliveryPolicy {
@@ -373,9 +373,9 @@ impl DeliveryOrdering {
 
     /// Advance the service frontier after a task is actually handed out.
     ///
-    /// v1.31.0 bases a newly observed fairness key on the backlog reader's
+    /// v1.32.0 bases a newly observed fairness key on the backlog reader's
     /// acknowledged fair level, not the largest pass merely assigned to queued
-    /// work (`fairTaskWriter.pickPasses @ v1.31.0`). Keeping assignment and
+    /// work (`fairTaskWriter.pickPasses @ v1.32.0`). Keeping assignment and
     /// service separate prevents a late key from being placed behind all
     /// unserved work of an established key.
     pub fn served(&mut self, queue: &QueueKey, order: DeliveryOrder) {

@@ -1,6 +1,6 @@
 //! The `ActivityExecution` root component and the `activity` library.
 //!
-//! Ground truth: `chasm/lib/activity/{activity.go,library.go} @ v1.31.0`. The
+//! Ground truth: `chasm/lib/activity/{activity.go,library.go} @ v1.32.0`. The
 //! component registers under library `activity` with archetype FQN
 //! `"activity.activity"` (Requirement 11.1), maps its status to a lifecycle
 //! (Requirement 11.3), and contributes the `ActivityType` / `ExecutionStatus` /
@@ -205,7 +205,7 @@ impl VisibilityContributor for ActivityExecution {
             // generic `execution_type`/`task_queue` columns the edge exposes under
             // those SA names (design "Record shape"). Caller-supplied custom search
             // attributes remain EAV rows and must be decoded into the projection
-            // snapshot so List/Count can query them (`activity.go @ v1.31.0`).
+            // snapshot so List/Count can query them (`activity.go @ v1.32.0`).
             status_keyword: api_status_name(status).to_owned(),
             lifecycle_state: lifecycle_of(state),
             execution_type: (!state.activity_type.is_empty()).then(|| state.activity_type.clone()),
@@ -266,9 +266,9 @@ fn execution_status_name(status: ActivityStatus) -> &'static str {
 /// so list/count filtering by `ExecutionStatus` matches Temporal's semantics
 /// (Requirement 10.5; `reference/DECISION-visibility-status-keyword.md`).
 ///
-/// Ground-truth: `chasm/lib/activity/activity.go:932 @ v1.31.0` stores
+/// Ground-truth: `chasm/lib/activity/activity.go:2252 @ v1.32.0` stores
 /// `InternalStatusToAPIStatus(status).String()`, where `InternalStatusToAPIStatus`
-/// (`activity.go:594 @ v1.31.0`) collapses `SCHEDULED`/`STARTED`/`CANCEL_REQUESTED`
+/// (`activity.go:1753 @ v1.32.0`) collapses `SCHEDULED`/`STARTED`/`CANCEL_REQUESTED`
 /// → `RUNNING` and passes the terminal statuses through. Querying `ExecutionStatus =
 /// Running` must therefore match a scheduled or started activity.
 fn api_status_name(status: ActivityStatus) -> &'static str {
@@ -470,7 +470,7 @@ mod tests {
     #[test]
     fn visibility_status_keyword_collapses_to_api_status() {
         // The index stores the collapsed API status so `ExecutionStatus = Running`
-        // matches scheduled/started/cancel-requested activities (v1.31.0
+        // matches scheduled/started/cancel-requested activities (v1.32.0
         // InternalStatusToAPIStatus; reference/DECISION-visibility-status-keyword.md).
         for (internal, expected) in [
             (ActivityStatus::Scheduled, "Running"),

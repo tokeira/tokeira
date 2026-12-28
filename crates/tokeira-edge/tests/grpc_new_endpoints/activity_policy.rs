@@ -96,8 +96,8 @@ async fn schedule(initial_years: i64, attempts: i32) -> (Option<tonic::Status>, 
 #[tokio::test]
 async fn wrapped_activity_maximum_fails_workflow_task() {
     // Default-before-Validate produces a negative maximum and the command cause
-    // (common/retrypolicy/retry_policy.go:49-50,76-77;
-    // service/history/api/command_attr_validator.go:81,123-125 @ v1.31.0).
+    // (common/retrypolicy/retry_policy.go:93-94,120-121;
+    // service/history/api/command_attr_validator.go:81,128-130 @ v1.32.0).
     let (error, events) = schedule(3, 0).await;
     let message = "BadScheduleActivityAttributes: invalid MaximumInterval set on retry policy: negative duration";
     let error = error.unwrap();
@@ -125,8 +125,8 @@ async fn wrapped_activity_maximum_fails_workflow_task() {
 #[tokio::test]
 async fn one_attempt_records_two_hundred_year_maximum() {
     // Validate's one-attempt exception bypasses the cap, and history records the
-    // defaulted policy (common/retrypolicy/retry_policy.go:65-69;
-    // service/history/historybuilder/event_factory.go:245 @ v1.31.0).
+    // defaulted policy (common/retrypolicy/retry_policy.go:109-113;
+    // service/history/historybuilder/event_factory.go:247 @ v1.32.0).
     let (error, events) = schedule(2, 1).await;
     assert!(error.is_none(), "{error:?}");
     let scheduled: Vec<_> = events

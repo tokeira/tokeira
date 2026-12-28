@@ -1429,7 +1429,7 @@ async fn staged_start_rejects_unregistered_key_before_sizes() {
 }
 
 /// With a namespace handle the refusal names the namespace, as the public
-/// start's does (`common/searchattribute/mapper.go:173-207 @ v1.31.0`).
+/// start's does (`common/searchattribute/mapper.go:185-219 @ v1.32.0`).
 #[tokio::test]
 async fn staged_start_names_the_namespace_in_the_unregistered_key_refusal() {
     use crate::namespace_cache::{InMemoryNamespaceCache, NamespaceCache, ResolvedNamespace};
@@ -1454,8 +1454,8 @@ async fn staged_start_names_the_namespace_in_the_unregistered_key_refusal() {
 }
 
 /// An unregistered key outranks the key count
-/// (`chasm/lib/activity/validator.go:248-271`;
-/// `common/searchattribute/mapper.go:173-207 @ v1.31.0`).
+/// (`chasm/lib/activity/validator.go:296-319`;
+/// `common/searchattribute/mapper.go:185-219 @ v1.32.0`).
 #[tokio::test]
 async fn staged_start_rejects_unregistered_key_before_key_count() {
     let mut request = staged_request();

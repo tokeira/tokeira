@@ -121,28 +121,28 @@ pub const WORKFLOW_TASK_COMPLETED_TOTAL: &str = "tokeira_runtime_workflow_task_c
 pub const WORKFLOW_TASK_TIMED_OUT_TOTAL: &str = "tokeira_runtime_workflow_task_timed_out_total";
 /// Workflow-task starts whose recorded Advice suggested continue-as-new, one
 /// increment per reason (`WorkflowSuggestContinueAsNewCount`,
-/// `workflow_task_state_machine.go:539-548 @ v1.31.0`).
+/// `workflow_task_state_machine.go:551-560 @ v1.32.0`).
 pub const WORKFLOW_SUGGEST_CONTINUE_AS_NEW_TOTAL: &str =
     "tokeira_runtime_workflow_suggest_continue_as_new_total";
 /// Speculative workflow task that MATERIALIZED into history (worker returned
 /// commands, heartbeat, interleaved events, or an update acceptance) — the
 /// bridge renames this to Temporal's `speculative_workflow_task_commits`
-/// (metric_defs.go:940 @ v1.31.0; spec speculative-wft M.1).
+/// (metric_defs.go:998 @ v1.32.0; spec speculative-wft M.1).
 pub const SPECULATIVE_WFT_COMMITS_TOTAL: &str =
     "tokeira_runtime_speculative_workflow_task_commits_total";
 /// Speculative workflow task that was DISCARDED without a trace (rejection-only
 /// completion in the drop window) — renamed to Temporal's
-/// `speculative_workflow_task_rollbacks` (metric_defs.go:941 @ v1.31.0).
+/// `speculative_workflow_task_rollbacks` (metric_defs.go:999 @ v1.32.0).
 pub const SPECULATIVE_WFT_ROLLBACKS_TOTAL: &str =
     "tokeira_runtime_speculative_workflow_task_rollbacks_total";
 /// One in-memory speculative-WFT timer task processed — renamed to Temporal's
 /// generic `task_requests`, tagged `operation=TimerActiveTaskSpeculative
-/// WorkflowTaskTimeout` (queues/metrics.go:93-97 @ v1.31.0).
+/// WorkflowTaskTimeout` (queues/metrics.go:93-97 @ v1.32.0).
 pub const SPECULATIVE_TIMER_TASK_REQUESTS_TOTAL: &str =
     "tokeira_runtime_speculative_timer_task_requests_total";
 /// A speculative workflow task that timed out on its START-to-close deadline —
 /// renamed to Temporal's `start_to_close_timeout`, same operation tag
-/// (metric_defs.go:964 + timer_queue_active_task_executor.go:424-437 @ v1.31.0).
+/// (metric_defs.go:1023 + timer_queue_active_task_executor.go:429-442 @ v1.32.0).
 pub const SPECULATIVE_START_TO_CLOSE_TIMEOUT_TOTAL: &str =
     "tokeira_runtime_speculative_start_to_close_timeout_total";
 pub const ACTIVITY_TASK_STARTED_TOTAL: &str = "tokeira_runtime_activity_task_started_total";
@@ -196,8 +196,8 @@ pub const WORKER_COMPUTE_METRIC_LABEL_KEYS: &[(&str, &[&str])] = &[
 ];
 
 // Outbound Nexus requests the runtime (history-service analogue) makes on a caller's
-// behalf. v1.31.0 records these in the history service (`OutboundRequestCounter`,
-// `components/nexusoperations/executors.go:320-331 @ v1.31.0`); tokeira observes them at two
+// behalf. v1.32.0 records these in the history service (`OutboundRequestCounter`,
+// `components/nexusoperations/executors.go:318-329 @ v1.32.0`); tokeira observes them at two
 // sites that both record this one metric — the External-endpoint HTTP `start_operation` in
 // the publisher, and the worker-endpoint StartOperation resolved by a worker's
 // `RespondNexusTask{Completed,Failed}` at the edge (which calls these helpers across the
@@ -914,7 +914,7 @@ pub fn record_nexus_unsent_task(reason: &'static str) {
 }
 
 /// Record the wall-clock latency of one outbound Nexus request (`OutboundRequestLatency`,
-/// `executors.go:331 @ v1.31.0`).
+/// `executors.go:329 @ v1.32.0`).
 pub fn record_nexus_outbound_latency(namespace: &str, method: &str, duration: std::time::Duration) {
     histogram!(
         NEXUS_OUTBOUND_LATENCY_SECONDS,
@@ -1038,14 +1038,14 @@ pub fn record_workflow_task_timed_out(outcome: OutcomeLabel) {
     counter!(WORKFLOW_TASK_TIMED_OUT_TOTAL, "outcome" => outcome.as_str()).increment(1);
 }
 
-/// v1.31.0's `metrics.TaskTypeTimerActiveTaskSpeculativeWorkflowTaskTimeout`
-/// operation tag (metric_defs.go:597 @ v1.31.0), the value the corpus filters
+/// v1.32.0's `metrics.TaskTypeTimerActiveTaskSpeculativeWorkflowTaskTimeout`
+/// operation tag (metric_defs.go:608 @ v1.32.0), the value the corpus filters
 /// the timer-task metrics on.
 const SPECULATIVE_TIMER_OPERATION: &str = "TimerActiveTaskSpeculativeWorkflowTaskTimeout";
 
 /// Record a speculative workflow task's commit-vs-rollback outcome at
 /// completion (spec speculative-wft M.1): a materialized task commits, a
-/// dropped (discarded) task rolls back. Count-only — v1.31.0's reason tags are
+/// dropped (discarded) task rolls back. Count-only — v1.32.0's reason tags are
 /// not asserted by the corpus (F4). `namespace` is the namespace NAME, which
 /// the fork's metric bridge filters on.
 pub fn record_speculative_workflow_task_outcome(namespace: &str, committed: bool) {

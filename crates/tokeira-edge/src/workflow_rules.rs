@@ -17,7 +17,7 @@ use tokeira_proto::{
 use tokeira_storage::{RunRepository, WorkflowRuleCreateResult, WorkflowRuleDeleteResult};
 use tokeira_types::{NamespaceId, WorkflowRuleAction, WorkflowRuleRecord, WorkflowRuleTrigger};
 
-/// v1.31.0 namespace registry limit (`common/dynamicconfig/constants.go @ v1.31.0`).
+/// v1.32.0 namespace registry limit (`common/dynamicconfig/constants.go @ v1.32.0`).
 const MAX_RULES_PER_NAMESPACE: usize = 10;
 
 /// Failures returned by the durable workflow-rule registry.

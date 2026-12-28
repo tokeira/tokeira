@@ -23,11 +23,11 @@
 //! standalone-activity RPCs do not exist in any published SDK yet (their vendored
 //! protos predate the surface), so there is nothing to build against downstream.
 //! This driver uses the generated `WorkflowServiceClient` from `tokeira-proto`
-//! (vendored API v1.62.11) — still a genuine over-the-wire consumer.
+//! (vendored API v1.63.5) — still a genuine over-the-wire consumer.
 //!
-//! Server prerequisite: standalone activities must be enabled on the server
-//! (`policy.compatibility.enable_standalone_activities = true`); with the gate off
-//! every SA RPC answers `UNIMPLEMENTED`, matching the `v1.31.0` baseline.
+//! Server prerequisite: standalone activities must not be turned off on the server
+//! (`policy.compatibility.enable_standalone_activities`, true by default); with the
+//! gate off every SA RPC answers `UNIMPLEMENTED`, as v1.32.0 does.
 
 mod config;
 

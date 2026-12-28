@@ -1160,7 +1160,7 @@ pub fn workflow_state_encoded_len(state: &WorkflowState) -> Result<usize> {
 /// The measured state of `run-growth-limits` (criterion 2.9): the state's
 /// encoded size less each activity's retired input and header fields, which
 /// encode as one byte each. The input and header live only in history, as in
-/// v1.31.0, so neither counts (`activity-inputs-from-history` criterion 2.8).
+/// v1.32.0, so neither counts (`activity-inputs-from-history` criterion 2.8).
 pub fn measured_state_len(encoded_state_len: usize, state: &WorkflowState) -> Result<usize> {
     Ok(encoded_state_len.saturating_sub(
         state
@@ -2260,7 +2260,7 @@ fn varint_len(value: u64) -> usize {
 ///
 /// Both stores add this number to the run's History Size in the commit that writes
 /// the batch, so the statistic has exactly one definition
-/// (`ExecutionStats.HistorySize` in `mutable_state_impl.go:6610-6616 @ v1.31.0` is
+/// (`ExecutionStats.HistorySize` in `mutable_state_impl.go:7134-7140 @ v1.32.0` is
 /// likewise the store's own encoded size).
 pub fn history_batch_encoded_len(events: &[HistoryEvent]) -> Result<i64> {
     let encoded = encode_history_events(events)?;

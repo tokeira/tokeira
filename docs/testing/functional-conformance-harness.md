@@ -1,7 +1,7 @@
 # Functional conformance harness (Tier 2)
 
 Tokeira's strongest conformance signal: Temporal's own functional Go test corpus, run **unmodified**
-and pinned at the `TEMPORAL_SERVER_COMPAT` tag (currently `v1.31.0`), over the real gRPC wire against
+and pinned at the `TEMPORAL_SERVER_COMPAT` tag (currently `v1.32.0`), over the real gRPC wire against
 a running `tokeirad`. If Temporal's server-grade behavioural assertions pass against Tokeira, the
 behaviour is conformant by Temporal's own definition — not ours.
 
@@ -48,7 +48,7 @@ outcomes against the compatibility matrix to produce the classified coverage rep
 ## Prerequisites
 
 - A built `tokeirad` binary (`cargo build -p tokeirad` → `target/debug/tokeirad`).
-- A checkout of the pinned Temporal fork on the `tokeira/conformance-v1.31.0` branch (sibling repo).
+- A checkout of the pinned Temporal fork on the `tokeira/conformance-v1.32.0` branch (sibling repo).
 - Go toolchain (the fork builds with `-tags test_dep`).
 
 ## Running
@@ -57,8 +57,8 @@ All commands below run from the **fork** checkout unless noted. `<tokeira-worksp
 this repository; `<temporal-fork>` is the pinned Temporal fork checkout.
 
 **Go toolchain.** Runs use the version the corpus's `go.mod` requires (matching
-`TEMPORAL_SERVER_COMPAT`) — currently **`go1.26.2`** — not whatever `go` is first on PATH. The run-all
-runner pins it explicitly (`GOTOOLCHAIN=go1.26.2`) for every `go test` it spawns; set the same env for
+`TEMPORAL_SERVER_COMPAT`) — currently **`go1.26.8`** — not whatever `go` is first on PATH. The run-all
+runner pins it explicitly (`GOTOOLCHAIN=go1.26.8`) for every `go test` it spawns; set the same env for
 any manual command below.
 
 **Out-of-scope skips.** A small, curated set of corpus tests touches an internal surface the Shape-2
@@ -81,7 +81,7 @@ is silently dropped.
 # 1. Build tokeirad (this Tokeira workspace)
 cargo build -p tokeirad   # binary: target/debug/tokeirad
 
-# 2. Run the full corpus (fork workspace, branch tokeira/conformance-v1.31.0).
+# 2. Run the full corpus (fork workspace, branch tokeira/conformance-v1.32.0).
 #    Either let the harness boot tokeirad via TOKEIRA_BIN, or point it at an
 #    already-running frontend via TOKEIRA_CONFORMANCE_FRONTEND_ADDR.
 TOKEIRA_BIN=<tokeira-workspace>/target/debug/tokeirad \
@@ -116,7 +116,7 @@ so the manual run matches the runner (omit `-skip` to see the out-of-scope tests
 
 ```bash
 TOKEIRA_CONFORMANCE_FRONTEND_ADDR=127.0.0.1:7233 \
-GOTOOLCHAIN=go1.26.2 \
+GOTOOLCHAIN=go1.26.8 \
   go test -tags test_dep -count=1 -run '^TestCronTestSuite$' ./tests/ -v
 ```
 

@@ -294,7 +294,7 @@ proptest! {
             let fixture = Fixture::new(data, true, false, false).await;
             let first = fixture.poll().await;
             fixture.runtime.fail_activity_task(first.token, Payload::new(Vec::new()), crate::retry::ActivityFailure::Other, None, None, request_context(fixture.runtime.clock.now())).await.unwrap();
-            // A retry needs a positive interval (service/history/workflow/retry.go:100-107 @ v1.31.0).
+            // A retry needs a positive interval (service/history/workflow/retry.go:99-106 @ v1.32.0).
             tokio::time::advance(std::time::Duration::from_nanos(1)).await;
             let current = fixture.state().await;
             let task = activity_dispatch_task(current.run_key, &current, &current.activities["activity"]);
@@ -426,7 +426,7 @@ proptest! {
                     prop_assert_eq!(started.input, fixture.input.clone()); prop_assert_eq!(started.header, fixture.header.clone());
                     let after = fixture.state().await;
                     // Retry-policy starts stay transient; appending a real start converts a scheduled speculative task.
-                    // service/history/workflow/mutable_state_impl.go @ v1.31.0.
+                    // service/history/workflow/mutable_state_impl.go @ v1.32.0.
                     prop_assert_eq!(after.pending_workflow_task.as_ref().unwrap().task_type, if retry { tokeira_kernel::WorkflowTaskType::Speculative } else { tokeira_kernel::WorkflowTaskType::Normal });
                     if retry { prop_assert_eq!(after.last_event_id, speculative.last_event_id); }
                     prop_assert!(after.buffered_events.is_empty());
@@ -512,7 +512,7 @@ proptest! {
             let heartbeat = Payloads(vec![Payload::new(data)]);
             fixture.runtime.record_activity_heartbeat(token.clone(), Some(heartbeat.clone()), None).await.unwrap();
             fixture.runtime.fail_activity_task(token, Payload::new(Vec::new()), crate::retry::ActivityFailure::Other, None, None, request_context(fixture.runtime.clock.now())).await.unwrap();
-            // service/history/workflow/retry.go:100-107 @ v1.31.0 requires a positive retry interval.
+            // service/history/workflow/retry.go:99-106 @ v1.32.0 requires a positive retry interval.
             tokio::time::advance(std::time::Duration::from_nanos(1)).await;
             if reset_heartbeat {
                 let now = fixture.runtime.clock.now();

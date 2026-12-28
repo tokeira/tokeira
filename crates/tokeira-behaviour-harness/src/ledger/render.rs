@@ -44,7 +44,7 @@ fn support(evidence: &Evidence) -> String {
 
 fn decisions(ledger: &Ledger, catalog: &RuleCatalog) -> String {
     let mut result = String::from(
-        "| Decision | Area | v1.31.0 branches and source | Tokeira counterpart | Comparison tests and outcomes | Model support | Verdict (provisional) | Reason | Run provenance |\n|---|---|---|---|---|---|---|---|---|\n",
+        "| Decision | Area | v1.32.0 branches and source | Tokeira counterpart | Comparison tests and outcomes | Model support | Verdict (provisional) | Reason | Run provenance |\n|---|---|---|---|---|---|---|---|---|\n",
     );
     let mut rules: Vec<_> = catalog.rules.iter().collect();
     rules.sort_by(|a, b| a.key.cmp(&b.key));
@@ -143,9 +143,9 @@ fn rpcs(ledger: &Ledger) -> Result<String, LedgerError> {
         output.push_str(&format!(
             "\n**{}: {} methods.**\n\n",
             if newer {
-                "Newer vendored wire, outside v1.31.0 target"
+                "Newer vendored wire, outside v1.32.0 target"
             } else {
-                "v1.31.0 target surface"
+                "v1.32.0 target surface"
             },
             rows.len()
         ));

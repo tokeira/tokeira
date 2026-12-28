@@ -357,8 +357,8 @@ pub(crate) fn build_successor_start(
                 .ok_or_else(|| anyhow!("retry successor has no retry policy"))?;
             // handleRetry supplies no result, while run-timeout retry carries the
             // started result (service/history/api/respondworkflowtaskcompleted/
-            // workflow_task_completed_handler.go:1354-1364 and
-            // service/history/timer_queue_active_task_executor.go:743-754 @ v1.31.0).
+            // workflow_task_completed_handler.go:1466-1476 and
+            // service/history/timer_queue_active_task_executor.go:750-761 @ v1.32.0).
             let last_result = (*cause == SuccessorCause::RunTimeout)
                 .then(|| started.last_completion_result.clone())
                 .flatten();
@@ -379,7 +379,7 @@ pub(crate) fn build_successor_start(
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("cron successor has no original schedule"))?;
             // A successful empty result is still this run's result. Only failure/
-            // timeout inherits the started result (handleCron @ v1.31.0).
+            // timeout inherits the started result (handleCron @ v1.32.0).
             let last_result = if failure.is_some() {
                 started.last_completion_result.clone()
             } else {
@@ -395,7 +395,7 @@ pub(crate) fn build_successor_start(
     };
     // Delay evaluation and successor creation have separate clocks in
     // handleRetry/handleCron (service/history/api/respondworkflowtaskcompleted/
-    // workflow_task_completed_handler.go @ v1.31.0). Preserve that separation:
+    // workflow_task_completed_handler.go @ v1.32.0). Preserve that separation:
     // reusing the close timestamp would regress our timestamp-derived TaskIds
     // when the new run's event ids restart at one. The lane freezes this clock
     // before its OCC loop, so retries and size fallback retain the same start.
@@ -551,7 +551,7 @@ fn build_continue_as_new_start(
             // and priority into continue-as-new start
             // requests so run-chain completion and
             // scheduling intent survive the hop
-            // (`service/history/workflow/mutable_state_impl.go:2480,2573 @ v1.31.0`).
+            // (`service/history/workflow/mutable_state_impl.go:2655,2757 @ v1.32.0`).
             completion_callbacks: new_state.completion_callbacks.clone(),
             // The summary and details describe the start that set them, so no
             // later run gets them

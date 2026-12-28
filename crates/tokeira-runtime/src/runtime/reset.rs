@@ -26,7 +26,7 @@ use crate::{
 impl<R: RunRepository + 'static> TokeiraRuntime<R> {
     /// Return only after the complete reset branch and every affected current/base
     /// mutation are durably published. A retry deduplicates against the current
-    /// execution, matching resetworkflow/api.go @ v1.31.0.
+    /// execution, matching resetworkflow/api.go @ v1.32.0.
     ///
     /// A base named by run id resets even when the workflow has no current run
     /// (the current run was deleted): the publication expects no current run and
@@ -495,7 +495,7 @@ fn reset_participant(
     if terminate && state.is_open() {
         // Temporal marks the terminating current run WorkflowWasReset and
         // suppresses close callbacks only when it also has a reset redirect
-        // (mutable_state_impl.go:processCloseCallbacks @ v1.31.0). The base's
+        // (mutable_state_impl.go:processCloseCallbacks @ v1.32.0). The base's
         // redirect is installed by this same publication; an unrelated current
         // without a redirect still owns its terminal callbacks.
         let callbacks = (is_base

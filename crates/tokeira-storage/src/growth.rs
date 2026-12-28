@@ -28,11 +28,11 @@ pub(crate) struct CommitMeasures {
     pub batch_size: usize,
 }
 
-/// Check a commit against its growth limits in v1.31.0's order: the History
+/// Check a commit against its growth limits in v1.32.0's order: the History
 /// Size, the event count and the measured state for a commit that leaves an
-/// existing run open (`context.go:406-463 @ v1.31.0`), then the history batch
+/// existing run open (`context.go:666-723 @ v1.32.0`), then the history batch
 /// for any commit (`common/persistence/history_manager.go:362-373 @
-/// v1.31.0`). Returns the first breach.
+/// v1.32.0`). Returns the first breach.
 pub(crate) fn check_commit(
     run_key: RunKey,
     transition: &Transition,
@@ -42,7 +42,7 @@ pub(crate) fn check_commit(
         return Ok(());
     };
     // A run's first write, and a write that closes the run or continues it as
-    // a new run, aren't checked (`context.go:465-481 @ v1.31.0`).
+    // a new run, aren't checked (`context.go:725-741 @ v1.32.0`).
     if transition.expected_seq != TransitionSeq::ZERO && transition.next_state.status.is_open() {
         check_open_run(run_key, transition, &limits, &measures)?;
     }
@@ -62,8 +62,8 @@ fn check_open_run(
     measures: &CommitMeasures,
 ) -> Result<(), RunLimitExceeded> {
     // The stored size before this write, so the write that crosses the limit
-    // succeeds and the next one is refused (`context.go:1019-1038`;
-    // `common/persistence/execution_manager.go:149 @ v1.31.0`).
+    // succeeds and the next one is refused (`context.go:1305-1324`;
+    // `common/persistence/execution_manager.go:188 @ v1.32.0`).
     check(
         run_key,
         RunLimit::HistorySize,
@@ -71,8 +71,8 @@ fn check_open_run(
         limits.history_size_error,
         limits.history_size_warn,
     )?;
-    // The events v1.31.0 numbers before it finishes the write
-    // (`context.go:1057-1076 @ v1.31.0`).
+    // The events v1.32.0 numbers before it finishes the write
+    // (`context.go:1343-1362 @ v1.32.0`).
     let count = transition
         .next_state
         .last_event_id
@@ -110,8 +110,8 @@ fn check(
     Ok(())
 }
 
-/// v1.31.0 logs a write over a warn limit through its throttled logger
-/// (`context.go:1033, 1071, 1108 @ v1.31.0`); this logs at most once a second
+/// v1.32.0 logs a write over a warn limit through its throttled logger
+/// (`context.go:1319, 1357, 1398 @ v1.32.0`); this logs at most once a second
 /// for each limit.
 fn warn_throttled(run_key: RunKey, limit: RunLimit, value: usize, warn: usize) {
     static LAST_LOGGED: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];

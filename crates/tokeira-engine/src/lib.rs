@@ -548,7 +548,7 @@ where
 }
 
 /// Resolves names through the namespace registry's immutable-ID index, including
-/// renamed deletion records (`service/frontend/workflow_handler.go:1222 @ v1.31.0`).
+/// renamed deletion records (`service/frontend/workflow_handler.go:1276 @ v1.32.0`).
 struct CacheNexusNamespaceResolver {
     namespaces: Arc<dyn NamespaceCache>,
 }
@@ -4521,7 +4521,7 @@ impl std::fmt::Debug for EmbeddedStack {
 
 /// Default maximum identifier length for standalone-activity ids, mirroring
 /// Temporal's `MaxIDLengthLimit` default of `1000` (`common/dynamicconfig` @
-/// v1.31.0). Used to validate standalone-activity ids at the edge.
+/// v1.32.0). Used to validate standalone-activity ids at the edge.
 const DEFAULT_MAX_ID_LENGTH: usize = 1000;
 
 const SCHEMA_PREPARE_POLL_INTERVAL: StdDuration = StdDuration::from_secs(2);
@@ -5961,7 +5961,7 @@ where
     // Keep the compatibility ID for an upgraded store unless a retained
     // tombstone already owns it. Reusing the name must never alias the runs
     // being reclaimed; ordinary registration also allocates a fresh UUID
-    // (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    // (`service/frontend/namespace_handler.go:190 @ v1.32.0`).
     if namespaces.load("default").await?.is_none() {
         let default_namespace = if namespaces
             .load_by_id(&default_namespace.namespace_id.0.to_string())
@@ -5975,7 +5975,7 @@ where
         namespaces.ensure_namespace(default_namespace).await?;
     }
     // The registry must include tombstones before serving. A failed enumeration
-    // aborts startup (`common/namespace/nsregistry/registry.go:223-227,542-553 @ v1.31.0`).
+    // aborts startup (`common/namespace/nsregistry/registry.go:236-240,558-569 @ v1.32.0`).
     namespaces
         .hydrate()
         .await
@@ -6910,9 +6910,9 @@ where
     // Wire the standalone-activity (CHASM) bridge onto the gRPC adapter: a CHASM
     // engine over the backend's node repository, an activity-library registry, and
     // a shared dispatch queue the engine routes committed dispatch tasks into and a
-    // worker poll drains. The enable gate is operator config — off by default, so an
-    // unconfigured server matches the `v1.31.0` baseline (RPCs answer
-    // `UNIMPLEMENTED`); enabling it is a declared deviation (`AGENTS §8`).
+    // worker poll drains. The enable gate is operator config, on by default as in
+    // `v1.32.0` (`chasm/lib/activity/config.go:11-15`); turned off, the RPCs answer
+    // `UNIMPLEMENTED`.
     let (activity_bridge, chasm_engine) = {
         // Capture what the visibility repair scanner needs before the engine consumes
         // the node repo + registry: the activity id selects the legacy evaluator;
@@ -8081,7 +8081,7 @@ impl ConnectionHeadroom for DsqlConnectionHeadroom {
 }
 
 /// Resolves each request name through the registry before looking up its runs
-/// (`service/frontend/workflow_handler.go:546,915 @ v1.31.0`). Names are mutable;
+/// (`service/frontend/workflow_handler.go:556,969 @ v1.32.0`). Names are mutable;
 /// repository keys always use the immutable ID from that record.
 struct StoreExecutionResolver<R> {
     repo: Arc<R>,
@@ -8339,7 +8339,7 @@ where
                                     // `LastWorkerIdentity = StartedIdentity`, falling
                                     // back to `RetryLastWorkerIdentity` when empty and
                                     // a retry policy exists (`GetPendingActivityInfo`,
-                                    // workflow/activity.go:159-166 @ v1.31.0).
+                                    // workflow/activity.go:150-157 @ v1.32.0).
                                     let started = activity
                                         .started_identity
                                         .clone()
@@ -8396,8 +8396,8 @@ where
                     status: state.status,
                     start_time: Some(state.started_at),
                     close_time: state.closed_at,
-                    // v1.31.0 ExecutionTime = this run's StartTime + FirstWorkflowTaskBackoff
-                    // (mutable_state_impl.go:2859) — NOT the chain's first-run start. tokeira
+                    // v1.32.0 ExecutionTime = this run's StartTime + FirstWorkflowTaskBackoff
+                    // (mutable_state_impl.go:3061) — NOT the chain's first-run start. tokeira
                     // carries that backoff (client start delay / workflow-retry backoff) as
                     // `workflow_start_delay`; TestWorkflowRetry asserts start + backoff per attempt.
                     execution_time: deadline_after(
@@ -8410,7 +8410,7 @@ where
                         workflow_run_timeout: timing.run,
                         default_workflow_task_timeout: state.workflow_task_timeout,
                         // Describe returns start-event metadata verbatim, even after later
-                        // transitions (`describeworkflow/api.go:98-110 @ v1.31.0`). The kernel
+                        // transitions (`describeworkflow/api.go:102-114 @ v1.32.0`). The kernel
                         // summary is replayed from that event, so no history scan is needed here.
                         user_metadata: state.user_metadata.map(|metadata| {
                             tokeira_edge::translate::UserMetadata {

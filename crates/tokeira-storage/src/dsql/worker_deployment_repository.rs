@@ -39,8 +39,8 @@ impl DsqlWorkerDeploymentRepository {
     /// The generation lives in `worker_deployment_token_seq`, which is never
     /// deleted, so it survives delete-then-recreate of the deployment row. This
     /// is what guarantees a recreated deployment never reuses a prior token —
-    /// mirroring v1.31.0's strictly-increasing timestamp token
-    /// (`service/worker/workerdeployment/workflow.go:248,502 @ v1.31.0`).
+    /// mirroring v1.32.0's strictly-increasing timestamp token
+    /// (`service/worker/workerdeployment/workflow.go:294,548 @ v1.32.0`).
     async fn advance_token_generation(
         tx: &mut sqlx::PgConnection,
         namespace_id: NamespaceId,

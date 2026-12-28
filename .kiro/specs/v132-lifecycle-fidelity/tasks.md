@@ -1693,7 +1693,7 @@ suites on `tokeira/conformance-v1.32.0` three times against `tokeirad` built wit
   2868-2894 @ v1.32.0`). This aligns the design with the existing implementation.
 - Task 1.19 completed on 2026-09-29. The target suites' measured outcomes and build
   validation
-  are recorded in the [readiness ledger](../../../docs/readiness/conformance.md#temporal-v1320-successor-verification).
+  are recorded in the [readiness ledger](../../../docs/readiness/conformance.md#temporal-v1320-verification).
   Update-with-start had deadlocked in the fork's metrics capture shim after
   the correct total-update-limit rejection: the corpus opens a second capture
   while retaining the failed request's first capture until cleanup

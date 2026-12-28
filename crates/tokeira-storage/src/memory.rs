@@ -256,9 +256,9 @@ struct StoreState {
     ///
     /// The conflict token must increase monotonically across the entire
     /// lifetime of a deployment *name*, including delete-then-recreate. In
-    /// v1.31.0 the token is `workflow.Now(ctx).MarshalBinary()` of the
-    /// deployment entity workflow (`service/worker/workerdeployment/workflow.go:248,502
-    /// @ v1.31.0`); a recreated deployment runs a fresh entity workflow and so
+    /// v1.32.0 the token is `workflow.Now(ctx).MarshalBinary()` of the
+    /// deployment entity workflow (`service/worker/workerdeployment/workflow.go:294,548
+    /// @ v1.32.0`); a recreated deployment runs a fresh entity workflow and so
     /// observes a strictly later time. We model that with a monotonic
     /// generation that survives record deletion — keyed by `DeploymentKey` and
     /// never reset — so a recreated deployment never reuses a prior token.
@@ -716,7 +716,7 @@ struct ActivityDispatchEntry {
     task: DispatchableActivityTask,
     /// Durable eligibility time: the row exists from commit, but delivery
     /// queries surface it only once `dispatch_at <= now` — the persisted
-    /// analog of v1.31.0's activity retry timer firing time.
+    /// analog of v1.32.0's activity retry timer firing time.
     dispatch_at: OffsetDateTime,
     schedule_to_close_timeout: Option<time::Duration>,
     schedule_to_start_timeout: Option<time::Duration>,
@@ -775,8 +775,8 @@ impl StoreState {
     /// Allocate the next conflict token for `key`, advancing the per-key
     /// high-water-mark. The generation is monotonic for the lifetime of the
     /// deployment name and never resets on delete-then-recreate, mirroring the
-    /// strictly-increasing timestamp token of v1.31.0's deployment entity
-    /// workflow (`service/worker/workerdeployment/workflow.go:248,502 @ v1.31.0`).
+    /// strictly-increasing timestamp token of v1.32.0's deployment entity
+    /// workflow (`service/worker/workerdeployment/workflow.go:294,548 @ v1.32.0`).
     fn allocate_deployment_token(&mut self, key: &DeploymentKey) -> ConflictToken {
         let generation = self.deployment_token_hwm.entry(key.clone()).or_insert(0);
         *generation += 1;
@@ -2867,7 +2867,7 @@ impl RunRepository for InMemoryStore {
         {
             // Temporal evicts the earliest expiring entry only when Create needs capacity; an
             // expired entry otherwise remains visible to Describe/List
-            // (`service/frontend/namespace_handler.go @ v1.31.0`).
+            // (`service/frontend/namespace_handler.go @ v1.32.0`).
             rules.remove(&eviction_id);
         }
         if rules.len() >= max_rules {
@@ -3102,9 +3102,9 @@ impl RunRepository for InMemoryStore {
                 .get(&base_run_key)
                 .ok_or_else(|| anyhow::anyhow!("base history not found: {:?}", base_run_key))?;
             // The fork event is the WFT-FINISH event being reset; the successor
-            // branch keeps only the events BEFORE it — v1.31.0 rebuilds mutable
+            // branch keeps only the events BEFORE it — v1.32.0 rebuilds mutable
             // state to `WorkflowTaskFinishEventId - 1`
-            // (`baseRebuildLastEventID`, resetworkflow/api.go:119 @ v1.31.0). The
+            // (`baseRebuildLastEventID`, resetworkflow/api.go:137 @ v1.32.0). The
             // replayed successor thus ends with that WFT still started; the reset
             // flow then fails it with cause ResetWorkflow and re-dispatches.
             let prefix_len = base_history
@@ -3157,9 +3157,9 @@ impl RunRepository for InMemoryStore {
             .original_execution_run_id
             .or(Some(base_state.run_id));
         // The successor's run/execution-timeout windows restart at reset time:
-        // v1.31.0's resetter calls `RefreshExpirationTimeoutTask`, which
+        // v1.32.0's resetter calls `RefreshExpirationTimeoutTask`, which
         // re-anchors BOTH expirations at now + timeout
-        // (mutable_state_impl.go:8417 @ v1.31.0) — the replayed prefix's
+        // (mutable_state_impl.go:9081 @ v1.32.0) — the replayed prefix's
         // original timestamps must not leave the successor born expired
         // (TestResetWorkflowAfterTimeout resets well past the base's 1s
         // window and still expects a usable successor). Tokeira's sweep
@@ -3354,8 +3354,8 @@ impl RunRepository for InMemoryStore {
 
         // The final transaction makes the successor visible and current, only
         // while the pointer names the run it named when the reset was admitted
-        // (v1.31.0 asserts the same, `assertRunIDAndUpdateCurrentExecution`,
-        // common/persistence/sql/execution_util.go:966-1009 @ v1.31.0).
+        // (v1.32.0 asserts the same, `assertRunIDAndUpdateCurrentExecution`,
+        // common/persistence/sql/execution_util.go:966-1010 @ v1.32.0).
         tokio::task::yield_now().await;
         let mut store = self.inner.lock().await;
         store.check_fence(&fence)?;
@@ -5345,12 +5345,12 @@ mod tests {
 
     #[tokio::test]
     async fn worker_deployment_recreate_after_delete_issues_distinct_token() {
-        // v1.31.0 derives the conflict token from the deployment entity
-        // workflow's clock (`service/worker/workerdeployment/workflow.go:248,502
-        // @ v1.31.0`), so a recreated deployment never reuses a prior token. The
+        // v1.32.0 derives the conflict token from the deployment entity
+        // workflow's clock (`service/worker/workerdeployment/workflow.go:294,548
+        // @ v1.32.0`), so a recreated deployment never reuses a prior token. The
         // per-name high-water-mark must not reset to 1 on delete-then-recreate.
         // Conformance: tests/worker_deployment_test.go
-        // TestCreateWorkerDeployment_AfterDelete_CanRecreate @ v1.31.0.
+        // TestCreateWorkerDeployment_AfterDelete_CanRecreate @ v1.32.0.
         let store = InMemoryStore::default();
         let namespace_id = NamespaceId::new();
         let key = deployment_key(namespace_id, "alpha");
@@ -8241,7 +8241,7 @@ mod tests {
         duplicate.next_state.namespace_id = namespace_id;
         duplicate.next_state.workflow_id = workflow_id;
         // Same RUN retrying the same request id — dedupe is run-scoped
-        // (a different run reusing the id is fresh, per v1.31.0's per-run
+        // (a different run reusing the id is fresh, per v1.32.0's per-run
         // request-id space).
         duplicate.next_state.run_id = run_id;
         duplicate.next_state.transition_seq = TransitionSeq(2);
@@ -8396,8 +8396,8 @@ mod tests {
         seed_base_run(&store, base_run_key, base_state.clone(), history).await;
 
         // Fork at the WFT-finish event 4: the successor keeps only events
-        // 1..3 (v1.31.0 rebuilds to `WorkflowTaskFinishEventId - 1`,
-        // resetworkflow/api.go:119) — the reset WFT is still STARTED and the
+        // 1..3 (v1.32.0 rebuilds to `WorkflowTaskFinishEventId - 1`,
+        // resetworkflow/api.go:137) — the reset WFT is still STARTED and the
         // activity/timer it commanded (events 5/6) never happened on this
         // branch.
         let expected = RunRepository::find_latest_run(
@@ -8624,7 +8624,7 @@ mod tests {
         .unwrap();
         assert_eq!(resolved, Some(successor_run_key));
 
-        // The cut is EXCLUSIVE of the fork event (v1.31.0 rebuilds to
+        // The cut is EXCLUSIVE of the fork event (v1.32.0 rebuilds to
         // `WorkflowTaskFinishEventId - 1`): only event 1 survives.
         let history = RunRepository::read_history(&store, successor_run_key, 0, 10)
             .await
@@ -11202,7 +11202,7 @@ mod tests {
     }
 
     /// `run-growth-limits`: both stores check each commit against the limits
-    /// the transition carries, in v1.31.0's order, and write nothing of a
+    /// the transition carries, in v1.32.0's order, and write nothing of a
     /// commit they refuse.
     mod run_growth {
         use tokeira_kernel::limits::{RunGrowthLimits, RunLimit, RunLimitExceeded};
@@ -11261,8 +11261,8 @@ mod tests {
             transition
         }
 
-        /// v1.31.0's outcome for one commit under [`LIMITS`]
-        /// (`context.go:406-463`; `history_manager.go:362-373 @ v1.31.0`).
+        /// v1.32.0's outcome for one commit under [`LIMITS`]
+        /// (`context.go:666-723`; `history_manager.go:362-373 @ v1.32.0`).
         fn v1_31_0_outcome(
             existing: bool,
             open: bool,
@@ -11333,7 +11333,7 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(256))]
 
-            // Feature: run-growth-limits, Property 1: Growth checks match v1.31.0's
+            // Feature: run-growth-limits, Property 1: Growth checks match v1.32.0's
             #[test]
             fn property_1_growth_checks_match_v1_31_0(
                 existing in any::<bool>(),
@@ -11363,7 +11363,7 @@ mod tests {
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]
 
-            // Feature: run-growth-limits, Property 1: Growth checks match v1.31.0's
+            // Feature: run-growth-limits, Property 1: Growth checks match v1.32.0's
             #[test]
             fn property_1_a_refused_commit_writes_nothing(
                 batches in prop::collection::vec(0usize..5, 1..10),
@@ -11555,7 +11555,7 @@ mod tests {
             .expect("refused");
             assert_eq!(breach.limit, RunLimit::HistoryCount);
 
-            // The same event, numbered when v1.31.0 finishes the write, isn't
+            // The same event, numbered when v1.32.0 finishes the write, isn't
             // counted until the next one.
             let mut finishing = next_commit(&state, 1, limits);
             finishing.events_numbered_at_close = 1;

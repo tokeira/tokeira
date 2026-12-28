@@ -879,8 +879,8 @@ proptest! {
 
 #[tokio::test]
 async fn atomic_wire_start_reports_one_transition_and_advances_on_updates() {
-    // Both pinned handlers schedule inside StartExecution
-    // (`chasm/lib/activity/handler.go @ v1.31.0, v1.32.0`).
+    // The handler schedules inside StartExecution
+    // (`chasm/lib/activity/handler.go @ v1.32.0`).
     for callbacks in [false, true] {
         let h = Harness::with_config(ActivityConfig {
             enable_standalone: true,
@@ -1462,7 +1462,7 @@ async fn standalone_inputs_and_reasons_over_the_blob_size_limit_are_refused() {
 // `payload-admission-limits` criteria 2.3 and 2.9: on a standalone activity's
 // start, the input, then the search attributes: an unregistered key, the key
 // count, each key's own faults, and the sizes
-// (`chasm/lib/activity/validator.go:248-271, 344-363 @ v1.31.0`).
+// (`chasm/lib/activity/validator.go:139-173, 296-319 @ v1.32.0`).
 #[tokio::test]
 async fn standalone_start_checks_search_attributes_in_order() {
     let store = tokeira_projection::InMemoryVisibilityStore::default();
@@ -1699,7 +1699,7 @@ async fn oversized_standalone_completion_and_heartbeat_fail_the_activity() {
 // By task token a standalone activity's failure must be an application
 // failure, whatever its size; the refusal fails no activity. By ID any kind is
 // accepted, and a response with no workflow ID goes to the standalone activity
-// (`service/frontend/workflow_handler.go:1767-1848, 1857-1962 @ v1.31.0`).
+// (`service/frontend/workflow_handler.go:1827-1908, 1917-2025 @ v1.32.0`).
 #[tokio::test]
 async fn standalone_failed_responses_check_the_failure_kind_only_by_token() {
     use tokeira_proto::failure::{Failure, failure::FailureInfo};

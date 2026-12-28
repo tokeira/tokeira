@@ -37,12 +37,12 @@ type SubscriptionPause = (
 /// Retains each run's highest delivered history notification, including between
 /// subscribers. Notifications are hints: a poll must subscribe, then read history
 /// again before waiting so a commit before subscription cannot be lost
-/// (`service/history/api/get_workflow_util.go:133-147 @ v1.31.0`).
+/// (`service/history/api/get_workflow_util.go:130-144 @ v1.32.0`).
 ///
 /// The poll retains one receiver and one deadline across wakes. That deadline is
 /// twenty seconds from the first wait, or one second before the caller's deadline
-/// if sooner, floored at no wait (`get_workflow_util.go:192-194` and
-/// `common/contextutil/deadline.go @ v1.31.0`).
+/// if sooner, floored at no wait (`get_workflow_util.go:189-191` and
+/// `common/contextutil/deadline.go @ v1.32.0`).
 #[derive(Clone, Default)]
 pub struct HistoryWaitRegistry {
     #[cfg(test)]
@@ -522,7 +522,7 @@ where
         // This adapter adds long-poll wakeups only. Delegating every authoritative read
         // is essential: falling back to RunRepository's compatibility default would
         // make Worker Deployment drainage report DRAINED while an open pinned run still
-        // exists (`GetVersionDrainageStatus`, client.go @ v1.31.0).
+        // exists (`GetVersionDrainageStatus`, client.go @ v1.32.0).
         self.inner
             .has_open_pinned_workflows(namespace_id, version)
             .await

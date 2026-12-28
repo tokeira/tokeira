@@ -24,10 +24,10 @@ use super::ChasmEngine;
 /// evaluated one execution at a time fired no faster than one commit after another:
 /// about 60 timeouts a second at DSQL's commit latency. A burst of timeouts, such
 /// as a stalled worker fleet's task timeouts, then drained over minutes, and each
-/// timeout fired long after its deadline. v1.31.0 hands due timer tasks to a host
+/// timeout fired long after its deadline. v1.32.0 hands due timer tasks to a host
 /// pool of 512 workers (`history.timerProcessorSchedulerWorkerCount`,
 /// `common/dynamicconfig/constants.go`; `service/history/timer_queue_factory.go`
-/// @ v1.31.0), so one slow timer never queues the others behind it.
+/// @ v1.32.0), so one slow timer never queues the others behind it.
 ///
 /// The bound here is deliberately far lower than 512: each evaluation holds a
 /// storage connection across its commit, and the sweeper shares the connection

@@ -27,17 +27,17 @@ const UNREADABLE_STORED_DATA: &str = "stored data is not readable by this node, 
 /// same data, or a change of the schema, after which DSQL refuses a read too.
 pub(crate) const CONFLICTS_EXHAUSTED: &str = "other changes to the store came first, please retry";
 
-/// The states every call accepts unless v1.31.0 names the call
-/// (`common/rpc/interceptor/namespace_validator.go:53-56 @ v1.31.0`).
+/// The states every call accepts unless v1.32.0 names the call
+/// (`common/rpc/interceptor/namespace_validator.go:54-57 @ v1.32.0`).
 pub const NAMESPACE_STATES_DEFAULT: &[NamespaceState] =
     &[NamespaceState::Registered, NamespaceState::Deprecated];
 
 /// The only state that accepts a call that starts new work
-/// (`common/rpc/interceptor/namespace_validator.go:41-46 @ v1.31.0`).
+/// (`common/rpc/interceptor/namespace_validator.go:42-47 @ v1.32.0`).
 pub const NAMESPACE_STATES_REGISTERED: &[NamespaceState] = &[NamespaceState::Registered];
 
-/// A state as v1.31.0's enum prints it in an error message
-/// (`enums/v1/namespace.pb.go:57-70 @ go.temporal.io/api v1.62.8`).
+/// A state as v1.32.0's enum prints it in an error message
+/// (`enums/v1/namespace.pb.go:57-70 @ go.temporal.io/api v1.63.5`).
 #[must_use]
 fn namespace_state_name(state: NamespaceState) -> &'static str {
     match state {
@@ -48,7 +48,7 @@ fn namespace_state_name(state: NamespaceState) -> &'static str {
 }
 
 /// The refusal message for a namespace in a state the call does not accept
-/// (`serviceerror/namespace_invalid_state.go:26-41 @ go.temporal.io/api v1.62.8`).
+/// (`serviceerror/namespace_invalid_state.go:26-41 @ go.temporal.io/api v1.63.5`).
 #[must_use]
 pub(crate) fn namespace_invalid_state_message(
     state: NamespaceState,
@@ -94,9 +94,9 @@ pub enum EdgeError {
 
     /// An update refused for the run's in-flight update count or in-flight
     /// payload limit. RESOURCE_EXHAUSTED with cause CONCURRENT_LIMIT, scope
-    /// NAMESPACE and v1.31.0's message, which the corpus asserts
+    /// NAMESPACE and v1.32.0's message, which the corpus asserts
     /// (`update/registry.go:398-436`; `TestReturnUpdateInFlightLimitError`,
-    /// `tests/update_workflow_test.go:5806-5858 @ v1.31.0`).
+    /// `tests/update_workflow_test.go:5818-5870 @ v1.32.0`).
     #[error("{0}")]
     ConcurrentLimitExceeded(String),
 
@@ -104,24 +104,24 @@ pub enum EdgeError {
     #[error("aborted: {0}")]
     Aborted(String),
 
-    /// v1.31.0's `consts.ErrWorkflowClosing`: a signal (or update) arrived
+    /// v1.32.0's `consts.ErrWorkflowClosing`: a signal (or update) arrived
     /// while the workflow has a close attempt bouncing off buffered events
     /// with a started WFT retrying it. RESOURCE_EXHAUSTED with cause
     /// BUSY_WORKFLOW, scope NAMESPACE, and this exact message — the corpus
-    /// asserts cause and message verbatim (consts/const.go:62-67 @ v1.31.0).
+    /// asserts cause and message verbatim (consts/const.go:62-67 @ v1.32.0).
     #[error("workflow operation can not be applied because workflow is closing")]
     WorkflowClosing,
 
     /// The run already holds its share of its lane's pending commands.
-    /// v1.31.0's `consts.ErrResourceExhaustedBusyWorkflow`: RESOURCE_EXHAUSTED
+    /// v1.32.0's `consts.ErrResourceExhaustedBusyWorkflow`: RESOURCE_EXHAUSTED
     /// with cause BUSY_WORKFLOW, scope NAMESPACE, and this exact message
-    /// (`service/history/consts/const.go @ v1.31.0`).
+    /// (`service/history/consts/const.go @ v1.32.0`).
     #[error("Workflow is busy.")]
     WorkflowBusy,
 
     /// The run's lane holds its whole budget of pending commands. The shape of
-    /// v1.31.0's `ErrCacheFull`: RESOURCE_EXHAUSTED with cause
-    /// SYSTEM_OVERLOADED and scope SYSTEM (`common/cache/lru.go @ v1.31.0`);
+    /// v1.32.0's `ErrCacheFull`: RESOURCE_EXHAUSTED with cause
+    /// SYSTEM_OVERLOADED and scope SYSTEM (`common/cache/lru.go @ v1.32.0`);
     /// the message is the runtime's own.
     #[error("{0}")]
     LaneOverloaded(String),
@@ -138,31 +138,31 @@ pub enum EdgeError {
     StartRefusedForLoad(String),
 
     /// Storage had no free database connection for the request, which did not
-    /// run. v1.31.0's `ErrPersistenceSystemLimitExceeded`: RESOURCE_EXHAUSTED
+    /// run. v1.32.0's `ErrPersistenceSystemLimitExceeded`: RESOURCE_EXHAUSTED
     /// with cause PERSISTENCE_LIMIT, scope SYSTEM and this exact message
     /// (`common/persistence/persistence_rate_limited_clients.go:23-28
-    /// @ v1.31.0`). Its frontend masks only INTERNAL and UNKNOWN errors, so
+    /// @ v1.32.0`). Its frontend masks only INTERNAL and UNKNOWN errors, so
     /// clients see this status and retry it with backoff.
     #[error("System Persistence Max QPS Reached.")]
     PersistenceLimitExceeded,
 
-    /// v1.31.0's `consts.ErrConsistentQueryBufferExceeded`: a query overflowed
+    /// v1.32.0's `consts.ErrConsistentQueryBufferExceeded`: a query overflowed
     /// the run's consistent-query buffer (capacity 1). RESOURCE_EXHAUSTED with
     /// cause BUSY_WORKFLOW, scope NAMESPACE, and this exact message — the
     /// corpus asserts type and message (consts/const.go:72-77 +
-    /// queryworkflow/api.go:191-194 @ v1.31.0).
+    /// queryworkflow/api.go:191-194 @ v1.32.0).
     #[error(
         "consistent query buffer is full, this may be caused by too many queries and workflow \
          not able to process query fast enough"
     )]
     ConsistentQueryBufferExceeded,
 
-    /// v1.31.0's `serviceerror.WorkflowNotReady`: a query arrived while the
+    /// v1.32.0's `serviceerror.WorkflowNotReady`: a query arrived while the
     /// workflow cannot serve one (closed before any WFT started, first WFT
     /// still pending on backoff past the query deadline, or the WFT stuck
     /// failing). gRPC FAILED_PRECONDITION with a `WorkflowNotReadyFailure`
     /// detail; the guard messages come verbatim from
-    /// queryworkflow/api.go:116-143 @ v1.31.0.
+    /// queryworkflow/api.go:116-143 @ v1.32.0.
     #[error("{0}")]
     WorkflowNotReady(String),
 
@@ -176,9 +176,9 @@ pub enum EdgeError {
         failure: Option<tokeira_types::Payload>,
     },
 
-    /// A query waited out its deadline with no worker answering — v1.31.0's
+    /// A query waited out its deadline with no worker answering — v1.32.0's
     /// frontend rewrite `DeadlineExceeded("query timed out before a worker
-    /// could process it")` (workflow_handler.go:3178-3180).
+    /// could process it")` (workflow_handler.go:3286-3288).
     #[error("query timed out before a worker could process it")]
     QueryTimedOut,
 
@@ -203,8 +203,8 @@ pub enum EdgeError {
     NamespaceNotFound(String),
 
     /// The namespace is in a state the call does not accept. The transport emits
-    /// v1.31.0's message and a typed `NamespaceInvalidStateFailure`
-    /// (`common/rpc/interceptor/namespace_validator.go:359-379 @ v1.31.0`).
+    /// v1.32.0's message and a typed `NamespaceInvalidStateFailure`
+    /// (`common/rpc/interceptor/namespace_validator.go:366-386 @ v1.32.0`).
     #[error("{}", namespace_invalid_state_message(*.state, .allowed))]
     NamespaceInvalidState {
         namespace: String,
@@ -214,14 +214,14 @@ pub enum EdgeError {
 
     /// A registration named an existing namespace. The transport emits a typed
     /// `NamespaceAlreadyExistsFailure`
-    /// (`service/frontend/namespace_handler.go:116-122 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:121-127 @ v1.32.0`).
     #[error("Namespace {} already exists", tokeira_runtime::go_quote::go_quote(.0))]
     NamespaceAlreadyExists(String),
 
     /// The caller is a client that the server knows, at a version outside the range
     /// that it supports. The transport adds a typed `ClientVersionNotSupportedFailure`
     /// (`serviceerror/client_version_not_supported.go:22-62
-    /// @ go.temporal.io/api v1.62.8`).
+    /// @ go.temporal.io/api v1.63.5`).
     #[error(
         "Client version {version} is not supported. Server supports {name} versions: {supported}"
     )]
@@ -234,7 +234,7 @@ pub enum EdgeError {
     /// The caller works only with other server versions. The transport adds a typed
     /// `ServerVersionNotSupportedFailure`
     /// (`serviceerror/server_version_not_supported.go:21-50
-    /// @ go.temporal.io/api v1.62.8`).
+    /// @ go.temporal.io/api v1.63.5`).
     #[error(
         "Server version {} is not supported. Client supports server versions: {supported}",
         TEMPORAL_SERVER_COMPAT
@@ -262,8 +262,8 @@ pub enum EdgeError {
     },
 
     /// A start (or signal-with-start) rejected by the workflow-id conflict or
-    /// reuse policy against the incumbent run. Carries v1.31.0's exact
-    /// policy-specific message (`workflow_id_dedup.go:95-129 @ v1.31.0` —
+    /// reuse policy against the incumbent run. Carries v1.32.0's exact
+    /// policy-specific message (`workflow_id_dedup.go:99-134 @ v1.32.0` —
     /// the corpus asserts the suffixes verbatim) and maps to the typed
     /// `WorkflowExecutionAlreadyStarted` serviceerror like
     /// [`EdgeError::WorkflowAlreadyStarted`].
@@ -667,10 +667,10 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::Aborted(exhausted.to_string());
         }
-        // A failed activity-token revalidation surfaces as v1.31.0's
+        // A failed activity-token revalidation surfaces as v1.32.0's
         // `ErrActivityTaskNotFound`: code NotFound with this exact message,
         // asserted verbatim by clients (`service/history/consts/const.go:44-45
-        // @ v1.31.0`). The typed error's own reason is diagnostic only.
+        // @ v1.32.0`). The typed error's own reason is diagnostic only.
         if value
             .downcast_ref::<tokeira_runtime::ActivityTaskNotFound>()
             .is_some()
@@ -681,7 +681,7 @@ impl From<anyhow::Error> for EdgeError {
             );
         }
         // Preserve the public code and message after the kernel's fenced check
-        // (service/history/consts/const.go:48-49 @ v1.31.0).
+        // (service/history/consts/const.go:48-49 @ v1.32.0).
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::ActivityCancelNotRequested,
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
@@ -767,8 +767,8 @@ impl From<anyhow::Error> for EdgeError {
         // UseExisting callback attachment is structurally valid at admission;
         // it fails only when the serialized total exceeds the configured cap.
         // Temporal returns FAILED_PRECONDITION from mutable state for this case
-        // (`addCompletionCallbacksHsm`, mutable_state_impl.go:3154-3161
-        // @ v1.31.0).
+        // (`addCompletionCallbacksHsm`, mutable_state_impl.go:3418-3425
+        // @ v1.32.0).
         if let Some(tokeira_runtime::KernelRejected(
             tokeira_kernel::Reject::CompletionCallbackLimitExceeded { limit, existing },
         )) = value.downcast_ref::<tokeira_runtime::KernelRejected>()
@@ -780,19 +780,19 @@ impl From<anyhow::Error> for EdgeError {
         // An invalid workflow command fails the WFT server-side and errors the
         // completion with INVALID_ARGUMENT carrying the cause message — the
         // corpus asserts err.Error() == "UnhandledCommand" exactly
-        // (respondworkflowtaskcompleted/api.go:739-742 @ v1.31.0).
+        // (respondworkflowtaskcompleted/api.go:776-779 @ v1.32.0).
         if let Some(invalid) = value.downcast_ref::<tokeira_runtime::InvalidWorkflowCommand>() {
             return Self::BadRequest(invalid.message.clone());
         }
         // A commit refused for one of a run's growth limits answers
-        // INVALID_ARGUMENT with v1.31.0's message (`service/history/consts/
-        // const.go:81-85`; `service/history/handler.go:2309-2310 @ v1.31.0`).
+        // INVALID_ARGUMENT with v1.32.0's message (`service/history/consts/
+        // const.go:81-85`; `service/history/handler.go:2295-2296 @ v1.32.0`).
         if let Some(breach) = value.downcast_ref::<tokeira_kernel::limits::RunLimitExceeded>() {
             return Self::BadRequest(breach.message.clone());
         }
         // A signal to a run at the signal limit answers INVALID_ARGUMENT
         // (`consts.ErrSignalsLimitExceeded`, `service/history/consts/
-        // const.go:60-61 @ v1.31.0`; `signal-update-limits` criterion 2.1).
+        // const.go:60-61 @ v1.32.0`; `signal-update-limits` criterion 2.1).
         if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::SignalLimitExceeded)) =
             value.downcast_ref::<tokeira_runtime::KernelRejected>()
         {
@@ -802,7 +802,7 @@ impl From<anyhow::Error> for EdgeError {
         }
         // An update refused for a limit: RESOURCE_EXHAUSTED (CONCURRENT_LIMIT,
         // NAMESPACE) for the in-flight count and payload, FAILED_PRECONDITION
-        // for the total (`update/registry.go:398-453 @ v1.31.0`;
+        // for the total (`update/registry.go:398-453 @ v1.32.0`;
         // `signal-update-limits` criteria 2.9-2.11, 2.13).
         if let Some(tokeira_runtime::KernelRejected(tokeira_kernel::Reject::UpdateLimitExceeded(
             refusal,
@@ -819,7 +819,7 @@ impl From<anyhow::Error> for EdgeError {
             };
         }
         // Query pre-dispatch guards, and an update to a workflow whose task keeps
-        // failing, surface v1.31.0's WorkflowNotReady (queryworkflow/api.go:116-143;
+        // failing, surface v1.32.0's WorkflowNotReady (queryworkflow/api.go:116-143;
         // updateworkflow/api.go:132-143).
         if let Some(not_ready) = value.downcast_ref::<tokeira_runtime::WorkflowNotReady>() {
             return Self::WorkflowNotReady(not_ready.message.to_string());
@@ -832,7 +832,7 @@ impl From<anyhow::Error> for EdgeError {
         {
             return Self::BadRequest(refusal.to_string());
         }
-        // An update to a paused workflow surfaces v1.31.0's plain
+        // An update to a paused workflow surfaces v1.32.0's plain
         // FailedPrecondition, with no typed failure detail
         // (updateworkflow/api.go:128-130).
         if let Some(paused) = value.downcast_ref::<tokeira_runtime::UpdatePaused>() {
@@ -840,13 +840,13 @@ impl From<anyhow::Error> for EdgeError {
         }
         // A closed pinned workflow whose drained version has no workflow
         // pollers fails before dispatch with an ordinary FAILED_PRECONDITION;
-        // unlike WorkflowNotReady, v1.31.0 attaches no typed failure detail
-        // (`checkQueryBlackholed`, task_queue_partition_manager.go @ v1.31.0).
+        // unlike WorkflowNotReady, v1.32.0 attaches no typed failure detail
+        // (`checkQueryBlackholed`, task_queue_partition_manager.go @ v1.32.0).
         if let Some(blackholed) = value.downcast_ref::<tokeira_runtime::BlackholedQuery>() {
             return Self::FailedPrecondition(blackholed.to_string());
         }
         // Visibility syntax/type/unknown-attribute failures are client query
-        // errors, not projection failures (`List/CountActivityExecutions @ v1.31.0`).
+        // errors, not projection failures (`List/CountActivityExecutions @ v1.32.0`).
         if let Some(invalid) = value.downcast_ref::<tokeira_projection::InvalidVisibilityQuery>() {
             return Self::BadRequest(invalid.to_string());
         }
@@ -858,8 +858,8 @@ impl From<anyhow::Error> for EdgeError {
         if value.is::<tokeira_runtime::NoRecentQueryPoller>() {
             return Self::FailedPrecondition(value.to_string());
         }
-        // A query that outlived its deadline surfaces v1.31.0's frontend
-        // rewrite (workflow_handler.go:3178-3180).
+        // A query that outlived its deadline surfaces v1.32.0's frontend
+        // rewrite (workflow_handler.go:3286-3288).
         if value
             .downcast_ref::<tokeira_runtime::QueryTimedOut>()
             .is_some()
@@ -867,7 +867,7 @@ impl From<anyhow::Error> for EdgeError {
             return Self::QueryTimedOut;
         }
         // A query overflowing the run's consistent-query buffer surfaces
-        // v1.31.0's `ErrConsistentQueryBufferExceeded` (queryworkflow/api.go:
+        // v1.32.0's `ErrConsistentQueryBufferExceeded` (queryworkflow/api.go:
         // 191-194 + consts/const.go:72-77).
         if value
             .downcast_ref::<tokeira_runtime::ConsistentQueryBufferExceeded>()
@@ -876,7 +876,7 @@ impl From<anyhow::Error> for EdgeError {
             return Self::ConsistentQueryBufferExceeded;
         }
         // A lane refusing a submit at its bounds answers at once with the
-        // matching v1.31.0 overload shape instead of making the caller wait.
+        // matching v1.32.0 overload shape instead of making the caller wait.
         if value.is::<tokeira_runtime::WorkflowBusy>() {
             return Self::WorkflowBusy;
         }
@@ -886,7 +886,7 @@ impl From<anyhow::Error> for EdgeError {
         if let Some(refused) = value.downcast_ref::<tokeira_runtime::StartRefusedForLoad>() {
             return Self::StartRefusedForLoad(refused.to_string());
         }
-        // The close-attempted signal gate surfaces v1.31.0's
+        // The close-attempted signal gate surfaces v1.32.0's
         // `ErrWorkflowClosing` (signal_workflow_util.go:63-70).
         if value
             .downcast_ref::<tokeira_runtime::WorkflowClosing>()
@@ -895,8 +895,8 @@ impl From<anyhow::Error> for EdgeError {
             return Self::WorkflowClosing;
         }
         // A pre-accepted update aborted by its run closing with no successor
-        // surfaces v1.31.0's `update.AbortedByWorkflowClosingErr` — NotFound
-        // with this exact message (errors_failures.go:10-35 @ v1.31.0).
+        // surfaces v1.32.0's `update.AbortedByWorkflowClosingErr` — NotFound
+        // with this exact message (errors_failures.go:10-35 @ v1.32.0).
         if value
             .downcast_ref::<tokeira_runtime::UpdateAbortedByClosingWorkflow>()
             .is_some()
@@ -916,16 +916,16 @@ impl From<anyhow::Error> for EdgeError {
         // A completion referencing an unknown update with no resurrect
         // payload already failed the WFT server-side; the call surfaces
         // NotFound "update {id} wasn't found on the server…"
-        // (workflow_task_completed_handler.go:381 @ v1.31.0; spec
+        // (workflow_task_completed_handler.go:422 @ v1.32.0; spec
         // speculative-wft Req 6.2 / K5). Wrong-state siblings ride the
         // InvalidWorkflowCommand → BadRequest arm above.
         if let Some(not_found) = value.downcast_ref::<tokeira_runtime::UpdateMessageNotFound>() {
             return Self::NotFound(not_found.message.clone());
         }
-        // Any mutation against an already-closed run surfaces v1.31.0's
+        // Any mutation against an already-closed run surfaces v1.32.0's
         // `ErrWorkflowCompleted`: NOT_FOUND with this exact message
-        // (`consts/const.go:51 @ v1.31.0`) — asserted by type on
-        // signal-after-terminate (tests/signal_workflow_test.go:231).
+        // (`consts/const.go:51 @ v1.32.0`) — asserted by type on
+        // signal-after-terminate (tests/signal_workflow_test.go:242).
         if value
             .downcast_ref::<tokeira_runtime::KernelRejected>()
             .is_some_and(|rejected| matches!(rejected.0, tokeira_kernel::Reject::RunClosed(_)))
@@ -948,10 +948,10 @@ impl From<anyhow::Error> for EdgeError {
         }
         // A workflow-task mutation whose token no longer matches the run's
         // current task — the task was completed, timed out, or superseded — is
-        // v1.31.0's `ErrWorkflowTaskNotFound`: NOT_FOUND "Workflow task not
-        // found." (consts/const.go @ v1.31.0). A missing pending task has the
+        // v1.32.0's `ErrWorkflowTaskNotFound`: NOT_FOUND "Workflow task not
+        // found." (consts/const.go @ v1.32.0). A missing pending task has the
         // same response (service/history/api/respondworkflowtaskcompleted/api.go
-        // @ v1.31.0). The speculative start-to-close timeout leaf asserts this
+        // @ v1.32.0). The speculative start-to-close timeout leaf asserts this
         // verbatim when its late completion races the in-memory timeout
         // (`TestSpeculativeWorkflowTask_StartToCloseTimeout`).
         if value

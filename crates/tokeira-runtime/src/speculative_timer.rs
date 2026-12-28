@@ -3,9 +3,9 @@
 //! A speculative workflow task lives entirely in mutable state — no durable
 //! `WorkflowTaskScheduled`/`Started` events, no persisted timer row — so its
 //! schedule-to-start and start-to-close deadlines are enforced by
-//! runtime-in-memory timers, mirroring v1.31.0's `memoryScheduledQueue`
+//! runtime-in-memory timers, mirroring v1.32.0's `memoryScheduledQueue`
 //! (`service/history/queues/speculative_workflow_task_timeout_queue.go` +
-//! `tasks.WorkflowTaskTimeoutTask{InMemory:true}` @ v1.31.0; spec speculative-wft
+//! `tasks.WorkflowTaskTimeoutTask{InMemory:true}` @ v1.32.0; spec speculative-wft
 //! R.2). The [`crate::wft_timeout`] scanner also wakes at active tracked deadlines;
 //! these per-task timers retain speculative-task replacement and cancellation
 //! independently of its bounded per-shard scans.
@@ -14,7 +14,7 @@
 //! submits `Command::WorkflowTaskTimedOut` on the run's lane. The kernel fences
 //! a stale firing (the task it targeted has since been completed or superseded),
 //! so a late timer is harmless. Arming replaces any prior timer for the run
-//! (stale-timer guard, the analogue of v1.31.0's
+//! (stale-timer guard, the analogue of v1.32.0's
 //! `CheckSpeculativeWorkflowTaskTimeoutTask` pointer identity); a completion,
 //! failure, or conversion-to-normal disarms it.
 //!

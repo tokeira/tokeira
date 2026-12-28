@@ -92,9 +92,9 @@ pub enum TimeoutType {
 }
 
 impl TimeoutType {
-    /// The canonical timeout-type name, matching the v1.31.0 `enums.TimeoutType`
+    /// The canonical timeout-type name, matching the v1.32.0 `enums.TimeoutType`
     /// short string used in the timeout failure message (`createStartToCloseTimeoutFailure`
-    /// et al. `@ v1.31.0`). The edge maps this to the proto `TimeoutType` enum value.
+    /// et al. `@ v1.32.0`). The edge maps this to the proto `TimeoutType` enum value.
     pub fn as_str(self) -> &'static str {
         match self {
             TimeoutType::ScheduleToStart => "ScheduleToStart",
@@ -145,9 +145,10 @@ pub enum ActivityEvent {
         /// Presence counts as a heartbeat even for an empty Payloads message.
         last_heartbeat_details: Option<Vec<u8>>,
         /// The backoff interval before the retry, in nanoseconds. The new attempt is
-        /// scheduled at `now + interval_nanos` (`attemptScheduleTimeForRetry @
-        /// v1.31.0`); the delayed dispatch and the re-anchored schedule-to-start
-        /// timer both fire from there.
+        /// scheduled at `now + interval_nanos` (`tryReschedule`,
+        /// `chasm/lib/activity/activity.go:1416-1454 @ v1.32.0`); the delayed
+        /// dispatch and the re-anchored schedule-to-start timer both fire from
+        /// there.
         interval_nanos: i64,
     },
     /// A worker picked up the activity.
@@ -217,14 +218,14 @@ pub enum ActivityEvent {
         /// Identity of the terminating client.
         identity: String,
         /// The terminate request's `request_id`, stored for idempotency/conflict
-        /// detection on a repeated terminate (`activity.go:359-370 @ v1.31.0`).
+        /// detection on a repeated terminate (`activity.go:697-708 @ v1.32.0`).
         request_id: String,
     },
     /// A worker heartbeat: records the latest heartbeat details without changing
     /// status (legal only while `Started`/`CancelRequested`). Status-preserving so a
     /// heartbeat neither advances the attempt nor closes the activity
     /// (`RecordActivityTaskHeartbeat` records onto `LastHeartbeat`,
-    /// `chasm/lib/activity/activity.go @ v1.31.0`).
+    /// `chasm/lib/activity/activity.go @ v1.32.0`).
     Heartbeat {
         /// Encoded `Payloads` of the worker's heartbeat details.
         details: Vec<u8>,
@@ -266,7 +267,7 @@ impl ActivityEvent {
 
 /// The legal target status for `(from, event)`, or `None` if the transition is
 /// illegal. Reproduces the `NewTransition` source lists in `statemachine.go @
-/// v1.31.0` exactly (Requirement 11.4, 11.5).
+/// v1.32.0` exactly (Requirement 11.4, 11.5).
 pub fn legal_target(from: ActivityStatus, event: &ActivityEvent) -> Option<ActivityStatus> {
     use ActivityStatus::*;
     let legal =
@@ -385,7 +386,7 @@ pub fn apply(
             state.attempt_failure_payload = Some(failure_payload.clone());
             // Completion/failure request identity is authoritative for the last
             // worker, even when it differs from the poll identity
-            // (`chasm/lib/activity/statemachine.go @ v1.31.0`).
+            // (`chasm/lib/activity/statemachine.go @ v1.32.0`).
             state.last_worker_identity = identity.clone();
             state.started_time_nanos = 0;
             if let Some(details) = last_heartbeat_details {
@@ -488,7 +489,7 @@ pub fn apply(
             // Store cancel request_id/reason for idempotency + `info.canceled_reason`.
             // The requester identity is NOT written to last_worker_identity (that
             // names the polling worker, not the canceller) — it rides CancelState in
-            // v1.31.0, which tokeira does not yet surface.
+            // v1.32.0, which tokeira does not yet surface.
             state.cancel_request_id = request_id.clone();
             state.cancel_reason = reason.clone();
             state.cancel_identity = identity.clone();
@@ -508,7 +509,7 @@ pub fn apply(
         }
         // Persist a replacement deadline so restart recovery needs only the
         // outbox. At close, validation drops timers anchored before this heartbeat
-        // (`activity.go:576-585`, `activity_tasks.go:236-247 @ v1.31.0`).
+        // (`activity.go:1725-1734`, `activity_tasks.go:255-266 @ v1.32.0`).
         ActivityEvent::Heartbeat { details } => {
             record_heartbeat(state, details, now);
             if state.heartbeat_nanos > 0 {

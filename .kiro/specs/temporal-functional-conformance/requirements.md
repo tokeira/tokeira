@@ -37,7 +37,7 @@ edited tests.
 #### Acceptance Criteria
 
 1. THE fork conformance branch SHALL be pinned at the Temporal tag equal to `TEMPORAL_SERVER_COMPAT`
-   (currently `v1.31.0`).
+   (currently `v1.32.0`).
 2. THE Tier 2 suite SHALL execute Temporal's `tests/` Go files unmodified except for the onebox seam
    override and the skip/expect-fail ledger; no test body SHALL be edited.
 3. WHEN `TEMPORAL_SERVER_COMPAT` is bumped, THE conformance branch SHALL be re-based onto the new

@@ -1121,7 +1121,7 @@ impl ChasmEngine {
             // our request id, or require an entirely different policy verdict.
             let mut req = req.clone();
             // Business-id reuse/conflict enforcement against the current run for this id
-            // (`service/history/chasm_engine.go:1014-1090 @ v1.31.0`). The current-run
+            // (`service/history/chasm_engine.go:1021-1097 @ v1.32.0`). The current-run
             // pointer is the authority; the run's *live* root — not the advisory pointer
             // status — decides live-vs-terminal, so a just-closed run is governed by the
             // reuse policy rather than the conflict policy.
@@ -1150,7 +1150,7 @@ impl ChasmEngine {
                 let live = matches!(current_lifecycle, Some(LifecycleState::Running));
                 // Idempotent retry: a Start carrying the same request id as the run that
                 // created the current run returns that run unchanged, ahead of any policy
-                // branch (`Fail/SecondStartWithSameRequestIdReturnsExistingRun @ v1.31.0`).
+                // branch (`Fail/SecondStartWithSameRequestIdReturnsExistingRun @ v1.32.0`).
                 let same_request_id = req
                     .request_id
                     .as_deref()
@@ -1166,7 +1166,7 @@ impl ChasmEngine {
                             BusinessIdConflictPolicy::UseExisting => return_existing = true,
                             BusinessIdConflictPolicy::TerminateExisting => {
                                 // The targeted release also answers Unimplemented here
-                                // (`chasm_engine.go:1041 @ v1.31.0`); the activity edge never
+                                // (`chasm_engine.go:1046-1047 @ v1.32.0`); the activity edge never
                                 // maps a request to this variant, so it is unreachable in
                                 // practice but kept faithful.
                                 return Err(ChasmError::Unsupported(
@@ -1182,7 +1182,7 @@ impl ChasmEngine {
                             BusinessIdReusePolicy::AllowDuplicateFailedOnly => {
                                 // Reject only if the terminal run completed *successfully*;
                                 // a failed/canceled/terminated/timed-out run (mapped to
-                                // `Failed`) may be retried (`chasm_engine.go:1070 @ v1.31.0`).
+                                // `Failed`) may be retried (`chasm_engine.go:1077 @ v1.32.0`).
                                 if matches!(current_lifecycle, Some(LifecycleState::Completed)) {
                                     return Err(already_started(current));
                                 }
@@ -1280,7 +1280,7 @@ impl ChasmEngine {
 /// Build the typed already-started error from the current run, carrying its run id
 /// and create request id so the edge can surface the targeted release's
 /// `ActivityExecutionAlreadyStarted` with `RunId`/`StartRequestId`
-/// (`chasm/lib/activity/handler.go:91 @ v1.31.0`). The message mirrors the
+/// (`chasm/lib/activity/handler.go:117 @ v1.32.0`). The message mirrors the
 /// serviceerror's fixed text; the structured ids are the load-bearing detail.
 fn already_started(current: &CurrentRun) -> ChasmError {
     ChasmError::BusinessIdAlreadyStarted {

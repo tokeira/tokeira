@@ -1,7 +1,7 @@
 //! `external-command-namespace-default` through the runtime on the in-memory store.
 //!
 //! A signal or cancel command whose namespace is empty targets the workflow's own
-//! namespace, as v1.31.0's workflow task completion handler defaults it, and the
+//! namespace, as v1.32.0's workflow task completion handler defaults it, and the
 //! event that resolves the request records that namespace's name and id.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
@@ -432,7 +432,7 @@ proptest! {
                 history.iter().any(signaled(&sender)) && history.iter().any(signaled(&receiver))
             })
             .await?;
-            // A workflow can't signal itself (`transfer_queue_active_task_executor.go:683-697 @ v1.31.0`).
+            // A workflow can't signal itself (`transfer_queue_active_task_executor.go:715-734 @ v1.32.0`).
             anyhow::ensure!(history.iter().any(|event| matches!(
                 &event.kind,
                 HistoryEventKind::SignalExternalWorkflowExecutionFailedV2 {

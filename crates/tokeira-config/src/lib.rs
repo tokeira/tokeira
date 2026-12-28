@@ -309,9 +309,9 @@ pub struct PolicyConfig {
 
 /// Startup-static task-queue delivery policy.
 ///
-/// Temporal v1.31.0 enables priority-aware delivery but leaves User Fairness
+/// Temporal v1.32.0 enables priority-aware delivery but leaves User Fairness
 /// disabled by default (`matching.useNewMatcher` and `matching.enableFairness`
-/// in `common/dynamicconfig/constants.go @ v1.31.0`). Tokeira exposes only the
+/// in `common/dynamicconfig/constants.go @ v1.32.0`). Tokeira exposes only the
 /// latter choice because the five-band priority matcher remains baseline
 /// behavior.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,7 +359,7 @@ pub struct SnapshotPolicyConfig {
 ///
 /// The gateway remains enabled when this section is absent. Defaults mirror
 /// `frontend.httpAllowedHosts` and the empty operator-supplied forwarded-header
-/// list in `http_api_server.go @ v1.31.0`.
+/// list in `http_api_server.go @ v1.32.0`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HttpApiPolicyConfig {
@@ -735,17 +735,17 @@ fn parse_positive_duration(value: &str) -> Option<std::time::Duration> {
 /// node's own firing runtime (see `system_callback_url`). Operators terminating
 /// callbacks across hosts must widen it deliberately.
 /// `system_callback_url` is the base URL the runtime POSTs to when firing a
-/// `temporal://system` callback — the loopback v1.31.0 performs by routing the system
-/// callback to the cluster's own frontend (`routeSystemCallbackRequest @ v1.31.0`); the
+/// `temporal://system` callback — the loopback v1.32.0 performs by routing the system
+/// callback to the cluster's own frontend (`routeSystemCallbackRequest @ v1.32.0`); the
 /// `/nexus/callback` path is appended in code.
 ///
-/// The retry policy mirrors v1.31.0's callbacks component
-/// (`components/callbacks/config.go @ v1.31.0`): exponential backoff with a 1s initial
-/// interval, a 1h maximum interval, and (by default) **no expiration** — v1.31.0 uses
+/// The retry policy mirrors v1.32.0's callbacks component
+/// (`components/callbacks/config.go @ v1.32.0`): exponential backoff with a 1s initial
+/// interval, a 1h maximum interval, and (by default) **no expiration** — v1.32.0 uses
 /// `backoff.NoInterval` for the expiration, i.e. no attempt cap; the operation's
 /// schedule-to-close timeout and eventual resolution bound it in practice.
 /// `retry_max_attempts == 0` encodes that unbounded default; a positive value is a
-/// tokeira-local safety cap with no v1.31.0 analog.
+/// tokeira-local safety cap with no v1.32.0 analog.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NexusCompletionConfig {
@@ -765,7 +765,7 @@ pub struct NexusCompletionConfig {
     pub retry_max_interval_ms: u64,
     #[serde(default = "default_nexus_completion_retry_backoff_coefficient")]
     pub retry_backoff_coefficient: f64,
-    /// `0` = unbounded (v1.31.0 `NoInterval` expiration); a positive value caps attempts.
+    /// `0` = unbounded (v1.32.0 `NoInterval` expiration); a positive value caps attempts.
     #[serde(default = "default_nexus_completion_retry_max_attempts")]
     pub retry_max_attempts: u32,
 }
@@ -810,7 +810,7 @@ fn default_nexus_completion_http_addr() -> String {
     // runtime, which POSTs to `system_callback_url` (`http://127.0.0.1:7253`). The
     // listener reads the request body before validating the callback token, so
     // narrowing the default keeps it off untrusted networks unless an operator widens
-    // it deliberately. Not a Temporal key — v1.31.0 routes system callbacks to its own
+    // it deliberately. Not a Temporal key — v1.32.0 routes system callbacks to its own
     // frontend and has no separate `/nexus/callback` listener, so this default carries
     // no conformance obligation.
     "127.0.0.1:7253".to_string()
@@ -832,13 +832,13 @@ fn default_nexus_completion_retry_max_attempts() -> u32 {
 }
 
 /// The six Nexus endpoint admin limits, modelled as config (raise, never hardcode)
-/// with v1.31.0-faithful defaults. Sourced from `common/dynamicconfig/constants.go
-/// @ v1.31.0`: `NexusEndpointNameMaxLength` (200), `NexusEndpointExternalURLMaxLength`
+/// with v1.32.0-faithful defaults. Sourced from `common/dynamicconfig/constants.go
+/// @ v1.32.0`: `NexusEndpointNameMaxLength` (200), `NexusEndpointExternalURLMaxLength`
 /// (`4*1024`), `NexusEndpointDescriptionMaxSize` (20000), `MaxIDLengthLimit` (1000,
 /// the task-queue bound), `NexusEndpointListDefaultPageSize` (100),
 /// `NexusEndpointListMaxPageSize` (1000). All global — the description-size knob is
 /// namespace-scoped upstream but the endpoint client ignores namespace because
-/// endpoints are global resources (`nexus_endpoint_client.go:60-62 @ v1.31.0`), so a
+/// endpoints are global resources (`nexus_endpoint_client.go:60-62 @ v1.32.0`), so a
 /// global default is faithful.
 ///
 /// A URL, a description or a task queue's name never gets more than 983,040 bytes,
@@ -895,9 +895,8 @@ fn default_endpoint_list_max_page_size() -> usize {
 
 /// Configured Temporal behavior and explicitly enabled preview features.
 ///
-/// Defaults match the pinned baseline, except where a setting names the
-/// campaign target it follows. Each setting documents whether enabling it
-/// selects supported v1.31.0 behavior or a feature beyond that baseline.
+/// Defaults match the pinned baseline. Each setting documents whether it
+/// selects supported v1.32.0 behavior or a feature beyond that baseline.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CompatibilityConfig {
@@ -2134,14 +2133,14 @@ mod tests {
         }
     }
 
-    // Defaults mirror v1.31.0's callbacks retry policy (1s initial, 1h max, 2x, no cap)
+    // Defaults mirror v1.32.0's callbacks retry policy (1s initial, 1h max, 2x, no cap)
     // and a co-located loopback HTTP listener for temporal://system firing.
     #[test]
     fn nexus_completion_defaults_match_v1_31_0_and_validate() {
         let cfg = NexusCompletionConfig::default();
         // Loopback by default — the listener's only intended client is this node's own
         // firing runtime (posts to `system_callback_url`); widening it is an operator
-        // choice. Not a Temporal key, so no v1.31.0 conformance obligation on the bind.
+        // choice. Not a Temporal key, so no v1.32.0 conformance obligation on the bind.
         assert_eq!(cfg.http_addr, "127.0.0.1:7253");
         assert_eq!(cfg.system_callback_url, "http://127.0.0.1:7253");
         assert_eq!(cfg.callback_url_template, None);
@@ -2150,7 +2149,7 @@ mod tests {
         assert!((cfg.retry_backoff_coefficient - 2.0).abs() < f64::EPSILON);
         assert_eq!(
             cfg.retry_max_attempts, 0,
-            "0 == unbounded (v1.31.0 NoInterval)"
+            "0 == unbounded (v1.32.0 NoInterval)"
         );
 
         // A default config is valid.

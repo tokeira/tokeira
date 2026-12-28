@@ -500,8 +500,8 @@ impl DsqlRunRepository {
                     .map_err(anyhow::Error::from)?;
                 // Parity with the memory store's materialization: the reset run
                 // inherits the chain origin, and its run/execution-timeout
-                // windows restart at reset time (v1.31.0
-                // `RefreshExpirationTimeoutTask`, mutable_state_impl.go:8417 —
+                // windows restart at reset time (v1.32.0
+                // `RefreshExpirationTimeoutTask`, mutable_state_impl.go:9081 —
                 // the replayed prefix's original timestamps must not leave the
                 // successor born expired).
                 successor_state.original_execution_run_id = base_state
@@ -641,9 +641,9 @@ impl DsqlRunRepository {
         tx.commit().await?;
 
         // Reset materialization copies only the committed prefix BEFORE the
-        // fork event: the fork is the WFT-FINISH event being reset, and v1.31.0
+        // fork event: the fork is the WFT-FINISH event being reset, and v1.32.0
         // rebuilds mutable state to `WorkflowTaskFinishEventId - 1`
-        // (`baseRebuildLastEventID`, resetworkflow/api.go:119 @ v1.31.0).
+        // (`baseRebuildLastEventID`, resetworkflow/api.go:137 @ v1.32.0).
         // Replay then derives the successor state — ending with the reset WFT
         // still started, ready for the ResetWorkflow failure — avoiding a second
         // source of truth for reset snapshots.
@@ -843,10 +843,10 @@ impl DsqlRunRepository {
             return Err(lost.into());
         }
         Self::ensure_materializing(&mut tx, run_key).await?;
-        // v1.31.0 moves the current pointer to a reset's run only while the
+        // v1.32.0 moves the current pointer to a reset's run only while the
         // pointer names the run its reset updates
         // (`assertRunIDAndUpdateCurrentExecution`,
-        // common/persistence/sql/execution_util.go:966-1009 @ v1.31.0). Here
+        // common/persistence/sql/execution_util.go:966-1010 @ v1.32.0). Here
         // that is the run the pointer named when the reset was admitted: a start
         // that landed since keeps the pointer, and the materialization fails.
         let current = sqlx::query_as::<_, (Uuid,)>(

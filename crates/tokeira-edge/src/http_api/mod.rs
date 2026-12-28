@@ -29,10 +29,10 @@ pub use transcode::{HttpApiDispatch, HttpApiTranscoder};
 /// Decode one gRPC binary (`-bin`) metadata value: padded when its length is a multiple of
 /// four, unpadded otherwise.
 ///
-/// This is gRPC's own rule, and both halves of Temporal v1.31.0's HTTP API apply it:
+/// This is gRPC's own rule, and both halves of Temporal v1.32.0's HTTP API apply it:
 /// gRPC-Gateway to a `-bin` request header, and grpc-go to the `grpc-status-details-bin`
-/// trailer it reads back (`decodeBinHeader`, `runtime/context.go` @ grpc-gateway v2.27.1 and
-/// `internal/transport/http_util.go` @ grpc-go v1.79.3, the versions v1.31.0's `go.mod` pins).
+/// trailer it reads back (`decodeBinHeader`, `runtime/context.go` @ grpc-gateway v2.29.0 and
+/// `internal/transport/http_util.go` @ grpc-go v1.83.2, the versions v1.32.0's `go.mod` pins).
 /// Tonic writes binary metadata unpadded, so a padded-only decoder refuses every value whose
 /// decoded length is not a multiple of three. A value whose padding is partial, such as
 /// `YQ=`, is refused, as it is by gRPC.
@@ -47,7 +47,7 @@ pub fn decode_binary_metadata(value: &[u8]) -> Result<Vec<u8>, base64::DecodeErr
 /// Maximum body bytes read by a binding that declares an HTTP body.
 ///
 /// Temporal applies `rpc.MaxHTTPAPIRequestBytes` through `http.MaxBytesReader`
-/// (`service/frontend/http_api_server.go @ v1.31.0`). Generated no-body
+/// (`service/frontend/http_api_server.go @ v1.32.0`). Generated no-body
 /// handlers do not read merely to trigger this limit.
 pub const MAX_HTTP_API_REQUEST_BYTES: usize = 4 * 1024 * 1024;
 
@@ -61,7 +61,7 @@ pub enum HttpApiError {
     #[error("invalid HTTP API request: {0}")]
     InvalidRequest(String),
     /// A caller's `Grpc-Timeout` header is not a count and unit; carries the raw value.
-    /// The message is gRPC-Gateway's (`annotateContext`, `runtime/context.go` @ v2.27.1).
+    /// The message is gRPC-Gateway's (`annotateContext`, `runtime/context.go` @ v2.29.0).
     #[error("invalid grpc-timeout: {0}")]
     InvalidGrpcTimeout(String),
     /// The existing Tonic service returned an invalid unary gRPC envelope.

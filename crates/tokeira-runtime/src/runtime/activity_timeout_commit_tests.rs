@@ -367,7 +367,7 @@ async fn offer_current_attempt(
         panic!("run")
     };
     // Positive retry intervals must elapse before offering the new attempt
-    // (service/history/workflow/retry.go:100-112 @ v1.31.0).
+    // (service/history/workflow/retry.go:99-111 @ v1.32.0).
     if let Some(due) = state.activities[ORDERED].current_attempt_scheduled_at
         && due > runtime.clock.now()
     {

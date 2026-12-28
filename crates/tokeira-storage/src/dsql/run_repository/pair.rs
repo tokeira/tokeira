@@ -268,7 +268,7 @@ impl PairTransaction for SqlPair<'_> {
         .await?;
         // The pointer must name the predecessor, including when it is closed.
         // An absent pointer is also a conflict: a successor cannot claim an
-        // unrelated lineage (execution_util.go:966-1009 @ v1.31.0).
+        // unrelated lineage (execution_util.go:966-1010 @ v1.32.0).
         if row.map(|(key,)| key) != Some(self.closing_state.run_key.0) {
             return Ok(Some(PairCommitResult::Conflict {
                 reason: "current execution no longer names closing run".into(),

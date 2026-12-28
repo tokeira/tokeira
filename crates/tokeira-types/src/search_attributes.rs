@@ -90,13 +90,13 @@ pub struct SearchAttributes(pub BTreeMap<String, SearchAttrValue>);
 
 /// Predefined (server-internal) search attributes that user requests may NOT
 /// set: `sadefs.Predefined()` minus `sadefs.PredefinedWhiteList()`
-/// (`common/searchattribute/sadefs/constants.go:154-192 @ v1.31.0`). The
+/// (`common/searchattribute/sadefs/constants.go:154-192 @ v1.32.0`). The
 /// whitelisted predefined attributes (TemporalChangeVersion, BinaryChecksums,
 /// BuildIds, BatcherNamespace, BatcherUser, TemporalScheduledStartTime,
 /// TemporalScheduledById, TemporalSchedulePaused, TemporalNamespaceDivision,
 /// TemporalPauseInfo, TemporalReportedProblems) remain user-settable; the
 /// validator rejects only the internal-only remainder
-/// (`searchattribute/validator.go:118-120 @ v1.31.0`).
+/// (`searchattribute/validator.go:135-137 @ v1.32.0`).
 pub fn is_banned_predefined_search_attribute(name: &str) -> bool {
     matches!(
         name,

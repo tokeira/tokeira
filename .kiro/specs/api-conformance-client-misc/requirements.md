@@ -145,8 +145,9 @@ the workflow task rather than create activities with unusable timeout policy.
 1. WHEN a `ScheduleActivity` command has neither a positive
    `ScheduleToCloseTimeout` nor a positive `StartToCloseTimeout`, THE Kernel
    SHALL reject the completion with `BadScheduleActivityAttributes`.
-2. THE missing-timeout diagnostic SHALL match v1.31.0:
-   `a valid StartToClose or ScheduleToCloseTimeout is not set on ScheduleActivityTaskCommand. ActivityId={activity_id} ActivityType={activity_type}`.
+2. THE missing-timeout diagnostic SHALL match v1.32.0:
+   `a valid StartToCloseTimeout or ScheduleToCloseTimeout must be set on the activity. ActivityId={activity_id} ActivityType={activity_type}`
+   (`chasm/lib/activity/validator.go:194 @ v1.32.0`).
 3. WHEN `ScheduleToCloseTimeout` is present, omitted schedule-to-start and
    start-to-close timeouts SHALL inherit it, and explicitly supplied values
    SHALL be capped by it.
@@ -286,8 +287,8 @@ sticky, reset, and command-validation behavior.
    resolution.
 6. Tests SHALL avoid explicit sleeps by injecting observation times or using
    synchronization.
-7. `crates/tokeira-edge/UNSUPPORTED_FIELDS.md` and the v1.31.0 conformance
-   ledger SHALL be updated when reset-point support lands.
+7. `crates/tokeira-edge/UNSUPPORTED_FIELDS.md` and the conformance ledger
+   SHALL be updated when reset-point support lands.
 8. Two consecutive isolated Tier 9.44 suite runs SHALL complete with all
    testable leaves passing and only the three upstream data-converter skips.
 9. WHEN an activity has a retry policy, THE Runtime SHALL keep its current

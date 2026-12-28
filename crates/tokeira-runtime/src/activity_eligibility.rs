@@ -410,7 +410,7 @@ mod tests {
         );
         assert_eq!(
             tracking.scan_delay(now, maximum),
-            // service/history/queues/queue_scheduled.go:298-300 @ v1.31.0.
+            // service/history/queues/queue_scheduled.go:298-300 @ v1.32.0.
             std::time::Duration::from_secs(5)
         );
     }

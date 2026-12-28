@@ -80,7 +80,7 @@ pub struct WorkflowTimeoutEntry {
     pub started_at: OffsetDateTime,
     /// First-workflow-task backoff (cron/delayed/retry start). The run timeout is
     /// anchored on the run's EXECUTION time — `started_at + workflow_start_delay` —
-    /// because in v1.31.0 the run does not begin executing until the backoff elapses
+    /// because in v1.32.0 the run does not begin executing until the backoff elapses
     /// (there the started event is itself written at that later time).
     pub workflow_start_delay: Option<Duration>,
     /// Start of the *first* run in the execution chain (continue-as-new / retry),
@@ -309,7 +309,7 @@ pub(crate) async fn scan_workflow_timeouts_once<F, Fut>(
 // A periodic wake can cross the next cron boundary even when a run's timeout
 // precedes it. Wake for known deadlines instead of backdating the successor to
 // hide that lag. Temporal schedules WorkflowRunTimeoutTask at the expiration
-// time (service/history/workflow/task_generator.go @ v1.31.0).
+// time (service/history/workflow/task_generator.go @ v1.32.0).
 fn workflow_timeout_scan_delay(
     tracking: &WorkflowTimeoutTrackingState,
     now: OffsetDateTime,

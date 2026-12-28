@@ -59,7 +59,8 @@ Tokeira changes the following internal implementation details:
 
 Chosen divergences from Temporal's internal representations, stated so they are
 not mistaken for oversights. The externally observable contract is preserved in
-each case:
+each case. The choices that a client or an operator can see are in
+[Where Tokeira differs on purpose](../conformance/v1.32.0/differences.md).
 
 - **Nexus callback tokens** — an opaque versioned token plus operation fencing instead of Temporal's internal callback-token wire format; the observable async-completion contract is unchanged
 - **Schedules** — a native schedule engine rather than an internal scheduler workflow; there is no `temporal-sys-scheduler` execution to signal or inspect
@@ -72,7 +73,7 @@ The following are explicitly out of scope:
 - **Dynamic configuration injection** — operational limits are pinned-release constants; there is no dynamic-config surface to override them at runtime
 - **`AdminService` and internal service RPCs** — `DescribeMutableState`, `CloseShard`, Matching internals, and similar in-process surfaces are beyond the public claim
 - **Worker versioning v1/v2** — version sets, rules, reachability, and Build-ID scavenging; the stock-default `PERMISSION_DENIED` responses are preserved, and v3 is the supported path
-- **CHASM components other than standalone activities** — the scheduler and callback CHASM modes are non-default at v1.31.0 and excluded
+- **CHASM components other than standalone activities** — the scheduler's CHASM mode is non-default at v1.32.0 and excluded; Tokeira's callbacks keep the public behaviour of the CHASM mode that v1.32.0 turns on
 - **Raw history mode** (`SendRawWorkflowHistory`)
 - **Multi-cluster replication**
 - **Archival** (deferred)
@@ -81,9 +82,7 @@ The following are explicitly out of scope:
 
 Deferred and tracked, distinct from out-of-scope:
 
-- Inbound async Nexus completion callbacks (callback URL delivery and invocation on handler-workflow close)
-- The `__temporal_system` internal Nexus endpoint
-- Callback lifecycle state in `DescribeWorkflowExecution` (the fields are currently empty)
+- Deletion of a closed run once its namespace's retention has passed ([system services](025-system-services.md))
 
 ---
 

@@ -115,7 +115,7 @@ proptest! {
             prop_assert_eq!(attrs.search_attributes, Some(search_attributes_from_domain(&start.search_attributes)));
             prop_assert_eq!(attrs.cron_schedule, "@every 2s");
             // NewTimeoutFailure identifies the server on retry and cron successors
-            // (common/failure/failure.go:36-46; service/history/timer_queue_active_task_executor.go:680,743-753 @ v1.31.0).
+            // (common/failure/failure.go:36-46; service/history/timer_queue_active_task_executor.go:685,750-760 @ v1.32.0).
             let expected_failure = match kind { 1 => None, 3 | 4 => Some(Failure { message: "workflow timeout".into(), source: "Server".into(), failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo { timeout_type: tokeira_proto::enums::TimeoutType::StartToClose as i32, ..Default::default() })), ..Default::default() }), _ => Some(failure) };
             prop_assert_eq!(attrs.continued_failure, expected_failure);
             let expected_result = match kind { 0 => None, 1 => Some(result), _ => start.last_completion_result };
@@ -200,7 +200,7 @@ async fn continue_as_new_task_ids_increase_across_runs() {
     let key = RunKey::derive(start.namespace_id, &start.workflow_id, successor_id);
     let first = history_event_to_proto(&repo.read_history_event(key, 1).await.unwrap().unwrap());
     // A close/start pair must preserve the public ordering checked by
-    // tests/continue_as_new_test.go:TestWorkflowContinueAsNewTaskID @ v1.31.0.
+    // tests/continue_as_new_test.go:TestWorkflowContinueAsNewTaskID @ v1.32.0.
     assert!(first.task_id > close.task_id);
 }
 

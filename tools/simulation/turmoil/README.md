@@ -397,11 +397,11 @@ appear as the observer sees them, for example `bundle 2 at epoch 3 is owned by n
 
 On a cluster, the worker gives each poll a 10-second deadline so it can move on to the
 other node. A poll that waits out its deadline shows as a refusal:
-`PollWorkflowTaskQueue refused by node-b: Cancelled: Timeout expired`. Temporal v1.31.0
+`PollWorkflowTaskQueue refused by node-b: Cancelled: Timeout expired`. Temporal v1.32.0
 behaves differently here. It ends a long poll just before the caller's deadline and returns
 an empty response (`contextutil.WithDeadlineBuffer(..., returnEmptyTaskTimeBudget)` in
 `service/matching/matching_engine.go`, and `longPollTailRoom` in
-`service/frontend/workflow_handler.go`, both at v1.31.0). The worker treats the two the
+`service/frontend/workflow_handler.go`, both at v1.32.0). The worker treats the two the
 same apart from a 500 ms backoff after a refusal.
 
 ## Seams in production code

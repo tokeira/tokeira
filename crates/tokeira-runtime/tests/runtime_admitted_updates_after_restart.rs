@@ -473,7 +473,7 @@ async fn the_advice_leaves_out_lost_updates() -> Result<()> {
     let namespace_id = NamespaceId::new();
     let before = runtime(store.clone());
     let run_key = start(&before, namespace_id).await?;
-    // 1,795 completed and ten in flight would reach v1.31.0's 1,800 (90% of
+    // 1,795 completed and ten in flight would reach v1.32.0's 1,800 (90% of
     // the 2,000 total).
     seed(&store, run_key, |state| {
         state.completed_update_count = 1_795

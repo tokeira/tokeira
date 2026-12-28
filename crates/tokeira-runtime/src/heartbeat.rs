@@ -35,8 +35,8 @@ use crate::metrics as runtime_metrics;
 
 /// Age past which a heartbeat is considered stale and TTL-evicted by
 /// [`maintain`](InMemoryHeartbeatStore::maintain). Five minutes is Temporal
-/// v1.31.0's stock `WorkerRegistryTTL` and bounds how long an abruptly vanished
-/// worker remains visible (`common/dynamicconfig/constants.go @ v1.31.0`).
+/// v1.32.0's stock `WorkerRegistryTTL` and bounds how long an abruptly vanished
+/// worker remains visible (`common/dynamicconfig/constants.go @ v1.32.0`).
 pub const DEFAULT_ENTRY_TTL: time::Duration = time::Duration::minutes(5);
 /// Minimum age an entry must reach before it is eligible for *capacity* (not
 /// TTL) eviction. This protects freshly-seen workers from being dropped just
@@ -54,7 +54,7 @@ pub const DEFAULT_MAX_ENTRIES: usize = 1_000_000;
 pub const DEFAULT_MAINTENANCE_INTERVAL: time::Duration = time::Duration::minutes(1);
 
 // A final heartbeat is a removal instruction, not a queryable tombstone
-// (`service/matching/workers/registry_impl.go:76-108 @ v1.31.0`). Keeping the
+// (`service/matching/workers/registry_impl.go:85-120 @ v1.32.0`). Keeping the
 // raw value here avoids a runtime dependency on Temporal's generated enums.
 const WORKER_STATUS_SHUTDOWN: i32 = 3;
 

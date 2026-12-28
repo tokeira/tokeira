@@ -124,8 +124,8 @@ pub enum ChasmError {
     /// (Requirement 1, 2). Carries the *current* run's id and its create request id
     /// so the edge can surface the targeted release's typed
     /// `ActivityExecutionAlreadyStarted` error with `RunId`/`StartRequestId` details
-    /// (`chasm/lib/activity/handler.go:91`; `service/history/chasm_engine.go` →
-    /// `NewExecutionAlreadyStartedErr` @ v1.31.0). Distinct from
+    /// (`chasm/lib/activity/handler.go:117`; `service/history/chasm_engine.go` →
+    /// `NewExecutionAlreadyStartedErr` @ v1.32.0). Distinct from
     /// [`BusinessIdConflict`](Self::BusinessIdConflict) (an opaque message) because
     /// the conformance contract requires the structured run/request ids, not a
     /// string.
@@ -135,7 +135,7 @@ pub enum ChasmError {
         run_id: String,
         /// The current run's create request id (`StartRequestId` in the detail).
         request_id: String,
-        /// The v1.31.0-faithful human-readable message.
+        /// The v1.32.0-faithful human-readable message.
         message: String,
     },
 
@@ -178,7 +178,7 @@ pub enum ChasmError {
 
     /// A requested behaviour is recognised but not implemented in this release,
     /// mirroring a targeted-release `Unimplemented` (e.g. the `TerminateExisting`
-    /// id-conflict policy, which `service/history/chasm_engine.go:1041 @ v1.31.0`
+    /// id-conflict policy, which `service/history/chasm_engine.go:1046-1047 @ v1.32.0`
     /// also answers `Unimplemented`). The edge maps this to gRPC `Unimplemented`.
     #[error("unsupported: {0}")]
     Unsupported(String),

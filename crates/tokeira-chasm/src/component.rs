@@ -41,7 +41,7 @@ use serde::{Deserialize, Serialize};
 use crate::{context::Context, error::ChasmError, field::FieldRegistry};
 
 /// The lifecycle of a component, computed from its own state. Mirrors
-/// `chasm/component.go:16,40 @ v1.31.0`, where the state is a bitmask and
+/// `chasm/component.go:62-82 @ v1.32.0`, where the state is a bitmask and
 /// `IsClosed = state >= Completed`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LifecycleState {
@@ -56,7 +56,7 @@ pub enum LifecycleState {
 
 impl LifecycleState {
     /// True iff the component has reached a terminal state (`Completed`/`Failed`),
-    /// matching upstream's `state >= Completed` (`component.go:40 @ v1.31.0`). A
+    /// matching upstream's `state >= Completed` (`component.go:80-82 @ v1.32.0`). A
     /// closing **root** closes the whole Execution (Requirement 2.3).
     pub fn is_closed(self) -> bool {
         matches!(self, LifecycleState::Completed | LifecycleState::Failed)
@@ -117,7 +117,7 @@ pub trait Component: Lifecycle + Sized + 'static {
 
 /// Read-only metadata carried alongside a root component (Requirement 2.9).
 ///
-/// Mirrors upstream `ContextMetadata` (`chasm/context.go @ v1.31.0`) in spirit: the
+/// Mirrors upstream `ContextMetadata` (`chasm/context.go @ v1.32.0`) in spirit: the
 /// request-scoped provenance the engine threads through a transition. Kept minimal
 /// here (the originating request id); additional fields are appended as archetypes
 /// need them, never inserted mid-order (so existing positional/serde shape is

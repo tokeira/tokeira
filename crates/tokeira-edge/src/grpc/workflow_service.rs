@@ -92,8 +92,8 @@ fn standard_search_attributes() -> BTreeMap<String, i32> {
     // Temporal returns `NameTypeMap.All()` from WorkflowService
     // `GetSearchAttributes`, which includes `sadefs.System()` and
     // `sadefs.Predefined()` before custom attributes
-    // (`service/frontend/workflow_handler.go:2874` and
-    // `common/searchattribute/name_type_map.go @ v1.31.0`).
+    // (`service/frontend/workflow_handler.go:2897` and
+    // `common/searchattribute/name_type_map.go @ v1.32.0`).
     STANDARD_SEARCH_ATTRIBUTES
         .iter()
         .map(|attr| {
@@ -835,9 +835,9 @@ fn nexus_translate_error_status(error: nexus::NexusTranslateError) -> Status {
 
 fn namespace_resolution_status(error: crate::errors::EdgeError) -> Status {
     match error {
-        // Mirror v1.31.0's `serviceerror.NamespaceNotFound`: "Namespace %s is not
+        // Mirror v1.32.0's `serviceerror.NamespaceNotFound`: "Namespace %s is not
         // found." carrying the requested name (`go.temporal.io/api/serviceerror/
-        // namespace_not_found.go @ v1.31.0`; `standalone_activity_test.go:3882`).
+        // namespace_not_found.go @ v1.32.0`; `activity_standalone_test.go:4231`).
         crate::errors::EdgeError::NamespaceNotFound(name) => {
             crate::grpc::errors::namespace_not_found_status(name)
         }
@@ -895,7 +895,7 @@ fn chasm_activity_poll_response(
         // (chasm/lib/activity/activity.go:331-339 and service/frontend/workflow_handler.go:1428 @ v1.32.0).
         retry_policy: decode_echo(&task.retry_policy),
         // Timeouts / priority / header / times the worker needs to honor the task,
-        // echoed verbatim from the started activity (`standalone_activity_test.go:322-329`).
+        // echoed verbatim from the started activity (`activity_standalone_test.go:524-531`).
         schedule_to_close_timeout: nanos_to_proto_duration(task.schedule_to_close_nanos),
         start_to_close_timeout: nanos_to_proto_duration(task.start_to_close_nanos),
         heartbeat_timeout: nanos_to_proto_duration(task.heartbeat_nanos),
@@ -916,7 +916,7 @@ fn chasm_activity_poll_response(
 }
 
 /// Map an internal activity status to the public `ActivityExecutionStatus`
-/// (`enums/v1/activity.proto @ v1.31.0`): the three running sub-states collapse to
+/// (`enums/v1/activity.proto @ v1.32.0`): the three running sub-states collapse to
 /// `RUNNING` (their breakdown rides `run_state`), and each terminal maps to its
 /// matching status.
 fn activity_execution_status(
@@ -959,7 +959,7 @@ fn nanos_to_proto_duration(nanos: i64) -> Option<prost_types::Duration> {
 
 /// Convert a normalized timeout to a proto duration while retaining an explicit
 /// zero. Standalone Describe always populates its timeout messages, including
-/// unset values normalized to zero (`chasm/lib/activity/activity.go @ v1.31.0`).
+/// unset values normalized to zero (`chasm/lib/activity/activity.go @ v1.32.0`).
 fn timeout_to_proto_duration(nanos: i64) -> Option<prost_types::Duration> {
     let nanos = nanos.max(0);
     Some(prost_types::Duration {
@@ -1111,7 +1111,7 @@ fn chasm_activity_info(
         last_started_time: nanos_to_proto_timestamp(description.started_time_nanos),
         close_time: nanos_to_proto_timestamp(description.close_time_nanos),
         // Populated only when the activity is closed: close − schedule, including all
-        // attempts and backoff (`chasm/lib/activity/activity.go:649-652 @ v1.31.0` —
+        // attempts and backoff (`chasm/lib/activity/activity.go:1826-1829 @ v1.32.0` —
         // `CloseTime.Sub(ScheduleTime)`, set only when LifecycleState != Running).
         // While running, close_time_nanos is 0, so the saturating subtraction yields
         // 0 and `nanos_to_proto_duration` returns None — matching the "closed only"
@@ -1132,7 +1132,7 @@ fn chasm_activity_info(
             .then(|| decode_echo(&description.heartbeat_details))
             .flatten(),
         // The reason recorded on the cancel request (`ActivityCancelState.reason`),
-        // echoed on a CANCEL_REQUESTED describe (`standalone_activity_test.go:1313`).
+        // echoed on a CANCEL_REQUESTED describe (`activity_standalone_test.go:2038`).
         canceled_reason: description.cancel_reason.clone(),
         state_transition_count: description.execution_vt.transition_count,
         // None of these fields depends on the payload opt-ins
@@ -1158,8 +1158,8 @@ fn chasm_activity_info(
         retry_policy: decode_echo(&description.retry_policy)
             .or_else(|| Some(defaulted_retry_policy(None))),
         priority: decode_echo(&description.priority),
-        // v1.31.0 always allocates SearchAttributes for the visibility projection,
-        // even when its indexed-fields map is empty (`activity.go @ v1.31.0`).
+        // v1.32.0 always allocates SearchAttributes for the visibility projection,
+        // even when its indexed-fields map is empty (`activity.go @ v1.32.0`).
         search_attributes: decode_echo(&description.search_attributes)
             .or_else(|| Some(tokeira_proto::common::SearchAttributes::default())),
         header: decode_echo(&description.header),
@@ -1168,8 +1168,8 @@ fn chasm_activity_info(
     }
 }
 
-/// Validate the activity id on a standalone-activity request, mirroring v1.31.0's
-/// per-RPC admission validators (`chasm/lib/activity/validator.go @ v1.31.0`). The
+/// Validate the activity id on a standalone-activity request, mirroring v1.32.0's
+/// per-RPC admission validators (`chasm/lib/activity/validator.go @ v1.32.0`). The
 /// Describe/Poll/Delete/Cancel/Terminate paths use the spaced "activity ID" message
 /// form (the Start path uses a distinct "activityId" message and is validated on its
 /// own path). Length is compared in bytes, matching the Go `len(string)` check.
@@ -1242,8 +1242,8 @@ fn validate_sa_request_metadata(
 }
 
 /// Validate a standalone-activity cancellation or termination reason against
-/// the blob size limit, by its length in bytes, with v1.31.0's message
-/// (`chasm/lib/activity/validator.go:402-412, 475-485 @ v1.31.0`;
+/// the blob size limit, by its length in bytes, with v1.32.0's message
+/// (`chasm/lib/activity/validator.go:466-476, 701-711 @ v1.32.0`;
 /// `payload-admission-limits` criterion 2.9). Skipped when standalone
 /// activities are disabled, as the request metadata check is.
 fn validate_sa_reason(enabled: bool, reason: &str, operation: &str) -> Result<(), Status> {
@@ -1272,7 +1272,7 @@ fn operator_jitter(
 
 /// Run the shared activity-id + run-id validators for a standalone-activity request,
 /// but only when the feature is enabled. A present-but-disabled bridge must answer
-/// `UNIMPLEMENTED` (the v1.31.0 baseline) regardless of request shape, so admission
+/// `UNIMPLEMENTED` (the v1.32.0 baseline) regardless of request shape, so admission
 /// validation deliberately does not run ahead of the enable gate.
 fn validate_sa_ids(
     enabled: bool,
@@ -1338,7 +1338,7 @@ fn parse_grpc_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<std::ti
 
 /// The caller's `grpc-timeout` as an instant on tokio's clock, which the poll waits and
 /// the runtime's start budgets run on. Read at handler entry so admission time counts
-/// against it, as v1.31.0's handler context deadline does. A timeout too large to
+/// against it, as v1.32.0's handler context deadline does. A timeout too large to
 /// represent behaves as no deadline.
 fn parse_grpc_deadline(metadata: &tonic::metadata::MetadataMap) -> Option<tokio::time::Instant> {
     parse_grpc_timeout(metadata)
@@ -1347,9 +1347,9 @@ fn parse_grpc_deadline(metadata: &tonic::metadata::MetadataMap) -> Option<tokio:
 
 /// Build a `DescribeActivityExecutionResponse`. `long_poll_token` is the caller-
 /// supplied serialized `ComponentRef` (execution key + VT) the follow-on long-poll
-/// resumes from; it is always present, even for a terminal activity (v1.31.0 sets
-/// `ctx.Ref(a)` unconditionally — `chasm/lib/activity/activity.go:723`; the suite
-/// asserts a non-nil token on a completed describe, `standalone_activity_test.go:4918`).
+/// resumes from; it is always present, even for a terminal activity (v1.32.0 sets
+/// `ctx.Ref(a)` unconditionally — `chasm/lib/activity/activity.go:1916`; the suite
+/// asserts a non-nil token on a completed describe, `activity_standalone_test.go:9837`).
 /// `run_id` is the resolved run (a bare-id describe echoes the current run id).
 /// `input`/`outcome` are populated only when the request asked for them.
 fn chasm_describe_response(
@@ -2254,7 +2254,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
         let num_events = edge_resp.history.len();
         // `ClientSupportsFeature(FeatureFollowsNextRunID)` is purely header-driven:
         // the comma-delimited `supported-features` metadata must contain
-        // "follows-next-run-id" (`version_checker.go:152` + headers.go:17 @ v1.31.0).
+        // "follows-next-run-id" (`version_checker.go:152` + headers.go:17 @ v1.32.0).
         // Legacy clients lacking it get the FixFollowEvents close-event rewrite.
         let client_follows_next_run_id = headers
             .get("supported-features")
@@ -2666,8 +2666,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                             translate::respond_activity_completed_by_id_to_proto(),
                         ));
                     }
-                    // An empty workflow id on a by-id respond is v1.31.0's discriminator for a
-                    // standalone activity (`service/frontend/workflow_handler.go:1530-1539 @ v1.32.0` — empty
+                    // An empty workflow id on a by-id respond is v1.32.0's discriminator for a
+                    // standalone activity (`service/frontend/workflow_handler.go:1587-1596 @ v1.32.0` — empty
                     // workflow_id ⇒ build a component-ref token). A present workflow id is a
                     // workflow activity and falls through to the inner path unchanged.
                     if let Some(bridge) = &self.chasm_activity
@@ -3120,7 +3120,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             .admit_query_reply(&headers, &req.namespace, req.task_token)
             .await?;
         // A result over the blob size limit is delivered as a failed result
-        // and the call succeeds (`workflow_handler.go:2914-2934 @ v1.31.0`;
+        // and the call succeeds (`workflow_handler.go:2937-2957 @ v1.32.0`;
         // `workflow-task-command-limits` criterion 2.11).
         let oversized = payload_limits::blob_exceeds_limit(
             payload_limits::encoded_size(req.query_result.as_ref()),
@@ -3166,7 +3166,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     ) -> Result<Response<workflowservice::ResetStickyTaskQueueResponse>, Status> {
         let headers = metadata_to_header_map(request.metadata());
         let req = request.into_inner();
-        // service/frontend/workflow_handler.go:2964-2966 @ v1.31.0.
+        // service/frontend/workflow_handler.go:2987-2989 @ v1.32.0.
         let (workflow_id, run_id) = self
             .translated(
                 &headers,
@@ -3460,8 +3460,8 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
                 // V1 schedules are backed by a scheduler workflow in Temporal,
                 // so duplicate creation deliberately preserves the typed
                 // WorkflowExecutionAlreadyStarted detail that SDKs translate to
-                // ErrScheduleAlreadyRunning (`workflow_handler.go:3625-3631 @
-                // v1.31.0`).
+                // ErrScheduleAlreadyRunning (`workflow_handler.go:3723-3729 @
+                // v1.32.0`).
                 return Err(workflow_already_started_status(
                     format!("schedule {:?} is already registered", schedule_id.0),
                     String::new(),
@@ -5062,7 +5062,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
     //
     // All standalone-activity handlers enter the shared edge admission seam
     // before their feature gate or field validation. This mirrors the frontend
-    // authorization interceptor running before handlers in v1.31.0 while keeping
+    // authorization interceptor running before handlers in v1.32.0 while keeping
     // CHASM execution in Tokeira's existing component bridge.
     async fn start_activity_execution(
         &self,
@@ -5180,7 +5180,7 @@ impl WorkflowServiceGrpcApi for WorkflowServiceGrpc {
             header: req.header.map(|h| h.encode_to_vec()).unwrap_or_default(),
             retry_policy: retry_policy.encode_to_vec(),
             // Fold the (defaulted) retry policy into scalar fields so the pure retry
-            // decision needs no proto. Defaults match v1.31.0's `EnsureDefaults`.
+            // decision needs no proto. Defaults match v1.32.0's `EnsureDefaults`.
             retry_initial_interval_nanos: retry_initial,
             retry_backoff_coefficient: retry_coefficient,
             retry_maximum_interval_nanos: retry_maximum,
@@ -5717,7 +5717,7 @@ fn update_lifecycle_stage_to_proto(stage: tokeira_runtime::UpdateLifecycleStage)
 mod tests {
     // Several tests construct/inspect proto messages with fields Temporal has
     // deprecated but still ships on the wire (DescribeTaskQueue status,
-    // RespondNexusTaskFailed error); exercising them is required for v1.31.0.
+    // RespondNexusTaskFailed error); exercising them is required for v1.32.0.
     #![allow(deprecated)]
 
     mod schedule_search;
@@ -5789,8 +5789,8 @@ mod tests {
     #[test]
     fn chasm_activity_outcome_terminated_carries_terminated_failure_info() {
         // TransitionTerminated yields a Failure with TerminatedFailureInfo
-        // (statemachine.go:307 @ v1.31.0); the describe outcome must carry non-nil
-        // TerminatedFailureInfo (standalone_activity_test.go:3064).
+        // (statemachine.go:355 @ v1.32.0); the describe outcome must carry non-nil
+        // TerminatedFailureInfo (activity_standalone_test.go:4042).
         use tokeira_proto::failure::failure::FailureInfo;
         let description = crate::chasm_activity::ActivityDescription {
             status: ActivityStatus::Terminated,
@@ -5816,7 +5816,7 @@ mod tests {
     fn chasm_activity_outcome_failed_round_trips_structured_failure() {
         // A worker's full Failure (here ApplicationFailureInfo) round-trips through
         // the stored failure_payload to the describe outcome, not just the message
-        // (standalone_activity_test.go:3047 asserts ProtoEqual on the failure).
+        // (activity_standalone_test.go:4024 asserts ProtoEqual on the failure).
         use tokeira_proto::failure::{ApplicationFailureInfo, Failure, failure::FailureInfo};
         let original = Failure {
             message: "Failed Activity".to_owned(),
@@ -5848,10 +5848,10 @@ mod tests {
     fn chasm_describe_response_sets_token_and_execution_duration_when_terminal() {
         // A completed describe must carry a non-nil long-poll token and a positive
         // execution_duration: the suite asserts both in validateCompletion via
-        // validateBaseActivityResponse (standalone_activity_test.go:4918 — NotNil
+        // validateBaseActivityResponse (activity_standalone_test.go:9837 — NotNil
         // token; the completion path also asserts ExecutionDuration > 0). Temporal
-        // sets the token unconditionally (ctx.Ref, activity.go:723) and the duration
-        // as close − schedule only when closed (activity.go:649-652 @ v1.31.0).
+        // sets the token unconditionally (ctx.Ref, activity.go:1916) and the duration
+        // as close − schedule only when closed (activity.go:1826-1829 @ v1.32.0).
         let scheduled = 1_700_000_000_000_000_000;
         let description = crate::chasm_activity::ActivityDescription {
             status: ActivityStatus::Completed,
@@ -5886,7 +5886,7 @@ mod tests {
     fn chasm_describe_response_omits_execution_duration_while_running() {
         // While running (close_time_nanos == 0) the field is absent — the proto
         // contract is "populated only if the activity is closed" (activity/v1/
-        // message.proto field 16; activity.go:649-652 @ v1.31.0).
+        // message.proto field 16; activity.go:1826-1829 @ v1.32.0).
         let description = crate::chasm_activity::ActivityDescription {
             status: ActivityStatus::Started,
             scheduled_time_nanos: 1_700_000_000_000_000_000,
@@ -5919,7 +5919,7 @@ mod tests {
     fn chasm_describe_defaults_match_normalized_start_request() {
         // validateAndPopulateStartRequest materializes retry defaults before CHASM
         // persists the request, and buildActivityExecutionInfo returns explicit zero
-        // timeout/search-attribute messages (`frontend.go` and `activity.go @ v1.31.0`).
+        // timeout/search-attribute messages (`frontend.go` and `activity.go @ v1.32.0`).
         let info = chasm_activity_info(
             &Default::default(),
             "run-1".to_owned(),
@@ -7149,7 +7149,7 @@ mod tests {
         assert_eq!(describe_namespace_info(&grpc).await, expected);
 
         // A deleted namespace takes no update at all: admission refuses it
-        // (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+        // (`common/rpc/interceptor/namespace_validator.go:42-57 @ v1.32.0`).
         for update_info in [
             state_update(tokeira_proto::enums::NamespaceState::Registered),
             state_update(tokeira_proto::enums::NamespaceState::Deleted),
@@ -7978,7 +7978,7 @@ mod tests {
     /// api-conformance-workflow-options Property 3 (Expected Error Mapping): a malformed
     /// run id is `INVALID_ARGUMENT` and a missing execution is `NOT_FOUND`. An empty
     /// `update_mask` is a no-op only after the target execution has resolved, so an empty
-    /// store still returns `NOT_FOUND` (`updateworkflowoptions/api.go @ v1.31.0`).
+    /// store still returns `NOT_FOUND` (`updateworkflowoptions/api.go @ v1.32.0`).
     #[tokio::test]
     async fn update_workflow_execution_options_maps_expected_errors() {
         use tokeira_proto::public::temporal::api::{
@@ -8030,7 +8030,7 @@ mod tests {
         }
 
         // An absent mask, then absent options, are refused before the lookup
-        // (service/frontend/workflow_handler.go:6811-6817 @ v1.31.0).
+        // (service/frontend/workflow_handler.go:7082-7088 @ v1.32.0).
         let partial = |workflow_execution_options, update_mask| {
             workflowservice::UpdateWorkflowExecutionOptionsRequest {
                 namespace: "default".to_string(),
@@ -8111,7 +8111,7 @@ mod tests {
 
     #[test]
     fn standalone_activity_id_validation_matches_v131_messages() {
-        // Mirrors `chasm/lib/activity/validator.go @ v1.31.0` and the conformance
+        // Mirrors `chasm/lib/activity/validator.go @ v1.32.0` and the conformance
         // `TestStandaloneActivityTestSuite/TestDelete/RequestValidations` expectations.
         let empty = validate_sa_activity_id("", 1000).unwrap_err();
         assert_eq!(empty.code(), tonic::Code::InvalidArgument);
@@ -9322,7 +9322,7 @@ mod tests {
     }
 
     // A caller deadline under two seconds refuses both task polls before they record
-    // a poller (`common/util.go:612-633 @ v1.31.0`), so neither reaches the runtime,
+    // a poller (`common/util.go:638-659 @ v1.32.0`), so neither reaches the runtime,
     // whose polls here block or panic, and the queue lists no poller afterwards.
     #[tokio::test(start_paused = true)]
     async fn task_polls_with_under_two_seconds_left_are_refused() {
@@ -9661,8 +9661,8 @@ mod tests {
         assert!(stored.is_some());
     }
 
-    // Each task poll checks its deadline before its task queue, as v1.31.0's handlers do
-    // (`service/frontend/workflow_handler.go:1017,1287,5943 @ v1.31.0`), so a poll with
+    // Each task poll checks its deadline before its task queue, as v1.32.0's handlers do
+    // (`service/frontend/workflow_handler.go:1071,1341,6287 @ v1.32.0`), so a poll with
     // neither hears about its deadline.
     #[tokio::test(start_paused = true)]
     async fn task_polls_check_their_deadline_before_their_task_queue() {
@@ -9714,8 +9714,8 @@ mod tests {
     }
 
     // With the emergency poll cap full, each task poll is refused with the concurrent-limit
-    // refusal before any check of its own, where both releases count a poll: after
-    // authorization, ahead of the handler (`service/frontend/fx.go:265-277 @ v1.31.0`).
+    // refusal before any check of its own, where v1.32.0 counts a poll: after
+    // authorization, ahead of the handler (`service/frontend/fx.go:294-306 @ v1.32.0`).
     // A missing or short deadline and a missing task queue therefore go unreported, and a
     // refused poll keeps no place, so once the held place is freed a poll is admitted.
     #[tokio::test(start_paused = true)]
@@ -9780,11 +9780,11 @@ mod tests {
         );
     }
 
-    // A task poll without a deadline is refused, as v1.31.0 refuses it, where a deadline
+    // A task poll without a deadline is refused, as v1.32.0 refuses it, where a deadline
     // that is too short is: before the task-queue check, and before the poll records a
     // poller or the worker heartbeats it carries (`ValidateLongPollContextTimeoutIsSet`,
-    // `common/util.go:637-651`; `service/frontend/workflow_handler.go:1017,1287,5943
-    // @ v1.31.0`).
+    // `common/util.go:663-677`; `service/frontend/workflow_handler.go:1071,1341,6287
+    // @ v1.32.0`).
     #[tokio::test(start_paused = true)]
     async fn task_polls_without_a_deadline_are_refused() {
         for task_queue in [Some("queue"), None] {
@@ -10830,9 +10830,9 @@ mod tests {
 
         let history = response.history.expect("history");
         assert_eq!(history.events.len(), 2);
-        // v1.31.0: a non-long-poll read that returns all currently-available events emits an
+        // v1.32.0: a non-long-poll read that returns all currently-available events emits an
         // empty next_page_token ("you have everything") so the client's paginate-until-empty
-        // loop terminates. (getworkflowexecutionhistory/api.go:488)
+        // loop terminates. (getworkflowexecutionhistory/api.go:501)
         assert!(
             response.next_page_token.is_empty(),
             "snapshot read of a caught-up workflow must return an empty page token"
@@ -10883,7 +10883,7 @@ mod tests {
         let (grpc, repo, run_key, run_id) = history_test_service().await;
         // A long-poll (wait=true) read retains a continuation token even when caught up, so the
         // follow client can resume; a non-long-poll baseline would now (correctly) return an empty
-        // token. v1.31.0: getworkflowexecutionhistory/api.go:488.
+        // token. v1.32.0: getworkflowexecutionhistory/api.go:501.
         let baseline = grpc
             .get_workflow_execution_history(Request::new(history_request(run_id, true, Vec::new())))
             .await
@@ -10919,7 +10919,7 @@ mod tests {
     async fn history_long_poll_times_out_without_new_event() {
         let (grpc, _repo, _run_key, run_id) = history_test_service().await;
         // Long-poll baseline (wait=true) yields a retained continuation token; the follow-up call
-        // then blocks for new events and times out. v1.31.0: api.go:488.
+        // then blocks for new events and times out. v1.32.0: api.go:501.
         let baseline = grpc
             .get_workflow_execution_history(Request::new(history_request(run_id, true, Vec::new())))
             .await
@@ -11101,7 +11101,7 @@ mod tests {
 
         // Genuine pagination: MaximumPageSize=2 over a 3-event history. A full page means more
         // events remain (non-empty token); a partial final page means the client has everything
-        // (empty token), matching v1.31.0's continuation contract.
+        // (empty token), matching v1.32.0's continuation contract.
         let paged = |token: Vec<u8>| {
             let mut req = history_request(run_id, false, token);
             req.maximum_page_size = 2;
@@ -11397,8 +11397,8 @@ mod tests {
         assert_eq!(error.message(), "Namespace is empty.");
     }
 
-    // v1.31.0 refuses only an empty name, so a Nexus poll on a queue named with spaces
-    // is admitted and waits (`common/tqid/task_queue_validator.go @ v1.31.0`).
+    // v1.32.0 refuses only an empty name, so a Nexus poll on a queue named with spaces
+    // is admitted and waits (`common/tqid/task_queue_validator.go @ v1.32.0`).
     #[tokio::test(start_paused = true)]
     async fn poll_nexus_task_queue_admits_a_name_of_spaces() {
         let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
@@ -11598,7 +11598,7 @@ mod tests {
     }
 
     // A Nexus poll with under two seconds left is refused before it records the worker
-    // heartbeats it carries (`service/frontend/workflow_handler.go:5943 @ v1.31.0`).
+    // heartbeats it carries (`service/frontend/workflow_handler.go:6287 @ v1.32.0`).
     #[tokio::test(start_paused = true)]
     async fn poll_nexus_task_queue_with_under_two_seconds_left_is_refused() {
         let (grpc, _broker) = nexus_test_service(Arc::new(PollNoneRuntime));
@@ -11652,7 +11652,7 @@ mod tests {
     }
 
     // A Nexus poll waits until a second before its caller's deadline, like every task
-    // poll (`pollTask`, `service/matching/matching_engine.go:2833 @ v1.31.0`), so an
+    // poll (`pollTask`, `service/matching/matching_engine.go:3021-3050 @ v1.32.0`), so an
     // idle queue answers it empty before the caller gives up on it.
     #[tokio::test(start_paused = true)]
     async fn poll_nexus_task_queue_answers_empty_a_second_before_the_callers_deadline() {
@@ -11674,7 +11674,7 @@ mod tests {
 
     // Routing can leave an admitted Nexus poll with no more than the tail room. It then
     // answers empty without taking queued work (`contextNearDeadline`,
-    // `service/frontend/workflow_handler.go:5989 @ v1.31.0`), and the task waits for a
+    // `service/frontend/workflow_handler.go:6333 @ v1.32.0`), and the task waits for a
     // poll with time to spare.
     #[tokio::test(start_paused = true)]
     async fn poll_nexus_task_queue_near_its_deadline_after_admission_answers_empty_at_once() {

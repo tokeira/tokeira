@@ -69,7 +69,7 @@ pub(crate) fn batch_close(rows: Vec<IntentRow>, budget: WriteBudget) -> Result<V
         // still consume rows when operation_changes caps obsolete deletions.
         ensure!(
             fits(intent_cost(&batch)?, budget),
-            "close batch exceeds the outbound write budget; workflow IDs beyond v1.31.0's \
+            "close batch exceeds the outbound write budget; workflow IDs beyond v1.32.0's \
              1,000-byte limit can prevent batch expansion from making progress"
         );
         direct.push(batch);

@@ -1,7 +1,7 @@
 //! `update-refusals` in the kernel. A run keeps the id of each update that has
 //! completed in it, as its history records, and its replay rebuilds the same
 //! ids. An acceptance, a rejection or a response for a completed update fails
-//! the workflow task with v1.31.0's invalid state transition, and writes
+//! the workflow task with v1.32.0's invalid state transition, and writes
 //! nothing. An update request to a run whose task keeps failing is refused.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
 #![allow(clippy::unwrap_used)]
@@ -26,7 +26,7 @@ use tokeira_types::{
     WorkflowType,
 };
 
-/// v1.31.0's default total update limit (`history.maxTotalUpdates`).
+/// v1.32.0's default total update limit (`history.maxTotalUpdates`).
 const TOTAL_UPDATES: usize = 2_000;
 
 fn now() -> OffsetDateTime {
@@ -748,7 +748,7 @@ proptest! {
 
     // Feature: update-refusals, Property 4: A message for a completed update fails the task
     /// An acceptance, a rejection or a response for any of a run's completed
-    /// updates fails the workflow task with v1.31.0's invalid state transition,
+    /// updates fails the workflow task with v1.32.0's invalid state transition,
     /// so the kernel returns no transition to persist.
     #[test]
     fn a_message_for_a_completed_update_fails_the_task(
@@ -891,7 +891,7 @@ fn completed_update_ids_reads_both_completion_forms() {
 }
 
 /// A run whose workflow task attempt has reached 3 refuses a new update, and
-/// one whose attempt is 2 takes it (`updateworkflow/api.go:132-143 @ v1.31.0`).
+/// one whose attempt is 2 takes it (`updateworkflow/api.go:132-143 @ v1.32.0`).
 #[test]
 fn an_update_is_refused_from_the_third_task_attempt() {
     for (attempt, refused) in [(1, false), (2, false), (3, true), (4, true)] {

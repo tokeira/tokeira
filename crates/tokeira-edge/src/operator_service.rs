@@ -33,10 +33,10 @@ use crate::{
     nexus_endpoint::NexusEndpointAdmin,
 };
 
-/// The v1.31.0 default post-reclaim namespace-delete delay.
+/// The v1.32.0 default post-reclaim namespace-delete delay.
 ///
 /// Temporal reads this from `frontend.deleteNamespaceNamespaceDeleteDelay`, whose
-/// release default is zero (`common/dynamicconfig/constants.go @ v1.31.0`). Tokeira
+/// release default is zero (`common/dynamicconfig/constants.go @ v1.32.0`). Tokeira
 /// pins behavioural defaults rather than exposing Temporal's dynamic-config surface.
 pub const DEFAULT_NAMESPACE_DELETE_DELAY: Duration = Duration::ZERO;
 
@@ -325,7 +325,7 @@ pub(crate) fn validate_search_attribute_name(name: &str) -> EdgeResult<()> {
 /// its ID, five characters to begin with and one more after each collision. At
 /// each length a name that already ends with that suffix is kept as it is, and
 /// that test comes before the collision lookup
-/// (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`).
+/// (`service/worker/deletenamespace/activities.go:171-205 @ v1.32.0`).
 async fn deleted_namespace_name(
     namespaces: &dyn NamespaceCache,
     namespace: &ResolvedNamespace,
@@ -445,7 +445,7 @@ pub trait OperatorApi: Send + Sync + 'static {
     /// namespace is registered; must be idempotent. Predefined attributes are
     /// registered only in the visibility store's registry, never the user catalog,
     /// so they never surface as user-defined attributes in `list_search_attributes`
-    /// (`common/searchattribute/sadefs/constants.go @ v1.31.0`). The default is a
+    /// (`common/searchattribute/sadefs/constants.go @ v1.32.0`). The default is a
     /// no-op for implementations without a visibility store (e.g. test/in-memory
     /// catalogs); the store-backed implementation overrides it.
     async fn seed_predefined_search_attributes(
@@ -656,26 +656,26 @@ impl OperatorService {
             .ok_or_else(|| EdgeError::Unimplemented("delete_namespace".to_owned()))
     }
 
-    /// Mark, rename, and asynchronously reclaim a namespace, in v1.31.0's order:
+    /// Mark, rename, and asynchronously reclaim a namespace, in v1.32.0's order:
     /// refuse the system namespace, refuse a namespace a Nexus endpoint targets,
     /// mark it deleted whatever its state, rename it unless it already carries
     /// its deleted suffix, then start the reclaim with the request's delay
     /// (`service/worker/deletenamespace/workflow.go:82-197`;
-    /// `service/worker/deletenamespace/activities.go:99-205 @ v1.31.0`).
+    /// `service/worker/deletenamespace/activities.go:99-205 @ v1.32.0`).
     ///
     /// Resolve persistence directly and conditionally replace the read revision,
     /// retaining the ID (`service/worker/deletenamespace/activities.go:143-163,
-    /// 207-219 @ v1.31.0`).
+    /// 207-219 @ v1.32.0`).
     ///
     /// A namespace an update marked deleted is renamed like any other. A delete
     /// repeated while a reclaim is in progress replaces that deletion: the new
     /// delay applies and the removal deadline is computed afresh, as the reclaim
     /// workflow is started under terminate-if-running
-    /// (`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/workflow.go:63-70, 170-188 @ v1.32.0`).
     ///
     /// The response waits for mark-and-rename but not execution reclaim, matching
     /// `DeleteNamespaceWorkflow` starting `ReclaimResourcesWorkflow` and returning
-    /// after the child starts (`service/worker/deletenamespace/workflow.go @ v1.31.0`).
+    /// after the child starts (`service/worker/deletenamespace/workflow.go @ v1.32.0`).
     pub async fn delete_namespace(
         &self,
         headers: &HeaderMap,
@@ -728,10 +728,10 @@ impl OperatorService {
 
         let namespace_id = namespace.namespace_id;
 
-        // v1.31.0's `frontend.allowDeleteNamespaceIfNexusEndpointTarget` lifts
+        // v1.32.0's `frontend.allowDeleteNamespaceIfNexusEndpointTarget` lifts
         // this refusal and defaults to false; Tokeira pins the default
         // (`service/worker/deletenamespace/activities.go:106-134`;
-        // `common/dynamicconfig/constants.go:936-940 @ v1.31.0`).
+        // `common/dynamicconfig/constants.go:1025-1029 @ v1.32.0`).
         if let Some(endpoints) = &self.nexus_endpoints
             && let Some(endpoint) = endpoints
                 .endpoint_targeting_namespace(&namespace_id.0.to_string())
@@ -776,10 +776,10 @@ impl OperatorService {
     /// Resume durable deletion intents only for stacks running background work.
     /// Only a record with a deletion in progress is resumed: a namespace that an
     /// update marked deleted has none and keeps its runs
-    /// (`service/frontend/namespace_handler.go:434-440 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:472-478 @ v1.32.0`).
     /// Each record supplies its immutable ID, delay and committed removal deadline,
     /// replacing the durable workflow/timer in
-    /// `service/worker/deletenamespace/reclaimresources/workflow.go:157-200 @ v1.31.0`.
+    /// `service/worker/deletenamespace/reclaimresources/workflow.go:157-200 @ v1.32.0`.
     /// Cancellation stops this node; another node or restart can finish the record.
     /// It doesn't wait for a read that the store is still to answer. It does wait for
     /// a write, so when this returns, nothing of the deletions is under way any more.
@@ -1030,7 +1030,7 @@ impl OperatorService {
     }
 
     // === Nexus endpoint admin (global resources; authz-gated like every other
-    // operator RPC). All five require cluster Admin in v1.31.0, including Get/List.
+    // operator RPC). All five require cluster Admin in v1.32.0, including Get/List.
     // `namespace = None` because endpoints are cluster-global. Each
     // first passes the operator interceptor, then delegates to the admin — closing
     // the gap where the bare gRPC stubs bypassed authorization entirely. ===
@@ -1113,9 +1113,9 @@ mod tests {
         );
     }
 
-    /// The rename follows v1.31.0's loop: at each prefix length the already
+    /// The rename follows v1.32.0's loop: at each prefix length the already
     /// suffixed test comes first, then the collision lookup
-    /// (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/activities.go:171-205 @ v1.32.0`).
     #[tokio::test]
     async fn deleted_namespace_name_follows_the_v1_31_0_loop() {
         let id = uuid::Uuid::parse_str("12345678-1234-1234-1234-123456789abc").unwrap();
@@ -1212,7 +1212,7 @@ mod tests {
             );
         }
 
-        /// Explicit request presence always wins over the v1.31.0 zero default.
+        /// Explicit request presence always wins over the v1.32.0 zero default.
         // Feature: api-conformance-namespace-full, Property 4: delete-delay precedence controls final removal
         #[test]
         fn explicit_namespace_delete_delay_has_precedence(millis in 0_u64..1_000_000) {

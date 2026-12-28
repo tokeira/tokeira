@@ -1,4 +1,4 @@
-//! Temporal v1.31.0's limits on what a request or a workflow task's completion
+//! Temporal v1.32.0's limits on what a request or a workflow task's completion
 //! carries (`payload-admission-limits`, `workflow-task-command-limits`), on
 //! how much a run may accumulate (`run-growth-limits`), and on how many signals
 //! and updates a run may take (`signal-update-limits`).
@@ -11,55 +11,55 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// `limit.blobSize.error` (`common/dynamicconfig/constants.go:316-320 @ v1.31.0`).
+/// `limit.blobSize.error` (`common/dynamicconfig/constants.go:387-391 @ v1.32.0`).
 pub const BLOB_SIZE_LIMIT_ERROR: usize = 2 * 1024 * 1024;
-/// `limit.blobSize.warn` (`constants.go:321-325 @ v1.31.0`).
+/// `limit.blobSize.warn` (`constants.go:392-396 @ v1.32.0`).
 pub const BLOB_SIZE_LIMIT_WARN: usize = 512 * 1024;
-/// `limit.memoSize.error` (`constants.go:326-330 @ v1.31.0`).
+/// `limit.memoSize.error` (`constants.go:397-401 @ v1.32.0`).
 pub const MEMO_SIZE_LIMIT_ERROR: usize = 2 * 1024 * 1024;
-/// `limit.memoSize.warn` (`constants.go:331-335 @ v1.31.0`).
+/// `limit.memoSize.warn` (`constants.go:402-406 @ v1.32.0`).
 pub const MEMO_SIZE_LIMIT_WARN: usize = 2 * 1024;
-/// `frontend.searchAttributesNumberOfKeysLimit` (`constants.go:807-811 @ v1.31.0`).
+/// `frontend.searchAttributesNumberOfKeysLimit` (`constants.go:889-893 @ v1.32.0`).
 pub const SEARCH_ATTRIBUTES_NUMBER_OF_KEYS_LIMIT: usize = 100;
-/// `frontend.searchAttributesSizeOfValueLimit` (`constants.go:812-816 @ v1.31.0`).
+/// `frontend.searchAttributesSizeOfValueLimit` (`constants.go:894-898 @ v1.32.0`).
 pub const SEARCH_ATTRIBUTES_SIZE_OF_VALUE_LIMIT: usize = 2 * 1024;
-/// `frontend.searchAttributesTotalSizeLimit` (`constants.go:817-821 @ v1.31.0`).
+/// `frontend.searchAttributesTotalSizeLimit` (`constants.go:899-903 @ v1.32.0`).
 pub const SEARCH_ATTRIBUTES_TOTAL_SIZE_LIMIT: usize = 40 * 1024;
 /// `component.nexusoperations.limit.operation.concurrency`
-/// (`components/nexusoperations/config.go:36-43 @ v1.31.0`).
+/// (`components/nexusoperations/config.go:36-43 @ v1.32.0`).
 pub const PENDING_NEXUS_OPERATIONS_LIMIT: usize = 30;
-/// The system Nexus endpoint, whose operations' input v1.31.0 doesn't check
+/// The system Nexus endpoint, whose operations' input v1.32.0 doesn't check
 /// (`common/nexus/constants.go:9`;
-/// `components/nexusoperations/workflow/commands.go:144 @ v1.31.0`).
+/// `components/nexusoperations/workflow/commands.go:154 @ v1.32.0`).
 pub const SYSTEM_NEXUS_ENDPOINT: &str = "__temporal_system";
 
 /// The size above which a payload is over a limit with these warn and error
 /// values: `CheckEventBlobSizeLimit` errors only for a size above both
-/// (`common/util.go:578-608 @ v1.31.0`).
+/// (`common/util.go:604-634 @ v1.32.0`).
 pub const fn effective_limit(warn: usize, error: usize) -> usize {
     if warn > error { warn } else { error }
 }
 
-/// `limit.historySize.error` (`constants.go:360-364 @ v1.31.0`).
+/// `limit.historySize.error` (`constants.go:431-435 @ v1.32.0`).
 pub const HISTORY_SIZE_LIMIT_ERROR: usize = 50 * 1024 * 1024;
-/// `limit.historySize.warn` (`constants.go:365-369 @ v1.31.0`).
+/// `limit.historySize.warn` (`constants.go:436-440 @ v1.32.0`).
 pub const HISTORY_SIZE_LIMIT_WARN: usize = 10 * 1024 * 1024;
-/// `limit.historyCount.error` (`constants.go:376-380 @ v1.31.0`).
+/// `limit.historyCount.error` (`constants.go:447-451 @ v1.32.0`).
 pub const HISTORY_COUNT_LIMIT_ERROR: usize = 50 * 1024;
-/// `limit.historyCount.warn` (`constants.go:381-385 @ v1.31.0`).
+/// `limit.historyCount.warn` (`constants.go:452-456 @ v1.32.0`).
 pub const HISTORY_COUNT_LIMIT_WARN: usize = 10 * 1024;
-/// `limit.mutableStateSize.error` (`constants.go:397-401 @ v1.31.0`).
+/// `limit.mutableStateSize.error` (`constants.go:468-472 @ v1.32.0`).
 pub const MUTABLE_STATE_SIZE_LIMIT_ERROR: usize = 8 * 1024 * 1024;
-/// `limit.mutableStateSize.warn` (`constants.go:402-406 @ v1.31.0`).
+/// `limit.mutableStateSize.warn` (`constants.go:473-477 @ v1.32.0`).
 pub const MUTABLE_STATE_SIZE_LIMIT_WARN: usize = 1024 * 1024;
-/// `system.transactionSizeLimit` (`constants.go:138-142`;
-/// `common/primitives/constants.go:11 @ v1.31.0`).
+/// `system.transactionSizeLimit` (`constants.go:134-138`;
+/// `common/primitives/constants.go:11 @ v1.32.0`).
 pub const TRANSACTION_SIZE_LIMIT: usize = 4 * 1024 * 1024;
-/// `history.maximumBufferedEventsBatch` (`constants.go:2340-2344 @ v1.31.0`).
+/// `history.maximumBufferedEventsBatch` (`constants.go:2602-2606 @ v1.32.0`).
 pub const MAXIMUM_BUFFERED_EVENTS_BATCH: usize = 100;
-/// `history.maximumBufferedEventsSizeInBytes` (`constants.go:2345-2350 @ v1.31.0`).
+/// `history.maximumBufferedEventsSizeInBytes` (`constants.go:2607-2612 @ v1.32.0`).
 pub const MAXIMUM_BUFFERED_EVENTS_SIZE_IN_BYTES: usize = 2 * 1024 * 1024;
-/// `limit.mutableStateActivityFailureSize.error` (`constants.go:386-391 @ v1.31.0`).
+/// `limit.mutableStateActivityFailureSize.error` (`constants.go:457-462 @ v1.32.0`).
 pub const MUTABLE_STATE_ACTIVITY_FAILURE_SIZE_LIMIT_ERROR: usize = 4 * 1024;
 
 /// The limits a store checks each commit's growth against. The runtime
@@ -83,7 +83,7 @@ pub struct RunGrowthLimits {
 }
 
 impl Default for RunGrowthLimits {
-    /// v1.31.0's values.
+    /// v1.32.0's values.
     fn default() -> Self {
         Self {
             history_size_error: HISTORY_SIZE_LIMIT_ERROR,
@@ -112,8 +112,8 @@ pub enum RunLimit {
 }
 
 impl RunLimit {
-    /// The reason v1.31.0 terminates a run with for this limit
-    /// (`common/util.go:105-111 @ v1.31.0`).
+    /// The reason v1.32.0 terminates a run with for this limit
+    /// (`common/util.go:107-113 @ v1.32.0`).
     pub fn termination_reason(self) -> &'static str {
         match self {
             Self::HistorySize => "Workflow history size exceeds limit.",
@@ -132,14 +132,14 @@ impl RunLimit {
 pub struct RunLimitExceeded {
     /// The limit the commit breached.
     pub limit: RunLimit,
-    /// v1.31.0's message for the breach.
+    /// v1.32.0's message for the breach.
     pub message: String,
 }
 
 impl RunLimitExceeded {
     /// A breach of the history size, count or state size limit, whose message
     /// is the termination reason (`service/history/consts/const.go:81-85 @
-    /// v1.31.0`).
+    /// v1.32.0`).
     pub fn of(limit: RunLimit) -> Self {
         Self {
             limit,
@@ -148,7 +148,7 @@ impl RunLimitExceeded {
     }
 
     /// A history batch over the transaction size limit
-    /// (`common/persistence/history_manager.go:367-373 @ v1.31.0`).
+    /// (`common/persistence/history_manager.go:367-373 @ v1.32.0`).
     pub fn transaction_size(size: usize, limit: usize) -> Self {
         Self {
             limit: RunLimit::TransactionSize,
@@ -157,25 +157,25 @@ impl RunLimitExceeded {
     }
 }
 
-/// `history.maximumSignalsPerExecution` (`constants.go:2351-2355 @ v1.31.0`).
+/// `history.maximumSignalsPerExecution` (`constants.go:2622-2626 @ v1.32.0`).
 /// The kernel reads it as a constant: no corpus test overrides it.
 pub const MAXIMUM_SIGNALS_PER_EXECUTION: u64 = 10_000;
 
 /// The workflow task attempt from which a running workflow refuses an update:
 /// its task keeps failing, so the update would wait for a task that fails too
 /// (`failUpdateWorkflowTaskAttemptCount`, `updateworkflow/api.go:32-35,
-/// 132-143 @ v1.31.0`).
+/// 132-143 @ v1.32.0`).
 pub const FAIL_UPDATE_WORKFLOW_TASK_ATTEMPT: u32 = 3;
-/// `history.maxInFlightUpdates` (`constants.go:2289-2293 @ v1.31.0`).
+/// `history.maxInFlightUpdates` (`constants.go:2551-2555 @ v1.32.0`).
 pub const MAX_IN_FLIGHT_UPDATES: usize = 10;
-/// `history.maxInFlightUpdatePayloads` (`constants.go:2294-2298 @ v1.31.0`).
+/// `history.maxInFlightUpdatePayloads` (`constants.go:2556-2560 @ v1.32.0`).
 pub const MAX_IN_FLIGHT_UPDATE_PAYLOADS: usize = 20 * 1024 * 1024;
-/// `history.maxTotalUpdates` (`constants.go:2299-2303 @ v1.31.0`).
+/// `history.maxTotalUpdates` (`constants.go:2561-2565 @ v1.32.0`).
 pub const MAX_TOTAL_UPDATES: usize = 2_000;
 
-/// v1.31.0's `InvalidArgument` for a signal to a run at the signal limit
+/// v1.32.0's `InvalidArgument` for a signal to a run at the signal limit
 /// (`consts.ErrSignalsLimitExceeded`, `service/history/consts/const.go:60-61
-/// @ v1.31.0`).
+/// @ v1.32.0`).
 pub const SIGNAL_LIMIT_EXCEEDED_MESSAGE: &str =
     "exceeded workflow execution limit for signal events";
 
@@ -183,8 +183,8 @@ pub const SIGNAL_LIMIT_EXCEEDED_MESSAGE: &str =
 /// re-admits one a worker accepted or rejected without the run holding it.
 /// The runtime resolves them and puts them on the command.
 ///
-/// A limit of 0 disables its check, as v1.31.0 reads each of them
-/// (`update/registry.go:398-453 @ v1.31.0`). Only the Temporal functional
+/// A limit of 0 disables its check, as v1.32.0 reads each of them
+/// (`update/registry.go:398-453 @ v1.32.0`). Only the Temporal functional
 /// harness's build can set one; every other build uses [`Self::default`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateLimits {
@@ -199,7 +199,7 @@ pub struct UpdateLimits {
 }
 
 impl Default for UpdateLimits {
-    /// v1.31.0's values.
+    /// v1.32.0's values.
     fn default() -> Self {
         Self {
             in_flight: MAX_IN_FLIGHT_UPDATES,
@@ -229,12 +229,12 @@ pub enum UpdateLimit {
 pub struct UpdateLimitExceeded {
     /// The limit the update reached.
     pub limit: UpdateLimit,
-    /// v1.31.0's message for it.
+    /// v1.32.0's message for it.
     pub message: String,
 }
 
 impl UpdateLimitExceeded {
-    /// The in-flight limit (`checkInFlightLimit`, `registry.go:398-413 @ v1.31.0`).
+    /// The in-flight limit (`checkInFlightLimit`, `registry.go:398-413 @ v1.32.0`).
     pub fn in_flight(limit: usize) -> Self {
         Self {
             limit: UpdateLimit::InFlight,
@@ -244,7 +244,7 @@ impl UpdateLimitExceeded {
         }
     }
 
-    /// The payload limit (`payloadSizeLimiter`, `registry.go:415-436 @ v1.31.0`).
+    /// The payload limit (`payloadSizeLimiter`, `registry.go:415-436 @ v1.32.0`).
     pub fn in_flight_payloads(limit: usize) -> Self {
         Self {
             limit: UpdateLimit::InFlightPayloads,
@@ -254,7 +254,7 @@ impl UpdateLimitExceeded {
         }
     }
 
-    /// The total limit (`checkTotalLimit`, `registry.go:438-453 @ v1.31.0`).
+    /// The total limit (`checkTotalLimit`, `registry.go:438-453 @ v1.32.0`).
     pub fn total(limit: usize) -> Self {
         Self {
             limit: UpdateLimit::Total,
@@ -269,14 +269,14 @@ impl UpdateLimitExceeded {
     }
 }
 
-/// Check an update with a new id against the run's update limits, in v1.31.0's
+/// Check an update with a new id against the run's update limits, in v1.32.0's
 /// order: the in-flight count, then the total, then the payload
-/// (`FindOrCreate` then `Admit`, `registry.go:226-236`, `update.go:301-311 @
-/// v1.31.0`). Each compares with `>=`, as v1.31.0 does: a run at a limit takes
+/// (`FindOrCreate` then `Admit`, `registry.go:226-236`, `update.go:320-330 @
+/// v1.32.0`). Each compares with `>=`, as v1.32.0 does: a run at a limit takes
 /// no more.
 ///
 /// `in_flight` counts the accepted updates and the held ones, never an
-/// admitted update whose request a restart lost, which v1.31.0 would have
+/// admitted update whose request a restart lost, which v1.32.0 would have
 /// forgotten (`signal-update-limits` criterion 2.9).
 pub fn check_update_admission(
     limits: &UpdateLimits,
@@ -298,9 +298,9 @@ pub fn check_update_admission(
     Ok(())
 }
 
-/// Check the total limit alone, as v1.31.0 does when a worker accepts or
+/// Check the total limit alone, as v1.32.0 does when a worker accepts or
 /// rejects an update its registry doesn't hold (`TryResurrect`,
-/// `registry.go:238-249 @ v1.31.0`).
+/// `registry.go:238-249 @ v1.32.0`).
 pub fn check_update_total(
     total_limit: usize,
     in_flight: usize,

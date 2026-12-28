@@ -1,6 +1,6 @@
 //! Exponential retry-interval computation for activity retries.
 //!
-//! Ground truth: `common/backoff/retry.go @ v1.31.0` —
+//! Ground truth: `common/backoff/retry.go @ v1.32.0` —
 //! `CalculateExponentialRetryInterval` over `ExponentialBackoffAlgorithm`. The
 //! formula is `initial * coefficient^(attempt - 1)`, capped to `maximum` when the
 //! maximum is set (non-zero), clamped to `[0, i64::MAX]`. This is the pure,
@@ -9,7 +9,7 @@
 //! lives in the pure crate alongside the state machine.
 
 /// Compute the retry interval (in nanoseconds) for `attempt`, mirroring
-/// `backoff.CalculateExponentialRetryInterval(policy, attempt) @ v1.31.0`.
+/// `backoff.CalculateExponentialRetryInterval(policy, attempt) @ v1.32.0`.
 ///
 /// `initial_nanos` and `maximum_nanos` are the policy's initial/maximum intervals
 /// in nanoseconds; `coefficient` is the backoff coefficient; `attempt` is the

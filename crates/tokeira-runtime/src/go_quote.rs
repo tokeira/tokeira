@@ -5,9 +5,9 @@
 //! `tokeira-projection/src/filter/query/printable.rs`. A test compares
 //! both tables across the Unicode scalar range.
 
-/// Quote `value` as Go's `%q` verb does, the form v1.31.0 gives a namespace name
-/// in its already-exists message (`service/frontend/namespace_handler.go:116-122
-/// @ v1.31.0`; `strconv.Quote`).
+/// Quote `value` as Go's `%q` verb does, the form v1.32.0 gives a namespace name
+/// in its already-exists message (`service/frontend/namespace_handler.go:121-127
+/// @ v1.32.0`; `strconv.Quote`).
 ///
 /// A printable character stands for itself, a quote or a backslash takes a
 /// backslash, the seven named control characters take their letter, and every
@@ -83,8 +83,8 @@ fn is_go_printable(character: char) -> bool {
 
 /// The code points `strconv.IsPrint` rejects, as inclusive first and last pairs
 /// in ascending order. They follow Unicode 15.0.0, the version of the tables in
-/// the Go 1.26 toolchain that v1.31.0 and v1.32.0 build with (`go.mod:3
-/// @ v1.31.0`, `go.mod:3 @ v1.32.0`), so a character assigned by a later Unicode
+/// the Go 1.26 toolchain that v1.32.0 builds with (`go.mod:3
+/// @ v1.32.0`), so a character assigned by a later Unicode
 /// version is escaped here as it is there.
 #[rustfmt::skip]
 const GO_NON_PRINTABLE: &[u32] = &[
@@ -223,9 +223,9 @@ const GO_NON_PRINTABLE: &[u32] = &[
 mod tests {
     use super::*;
 
-    /// Go's `%q` for the characters a namespace name may hold: v1.31.0 puts no
+    /// Go's `%q` for the characters a namespace name may hold: v1.32.0 puts no
     /// restriction on them (`strconv.Quote`; the name is quoted at
-    /// `service/frontend/namespace_handler.go:116-122 @ v1.31.0`).
+    /// `service/frontend/namespace_handler.go:121-127 @ v1.32.0`).
     #[test]
     fn go_quote_matches_strconv_quote() {
         for (value, quoted) in [

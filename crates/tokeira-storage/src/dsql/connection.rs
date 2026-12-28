@@ -692,7 +692,7 @@ impl Drop for InLine<'_> {
 }
 
 /// No connection came in time. The typed context lets the edge answer as
-/// v1.31.0 does when persistence capacity is spent, and the reservoir's error
+/// v1.32.0 does when persistence capacity is spent, and the reservoir's error
 /// stays underneath for callers that retry on it.
 fn capacity_exhausted() -> anyhow::Error {
     anyhow::Error::new(ReservoirError::Empty).context(PersistenceCapacityExhausted)

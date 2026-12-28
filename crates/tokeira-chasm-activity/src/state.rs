@@ -1,7 +1,7 @@
 //! The activity state proto, status enum, and lifecycle mapping.
 //!
 //! Ground truth: `chasm/lib/activity/proto/v1/activity_state.proto` (states) and
-//! `chasm/lib/activity/activity.go:90` (lifecycle mapping) `@ v1.31.0`.
+//! `chasm/lib/activity/activity.go:166-178` (lifecycle mapping) `@ v1.32.0`.
 //! Callback fields follow `chasm/lib/callback @ v1.32.0`; lifecycle retention
 //! until their settlement is Tokeira-owned so rebuild scans can finish delivery.
 //!
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tokeira_chasm::LifecycleState;
 use tokeira_proto::{enums::CallbackState, failure::Failure};
 
-/// The eight activity execution states (`activity_state.proto @ v1.31.0`), plus the
+/// The eight activity execution states (`activity_state.proto @ v1.32.0`), plus the
 /// `Unspecified` zero value a freshly constructed state carries before its first
 /// `Scheduled` transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, ::prost::Enumeration)]
@@ -61,7 +61,7 @@ impl ActivityStatus {
 }
 
 /// Map an activity status to the component [`LifecycleState`]
-/// (`activity.go:90 @ v1.31.0`): `COMPLETED → Completed`;
+/// (`activity.go:166-178 @ v1.32.0`): `COMPLETED → Completed`;
 /// `FAILED | CANCELED | TERMINATED | TIMED_OUT → Failed`; everything else
 /// (`UNSPECIFIED`, `SCHEDULED`, `STARTED`, `CANCEL_REQUESTED`) `→ Running`
 /// (Requirement 11.3).
@@ -272,12 +272,12 @@ pub struct ActivityState {
     /// Identity of the worker that polled/started the current attempt (empty until a
     /// worker picks the activity up). Surfaced as
     /// `DescribeActivityExecution.info.last_worker_identity`
-    /// (`activity-executions-first-class` Req 3; `standalone_activity_test.go:4831`).
+    /// (`activity-executions-first-class` Req 3; `activity_standalone_test.go:9746`).
     #[prost(string, tag = "18")]
     pub last_worker_identity: String,
     /// Encoded `temporal.api.common.v1.Header` from the Start request, stored opaque
     /// and surfaced verbatim on `DescribeActivityExecution.info.header` (Req 5;
-    /// `standalone_activity_test.go:3122` asserts `ProtoEqual`). Empty when unset.
+    /// `activity_standalone_test.go:4100` asserts `ProtoEqual`). Empty when unset.
     #[prost(bytes = "vec", tag = "19")]
     pub header: Vec<u8>,
     /// Encoded `temporal.api.common.v1.RetryPolicy` from the Start request. Stored in
@@ -306,10 +306,10 @@ pub struct ActivityState {
     pub failure_payload: Vec<u8>,
     /// Encoded `temporal.api.common.v1.Payloads` carrying the worker's last
     /// heartbeat details. Set when a worker supplies `LastHeartbeatDetails` on
-    /// `RespondActivityTaskFailed` (`statemachine.go:220 @ v1.31.0` records it onto
+    /// `RespondActivityTaskFailed` (`activity.go:629-632 @ v1.32.0` records it onto
     /// `LastHeartbeat.Details`), echoed verbatim on
     /// `DescribeActivityExecution.info.heartbeat_details`
-    /// (`activity.go:215,674 @ v1.31.0`; `standalone_activity_test.go:4908`). Empty
+    /// (`activity.go:338,1879-1880 @ v1.32.0`; `activity_standalone_test.go:9825`). Empty
     /// when no heartbeat details were captured.
     #[prost(bytes = "vec", tag = "25")]
     pub last_heartbeat_details: Vec<u8>,
@@ -322,12 +322,12 @@ pub struct ActivityState {
     #[prost(string, tag = "26")]
     pub cancel_request_id: String,
     /// The cancel request's reason, echoed on `info.canceled_reason`
-    /// (`ActivityCancelState.reason`; `standalone_activity_test.go:1313`). Empty
+    /// (`ActivityCancelState.reason`; `activity_standalone_test.go:2038`). Empty
     /// until a cancel is requested.
     #[prost(string, tag = "27")]
     pub cancel_reason: String,
     /// The `request_id` of the terminate request (`ActivityTerminateState.request_id`,
-    /// `activity.go:363 @ v1.31.0`). A second `TerminateActivityExecution` with a
+    /// `activity.go:701 @ v1.32.0`). A second `TerminateActivityExecution` with a
     /// different request_id is `FailedPrecondition`; the same id is an idempotent
     /// no-op. Empty until a terminate is requested.
     #[prost(string, tag = "28")]
@@ -336,19 +336,19 @@ pub struct ActivityState {
     /// Folded out of the opaque `retry_policy` blob into a scalar so the pure retry
     /// decision can compute backoff without decoding the proto — the pure crate
     /// stays proto-free (the edge parses the policy and applies Temporal's defaults
-    /// before Start, `retrypolicy.EnsureDefaults @ v1.31.0`). `0` is only seen on
+    /// before Start, `retrypolicy.EnsureDefaults @ v1.32.0`). `0` is only seen on
     /// states predating a retry policy (none in the build phase); the edge always
     /// writes the defaulted `1s`.
     #[prost(int64, tag = "29")]
     pub retry_initial_interval_nanos: i64,
     /// Retry-policy backoff coefficient (`RetryPolicy.backoff_coefficient`). Stored
     /// as the proto's `double` so `exponential_retry_interval` reproduces
-    /// `backoff.ExponentialBackoffAlgorithm @ v1.31.0` exactly. The edge writes the
+    /// `backoff.ExponentialBackoffAlgorithm @ v1.32.0` exactly. The edge writes the
     /// defaulted `2.0` when unset.
     #[prost(double, tag = "30")]
     pub retry_backoff_coefficient: f64,
     /// Retry-policy maximum interval cap in nanoseconds (`RetryPolicy.maximum_interval`).
-    /// `0` means "no cap" — matching `CalculateExponentialRetryInterval @ v1.31.0`,
+    /// `0` means "no cap" — matching `CalculateExponentialRetryInterval @ v1.32.0`,
     /// which only caps when the maximum is non-zero. The edge writes the defaulted
     /// `100 × initial_interval` when unset.
     #[prost(int64, tag = "31")]
@@ -356,8 +356,8 @@ pub struct ActivityState {
     /// The time of the most recent worker heartbeat, Unix nanoseconds (`0` = none
     /// this attempt). The heartbeat-timeout deadline is
     /// `max(last_heartbeat, started) + heartbeat`, mirroring `lastHbTime :=
-    /// MaxTime(lastHb.RecordedTime, attemptStartTime)` in the v1.31.0
-    /// heartbeat-timeout `Validate` (`activity_tasks.go @ v1.31.0`); a fresh
+    /// MaxTime(lastHb.RecordedTime, attemptStartTime)` in the v1.32.0
+    /// heartbeat-timeout `Validate` (`activity_tasks.go @ v1.32.0`); a fresh
     /// heartbeat pushes the deadline out.
     #[prost(int64, tag = "32")]
     pub last_heartbeat_time_nanos: i64,
@@ -367,7 +367,7 @@ pub struct ActivityState {
     pub attempt_scheduled_time_nanos: i64,
     /// Identity of the client that requested cancellation. The canceled outcome
     /// reports this requester (not the worker acknowledging cancellation), matching
-    /// `CanceledFailureInfo.identity` (`statemachine.go @ v1.31.0`).
+    /// `CanceledFailureInfo.identity` (`statemachine.go @ v1.32.0`).
     #[prost(string, tag = "34")]
     pub cancel_identity: String,
     /// Encoded `Payloads` of the canceled outcome: what the worker sent with its

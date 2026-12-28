@@ -151,7 +151,7 @@ fn timeout_failure_terminal_branches_preserve_details_and_prior_failure() {
 
 #[test]
 fn retry_precedence_branches() {
-    // service/history/workflow/mutable_state_impl.go:6243-6319 @ v1.31.0.
+    // service/history/workflow/mutable_state_impl.go:6770-6843 @ v1.32.0.
     let p = policy();
     for cancel in [false, true] {
         assert_eq!(
@@ -212,7 +212,7 @@ fn retry_precedence_branches() {
 
 #[test]
 fn retry_window_branch_boundaries() {
-    // service/history/workflow/retry.go:81-112 @ v1.31.0.
+    // service/history/workflow/retry.go:80-111 @ v1.32.0.
     for (attempt, attempts, interval, maximum, expiration, expected) in [
         (
             0,
@@ -262,7 +262,7 @@ fn retry_window_branch_boundaries() {
 
 #[test]
 fn retry_expiration_equality_boundaries() {
-    // activity.retry-expiration-equality: service/history/workflow/retry.go:109-112 @ v1.31.0.
+    // activity.retry-expiration-equality: service/history/workflow/retry.go:108-111 @ v1.32.0.
     for interval in [1, 5, i64::MAX] {
         assert_eq!(
             next_backoff(0, 1, 0, interval, interval, Some(i128::from(interval))),
@@ -273,7 +273,7 @@ fn retry_expiration_equality_boundaries() {
 
 #[test]
 fn requested_delay_including_zero_and_negative() {
-    // service/history/workflow/retry.go:56-68; service/history/workflow/mutable_state_impl.go:6300-6317 @ v1.31.0.
+    // service/history/workflow/retry.go:55-67; service/history/workflow/mutable_state_impl.go:6824-6841 @ v1.32.0.
     let input = RetryInput {
         policy: Some(policy()),
         attempt: 1,
@@ -292,7 +292,7 @@ fn requested_delay_including_zero_and_negative() {
 #[test]
 fn exponential_interval_matches_go_integer_power_rounding() {
     // Expected intervals come from Go's math.Pow and the nanosecond conversion
-    // in common/backoff/retry.go:183-185 @ v1.31.0. The negative exponent covers
+    // in common/backoff/retry.go:178-183 @ v1.32.0. The negative exponent covers
     // the function's int32 domain, beyond the positive attempts its callers pass.
     let inputs = [
         (1_000_000_000, 1.01, 4),
@@ -318,7 +318,7 @@ fn exponential_interval_matches_go_integer_power_rounding() {
 
 #[test]
 fn options_interval_boundaries() {
-    // service/history/workflow/activity.go:238-251; common/backoff/retry.go:180-185 @ v1.31.0.
+    // service/history/workflow/activity.go:229-242; common/backoff/retry.go:176-183 @ v1.32.0.
     for (initial, maximum, expected) in [
         (0, Some(5), 15),
         (2, Some(0), 14),
@@ -348,8 +348,8 @@ fn options_interval_boundaries() {
 
 #[test]
 fn model_schedule_to_start_close_tie() {
-    // Only ScheduleToClose is supplied: chasm/lib/activity/validator.go:166-176,
-    // reached through service/history/api/command_attr_validator.go:112-131 @ v1.31.0.
+    // Only ScheduleToClose is supplied: chasm/lib/activity/validator.go:175-185,
+    // reached through service/history/api/command_attr_validator.go:117-136 @ v1.32.0.
     let scheduled_time = 10_000_000_000;
     let timeout = 5_000_000_000;
     let timing = ActivityTiming {
@@ -362,7 +362,7 @@ fn model_schedule_to_start_close_tie() {
         ..Default::default()
     };
     // Unstarted attempts omit StartToClose; numeric timeout order breaks the tie:
-    // service/history/workflow/timer_sequence.go:229-319,393-425 @ v1.31.0.
+    // service/history/workflow/timer_sequence.go:292-400,480-512 @ v1.32.0.
     let candidates = deadlines(&timing);
     let deadline = scheduled_time + i128::from(timeout);
     assert_eq!(
@@ -396,20 +396,20 @@ fn model_schedule_to_start_close_tie() {
         now,
     );
     // RetryActivity ends the first timer with Timeout but preserves ScheduleToStart:
-    // service/history/workflow/mutable_state_impl.go:6260-6266 and
-    // service/history/timer_queue_active_task_executor.go:300-316 @ v1.31.0.
+    // service/history/workflow/mutable_state_impl.go:6787-6793 and
+    // service/history/timer_queue_active_task_executor.go:305-321 @ v1.32.0.
     assert_eq!(
         timeout_disposition(1, 1, kind, result),
         TimeoutDecision::Closed(TimeoutType::ScheduleToStart, RetryState::Timeout)
     );
     // Terminal removal prevents the remaining ScheduleToClose timer from resolving
-    // the activity again: service/history/workflow/mutable_state_impl.go:4345-4351;
-    // service/history/timer_queue_active_task_executor.go:243-267 @ v1.31.0.
+    // the activity again: service/history/workflow/mutable_state_impl.go:4614-4620;
+    // service/history/timer_queue_active_task_executor.go:248-272 @ v1.32.0.
 }
 
 #[test]
 fn timeout_sort_and_result_boundaries() {
-    // service/history/workflow/timer_sequence.go:174-210,229-359,393-425 @ v1.31.0.
+    // service/history/workflow/timer_sequence.go:185-221,292-446,480-512 @ v1.32.0.
     let timing = ActivityTiming {
         scheduled: true,
         started_time: Some(10),
@@ -441,11 +441,11 @@ fn timeout_sort_and_result_boundaries() {
         })
         .is_empty()
     );
-    // service/history/queues/queue_scheduled.go:280-300 @ v1.31.0.
+    // service/history/queues/queue_scheduled.go:280-300 @ v1.32.0.
     assert!(timer_due(1_000_001, 1_000_000, 0));
     assert!(timer_due(1_000_000, 0, 1_000_000));
     assert!(!timer_due(1_000_000, 999_999, 0));
-    // service/history/timer_queue_active_task_executor.go:292-361 @ v1.31.0.
+    // service/history/timer_queue_active_task_executor.go:297-366 @ v1.32.0.
     for kind in [
         TimeoutType::ScheduleToStart,
         TimeoutType::ScheduleToClose,
@@ -479,7 +479,7 @@ proptest! {
     // Feature: conformance-harness, Property 10. activity.retry-expiration-equality permits a start at expiration.
     #[test]
     fn exact_retry_expiration(now in -1_000_000_000_000i128..1_000_000_000_000, delay in 1i64..i64::MAX) {
-        // service/history/workflow/retry.go:109-112 @ v1.31.0.
+        // service/history/workflow/retry.go:108-111 @ v1.32.0.
         let end = now + i128::from(delay);
         prop_assert_eq!(next_backoff(now, 1, 0, delay, 0, Some(end)), RetryDecision::After(delay));
     }
@@ -487,7 +487,7 @@ proptest! {
     // Feature: conformance-harness, Property 10. activity.retry-window distinguishes recordable before/after outcomes.
     #[test]
     fn retry_window_before_and_after_expiration(now in -1_000_000_000_000i128..1_000_000_000_000, delay in 1i64..i64::MAX, separation in 1_000_000i128..1_000_000_000) {
-        // service/history/workflow/retry.go:109-112 @ v1.31.0.
+        // service/history/workflow/retry.go:108-111 @ v1.32.0.
         let end = now + i128::from(delay);
         prop_assert_eq!(next_backoff(now, 1, 0, delay, 0, Some(end + separation)), RetryDecision::After(delay));
         prop_assert_eq!(next_backoff(now, 1, 0, delay, 0, Some(end - separation)), RetryDecision::Stop(RetryState::Timeout));
@@ -671,8 +671,8 @@ fn policy_defaulting_precedes_validation() {
 fn duration_value_preserves_intermediate_overflow() {
     // AsDuration keeps seconds overflow even when the exact sum fits; defaulting
     // must therefore derive -100ns or zero, not multiply that exact sum
-    // (types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.10;
-    // common/retrypolicy/retry_policy.go:49-50 @ v1.31.0).
+    // (types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.11;
+    // common/retrypolicy/retry_policy.go:93-94 @ v1.32.0).
     for (seconds, nanos, converted, maximum) in [
         (9_223_372_037, -145_224_192, i64::MAX, -100),
         (9_223_372_037, -145_224_193, i64::MAX, -100),

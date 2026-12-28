@@ -263,7 +263,7 @@ fn source_check_rejects_missing_test_or_wrong_ignore_disposition() {
 fn descriptor_partition_and_all_three_kinds_are_retained() {
     let rpcs = surface::rpcs().unwrap();
     assert_eq!(rpcs.len(), 135);
-    assert_eq!(rpcs.iter().filter(|rpc| rpc.newer).count(), 14);
+    assert_eq!(rpcs.iter().filter(|rpc| rpc.newer).count(), 0);
     let (ledger, catalog) = fixture();
     let page = render_page(PAGE, &ledger, &catalog).unwrap();
     assert_eq!(

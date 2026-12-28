@@ -25,7 +25,7 @@ pub use repository::*;
 /// Workflow-execution retention of the namespaces Tokeira creates itself, in
 /// seconds (24h): the bootstrap `default` namespace and other pre-seeded records.
 /// A `RegisterNamespace` request has no default and must name its retention
-/// (`service/frontend/namespace_handler.go:110-115 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:115-120 @ v1.32.0`).
 pub const DEFAULT_NAMESPACE_RETENTION_SECONDS: i64 = 24 * 60 * 60;
 
 /// Namespace names use the default ID limit in bytes, including names
@@ -36,12 +36,12 @@ pub const MAX_NAMESPACE_NAME_LENGTH: usize = 1000;
 
 /// Shortest retention a request may set on a local namespace:
 /// `system.namespaceMinRetentionLocal`
-/// (`common/dynamicconfig/constants.go:198-202 @ v1.31.0`).
+/// (`common/dynamicconfig/constants.go:218-222 @ v1.32.0`).
 pub const MIN_NAMESPACE_RETENTION_LOCAL: time::Duration = time::Duration::hours(1);
 
 /// Shortest retention a request may set on a global namespace:
 /// `system.namespaceMinRetentionGlobal`
-/// (`common/dynamicconfig/constants.go:203-207 @ v1.31.0`).
+/// (`common/dynamicconfig/constants.go:213-217 @ v1.32.0`).
 pub const MIN_NAMESPACE_RETENTION_GLOBAL: time::Duration = time::Duration::hours(24);
 
 /// Namespace metadata resolved at the edge.
@@ -53,33 +53,33 @@ pub const MIN_NAMESPACE_RETENTION_GLOBAL: time::Duration = time::Duration::hours
 pub struct ResolvedNamespace {
     pub name: String,
     /// Caller-supplied description, retained verbatim on registration and replaced
-    /// only by non-empty updates (`service/frontend/namespace_handler.go:184-191,
-    /// 418-421 @ v1.31.0`).
+    /// only by non-empty updates (`service/frontend/namespace_handler.go:189-196,
+    /// 456-459 @ v1.32.0`).
     pub description: String,
     /// Caller-supplied owner email, retained without validation and replaced only by
-    /// non-empty updates (`service/frontend/namespace_handler.go:184-191, 422-425
-    /// @ v1.31.0`).
+    /// non-empty updates (`service/frontend/namespace_handler.go:189-196, 460-463
+    /// @ v1.32.0`).
     pub owner_email: String,
     /// Caller metadata, retained on registration and merged by key on updates;
-    /// omitted keys are never removed (`service/frontend/namespace_handler.go:184-191,
-    /// 426-430, 930-942 @ v1.31.0`).
+    /// omitted keys are never removed (`service/frontend/namespace_handler.go:189-196,
+    /// 464-468, 977-987 @ v1.32.0`).
     pub data: BTreeMap<String, String>,
     /// Immutable ID from the namespace record, allocated at registration
-    /// (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:190 @ v1.32.0`).
     pub namespace_id: NamespaceId,
     /// Repository revision used for conditional management writes.
     pub revision: u64,
     pub is_global: bool,
     pub visibility_enabled: bool,
     /// Lifecycle state. `UpdateNamespace` and `DeprecateNamespace` change only
-    /// this (`service/frontend/namespace_handler.go:434-440, 619-663 @ v1.31.0`).
+    /// this (`service/frontend/namespace_handler.go:472-478, 657-701 @ v1.32.0`).
     pub state: NamespaceState,
     /// The `DeleteNamespace` in progress, if any. Only `DeleteNamespace` sets it,
     /// and only a record that has it is reclaimed: the delay is the request's
-    /// (`service/worker/deletenamespace/workflow.go:170-188 @ v1.31.0`), and the
+    /// (`service/worker/deletenamespace/workflow.go:170-188 @ v1.32.0`), and the
     /// removal deadline is set once with a revision check after reclaim, so
     /// recovery retains it rather than restarting the delay
-    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.32.0`).
     pub deletion: Option<NamespaceDeletion>,
 
     /// Workflow-execution retention period for this namespace, echoed on

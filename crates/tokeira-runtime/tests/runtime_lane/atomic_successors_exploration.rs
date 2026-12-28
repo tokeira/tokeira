@@ -1,8 +1,8 @@
 //! Exploration of committed closes whose successors can be lost.
 //!
 //! These assert the fixed contract on the real kernel and in-memory store:
-//! a committed close already has its successor. Temporal v1.31.0 passes both
-//! runs to persistence (service/history/api/respondworkflowtaskcompleted/api.go:608-626)
+//! a committed close already has its successor. Temporal v1.32.0 passes both
+//! runs to persistence (service/history/api/respondworkflowtaskcompleted/api.go:643-662)
 //! and writes them in one transaction (common/persistence/sql/execution.go:401-439).
 
 use std::{
@@ -212,7 +212,7 @@ async fn cron_successor_is_current_before_racing_client_start() -> Result<()> {
     client_request.now = request.now;
     client_request.request.received_at = request.now;
     // UseExisting returns the running successor instead of creating a client
-    // run (service/history/api/workflow_id_dedup.go:98-99 @ v1.31.0).
+    // run (service/history/api/workflow_id_dedup.go:102-103 @ v1.32.0).
     client_request.conflict_policy = WorkflowIdConflictPolicy::UseExisting;
     let client_key = client_request.run_key;
     let client_result = client_runtime

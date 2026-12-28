@@ -23,7 +23,7 @@
 //! ## Type-id derivation (tokeira-owned)
 //!
 //! Upstream derives the id from `farm.Fingerprint32(fqn)` (`registry.go @
-//! v1.31.0`). tokeira reproduces the *contract* — a deterministic `u32` from the
+//! v1.32.0`). tokeira reproduces the *contract* — a deterministic `u32` from the
 //! FQN with `0` reserved — but owns the hash: the pure crate's dependency set is
 //! confined to value/wire types (Requirement 1.1), so it cannot pull in a
 //! FarmHash crate, and these ids are internal to tokeira (never on the wire to an

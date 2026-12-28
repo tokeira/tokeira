@@ -15,10 +15,10 @@ use uuid::Uuid;
 use super::{NamespaceCache, ResolvedNamespace};
 
 /// Registry refresh cadence (`system.namespaceCacheRefreshInterval`,
-/// `common/dynamicconfig/constants.go:219-223 @ v1.31.0`).
+/// `common/dynamicconfig/constants.go:234-238 @ v1.32.0`).
 pub const NAMESPACE_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
-/// Negative read-through lifetime (`common/namespace/nsregistry/registry.go:56,
-/// 734-800,832-862 @ v1.31.0`).
+/// Negative read-through lifetime (`common/namespace/nsregistry/registry.go:55,
+/// 750-816,848-878 @ v1.32.0`).
 pub const NAMESPACE_MISS_TTL: time::Duration = time::Duration::seconds(1);
 
 #[derive(Default)]
@@ -61,7 +61,7 @@ impl Snapshot {
 /// Per-node namespace cache backed by durable metadata.
 ///
 /// Call [`Self::hydrate`] before serving; failure is a startup failure
-/// (`common/namespace/nsregistry/registry.go:223-227,542-553 @ v1.31.0`).
+/// (`common/namespace/nsregistry/registry.go:236-240,558-569 @ v1.32.0`).
 /// Management methods bypass this view, while name/ID misses read persistence
 /// and cache success or a one-second miss. Local writes publish immediately.
 pub struct RepositoryBackedNamespaceCache {

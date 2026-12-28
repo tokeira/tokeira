@@ -53,7 +53,7 @@ use crate::{
 /// Nexus checks the decoded name against the same limit as unary requests
 /// before authentication (service/frontend/nexus_operation_http_handler.go:131-143 @ v1.32.0).
 pub const MAX_NEXUS_ID_LENGTH: usize = crate::namespace_cache::MAX_NAMESPACE_NAME_LENGTH;
-/// v1.31.0's raw Nexus HTTP body and converted public Payload limit.
+/// v1.32.0's raw Nexus HTTP body and converted public Payload limit.
 pub const MAX_NEXUS_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
 
 const START_METHOD: &str = "StartNexusOperation";
@@ -222,7 +222,7 @@ impl Drop for NexusHttpWaiter {
     }
 }
 
-/// The v1.31.0 authorization target for one resolved Nexus dispatch.
+/// The v1.32.0 authorization target for one resolved Nexus dispatch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct NexusAuthorizationTarget {
     /// Temporal frontend API classification name.
@@ -323,8 +323,8 @@ impl NexusHttpAuthorizer for PolicyNexusHttpAuthorizer {
             Err(error) => {
                 // Nexus adapts a claim-mapper failure before operation admission,
                 // unlike the gRPC interceptor's permission-denied envelope
-                // (`service/frontend/nexus_http_handler.go:128-134,179-185 @
-                // v1.31.0`). The diagnostic itself remains private.
+                // (`service/frontend/nexus_operation_http_handler.go:129-135,180-186 @
+                // v1.32.0`). The diagnostic itself remains private.
                 tracing::warn!(%error, api = %target.api_name, "Nexus authentication failed");
                 return NexusAuthorizationDecision::Unauthenticated;
             }
@@ -617,7 +617,7 @@ impl NexusHttpHandler {
     }
 
     /// Process one caller-facing Nexus HTTP request through the complete
-    /// v1.31.0 admission, dispatch, and response lifecycle.
+    /// v1.32.0 admission, dispatch, and response lifecycle.
     pub async fn handle(&self, request: NexusHttpRequest) -> NexusHttpResponse {
         if let Some(name) = request
             .path
@@ -656,7 +656,7 @@ impl NexusHttpHandler {
                 match self.namespace_by_name(&target.namespace).await {
                     // The registry resolves a namespace in any state; the state
                     // is checked after authorization
-                    // (`nexus_handler.go:181-184, 333-379 @ v1.31.0`).
+                    // (`nexus_handler.go:184-188, 338-384 @ v1.32.0`).
                     Ok(Some(namespace)) => ResolvedTarget {
                         namespace_id: namespace_id(&namespace),
                         namespace_state: namespace.state,
@@ -700,9 +700,9 @@ impl NexusHttpHandler {
             .is_some_and(|value| value == "true");
 
         // The neutral request is intentionally constructed without its Start payload
-        // before authorization. v1.31.0 authorizes the resolved dispatch target, then
+        // before authorization. v1.32.0 authorizes the resolved dispatch target, then
         // consumes the LazyValue and enforces converted Payload size
-        // (`nexus_handler.go:397-439 @ v1.31.0`).
+        // (`nexus_handler.go:402-444 @ v1.32.0`).
         let mut worker_request = build_worker_request(
             &request,
             &operation,
@@ -723,7 +723,7 @@ impl NexusHttpHandler {
             NexusAuthorizationDecision::Allow => {}
             NexusAuthorizationDecision::Unauthenticated => {
                 // Claim mapping happens in the outer Nexus HTTP handler in
-                // v1.31.0, so its failure increments only the preprocess counter
+                // v1.32.0, so its failure increments only the preprocess counter
                 // and returns the protocol's fixed unauthenticated error.
                 record_nexus_request_preprocess_error();
                 return HandlerError::unauthenticated("unauthorized")
@@ -763,9 +763,9 @@ impl NexusHttpHandler {
         // under the validator's default, a registered or deprecated namespace:
         // its registered-only entry names `DispatchNexusTask`, which neither
         // HTTP route passes. The refusal converts to a bad request that carries
-        // no detail (`nexus_handler.go:181-184`; `service/frontend/configs/
-        // quotas.go:24-25`; `common/rpc/interceptor/namespace_validator.go:41-56,
-        // 359-379`; `common/nexus/failure.go:314-337 @ v1.31.0`).
+        // no detail (`nexus_handler.go:184-188`; `service/frontend/configs/quotas.go:18-19`;
+        // `common/rpc/interceptor/namespace_validator.go:42-57,
+        // 366-386`; `common/nexus/failure.go:325-348 @ v1.32.0`).
         if !NAMESPACE_STATES_DEFAULT.contains(&target.namespace_state) {
             record_terminal(
                 &target,
@@ -1037,7 +1037,7 @@ fn parse_operation(
         });
     }
 
-    // v1.31.0 still accepts the deprecated token-in-path form. It is a
+    // v1.32.0 still accepts the deprecated token-in-path form. It is a
     // separate route, so the path token wins outright rather than participating
     // in the current route's header→query fallback.
     if path.len() == 4 && path[3] == "cancel" {
@@ -1147,7 +1147,7 @@ fn general_headers(
         let name = name.to_ascii_lowercase();
         // This Temporal-private capability controls the response envelope and
         // is represented in Request.capabilities instead. It is never worker
-        // input (`tests/nexus_api_test.go @ v1.31.0`).
+        // input (`tests/nexus_api_test.go @ v1.32.0`).
         if name == FAILURE_SUPPORT_HEADER
             || excluded_header.is_some_and(|excluded| name == excluded)
             || excluded_prefixes
@@ -2528,7 +2528,7 @@ mod tests {
     /// A namespace in any state resolves, and its state is checked once the
     /// caller is authorized: a deleted namespace is a bad request with no
     /// detail, and a deprecated one is dispatched to
-    /// (`nexus_handler.go:160-184`; `common/nexus/failure.go:314-337 @ v1.31.0`).
+    /// (`nexus_handler.go:163-188`; `common/nexus/failure.go:325-348 @ v1.32.0`).
     #[tokio::test]
     async fn namespace_state_is_checked_after_authorization() {
         let namespaces = Arc::new(InMemoryNamespaceCache::new());

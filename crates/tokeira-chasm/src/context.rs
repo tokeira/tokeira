@@ -1,7 +1,7 @@
 //! Read and read-write access capabilities for component code.
 //!
 //! Two object-safe traits gate what component code may do, mirroring upstream
-//! CHASM's `context.go @ v1.31.0`:
+//! CHASM's `context.go @ v1.32.0`:
 //!
 //! - [`Context`] (read-only) — read execution metadata and logical time. It
 //!   exposes neither field mutation nor task scheduling (Requirement 6.3).

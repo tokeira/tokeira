@@ -1,5 +1,5 @@
 //! `workflow-task-command-limits`: the kernel checks what the edge measured on
-//! each command of a workflow task completion where Temporal v1.31.0 checks
+//! each command of a workflow task completion where Temporal v1.32.0 checks
 //! it, measures the run's merged search attributes and memo, and terminates
 //! the workflow for a command over a size limit.
 // Integration test: unwrap is idiomatic in test code (root AGENTS.md §1).
@@ -511,7 +511,7 @@ enum Close {
     ContinueAsNew,
 }
 
-/// The first failure v1.31.0 reports for a command, or none.
+/// The first failure v1.32.0 reports for a command, or none.
 #[derive(Clone, Debug, PartialEq)]
 enum Expected {
     Fail(WorkflowTaskFailedCause, String),
@@ -667,7 +667,7 @@ fn build_close(
                 ..Default::default()
             },
             if over[0] {
-                // v1.31.0's own choice of cause.
+                // v1.32.0's own choice of cause.
                 terminate(
                     C::BadScheduleActivityAttributes,
                     "CompleteWorkflowExecutionCommandAttributes.Result exceeds size limit.",
@@ -751,7 +751,7 @@ fn arb_over() -> impl Strategy<Value = [bool; 4]> {
     prop::array::uniform4(prop::bool::weighted(0.15))
 }
 
-// Feature: workflow-task-command-limits, Property 1: Command limits match v1.31.0's
+// Feature: workflow-task-command-limits, Property 1: Command limits match v1.32.0's
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 
@@ -1299,7 +1299,7 @@ fn wire_payload(value: &SearchAttrValue) -> tokeira_proto::common::Payload {
     payload
 }
 
-// Feature: workflow-task-command-limits, Property 3: Sizes match v1.31.0's measurements
+// Feature: workflow-task-command-limits, Property 3: Sizes match v1.32.0's measurements
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(256))]
 

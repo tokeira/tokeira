@@ -90,10 +90,10 @@ pub(crate) fn pick_lane_for_run_key(
 /// The command that fires `due`: the workflow start delay elapses through
 /// `WorkflowStartDelayElapsed`, every other timer through `TimerDue`.
 ///
-/// v1.31.0 keeps the two apart: the start delay is a workflow backoff timer
+/// v1.32.0 keeps the two apart: the start delay is a workflow backoff timer
 /// that schedules the first workflow task (`executeWorkflowBackoffTimerTask`),
 /// a user timer fires through `executeUserTimerTimeoutTask`
-/// (timer_queue_active_task_executor.go:137, 462 @ v1.31.0). A `TimerDue` for
+/// (timer_queue_active_task_executor.go:142, 467 @ v1.32.0). A `TimerDue` for
 /// the start delay would record a `TimerFired` for a timer no workflow started.
 pub(crate) fn command_for_due_timer(due: DueTimer, fired_at: OffsetDateTime) -> Command {
     if due.timer_id == WORKFLOW_START_DELAY_TIMER_ID {
@@ -109,12 +109,12 @@ pub(crate) fn command_for_due_timer(due: DueTimer, fired_at: OffsetDateTime) -> 
 /// Why the kernel rejected a due timer, when its run has closed or doesn't
 /// exist.
 ///
-/// Such a timer can never fire. v1.31.0 discards the task when it runs: the
+/// Such a timer can never fire. v1.32.0 discards the task when it runs: the
 /// timer executor answers `ErrWorkflowExecutionNotFound` or
 /// `ErrWorkflowCompleted`, both NotFound
-/// (timer_queue_active_task_executor.go:154-157, 178-181 @ v1.31.0), and the
+/// (timer_queue_active_task_executor.go:159-162, 183-186 @ v1.32.0), and the
 /// queue completes a NotFound task instead of retrying it
-/// (queues/executable.go:401 @ v1.31.0). A missing run may be a reset's
+/// (queues/executable.go:443 @ v1.32.0). A missing run may be a reset's
 /// successor still being materialized, whose timer rows precede its state
 /// (`bounded-bulk-writes`), so storage keeps those rows.
 fn rejected_because_run_is_gone(error: &anyhow::Error) -> Option<StaleTimer> {

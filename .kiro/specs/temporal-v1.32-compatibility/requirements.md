@@ -538,11 +538,15 @@ is trustworthy.
    Target_Release or re-cited, and the matrix and SDK digests SHALL be refreshed.
 4. WHEN the Claim flips, THE folder `docs/conformance/v1.32.0/` SHALL exist with
    `README.md`, `supported.md`, `excluded.md`, `temporal-configuration.md`, and
-   `tokeira-configuration.md`, and `docs/conformance/v1.31.0/` SHALL be removed.
+   `tokeira-configuration.md`, and `docs/conformance/v1.31.0/` SHALL stay as the record of
+   the earlier claim, with a line at the top of its `README.md` that points to the new
+   folder.
 5. WHEN the Claim flips, THE Ledger, `README.md`, `AGENTS.md`, `CONTRIBUTING.md`, the
    crate `AGENTS.md` files, `docs/conformance/compatibility.md`,
    `docs/readiness/infra.md`, `docs/crates/build-info.md`, the two SVG diagrams, the
-   scenario READMEs, and the tracker header SHALL cite `1.32.0` and `v1.63.5`.
+   scenario READMEs, and the tracker header SHALL cite `1.32.0` and `v1.63.5`. THE number
+   of RPCs of the claim is 135: every RPC of WorkflowService (123) and of OperatorService
+   (12) in the vendored API, those that v1.32.0 refuses by default included.
 6. WHEN the Claim flips, THE ~25 `@ v1.31.0` behaviour citations in
    `crates/tokeira-runtime/src/deployment_registry.rs` SHALL each be re-verified at
    Target_Release and re-cited.

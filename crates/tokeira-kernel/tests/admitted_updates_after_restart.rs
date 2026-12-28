@@ -610,9 +610,9 @@ proptest! {
         state = answered.next_state;
         prop_assert_eq!(&state.history_admitted_updates, &remaining);
         // A rejection writes no event, so the replay of the copied history
-        // admits a rejected update again, as v1.31.0's rejection leaves
+        // admits a rejected update again, as v1.32.0's rejection leaves
         // mutable state as it was (`RejectWorkflowExecutionUpdate`,
-        // `mutable_state_impl.go:5388-5391 @ v1.31.0`).
+        // `mutable_state_impl.go:5786-5807 @ v1.32.0`).
         let mut replayed = reapplied.clone();
         replayed.retain(|update_id| !accepted_ids.contains(update_id));
         prop_assert_eq!(&replay(&state, &history).history_admitted_updates, &replayed);
@@ -1667,8 +1667,8 @@ fn only_a_lost_speculative_task_is_forgotten() {
 
 /// A lost update's retry, marked `readmit`, is admitted anew and delivered by a
 /// fresh speculative task; without the mark, its id is a duplicate. An update
-/// its event delivers is never taken over (`updateworkflow/api.go:161-188 @
-/// v1.31.0`).
+/// its event delivers is never taken over (`updateworkflow/api.go:161-199 @
+/// v1.32.0`).
 #[test]
 fn a_readmitted_update_is_admitted_anew() {
     let retried = BTreeSet::from(["retried".to_string()]);

@@ -1210,8 +1210,8 @@ fn an_explicit_server_deadline_keeps_the_fixture_backstop() {
     });
 }
 
-// A task poll that sends no deadline is refused by the service at once, as v1.31.0
-// refuses it (`ValidateLongPollContextTimeoutIsSet`, `common/util.go @ v1.31.0`), so the
+// A task poll that sends no deadline is refused by the service at once, as v1.32.0
+// refuses it (`ValidateLongPollContextTimeoutIsSet`, `common/util.go @ v1.32.0`), so the
 // reply is the service's rather than the fixture's backstop.
 #[test]
 fn a_task_poll_without_a_server_deadline_gets_the_services_refusal() {

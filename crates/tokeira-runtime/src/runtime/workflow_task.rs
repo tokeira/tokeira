@@ -42,7 +42,7 @@ use tracing::Instrument as _;
 /// The value is shared with activity-start transition checks because Temporal
 /// decides whether an activity poller should transition the workflow by asking
 /// where the workflow task would route now
-/// (`service/history/api/recordactivitytaskstarted/api.go:283 @ v1.31.0`).
+/// (`service/history/api/recordactivitytaskstarted/api.go:306 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResolvedWorkflowTaskTarget {
     /// Deployment version selected for the workflow task, or `None` for unversioned routing.
@@ -194,7 +194,7 @@ impl WorkflowStartCheck {
         // incarnation; only changed binding/routing decisions stale preparation.
         // RecordWorkflowTaskStarted checks scheduled event/stamp and started
         // state, not a mutable-state sequence (service/history/api/
-        // recordworkflowtaskstarted/api.go @ v1.31.0).
+        // recordworkflowtaskstarted/api.go @ v1.32.0).
         // History size stays the pre-submit operand, as on the ordinary path.
         let current = resolve_start_target(
             state,
@@ -218,7 +218,7 @@ fn target_version_changed_enabled() -> bool {
         .unwrap_or(true)
 }
 
-/// `history.maxTotalUpdates` default (`constants.go:2299-2303 @ v1.31.0`); only
+/// `history.maxTotalUpdates` default (`constants.go:2561-2565 @ v1.32.0`); only
 /// its product with the ratio below is consulted, never the hard limit. Off
 /// the `conformance` feature the product is already folded into
 /// `ContinueAsNewAdvicePolicy::V1_31_0`.
@@ -226,17 +226,17 @@ fn target_version_changed_enabled() -> bool {
 const WORKFLOW_EXECUTION_MAX_TOTAL_UPDATES: i64 = 2_000;
 
 /// `history.maxTotalUpdates.suggestContinueAsNewThreshold` default
-/// (`constants.go:2304-2308 @ v1.31.0`).
+/// (`constants.go:2566-2570 @ v1.32.0`).
 #[cfg(feature = "conformance")]
 const MAX_TOTAL_UPDATES_SUGGEST_CONTINUE_AS_NEW_THRESHOLD: f64 = 0.9;
 
 /// The thresholds handed to the kernel with every workflow-task start.
 ///
-/// Off the `conformance` feature these are the v1.31.0 defaults pinned in the
+/// Off the `conformance` feature these are the v1.32.0 defaults pinned in the
 /// release with no production configuration field (continue-as-new-advice,
 /// Requirements 3.1, 3.6). The update threshold is ceil(max_total × ratio) and
 /// `0` when either operand is `0`, which disables that reason
-/// (`update/registry.go:182-184, 497-500 @ v1.31.0`).
+/// (`update/registry.go:182-184, 497-500 @ v1.32.0`).
 #[cfg(not(feature = "conformance"))]
 pub fn continue_as_new_advice_policy() -> tokeira_kernel::ContinueAsNewAdvicePolicy {
     tokeira_kernel::ContinueAsNewAdvicePolicy::V1_31_0
@@ -268,7 +268,7 @@ pub fn continue_as_new_advice_policy() -> tokeira_kernel::ContinueAsNewAdvicePol
 }
 
 /// ceil(max_total × ratio), or `0` when either operand is non-positive
-/// (`update/registry.go:182-184 @ v1.31.0`).
+/// (`update/registry.go:182-184 @ v1.32.0`).
 #[cfg_attr(not(feature = "conformance"), allow(dead_code))]
 fn total_updates_suggest_threshold(max_total_updates: i64, ratio: f64) -> u32 {
     // A NaN ratio disables the reason like a non-positive one: `max × NaN`
@@ -301,7 +301,7 @@ fn pending_command_limit(key: &str) -> Option<usize> {
     normalize_pending_command_limit(crate::conformance::reads().get_i64(key))
 }
 
-/// A size or count limit for a workflow task's commands: v1.31.0's value,
+/// A size or count limit for a workflow task's commands: v1.32.0's value,
 /// which only the Temporal functional harness's build overrides
 /// (`workflow-task-command-limits` criterion 2.13; `conformance-config-override`).
 #[cfg(not(feature = "conformance"))]
@@ -792,8 +792,8 @@ pub(crate) fn resolve_continue_as_new_versioning(
 /// queue belongs to that Version. A pinned override follows the same compatibility
 /// rule. Unlike Continue-as-New, a child never inherits the parent's one-run
 /// `USE_RAMPING_VERSION` instruction; its AutoUpgrade source always starts with an
-/// unspecified initial behavior (`transfer_queue_active_task_executor.go:915-979 @
-/// v1.31.0`). Mutable membership observations are supplied by the runtime caller so
+/// unspecified initial behavior (`transfer_queue_active_task_executor.go:960-1042 @
+/// v1.32.0`). Mutable membership observations are supplied by the runtime caller so
 /// this decision remains pure.
 pub(crate) fn resolve_child_versioning(
     parent: &WorkflowState,
@@ -856,11 +856,11 @@ pub(crate) fn resolve_child_versioning(
 /// Project the versioning state that command handling observes on this completion.
 ///
 /// The clone is only a runtime decision operand; the kernel still performs the
-/// authoritative mutation. v1.31.0 applies the completing worker's behavior and
+/// authoritative mutation. v1.32.0 applies the completing worker's behavior and
 /// Version in `afterAddWorkflowTaskCompletedEvent` before it evaluates a
 /// Continue-as-New command, so resolving from the loaded pre-completion state would
 /// lose a first-task `PINNED` report (`workflow_task_state_machine.go` and
-/// `mutable_state_impl.go:2485-2630 @ v1.31.0`).
+/// `mutable_state_impl.go:2660-2816 @ v1.32.0`).
 fn state_after_wft_completion_versioning(
     predecessor: &WorkflowState,
     behavior: VersioningBehavior,
@@ -1051,7 +1051,7 @@ where
     /// read before a start can admit its task once that start has released the
     /// offer. Only the owner's fenced start decides. Temporal's matching likewise
     /// drops a task that history refuses to start and keeps polling
-    /// (`PollWorkflowTaskQueue`, `service/matching/matching_engine.go @ v1.31.0`).
+    /// (`PollWorkflowTaskQueue`, `service/matching/matching_engine.go @ v1.32.0`).
     pub async fn poll_workflow_task(
         &self,
         queue: QueueKey,
@@ -1121,7 +1121,7 @@ where
     /// This is the public-api path used by `PollWorkflowTaskQueue`: Temporal
     /// delivers legacy direct queries as matched workflow poll tasks rather
     /// than through a separate query-poll RPC
-    /// (`service/matching/matching_engine.go:1084 @ v1.31.0`). The older
+    /// (`service/matching/matching_engine.go:1116 @ v1.32.0`). The older
     /// [`Self::poll_workflow_task`] method remains workflow-task-only for
     /// internal eager-claim paths that cannot safely consume query work.
     pub async fn poll_workflow_activation(
@@ -1168,7 +1168,7 @@ where
 
     /// [`Self::poll_workflow_activation_with_kind`] for a caller with a deadline.
     ///
-    /// The wait and the start have separate budgets, as in v1.31.0: the wait ends
+    /// The wait and the start have separate budgets, as in v1.32.0: the wait ends
     /// at `timeout_after`, and a task matched before then gets
     /// `POLLED_TASK_START_BUDGET` to start, capped at `caller_deadline`. When a
     /// matched task turns out stale and is discarded, the poll waits again for
@@ -1260,7 +1260,7 @@ where
                     // lane yield and can consume a ready task without returning it.
                     // Otherwise the start has its own budget, not what remains of the
                     // wait (`newRecordTaskStartedContext` in
-                    // `service/matching/matching_engine.go @ v1.31.0`), so a task
+                    // `service/matching/matching_engine.go @ v1.32.0`), so a task
                     // matched as the wait ends still starts.
                     let start = if timeout_after.is_zero() {
                         start.await
@@ -1728,9 +1728,9 @@ where
                         input,
                         header,
                         scheduled_time: activity.scheduled_at,
-                        // v1.31.0 normalizes command attributes before its eager
-                        // response reads them (command_attr_validator.go:112-131;
-                        // workflow_task_completed_handler.go:605-608 @ v1.31.0).
+                        // v1.32.0 normalizes command attributes before its eager
+                        // response reads them (command_attr_validator.go:117-136;
+                        // workflow_task_completed_handler.go:649-652 @ v1.32.0).
                         schedule_to_close_timeout: activity.schedule_to_close_timeout,
                         start_to_close_timeout: activity.start_to_close_timeout,
                         heartbeat_timeout: activity.heartbeat_timeout,
@@ -1739,8 +1739,8 @@ where
                         new_state, activity, &task, &scheduled, epoch, false,
                     );
                     // Eager dispatch sends the activity's own priority; ordinary
-                    // starts inherit workflow fields (workflow_task_completed_handler.go:614;
-                    // recordactivitytaskstarted/api.go:147 @ v1.31.0).
+                    // starts inherit workflow fields (workflow_task_completed_handler.go:658;
+                    // recordactivitytaskstarted/api.go:147 @ v1.32.0).
                     response.priority = activity.priority.clone();
                     activity_tasks.push(response);
                 }
@@ -1791,7 +1791,7 @@ where
         req.eager_activities.enabled = eager_enabled;
         // Generate randomness before submission, never in the pure kernel or
         // an OCC retry. Command payloads build the exact committed response
-        // without a scheduled-event read (workflow_task_completed_handler.go:594-615 @ v1.31.0).
+        // without a scheduled-event read (workflow_task_completed_handler.go:638-666 @ v1.32.0).
         let eager_commands: Vec<_> = req
             .commands
             .iter()
@@ -1884,15 +1884,15 @@ where
                 crate::KernelRejected(tokeira_kernel::Reject::NoPendingWorkflowTask).into(),
             );
         }
-        // v1.31.0's invalid-command contract: the completion is discarded, the
+        // v1.32.0's invalid-command contract: the completion is discarded, the
         // WORKFLOW TASK is failed with the command's cause (persisted — unless
         // a transient attempt keeps failing on a non-UnhandledCommand cause,
         // which is dropped to time out instead), and the completion call
         // errors with INVALID_ARGUMENT carrying the cause message
-        // (respondworkflowtaskcompleted/api.go:455-485,739-742).
+        // (respondworkflowtaskcompleted/api.go:487-515,776-779).
         // A command over a size limit takes the same path and also terminates
         // the workflow (`terminateWorkflow`, workflow_task_completed_handler.go:
-        // 1477-1491; api.go:489-510 @ v1.31.0; `workflow-task-command-limits`
+        // 1589-1603; api.go:519-539 @ v1.32.0; `workflow-task-command-limits`
         // criterion 2.8).
         let rejected_command = match result.as_ref().err().and_then(|error| error.downcast_ref()) {
             Some(crate::lane::KernelRejected(
@@ -1908,10 +1908,10 @@ where
             // The wire message mirrors `workflowTaskFailedCause.Message()`:
             // `"{cause}: {causeErr}"` when a cause error exists, the bare
             // cause name otherwise (workflow_task_completed_handler.go:
-            // 1502-1510 @ v1.31.0). The same rendering is persisted as the
+            // 1614-1622 @ v1.32.0). The same rendering is persisted as the
             // WFT-failed event's server failure
             // (`failure.NewServerFailure(wtFailedCause.Message(), false)`,
-            // respondworkflowtaskcompleted/api.go:1049-1059 @ v1.31.0), and as
+            // respondworkflowtaskcompleted/api.go:1131-1141 @ v1.32.0), and as
             // the termination's reason.
             let wire_message = match message {
                 Some(cause_err) => format!("{}: {}", cause.as_str(), cause_err),
@@ -1950,14 +1950,14 @@ where
             .into());
         }
         // Sibling of the invalid-command seam for bad update protocol
-        // messages (spec speculative-wft K5, Req 6.1/6.2): v1.31.0 routes
+        // messages (spec speculative-wft K5, Req 6.1/6.2): v1.32.0 routes
         // every such message through `failWorkflowTask(
         // BAD_UPDATE_WORKFLOW_EXECUTION_MESSAGE, causeErr)` — the WFT-failed
         // event persists (dropped on a still-failing transient attempt,
-        // respondworkflowtaskcompleted/api.go:478-481) with the composed
+        // respondworkflowtaskcompleted/api.go:510-513) with the composed
         // `wtFailedCause.Message()` server failure
         // (`failure.NewServerFailure(wtFailedCause.Message(), false)`,
-        // api.go:1049-1059 @ v1.31.0), and the completion call errors with
+        // api.go:1131-1141 @ v1.32.0), and the completion call errors with
         // the causeErr: NotFound for the unknown-update case, InvalidArgument
         // for the wrong-state / bad-sequencing cases (Req 6.2).
         if let Err(error) = &result
@@ -1971,7 +1971,7 @@ where
             let cause = tokeira_kernel::WorkflowTaskFailedCause::BadUpdateWorkflowExecutionMessage;
             // Persisted rendering mirrors `workflowTaskFailedCause.Message()`
             // ("{cause}: {causeErr}",
-            // workflow_task_completed_handler.go:1502-1510 @ v1.31.0).
+            // workflow_task_completed_handler.go:1614-1622 @ v1.32.0).
             let persisted_message = format!("{}: {}", cause.as_str(), message);
             let task_failed = self
                 .submit_for_owned_shard_with_successor(
@@ -2018,9 +2018,9 @@ where
     /// `RespondWorkflowTaskFailed`: route on the reported cause.
     /// `GrpcMessageTooLarge` terminates the run through the kernel's
     /// force-close-then-terminate command instead of retrying the task
-    /// (`respondworkflowtaskfailed/api.go:88 @ v1.31.0`); every other cause
+    /// (`respondworkflowtaskfailed/api.go:88 @ v1.32.0`); every other cause
     /// takes the WFT-failed retry path. The terminate reason is the cause's
-    /// v1.31.0 `String()` rendering and the identity is the internal
+    /// v1.32.0 `String()` rendering and the identity is the internal
     /// history-service identity (`consts.IdentityHistoryService`).
     pub async fn fail_workflow_task(
         &self,
@@ -2068,9 +2068,9 @@ where
         // The consecutive-problem accumulator advances inside the kernel's
         // failed/timed-out transitions themselves — RPC-level failures,
         // transient retries, and timeout-driven retries all count at the
-        // transition that records them, mirroring v1.31.0's single
+        // transition that records them, mirroring v1.32.0's single
         // `failWorkflowTask` funnel
-        // (`workflow_task_state_machine.go:1010-1027 @ v1.31.0`).
+        // (`workflow_task_state_machine.go:1048-1065 @ v1.32.0`).
         let check = crate::lane::WorkflowCheck::FailedAttempt(token.attempt);
         self.submit_for_owned_shard_with_successor(run_key, command, None, Some(check))
             .await
@@ -2306,7 +2306,7 @@ where
             // Once invoked, the start belongs to the poll's context, not the queue
             // acquisition. Racing retirement here can discard a committed start
             // and strand the task until its timeout (service/matching/matching_engine.go
-            // @ v1.31.0, recordWorkflowTaskStarted).
+            // @ v1.32.0, recordWorkflowTaskStarted).
             let start = |offered| {
                 self.route_polled_workflow_task(
                     offered,
@@ -2693,11 +2693,11 @@ where
             .record_latency(&offered.queue, entered_at.elapsed());
 
         // Partial-history attach is licensed by STICKY-QUEUE dispatch, not by
-        // worker-identity affinity: v1.31.0 trims history to
+        // worker-identity affinity: v1.32.0 trims history to
         // previous_started+1 only when the run's sticky queue is set
         // (`setHistoryForRecordWfTaskStartedResp`,
-        // recordworkflowtaskstarted/api.go:272-278; `IsStickyTaskQueueSet`,
-        // api.go:418 @ v1.31.0). Tokeira's degraded identity-only hint (empty
+        // recordworkflowtaskstarted/api.go:273-279; `IsStickyTaskQueueSet`,
+        // api.go:419 @ v1.32.0). Tokeira's degraded identity-only hint (empty
         // sticky queue, e.g. a transient retry preferring the failing worker)
         // dispatches on the NORMAL queue and must attach full history — the
         // dispatch queue differing from the run's queue is the sticky-dispatch
@@ -2912,8 +2912,8 @@ pub(crate) fn started_workflow_task(
     })
 }
 
-/// Workflow-retry failure classification, mirroring `isRetryable`
-/// (`service/history/workflow/retry.go:115 @ v1.31.0`) exactly:
+/// Workflow-retry failure classification, mirroring `IsRetryableFailure`
+/// (`common/retrypolicy/retry_policy.go:27-64 @ v1.32.0`) exactly:
 ///
 /// - no / undecodable / info-less failure → **retryable** (nil → true and the
 ///   trailing default → true);
@@ -2921,9 +2921,9 @@ pub(crate) fn started_workflow_task(
 /// - Timeout info → retryable only for StartToClose / Heartbeat, and then only
 ///   when `"TemporalTimeout:" + type` is absent from the policy's
 ///   non-retryable types (`retrypolicy.TimeoutFailureTypePrefix`,
-///   retry_policy.go:19);
+///   retry_policy.go:21);
 /// - Server info → `!non_retryable` (the corpus drives workflow retry with
-///   `failure.NewServerFailure`, tests/workflow_test.go:1543);
+///   `failure.NewServerFailure`, tests/workflow_test.go:1640);
 /// - Application info → `!non_retryable` and `type` not excluded.
 ///
 /// Decoding the proto failure lives here because the retry decision is a
@@ -3043,8 +3043,8 @@ pub(crate) fn workflow_retry(
 /// The server failure persisted on an invalid-command `WorkflowTaskFailed`
 /// event: message = the rendered cause message, `ServerFailureInfo`,
 /// non-retryable false (`failure.NewServerFailure(wtFailedCause.Message(),
-/// false)` in `failWorkflowTask`, respondworkflowtaskcompleted/api.go:1049-1059
-/// @ v1.31.0).
+/// false)` in `failWorkflowTask`, respondworkflowtaskcompleted/api.go:1131-1141
+/// @ v1.32.0).
 fn server_failure_payload(message: &str) -> Payload {
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: message.to_string(),
@@ -3086,7 +3086,7 @@ fn is_stale_workflow_task_start(error: &anyhow::Error) -> bool {
 
 fn is_withdrawn_workflow_task_start(error: &anyhow::Error) -> bool {
     // Read-only discovery can race closure or retention. Matching discards
-    // NotFound and keeps polling (matching_engine.go:767-778 @ v1.31.0).
+    // NotFound and keeps polling (matching_engine.go:794-805 @ v1.32.0).
     error
         .downcast_ref::<crate::lane::KernelRejected>()
         .is_some_and(|rejected| {
@@ -3100,7 +3100,7 @@ fn is_withdrawn_workflow_task_start(error: &anyhow::Error) -> bool {
 /// Build the attempt-N+1 retry successor start from the CLOSED predecessor's
 /// state — shared by the WFT-completion failure path and the workflow-timeout
 /// scanner (a RUN timeout with attempts remaining also continues the retry
-/// chain, timer_queue_active_task_executor.go:713-796 @ v1.31.0). The
+/// chain, timer_queue_active_task_executor.go:718-804 @ v1.32.0). The
 /// successor inherits type/queue/input/policy/timeouts, chains its lineage
 /// (`continued_execution_run_id`, first-run identity), and delays its first
 /// workflow task by the selected backoff, raised to the shared minimum interval.
@@ -3265,13 +3265,13 @@ fn retry_successor_versioning_info(
 /// The `Failure` payload a cron run's timeout hands to its successor, so the
 /// SDK's `GetLastError` renders `"workflow timeout (type: StartToClose)"`. A
 /// workflow run timeout surfaces to the workflow-failure layer as
-/// `TIMEOUT_TYPE_START_TO_CLOSE` (retry.go / mutable_state_impl.go @ v1.31.0).
+/// `TIMEOUT_TYPE_START_TO_CLOSE` (retry.go / mutable_state_impl.go @ v1.32.0).
 pub(crate) fn workflow_run_timeout_failure() -> tokeira_types::Payload {
     tokeira_proto::conversions::common::failure_to_payload(&Failure {
         message: "workflow timeout".to_string(),
         // Retry and cron successors receive NewTimeoutFailure's server origin
-        // (service/history/timer_queue_active_task_executor.go:680,743-753;
-        // common/failure/failure.go:36-46 @ v1.31.0).
+        // (service/history/timer_queue_active_task_executor.go:685,750-760;
+        // common/failure/failure.go:36-46 @ v1.32.0).
         source: "Server".into(),
         failure_info: Some(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
             timeout_type: tokeira_proto::enums::TimeoutType::StartToClose as i32,
@@ -3282,10 +3282,10 @@ pub(crate) fn workflow_run_timeout_failure() -> tokeira_types::Payload {
 }
 
 /// Build the cron successor start after a cron run closes (complete / fail /
-/// run-timeout). The successor is a SEPARATE run — v1.31.0 records the real
+/// run-timeout). The successor is a SEPARATE run — v1.32.0 records the real
 /// outcome event on the predecessor with `NewExecutionRunId` and starts the
-/// successor via `handleCron` (workflow_task_completed_handler.go:730-738 +
-/// SetupNewWorkflowForRetryOrCron @ v1.31.0), NOT a ContinueAsNew. Its first WFT
+/// successor via `handleCron` (workflow_task_completed_handler.go:838-846 +
+/// SetupNewWorkflowForRetryOrCron @ v1.32.0), NOT a ContinueAsNew. Its first WFT
 /// is delayed to the next cron trigger, its `Initiator` is `CRON_SCHEDULE`, it
 /// inherits the chain deadline + parent linkage, and it carries the caller-
 /// supplied `continued_failure` (the run's failure / timeout, so `GetLastError`
@@ -3628,8 +3628,8 @@ pub(crate) mod tests {
 
     #[test]
     fn workflow_failure_retryable_classification() {
-        // Feature: workflow-retry-chain — classification mirrors `isRetryable`
-        // (service/history/workflow/retry.go:115 @ v1.31.0) across every
+        // Feature: workflow-retry-chain — classification mirrors `IsRetryableFailure`
+        // (common/retrypolicy/retry_policy.go:27-64 @ v1.32.0) across every
         // failure-info class, not just ApplicationFailureInfo.
         use prost::Message as _;
         use tokeira_proto::failure::{
@@ -3663,8 +3663,8 @@ pub(crate) mod tests {
 
         // Server failures use only their non_retryable flag — the corpus drives
         // workflow retry with failure.NewServerFailure
-        // (tests/workflow_test.go:1543 @ v1.31.0), and the excluded-type list
-        // does NOT apply to them (retry.go:138-140).
+        // (tests/workflow_test.go:1640 @ v1.32.0), and the excluded-type list
+        // does NOT apply to them (retry_policy.go:49-51).
         assert!(workflow_failure_is_retryable(
             &encoded(FailureInfo::ServerFailureInfo(ServerFailureInfo {
                 non_retryable: false,
@@ -3678,7 +3678,7 @@ pub(crate) mod tests {
             &[],
         ));
 
-        // Terminated / Canceled → never retryable (retry.go:120-122).
+        // Terminated / Canceled → never retryable (retry_policy.go:32-34).
         assert!(!workflow_failure_is_retryable(
             &encoded(FailureInfo::TerminatedFailureInfo(
                 TerminatedFailureInfo::default()
@@ -3694,7 +3694,7 @@ pub(crate) mod tests {
 
         // Timeouts: StartToClose/Heartbeat retry unless excluded via the
         // "TemporalTimeout:" prefix; other timeout kinds never retry
-        // (retry.go:124-136; TimeoutFailureTypePrefix, retry_policy.go:19).
+        // (retry_policy.go:36-47; TimeoutFailureTypePrefix, :21).
         let timeout = |timeout_type: tokeira_proto::enums::TimeoutType| {
             encoded(FailureInfo::TimeoutFailureInfo(TimeoutFailureInfo {
                 timeout_type: timeout_type as i32,
@@ -3715,7 +3715,7 @@ pub(crate) mod tests {
         ));
 
         // No failure info / undecodable → retryable (nil → true and the
-        // trailing default → true, retry.go:116-118,152).
+        // trailing default → true, retry_policy.go:28-30,63).
         assert!(workflow_failure_is_retryable(
             &Payload::new(Vec::new()),
             &[]
@@ -5576,14 +5576,14 @@ pub(crate) mod tests {
         let routing = routing_config(None, Some(version_key("deployment", "ramping")), 25.0);
         // go-farm v0.0.0-20240924180020-3414d57e47da fingerprints "a" as
         // 0x3c973d4d, whose threshold is <25 under calcRampThreshold
-        // (`common/worker_versioning/worker_versioning.go @ v1.31.0`).
+        // (`common/worker_versioning/worker_versioning.go @ v1.32.0`).
         let state = open_state("a".into(), None);
 
         // A nil Current target is the unversioned side of a ramp, not a reason
-        // to bypass the ramp. v1.31.0 explicitly covers partial ramping from
+        // to bypass the ramp. v1.32.0 explicitly covers partial ramping from
         // unversioned to a Deployment Version
         // (`TestFindDeploymentVersionForWorkflowID_PartialRamp`,
-        // `common/worker_versioning/worker_versioning_test.go @ v1.31.0`).
+        // `common/worker_versioning/worker_versioning_test.go @ v1.32.0`).
         assert_eq!(
             resolve_workflow_task_target_version(&routing, &state),
             ResolvedWorkflowTaskTarget {

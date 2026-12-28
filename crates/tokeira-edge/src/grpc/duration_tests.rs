@@ -701,7 +701,7 @@ fn retry_durations_validate_and_cap_each_interval() {
                 // Defaulting the largest initial interval alone would derive
                 // a maximum that wraps negative, which is refused. Supply a
                 // maximum to isolate the duration cap
-                // (common/retrypolicy/retry_policy.go:49-50,70-80 @ v1.31.0).
+                // (common/retrypolicy/retry_policy.go:93-94,114-124 @ v1.32.0).
                 policy.maximum_interval = Some(value);
             }
             let mut request = start();
@@ -1162,8 +1162,8 @@ fn activity_patch_duration_validation_respects_the_mask_and_restore() {
 fn duration_value_retains_seconds_overflow_before_opposite_nanos() {
     // AsDuration keeps intermediate overflow at both signed limits, while the
     // validated path rejects these raw signs before conversion
-    // (types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.10;
-    // common/primitives/timestamp/duration.go:73-85 @ v1.31.0).
+    // (types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.11;
+    // common/primitives/timestamp/duration.go:73-85 @ v1.32.0).
     for (seconds, nanos, expected) in [
         (9_223_372_037, -145_224_192, i64::MAX),
         (9_223_372_037, -145_224_193, i64::MAX),

@@ -1,5 +1,5 @@
 //! RPC ownership and capability evidence for the advertised compatibility claim.
-//! Newer vendored RPCs stay outside the claim until campaign conformance is verified.
+//! RPCs that only a newer vendored API has stay outside the claim.
 
 use crate::{
     CompatibilityEvidence, CompatibilitySurface, CompatibilitySurfaceKind, ConformanceDisposition,
@@ -19,7 +19,7 @@ const SCOPED_WORKER_SCOPE: &[PolicyScope] = &[
 ];
 
 const TEMPORAL_GA_ENABLED: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::InSurface,
     temporal_maturity: TemporalMaturity::GeneralAvailability,
     temporal_default: DefaultPosture::Enabled,
@@ -42,24 +42,8 @@ const REMOTE_CLUSTER_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
     ..TEMPORAL_GA_ENABLED
 };
 
-const TEMPORAL_EXPERIMENTAL_EXCLUDED: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
-    conformance: ConformanceDisposition::OutOfSurface,
-    temporal_maturity: TemporalMaturity::Experimental,
-    temporal_default: DefaultPosture::Conditional,
-    tokeira_default: DefaultPosture::Unavailable,
-    enablement: FeatureEnablement {
-        kind: EnablementKind::Unavailable,
-        reference: None,
-    },
-    scopes: NO_POLICY_SCOPE,
-    mutability: PolicyMutability::NotApplicable,
-    guidance: "Excluded because Temporal v1.31.0 labels this surface experimental.",
-    prerequisites: NO_PREREQUISITES,
-};
-
 const TEMPORAL_DEPRECATED_EXCLUDED: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::OutOfSurface,
     temporal_maturity: TemporalMaturity::Deprecated,
     temporal_default: DefaultPosture::Conditional,
@@ -70,12 +54,12 @@ const TEMPORAL_DEPRECATED_EXCLUDED: FeatureCatalogMetadata = FeatureCatalogMetad
     },
     scopes: NO_POLICY_SCOPE,
     mutability: PolicyMutability::NotApplicable,
-    guidance: "Excluded because Temporal v1.31.0 marks this surface deprecated and provides a GA replacement.",
+    guidance: "Excluded because Temporal v1.32.0 marks this surface deprecated and provides a GA replacement.",
     prerequisites: NO_PREREQUISITES,
 };
 
 const TEMPORAL_EXPERIMENTAL_EXCLUDED_AVAILABLE: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::OutOfSurface,
     temporal_maturity: TemporalMaturity::Experimental,
     temporal_default: DefaultPosture::Conditional,
@@ -86,12 +70,12 @@ const TEMPORAL_EXPERIMENTAL_EXCLUDED_AVAILABLE: FeatureCatalogMetadata = Feature
     },
     scopes: NO_POLICY_SCOPE,
     mutability: PolicyMutability::Immutable,
-    guidance: "Implemented as an experimental Tokeira surface but excluded from the v1.31.0 compatibility claim.",
+    guidance: "Implemented as an experimental Tokeira surface but excluded from the v1.32.0 compatibility claim.",
     prerequisites: NO_PREREQUISITES,
 };
 
 const STANDALONE_ACTIVITIES_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::InSurface,
     temporal_maturity: TemporalMaturity::GeneralAvailability,
     temporal_default: DefaultPosture::Enabled,
@@ -107,7 +91,7 @@ const STANDALONE_ACTIVITIES_CATALOG: FeatureCatalogMetadata = FeatureCatalogMeta
 };
 
 const DEFAULT_REJECTION_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::InSurface,
     temporal_maturity: TemporalMaturity::Deprecated,
     temporal_default: DefaultPosture::Disabled,
@@ -118,28 +102,12 @@ const DEFAULT_REJECTION_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata
     },
     scopes: CLUSTER_SCOPE,
     mutability: PolicyMutability::Immutable,
-    guidance: "Only v1.31.0 stock-default rejection behavior is supported; the deprecated enabled path is excluded.",
-    prerequisites: NO_PREREQUISITES,
-};
-
-const NEWER_WIRE_UNAVAILABLE: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::NewerVendoredWire,
-    conformance: ConformanceDisposition::OutOfSurface,
-    temporal_maturity: TemporalMaturity::Absent,
-    temporal_default: DefaultPosture::NotApplicable,
-    tokeira_default: DefaultPosture::Unavailable,
-    enablement: FeatureEnablement {
-        kind: EnablementKind::Unavailable,
-        reference: None,
-    },
-    scopes: NO_POLICY_SCOPE,
-    mutability: PolicyMutability::NotApplicable,
-    guidance: "Absent from Temporal v1.31.0/API v1.62.8 and outside this compatibility claim.",
+    guidance: "Only v1.32.0 stock-default rejection behavior is supported; the deprecated enabled path is excluded.",
     prerequisites: NO_PREREQUISITES,
 };
 
 const WORKFLOW_RULES_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::InSurface,
     temporal_maturity: TemporalMaturity::GeneralAvailability,
     temporal_default: DefaultPosture::Disabled,
@@ -155,7 +123,7 @@ const WORKFLOW_RULES_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
 };
 
 const AUTHORIZATION_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::InSurface,
     temporal_maturity: TemporalMaturity::GeneralAvailability,
     temporal_default: DefaultPosture::Disabled,
@@ -224,7 +192,7 @@ const COMPATIBILITY_METADATA_CATALOG: FeatureCatalogMetadata = FeatureCatalogMet
 };
 
 const TASK_QUEUE_MANAGEMENT_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::InSurface,
     temporal_maturity: TemporalMaturity::GeneralAvailability,
     temporal_default: DefaultPosture::Enabled,
@@ -240,7 +208,7 @@ const TASK_QUEUE_MANAGEMENT_CATALOG: FeatureCatalogMetadata = FeatureCatalogMeta
 };
 
 const USER_FAIRNESS_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::InSurface,
     temporal_maturity: TemporalMaturity::GeneralAvailability,
     temporal_default: DefaultPosture::Disabled,
@@ -256,7 +224,7 @@ const USER_FAIRNESS_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
 };
 
 const WORKER_COMPUTE_CONTROLLER_CATALOG: FeatureCatalogMetadata = FeatureCatalogMetadata {
-    origin: FeatureOrigin::TemporalV1_31,
+    origin: FeatureOrigin::TemporalV1_32,
     conformance: ConformanceDisposition::OutOfSurface,
     temporal_maturity: TemporalMaturity::Experimental,
     temporal_default: DefaultPosture::Disabled,
@@ -333,7 +301,7 @@ const START_EVIDENCE: &[CompatibilityEvidence] = &[CompatibilityEvidence {
 
 const MATRIX_AUDIT_EVIDENCE: &[CompatibilityEvidence] = &[CompatibilityEvidence {
     kind: crate::CompatibilityEvidenceKind::ManualReview,
-    reference: "docs/conformance/v1.31.0/{supported.md,excluded.md}; docs/readiness/conformance.md",
+    reference: "docs/conformance/v1.32.0/{supported.md,excluded.md}; docs/readiness/conformance.md",
 }];
 
 const WORKER_DEPLOYMENT_EVIDENCE: &[CompatibilityEvidence] = &[
@@ -395,15 +363,15 @@ const ACTIVITY_MANAGEMENT_RPCS: &[&str] = &[
 const ACTIVITY_MANAGEMENT_EVIDENCE: &[CompatibilityEvidence] = &[
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "Temporal functional corpus TestActivityApiResetClientTestSuite @ v1.31.0: 6 pass / 0 fail (repeated fresh-process runs)",
+        reference: "Temporal functional corpus TestActivityApiResetClientTestSuite @ v1.32.0: 22 pass / 0 fail / 0 skip (3 consecutive runs)",
     },
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "Temporal functional corpus TestActivityAPIUpdateClientTestSuite @ v1.31.0: 5 pass / 0 fail (2 consecutive fresh-process runs)",
+        reference: "Temporal functional corpus TestActivityApiUpdateClientTestSuite @ v1.32.0: 8 pass / 0 fail / 0 skip (3 consecutive runs)",
     },
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "Temporal functional corpus TestActivityApiBatchUpdateOptionsClientTestSuite @ v1.31.0: 3 pass / 0 fail (2 consecutive fresh-process runs)",
+        reference: "Temporal functional corpus TestActivityApiBatchUpdateOptionsClientTestSuite @ v1.32.0: 3 pass / 0 fail / 0 skip (3 consecutive runs)",
     },
 ];
 
@@ -450,7 +418,7 @@ const EAGER_WORKFLOW_START_SURFACES: &[CompatibilitySurface] = &[CompatibilitySu
 const EAGER_WORKFLOW_START_EVIDENCE: &[CompatibilityEvidence] = &[
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "Temporal functional corpus TestEagerWorkflowTestSuite @ v1.31.0: 5 pass / 0 fail / 1 classified skip (3 consecutive runs)",
+        reference: "Temporal functional corpus TestEagerWorkflowTestSuite @ v1.32.0: 6 pass / 0 fail / 0 skip (1 run)",
     },
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
@@ -468,7 +436,7 @@ const HTTP_JSON_API_SURFACES: &[CompatibilitySurface] = &[CompatibilitySurface {
 const HTTP_JSON_API_EVIDENCE: &[CompatibilityEvidence] = &[
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "Temporal functional corpus TestHttpApiTestSuite @ v1.31.0: 11 pass / 0 fail / 0 skip (2 consecutive fresh-process runs)",
+        reference: "Temporal functional corpus TestHttpApiTestSuite @ v1.32.0: 10 pass / 0 fail / 0 skip (1 run)",
     },
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
@@ -478,7 +446,7 @@ const HTTP_JSON_API_EVIDENCE: &[CompatibilityEvidence] = &[
 const WORKFLOW_DELETION_EVIDENCE: &[CompatibilityEvidence] = &[
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "Temporal functional corpus TestWorkflowDeleteExecutionSuite @ v1.31.0: 3 pass / 0 fail (2 consecutive runs)",
+        reference: "Temporal functional corpus TestWorkflowDeleteExecutionSuite @ v1.32.0: 3 pass / 0 fail / 0 skip (1 run)",
     },
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
@@ -571,24 +539,9 @@ const NEXUS_OPERATION_EXECUTION_RPCS: &[&str] = &[
     "WorkflowService.TerminateNexusOperationExecution",
 ];
 
-/// RPCs in vendored API v1.63.5 absent from the claimed v1.31.0 API v1.62.8.
-/// Campaign stubs remain newer wire until the server compatibility claim moves.
-pub const NEWER_VENDORED_WIRE_RPCS: &[&str] = &[
-    "WorkflowService.CountNexusOperationExecutions",
-    "WorkflowService.CountWorkers",
-    "WorkflowService.DeleteNexusOperationExecution",
-    "WorkflowService.DescribeNexusOperationExecution",
-    "WorkflowService.ListNexusOperationExecutions",
-    "WorkflowService.PauseActivityExecution",
-    "WorkflowService.PollNexusOperationExecution",
-    "WorkflowService.PollWorkflowExecutionTimeSkipping",
-    "WorkflowService.RequestCancelNexusOperationExecution",
-    "WorkflowService.ResetActivityExecution",
-    "WorkflowService.StartNexusOperationExecution",
-    "WorkflowService.TerminateNexusOperationExecution",
-    "WorkflowService.UnpauseActivityExecution",
-    "WorkflowService.UpdateActivityExecutionOptions",
-];
+/// RPCs in the vendored API that the claimed release's API does not have.
+/// None: v1.32.0 ships the vendored API, v1.63.5.
+pub const NEWER_VENDORED_WIRE_RPCS: &[&str] = &[];
 
 const REMOTE_CLUSTER_SURFACES: &[CompatibilitySurface] = &[CompatibilitySurface {
     kind: CompatibilitySurfaceKind::Rpc,
@@ -693,7 +646,7 @@ const TASK_QUEUE_MANAGEMENT_EVIDENCE: &[CompatibilityEvidence] = &[
     },
     CompatibilityEvidence {
         kind: crate::CompatibilityEvidenceKind::Test,
-        reference: "Temporal functional corpus TestPrioritySuite, TestFairnessSuite, and TestFairnessAutoEnableSuite @ v1.31.0",
+        reference: "Temporal functional corpus @ v1.32.0: TestPrioritySuite 3 pass / 0 fail / 0 skip; TestFairnessSuite 1 pass / 0 fail / 0 skip; TestFairnessAutoEnableSuite 1 pass / 0 fail / 1 skip (3 consecutive runs)",
     },
 ];
 
@@ -905,7 +858,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: ACTIVITY_MANAGEMENT_RPCS,
-        notes: "UpdateActivityOptions, PauseActivity, UnpauseActivity, and ResetActivity implement the served v1.31.0 workflow-scoped activity lifecycle, including id/type/all targeting, retry-policy and restore-original option updates, reset/pause heartbeat flags, and paused-retry parking. Their API comments announce a future deprecation, but v1.31.0 has no replacement RPCs and keeps them in surface.",
+        notes: "UpdateActivityOptions, PauseActivity, UnpauseActivity, and ResetActivity implement the served v1.32.0 workflow-scoped activity lifecycle, including id/type/all targeting, retry-policy and restore-original option updates, reset/pause heartbeat flags, and paused-retry parking. Their API comments announce a future deprecation in favour of the ActivityExecution commands. v1.32.0 serves both.",
         evidence: ACTIVITY_MANAGEMENT_EVIDENCE,
     },
     FeatureEntry {
@@ -961,11 +914,21 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: EMPTY_RPCS,
-        notes: "Presence-enabled JWT authentication, authorization, namespace/task-queue access classification, and durable principal attribution match the configured v1.31.0 behavior.",
-        evidence: &[CompatibilityEvidence {
-            kind: crate::CompatibilityEvidenceKind::Test,
-            reference: "Temporal functional corpus TestAuthorizationTestSuite @ v1.31.0: Tier 7.36",
-        }],
+        notes: "Presence-enabled JWT authentication, authorization, namespace/task-queue access classification, and durable principal attribution match the configured v1.32.0 behavior.",
+        evidence: &[
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::Test,
+                reference: "Temporal functional corpus TestNexusAPIValidationTestSuite @ v1.32.0: 16 pass / 0 fail / 0 skip (3 consecutive runs)",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::Test,
+                reference: "crates/tokeira-edge/tests/grpc_new_endpoints/authorization_order.rs",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::Test,
+                reference: "crates/tokeira-edge/tests/grpc_new_endpoints/namespace_call_authorization.rs",
+            },
+        ],
     },
     FeatureEntry {
         catalog: AWS_IAM_AUTHORIZATION_CATALOG,
@@ -1022,16 +985,29 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         }],
     },
     FeatureEntry {
-        catalog: TEMPORAL_DEPRECATED_EXCLUDED,
+        catalog: FeatureCatalogMetadata {
+            temporal_maturity: TemporalMaturity::Deprecated,
+            guidance: "The five deployment RPCs are always refused. Use Worker Deployments.",
+            ..DEFAULT_REJECTION_CATALOG
+        },
         id: "deployment-v0",
         name: "Deployment v0 (deprecated)",
-        state: FeatureState::Unsupported,
+        state: FeatureState::Implemented,
         surfaces: DEPLOYMENT_V0_SURFACES,
         capability_field: None,
         dynamic_config_key: None,
         rpcs: DEPLOYMENT_V0_RPCS,
-        notes: "Temporal v1.31.0 deprecates these five deployment-v0 RPCs in favor of GA Worker Deployments; Tokeira does not expose their enabled behavior.",
-        evidence: MATRIX_AUDIT_EVIDENCE,
+        notes: "The refusal only. The five RPCs return UNIMPLEMENTED with ‘Deployments are deprecated and no longer supported, use Worker Deployments instead’, as Temporal v1.32.0 always does.",
+        evidence: &[
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::Test,
+                reference: "crates/tokeira-edge/src/grpc/workflow_service.rs::deployment_handlers_return_unimplemented_messages",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "service/frontend/workflow_handler.go:3981-4010 @ v1.32.0",
+            },
+        ],
     },
     FeatureEntry {
         catalog: TEMPORAL_GA_ENABLED,
@@ -1042,7 +1018,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: Some("eager_workflow_start"),
         dynamic_config_key: None,
         rpcs: EMPTY_RPCS,
-        notes: "StartWorkflowExecution atomically commits and returns the first WFT when eager execution is requested and no first-WFT backoff applies. Fresh and immediate request-id retry responses derive from authoritative started-task state; the v1.31.0 enabled default is pinned as a constant rather than an operator knob.",
+        notes: "StartWorkflowExecution atomically commits and returns the first WFT when eager execution is requested and no first-WFT backoff applies. Fresh and immediate request-id retry responses derive from authoritative started-task state; the v1.32.0 enabled default is pinned as a constant rather than an operator knob.",
         evidence: EAGER_WORKFLOW_START_EVIDENCE,
     },
     FeatureEntry {
@@ -1054,7 +1030,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: Some("frontend.httpAllowedHosts"),
         rpcs: EMPTY_RPCS,
-        notes: "WorkflowService and OperatorService google.api.http annotations are discovered from the pinned descriptor set and transcoded on the existing listener into the ordinary Tonic service stack. Host/header policy, protobuf JSON, Temporal payload shorthand, v2/v3 OpenAPI documents, gRPC status translation, and admitted-request metrics match v1.31.0 without adding workflow semantics or another internal service.",
+        notes: "WorkflowService and OperatorService google.api.http annotations are discovered from the pinned descriptor set and transcoded on the existing listener into the ordinary Tonic service stack. Host/header policy, protobuf JSON, Temporal payload shorthand, v2/v3 OpenAPI documents, gRPC status translation, and admitted-request metrics match v1.32.0 without adding workflow semantics or another internal service.",
         evidence: HTTP_JSON_API_EVIDENCE,
     },
     FeatureEntry {
@@ -1078,7 +1054,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: MULTI_OPERATION_RPCS,
-        notes: "ExecuteMultiOperation implements Update-with-Start ([Start, Update] only, per v1.31.0): atomic fresh-start admission via Command::StartAndUpdate, attach/dedup/already-completed paths, and the structured MultiOperationExecutionFailure error with the Aborted sibling.",
+        notes: "ExecuteMultiOperation implements Update-with-Start ([Start, Update] only, per v1.32.0): atomic fresh-start admission via Command::StartAndUpdate, attach/dedup/already-completed paths, and the structured MultiOperationExecutionFailure error with the Aborted sibling.",
         evidence: MULTI_OPERATION_EVIDENCE,
     },
     FeatureEntry {
@@ -1102,22 +1078,28 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: NEXUS_ADMIN_RPCS,
-        notes: "Nexus endpoint CRUD, optimistic update, pagination, validation, and namespace-safe callback routing implement the v1.31.0 GA operator surface.",
+        notes: "Nexus endpoint CRUD, optimistic update, pagination, validation, and namespace-safe callback routing implement the v1.32.0 GA operator surface.",
         evidence: &[CompatibilityEvidence {
             kind: crate::CompatibilityEvidenceKind::Test,
             reference: "Temporal functional corpus Nexus endpoint admin coverage: Tier 7.35",
         }],
     },
     FeatureEntry {
-        catalog: NEWER_WIRE_UNAVAILABLE,
+        catalog: FeatureCatalogMetadata {
+            // The release notes of v1.32.0 call Standalone Nexus Operations a pre-release.
+            temporal_maturity: TemporalMaturity::Experimental,
+            scopes: NAMESPACE_SCOPE,
+            guidance: "Nexus operation executions are disabled in every namespace. There is no setting to enable them.",
+            ..DEFAULT_REJECTION_CATALOG
+        },
         id: "nexus-operation-executions",
         name: "Nexus operation executions",
-        state: FeatureState::Unsupported,
+        state: FeatureState::Implemented,
         surfaces: NEXUS_OPERATION_EXECUTION_SURFACES,
         capability_field: None,
         dynamic_config_key: None,
         rpcs: NEXUS_OPERATION_EXECUTION_RPCS,
-        notes: "These eight RPCs are outside the v1.31.0 claim. After namespace validation they return UNIMPLEMENTED with the stock v1.32.0 refusal ‘Standalone Nexus operation is disabled’ (.kiro/specs/v132-nexus/).",
+        notes: "The default refusal only. After namespace validation the eight RPCs return UNIMPLEMENTED with ‘Standalone Nexus operation is disabled’, as Temporal v1.32.0 does by default.",
         evidence: MATRIX_AUDIT_EVIDENCE,
     },
     FeatureEntry {
@@ -1129,10 +1111,10 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: Some("nexus"),
         dynamic_config_key: Some("compat.nexus_task_transport"),
         rpcs: NEXUS_TASK_TRANSPORT_RPCS,
-        notes: "The three v1.31.0 Nexus worker transport RPCs and workflow operation lifecycle are implemented; the eight newer operation-execution RPCs are classified separately.",
+        notes: "The three Nexus worker transport RPCs and workflow operation lifecycle are implemented; the eight operation-execution RPCs are classified separately.",
         evidence: &[CompatibilityEvidence {
             kind: crate::CompatibilityEvidenceKind::Test,
-            reference: "Temporal functional corpus TestNexusWorkflowTestSuite and TestNexusApiTestSuite @ v1.31.0: Tiers 7.37-7.38",
+            reference: "Temporal functional corpus @ v1.32.0: TestNexusWorkflowTestSuiteHSM 24 pass / 0 fail / 2 skip; TestNexusWorkflowTestSuiteCHASM 25 pass / 0 fail / 4 skip; TestNexusApiTestSuiteWithLegacyErrorPaths 23 pass / 0 fail / 0 skip; TestNexusApiTestSuiteWithTemporalFailures 23 pass / 0 fail / 0 skip (3 consecutive runs)",
         }],
     },
     FeatureEntry {
@@ -1171,10 +1153,10 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: Some("supports_schedules"),
         dynamic_config_key: Some("compat.schedules"),
         rpcs: SCHEDULE_RPCS,
-        notes: "The public v1.31.0 schedule behavior is conformance-tested. Schedules are stored durably, and any node serves and drives them, through restarts too.",
+        notes: "The public v1.32.0 schedule behavior is conformance-tested. Schedules are stored durably, and any node serves and drives them, through restarts too.",
         evidence: &[CompatibilityEvidence {
             kind: crate::CompatibilityEvidenceKind::Test,
-            reference: "Temporal functional corpus TestScheduleV1 @ v1.31.0: Tier 5.30",
+            reference: "Temporal functional corpus TestScheduleV1 @ v1.32.0: 45 pass / 0 fail / 1 skip (3 consecutive runs)",
         }],
     },
     FeatureEntry {
@@ -1216,7 +1198,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: TASK_QUEUE_MANAGEMENT_RPCS,
-        notes: "Priority-aware workflow, activity, child, sticky, and durable-backlog handout follows the v1.31.0 stock defaults. Optional User Fairness, auto-enable, queue/per-key rate shaping, atomic kind-isolated task-queue config updates, and real per-priority statistics are implemented in Tokeira's delivery runtime without matching/history service objects. Public task-queue policy commits through a dedicated CAS repository, survives process replacement, and is hydrated before traffic without becoming workflow history or kernel state.",
+        notes: "Priority-aware workflow, activity, child, sticky, and durable-backlog handout follows the v1.32.0 stock defaults. Optional User Fairness, auto-enable, queue/per-key rate shaping, atomic kind-isolated task-queue config updates, and real per-priority statistics are implemented in Tokeira's delivery runtime without matching/history service objects. Public task-queue policy commits through a dedicated CAS repository, survives process replacement, and is hydrated before traffic without becoming workflow history or kernel state.",
         evidence: TASK_QUEUE_MANAGEMENT_EVIDENCE,
     },
     FeatureEntry {
@@ -1233,11 +1215,8 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
     },
     FeatureEntry {
         catalog: FeatureCatalogMetadata {
-            tokeira_default: DefaultPosture::Enabled,
-            enablement: TEMPORAL_GA_ENABLED.enablement,
-            mutability: PolicyMutability::Immutable,
             guidance: "Supply a workflow ID to operate on a workflow activity. Standalone operator commands are disabled.",
-            ..NEWER_WIRE_UNAVAILABLE
+            ..TEMPORAL_GA_ENABLED
         },
         id: "v132-activity-execution-operators",
         name: "Activity execution operators",
@@ -1281,13 +1260,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         ],
     },
     FeatureEntry {
-        catalog: FeatureCatalogMetadata {
-            tokeira_default: DefaultPosture::Enabled,
-            enablement: TEMPORAL_GA_ENABLED.enablement,
-            mutability: PolicyMutability::Immutable,
-            guidance: "Enabled by default and outside the v1.31.0 compatibility claim.",
-            ..NEWER_WIRE_UNAVAILABLE
-        },
+        catalog: TEMPORAL_GA_ENABLED,
         id: "v132-count-workers",
         name: "Worker count",
         state: FeatureState::Implemented,
@@ -1311,7 +1284,13 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         ],
     },
     FeatureEntry {
-        catalog: NEWER_WIRE_UNAVAILABLE,
+        catalog: FeatureCatalogMetadata {
+            // The release notes of v1.32.0 do not name this feature, so no public promise covers it.
+            temporal_maturity: TemporalMaturity::Experimental,
+            scopes: NAMESPACE_SCOPE,
+            guidance: "Workflow time skipping is disabled in every namespace. There is no setting to enable it.",
+            ..DEFAULT_REJECTION_CATALOG
+        },
         id: "v132-time-skipping-poll",
         name: "Workflow time-skipping poll",
         state: FeatureState::Implemented,
@@ -1413,7 +1392,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: WORKER_DEPLOYMENT_PRE_RELEASE_RPCS,
-        notes: "Temporal v1.31.0 labels these four Worker Deployment additions pre-release. Tokeira implements them through the same registry but excludes them from the compatibility claim.",
+        notes: "Temporal v1.32.0 labels these four Worker Deployment additions pre-release. Tokeira implements them through the same registry but excludes them from the compatibility claim.",
         evidence: WORKER_DEPLOYMENT_EVIDENCE,
     },
     FeatureEntry {
@@ -1425,7 +1404,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: WORKER_HEARTBEAT_RPCS,
-        notes: "RecordWorkerHeartbeat, shutdown removal, Nexus-piggyback admission, and lossless DescribeWorker/ListWorkers inventory reads match Temporal v1.31.0's volatile registry behavior.",
+        notes: "RecordWorkerHeartbeat, shutdown removal, Nexus-piggyback admission, and lossless DescribeWorker/ListWorkers inventory reads match Temporal v1.32.0's volatile registry behavior.",
         evidence: WORKER_HEARTBEAT_EVIDENCE,
     },
     FeatureEntry {
@@ -1437,7 +1416,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: Some("build_id_based_versioning"),
         dynamic_config_key: None,
         rpcs: WORKER_VERSIONING_RPCS,
-        notes: "Conformant as stock-default rejections: a default-config Temporal v1.31.0 server refuses all five deprecated RPCs with PERMISSION_DENIED (the versioning gates default off), and tokeira reproduces those exact errors. The enabled-path semantics are out of surface; the owning decision record is .kiro/specs/worker-deployments/reference/v1-v2-conformance-decision.md.",
+        notes: "Conformant as stock-default rejections: a default-config Temporal v1.32.0 server refuses all five deprecated RPCs with PERMISSION_DENIED (the versioning gates default off), and tokeira reproduces those exact errors. The enabled-path semantics are out of surface; the owning decision record is .kiro/specs/worker-deployments/reference/v1-v2-conformance-decision.md.",
         evidence: MATRIX_AUDIT_EVIDENCE,
     },
     FeatureEntry {
@@ -1449,7 +1428,7 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: None,
         rpcs: WORKFLOW_CANCEL_TERMINATE_RPCS,
-        notes: "DeleteWorkflowExecution is proven against the v1.31.0 functional corpus with authoritative state/history purge and monotonic visibility tombstones. The group remains Partial until cancel and terminate independently have broader failure-mode conformance evidence.",
+        notes: "DeleteWorkflowExecution is proven against the v1.32.0 functional corpus with authoritative state/history purge and monotonic visibility tombstones. The group remains Partial until cancel and terminate independently have broader failure-mode conformance evidence.",
         evidence: WORKFLOW_DELETION_EVIDENCE,
     },
     FeatureEntry {
@@ -1465,16 +1444,39 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         evidence: START_EVIDENCE,
     },
     FeatureEntry {
-        catalog: TEMPORAL_EXPERIMENTAL_EXCLUDED,
+        catalog: FeatureCatalogMetadata {
+            // The API comments call both RPCs experimental.
+            temporal_maturity: TemporalMaturity::Experimental,
+            scopes: NAMESPACE_SCOPE,
+            guidance: "Workflow pause is disabled in every namespace. There is no setting to enable it.",
+            ..DEFAULT_REJECTION_CATALOG
+        },
         id: "workflow-pause",
         name: "Workflow pause",
-        state: FeatureState::Unsupported,
+        state: FeatureState::Implemented,
         surfaces: WORKFLOW_PAUSE_SURFACES,
         capability_field: None,
         dynamic_config_key: None,
         rpcs: WORKFLOW_PAUSE_RPCS,
-        notes: "Pause/unpause workflow APIs are upstream surfaces without current compatibility support.",
-        evidence: MATRIX_AUDIT_EVIDENCE,
+        notes: "The default behaviour only. PauseWorkflowExecution returns UNIMPLEMENTED with ‘workflow pause is not enabled for namespace: ’ and the name, before it checks the request, as Temporal v1.32.0 does by default. UnpauseWorkflowExecution has no switch; no workflow is paused, so it answers NOT_FOUND or FAILED_PRECONDITION.",
+        evidence: &[
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::Test,
+                reference: "crates/tokeira-edge/tests/grpc_new_endpoints.rs::pause_is_refused_before_validation_while_the_gate_is_off",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::Test,
+                reference: "crates/tokeira-edge/tests/grpc_new_endpoints.rs::workflow_pause_capability_follows_the_gate_that_admits_pause",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "service/frontend/workflow_handler.go:7554-7556 @ v1.32.0",
+            },
+            CompatibilityEvidence {
+                kind: crate::CompatibilityEvidenceKind::ManualReview,
+                reference: "common/dynamicconfig/constants.go:3634-3638 @ v1.32.0",
+            },
+        ],
     },
     FeatureEntry {
         catalog: TEMPORAL_GA_ENABLED,
@@ -1509,10 +1511,10 @@ pub const FEATURE_MATRIX: &[FeatureEntry] = &[
         capability_field: None,
         dynamic_config_key: Some("frontend.workflowRulesAPIsEnabled"),
         rpcs: WORKFLOW_RULE_RPCS,
-        notes: "The default-off v1.31.0 gate, CRUD surface, target-conformant TriggerWorkflowRule rejection, ActivityType equality predicate, and ActivityPause evaluation at initial and retry dispatch are implemented. The registry is process-local and automatic evaluation does not yet implement the complete visibility/activity predicate language, so restart durability and the broader predicate surface remain open.",
+        notes: "The default-off v1.32.0 gate, CRUD surface, target-conformant TriggerWorkflowRule rejection, ActivityType equality predicate, and ActivityPause evaluation at initial and retry dispatch are implemented. Rules are stored durably. Automatic evaluation does not yet implement the complete visibility/activity predicate language.",
         evidence: &[CompatibilityEvidence {
             kind: crate::CompatibilityEvidenceKind::Test,
-            reference: "Temporal functional corpus TestActivityApiRulesClientTestSuite @ v1.31.0: 5 pass / 0 fail (2 consecutive fresh-process runs)",
+            reference: "Temporal functional corpus TestActivityApiRulesClientTestSuite @ v1.32.0: 4 pass / 0 fail / 0 skip (3 consecutive runs)",
         }],
     },
     FeatureEntry {
@@ -1779,8 +1781,8 @@ mod tests {
             crate::verify_feature_catalog(FEATURE_MATRIX, &upstream, NEWER_VENDORED_WIRE_RPCS)
                 .expect("canonical feature catalog");
 
-        assert_eq!(verified.target_rpc_count, 121);
-        assert_eq!(verified.newer_wire_rpc_count, 14);
+        assert_eq!(verified.target_rpc_count, 135);
+        assert_eq!(verified.newer_wire_rpc_count, 0);
     }
 
     proptest! {
@@ -1820,8 +1822,8 @@ mod tests {
                     let owner = entries
                         .iter_mut()
                         .find(|entry| entry.id == "nexus-operation-executions")
-                        .expect("newer-wire feature");
-                    owner.catalog.origin = FeatureOrigin::TemporalV1_31;
+                        .expect("claimed feature");
+                    owner.catalog.origin = FeatureOrigin::NewerVendoredWire;
                 }
                 _ => unreachable!(),
             }
@@ -1833,8 +1835,8 @@ mod tests {
             );
             prop_assert_eq!(result.is_ok(), mutation == 0);
             if let Ok(verified) = result {
-                prop_assert_eq!(verified.target_rpc_count, 121);
-                prop_assert_eq!(verified.newer_wire_rpc_count, 14);
+                prop_assert_eq!(verified.target_rpc_count, 135);
+                prop_assert_eq!(verified.newer_wire_rpc_count, 0);
             }
         }
 

@@ -68,9 +68,9 @@ pub struct HistoryEvent {
 
 /// Count external-payload references and declared bytes in one history event.
 ///
-/// v1.31.0 visits every payload in an event while explicitly skipping search
+/// v1.32.0 visits every payload in an event while explicitly skipping search
 /// attributes (`CalculateExternalPayloadSize`,
-/// `service/history/workflow/external_payload_size.go @ v1.31.0`). Walking the
+/// `service/history/workflow/external_payload_size.go @ v1.32.0`). Walking the
 /// serde tree keeps this fold complete as payload-bearing event variants grow:
 /// domain [`tokeira_types::Payload`] is the only type that emits an
 /// `external_payloads` array, while typed search attributes never do.
@@ -124,7 +124,7 @@ pub fn external_payload_stats_for_event(event: &HistoryEvent) -> (i64, i64) {
 /// `proto/upstream/temporal/api/enums/v1/workflow.proto:208-226`).
 ///
 /// The variants are declared in enum-value order (1, 2, 3) so a reasons list
-/// built by pushing them in declaration order matches v1.31.0's ordering; value
+/// built by pushing them in declaration order matches v1.32.0's ordering; value
 /// 4 is reserved upstream and never emitted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SuggestContinueAsNewReason {
@@ -397,7 +397,7 @@ pub enum HistoryEventKind {
         /// The caller-built timeout failure (message, converted type,
         /// `last_heartbeat_details`) carried onto the event verbatim
         /// (`AddActivityTaskTimedOutEvent(..., timeoutFailure, ...)`,
-        /// timer_queue_active_task_executor.go:281-362 @ v1.31.0). `None` for
+        /// timer_queue_active_task_executor.go:286-367 @ v1.32.0). `None` for
         /// events written before kernel raise K2; the edge serializer then
         /// synthesizes its legacy placeholder.
         #[serde(default)]
@@ -613,7 +613,7 @@ pub enum HistoryEventKind {
         nexus_header: std::collections::BTreeMap<String, String>,
         schedule_to_close_timeout: Option<Duration>,
         /// Wire fields 10/11 on `NexusOperationScheduledEventAttributes`
-        /// (v1.31.0). Recorded in history so replay can rebuild the pending
+        /// (v1.32.0). Recorded in history so replay can rebuild the pending
         /// operation's timeout deadlines without re-reading the command.
         schedule_to_start_timeout: Option<Duration>,
         start_to_close_timeout: Option<Duration>,
@@ -624,13 +624,13 @@ pub enum HistoryEventKind {
         scheduled_event_id: i64,
         /// Handler-issued token identifying the running async operation
         /// (`NexusOperationStartedEventAttributes.operation_token` field 5 @
-        /// v1.31.0). This is the token the caller reads as
+        /// v1.32.0). This is the token the caller reads as
         /// `NexusOperationExecution.OperationToken` and that a later cancel sends
         /// back to the handler — distinct from `operation_id`, which is tokeira's
         /// own per-operation request id.
         operation_token: String,
         /// Links the handler returned on the start response, recorded on the
-        /// event (`saveResult` sets `e.Links = links` @ v1.31.0).
+        /// event (`saveResult` sets `e.Links = links` @ v1.32.0).
         links: Vec<Link>,
     },
     /// The Nexus operation completed successfully.
@@ -670,15 +670,15 @@ pub enum HistoryEventKind {
         scheduled_event_id: i64,
         /// Endpoint/service/operation identity, carried so the edge can build
         /// the outer `NexusOperationExecutionFailureInfo` whose cause is the
-        /// timeout failure (`createNexusOperationFailure` @ v1.31.0).
+        /// timeout failure (`createNexusOperationFailure` @ v1.32.0).
         endpoint: String,
         service: String,
         operation: String,
         /// Async operation token if the operation had started; empty otherwise,
-        /// matching v1.31.0's `op.OperationToken` (empty until started).
+        /// matching v1.32.0's `op.OperationToken` (empty until started).
         operation_token: String,
         /// Which timeout fired, surfaced in the cause's `TimeoutFailureInfo`
-        /// (`executors.go:583-608 @ v1.31.0`).
+        /// (`executors.go:646-671 @ v1.32.0`).
         timeout_type: NexusTimeoutType,
     },
     /// A cancel was requested for a pending Nexus operation.
@@ -759,7 +759,7 @@ pub enum HistoryEventKind {
         /// `WorkflowExecutionFailed`/`TimedOut` and the proto's
         /// `new_execution_run_id` (`WorkflowExecutionCompletedEventAttributes`;
         /// cron closes with the real outcome event carrying the successor,
-        /// `workflow_task_completed_handler.go:730-738 @ v1.31.0`, not
+        /// `workflow_task_completed_handler.go:838-846 @ v1.32.0`, not
         /// ContinueAsNew).
         #[serde(default)]
         new_execution_run_id: Option<RunId>,
@@ -774,7 +774,7 @@ pub enum HistoryEventKind {
         /// the chain; `None` on terminal failure. Mirrors the field already on
         /// `WorkflowExecutionTimedOut` and the proto's `new_execution_run_id = 4`
         /// (`temporal/api/history/v1/message.proto` → `WorkflowExecutionFailedEventAttributes`;
-        /// `workflow_task_completed_handler.go:788 @ v1.31.0`). `#[serde(default)]`
+        /// `workflow_task_completed_handler.go:896 @ v1.32.0`). `#[serde(default)]`
         /// keeps transition-log records written before the retry chain existed
         /// readable — they deserialize to `None`.
         #[serde(default)]
@@ -825,11 +825,11 @@ pub enum HistoryEventKind {
         details: Option<Payloads>,
     },
     /// Failure-capable successor of [`Self::WorkflowExecutionUpdateCompleted`]
-    /// (spec speculative-wft K6, Req 7.2). v1.31.0's completed event carries a
+    /// (spec speculative-wft K6, Req 7.2). v1.32.0's completed event carries a
     /// success-or-failure `Outcome` plus `Meta.UpdateId` and
     /// `accepted_event_id`
     /// (`CreateWorkflowExecutionUpdateCompletedEvent`,
-    /// event_factory.go:442-456 @ v1.31.0); the original variant hardwired a
+    /// event_factory.go:450-464 @ v1.32.0); the original variant hardwired a
     /// success `Payloads` and cannot change shape in place — this enum is
     /// postcard-persisted and variants encode by declaration index, so the
     /// new shape is APPENDED at the end and the old variant becomes
@@ -941,7 +941,7 @@ pub enum HistoryEventKind {
     ///
     /// Appended because history kinds use positional postcard discriminants.
     /// This maps to Temporal's `WorkflowPropertiesModified` event
-    /// (`CreateWorkflowPropertiesModifiedEvent`, event_factory.go @ v1.31.0).
+    /// (`CreateWorkflowPropertiesModifiedEvent`, event_factory.go @ v1.32.0).
     WorkflowPropertiesModified {
         workflow_task_completed_event_id: i64,
         patch: MemoPatch,
@@ -951,7 +951,7 @@ pub enum HistoryEventKind {
     /// Appended for postcard compatibility and mapped to Temporal's
     /// `UpsertWorkflowSearchAttributes` event
     /// (`CreateUpsertWorkflowSearchAttributesEvent`, event_factory.go @
-    /// v1.31.0).
+    /// v1.32.0).
     UpsertWorkflowSearchAttributes {
         workflow_task_completed_event_id: i64,
         patch: SearchAttributesPatch,
@@ -1490,7 +1490,7 @@ pub enum UpdateEventOutcome {
     /// The update handler returned a result.
     Success(Payloads),
     /// The update handler failed post-acceptance
-    /// (`Outcome.Failure` @ v1.31.0).
+    /// (`Outcome.Failure` @ v1.32.0).
     Failure(Payload),
     /// The worker's response set an outcome that holds neither. v1.32.0 checks
     /// only that a response has an outcome, so this one completes the update,
@@ -1590,7 +1590,7 @@ pub enum ActivityResolution {
         /// Why retries stopped, computed by the caller's retry evaluation and
         /// carried onto the `ActivityTaskFailed` event
         /// (`AddActivityTaskFailedEvent(..., retryState)` via `RetryActivity`,
-        /// mutable_state_impl.go:6235-6320 @ v1.31.0). Kernel raise K1
+        /// mutable_state_impl.go:6762-6844 @ v1.32.0). Kernel raise K1
         /// (docs/readiness/conformance.md, Tier 1.3).
         #[serde(default = "default_failed_retry_state")]
         retry_state: RetryState,
@@ -1600,7 +1600,7 @@ pub enum ActivityResolution {
         timeout_type: String,
         /// Why retries stopped, carried onto the `ActivityTaskTimedOut` event
         /// (`AddActivityTaskTimedOutEvent(..., retryState)`,
-        /// timer_queue_active_task_executor.go:281-362 @ v1.31.0). Kernel
+        /// timer_queue_active_task_executor.go:286-367 @ v1.32.0). Kernel
         /// raise K1 (docs/readiness/conformance.md, Tier 1.3).
         #[serde(default = "default_timed_out_retry_state")]
         retry_state: RetryState,
@@ -1608,7 +1608,7 @@ pub enum ActivityResolution {
         /// raise K2): message per `common/util.go:95`, the ScheduleToClose
         /// "not enough time" conversion, and `last_heartbeat_details` folded
         /// from durable heartbeat state
-        /// (timer_queue_active_task_executor.go:307-345 @ v1.31.0).
+        /// (timer_queue_active_task_executor.go:312-350 @ v1.32.0).
         #[serde(default)]
         failure: Option<Payload>,
     },

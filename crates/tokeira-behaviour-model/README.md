@@ -1,6 +1,6 @@
 # Independent reference decisions
 
-This unpublished crate derives expectations from Temporal server v1.31.0. Its pure
+This unpublished crate derives expectations from Temporal server v1.32.0. Its pure
 functions accept upstream failure/policy values and explicit time. They have no
 access to Tokeira's execution state or service implementations. Consumers use a
 path-only development dependency, except the unpublished behaviour harness, which
@@ -14,13 +14,13 @@ nanoseconds in the protobuf Timestamp domain. Durations use signed 64-bit
 nanoseconds. Positive floating-point overflow in the exponential function explicitly
 selects arm64 conversion semantics; only its signed-duration bound is portable
 across Go architectures. The exponential function takes its whole power as Go's
-`math.Pow` does (`src/math/pow.go:131-165 @ go1.26.2`); the source index cannot
+`math.Pow` does (`src/math/pow.go:131-165 @ go1.26.8`); the source index cannot
 check this citation because it refers to Go's source, not Temporal's.
 
 Timeout names in policy validation follow
-`enums/v1/workflow.go-helpers.pb.go:199-217 @ go.temporal.io/api v1.62.8`.
+`enums/v1/workflow.go-helpers.pb.go:199-217 @ go.temporal.io/api v1.63.5`.
 Duration conversion follows
-`types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.10`:
+`types/known/durationpb/duration.pb.go:171-187 @ google.golang.org/protobuf v1.36.11`:
 seconds-product overflow remains flagged before nanos are added, even if the exact
 sum would fit. Both module versions are pinned in the server's `go.mod`; the source
 index cannot check these dependency citations. Validation preserves raw protobuf
@@ -33,7 +33,7 @@ completion by ID of a scheduled, unstarted workflow activity. `select_activity` 
 the latter to its containing run: fabricated start, completion and conditional
 workflow-task scheduling share one update. An existing workflow task or a paused
 workflow suppresses new task scheduling
-(`service/history/api/update_workflow_util.go:79-89 @ v1.31.0`). Roles distinguish
+(`service/history/api/update_workflow_util.go:79-89 @ v1.32.0`). Roles distinguish
 the current, base, created and activity-containing runs. The activity-containing run
 need not be current. All public changes share one admissible point; errors admit
 none or an unknown all-or-none outcome. These rules are source-only because a
@@ -51,7 +51,7 @@ when several select branches are ready together in scheduled stacks.
 outputs, and evidence for every branch. Ordinary rules await corpus calibration;
 passing implementation tests or caught mutations do not calibrate them. The
 [harness ledger check](../tokeira-behaviour-harness/README.md) rejects catalog
-calibration claims until its `corpus/v1.31.0/` directory exists; a case key alone
+calibration claims until its `corpus/v1.32.0/` directory exists; a case key alone
 is insufficient. `activity.retry-window` awaits
 calibration; only `activity.retry-expiration-equality` covers the unrecordable exact
 instant at which the next attempt starts at expiration. `activity.timeout-due` is

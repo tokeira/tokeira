@@ -19,8 +19,8 @@ Three independent, compile-time pins; the startup log, the `GetSystemInfo` hands
 `tokeirad --version` all embed the same constants (no runtime computation):
 
 - `TOKEIRA_VERSION` — semver of `tokeirad`, from `Cargo.toml` (e.g. `0.1.0`). The tokeira release id.
-- `TEMPORAL_PROTO_VERSION` — vendored `temporalio/api` tag the wire mirrors (`v1.62.11`). **Wire** contract.
-- `TEMPORAL_SERVER_COMPAT` — the Temporal server release whose **behaviour** tokeira claims (`1.31.0`).
+- `TEMPORAL_PROTO_VERSION` — vendored `temporalio/api` tag the wire mirrors (`v1.63.5`). **Wire** contract.
+- `TEMPORAL_SERVER_COMPAT` — the Temporal server release whose **behaviour** tokeira claims (`1.32.0`).
   A *claim*, not a derivation; moves independently of the proto pin (proto may run ahead of behaviour).
 
 ## Build provenance
@@ -66,10 +66,11 @@ A phased engine (`crates/tokeira-build/src/compat_bump/`) drives a `TEMPORAL_SER
 - **Mutate** — branch; edit `pinned.rs`; commit with a `Server-Compat-Bump:` trailer; run `dagger check`.
 - **Publish** — push; open a PR (octocrab) with the templated body.
 
-**Bump triggers** (when to raise the claim): (1) a matrix row moved to `Implemented` unblocking a claim;
-(2) deliberate calendar-drift catch-up when the upstream delta is entirely already-documented
-`Stubbed`/`Unsupported` features; — the `FEATURE_MATRIX`, not `TEMPORAL_SERVER_COMPAT`, is authoritative
-for what tokeira actually does.
+**Bump triggers** (when to raise the claim): (1) upstream added behaviour that Tokeira already implements
+or exposes experimentally; (2) a matrix row moved to `Implemented` and unblocked the claim; (3) deliberate
+calendar-drift catch-up when the upstream delta is entirely already-documented `Stubbed`/`Unsupported`
+features. The trailer names the trigger by this number. The `FEATURE_MATRIX`, not `TEMPORAL_SERVER_COMPAT`,
+is authoritative for what tokeira actually does.
 
 ## CI substrate
 

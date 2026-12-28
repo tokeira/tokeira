@@ -20,7 +20,7 @@ use tokeira_proto::{
 };
 use tokeira_types::{Payload, Payloads, RequestContext, RequestId, RunKey};
 
-/// A growth limit: v1.31.0's value, which only the Temporal functional
+/// A growth limit: v1.32.0's value, which only the Temporal functional
 /// harness's build overrides (`run-growth-limits` criterion 2.10;
 /// `conformance-config-override`).
 #[cfg(not(feature = "conformance"))]
@@ -99,8 +99,8 @@ pub(crate) fn stored_activity_failure(failure: Payload, limit: usize) -> Payload
 }
 
 /// Whether `command` completes a workflow task, whose refused history batch
-/// terminates the run (`respondworkflowtaskcompleted/api.go:645-674 @
-/// v1.31.0`).
+/// terminates the run (`respondworkflowtaskcompleted/api.go:681-710 @
+/// v1.32.0`).
 pub(crate) fn completes_workflow_task(command: &Command) -> bool {
     matches!(
         command,
@@ -112,7 +112,7 @@ pub(crate) fn completes_workflow_task(command: &Command) -> bool {
 
 /// The breach in a commit's error when it terminates the run: a breach of the
 /// history size, count or state size limit, or of the transaction size limit
-/// by a workflow task's completion (`context.go:1002-1113 @ v1.31.0`).
+/// by a workflow task's completion (`context.go:1288-1403 @ v1.32.0`).
 pub(crate) fn terminating_breach(
     error: &anyhow::Error,
     completes_workflow_task: bool,
@@ -125,10 +125,10 @@ pub(crate) fn terminating_breach(
     terminates.then(|| breach.clone())
 }
 
-/// The terminate v1.31.0 records for a breach: its reason, no details but for
+/// The terminate v1.32.0 records for a breach: its reason, no details but for
 /// a history batch's, which carry the error as one JSON payload, and the
-/// `history-service` identity (`forceTerminateWorkflow`, context.go:1115-1155;
-/// `respondworkflowtaskcompleted/api.go:655-662 @ v1.31.0`). A run is
+/// `history-service` identity (`forceTerminateWorkflow`, context.go:1405-1445;
+/// `respondworkflowtaskcompleted/api.go:691-698 @ v1.32.0`). A run is
 /// terminated once, so its key makes the request id.
 pub(crate) fn terminate_command(
     run_key: RunKey,

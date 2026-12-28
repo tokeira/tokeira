@@ -413,9 +413,8 @@ rather than the Go corpus, so that this feature is verifiable despite the out-of
 
 1. THE CHASM Foundation SHALL gate correctness on tokeira's own unit and property-based tests against
    the CHASM substrate and the activity component.
-2. THE CHASM Foundation SHALL NOT depend on the Temporal `v1.31.0` functional Go corpus to verify the
-   standalone-activity feature, because the out-of-process conformance harness cannot deliver the
-   in-process `OverrideDynamicConfig` override (foundation §7).
+2. THE CHASM Foundation SHALL NOT depend on Temporal's functional Go corpus to verify its properties.
+   The `v1.32.0` corpus checks standalone activities beside them (`v132-standalone-activities`).
 3. THE CHASM Foundation SHALL implement each named correctness property as a `proptest` property test
    running at least 100 iterations and carrying a `// Feature: chasm-foundation, Property N` tag.
 

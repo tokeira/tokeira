@@ -682,8 +682,8 @@ pub enum ScheduleError {
     Unavailable(String),
 }
 
-/// v1.31.0's per-namespace schedule-start default
-/// (`common/dynamicconfig/constants.go:3136-3140 @ v1.31.0`).
+/// v1.32.0's per-namespace schedule-start default
+/// (`common/dynamicconfig/constants.go:3506-3510 @ v1.32.0`).
 const SCHEDULE_NAMESPACE_START_WORKFLOW_RPS: f64 = 30.0;
 
 #[cfg(not(feature = "conformance"))]
@@ -1215,7 +1215,7 @@ fn apply_completed_workflows(
 
         // Temporal retains the last successful result across a later failure,
         // while a success clears the carried failure
-        // (`service/worker/scheduler/workflow.go:897-914 @ v1.31.0`).
+        // (`service/worker/scheduler/workflow.go:938-955 @ v1.32.0`).
         if let Some(result) = &observation.result {
             entry.last_completion_result = Some(result.clone());
             entry.continued_failure = None;
@@ -1954,7 +1954,7 @@ mod tests {
 
     #[test]
     fn cron_backoff_anchors_on_scheduled_time_after_a_long_run() {
-        // v1.31.0 `GetBackoffForNextSchedule` anchors on the closing run's scheduled
+        // v1.32.0 `GetBackoffForNextSchedule` anchors on the closing run's scheduled
         // time and advances the schedule past `now`, so a run that outlived one or
         // more intervals continues on the schedule's phase rather than `now + interval`.
         // A minute-aligned scheduled instant, so calendar-cron boundaries fall on
@@ -2010,7 +2010,7 @@ mod tests {
     #[test]
     fn client_cron_initial_backoff_accepts_midnight_alias() {
         // robfig's `ParseStandard` treats `@midnight` as an alias of `@daily`
-        // (`common/backoff/cron.go:14 @ v1.31.0` -> `cron.ParseStandard`), so the
+        // (`common/backoff/cron.go:14 @ v1.32.0` -> `cron.ParseStandard`), so the
         // two must validate and resolve to the same first-WFT backoff.
         let now = OffsetDateTime::from_unix_timestamp(1_700_000_000).unwrap();
         let midnight = cron_initial_backoff("@midnight", now).unwrap();

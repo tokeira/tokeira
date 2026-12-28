@@ -156,8 +156,8 @@ pub(crate) fn workflow_rule_crud_admitted(enabled: bool) -> bool {
 
 #[cfg(feature = "conformance")]
 pub(crate) fn workflow_rules_enabled() -> bool {
-    // v1.31.0 reads this namespace policy at every CRUD request
-    // (`service/frontend/workflow_handler.go:6985-7088 @ v1.31.0`).
+    // v1.32.0 reads this namespace policy at every CRUD request
+    // (`service/frontend/workflow_handler.go:7259-7362 @ v1.32.0`).
     crate::conformance::overrides::reads()
         .get_bool(WORKFLOW_RULES_ENABLED_KEY)
         .unwrap_or(false)
@@ -169,7 +169,7 @@ fn activity_offer_requires_rule_evaluation(_crud_gate_at_poll_admission: bool) -
     // stored namespace rules at activity-start time without consulting it, so
     // a long poll admitted under a prior flag value must still evaluate the
     // current rules when work is offered
-    // (`recordactivitytaskstarted/api.go:332-372 @ v1.31.0`).
+    // (`recordactivitytaskstarted/api.go:355-392 @ v1.32.0`).
     true
 }
 
@@ -312,10 +312,10 @@ fn build_update_activity_options_command(
         req.retry_interval_checks,
         &req.update_mask,
         req.restore_original,
-        // Direct RPC: v1.31.0's updateactivityoptions only rejects
+        // Direct RPC: v1.32.0's updateactivityoptions only rejects
         // restore_original combined with a non-empty parsed field mask; a
         // populated ActivityOptions body alongside restore is accepted and
-        // ignored (updateactivityoptions/api.go:37-43 @ v1.31.0).
+        // ignored (updateactivityoptions/api.go:39-45 @ v1.32.0).
         false,
     )?;
     Ok(UpdateActivitiesOptionsRequest {
@@ -552,7 +552,7 @@ pub(crate) fn option_field_selected(update_mask: &[String], field: &str) -> bool
             // path for the task-queue message is `taskQueue.name` (the field is a
             // `TaskQueue` message, not a scalar), which `util.ParseFieldMask`
             // camelizes segment-by-segment; a bare `taskQueue` is ignored by
-            // v1.31.0's merge. Accepting the `.name` subpaths keeps the canonical
+            // v1.32.0's merge. Accepting the `.name` subpaths keeps the canonical
             // client mask working. Scalar timeout fields never carry a subpath.
             || path.starts_with(&format!("{field}."))
             || path.starts_with(&format!("{camel}."))
@@ -712,7 +712,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
         req: SignalRequest,
     ) -> Result<WorkflowMutationOutcome>;
 
-    /// Clear a run's sticky affinity (`ResetStickyTaskQueue` @ v1.31.0;
+    /// Clear a run's sticky affinity (`ResetStickyTaskQueue` @ v1.32.0;
     /// sticky raise S5).
     async fn reset_sticky_task_queue(&self, run_key: RunKey) -> Result<()> {
         let _ = run_key;
@@ -733,8 +733,8 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// The default keeps older test doubles workflow-task-only. The real
     /// runtime adapter overrides this because Temporal-compatible workers
     /// receive legacy direct queries through `PollWorkflowTaskQueue`, not a
-    /// separate query-poll RPC (`service/matching/matching_engine.go:1084 @
-    /// v1.31.0`).
+    /// separate query-poll RPC (`service/matching/matching_engine.go:1116 @
+    /// v1.32.0`).
     async fn poll_workflow_activation(
         &self,
         queue: tokeira_types::QueueKey,
@@ -886,7 +886,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
 
     /// `RespondWorkflowTaskFailed`: fail the workflow task identified by
     /// `token`, or — for cause `GrpcMessageTooLarge` — force-close-terminate
-    /// the run (`respondworkflowtaskfailed/api.go:88 @ v1.31.0`). Defaulted so
+    /// the run (`respondworkflowtaskfailed/api.go:88 @ v1.32.0`). Defaulted so
     /// workflow-task-only test doubles need not implement it.
     async fn fail_workflow_task(
         &self,
@@ -961,7 +961,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     }
 
     /// Poll an activity offer without starting it so workflow rules can run at
-    /// the v1.31.0 activity-start boundary.
+    /// the v1.32.0 activity-start boundary.
     async fn poll_activity_task_offer(
         &self,
         _queue: tokeira_types::QueueKey,
@@ -1066,7 +1066,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     /// that its routing gives them now.
     async fn reroute_waiting_tasks(&self, _queue: &tokeira_types::QueueKey) {}
 
-    /// Apply the v1.31.0 worker-shutdown cancellation policy to outstanding
+    /// Apply the v1.32.0 worker-shutdown cancellation policy to outstanding
     /// matching polls. Returns whether the policy was enabled and applied.
     async fn cancel_outstanding_worker_polls(
         &self,
@@ -1087,9 +1087,9 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
     ) -> Result<WorkflowMutationOutcome>;
 
     /// The classification preserves only the outer failure's retry fields,
-    /// including its requested delay (service/history/workflow/retry.go:56-68,115-151 @ v1.31.0).
-    /// `last_heartbeat_details` is the progress reported with the failure,
-    /// which a retry records as a heartbeat.
+    /// including its requested delay (service/history/workflow/retry.go:55-67;
+    /// common/retrypolicy/retry_policy.go:27-64 @ v1.32.0). `last_heartbeat_details` is the
+    /// progress reported with the failure, which a retry records as a heartbeat.
     async fn fail_activity_task(
         &self,
         token: ActivityTaskToken,
@@ -1120,7 +1120,7 @@ pub trait WorkflowRuntimeApi: Send + Sync + 'static {
 
     /// The four responses addressed by ID apply to the activity's current
     /// attempt, whatever commits while they wait
-    /// (`service/history/api/activity_util.go:58-79 @ v1.31.0`). A run or
+    /// (`service/history/api/activity_util.go:58-79 @ v1.32.0`). A run or
     /// activity that cannot be resolved is an
     /// [`ActivityTokenResolutionError`].
     async fn complete_activity_task_by_id(
@@ -1953,7 +1953,7 @@ impl std::fmt::Debug for WorkflowService {
 /// Process-local dispatch pacing for matching task queues.
 ///
 /// Temporal matching applies the API queue rate limit ahead of a worker's
-/// advertised rate (`task_queue_partition_manager.go @ v1.31.0`). The limiter
+/// advertised rate (`task_queue_partition_manager.go @ v1.32.0`). The limiter
 /// is deliberately ephemeral: it affects delivery timing only and never owns
 /// task correctness.
 #[derive(Clone, Debug, Default)]
@@ -2521,11 +2521,11 @@ impl WorkflowService {
             return;
         };
         // This bounded observation precedes durable Deployment-Version registration:
-        // v1.31.0 updates the selected physical queue's poller history before
+        // v1.32.0 updates the selected physical queue's poller history before
         // `ensureRegisteredInDeploymentVersion` runs, so a query submitted as the
         // poll begins cannot be falsely rejected as blackholed
-        // (`task_queue_partition_manager.go:601` and
-        // `physical_task_queue_manager.go:462-475 @ v1.31.0`). A registration
+        // (`task_queue_partition_manager.go:833` and
+        // `physical_task_queue_manager.go:487-502 @ v1.32.0`). A registration
         // rejection may consequently leave only this expiring, non-durable
         // observation; it never admits the poll into runtime delivery.
         self.worker_registry.register(
@@ -2890,7 +2890,7 @@ impl WorkflowService {
 
     /// Resolve a namespace for a call that accepts a registered or deprecated
     /// namespace, which is every call but the two that start new work
-    /// (`common/rpc/interceptor/namespace_validator.go:41-56, 359-379 @ v1.31.0`).
+    /// (`common/rpc/interceptor/namespace_validator.go:42-57, 366-386 @ v1.32.0`).
     pub async fn resolve_namespace_id(
         &self,
         namespace: &str,
@@ -2947,7 +2947,7 @@ impl WorkflowService {
     }
 
     /// Check the search attributes a start sets against the namespace's
-    /// registered attributes, in v1.31.0's order, as the crate's
+    /// registered attributes, in v1.32.0's order, as the crate's
     /// `search_attribute_admission` module checks them. An absent map passes.
     pub async fn validate_request_search_attributes(
         &self,
@@ -2971,7 +2971,7 @@ impl WorkflowService {
     /// only once the namespace is admitted. `None` means the caller supplied
     /// converted attributes itself, and nothing is checked.
     ///
-    /// A fault translation found among the checks v1.31.0 makes after the
+    /// A fault translation found among the checks v1.32.0 makes after the
     /// search attributes is refused here, after them.
     pub(crate) async fn admit_start_search_attributes(
         &self,
@@ -3528,7 +3528,7 @@ impl WorkflowService {
                 // contract as workflow/activity polls. Registration precedes the long
                 // wait, so even an empty timeout records Nexus queue membership
                 // (`WorkflowHandler.PollNexusTaskQueue`,
-                // service/frontend/workflow_handler.go @ v1.31.0).
+                // service/frontend/workflow_handler.go @ v1.32.0).
                 if let (Some(worker_deployments), Some(version)) =
                     (self.worker_deployments.as_ref(), req.deployment.as_ref())
                 {
@@ -5533,7 +5533,7 @@ impl WorkflowService {
                 // version: not a running workflow the call used, nor a
                 // repeated request
                 // (service/history/api/startworkflow/api.go:212-217, 224
-                // @ v1.31.0).
+                // @ v1.32.0).
                 if matches!(&outcome, StartWorkflowResult::Started { .. }) {
                     self.reactivate_pinned_override(internal.namespace_id, pinned);
                 }
@@ -5583,11 +5583,11 @@ impl WorkflowService {
                         first_execution_run_id,
                     } => {
                         // UseExisting attached to a running incumbent rather than
-                        // creating a new run. v1.31.0 returns success here — RunId =
+                        // creating a new run. v1.32.0 returns success here — RunId =
                         // the existing run, Started = false, Status = RUNNING — not an
                         // AlreadyStarted error; only the Fail policy errors
                         // (handleUseExistingWorkflowOnConflictOptions vs the Fail arm,
-                        // service/history/api/startworkflow/api.go @ v1.31.0). The Nexus
+                        // service/history/api/startworkflow/api.go @ v1.32.0). The Nexus
                         // WorkflowRunOperation relies on this: with
                         // WorkflowExecutionErrorWhenAlreadyStarted set, a UseExisting
                         // caller must see success so its operation starts against the
@@ -5603,9 +5603,9 @@ impl WorkflowService {
                             // incumbent's status, which for UseExisting-on-running is RUNNING).
                             status: ExecutionStatus::Running,
                             // When the attach recorded a WorkflowExecutionOptionsUpdated event
-                            // (OnConflictOptions{AttachRequestId}), v1.31.0 returns a RequestIdRef
+                            // (OnConflictOptions{AttachRequestId}), v1.32.0 returns a RequestIdRef
                             // link to it rather than the EventRef-to-start link
-                            // (generateRequestIdRefLink, startworkflow/api.go:660-668/833).
+                            // (generateRequestIdRefLink, startworkflow/api.go:704-668/833).
                             attached_request_id: internal
                                 .on_conflict_options
                                 .as_ref()
@@ -5702,7 +5702,7 @@ impl WorkflowService {
                 // drives registry drainage state rather than a per-run workflow (Tokeira
                 // backs the entity-workflow surface with the registry; see
                 // `deployment_registry`). Mirrors the version entity workflow's signal
-                // handler (`version_workflow.go:119 @ v1.31.0`). A `force-continue-as-new`
+                // handler (`version_workflow.go:120 @ v1.32.0`). A `force-continue-as-new`
                 // signal to either the version or deployment entity is a no-op success:
                 // tokeira holds the registry as durable state, so there is no per-run
                 // history to continue-as-new. Other signals to these ids fall through to
@@ -5853,7 +5853,7 @@ impl WorkflowService {
                         ),
                     )
                     .await?;
-                // Count the poll where v1.31.0 does: straight after authorization, before any
+                // Count the poll where v1.32.0 does: straight after authorization, before any
                 // check of the poll's own (see `LongPollGate`). The permit lives as long as this
                 // future, so every end of the poll, the caller's disconnect included, releases
                 // its place.
@@ -6258,7 +6258,7 @@ impl WorkflowService {
     /// 3. **Post-completion quiescence check** — after committing the
     ///    completion, if the run is still open, has buffered queries, and
     ///    is now quiescent (no pending WFT), the remaining buffered queries
-    ///    are UNBLOCKED into direct broker dispatch (v1.31.0's
+    ///    are UNBLOCKED into direct broker dispatch (v1.32.0's
     ///    QueryCompletionTypeUnblocked model), regardless of
     ///    `return_new_workflow_task`. This avoids queries sitting in the
     ///    buffer until the next unrelated mutation.
@@ -6647,10 +6647,10 @@ impl WorkflowService {
                 // id). We deliberately do NOT resolve Completed/Rejected waiters
                 // here: the update outcome must be published only after the
                 // `WorkflowExecutionUpdateCompleted`/`Rejected` event durably
-                // commits, which the lane does post-commit. v1.31.0 sets the
+                // commits, which the lane does post-commit. v1.32.0 sets the
                 // outcome future in `OnAfterCommit` for exactly this reason — a
                 // waiter woken before the event is durable would re-read history
-                // and see only `Accepted` (`update.go:onResponseMsg @ v1.31.0`).
+                // and see only `Accepted` (`update.go:onResponseMsg @ v1.32.0`).
                 // Notifying here pre-commit removed the registry waiter and made
                 // the lane's correct post-commit notify a no-op, stranding the
                 // COMPLETED caller at the Accepted stage.
@@ -6724,9 +6724,9 @@ impl WorkflowService {
                     // Legacy Tokeira task tokens did not carry a namespace ID.
                     // Resolve the run's already-established stable ID before the
                     // completion commits so eager delivery cannot fail after the
-                    // authoritative transition. v1.31.0 exposes the current name,
+                    // authoritative transition. v1.32.0 exposes the current name,
                     // never the ID, on this path
-                    // (`workflow_task_completed_handler.go:613 @ v1.31.0`).
+                    // (`workflow_task_completed_handler.go:657 @ v1.32.0`).
                     let namespace_id_string = namespace_id.0.to_string();
                     Some(
                         self.namespaces
@@ -6825,7 +6825,7 @@ impl WorkflowService {
                     .map_err(EdgeError::from)?;
                     // Completion update processing precedes decoration. Inline
                     // tasks carry incremental history even without a sticky poll
-                    // (respondworkflowtaskcompleted/api.go:747-764 @ v1.31.0).
+                    // (respondworkflowtaskcompleted/api.go:784-801 @ v1.32.0).
                     self.decorate_workflow_task_response(&started, &mut workflow_task)
                         .await?;
                     let deadline_message =
@@ -7258,7 +7258,7 @@ impl WorkflowService {
     }
 
     /// Read namespace metadata directly from persistence, keeping the existing
-    /// unpaged active-only output (`service/frontend/namespace_handler.go:282 @ v1.31.0`).
+    /// unpaged active-only output (`service/frontend/namespace_handler.go:287 @ v1.32.0`).
     pub async fn list_namespaces(
         &self,
         headers: &HeaderMap,
@@ -7285,7 +7285,7 @@ impl WorkflowService {
     }
 
     /// Read current persisted metadata by name, bypassing admission staleness
-    /// (`service/frontend/namespace_handler.go:325 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:334 @ v1.32.0`).
     pub async fn describe_namespace(
         &self,
         headers: &HeaderMap,
@@ -7372,9 +7372,9 @@ impl WorkflowService {
     /// Describe a namespace by stable ID, including its deletion tombstone.
     ///
     /// `DescribeNamespace` is a metadata read that bypasses ordinary active-state
-    /// admission in v1.31.0. That exception is required so callers can observe
+    /// admission in v1.32.0. That exception is required so callers can observe
     /// `NAMESPACE_STATE_DELETED` between mark-and-rename and final namespace removal
-    /// (`tests/namespace_delete_test.go @ v1.31.0`).
+    /// (`tests/namespace_test.go @ v1.32.0`).
     pub async fn describe_namespace_by_id(
         &self,
         headers: &HeaderMap,
@@ -7401,7 +7401,7 @@ impl WorkflowService {
     }
 
     /// Check and atomically create in persistence; duplicate names are refused
-    /// (`service/frontend/namespace_handler.go:118,241 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:123,246 @ v1.32.0`).
     pub async fn register_namespace(
         &self,
         headers: &HeaderMap,
@@ -7425,7 +7425,7 @@ impl WorkflowService {
                     .await?;
 
                 // The global flag, then the retention, both before the name is
-                // looked up (`service/frontend/namespace_handler.go:97-115 @ v1.31.0`).
+                // looked up (`service/frontend/namespace_handler.go:102-120 @ v1.32.0`).
                 if req.is_global_namespace {
                     return Err(EdgeError::BadRequest(
                         "Cannot register global namespace when not enabled".to_owned(),
@@ -7451,7 +7451,7 @@ impl WorkflowService {
 
                 // Allocate once and seed before publishing the record: a failed seed
                 // cannot expose an unusable namespace. Unreferenced seed rows after a
-                // failed create are harmless (`namespace_handler.go:185 @ v1.31.0`).
+                // failed create are harmless (`namespace_handler.go:190 @ v1.32.0`).
                 let namespace_id = tokeira_types::NamespaceId(self.identities().next_uuid());
                 self.operator_api
                     .seed_predefined_search_attributes(namespace_id)
@@ -7476,22 +7476,22 @@ impl WorkflowService {
     /// Update a namespace's lifecycle state and caller metadata.
     ///
     /// Reads persistence and replaces at the read revision; a concurrent update
-    /// fails with Unavailable (`service/frontend/namespace_handler.go:347-355,579;
-    /// common/persistence/sql/common.go:64-75 @ v1.31.0`).
+    /// fails with Unavailable (`service/frontend/namespace_handler.go:385-393,617;
+    /// common/persistence/sql/common.go:64-75 @ v1.32.0`).
     ///
     /// Tokeira runs a single non-global cluster, so the replication and
     /// security-token request fields, and every config field but the retention,
     /// are accepted at the wire layer but ignored here. A retention the request
     /// carries is checked after the state and stored; a promotion to a global
     /// namespace is refused after it
-    /// (`service/frontend/namespace_handler.go:368, 439-451, 520-533 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:406, 477-489, 558-571 @ v1.32.0`).
     /// Non-empty descriptions and owner emails replace their stored
     /// values; empty strings leave them unchanged. Data merges by key, overwriting
     /// sent values without removing omitted keys; an empty map changes nothing
-    /// (`service/frontend/namespace_handler.go:418-430, 930-942 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:456-468, 977-987 @ v1.32.0`).
     ///
-    /// State-transition validity mirrors v1.31.0 `validateStateUpdate`
-    /// (`service/frontend/namespace_handler.go @ v1.31.0`): `Unspecified` or a
+    /// State-transition validity mirrors v1.32.0 `validateStateUpdate`
+    /// (`service/frontend/namespace_handler.go @ v1.32.0`): `Unspecified` or a
     /// same-state target is a no-op; `Registered → {Deleted, Deprecated}` and
     /// `Deprecated → Deleted` are allowed; every other transition (notably any
     /// transition out of `Deleted`) is rejected with `INVALID_ARGUMENT`.
@@ -7509,8 +7509,8 @@ impl WorkflowService {
             async move {
                 // Admission refuses a deleted namespace before this handler runs:
                 // UpdateNamespace accepts a registered or deprecated namespace,
-                // like every call v1.31.0 does not name
-                // (`common/rpc/interceptor/namespace_validator.go:41-56 @ v1.31.0`).
+                // like every call v1.32.0 does not name
+                // (`common/rpc/interceptor/namespace_validator.go:42-57 @ v1.32.0`).
                 let _ctx = self
                     .interceptors
                     .begin(
@@ -7530,7 +7530,7 @@ impl WorkflowService {
 
                 // The state is stored and nothing else: an update starts no
                 // reclaim, which only DeleteNamespace does
-                // (`service/frontend/namespace_handler.go:434-440 @ v1.31.0`).
+                // (`service/frontend/namespace_handler.go:472-478 @ v1.32.0`).
                 if let Some(state) = validate_namespace_state_update(namespace.state, req.state)? {
                     namespace.state = state;
                 }
@@ -7546,7 +7546,7 @@ impl WorkflowService {
                 // A promotion would make the namespace global, so its retention
                 // answers to the global minimum, and the promotion itself is
                 // refused only after the retention
-                // (`service/frontend/namespace_handler.go:368, 439-451, 520-533 @ v1.31.0`).
+                // (`service/frontend/namespace_handler.go:406, 477-489, 558-571 @ v1.32.0`).
                 let becomes_global = namespace.is_global || req.promote_namespace;
                 if let Some(retention) = req.retention {
                     namespace.retention = validate_namespace_retention(retention, becomes_global)?;
@@ -7574,11 +7574,11 @@ impl WorkflowService {
 
     /// Store the `DEPRECATED` state. A deprecated namespace refuses the calls
     /// that start new work and keeps serving the rest; nothing is reclaimed
-    /// (`service/frontend/workflow_handler.go:508-524`;
-    /// `service/frontend/namespace_handler.go:619-663 @ v1.31.0`).
+    /// (`service/frontend/workflow_handler.go:518-534`;
+    /// `service/frontend/namespace_handler.go:657-701 @ v1.32.0`).
     ///
     /// Admission has already refused a deleted namespace, as it does for every
-    /// call v1.31.0 does not name. A repeat stores nothing.
+    /// call v1.32.0 does not name. A repeat stores nothing.
     pub async fn deprecate_namespace(
         &self,
         headers: &HeaderMap,
@@ -7956,11 +7956,11 @@ impl WorkflowService {
 
     /// List the partition topology of a task queue.
     ///
-    /// tokeira runs a single (root) partition per task queue per task type. v1.31.0's
+    /// tokeira runs a single (root) partition per task queue per task type. v1.32.0's
     /// matching engine returns one `TaskQueuePartitionMetadata` per partition for the
-    /// activity and workflow types (`matching_engine.go:1609 @ v1.31.0`); with a single
+    /// activity and workflow types (`matching_engine.go:1808 @ v1.32.0`); with a single
     /// partition the root key is the bare task-queue name (no `/_sys/<name>/<n>` suffix,
-    /// which v1.31.0 only adds for partitions 1..N). `owner_host_name` is left empty: the
+    /// which v1.32.0 only adds for partitions 1..N). `owner_host_name` is left empty: the
     /// edge plane has no matching-host membership to attribute, and the field is purely
     /// diagnostic — SDKs discover topology from `key`. Validation (namespace / task-queue
     /// presence, recognized kind) runs at the gRPC translation boundary before this call.
@@ -8547,7 +8547,7 @@ impl WorkflowService {
                 // A search attribute fault is the start operation's own error,
                 // and the update is aborted, as for its other request checks
                 // (`convertToHistoryMultiOperationRequest`,
-                // service/frontend/workflow_handler.go:758-791 @ v1.31.0).
+                // service/frontend/workflow_handler.go:811-844 @ v1.32.0).
                 let mut start = req.start;
                 match self
                     .admit_start_search_attributes(
@@ -8705,8 +8705,8 @@ impl WorkflowService {
                         }
                         // The same, for a pinned version that is not present
                         // in the task queue: a FailedPrecondition
-                        // (common/worker_versioning/worker_versioning.go:645-667
-                        // @ v1.31.0).
+                        // (common/worker_versioning/worker_versioning.go:722-746
+                        // @ v1.32.0).
                         Ok(MultiOperationError::StartVersionRefused(error)) => Ok(
                             ExecuteMultiOperationOutcome::Failed(MultiOperationFailure::Start(
                                 crate::grpc::runtime_adapter::registry_error_to_edge(error),
@@ -8828,7 +8828,7 @@ impl WorkflowService {
                 ),
             )
             .await?;
-        // Count the poll where v1.31.0 does: straight after authorization, before any check
+        // Count the poll where v1.32.0 does: straight after authorization, before any check
         // of the poll's own (see `LongPollGate`).
         let permit = self.long_polls.try_acquire()?;
         crate::long_poll::validate_task_poll_timeout(
@@ -8921,8 +8921,8 @@ impl WorkflowService {
                         build_id: scope.build_id().to_owned(),
                     });
                 // Both activity kinds use matching's activity queue, including a
-                // queue's first dispatch (chasm/lib/activity/activity_tasks.go:63-80
-                // and service/matching/matching_engine.go:610-646,945-982 @ v1.31.0).
+                // queue's first dispatch (chasm/lib/activity/activity_tasks.go:62-79
+                // and service/matching/matching_engine.go:632-668,972-1010 @ v1.32.0).
                 // Preserve standalone priority when work is already queued. Pickup
                 // completes its durable start before any other claim is attempted.
                 if let Some(bridge) = standalone
@@ -9073,8 +9073,8 @@ impl WorkflowService {
                     // system default. Applying the first two independently
                     // would incorrectly take their minimum and keep a stale
                     // worker schedule after API unset
-                    // (`service/matching/task_queue_partition_manager.go:605-614`
-                    // and `service/matching/ratelimit_manager.go:130-161 @ v1.31.0`).
+                    // (`service/matching/task_queue_partition_manager.go:837-846`
+                    // and `service/matching/ratelimit_manager.go:135-167 @ v1.32.0`).
                     if let Some(worker_rate) = worker_rate {
                         let acquired = tokio::select! {
                             biased;
@@ -9374,7 +9374,7 @@ impl WorkflowService {
 
     /// `RespondWorkflowTaskFailed`. Routing on cause happens in the runtime:
     /// `GrpcMessageTooLarge` force-close-terminates the run
-    /// (`respondworkflowtaskfailed/api.go:88 @ v1.31.0`); other causes take
+    /// (`respondworkflowtaskfailed/api.go:88 @ v1.32.0`); other causes take
     /// the WFT-failed retry path.
     pub async fn respond_workflow_task_failed(
         &self,
@@ -10059,7 +10059,7 @@ impl WorkflowService {
 
     /// `ResetStickyTaskQueue`: clear the run's sticky affinity (sticky raise
     /// S5). Deliberately leaves any pending sticky-dispatched WFT and its
-    /// schedule-to-start deadline in place — v1.31.0's reset only clears
+    /// schedule-to-start deadline in place — v1.32.0's reset only clears
     /// mutable-state stickiness; the dispatched task still times out onto the
     /// normal queue (stickytq leaf 2).
     pub async fn reset_sticky_task_queue(
@@ -10404,7 +10404,7 @@ impl WorkflowService {
                 )?;
 
                 // A malformed run id is rejected up front, as the frontend's
-                // validateExecution does (workflow_handler.go:3134 @ v1.31.0).
+                // validateExecution does (workflow_handler.go:3242 @ v1.32.0).
                 let run_id = req
                     .run_id
                     .as_deref()
@@ -10453,12 +10453,12 @@ impl WorkflowService {
 
                 // A worker-failed query is the typed `QueryFailed` ERROR on
                 // the wire (INVALID_ARGUMENT + QueryFailedFailure detail),
-                // never an empty success (matching_engine.go:1126-1127 +
-                // serviceerror/query_failed.go @ v1.62).
+                // never an empty success (matching_engine.go:1162-1163 +
+                // serviceerror/query_failed.go @ v1.63.5).
                 if let tokeira_runtime::QueryResult::Failed { message, failure } = result {
                     return Err(EdgeError::QueryFailed { message, failure });
                 }
-                // An answer over the blob size limit is v1.31.0's plain
+                // An answer over the blob size limit is v1.32.0's plain
                 // `ErrBlobSizeExceedsLimit` (`workflow-task-command-limits`
                 // criterion 2.11).
                 if matches!(result, tokeira_runtime::QueryResult::ResultTooLarge) {
@@ -10717,12 +10717,12 @@ impl WorkflowService {
     ///
     /// An empty waiting read subscribes once, then repeats the same read before
     /// waiting: a commit between the first read and subscription must not be lost
-    /// (`service/history/api/get_workflow_util.go:133-147 @ v1.31.0`). The receiver
+    /// (`service/history/api/get_workflow_util.go:130-144 @ v1.32.0`). The receiver
     /// stays subscribed through subsequent reads and waits.
     ///
     /// The first wait fixes one deadline: twenty seconds from then, or one second
     /// before the caller's deadline if sooner, floored at zero. Wakes cannot extend
-    /// it (`get_workflow_util.go:192-194`, `common/contextutil/deadline.go @ v1.31.0`).
+    /// it (`get_workflow_util.go:189-191`, `common/contextutil/deadline.go @ v1.32.0`).
     /// Expiry or a closed notification channel returns an empty page with a live token.
     /// So does a stop of the node, for a read that already waits; a waiting read that
     /// arrives later is refused with `UNAVAILABLE`.
@@ -10768,7 +10768,7 @@ impl WorkflowService {
                     .await?;
                 let caller_last_event_id = caller_last_event_id.unwrap_or(0);
                 // Transient events go to every client except the CLI/UI
-                // (`ClientSupportsTranOrSpecEvents`, get_history_util.go:427 @ v1.31.0).
+                // (`ClientSupportsTranOrSpecEvents`, get_history_util.go:427 @ v1.32.0).
                 let client_supports_transient_events = !matches!(
                     headers
                         .get("client-name")
@@ -10815,20 +10815,20 @@ impl WorkflowService {
                     );
 
                     if !filtered.is_empty() || !req.wait_new_event {
-                        // v1.31.0 emits an empty next_page_token once there is no more history to
+                        // v1.32.0 emits an empty next_page_token once there is no more history to
                         // return AND (the workflow is closed OR this is not a long-poll); a
                         // non-empty token tells the client to keep paging / following, an empty
                         // token tells it to stop. tokeira previously always encoded a token, so
                         // the Go `GetHistory` helper (loops until len(token)==0) span-looped
                         // forever against finished workflows — the source of the apparent suite
-                        // hang. service/history/api/getworkflowexecutionhistory/api.go:488 (v1.31.0).
+                        // hang. service/history/api/getworkflowexecutionhistory/api.go:501 (v1.32.0).
                         let more_events = history.len() >= limit;
                         let reached_close = history
                             .iter()
                             .any(|attributed| is_close_history_event(&attributed.event.kind));
                         // Nothing follows a run's close event, so the page that holds it
-                        // ends the read even when it is full, as v1.31.0 ends a closed
-                        // run's read (api.go:327-398, 488 @ v1.31.0). A token there would
+                        // ends the read even when it is full, as v1.32.0 ends a closed
+                        // run's read (api.go:340-411, 501 @ v1.32.0). A token there would
                         // send a following client to wait on a closed run.
                         let next_page_token =
                             if !reached_close && (more_events || req.wait_new_event) {
@@ -10853,7 +10853,7 @@ impl WorkflowService {
                         // pending task's unpersisted Scheduled(+Started) at their virtual
                         // ids so a mid-retry reader sees the task Temporal would show
                         // (`appendTransientTasks`, getworkflowexecutionhistory/api.go:32-116
-                        // @ v1.31.0). Gated off for CLI/UI clients
+                        // @ v1.32.0). Gated off for CLI/UI clients
                         // (`ClientSupportsTranOrSpecEvents`, get_history_util.go:427: every
                         // client EXCEPT temporal-cli / temporal-ui receives them).
                         if next_page_token.is_empty()
@@ -11080,7 +11080,7 @@ impl WorkflowService {
                 namespace: namespace.to_string(),
                 workflow_id: workflow_id.to_string(),
             },
-            // v1.31.0's `ErrWorkflowCompleted` (consts/const.go:51 @ v1.31.0),
+            // v1.32.0's `ErrWorkflowCompleted` (consts/const.go:51 @ v1.32.0),
             // the answer every other mutation of a closed run gets.
             ActivityTokenResolutionError::RunClosed { .. } => {
                 EdgeError::NotFound("workflow execution already completed".to_string())
@@ -11093,7 +11093,7 @@ impl WorkflowService {
             ActivityTokenResolutionError::ActivityNotStarted { .. } => {
                 // Failure, cancellation and heartbeat share the missing-start
                 // check, before any write (service/history/api/activity_util.go:58-67
-                // and service/history/consts/const.go:44-45 @ v1.31.0).
+                // and service/history/consts/const.go:44-45 @ v1.32.0).
                 EdgeError::NotFound(
                     "invalid activityID or activity already timed out or invoking workflow is completed"
                         .to_string(),
@@ -11362,10 +11362,10 @@ fn validate_authoritative_task_namespace(
     request_namespace_id: Option<tokeira_types::NamespaceId>,
     token_namespace_id: tokeira_types::NamespaceId,
 ) -> EdgeResult<()> {
-    // Task-token namespace takes precedence, but v1.31.0 still rejects a request
+    // Task-token namespace takes precedence, but v1.32.0 still rejects a request
     // that names a different namespace instead of silently applying the token there
     // (`checkNamespaceMatch`, `common/rpc/interceptor/namespace_validator.go @
-    // v1.31.0`). Calling this before consuming query results keeps rejection free of
+    // v1.32.0`). Calling this before consuming query results keeps rejection free of
     // edge effects. An omitted namespace deliberately defers to the token.
     if request_namespace_id.is_some_and(|id| id != token_namespace_id) {
         return Err(EdgeError::BadRequest(
@@ -11591,9 +11591,9 @@ pub(crate) fn validate_poll_versioning(
     crate::text_admission::check_version(name, build).map_err(EdgeError::BadRequest)
 }
 
-/// Render v1.31.0's `WorkflowExecutionAlreadyStarted` message for a start
+/// Render v1.32.0's `WorkflowExecutionAlreadyStarted` message for a start
 /// rejected by the workflow-id conflict/reuse policy — the corpus asserts the
-/// policy suffixes verbatim (`workflow_id_dedup.go:95-129 @ v1.31.0`).
+/// policy suffixes verbatim (`workflow_id_dedup.go:99-134 @ v1.32.0`).
 fn start_reject_message(
     reason: tokeira_runtime::StartRejectReason,
     workflow_id: &str,
@@ -11728,7 +11728,7 @@ fn resolve_build_id_reset_point(
 /// Append the unpersisted transient-WFT suffix to a final-page history read
 /// (spec transient-wft Req B.7). A transient (attempt>1) pending task's
 /// Scheduled/Started events exist only virtually (`GetTransientWorkflowTaskInfo`
-/// mutable_state_impl.go:1189-1250 @ v1.31.0); mid-retry readers see them
+/// workflow_task_state_machine.go:1226-1284 @ v1.32.0); mid-retry readers see them
 /// appended after the last persisted event, and they vanish once the retry
 /// chain materializes or the run closes. Synthesizes Scheduled always and
 /// Started only when the task is started, at ids last+1 / last+2.
@@ -11762,9 +11762,9 @@ async fn append_transient_suffix(
     // history. The reader's position — last event id covered by this page,
     // or the page-token position when the final page is EMPTY (the previous
     // page's events exactly filled its size limit) — must sit at the run's
-    // last event, mirroring v1.31.0's suffix validation that the transient
+    // last event, mirroring v1.32.0's suffix validation that the transient
     // ids continue from nextEventID (`ValidateTransientWorkflowTaskEvents`,
-    // get_history_util.go:438-457 @ v1.31.0).
+    // get_history_util.go:438-457 @ v1.32.0).
     if read_position != state.last_event_id {
         return Ok(());
     }
@@ -11829,8 +11829,8 @@ pub(crate) enum HistoryPageDirection {
 
 /// What a history page token carries: the run the first page resolved, and the
 /// cursor within it. Later pages read that run whatever the current run is by
-/// then (`service/history/api/getworkflowexecutionhistory/api.go:230-276`;
-/// `service/history/api/getworkflowexecutionhistoryreverse/api.go:83-106 @ v1.31.0`).
+/// then (`service/history/api/getworkflowexecutionhistory/api.go:230-289`;
+/// `service/history/api/getworkflowexecutionhistoryreverse/api.go:83-123 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct HistoryPageToken {
     pub(crate) run_id: RunId,
@@ -11842,12 +11842,12 @@ pub(crate) struct HistoryPageToken {
 const HISTORY_PAGE_TOKEN_VERSION: u8 = 1;
 const HISTORY_PAGE_TOKEN_LEN: usize = 2 + 16 + 8;
 
-/// v1.31.0's refusal of a page token it cannot decode
-/// (`service/history/consts/const.go:119 @ v1.31.0`).
+/// v1.32.0's refusal of a page token it cannot decode
+/// (`service/history/consts/const.go:119 @ v1.32.0`).
 const INVALID_NEXT_PAGE_TOKEN: &str = "Invalid NextPageToken.";
 
-/// v1.31.0's refusal of a request whose run ID is not the token's
-/// (`service/history/consts/const.go:120 @ v1.31.0`).
+/// v1.32.0's refusal of a request whose run ID is not the token's
+/// (`service/history/consts/const.go:120 @ v1.32.0`).
 const NEXT_PAGE_TOKEN_RUN_ID_MISMATCH: &str =
     "RunId in the request does not match the NextPageToken.";
 
@@ -11942,11 +11942,11 @@ fn is_close_history_event(kind: &HistoryEventKind) -> bool {
 }
 
 fn validate_reset_target(history: &[HistoryEvent], fork_event_id: i64) -> EdgeResult<()> {
-    // v1.31.0 accepts any `WorkflowTaskFinishEventId ∈ [2, NextEventID-1]`
-    // (resetworkflow/api.go:61-64) that resolves to a pending workflow task: the
+    // v1.32.0 accepts any `WorkflowTaskFinishEventId ∈ [2, NextEventID-1]`
+    // (resetworkflow/api.go:74-77) that resolves to a pending workflow task: the
     // resetter rebuilds to `finish - 1` and requires a WFT there, i.e. the id must
     // fall in some WFT's `[WorkflowTaskScheduled+1, WorkflowTaskStarted+1]` range
-    // (workflow_resetter.go:520-529). A `finish` inside that range but not itself a
+    // (workflow_resetter.go:588-597). A `finish` inside that range but not itself a
     // WFT event (e.g. a `WorkflowExecutionSignaled` between Scheduled and Started)
     // is valid — it forks before the signal and re-drives the same task.
     let last_event_id = history.last().map(|event| event.event_id).unwrap_or(0);
@@ -12032,8 +12032,8 @@ fn kernel_versioning_override_to_edge(
     }
 }
 
-/// v1.31.0's refusal of an update that asks to wait for ADMITTED
-/// (service/frontend/errors.go:128 @ v1.31.0).
+/// v1.32.0's refusal of an update that asks to wait for ADMITTED
+/// (service/frontend/errors.go:109 @ v1.32.0).
 fn update_admitted_wait_not_supported() -> EdgeError {
     EdgeError::PermissionDenied {
         message: crate::grpc::translate::UPDATE_ADMITTED_WAIT_NOT_SUPPORTED.to_owned(),
@@ -12219,8 +12219,8 @@ async fn read_last_event_id(repo: &dyn RunRepository, run_key: RunKey) -> Result
 }
 
 /// The page size both history calls use: 256 when the request asks for 0 or for
-/// more than 256, as v1.31.0 does (`service/frontend/workflow_handler.go:909-927,
-/// 976-992`; `common/primitives/constants.go:20-21 @ v1.31.0`).
+/// more than 256, as v1.32.0 does (`service/frontend/workflow_handler.go:963-981,
+/// 1030-1046`; `common/primitives/constants.go:20-21 @ v1.32.0`).
 fn effective_history_page_size(requested: usize) -> usize {
     if requested == 0 || requested > HISTORY_MAX_PAGE_SIZE {
         HISTORY_MAX_PAGE_SIZE
@@ -12229,15 +12229,15 @@ fn effective_history_page_size(requested: usize) -> usize {
     }
 }
 
-/// The largest history page, v1.31.0's `GetHistoryMaxPageSize`.
+/// The largest history page, v1.32.0's `GetHistoryMaxPageSize`.
 const HISTORY_MAX_PAGE_SIZE: usize = 256;
 
 /// `history.longPollExpirationInterval`'s default
-/// (`HistoryLongPollExpirationInterval`, common/dynamicconfig/constants.go @ v1.31.0).
+/// (`HistoryLongPollExpirationInterval`, common/dynamicconfig/constants.go @ v1.32.0).
 const HISTORY_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Buffer before the caller's deadline (`longPollSoftTimeout`,
-/// service/history/api/get_workflow_util.go:28 @ v1.31.0).
+/// Buffer before the caller's deadline (`DefaultLongPollBuffer`,
+/// common/constants.go:36-39 @ v1.32.0).
 const HISTORY_LONG_POLL_SOFT_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The forward read that yields the reverse page before `before_event_id`:
@@ -12256,7 +12256,7 @@ fn reverse_history_window(before_event_id: i64, page_size: usize) -> (i64, usize
 /// An unspecified or unchanged state is no change. `Registered` may move to
 /// `Deprecated` or `Deleted`, and `Deprecated` to `Deleted`; every other move,
 /// any move out of `Deleted` included, is refused
-/// (`service/frontend/namespace_handler.go:60, 1117-1152 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:63, 1168-1203 @ v1.32.0`).
 fn validate_namespace_state_update(
     current: NamespaceState,
     target: NamespaceStateUpdate,
@@ -12282,7 +12282,7 @@ fn validate_namespace_state_update(
 /// A malformed period, or one below the minimum for the kind of namespace, is
 /// refused; a missing one arrives as zero and is refused with them. There is no
 /// maximum: translation has already capped the period at 100 years
-/// (`service/frontend/namespace_handler.go:59, 1065-1081 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:62, 1116-1132 @ v1.32.0`).
 fn validate_namespace_retention(
     requested: RequestedRetention,
     is_global_namespace: bool,
@@ -12323,8 +12323,8 @@ fn namespace_to_description(namespace: ResolvedNamespace) -> NamespaceDescriptio
             standalone_activity_batch_operations: false,
             standalone_activity_operator_commands: false,
             worker_heartbeats: true,
-            // v1.31.0 advertises this whenever the consecutive-problem
-            // threshold is non-zero (`namespace_handler.go:851-862`). Tokeira
+            // v1.32.0 advertises this whenever the consecutive-problem
+            // threshold is non-zero (`namespace_handler.go:889-903`). Tokeira
             // pins the enabled release default of five.
             reported_problems_search_attribute: true,
         },
@@ -13190,8 +13190,8 @@ mod tests {
             (NamespaceState::Deprecated, NamespaceStateUpdate::Deprecated),
             (NamespaceState::Deleted, NamespaceStateUpdate::Deleted),
         ];
-        // The moves v1.31.0 allows; every other change of state is refused
-        // (`service/frontend/namespace_handler.go:1117-1152 @ v1.31.0`).
+        // The moves v1.32.0 allows; every other change of state is refused
+        // (`service/frontend/namespace_handler.go:1168-1203 @ v1.32.0`).
         let allowed = [
             (NamespaceState::Registered, NamespaceState::Deprecated),
             (NamespaceState::Registered, NamespaceState::Deleted),
@@ -17664,7 +17664,7 @@ mod tests {
     // A response by ID to an attempt no worker started is a missing task,
     // except a completion, which records the start itself
     // (service/history/api/activity_util.go:58-67,
-    // service/history/api/respondactivitytaskcompleted/api.go:84-110 @ v1.31.0).
+    // service/history/api/respondactivitytaskcompleted/api.go:84-112 @ v1.32.0).
     #[tokio::test]
     async fn by_id_activity_calls_on_an_unstarted_attempt() -> Result<()> {
         let (service, runtime, namespace_id, workflow_id, run_id) = update_test_service().await?;
@@ -17859,7 +17859,7 @@ mod tests {
         Ok(())
     }
 
-    // Authorization comes before the task-queue check, as v1.31.0's interceptors come
+    // Authorization comes before the task-queue check, as v1.32.0's interceptors come
     // before its handler: a scoped worker polling without a task queue is denied, not told
     // the queue is missing.
     #[tokio::test]
@@ -18394,10 +18394,10 @@ mod tests {
         }
     }
 
-    // Feature: edge-eager-dispatch, Properties 2/4/5. The v1.31.0 caller is
+    // Feature: edge-eager-dispatch, Properties 2/4/5. The v1.32.0 caller is
     // the intended eager worker; server-observed long-poll registration is not
     // an admission condition (service/history/api/startworkflow/api.go and
-    // create_workflow_util.go @ v1.31.0).
+    // create_workflow_util.go @ v1.32.0).
     #[tokio::test]
     async fn eager_start_does_not_require_registered_poller() -> Result<()> {
         let (service, runtime, _namespace_id, _workflow_id, _run_id) =
@@ -18456,7 +18456,7 @@ mod tests {
     // Conformance: a UseExisting start that attaches to a running incumbent
     // returns success (existing run id, started=false), NOT AlreadyStarted; only
     // the Fail policy errors (handleUseExistingWorkflowOnConflictOptions vs the
-    // Fail arm, service/history/api/startworkflow/api.go @ v1.31.0). The Nexus
+    // Fail arm, service/history/api/startworkflow/api.go @ v1.32.0). The Nexus
     // WorkflowRunOperation depends on this — with
     // WorkflowExecutionErrorWhenAlreadyStarted set, a UseExisting caller must see
     // success to count its operation as started (temporalnexus, sdk v1.41.1).
@@ -18606,8 +18606,8 @@ mod tests {
             .await
             .expect_err("Fail policy must reject a running incumbent");
 
-        // The Fail-policy rejection renders v1.31.0's exact
-        // WorkflowExecutionAlreadyStarted message (workflow_id_dedup.go:95-97).
+        // The Fail-policy rejection renders v1.32.0's exact
+        // WorkflowExecutionAlreadyStarted message (workflow_id_dedup.go:99-101).
         match err {
             EdgeError::WorkflowStartRejected { message, .. } => {
                 assert!(
@@ -18715,7 +18715,7 @@ mod tests {
         Ok(())
     }
 
-    // A signal to a run at its lane share is refused at once with v1.31.0's
+    // A signal to a run at its lane share is refused at once with v1.32.0's
     // busy-workflow shape, with or without a run id, and goes through once the
     // run has room.
     #[tokio::test]
@@ -19447,8 +19447,8 @@ mod tests {
         prop_oneof![0usize..700, Just(254usize), Just(510usize)]
     }
 
-    /// v1.31.0's page size for a history call, the reference for Properties 2
-    /// and 3 (`service/frontend/workflow_handler.go:909-927 @ v1.31.0`).
+    /// v1.32.0's page size for a history call, the reference for Properties 2
+    /// and 3 (`service/frontend/workflow_handler.go:963-981 @ v1.32.0`).
     fn v1_31_page_size(requested: usize) -> usize {
         if requested == 0 || requested > 256 {
             256
@@ -19457,7 +19457,7 @@ mod tests {
         }
     }
 
-    /// Requested page sizes, weighted towards v1.31.0's bounds.
+    /// Requested page sizes, weighted towards v1.32.0's bounds.
     fn requested_history_page_size() -> impl Strategy<Value = usize> {
         prop_oneof![
             Just(0usize),
@@ -19471,7 +19471,7 @@ mod tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
-        // Feature: history-pagination, Property 2: Forward pages follow v1.31.0's page size
+        // Feature: history-pagination, Property 2: Forward pages follow v1.32.0's page size
         #[test]
         fn forward_history_pages_follow_the_v1_31_page_size(
             signals in history_signals(),
@@ -19747,7 +19747,7 @@ mod tests {
 
     // A reader that names only the workflow ID keeps reading the run its first
     // page came from: the token carries that run
-    // (service/history/api/getworkflowexecutionhistory/api.go:230-276 @ v1.31.0).
+    // (service/history/api/getworkflowexecutionhistory/api.go:230-289 @ v1.32.0).
     #[tokio::test]
     async fn forward_pages_by_workflow_id_stay_on_the_first_run_across_continue_as_new()
     -> Result<()> {
@@ -19800,7 +19800,7 @@ mod tests {
     }
 
     // The reverse call reads the token's run as well
-    // (service/history/api/getworkflowexecutionhistoryreverse/api.go:83-106 @ v1.31.0).
+    // (service/history/api/getworkflowexecutionhistoryreverse/api.go:83-123 @ v1.32.0).
     #[tokio::test]
     async fn reverse_pages_by_workflow_id_stay_on_the_first_run_across_continue_as_new()
     -> Result<()> {

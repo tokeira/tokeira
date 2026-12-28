@@ -1,9 +1,9 @@
 //! Durable namespace metadata, independent of workflow transitions.
 //!
 //! Persistence owns name uniqueness and conditional updates, matching
-//! `common/persistence/sql/metadata.go:34-72,140-182 @ v1.31.0`. Admission caches
+//! `common/persistence/sql/metadata.go:34-72,140-182 @ v1.32.0`. Admission caches
 //! are derived views; management calls read this repository directly
-//! (`service/frontend/namespace_handler.go:282,325,351-358,579-581 @ v1.31.0`).
+//! (`service/frontend/namespace_handler.go:287,334,389-396,617-619 @ v1.32.0`).
 
 use std::collections::BTreeMap;
 
@@ -14,9 +14,9 @@ use tokeira_types::NamespaceId;
 
 use crate::{SharedForms, UpgradeNotFinished};
 
-/// Namespace lifecycle state, one of v1.31.0's three
+/// Namespace lifecycle state, one of v1.32.0's three
 /// (`temporal/api/enums/v1/namespace.proto`; allowed moves in
-/// `service/frontend/namespace_handler.go:1117-1152 @ v1.31.0`).
+/// `service/frontend/namespace_handler.go:1168-1203 @ v1.32.0`).
 ///
 /// Stored by variant position: append new variants, never reorder these.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,32 +30,32 @@ pub enum NamespaceState {
     Deleted,
 }
 
-/// A `DeleteNamespace` in progress: the durable form of v1.31.0's running
+/// A `DeleteNamespace` in progress: the durable form of v1.32.0's running
 /// `ReclaimResourcesWorkflow`
-/// (`service/worker/deletenamespace/workflow.go:170-188 @ v1.31.0`).
+/// (`service/worker/deletenamespace/workflow.go:170-188 @ v1.32.0`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamespaceDeletion {
     /// Requested delay between execution reclaim and record removal
-    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:178-193 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:178-193 @ v1.32.0`).
     pub delay: time::Duration,
     /// Earliest record removal, set once with a revision check after reclaim.
     /// Recovery retains this deadline rather than restarting the delay
-    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.31.0`).
+    /// (`service/worker/deletenamespace/reclaimresources/workflow.go:175-200 @ v1.32.0`).
     pub remove_after: Option<time::OffsetDateTime>,
 }
 
 /// Complete namespace record. The ID survives renaming and deletion marking
-/// (`service/worker/deletenamespace/activities.go:143-163,207-219 @ v1.31.0`).
+/// (`service/worker/deletenamespace/activities.go:143-163,207-219 @ v1.32.0`).
 ///
 /// The state and the deletion are separate facts. `UpdateNamespace` and
 /// `DeprecateNamespace` store a state and start nothing; only `DeleteNamespace`
 /// stores a deletion, and only a record with one is reclaimed
-/// (`service/frontend/namespace_handler.go:434-440,619-663`;
-/// `service/worker/deletenamespace/workflow.go:140-188 @ v1.31.0`).
+/// (`service/frontend/namespace_handler.go:472-478,657-701`;
+/// `service/worker/deletenamespace/workflow.go:140-188 @ v1.32.0`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StoredNamespace {
     /// Immutable random registration ID and repository primary key
-    /// (`service/frontend/namespace_handler.go:185 @ v1.31.0`).
+    /// (`service/frontend/namespace_handler.go:190 @ v1.32.0`).
     pub namespace_id: NamespaceId,
     /// Unique current name, including names of deleted tombstones.
     pub name: String,
@@ -131,8 +131,8 @@ impl From<NamespaceDocumentV1> for StoredNamespace {
     /// Its `deleted` flag is the state. It is also a deletion in progress only
     /// when the record carries a mark that just that release's `DeleteNamespace`
     /// leaves: the deleted-name suffix or a removal deadline. A record an update
-    /// marked deleted has neither, and v1.31.0 reclaims nothing for it
-    /// (`service/frontend/namespace_handler.go:434-440 @ v1.31.0`).
+    /// marked deleted has neither, and v1.32.0 reclaims nothing for it
+    /// (`service/frontend/namespace_handler.go:472-478 @ v1.32.0`).
     fn from(document: NamespaceDocumentV1) -> Self {
         let deletion = (document.deleted
             && (document.remove_after.is_some()
@@ -163,7 +163,7 @@ impl From<NamespaceDocumentV1> for StoredNamespace {
 
 /// Whether `name` ends with `-deleted-` and a prefix of `id` of five characters
 /// or more, the suffix `DeleteNamespace` renames to
-/// (`service/worker/deletenamespace/activities.go:171-205 @ v1.31.0`). The full
+/// (`service/worker/deletenamespace/activities.go:171-205 @ v1.32.0`). The full
 /// ID is included: the earlier release could lengthen the prefix that far.
 fn has_deleted_name_suffix(name: &str, id: NamespaceId) -> bool {
     let id = id.0.to_string();
@@ -357,8 +357,8 @@ pub enum NamespaceWriteError {
 /// Create and rename enforce name uniqueness atomically, tombstones included.
 /// Replacement compares the read revision and never retries a stale merge. The
 /// edge maps a conflict to Unavailable, as in `common/persistence/sql/common.go:64-75
-/// @ v1.31.0`. List includes deleted records for registry hydration
-/// (`common/namespace/nsregistry/registry.go:542-553 @ v1.31.0`).
+/// @ v1.32.0`. List includes deleted records for registry hydration
+/// (`common/namespace/nsregistry/registry.go:558-569 @ v1.32.0`).
 #[async_trait]
 pub trait NamespaceRepository: Send + Sync {
     /// Create with revision one, refusing a taken name or ID distinctly.

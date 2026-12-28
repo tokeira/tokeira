@@ -2,7 +2,7 @@
 //! namespaces, and the search attributes a start sets
 //! (`service/frontend/workflow_handler.go`,
 //! `service/frontend/namespace_handler.go`,
-//! `common/searchattribute/validator.go @ v1.31.0`).
+//! `common/searchattribute/validator.go @ v1.32.0`).
 
 use super::{namespace_call_authorization::AdmissionProbe, *};
 use bytes::Bytes;
@@ -308,7 +308,7 @@ fn oversized(mut failure: Failure) -> Failure {
 }
 
 /// By token a failure must be an application failure, or absent
-/// (service/frontend/workflow_handler.go:1767-1848; errors.go:52 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:1827-1908; errors.go:42 @ v1.32.0).
 #[tokio::test]
 async fn respond_activity_task_failed_refuses_a_failure_that_is_not_an_application_failure() {
     let task = ActivityTask::new().await;
@@ -369,7 +369,7 @@ async fn respond_activity_task_failed_checks_the_token_before_the_failure() {
 }
 
 /// An absent failure is accepted, and the event records none
-/// (service/history/api/respondactivitytaskfailed/api.go @ v1.31.0).
+/// (service/history/api/respondactivitytaskfailed/api.go @ v1.32.0).
 #[tokio::test]
 async fn an_absent_activity_failure_is_recorded_as_absent() {
     let task = ActivityTask::new().await;
@@ -382,7 +382,7 @@ async fn an_absent_activity_failure_is_recorded_as_absent() {
 }
 
 /// An oversized application failure is still replaced by a server failure
-/// (service/frontend/workflow_handler.go:1824-1838 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:1884-1898 @ v1.32.0).
 #[tokio::test]
 async fn an_oversized_application_failure_is_still_replaced() {
     let task = ActivityTask::new().await;
@@ -401,7 +401,7 @@ async fn an_oversized_application_failure_is_still_replaced() {
 }
 
 /// By ID there is no check of the failure's kind
-/// (service/frontend/workflow_handler.go:1857-1960 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:1917-2023 @ v1.32.0).
 #[tokio::test]
 async fn respond_activity_task_failed_by_id_accepts_any_failure_kind() {
     for (kind, failure) in non_application_failures() {
@@ -415,8 +415,8 @@ async fn respond_activity_task_failed_by_id_accepts_any_failure_kind() {
 
 /// The responses by ID check the activity ID, the identity's length, and the
 /// workflow ID, in that order and before the payload limits
-/// (service/frontend/workflow_handler.go:1472-1484, 1662-1678, 1871-1886,
-/// 2071-2086 @ v1.31.0). This service serves no standalone activities, so a
+/// (service/frontend/workflow_handler.go:1526-1539, 1719-1736, 1931-1947,
+/// 2135-2151 @ v1.32.0). This service serves no standalone activities, so a
 /// response without a workflow ID has nowhere to go.
 #[tokio::test]
 async fn activity_responses_by_id_check_the_ids_and_the_identity_in_order() {
@@ -529,7 +529,7 @@ async fn activity_responses_by_id_check_the_ids_and_the_identity_in_order() {
 }
 
 /// An over-long identity is refused on the task responses by token too
-/// (service/frontend/workflow_handler.go:1164, 1227, 1599, 2008 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:1218, 1281, 1656, 2072 @ v1.32.0).
 #[tokio::test]
 async fn task_responses_by_token_refuse_an_over_long_identity() {
     let task = ActivityTask::new().await;
@@ -658,8 +658,8 @@ async fn retention_of(grpc: &WorkflowServiceGrpc, namespace: &str) -> prost_type
 }
 
 /// RegisterNamespace: the global flag, then the retention, then the name's
-/// existence (service/frontend/namespace_handler.go:92-130, 1065-1081
-/// @ v1.31.0).
+/// existence (service/frontend/namespace_handler.go:97-135, 1116-1132
+/// @ v1.32.0).
 #[tokio::test]
 async fn register_namespace_validates_the_retention_it_is_given() {
     let grpc = build_grpc(Arc::new(InMemoryStore::default())).await;
@@ -736,8 +736,8 @@ async fn register_namespace_validates_the_retention_it_is_given() {
 
 /// A namespace name over the ID length limit is refused with the length text,
 /// on RegisterNamespace and on every call that names a namespace
-/// (common/rpc/interceptor/namespace_validator.go:110-129;
-/// service/frontend/workflow_handler.go:451, 6676-6685 @ v1.31.0).
+/// (common/rpc/interceptor/namespace_validator.go:117-136;
+/// service/frontend/workflow_handler.go:461, 6855-6864 @ v1.32.0).
 #[tokio::test]
 async fn a_namespace_name_over_the_limit_is_refused_with_the_length_text() {
     const TOO_LONG: &str = "Namespace length exceeds limit.";
@@ -802,7 +802,7 @@ fn update_retention(
 
 /// UpdateNamespace validates a retention the request carries, after the state
 /// and before a promotion, and stores it
-/// (service/frontend/namespace_handler.go:368, 418-451, 520-533 @ v1.31.0).
+/// (service/frontend/namespace_handler.go:406, 456-489, 558-571 @ v1.32.0).
 #[tokio::test]
 async fn update_namespace_validates_and_stores_a_retention() {
     const INVALID_STATE: &str = "Invalid namespace state update.";
@@ -1003,8 +1003,8 @@ enum StartPath {
 /// memo limits and the versioning override) only when the call starts a new
 /// run: with USE_EXISTING on a running workflow the update is applied without
 /// them, and a frontend fault of the update's leaves such a start aborted
-/// (service/history/api/multioperation/api.go:186-236, 360-368;
-/// service/frontend/workflow_handler.go:754-791 @ v1.31.0).
+/// (service/history/api/multioperation/api.go:183-233, 344-352;
+/// service/frontend/workflow_handler.go:806-844 @ v1.32.0).
 /// The clock starts paused: no worker takes the applied update, so its wait
 /// runs out on the test's clock.
 #[tokio::test(start_paused = true)]
@@ -1302,13 +1302,13 @@ async fn multi_operation_accepts_start_continuation_fields_under_the_usual_id_po
     assert_eq!(status_of("running").await, Ok(running_status));
 }
 
-/// UpdateWorkflowExecutionOptions in v1.31.0's order: the frontend's checks
+/// UpdateWorkflowExecutionOptions in v1.32.0's order: the frontend's checks
 /// of the mask's paths and of the priority; then history's: the workflow, a
 /// closed workflow, the requested override whatever the mask names, and last
 /// the merge's own fault
-/// (service/frontend/workflow_handler.go:6805-6824;
-/// service/history/api/updateworkflowoptions/api.go:35-90, 179-203
-/// @ v1.31.0).
+/// (service/frontend/workflow_handler.go:7076-7095;
+/// service/history/api/updateworkflowoptions/api.go:36-92, 198-223
+/// @ v1.32.0).
 #[tokio::test]
 async fn update_workflow_execution_options_checks_in_v1_32_0_order() {
     use tokeira_proto::public::temporal::api::workflow::v1 as workflow;
@@ -1628,9 +1628,10 @@ fn multi_operation_start_error(status: &tonic::Status) -> String {
 }
 
 /// Every start path checks its search attributes against the namespace's
-/// registered attributes (service/frontend/workflow_handler.go:656-665,
-/// 715-728, 2342; common/searchattribute/validator.go:60-177;
-/// common/searchattribute/mapper.go:173-207 @ v1.31.0).
+/// registered attributes (service/frontend/workflow_handler.go:667-676, 862,
+/// 2355; chasm/lib/workflow/validator.go:126-146, 210-214;
+/// common/searchattribute/validator.go:79-232;
+/// common/searchattribute/mapper.go:185-219 @ v1.32.0).
 #[tokio::test]
 async fn a_starts_search_attributes_are_checked_against_the_registry() {
     let refusals: Vec<(Vec<(&str, Payload)>, &str)> = vec![
@@ -1724,7 +1725,7 @@ async fn a_starts_search_attributes_are_checked_against_the_registry() {
 /// operation's fault: a start's search attribute fault stands beside the
 /// update's, and the two workflow IDs are compared only when both converted
 /// (`convertToHistoryMultiOperationRequest`,
-/// service/frontend/workflow_handler.go:754-791 @ v1.31.0).
+/// service/frontend/workflow_handler.go:806-844 @ v1.32.0).
 #[tokio::test]
 async fn a_multi_operation_reports_the_starts_search_attribute_fault_beside_the_updates() {
     use prost::Message as _;
@@ -1859,7 +1860,7 @@ async fn a_multi_operation_reports_the_starts_search_attribute_fault_beside_the_
     assert_eq!(status.code(), Code::NotFound);
 }
 
-/// The search attributes take their v1.31.0 place among a start's checks:
+/// The search attributes take their v1.32.0 place among a start's checks:
 /// after the ID policies, before the priority and the input.
 #[tokio::test]
 async fn a_starts_search_attributes_are_checked_in_their_v1_31_0_place() {
@@ -2735,11 +2736,11 @@ async fn update_with_start_checks_the_start_before_a_closed_run_deduplicates_it(
     assert_eq!(describe_run(&grpc, "checked").await, closed);
 }
 
-/// Waiting for ADMITTED is refused with v1.31.0's PermissionDenied, after the
+/// Waiting for ADMITTED is refused with v1.32.0's PermissionDenied, after the
 /// update's other request checks and before the workflow is looked up; in
 /// ExecuteMultiOperation it is the update operation's error
-/// (service/frontend/workflow_handler.go:766-785, 837-845, 5207, 5236-5287;
-/// service/frontend/errors.go:128 @ v1.31.0).
+/// (service/frontend/workflow_handler.go:819-838, 891-899, 5398, 5428-5479;
+/// service/frontend/errors.go:109 @ v1.32.0).
 #[tokio::test]
 async fn an_update_waiting_for_admitted_is_refused_with_permission_denied() {
     use prost::Message as _;
@@ -5403,11 +5404,11 @@ async fn redirect_waiting_activity(on_completion: bool) {
 /// path of StartWorkflowExecution and SignalWithStartWorkflowExecution, and
 /// for SignalWithStart before the signal's size is checked; a pin made with
 /// the deprecated deployment field is not checked
-/// (common/worker_versioning/worker_versioning.go:66-79, 625-669, 672-725;
+/// (common/worker_versioning/worker_versioning.go:71-84, 702-749, 751-805;
 /// service/history/api/startworkflow/api.go:133-142;
-/// service/history/api/signalwithstartworkflow/api.go:68-77;
-/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:85-94
-/// @ v1.31.0).
+/// service/history/api/signalwithstartworkflow/api.go:67-76;
+/// service/history/api/signalwithstartworkflow/signal_with_start_workflow.go:106-115
+/// @ v1.32.0).
 #[tokio::test]
 async fn a_pinned_overrides_version_is_looked_for_in_the_task_queue() {
     let grpc = grpc_with_registered_attributes().await;
@@ -5514,8 +5515,8 @@ async fn a_pinned_overrides_version_is_looked_for_in_the_task_queue() {
 /// ExecuteMultiOperation looks for the start's pinned version as history
 /// does when it prepares the start: the refusal is the start operation's,
 /// after its input's fault, and is not made where the call uses a running
-/// workflow (service/history/api/multioperation/api.go:186-236, 360-368;
-/// service/history/api/startworkflow/api.go:119-142 @ v1.31.0). The clock
+/// workflow (service/history/api/multioperation/api.go:183-233, 344-352;
+/// service/history/api/startworkflow/api.go:119-142 @ v1.32.0). The clock
 /// starts paused: no worker takes an applied update, so its wait runs out on
 /// the test's clock.
 #[tokio::test(start_paused = true)]
@@ -5896,7 +5897,7 @@ fn reactivation(build: &str) -> (String, String) {
 /// starts a run: a new workflow, a running one terminated and replaced, or a
 /// closed one reused; not a running workflow it uses, a repeated request ID
 /// or a refused start
-/// (service/history/api/startworkflow/api.go:212-217, 224 @ v1.31.0).
+/// (service/history/api/startworkflow/api.go:212-217, 224 @ v1.32.0).
 #[tokio::test]
 async fn a_start_reactivates_its_pinned_version_only_where_it_starts_a_run() {
     let (grpc, reactivated) = grpc_recording_reactivations().await;
@@ -5959,7 +5960,7 @@ async fn a_start_reactivates_its_pinned_version_only_where_it_starts_a_run() {
 
 /// SignalWithStartWorkflowExecution reactivates its pinned version only
 /// where it starts a run, not where it signals a running workflow
-/// (service/history/api/signalwithstartworkflow/api.go:92-94 @ v1.31.0).
+/// (service/history/api/signalwithstartworkflow/api.go:91-93 @ v1.32.0).
 #[tokio::test]
 async fn a_signal_with_start_reactivates_its_pinned_version_only_where_it_starts_a_run() {
     let (grpc, reactivated) = grpc_recording_reactivations().await;
@@ -6004,7 +6005,7 @@ async fn a_signal_with_start_reactivates_its_pinned_version_only_where_it_starts
 /// as it has started a run, whatever becomes of the update, and not where
 /// the call uses a running workflow
 /// (service/history/api/startworkflow/api.go:212-217, 224;
-/// service/history/api/multioperation/api.go:186-236 @ v1.31.0). The clock
+/// service/history/api/multioperation/api.go:183-233 @ v1.32.0). The clock
 /// starts paused: no worker takes an applied update, so its wait runs out on
 /// the test's clock.
 #[tokio::test(start_paused = true)]

@@ -1,0 +1,5 @@
+kind: changed
+body: Tokeira now claims compatibility with Temporal server v1.32.0, and `GetSystemInfo` reports this version.
+time: 2026-12-26T18:00:00+00:00
+custom:
+    Slice: 6d1f0f3a-52c4-4a0e-9b7e-3f6c1b8e2d47

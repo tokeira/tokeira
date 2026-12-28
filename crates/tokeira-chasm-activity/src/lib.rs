@@ -8,9 +8,9 @@
 //! substrate), the derive macro, and value/wire types. It contains **no engine
 //! internals** (Requirement 1.4); the runtime engine drives it.
 //!
-//! Ground truth: Temporal `v1.31.0`
+//! Ground truth: Temporal `v1.32.0`
 //! (`chasm/lib/activity/{activity.go,statemachine.go,validator.go,frontend.go,
-//! config.go,library.go} @ v1.31.0`), per `AGENTS §8`. Where the design's sketch
+//! config.go,library.go} @ v1.32.0`), per `AGENTS §8`. Where the design's sketch
 //! and the targeted release differ, the release wins and the deviation is noted at
 //! the call site.
 //! Callback attachment and delivery bookkeeping track `chasm/lib/callback` and

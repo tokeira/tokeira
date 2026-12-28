@@ -940,7 +940,7 @@ fn model_legacy_reuse_with_explicit_conflict() {
         }
         let run = exploration::replay(&case).await.unwrap();
         // Admission refuses this pair before persistence
-        // (service/frontend/workflow_handler.go:6184-6197 @ v1.31.0).
+        // (chasm/lib/workflow/validator.go:111-124 @ v1.32.0).
         assert!(run.witness.is_ok(), "{:?}", run.witness);
         let legacy = run
             .trace

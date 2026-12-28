@@ -267,12 +267,12 @@ impl InMemoryStore {
                 workflow_key.1.clone(),
                 op.request_id.0.clone(),
             );
-            // Request-id dedupe is scoped to the RUN, mirroring v1.31.0 where
+            // Request-id dedupe is scoped to the RUN, mirroring v1.32.0 where
             // request ids live in the run's mutable state: a request id reused
             // against a NEW run (e.g. signal-with-start after the prior run
             // closed) is fresh, not a duplicate
             // (`pendingSignalRequestedIDs` / `request_id_infos` are per-run,
-            // mutable_state_impl.go:2361-2398 @ v1.31.0; start-retry dedup is
+            // mutable_state_impl.go:2511-2568 @ v1.32.0; start-retry dedup is
             // the conflict-resolution layer's job, not this table's).
             if store
                 .request_dedupe

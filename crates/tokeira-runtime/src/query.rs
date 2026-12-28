@@ -142,7 +142,7 @@ pub enum QueryResult {
     },
     /// The worker's answer was over the blob size limit; the caller gets
     /// `InvalidArgument` (`handleBufferedQueries`,
-    /// respondworkflowtaskcompleted/api.go:956-991 @ v1.31.0).
+    /// respondworkflowtaskcompleted/api.go:1038-1073 @ v1.32.0).
     ResultTooLarge,
 }
 

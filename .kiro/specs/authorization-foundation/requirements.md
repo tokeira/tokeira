@@ -440,8 +440,10 @@ unusable against another, so that a leaked token's blast radius is bounded.
    `#[serde(default)] namespace_id: Option<NamespaceId>` and a flattened internal fencing token.
    The namespace identity is edge wire metadata and SHALL NOT be added to the runtime/kernel
    token structs: those structs fence authoritative transitions and do not own public admission.
-   `NexusTaskToken` already carries the required stable namespace ID as field 1 of the exact
-   v1.31.0 three-field protobuf token (`crates/tokeira-runtime/src/nexus.rs:582-610`) and SHALL
+   `NexusTaskToken` already carries the required stable namespace ID as field 1 of the protobuf
+   token of `proto/internal/temporal/server/api/token/v1/message.proto @ v1.32.0`, without its
+   field 4, the queue's kind, which Tokeira does not need (`crates/tokeira-runtime/src/nexus.rs`),
+   and SHALL
    retain that wire shape rather than being wrapped in JSON. The identity is the **stable ID,
    not the name**: namespace deletion
    atomically renames the record while preserving its ID

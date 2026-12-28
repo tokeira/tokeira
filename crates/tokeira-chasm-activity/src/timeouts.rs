@@ -224,10 +224,9 @@ fn candidates(state: &ActivityState) -> Vec<Candidate> {
 
 /// The timeout that is due at `now` (deadline `<= now`), or `None` if none is due.
 ///
-/// When several are due simultaneously, schedule-to-close wins
-/// (`statemachine.go:343 @ v1.31.0` — "schedule-to-close takes precedence when
-/// multiple fire"); otherwise the earliest-deadline timeout fires first, matching
-/// the chronological order distinct physical timers would have fired in.
+/// When several are due simultaneously, schedule-to-close wins;
+/// otherwise the earliest-deadline timeout fires first, matching the
+/// chronological order distinct physical timers would have fired in.
 pub fn due_timeout(state: &ActivityState, now: i64) -> Option<TimeoutType> {
     let due: Vec<Candidate> = candidates(state)
         .into_iter()

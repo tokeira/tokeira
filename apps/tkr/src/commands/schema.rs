@@ -10,7 +10,7 @@ use tokeira_config::ConfigStorageKind;
 use tokeira_storage::dsql::{
     ConnectionFactory, ControlLeaseError, DsqlAuthConfig, MigrationReport, MigrationRunner,
     SchemaCompatibilityError, SchemaDecision, SchemaIncompatibilityCategory, SchemaMigrationPolicy,
-    THEN_THE_RELEASE_BEFORE,
+    THEN_THE_RELEASE_BEFORE, check_store_upgrade,
 };
 
 use crate::{
@@ -53,7 +53,11 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
                         .await?;
                     creation_message(&report)
                 }
-                SchemaDecision::Prepare { .. } => {
+                SchemaDecision::Prepare { current, .. } => {
+                    // No server of this release takes the store before the earlier upgrades are
+                    // finished, so its migrations would lead the operator nowhere.
+                    let shards = served_shard_count(&server_config)?;
+                    check_store_upgrade(&mut connection, current, shards).await??;
                     let prepared = runner
                         .prepare(&mut connection)
                         .await
@@ -263,6 +267,16 @@ mod tests {
             "Serve the store once with Tokeira 0.9.1 first, then serve it with Tokeira 0.10.0 \
              until that upgrade is finished, and only then start this release"
         );
+    }
+
+    // What the command does on a served store takes a cluster. The order of its steps doesn't.
+    #[test]
+    fn a_served_store_is_prepared_only_after_the_check_of_its_earlier_upgrades() {
+        let (_, served) = include_str!("schema.rs")
+            .split_once("SchemaDecision::Prepare { ")
+            .unwrap();
+        let (before, _) = served.split_once(".prepare(&mut connection)").unwrap();
+        assert!(before.contains("check_store_upgrade("), "{before}");
     }
 
     #[test]

@@ -26,6 +26,7 @@ use std::{
     io::Write as _,
     net::SocketAddr,
     num::NonZeroU32,
+    ops::ControlFlow,
     path::{Path, PathBuf},
     pin::{Pin, pin},
     sync::{
@@ -2634,15 +2635,38 @@ enum EmbeddedSchemaAttempt<C> {
     },
 }
 
-fn embedded_upgrade_attempt<C>(
-    check: Result<Result<(), StoreUpgradeRefusal>, SchemaCompatibilityError>,
-) -> Result<Option<EmbeddedSchemaAttempt<C>>> {
+/// What [`check_store_upgrade`] says.
+type StoreUpgradeCheck = Result<Result<(), StoreUpgradeRefusal>, SchemaCompatibilityError>;
+
+/// What is said about the earlier upgrades of a store with this schema.
+///
+/// Both openers ask this before they look at their policy or at missing migrations. An
+/// operator who followed the advice about those would only meet this refusal next, and it
+/// names the release that has to come first. An invalid ledger is refused for what it is,
+/// without a look at tables that it can't vouch for.
+async fn check_earlier_upgrades(
+    decision: &SchemaDecision,
+    check: impl Future<Output = StoreUpgradeCheck>,
+) -> StoreUpgradeCheck {
+    match decision {
+        SchemaDecision::Reject(_) => Ok(Ok(())),
+        _ => check.await,
+    }
+}
+
+/// How an embedded start goes on from the assessed schema, or how it ends here.
+async fn embedded_schema_step<C>(
+    decision: &SchemaDecision,
+    check: impl Future<Output = StoreUpgradeCheck>,
+) -> Result<ControlFlow<EmbeddedSchemaAttempt<C>, SchemaStartupOutcome>> {
     // A transport or catalog error can leave us without a decision. A
     // refusal is definitive and must end the start before any writes.
-    match check {
-        Err(error) => Ok(Some(EmbeddedSchemaAttempt::Confirm(Err(error)))),
+    match check_earlier_upgrades(decision, check).await {
+        Err(error) => Ok(ControlFlow::Break(EmbeddedSchemaAttempt::Confirm(Err(
+            error,
+        )))),
         Ok(Err(reason)) => Err(EmbeddedEngineStartError::StoreUpgrade(reason).into()),
-        Ok(Ok(())) => Ok(None),
+        Ok(Ok(())) => embedded_schema_outcome(decision).map(ControlFlow::Continue),
     }
 }
 
@@ -2691,11 +2715,11 @@ impl EmbeddedSchemaPermit for DsqlPermit {
             Err(error) => return Ok(EmbeddedSchemaAttempt::Confirm(Err(error))),
             Ok(decision) => decision,
         };
-        let outcome = embedded_schema_outcome(&decision)?;
-        let check = check_store_upgrade(connection, assessed_version(&decision), shard_count).await;
-        if let Some(attempt) = embedded_upgrade_attempt(check)? {
-            return Ok(attempt);
-        }
+        let check = check_store_upgrade(connection, assessed_version(&decision), shard_count);
+        let outcome = match embedded_schema_step(&decision, check).await? {
+            ControlFlow::Break(attempt) => return Ok(attempt),
+            ControlFlow::Continue(outcome) => outcome,
+        };
         if matches!(decision, SchemaDecision::Prepare { .. }) {
             let result = runner
                 .prepare(connection)
@@ -4552,10 +4576,13 @@ enum ListenerSchemaAction {
     Prepare,
 }
 
-fn listener_schema_action(
+/// What a listener does about the assessed schema. `check` is [`check_store_upgrade`].
+async fn listener_schema_action(
     decision: SchemaDecision,
     policy: Option<DsqlMigrationPolicy>,
+    check: impl Future<Output = StoreUpgradeCheck>,
 ) -> Result<ListenerSchemaAction> {
+    check_earlier_upgrades(&decision, check).await??;
     match decision {
         SchemaDecision::Prepare { current, target } => {
             if policy == Some(DsqlMigrationPolicy::ValidateOnly) {
@@ -4684,9 +4711,8 @@ impl ListenerSchemaStore for ListenerSchema<'_> {
             .await
             .context("failed to read the DSQL schema's migration ledger")?;
         let version = assessed_version(&decision);
-        let action = listener_schema_action(decision, self.policy)?;
-        check_store_upgrade(permit.connection()?, version, self.shard_count).await??;
-        Ok(action)
+        let check = check_store_upgrade(permit.connection()?, version, self.shard_count);
+        listener_schema_action(decision, self.policy, check).await
     }
 
     async fn prepare(&mut self, permit: &mut DsqlPermit, stop: &CancellationToken) -> Result<()> {
@@ -10026,27 +10052,109 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_listener_prepares_only_served_stores_with_permission() {
-        for policy in [
-            None,
-            Some(DsqlMigrationPolicy::Automatic),
-            Some(DsqlMigrationPolicy::ValidateOnly),
+    const POLICIES: [Option<DsqlMigrationPolicy>; 3] = [
+        None,
+        Some(DsqlMigrationPolicy::Automatic),
+        Some(DsqlMigrationPolicy::ValidateOnly),
+    ];
+
+    /// What both openers say about `decision` if the check of the store says `found`, and how
+    /// often each asks for that.
+    async fn both_openers(
+        decision: &SchemaDecision,
+        policy: Option<DsqlMigrationPolicy>,
+        found: Result<(), StoreUpgradeRefusal>,
+    ) -> [(Option<anyhow::Error>, usize); 2] {
+        let (mut listener, mut embedded) = (0, 0);
+        let check = async {
+            listener += 1;
+            Ok(found)
+        };
+        let action = listener_schema_action(decision.clone(), policy, check).await;
+        let check = async {
+            embedded += 1;
+            Ok(found)
+        };
+        let step = embedded_schema_step::<()>(decision, check).await;
+        [(action.err(), listener), (step.err(), embedded)]
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_upgrade_is_named_before_a_policy_or_a_missing_migration() {
+        for reason in [
+            StoreUpgradeRefusal::Conversion("placement"),
+            StoreUpgradeRefusal::Unfinished(1),
         ] {
+            for policy in POLICIES {
+                // The last is what an embedded engine that may not prepare meets.
+                for decision in [
+                    SchemaDecision::Prepare {
+                        current: 155,
+                        target: 165,
+                    },
+                    SchemaDecision::Prepared { current: 155 },
+                    SchemaDecision::MigrationRequired {
+                        current: 155,
+                        target: 165,
+                    },
+                ] {
+                    for (error, reads) in both_openers(&decision, policy, Err(reason)).await {
+                        let said = error.expect("the start is refused").to_string();
+                        assert!(said.contains(&reason.to_string()), "{decision:?}: {said}");
+                        for later in ["migration_policy", "tkr schema setup"] {
+                            assert!(!said.contains(later), "{decision:?}: {said}");
+                        }
+                        assert_eq!(reads, 1, "{decision:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_invalid_ledger_is_refused_without_a_look_at_the_upgrade() {
+        let decision = SchemaDecision::Reject(tokeira_storage::dsql::SchemaIncompatibility {
+            observed_version: Some(155),
+            minimum_supported_version: 1,
+            target_version: 165,
+            maximum_readable_version: 165,
+            category: SchemaIncompatibilityCategory::ChecksumMismatch {
+                version: 7,
+                expected: "expected".to_owned(),
+                observed: "observed".to_owned(),
+            },
+        });
+        let unfinished = Err(StoreUpgradeRefusal::Unfinished(1));
+        for policy in POLICIES {
+            for (error, reads) in both_openers(&decision, policy, unfinished).await {
+                let said = format!("{:#}", error.expect("the start is refused"));
+                assert!(said.contains("ChecksumMismatch"), "{said}");
+                assert_eq!(reads, 0);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listener_prepares_only_served_stores_with_permission() {
+        let action = async |decision, policy| {
+            listener_schema_action(decision, policy, async { Ok(Ok(())) }).await
+        };
+        for policy in POLICIES {
             for empty in [
                 SchemaDecision::Initialize { target: 9 },
                 SchemaDecision::Migrate { from: 8, to: 9 },
             ] {
-                let error = listener_schema_action(empty, policy).unwrap_err();
+                let error = action(empty, policy).await.unwrap_err();
                 assert!(error.to_string().contains("tkr schema setup"));
             }
-            let missing = listener_schema_action(
+            let missing = action(
                 SchemaDecision::Prepare {
                     current: 8,
                     target: 9,
                 },
                 policy,
-            );
+            )
+            .await;
             if policy == Some(DsqlMigrationPolicy::ValidateOnly) {
                 let message = missing.unwrap_err().to_string();
                 for text in [
@@ -10069,7 +10177,7 @@ mod tests {
                 },
             ] {
                 assert!(matches!(
-                    listener_schema_action(decision, policy),
+                    action(decision, policy).await,
                     Ok(ListenerSchemaAction::Admit(_))
                 ));
             }

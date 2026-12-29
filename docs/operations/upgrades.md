@@ -43,6 +43,7 @@ of 0.9.x goes to 0.10.0 first:
 A fleet keeps answering in both upgrades. A process running alone is silent in each of
 them, for the time that its section names. If you start this release on a store of 0.9.x
 all the same, it says so and ends. It writes nothing, and 0.9.x goes on serving.
+`tkr schema setup` of this release says the same and prepares nothing.
 
 Before you begin, know this:
 

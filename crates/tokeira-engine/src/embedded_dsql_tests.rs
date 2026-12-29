@@ -564,7 +564,9 @@ impl EmbeddedSchemaPermit for MigrationConnection {
                 )))
             }
         };
-        if let Some(attempt) = embedded_upgrade_attempt(result)? {
+        let decision = SchemaDecision::Migrate { from: 0, to: 1 };
+        let step = embedded_schema_step(&decision, async { result }).await?;
+        if let ControlFlow::Break(attempt) = step {
             return Ok(attempt);
         }
         if matches!(self.script.final_read, SchemaDecision::Prepared { .. })

@@ -1086,7 +1086,7 @@ versions 9 and 10 before reading any section. The snapshot section rows describe
 | `dsql/ledger/store.rs SHARD_KEY_PREFIX = "dsql_connect_nodes#"` | Never reads the allocations | Yes |
 | `dsql/ledger/store.rs ENTRY_PREFIX = "n_"` | Never adds its own entry | Yes |
 | `dsql/ledger/policy/count.rs NODE_SHARDS = 64` | Never reads these partitions | Yes |
-| `tokeira-types DATA_VERSION = 1` | Ignores the added lease columns and never reads the finish | Yes |
+| `tokeira-types DATA_VERSION = 2` | Ignores the added lease columns and never reads the finish | Yes |
 | `api.rs QUEUE_ROUTING_VERSION = 1` | Skips the suffix and loses it on a write | No |
 | `batch_operation.rs REQUEST_VERSION = 1` | Never opens the table | Yes |
 | `batch_operation.rs RECORD_VERSION = 1` | Never opens the table | Yes |
@@ -1207,6 +1207,16 @@ never reads it. The indexes below can be built before the finish on new tables t
 | `V153 tokeira_control_lease.handover_requested_by` | Ignores the handover fields | Yes |
 | `V154 tokeira_control_lease.handover_requested_at` | Ignores the handover fields | Yes |
 | `V155 nexus_endpoint (endpoint_id, name, version, description, target_url, target_namespace_id, target_namespace_name, target_task_queue, created_time_unix_nanos, last_modified_time_unix_nanos)` | Never opens it | Yes |
+| `V156 fast_path_log (log, logs, format, owner, first_segment, running, running_bytes)` | Never opens it, nor does 0.10.0 | Yes |
+| `V157 fast_path_segment (log, segment, begins, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V158 fast_path_active_run (run_key, log, namespace_id, due_at, version, parts, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V159 idx_fast_path_active_run_due` | Never queries its table, nor does 0.10.0 | Yes |
+| `V160 idx_fast_path_active_run_namespace` | Never queries its table, nor does 0.10.0 | Yes |
+| `V161 fast_path_finished_run (run_key, log, namespace_id, delete_at, version, parts, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V162 idx_fast_path_finished_run_delete` | Never queries its table, nor does 0.10.0 | Yes |
+| `V163 idx_fast_path_finished_run_namespace` | Never queries its table, nor does 0.10.0 | Yes |
+| `V164 fast_path_run_part (run_key, part, version, body)` | Never opens it, nor does 0.10.0 | Yes |
+| `V165 fast_path_last_run (id_hash, run_key, body)` | Never opens it, nor does 0.10.0 | Yes |
 
 A batch job or schedule that a client creates through a new node survives its restart on DSQL. The older
 node answers from its own memory and can accept another with the same ID. The new node reads the stored job
@@ -1973,19 +1983,24 @@ It comes before the schema is prepared and before a claim or a lease is taken.
   single rows from V136 on. There a release with data version 2 or higher reads one row more, the end of the upgrade
   before its own. All of it is one read-only transaction.
 - **A refusal writes nothing.** For an older schema or an incomplete marker it says to upgrade the store through 0.9.1
-  first, and names the marker. If a store has runs but no outbound recovery marker, its writers must stop for the
-  0.9.1 outbound recovery plan and apply before 0.9.1 can start. The time grows with the number of runs. So where
-  several markers are incomplete, it names outbound recovery first. On a fleet as well as a process running
-  alone, 0.9.1 copies visibility attributes at start and then checks outbound recovery before placement.
-  Placement requires every writer to stop and every live shard lease to expire, including the autoscaler's.
+  first, and names the marker. 1.32 can start after that. A release with data version 2 also says that 0.10.0, which
+  is 1.32, then has to serve the store until that upgrade is finished. If a store has runs but no outbound recovery
+  marker, its writers must stop for the 0.9.1 outbound recovery plan and apply before 0.9.1 can start. The time grows
+  with the number of runs. So where several markers are incomplete, it names outbound recovery first. On a fleet as
+  well as a process running alone, 0.9.1 copies visibility attributes at start and then checks outbound recovery before
+  placement. Placement requires every writer to stop and every live shard lease to expire, including the autoscaler's.
   The store stays out of service for that work, which grows with the runs and timers. The visibility copy
   serializes its pages on its progress row and delays each starting node until the copy is complete
   (`crates/tokeira-engine/src/lib.rs:3491,3903`, `crates/tokeira-storage/src/placement_upgrade.rs:113-121`,
   `crates/tokeira-storage/src/dsql/run_repository/placement.rs:179-198` and
   `crates/tokeira-projection/src/dsql_attributes.rs:1053-1074 @ v0.9.1`).
-  For the shard count it names both counts and the setting. For an unfinished upgrade it says to finish it with
-  the release that began it.
-- **A snapshot of the in-memory store** with an unfinished conversion is refused as well, with the same advice.
+  For the shard count it names both counts and the setting.
+- **Releases that raise the data version are taken one at a time.** 1.32 takes a store of 0.9.x directly. A release with
+  data version 2 refuses such a store, because the upgrade to data version 1 isn't finished there. The refusal names
+  that upgrade, and says to let 0.10.0 serve the store until it is finished. It says the same when 0.10.0 has begun the
+  upgrade and isn't done.
+- **A snapshot of the in-memory store** with an unfinished conversion is refused as well, and the refusal names 0.9.1
+  alone. A snapshot has no record of upgrades, so a release with data version 2 loads one that 0.9.1 has converted.
   A physical timer section without placement progress is valid. For example, a reset can write the timers before
   publishing the new run. A timer whose run exists must be on that run's shard.
 
@@ -2351,7 +2366,7 @@ scheduled later, or in a store that 1.32 has created, fails with the first look.
 | A shard fails on a process running alone | It is tried again every 5 seconds | That shard answers UNAVAILABLE, and `/readyz` names it after a minute. The others answer |
 | A 1.32 process running alone starts on a fleet's store | It tries each shard and leaves live leases in place | The fleet keeps serving its shards. The process retries those shards every 5 seconds |
 | A 0.9.x process running alone starts on a fleet's store | Before the recording it takes every shard. After the recording it refuses to start | Before the recording the fleet can lose its shards |
-| A served store older than V136, or a marker incomplete | Start refuses, writing nothing | Says to upgrade through 0.9.1 first |
+| A served store older than V136, or a marker incomplete | Start refuses, writing nothing | Says to upgrade through 0.9.1 first. A release with data version 2 names 0.10.0 after it |
 
 ## Departures From Temporal v1.32.0
 

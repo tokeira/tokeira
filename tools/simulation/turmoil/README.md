@@ -271,20 +271,23 @@ Property: every shard moves once from the nodes of one release to those of the n
 never back, no node is given more at once than it has places for, and no workflow loses
 anything by it.
 
-There are two upgrades, and most scenarios run in both:
+There are three upgrades, and most scenarios run in each:
 
-- **`from_0_9_1`**: from 0.9.1, which has no data version, to this release, which has 1. The
-  old nodes are 0.9.1's clients and lease statements ([Limits](#limits)). They have every
-  shard from the first moment, and each run's state is in the bytes that 0.9.1 writes.
+- **`from_0_9_1`**: from 0.9.1, which has no data version, to 0.10.0, the first release with
+  one. The old nodes are 0.9.1's clients and lease statements ([Limits](#limits)). They have
+  every shard from the first moment, and each run's state is in the bytes that 0.9.1 writes.
+- **`from_0_10_0`**: from 0.10.0 to this release.
 - **`to_the_next_release`**: from this release to the one after it. The old nodes are whole
   nodes of this release, because their code can't be changed any more when that upgrade
-  comes. The new nodes and the controllers run the same code and say that they have data
-  version 2. The old nodes are offered the shards when all three have registered, and the
-  new ones join 15 seconds after the start, when every shard is served.
+  comes.
+
+In the last two, all nodes and controllers run the code here, and the new ones say that their
+data version is one higher. The old nodes are offered the shards when all three have
+registered, and the new ones join 15 seconds after the start, when every shard is served.
 
 There are two controllers of the later release. Each node's controller address leads to one
-of them after the other, as through a load balancer. In some runs of the second upgrade the
-first controller is still one of this release until it is replaced. Everything has the
+of them after the other, as through a load balancer. In some runs of the last two upgrades the
+first controller is still of the older release until it is replaced. Everything has the
 product's own times, and the recovery of a shard takes up to 3 seconds, so that nodes have
 several under way. The store holds the workflows that an earlier simulation left:
 
@@ -311,11 +314,11 @@ These rules hold on every tick and every message meanwhile:
 | No node is offered a shard within 30 seconds of failing it while another one has a place and hasn't failed it. | the messages, against what that controller had read |
 | No old node is offered a shard once one is marked, and no new one before the move has begun. | the messages |
 | A node that says that it is safe to stop it owns no shard. | the messages and the store |
-| The stream of a node of this release or the next ends only when something was done to the node or to the controller. | the streams |
+| The stream of a node of 0.10.0 or later ends only when something was done to the node or to the controller. | the streams |
 | Such a node says what has become of an offer that an older controller made it, and such a controller asks nobody for a shard. | the messages |
 | The end of the upgrade isn't recorded while an old node runs. | the store |
 
-The scenarios of both upgrades:
+The scenarios of all three upgrades:
 
 - **Old nodes on one controller and new ones on the other.** No fault. Each controller knows
   the other side from the store alone.
@@ -341,7 +344,8 @@ The scenarios of both upgrades:
 - **The same seed replays the same upgrade.** Four runs with the same random faults, each in a
   process of its own, give the same trace ([Limits](#limits)).
 
-Four more ask what a node or a controller of this release does as the old one:
+Four more run in the last two. They ask what a node or a controller with this release's code
+does as the old one:
 
 - **An old node starts again until the migrations are recorded.** One that crashes before that
   comes back and joins the fleet again. One that crashes after it can't start any more, and
@@ -356,20 +360,20 @@ Four more ask what a node or a controller of this release does as the old one:
   it. The third old node's shards can wait as long: the new controller may keep its places for
   shards that only the older one could ask for. All of them are served meanwhile. The scenario
   doesn't judge which shards move before the older controller is replaced. Every other random
-  run of this upgrade begins like that as well.
+  run of these upgrades begins like that as well.
 
-The other scenarios put a defect into the run and expect a rule to name it. In both upgrades
+The other scenarios put a defect into the run and expect a rule to name it. In every upgrade
 these are controllers that don't read how many places a node has left, once in a run made for
 it and once among random faults; controllers that count a shard as recovered once its take
 has begun; a new node whose stream ends when a take fails; and controllers that forget who
-has failed a shard. Three belong to one upgrade:
+has failed a shard. Three depend on the older release:
 
 - A release that clears a lease's owner and leaves nothing in its place does harm only beside
   a node of 0.9.1.
 - Controllers that take any mark for one of their own release do no harm in the upgrade from
-  0.9.1, which has a run to show that. In the next one they give the new nodes the old ones'
+  0.9.1, which has a run to show that. In the later ones they give the new nodes the old ones'
   shards before the move has begun.
-- An old node whose stream ends when a take fails is wrong only if it is of this release.
+- An old node whose stream ends when a take fails is wrong only if it is of 0.10.0 or later.
 
 ## Reading a trace
 
@@ -524,9 +528,10 @@ cargo run -- 42 timer
 - **The controller's loop is a copy.** `run_placement_loop` is private to the controller's
   binary, so `placement_loop` in [`src/topology.rs`](src/topology.rs) repeats it, and has to
   be changed with it.
-- **The next release is this one with a higher number.** Whatever its nodes and controllers
-  will do differently, or store in a new form, isn't there. So no old node meets a stored form
-  that it doesn't know. How it treats such a one is tested in the crates that read them.
+- **0.10.0 and the next release are this one with another number.** Whatever 0.10.0's own code
+  does differently isn't there, nor what the next release will do differently or store in a
+  new form. So no old node meets a stored form that it doesn't know. How it treats such a one
+  is tested in the crates that read them.
 - **The simulation itself refuses an old node's start.** The memory store has no migrations,
   so an old node on it would start again even when the next ones are recorded. The simulation
   compares the versions in place of the check that a node makes on DSQL, which is tested in

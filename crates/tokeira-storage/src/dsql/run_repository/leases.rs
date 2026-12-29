@@ -73,6 +73,11 @@ pub(super) const RELEASE_LEASE: &str = "UPDATE shard_lease
      WHERE shard_id = $1 AND owner = $2 AND epoch = $3
      RETURNING epoch";
 
+// Whether that release raises the mark, for the same parameters. A lease that the release
+// before has marked counts: with the higher mark its nodes can never take the shard again.
+const RELEASE_RAISES_MARK: &str = "SELECT COALESCE(data_version, 0) < $4 FROM shard_lease
+     WHERE shard_id = $1 AND owner = $2 AND epoch = $3";
+
 // Either release can lead the autoscaler, including before schema preparation.
 const AUTOSCALER_INSERT_LEASE: &str =
     "INSERT INTO shard_lease (shard_id, owner, epoch, lease_expiry, node_endpoint)
@@ -404,7 +409,7 @@ impl LeaseUpgrade {
     }
 }
 
-/// Only a complete release prefix permits the first mark.
+/// Only a complete release prefix permits a mark of this release.
 pub(in crate::dsql) fn check_prefix(
     current: u32,
     target: u32,
@@ -635,10 +640,14 @@ impl LeaseRepository for DsqlRunRepository {
             let mut tx = permit.begin().await?;
             let autoscaler = bundle == AUTOSCALER_LEASE_BUNDLE;
             if !autoscaler && !self.upgrade.complete.load(Ordering::Acquire) {
-                let marked: Option<bool> = sqlx::query_scalar(
-                    "SELECT data_version IS NOT NULL FROM shard_lease WHERE shard_id = $1 AND owner = $2 AND epoch = $3"
-                ).bind(shard_uuid).bind(&owner).bind(caller_epoch).fetch_optional(&mut *tx).await?;
-                if marked == Some(false)
+                let raises: Option<bool> = sqlx::query_scalar(RELEASE_RAISES_MARK)
+                    .bind(shard_uuid)
+                    .bind(&owner)
+                    .bind(caller_epoch)
+                    .bind(sql_version())
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if raises == Some(true)
                     && let Err(error) = self.upgrade.require_complete(&mut tx).await
                 {
                     tx.rollback().await?;
@@ -708,6 +717,16 @@ impl ControlRepository for DsqlRunRepository {
             let mut permit = self.director.acquire(DbClass::Control).await?;
             retry_serialization!(upgrade::CONFLICT_RETRIES, {
                 upgrade::snapshot(self, &mut permit).await
+            })
+        })
+    }
+
+    #[instrument(level = "debug", name = "dsql.upgrade_finished", skip(self))]
+    async fn upgrade_finished(&self) -> Result<bool> {
+        record_scoped_dsql_operation!(self, "upgrade_finished", None, {
+            let mut permit = self.director.acquire(DbClass::Control).await?;
+            retry_serialization!(upgrade::CONFLICT_RETRIES, {
+                upgrade::finished(permit.connection()?).await
             })
         })
     }
@@ -920,8 +939,8 @@ pub(super) fn decide_renew(
 #[cfg(test)]
 mod tests {
     use super::{
-        INSERT_LEASE, LeaseOutcome, LeaseTake, REFRESH_LEASE, RELEASE_LEASE, RENEW_LEASE,
-        ShardEpoch, TAKE_OVER_LEASE, acquire_error, interpret_acquire,
+        INSERT_LEASE, LeaseOutcome, LeaseTake, REFRESH_LEASE, RELEASE_LEASE, RELEASE_RAISES_MARK,
+        RENEW_LEASE, ShardEpoch, TAKE_OVER_LEASE, acquire_error, interpret_acquire,
     };
     use crate::dsql::{control_lease::tests::Conflict, previous_release};
 
@@ -1038,6 +1057,12 @@ mod tests {
                 .contains("CASE WHEN COALESCE(data_version, 0) < $4 THEN $4 ELSE data_version END")
         );
         assert!(RELEASE_LEASE.contains("node_endpoint = NULL"));
+        assert!(RELEASE_RAISES_MARK.contains("SELECT COALESCE(data_version, 0) < $4 "));
+        let row = |sql: &'static str| sql.split_once("WHERE ").expect("it names a row").1;
+        assert_eq!(
+            row(RELEASE_LEASE).trim_end_matches("\n     RETURNING epoch"),
+            row(RELEASE_RAISES_MARK)
+        );
         assert!(
             TAKE_OVER_LEASE.contains("owner IS NULL OR COALESCE(held_until, lease_expiry) <= $6")
         );

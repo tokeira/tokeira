@@ -389,7 +389,7 @@ learn, to run in the right order or to forget.
    With the default policies, repeating the start with the same workflow ID avoids a second run if the request
    ID is the same or the first run is still open (`service/history/api/startworkflow/api.go:338-359 @ v1.32.0`).
 3. IF a served store's schema is older than V136, THEN THE 1.32 process SHALL refuse to start, say that the store must
-   be upgraded to 0.9.1 first, and write nothing.
+   be upgraded to 0.9.1 first, and write nothing. For a release with a higher data version, Requirement 19.6 holds.
 4. THE upgrade documentation SHALL say for each step what stops answering, for how long, and whether that grows with
    stored data. WHERE it says that a fleet keeps answering, THE documentation SHALL also say that a process running
    alone and an embedded engine don't.
@@ -1035,7 +1035,8 @@ start carries one.
    or that the placement, outbound recovery, CHASM backfill and visibility copy markers are all complete.
 3. IF that check fails, THEN THE process SHALL refuse to start, say that the store must be upgraded through 0.9.1 first,
    and write nothing. A snapshot of the in-memory store that holds an unfinished conversion SHALL be refused in the same
-   way. A start with another shard count than the store's SHALL CONTINUE TO be refused.
+   way. A start with another shard count than the store's SHALL CONTINUE TO be refused. For a store and a release with a
+   higher data version, Requirement 19.6 holds.
 4. THE `tokeirad storage outbound-recovery` command and `docs/operations/outbound-recovery-cutover.md` SHALL be removed.
 
 ### Requirement 19: Later upgrades follow the same path
@@ -1050,10 +1051,17 @@ on one mechanism.
 2. A release that does neither SHALL keep the data version, so that a fleet can move to it and back freely.
 3. WHEN a release raises the data version, Requirements 2 to 12 SHALL hold for it, with the release before it in the
    place of 0.9.x. What they say about 0.9.1's own forms and code SHALL be read as that release's.
-4. IF the upgrade to the data version before its own isn't finished, THEN a process SHALL refuse to start and name that
-   upgrade.
+4. IF the upgrade to the data version before its own isn't finished on a served store, THEN a process SHALL refuse to
+   start, name that upgrade and the release that has to serve the store until it is finished, and write nothing. So a
+   release with data version 2 refuses a store that 0.9.x has served last, and names 0.10.0, which is 1.32.
 5. THE test suite SHALL read what the release writes with the previous release's own decoders, and SHALL fail when a new
    form isn't in the list.
+6. IF a process with data version 2 finds a served store with a schema older than V136, or with an incomplete marker
+   from Requirement 18.2, THEN THE process SHALL refuse to start and write nothing. It SHALL say that 0.9.1 has to serve
+   the store first, then 0.10.0 until that upgrade is finished, and only then the process's own release.
+7. THE upgrade documentation SHALL say that releases which raise the data version are taken one at a time: 0.10.0 serves
+   a store of 0.9.x until that upgrade is finished, and only then does the next one start. A store older than V136 goes
+   to 0.9.1 before that.
 
 ### Requirement 20: The release needs evidence from DSQL
 

@@ -10,6 +10,7 @@ use tokeira_config::ConfigStorageKind;
 use tokeira_storage::dsql::{
     ConnectionFactory, ControlLeaseError, DsqlAuthConfig, MigrationReport, MigrationRunner,
     SchemaCompatibilityError, SchemaDecision, SchemaIncompatibilityCategory, SchemaMigrationPolicy,
+    THEN_THE_RELEASE_BEFORE, check_store_upgrade,
 };
 
 use crate::{
@@ -45,6 +46,11 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
                     SchemaMigrationPolicy::Automatic,
                 )
                 .await?;
+            check_served(&decision, async |version| {
+                let shards = served_shard_count(&server_config)?;
+                Ok(check_store_upgrade(&mut connection, version, shards).await??)
+            })
+            .await?;
             let message = match decision {
                 SchemaDecision::Initialize { .. } | SchemaDecision::Migrate { .. } => {
                     let report = runner
@@ -69,7 +75,7 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
                 SchemaDecision::Reject(reason)
                     if reason.category == SchemaIncompatibilityCategory::BelowMinimum =>
                 {
-                    bail!("Serve the store once with Tokeira 0.9.1 first")
+                    bail!(older_store_message())
                 }
                 SchemaDecision::Reject(reason) => {
                     return Err(SchemaCompatibilityError::Incompatible(reason).into());
@@ -117,6 +123,23 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
     Ok(())
 }
 
+/// Ask `check` about the earlier upgrades of a store that an earlier release has served, with the
+/// version that its schema has.
+///
+/// No server of this release takes the store before they are finished. So migrations for it, or
+/// the word that all of them are prepared, would lead the operator nowhere.
+async fn check_served(
+    decision: &SchemaDecision,
+    check: impl AsyncFnOnce(u32) -> Result<()>,
+) -> Result<()> {
+    match decision {
+        SchemaDecision::Prepare { current, .. } | SchemaDecision::Prepared { current } => {
+            check(*current).await
+        }
+        _ => Ok(()),
+    }
+}
+
 /// The shard count that this deployment's servers route by. A new store keeps it, so it
 /// must come from the file the way tokeirad reads it, with the defaults DSQL gets.
 fn served_shard_count(server_config: &tokeira_config::TokeiraConfig) -> Result<u32> {
@@ -126,6 +149,10 @@ fn served_shard_count(server_config: &tokeira_config::TokeiraConfig) -> Result<u
         .validate()
         .context("tokeirad would refuse this configuration, so no store was created for it")?;
     Ok(served.infrastructure.placement.shard_count)
+}
+
+fn older_store_message() -> String {
+    format!("Serve the store once with Tokeira 0.9.1 first, {THEN_THE_RELEASE_BEFORE}")
 }
 
 fn creation_message(report: &MigrationReport) -> String {
@@ -208,6 +235,7 @@ mod tests {
     use std::fs;
 
     use tokeira_orchestrator::{PlatformId, StorageKind};
+    use tokeira_storage::dsql::StoreUpgradeRefusal;
 
     use super::*;
     use crate::{
@@ -249,6 +277,50 @@ mod tests {
             },
         ));
         assert!(busy.to_string().contains("setup-owner"));
+    }
+
+    #[test]
+    fn an_older_store_is_served_by_each_release_in_turn() {
+        assert_eq!(
+            older_store_message(),
+            "Serve the store once with Tokeira 0.9.1 first, then serve it with Tokeira 0.10.0 \
+             until that upgrade is finished, and only then start this release"
+        );
+    }
+
+    #[tokio::test]
+    async fn setup_checks_the_earlier_upgrades_of_a_served_store() {
+        let unfinished = StoreUpgradeRefusal::Unfinished(1);
+        for (decision, asked) in [
+            (
+                SchemaDecision::Prepare {
+                    current: 136,
+                    target: 165,
+                },
+                Some(136),
+            ),
+            // An earlier setup has prepared everything.
+            (SchemaDecision::Prepared { current: 155 }, Some(155)),
+            (SchemaDecision::Initialize { target: 165 }, None),
+            (SchemaDecision::Migrate { from: 2, to: 165 }, None),
+            (
+                SchemaDecision::Compatible {
+                    current: 165,
+                    legacy_backfill: false,
+                },
+                None,
+            ),
+        ] {
+            let mut version = None;
+            let result = check_served(&decision, async |current| {
+                version = Some(current);
+                Err(unfinished.into())
+            })
+            .await;
+            assert_eq!(version, asked, "{decision:?}");
+            let said = result.err().map(|error| error.to_string());
+            assert_eq!(said, asked.map(|_| unfinished.to_string()), "{decision:?}");
+        }
     }
 
     #[test]

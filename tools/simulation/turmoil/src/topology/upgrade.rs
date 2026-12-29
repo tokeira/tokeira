@@ -5,13 +5,13 @@
 //! beside them, and the shards move over. Each node's controller address leads
 //! to one controller after the other, as through a load balancer.
 //!
-//! # The two upgrades
+//! # The upgrades
 //!
-//! There is the upgrade from 0.9.1 to this release, and the one after it, from
-//! this release to the next. In the second this release's own nodes are the old
-//! ones, and nobody can change their code any more once they are out. The next
-//! release is played by this one's code with a data version one higher: see
-//! `releases.rs`.
+//! There is one for each step between data versions: from 0.9.1 to 0.10.0, from
+//! 0.10.0 to this release, and from this release to the next. In the last one this
+//! release's own nodes are the old ones, and nobody can change their code any more
+//! once they are out. This release's code plays 0.10.0 and the next release too,
+//! with a data version one lower or one higher: see `releases.rs`.
 //!
 //! # The store
 //!
@@ -21,10 +21,10 @@
 //!
 //! For the upgrade from 0.9.1 the state of every run is written in the bytes of
 //! 0.9.1 between the two, each lease is given to an old node, without a mark, and
-//! this release's migrations count as unrecorded. The rest of the rows are as
-//! this release writes them. For the upgrade after it everything stays as the
-//! first simulation wrote it, and the next release's migrations count as
-//! unrecorded.
+//! the new release's migrations count as unrecorded. The rest of the rows are as
+//! this release writes them. For the later upgrades everything stays as the first
+//! simulation wrote it, except that each lease has the mark of the old release. The
+//! new release's migrations count as unrecorded.
 //!
 //! # Old nodes
 //!
@@ -32,7 +32,7 @@
 //! and writes as one does, and serves no calls, so the worker calls the new nodes
 //! only. It has its shards from the first moment.
 //!
-//! An old node of this release is a whole one, and the worker calls it as well.
+//! An old node of a later release is a whole one, and the worker calls it as well.
 //! The node of the first simulation gives every shard back once all three have
 //! registered, and the controllers offer them the shards. The new nodes join
 //! when those are served. Beside each old node runs what stands for its commits
@@ -169,11 +169,11 @@ pub struct Upgrade {
 ///
 /// # Panics
 ///
-/// Unless this release is one of the two and the other is right before or after
-/// it: 0 and 1, or 1 and 2.
+/// Unless `new` comes right after `old`, and is at most the version after this
+/// release's. The code here can run a node of every version up to that one.
 pub fn upgrade(seed: u64, old: DataVersion, new: DataVersion) -> Upgrade {
     assert!(
-        new.0 == old.0 + 1 && [old, new].contains(&DATA_VERSION),
+        new.0 == old.0 + 1 && old <= DATA_VERSION,
         "there is no upgrade between these two data versions"
     );
     Upgrade {
@@ -419,6 +419,9 @@ impl Upgrade {
                     store
                         .seed_lease(BundleLease {
                             lease_until,
+                            // The node of the first simulation left this release's mark.
+                            // To an upgrade from 0.10.0 every shard would have moved.
+                            data_version: self.releases.old,
                             ..lease
                         })
                         .await;

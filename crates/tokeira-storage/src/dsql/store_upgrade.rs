@@ -3,7 +3,6 @@
 //! still be partway through creation and have none of the records.
 
 use sqlx::{Connection, PgConnection};
-use time::OffsetDateTime;
 use tokeira_types::data_version::{DATA_VERSION, DataVersion};
 
 use super::{
@@ -15,6 +14,10 @@ use crate::{
     lease::AUTOSCALER_LEASE_BUNDLE, outbound_upgrade::OUTBOUND_UPGRADE,
 };
 
+/// The end of each advice to serve a store with 0.9.1. This release asks for the finish of
+/// the data version before its own, and only the release that has that version records it.
+pub const THEN_THE_RELEASE_BEFORE: &str = "then serve it with Tokeira 0.10.0 until that upgrade is finished, and only then start this release";
+
 /// A store that cannot safely be served. Only fixed names and counts reach
 /// an operator, never bytes read from the store.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
@@ -24,17 +27,17 @@ pub enum StoreUpgradeRefusal {
     Snapshot,
     /// A served store predates the first release that can upgrade online.
     #[error(
-        "the store is older than V{MINIMUM_SERVED_VERSION}; serve the store once with Tokeira 0.9.1 first, then start this release"
+        "the store is older than V{MINIMUM_SERVED_VERSION}; serve the store once with Tokeira 0.9.1 first, {THEN_THE_RELEASE_BEFORE}"
     )]
     OlderSchema,
     /// The named conversion has no valid completion record.
     #[error(
-        "the store has an unfinished conversion from before 0.7.0 ({0}). {advice}", advice = conversion_advice(.0)
+        "the store has an unfinished conversion from before 0.7.0 ({0}). {advice}, {THEN_THE_RELEASE_BEFORE}.", advice = conversion_advice(.0)
     )]
     Conversion(&'static str),
-    /// The preceding release still has work to do.
+    /// The preceding release still has work to do, or never served the store.
     #[error(
-        "the upgrade of the store to data version {0} isn't finished; finish it with the release that began it, then start this release"
+        "the upgrade of the store to data version {0} isn't finished; serve the store with Tokeira 0.10.0 until it is, and only then start this release"
     )]
     Unfinished(u32),
     /// Routing with another count could send a run to the wrong owner.
@@ -53,11 +56,11 @@ fn conversion_advice(name: &str) -> &'static str {
     // With runs but no marker, 0.9.1 itself refuses until the reviewed plan has run
     // (crates/tokeira-storage/src/dsql/run_repository/outbound_upgrade.rs:255-268 @ v0.9.1).
     if name == "outbound recovery" {
-        "With Tokeira 0.9.1, stop all writers, run tokeirad storage outbound-recovery plan and review it, then run or resume tokeirad storage outbound-recovery apply. Start 0.9.1 before starting this release."
+        "With Tokeira 0.9.1, stop all writers, run tokeirad storage outbound-recovery plan and review it, then run or resume tokeirad storage outbound-recovery apply. Serve the store once with Tokeira 0.9.1 after that"
     } else {
         // Only a server of 0.9.1 converts, while it starts (for the visibility copy,
         // crates/tokeira-engine/src/lib.rs:3491 @ v0.9.1). Its `tkr schema setup` doesn't.
-        "Serve the store once with Tokeira 0.9.1 first, then start this release."
+        "Serve the store once with Tokeira 0.9.1 first"
     }
 }
 
@@ -122,7 +125,11 @@ pub(super) trait ReadStore {
     async fn outbound(&mut self) -> sqlx::Result<Option<(i32, i16)>>;
     async fn chasm(&mut self) -> sqlx::Result<bool>;
     async fn copied(&mut self) -> sqlx::Result<bool>;
-    async fn finished(&mut self, version: u32) -> sqlx::Result<bool>;
+    /// The newest data version whose upgrade is finished, or zero.
+    ///
+    /// A release that creates a store records only its own data version. So the version
+    /// before it can have no row although nothing of it is left to do.
+    async fn finished(&mut self) -> sqlx::Result<u32>;
 }
 
 impl ReadStore for PgConnection {
@@ -165,17 +172,19 @@ impl ReadStore for PgConnection {
         .await?
         .unwrap_or(false))
     }
-    async fn finished(&mut self, version: u32) -> sqlx::Result<bool> {
-        let row: sqlx::Result<Option<Option<OffsetDateTime>>> =
-            sqlx::query_scalar("SELECT finished_at FROM store_upgrade WHERE data_version = $1")
-                .bind(i32::try_from(version).expect("data version fits a DSQL integer"))
-                .fetch_optional(self)
-                .await;
+    async fn finished(&mut self) -> sqlx::Result<u32> {
+        let newest: sqlx::Result<Option<i32>> = sqlx::query_scalar(
+            "SELECT max(data_version) FROM store_upgrade WHERE finished_at IS NOT NULL",
+        )
+        .fetch_one(self)
+        .await;
         // A V136 store may have prepared V144 without recording it. This
         // is the last read and the transaction always rolls back.
-        match row {
-            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Ok(false),
-            row => Ok(row?.flatten().is_some()),
+        match newest {
+            Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42P01") => Ok(0),
+            newest => Ok(newest?
+                .and_then(|version| u32::try_from(version).ok())
+                .unwrap_or_default()),
         }
     }
 }
@@ -206,7 +215,7 @@ async fn check(
     // V144 creates store_upgrade. A store without that table cannot have
     // finished a numbered upgrade. Data version zero needs no record.
     let finished =
-        data.0 <= 1 || (schema >= MINIMUM_SERVED_VERSION && store.finished(data.0 - 1).await?);
+        data.0 <= 1 || (schema >= MINIMUM_SERVED_VERSION && store.finished().await? >= data.0 - 1);
     Ok(decide(schema, observed, configured, data, finished))
 }
 
@@ -249,7 +258,8 @@ mod tests {
         leases: Vec<uuid::Uuid>,
         markers: [u8; 4],
         recorded: i64,
-        previous: Option<bool>,
+        /// The rows of `store_upgrade`: the data version, and whether it is finished.
+        upgrades: Vec<(u32, bool)>,
     }
 
     impl ReadStore for Model {
@@ -278,10 +288,13 @@ mod tests {
             self.reads += 1;
             Ok(self.markers[3] == 3)
         }
-        async fn finished(&mut self, version: u32) -> sqlx::Result<bool> {
+        async fn finished(&mut self) -> sqlx::Result<u32> {
             self.reads += 1;
-            assert_eq!(version, 1);
-            Ok(self.previous == Some(true))
+            let finished = self.upgrades.iter().filter(|(_, finished)| *finished);
+            Ok(finished
+                .map(|(version, _)| *version)
+                .max()
+                .unwrap_or_default())
         }
     }
 
@@ -300,9 +313,9 @@ mod tests {
                 leases,
                 markers: [0; 4],
                 recorded: 8,
-                previous: None,
+                upgrades: Vec::new(),
             };
-            for schema in [135, 136, 155] {
+            for schema in [135, 136, 155, 165] {
                 let result = check(&mut store, schema, 8, DATA_VERSION).await.unwrap();
                 let refusal = if schema < 136 {
                     StoreUpgradeRefusal::OlderSchema
@@ -314,20 +327,65 @@ mod tests {
         }
     }
 
+    // A release that creates a store writes one row, for its own data version. Its next
+    // start must not take the missing row of the version before for unfinished work.
+    #[tokio::test]
+    async fn a_served_store_needs_the_upgrade_before_this_one_and_no_row_of_its_own() {
+        let refused = Err(StoreUpgradeRefusal::Unfinished(1));
+        let own = DATA_VERSION.0;
+        assert_eq!(own, 2);
+        for (upgrades, expected) in [
+            // 0.9.1 left it, or 0.10.0 died before it was done.
+            (vec![], refused),
+            (vec![(1, false)], refused),
+            // 0.10.0 created it or finished it.
+            (vec![(1, true)], Ok(())),
+            // This release is on its way, finished it, or created it.
+            (vec![(1, true), (own, false)], Ok(())),
+            (vec![(1, true), (own, true)], Ok(())),
+            (vec![(own, true)], Ok(())),
+        ] {
+            let mut store = Model {
+                reads: 0,
+                leases: vec![DsqlRunRepository::shard_id_to_uuid(ShardId(0))],
+                markers: [3; 4],
+                recorded: 8,
+                upgrades: upgrades.clone(),
+            };
+            let result = check(&mut store, 165, 8, DATA_VERSION).await.unwrap();
+            assert_eq!(result, expected, "{upgrades:?}");
+        }
+    }
+
     #[test]
-    fn an_older_store_is_served_once_with_the_release_before() {
+    fn an_older_store_is_served_by_each_release_in_turn() {
+        assert_eq!(DATA_VERSION, DataVersion(2), "0.10.0 has version 1");
         for refusal in [
             StoreUpgradeRefusal::OlderSchema,
+            StoreUpgradeRefusal::Conversion("outbound recovery"),
             StoreUpgradeRefusal::Conversion("placement"),
             StoreUpgradeRefusal::Conversion("CHASM backfill"),
             StoreUpgradeRefusal::Conversion("visibility copy"),
         ] {
             let message = refusal.to_string();
+            let (before, after) = message
+                .split_once("erve the store once with Tokeira 0.9.1 ")
+                .expect(&message);
+            assert!(!before.contains("0.10.0"), "{message}");
             assert!(
-                message.contains("erve the store once with Tokeira 0.9.1 first"),
+                after.contains(
+                    ", then serve it with Tokeira 0.10.0 until that upgrade is finished, \
+                     and only then start this release"
+                ),
                 "{message}"
             );
         }
+        // 0.9.1 left the store, or 0.10.0 isn't done.
+        assert_eq!(
+            StoreUpgradeRefusal::Unfinished(1).to_string(),
+            "the upgrade of the store to data version 1 isn't finished; serve the store with \
+             Tokeira 0.10.0 until it is, and only then start this release"
+        );
     }
 
     #[test]
@@ -359,7 +417,7 @@ mod tests {
         // Feature: online-upgrades, Property 16: A store that can't be upgraded is refused without a write
         #[test]
         fn start_checks_every_record_without_writing(
-            schema in prop_oneof![0u32..=135, 136u32..=155], lease in any::<bool>(), leader in any::<bool>(),
+            schema in prop_oneof![0u32..=135, 136u32..=165], lease in any::<bool>(), leader in any::<bool>(),
             markers in prop_oneof![Just([3u8;4]), prop::array::uniform4(0u8..4)],
             recorded in 1u32..=64, different in any::<bool>(),
             version in 1u32..=2, previous in prop::option::of(any::<bool>()),
@@ -372,7 +430,8 @@ mod tests {
             if schema >= 2 && leader {
                 leases.push(DsqlRunRepository::shard_id_to_uuid(AUTOSCALER_LEASE_BUNDLE));
             }
-            let mut store = Model { reads: 0, leases, markers, recorded: recorded.into(), previous };
+            let upgrades = previous.map(|finished| (1, finished)).into_iter().collect();
+            let mut store = Model { reads: 0, leases, markers, recorded: recorded.into(), upgrades };
             let result = tokio::runtime::Builder::new_current_thread().build().unwrap()
                 .block_on(check(&mut store,schema,configured,DataVersion(version))).unwrap();
             let ready = schema >= 136 && markers == [3;4] && (version == 1 || previous == Some(true));

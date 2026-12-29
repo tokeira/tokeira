@@ -13,7 +13,7 @@ use tokeira_types::{
     GenerationCounter, IncarnationId, ShardEpoch,
     data_version::{DATA_VERSION, DataVersion},
 };
-use tokio::{task::JoinHandle, time::sleep};
+use tokio::{sync::Notify, task::JoinHandle, time::sleep};
 use tracing::subscriber::DefaultGuard;
 
 use super::*;
@@ -478,17 +478,30 @@ enum Finishing {
 #[derive(Debug, Default)]
 struct Finishes {
     start: AloneStart,
+    store: InMemoryStore,
     first: Mutex<VecDeque<Finishing>>,
     calls: Mutex<Vec<(Instant, usize)>>,
+    /// The process has been told that the upgrade is finished.
+    known: Notify,
 }
 
 impl Finishes {
-    /// The calls go wrong in this way, and any after them succeed.
-    fn after(first: impl IntoIterator<Item = Finishing>) -> Self {
-        Self {
+    /// The end is recorded in `store`.
+    fn of(store: InMemoryStore) -> Arc<Self> {
+        Arc::new(Self {
+            store,
+            ..Self::default()
+        })
+    }
+
+    /// The store is one of the release before. The calls go wrong in this way, and any after
+    /// them succeed.
+    async fn after(first: impl IntoIterator<Item = Finishing>) -> Arc<Self> {
+        Arc::new(Self {
+            store: of_the_release_before(1).await,
             first: Mutex::new(first.into_iter().collect()),
             ..Self::default()
-        }
+        })
     }
 
     fn calls(&self) -> Vec<(Instant, usize)> {
@@ -526,12 +539,23 @@ impl ControlRepository for Finishes {
         match first {
             Some(Finishing::Fails) => bail!("the store is away"),
             Some(Finishing::Hangs) => std::future::pending().await,
-            None => Ok(FinishWrite::Recorded),
+            None => {}
         }
+        let written = self.store.record_upgrade_finished().await?;
+        self.known.notify_one();
+        Ok(written)
+    }
+
+    async fn upgrade_finished(&self) -> Result<bool> {
+        let finished = self.store.upgrade_finished().await?;
+        if finished {
+            self.known.notify_one();
+        }
+        Ok(finished)
     }
 
     async fn upgrade_rows(&self) -> Result<UpgradeRows> {
-        unreachable!("only a fleet reads them")
+        unreachable!("only a controller needs every row")
     }
 
     async fn record_sighting(&self, _: &NodeSighting, _: &[FailedTake]) -> Result<SightingWrite> {
@@ -555,8 +579,28 @@ impl ControlRepository for Finishes {
     }
 }
 
+/// A store that has finished the upgrade before this release's own.
+async fn of_the_release_before(shards: u32) -> InMemoryStore {
+    let store = InMemoryStore::with_shard_count(shards);
+    let before = DataVersion(DATA_VERSION.0 - 1);
+    store.make_store_of(before).await;
+    store
+}
+
 /// What an operator looks for in the log. A fleet's nodes write the same.
 const FINISHED: &str = "the upgrade is finished; shared data now has its new form";
+
+/// The line of an upgrade that brought no new form. The other line begins with it.
+const FINISHED_WITHOUT_FORM: &str = "the upgrade is finished";
+
+/// Every message of the log about the end of the upgrade, whole.
+fn finishes_told(lines: &[String]) -> Vec<&str> {
+    let told = lines.iter().filter_map(|line| {
+        let begins = line.find(FINISHED_WITHOUT_FORM)?;
+        Some(&line[begins..])
+    });
+    told.collect()
+}
 
 fn count(lines: &[String], text: &str) -> usize {
     lines.iter().filter(|line| line.contains(text)).count()
@@ -572,7 +616,7 @@ async fn the_finish_is_recorded_once_every_shard_answers() {
         let store = InMemoryStore::with_shard_count(SHARDS).with_shared_forms(forms.clone());
         let repository = Arc::new(Repository::new(Arc::new(store)));
         repository.fail_recoveries(ShardId(3), 2);
-        let finishes = Arc::new(Finishes::default());
+        let finishes = Finishes::after([]).await;
         let any = "127.0.0.1:0".parse().expect("an address");
         let stack = start_with(
             node,
@@ -596,7 +640,7 @@ async fn the_finish_is_recorded_once_every_shard_answers() {
         let answering: Vec<_> = calls.iter().map(|(_, answering)| *answering).collect();
         assert_eq!(answering, [SHARDS as usize], "{node:?}");
         let lines = log.lines();
-        assert_eq!(count(&lines, FINISHED), 1, "{node:?}: {lines:#?}");
+        assert_eq!(finishes_told(&lines), [FINISHED], "{node:?}");
         tokio::time::resume();
         stop(stack).await;
     }
@@ -605,7 +649,7 @@ async fn the_finish_is_recorded_once_every_shard_answers() {
 #[tokio::test(start_paused = true)]
 async fn a_failed_finish_is_tried_again() {
     let log = Log::start();
-    let finishes = Arc::new(Finishes::after([Finishing::Fails; 3]));
+    let finishes = Finishes::after([Finishing::Fails; 3]).await;
     let forms = SharedFormsHandle::new(SharedForms::Previous);
     let began = Instant::now();
     let served = finishes.serve(2, &forms, &CancellationToken::new());
@@ -615,13 +659,13 @@ async fn a_failed_finish_is_tried_again() {
     assert_eq!(times, [0, 5, 10, 15].map(Duration::from_secs));
     let lines = log.lines();
     assert_eq!(count(&lines, " WARN "), 1, "{lines:#?}");
-    assert_eq!(count(&lines, FINISHED), 1, "{lines:#?}");
+    assert_eq!(finishes_told(&lines), [FINISHED]);
 }
 
 /// A connection can hang without an error.
 #[tokio::test(start_paused = true)]
 async fn a_finish_without_an_answer_is_tried_again() {
-    let finishes = Arc::new(Finishes::after([Finishing::Hangs]));
+    let finishes = Finishes::after([Finishing::Hangs]).await;
     let forms = SharedFormsHandle::new(SharedForms::Previous);
     let began = Instant::now();
     let served = finishes.serve(1, &forms, &CancellationToken::new());
@@ -631,23 +675,121 @@ async fn a_finish_without_an_answer_is_tried_again() {
     assert_eq!(forms.get(), SharedForms::Current);
 }
 
+/// The next try finds the end recorded. An operator waits for the line all the same.
+#[tokio::test(start_paused = true)]
+async fn a_finish_whose_answer_was_lost_is_told_too() {
+    for lost in [CallFault::LostAnswer, CallFault::Hang { applied: true }] {
+        for (at_start, line) in [
+            (SharedForms::Previous, FINISHED),
+            (SharedForms::Current, FINISHED_WITHOUT_FORM),
+        ] {
+            let log = Log::start();
+            let store = of_the_release_before(1).await;
+            let lost = PlannedFault::next(LeaseCall::FinishUpgrade, lost);
+            store.plan_lease_fault(lost.clone());
+            let finishes = Finishes::of(store);
+            let forms = SharedFormsHandle::new(at_start);
+            let served = finishes.serve(1, &forms, &CancellationToken::new());
+            served.await.expect("no panic");
+            assert!(lost.has_hit());
+            assert_eq!(finishes.calls().len(), 1, "{lost}");
+            let lines = log.lines();
+            let case = format!("{lost}, {at_start:?}: {lines:#?}");
+            assert_eq!(finishes_told(&lines), [line], "{case}");
+        }
+    }
+}
+
 /// Each start would write to the store otherwise.
 #[tokio::test(start_paused = true)]
 async fn a_finished_store_is_not_written_again() {
-    let log = Log::start();
-    let finishes = Arc::new(Finishes::default());
-    let forms = SharedFormsHandle::new(SharedForms::Current);
-    let served = finishes.serve(2, &forms, &CancellationToken::new());
-    served.await.expect("no panic");
-    assert_eq!(finishes.start.watch().borrow().answering(), 2);
-    assert_eq!(finishes.calls(), []);
-    assert_eq!(count(&log.lines(), FINISHED), 0);
+    // Another process can finish the upgrade after this one has read the forms.
+    for (at_start, told) in [
+        (SharedForms::Current, &[][..]),
+        (SharedForms::Previous, &[FINISHED]),
+    ] {
+        let log = Log::start();
+        // Nothing is left to upgrade in a new store.
+        let finishes = Finishes::of(InMemoryStore::default());
+        let forms = SharedFormsHandle::new(at_start);
+        let served = finishes.serve(2, &forms, &CancellationToken::new());
+        served.await.expect("no panic");
+        assert_eq!(finishes.start.watch().borrow().answering(), 2);
+        assert_eq!(finishes.calls(), []);
+        assert_eq!(forms.get(), SharedForms::Current);
+        assert_eq!(finishes_told(&log.lines()), told);
+    }
+}
+
+/// Without this release's finish the next one would refuse the store. The release
+/// before has finished its own upgrade, and with it every form of shared data.
+#[tokio::test]
+async fn an_upgrade_without_a_new_form_is_finished_too() -> Result<()> {
+    // A process can end between the recording of the migrations and the finish.
+    for (node, open, recorded) in [
+        (Node::Listener, false, false),
+        (Node::Embedded, true, false),
+        (Node::Embedded, false, true),
+        (Node::Listener, true, true),
+    ] {
+        let case = format!("{node:?}, open: {open}, recorded: {recorded}");
+        let log = Log::start();
+        let store = of_the_release_before(SHARDS).await;
+        assert_eq!(store.shared_forms().get(), SharedForms::Current);
+        if open {
+            store.open_upgrade(DATA_VERSION).await;
+        }
+        if recorded {
+            store.prepare_to_take().await?;
+        }
+        let mut finish = None;
+        // How many shards answered at each write: all of them, and a second start writes nothing.
+        for writes in [&[SHARDS as usize][..], &[]] {
+            let any = "127.0.0.1:0".parse()?;
+            let repository = Arc::new(Repository::new(Arc::new(store.clone())));
+            let config = standalone_config(any);
+            let finishes = Finishes::of(store.clone());
+            let stores = Stores::with_control(Arc::clone(&finishes) as Arc<dyn ControlRepository>);
+            let start = finishes.start.clone();
+            let stack = start_with(node, any, config, repository, stores, start).await?;
+            // On this one thread, the process has logged what it was told before this goes on.
+            finishes.known.notified().await;
+            let calls = finishes.calls();
+            let answering: Vec<_> = calls.iter().map(|(_, answering)| *answering).collect();
+            assert_eq!(answering, writes, "{case}");
+            let at = store.upgrade_time(DATA_VERSION).await;
+            assert!(at.is_some(), "{case}: the finish is missing");
+            assert_eq!(*finish.get_or_insert(at), at, "{case}");
+            stop(stack).await;
+        }
+        let lines = log.lines();
+        let told = finishes_told(&lines);
+        assert_eq!(told, [FINISHED_WITHOUT_FORM], "{case}: {lines:#?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_failed_finish_says_what_it_holds_up() {
+    for (forms, holds_up) in [
+        (SharedForms::Previous, "few changes that the release before"),
+        (SharedForms::Current, "a later release refuses this store"),
+    ] {
+        let log = Log::start();
+        let finishes = Finishes::after([Finishing::Fails]).await;
+        let forms = SharedFormsHandle::new(forms);
+        let served = finishes.serve(1, &forms, &CancellationToken::new());
+        served.await.expect("no panic");
+        assert_eq!(finishes.calls().len(), 2);
+        let lines = log.lines_with(" WARN ");
+        assert_eq!(count(&lines, holds_up), 1, "{lines:#?}");
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn the_end_of_the_process_ends_the_tries_to_finish() {
     for told in [true, false] {
-        let finishes = Arc::new(Finishes::after([Finishing::Fails; 9]));
+        let finishes = Finishes::after([Finishing::Fails; 9]).await;
         let forms = SharedFormsHandle::new(SharedForms::Previous);
         let background = CancellationToken::new();
         let served = finishes.serve(1, &forms, &background);

@@ -189,33 +189,42 @@ mod live {
                 .await
         })
         .await?;
-        let version = i32::try_from(DATA_VERSION.0)?;
+        let version = i32::try_from(NEWEST_FORM.0)?;
         // The finished row comes first: only its answer shows that a session
-        // from before the table has noticed it. Another release's row says
-        // nothing about this one.
-        for (label, row, expected) in [
+        // from before the table has noticed it.
+        for (label, rows, expected) in [
             (
                 "a finished row",
-                Some((version, true)),
+                &[(version, true)][..],
                 SharedForms::Current,
             ),
-            ("no row", None, SharedForms::Previous),
+            ("no row", &[], SharedForms::Previous),
             (
-                "another version",
-                Some((version + 1, true)),
+                "a store that a later release created",
+                &[(version + 1, true)],
+                SharedForms::Current,
+            ),
+            (
+                "an earlier version",
+                &[(version - 1, true)],
                 SharedForms::Previous,
             ),
             (
                 "a row with null",
-                Some((version, false)),
+                &[(version, false)],
                 SharedForms::Previous,
+            ),
+            (
+                "a later upgrade that still runs",
+                &[(version, true), (version + 1, false)],
+                SharedForms::Current,
             ),
         ] {
             fixture_statement(&other, async |db| {
                 sqlx::query("DELETE FROM store_upgrade").execute(db).await
             })
             .await?;
-            if let Some((version, finished)) = row {
+            for &(version, finished) in rows {
                 let insert = "INSERT INTO store_upgrade (data_version, finished_at) \
                               VALUES ($1, CASE WHEN $2 THEN now() END)";
                 fixture_statement(&other, async |db| {

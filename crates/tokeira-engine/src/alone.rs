@@ -823,36 +823,46 @@ async fn in_time<T>(limit: Instant, answer: impl Future<Output = Result<T>>) -> 
 /// this process's own claim among what has to end first, so it would never be
 /// met here.
 ///
-/// The store isn't called if it said at the start that the upgrade is finished.
-/// Otherwise every start would write to it.
+/// It asks the store first, and writes nothing if the upgrade to this release's
+/// data version or to a later one is finished. Otherwise every start would write.
+/// The forms of shared data don't answer that. They are current once the last
+/// version that brought a new form is finished, and a version without one has to
+/// record its end all the same: the next release refuses a store where it is missing.
 ///
 /// The end of the process drops a try that is under way. It may still commit
 /// after the claim is released, and what it says is true then as well: nothing
 /// takes a finish back. Nor does a lost answer matter, because the next try
 /// finds the finish recorded.
+///
+/// An operator starts the next upgrade when the log says that this one is finished.
+/// So a process that has seen the finish missing logs it, whoever recorded it.
 async fn finish_upgrade(
     control: &dyn ControlRepository,
     shared_forms: &SharedFormsHandle,
     stop: &CancellationToken,
     background: &CancellationToken,
 ) {
-    if shared_forms.get() == SharedForms::Current {
-        return;
-    }
+    let mut missing = false;
     let mut told = BTreeSet::new();
     loop {
-        let recording =
-            tokio::time::timeout(FINISH_RETRY_INTERVAL, control.record_upgrade_finished());
+        let recording = tokio::time::timeout(FINISH_RETRY_INTERVAL, async {
+            if !control.upgrade_finished().await? {
+                missing = true;
+                control.record_upgrade_finished().await?;
+            }
+            Ok(())
+        });
         let recorded = tokio::select! {
             biased;
             () = ended(stop, background) => return,
             recorded = recording => recorded,
         };
         let error = match recorded {
-            // Whoever recorded it, it is.
-            Ok(Ok(_)) => {
+            Ok(Ok(())) => {
                 if shared_forms.finish() {
                     info!("the upgrade is finished; shared data now has its new form");
+                } else if missing {
+                    info!("the upgrade is finished");
                 }
                 return;
             }
@@ -860,11 +870,17 @@ async fn finish_upgrade(
             Err(_) => format!("the store didn't answer within {FINISH_RETRY_INTERVAL:?}"),
         };
         if tell_once(&mut told, &error) {
+            let until_then = match shared_forms.get() {
+                SharedForms::Previous => {
+                    "the few changes that the release before can't read are refused"
+                }
+                SharedForms::Current => "a later release refuses this store",
+            };
             warn!(
                 error,
                 again_in = ?FINISH_RETRY_INTERVAL,
                 "every shard answers, but the end of the upgrade can't be recorded; until then \
-                 the few changes that the release before can't read are refused"
+                 {until_then}"
             );
         }
         tokio::select! {

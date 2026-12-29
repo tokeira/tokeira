@@ -7,15 +7,25 @@
 use std::future::Future;
 
 use anyhow::{Context, Result};
-use tokeira_types::data_version::DATA_VERSION;
+use tokeira_types::data_version::DataVersion;
 
 use super::{
     DsqlConnectionAcquirer, DsqlConnectionDirector, DsqlPermit, DsqlRunRepository, in_operation,
 };
 use crate::{DbClass, SharedForms, SharedFormsHandle};
 
-// `finished_at` decides, not the row: an upgrade that still runs has a row too.
-const FINISHED: &str = "SELECT finished_at IS NOT NULL FROM store_upgrade WHERE data_version = $1";
+/// The data version that brought the newest form of shared data.
+///
+/// Once the upgrade to it is finished, every node that is left reads every form. A later
+/// upgrade has no reason to hold any of them back again, and the calls that need one go on
+/// working while it runs. Raise this with the first form that the release before can't read.
+const NEWEST_FORM: DataVersion = DataVersion(1);
+
+// `finished_at` decides, not the row: an upgrade that still runs has a row too. A store that
+// a later data version created has no row for the earlier ones, and an unfinished row sorts
+// last, so any finished one answers.
+const FINISHED: &str = "SELECT finished_at IS NOT NULL FROM store_upgrade WHERE data_version >= $1
+     ORDER BY finished_at LIMIT 1";
 
 // A pooled session can hold the catalog from before this start's own
 // migrations. DSQL normally refuses its first statement with a conflict then,
@@ -26,10 +36,11 @@ const RETRIES: usize = 3;
 
 /// Read which forms of shared data this process may write.
 ///
-/// A store that this release created, or finished upgrading, allows every form.
-/// A store without a finished row may still serve nodes of the release before,
-/// and so may one that has no table for it on any session that was asked. That
-/// is logged, because the migrations of this start create the table.
+/// A store that was created by a release with every form, or has finished the
+/// upgrade to one, allows every form. A store without a finished row may still
+/// serve nodes that can't read them all, and so may one that has no table for it
+/// on any session that was asked. That is logged, because the migrations of this
+/// start create the table.
 ///
 /// # Errors
 ///
@@ -88,7 +99,7 @@ impl FinishedRead for PooledSessions<'_> {
             Some(permit) => permit,
             None => self.director.acquire(DbClass::Read).await?,
         };
-        let version = i32::try_from(DATA_VERSION.0).context("data version fits an integer")?;
+        let version = i32::try_from(NEWEST_FORM.0).context("data version fits an integer")?;
         Ok(sqlx::query_scalar(FINISHED)
             .bind(version)
             .fetch_optional(self.permit.insert(permit).connection()?)

@@ -106,7 +106,8 @@ The deletion of a namespace deletes what it finds there.
 
 A bare business id resolves only through `chasm_current_execution`. A served
 store needs the completion row in `chasm_backfill_marker` before startup.
-If it is missing, start Tokeira 0.9.1 to finish the conversion first.
+If it is missing, start Tokeira 0.9.1 to finish the conversion first, and then
+[take the releases one at a time](../operations/upgrades.md#what-this-page-covers).
 The old `chasm_current_run` table stays in the schema for earlier releases.
 
 ## It does not own

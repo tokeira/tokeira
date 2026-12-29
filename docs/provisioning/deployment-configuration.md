@@ -317,8 +317,10 @@ See [connection startup](../architecture/060-connection-management.md#startup).
 | Unset or `automatic` | A node prepares missing migrations before asking for the store or joining a controller. Other nodes can wait for that preparation. Tokeira 0.9.1 can serve and restart while the recorded version stays unchanged. |
 | `validate_only` | The node checks without preparing. If migrations are missing, remove the setting or prepare them with `tkr schema setup --yes`. A fully prepared store passes this check even before recording. |
 
-Bring a served store below V136 to Tokeira 0.9.1 first. Both policies
-refuse a schema newer than the release can read.
+Bring a served store below V136 to Tokeira 0.9.1 first. Then let 0.10.0 serve
+it, as every store of 0.9.x, until
+[that upgrade is finished](../operations/upgrades.md#what-this-page-covers).
+Both policies refuse a schema newer than the release can read.
 
 When a node records the migrations:
 

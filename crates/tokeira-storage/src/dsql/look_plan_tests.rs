@@ -6,6 +6,8 @@
 //! cases. A look that passes only with a good one would read all of a table that has grown
 //! quickly.
 
+#[cfg(feature = "dsql-integration")]
+use std::collections::BTreeMap;
 use std::{fmt::Write as _, fs::OpenOptions, io::Write as _};
 
 use anyhow::Result;
@@ -103,7 +105,7 @@ fn plan_or_error(plan: Result<Vec<String>>) -> String {
 }
 
 /// Add `report` to the file that `TOKEIRA_LOOK_PLAN_OUTPUT` names, if it names one.
-fn keep(report: &str) -> Result<()> {
+pub(crate) fn keep(report: &str) -> Result<()> {
     if let Some(path) = std::env::var_os("TOKEIRA_LOOK_PLAN_OUTPUT") {
         let mut file = OpenOptions::new().create(true).append(true).open(path)?;
         file.write_all(report.as_bytes())?;
@@ -289,6 +291,119 @@ pub(crate) async fn check_pages(
     keep(&report)?;
     assert!(faults.is_empty(), "{faults:#?}\n{report}");
     Ok(())
+}
+
+/// How often the step of `plan` ran that ran most often.
+fn most_loops(plan: &[String]) -> Option<usize> {
+    let loops = |line: &String| {
+        let (_, loops) = line.split_once("(actual ")?.1.split_once("loops=")?;
+        let digits = loops.split(|c: char| !c.is_ascii_digit()).next()?;
+        digits.parse::<usize>().ok()
+    };
+    plan.iter().filter_map(loops).max()
+}
+
+/// What DSQL says that a statement costs, in the units that it bills. It ends a plan with the
+/// parts of the cost and their total.
+fn total_cost(plan: &[String]) -> Option<f64> {
+    let (_, total) = plan
+        .iter()
+        .rev()
+        .find_map(|line| line.split_once("Total:"))?;
+    total.split_once("DPU")?.0.trim().parse().ok()
+}
+
+/// A statement that finds its rows by their keys.
+#[cfg(feature = "dsql-integration")]
+pub(crate) struct ByKeys {
+    pub(crate) name: &'static str,
+    pub(crate) statement: QueryBuilder<Postgres>,
+    /// How many rows it needs of any one table.
+    pub(crate) rows: usize,
+}
+
+/// Check that none of `statements` fetches its rows one by one, or has a step that reads more
+/// than it may, and give what each costs: before the statistics are renewed, and after. Every
+/// statement runs in a transaction that is rolled back, first with the statistics as they are
+/// and then once more after `analyze`, which has one `ANALYZE` for each table. The tables have
+/// to have many rows.
+///
+/// A step that runs once for each row is what makes a statement slow here, because each time
+/// asks the storage again. Two such rounds are allowed for a table that is read in two ways.
+///
+/// A step may read three times the rows that the statement needs, and 300 if it needs fewer
+/// than 100. The lowest step reads an index in pages of [`BTREE_PAGE_ENTRIES`], so this can't
+/// tell a look for one row from one for 100. What the statement costs can.
+#[cfg(feature = "dsql-integration")]
+pub(crate) async fn check_by_keys(
+    pool: &PgPool,
+    analyze: &[&'static str],
+    statements: &dyn Fn() -> Result<Vec<ByKeys>>,
+) -> Result<[BTreeMap<&'static str, f64>; 2]> {
+    let (mut report, mut faults) = (String::new(), Vec::new());
+    let mut both = [BTreeMap::new(), BTreeMap::new()];
+    for (renewed, costs) in [false, true].into_iter().zip(&mut both) {
+        if renewed {
+            for analyze in analyze {
+                sqlx::query(*analyze).execute(pool).await?;
+            }
+        }
+        for mut by_keys in statements()? {
+            let mut query = by_keys.statement.build();
+            let arguments = query.take_arguments().map_err(anyhow::Error::from_boxed)?;
+            let sql = query.sql().as_str().to_owned();
+            let mut tx = pool.begin().await?;
+            let how = "EXPLAIN (ANALYZE, VERBOSE) ";
+            let plan = explain(&mut *tx, how, &sql, arguments.unwrap_or_default()).await?;
+            tx.rollback().await?;
+
+            let state = format!("{}, statistics renewed: {renewed}", by_keys.name);
+            let (loops, rows) = (most_loops(&plan), most_rows(&plan));
+            if loops.is_none_or(|loops| loops > 2) {
+                faults.push(format!("{state}: a step ran {loops:?} times"));
+            }
+            let enough = 3 * by_keys.rows.max(BTREE_PAGE_ENTRIES);
+            if rows.is_none_or(|rows| rows > enough) {
+                faults.push(format!("{state}: a step reads {rows:?} rows"));
+            }
+            match total_cost(&plan) {
+                Some(cost) => {
+                    costs.insert(by_keys.name, cost);
+                }
+                None => faults.push(format!("{state}: DSQL doesn't say what it costs")),
+            }
+            writeln!(report, "\n{state}\n{sql}\n{}", plan.join("\n"))?;
+        }
+    }
+    keep(&report)?;
+    assert!(faults.is_empty(), "{faults:#?}\n{report}");
+    Ok(both)
+}
+
+#[test]
+fn a_step_for_each_row_and_the_cost_are_read_from_a_plan() {
+    let plan = |lines: &[&str]| -> Vec<String> {
+        let lines = lines.iter().map(|line| (*line).to_owned());
+        lines.collect()
+    };
+    // Both are from plans of a live cluster. The estimate of a step has loops as well.
+    let once = "-> B-Tree Scan on idx_schedule_wake  (cost=100.14..104.15 rows=1 width=83 loops=1) (actual rows=157 loops=1)";
+    let for_each = "-> B-Tree Scan on nexus_endpoint_pkey  (cost=204.35..208.35 rows=1 width=216 loops=1) (actual rows=1 loops=300)";
+    assert_eq!(most_loops(&plan(&[once])), Some(1));
+    assert_eq!(most_loops(&plan(&[once, for_each, once])), Some(300));
+    assert_eq!(most_loops(&plan(&["Planning Time: 4.283 ms"])), None);
+
+    // The form is the one in DSQL's documentation.
+    let cost = plan(&[
+        once,
+        "Statement DPU Estimate:",
+        "  Compute: 0.01607 DPU",
+        "  Read: 0.04312 DPU",
+        "  Write: 0.00000 DPU",
+        "  Total: 0.05919 DPU",
+    ]);
+    assert_eq!(total_cost(&cost), Some(0.05919));
+    assert_eq!(total_cost(&plan(&[once])), None);
 }
 
 // Lines of plans that a live cluster gave, one of them with more loops.

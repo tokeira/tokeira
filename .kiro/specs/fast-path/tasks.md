@@ -10,7 +10,7 @@ no namespace can opt in, so nothing of the fast path runs before that.
 
 The order follows two risks:
 
-- **The price comes first.** A workflow may cost 0.8 DPU and is expected to cost 0.74 to 0.77. Group 2 measures the
+- **The price comes first.** A workflow may cost 0.8 DPU, or 1.5 if a pass deletes it alone. Group 2 measures the
   statements on DSQL before anything is built on them.
 - **The model comes before the features.** Group 4 brings a test workload with a model of what must be true after any
   fault. Every later group adds its feature to that workload, so the earlier properties are checked again with it.
@@ -39,27 +39,27 @@ The order follows two risks:
     - _Requirements: 13.1_
 
 - [ ] 2. The tables and the store
-  - [ ] 2.1 Add the migrations for the six `fast_path_*` tables and their four indexes, one statement each, from the
+  - [x] 2.1 Add the migrations for the six `fast_path_*` tables and their four indexes, one statement each, from the
     next free number on. Move the schema contract, the baseline lock, the build information and the counts in tests, and
     name the migrations in `crates/tokeira-storage/AGENTS.md`.
     - _Requirements: 14.7, 15.1_
-  - [ ] 2.2 Add `crates/tokeira-storage/src/fast_path.rs`: `FastPathStore`, `Append`, `AppendError` and the row types,
+  - [x] 2.2 Add `crates/tokeira-storage/src/fast_path.rs`: `FastPathStore`, `Append`, `AppendError` and the row types,
     with the limits on bytes and rows.
     - _Requirements: 7.1, 8.4, 9.2, 14.7_
-  - [ ] 2.3 Implement it for DSQL in `src/dsql/fast_path.rs` by the design's rules for statements: owner check inside
+  - [x] 2.3 Implement it for DSQL in `src/dsql/fast_path.rs` by the design's rules for statements: owner check inside
     the key arrays, no `RETURNING`, plain inserts, trimming by range, each row named once, and a unique violation told
     apart by its constraint.
     - _Requirements: 7.1, 7.2, 7.3, 9.2, 9.7_
-  - [ ] 2.4 Implement it in memory. It fails on an update or deletion that finds no row and on an insert that finds one.
+  - [x] 2.4 Implement it in memory. It fails on an update or deletion that finds no row and on an insert that finds one.
     For tests it can lose an answer, fail before or after the write, refuse content, stop at a named point, and let
     another owner in between any two steps.
     - _Requirements: 1.8, 17.1_
-  - [ ] 2.5 Write the property test for Property 4, with a small model of DSQL's snapshots for the steps of a statement
+  - [x] 2.5 Write the property test for Property 4, with a small model of DSQL's snapshots for the steps of a statement
     - **Property 4: Only the owner writes**
     - **Validates: Requirements 7.1, 7.2, 7.3**
-  - [ ] 2.6 Add the DSQL tests of the statements: each with its cost and time, the sum for a one-activity workflow, a
+  - [x] 2.6 Add the DSQL tests of the statements: each with its cost and time, the sum for a one-activity workflow, a
     full append of the keeper with its commit, and a check of each plan that no rows are fetched one by one. Run them on
-    a cluster made for the run and deleted after it, once the estimate is approved. If the sum is over 0.8 DPU, drop the
+    a cluster made for the run and deleted after it, once the estimate is approved. If a sum is over its limit, drop the
     two indexes on the namespace and find a namespace's runs by reading the tables in pages. Record the figures in the
     design.
     - _Requirements: 17.4, 17.9_

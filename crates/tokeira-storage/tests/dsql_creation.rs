@@ -3,9 +3,10 @@
 //! Opt-in real-DSQL run of what creating a store leaves behind.
 //!
 //! On a new, empty database the test creates a store. That store must serve without
-//! converting anything. The test then takes the store back to the point before its last
-//! migration for each creation path, both with and without unfinished
-//! markers. Finally it repeats that step beside a shard that is served.
+//! converting anything. For each creation path the test then takes the store back twice: to
+//! where an interrupted creation leaves it, with unfinished markers, and to the point
+//! before its last migration, without markers. Finally it repeats the last migration
+//! beside a shard that is served.
 
 #[path = "support/creation.rs"]
 mod creation;
@@ -17,9 +18,9 @@ use tokeira_storage::{
     LeaseOutcome, LeaseRepository,
     dsql::{
         ConnectionControlLeaseRepository, ControlLeaseAcquireRequest, ControlLeaseClusterIdentity,
-        MigrationRunner, OwnershipAdmissionGate, SCHEMA_MIGRATION_ADMISSION_MARGIN,
-        SCHEMA_MIGRATION_LEASE_DURATION, SchemaMigrationPolicy, check_store_upgrade,
-        schema_state_for_tests,
+        MINIMUM_SERVED_VERSION, MigrationRunner, OwnershipAdmissionGate,
+        SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION, SchemaMigrationPolicy,
+        check_store_upgrade, schema_state_for_tests,
     },
     lease::AUTOSCALER_LEASE_BUNDLE,
 };
@@ -56,7 +57,14 @@ async fn a_new_store_has_nothing_to_convert() -> Result<()> {
     creation::check(&mut connection, &database_url, SHARD_COUNT).await?;
     for interrupted in [false, true] {
         for caller in 0..3 {
-            before_the_last_migration(&mut connection).await?;
+            // A creation that stopped has recorded nothing above V136. Only an earlier
+            // release leaves a store in between.
+            let left = if interrupted {
+                MINIMUM_SERVED_VERSION
+            } else {
+                MigrationRunner::compatibility_contract().target_version - 1
+            };
+            take_back_to(&mut connection, left).await?;
             schema_state_for_tests::make_empty(&mut connection).await?;
             if !interrupted {
                 for table in [
@@ -84,8 +92,7 @@ async fn a_new_store_has_nothing_to_convert() -> Result<()> {
                 );
             }
             let contract = MigrationRunner::compatibility_contract();
-            check_store_upgrade(&mut connection, contract.target_version - 1, SHARD_COUNT)
-                .await??;
+            check_store_upgrade(&mut connection, left, SHARD_COUNT).await??;
             match caller {
                 0 => {
                     runner
@@ -145,7 +152,7 @@ async fn a_served_store_is_prepared(
     runner: &MigrationRunner,
 ) -> Result<()> {
     let target = MigrationRunner::compatibility_contract().target_version;
-    before_the_last_migration(connection).await?;
+    take_back_to(connection, target - 1).await?;
     let before = (
         schema_state_for_tests::markers(connection).await?,
         schema_state_for_tests::observe(connection)
@@ -180,10 +187,10 @@ async fn a_served_store_is_prepared(
     Ok(())
 }
 
-async fn before_the_last_migration(connection: &mut PgConnection) -> Result<()> {
-    let target = MigrationRunner::compatibility_contract().target_version;
+/// Leave the store with `version` as its last recorded one and every marker unfinished.
+async fn take_back_to(connection: &mut PgConnection, version: u32) -> Result<()> {
     schema_state_for_tests::leave_markers_unfinished(connection, SHARD_COUNT * 2).await?;
-    schema_state_for_tests::forget_versions_from(connection, target).await?;
+    schema_state_for_tests::forget_versions_from(connection, version + 1).await?;
     sqlx::query("DELETE FROM store_upgrade")
         .execute(connection)
         .await?;

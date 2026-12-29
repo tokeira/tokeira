@@ -200,6 +200,11 @@ fn upgrade_calls() -> Vec<(&'static str, &'static str, Call<()>)> {
             call(|repository| async move { repository.upgrade_rows().await }),
         ),
         (
+            "upgrade_finished",
+            "SELECT EXISTS (SELECT 1 FROM store_upgrade",
+            call(|repository| async move { repository.upgrade_finished().await }),
+        ),
+        (
             "record_upgrade_finished",
             "INSERT INTO store_upgrade",
             call(|repository| async move { repository.record_upgrade_finished().await }),

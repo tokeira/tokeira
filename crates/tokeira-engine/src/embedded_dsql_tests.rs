@@ -564,7 +564,9 @@ impl EmbeddedSchemaPermit for MigrationConnection {
                 )))
             }
         };
-        if let Some(attempt) = embedded_upgrade_attempt(result)? {
+        let decision = SchemaDecision::Migrate { from: 0, to: 1 };
+        let step = embedded_schema_step(&decision, async { result }).await?;
+        if let ControlFlow::Break(attempt) = step {
             return Ok(attempt);
         }
         if matches!(self.script.final_read, SchemaDecision::Prepared { .. })
@@ -1190,6 +1192,18 @@ fn startup_error_display_names_conditions_and_remedies() {
     ] {
         assert!(incompatible.contains(expected), "missing {expected}");
     }
+    let older = EmbeddedEngineStartError::SchemaIncompatible(SchemaIncompatibility {
+        category: SchemaIncompatibilityCategory::BelowMinimum,
+        ..incompatible_schema()
+    })
+    .to_string();
+    assert!(
+        older.ends_with(
+            "Serve the store once with Tokeira 0.9.1 first, then serve it with Tokeira 0.10.0 \
+             until that upgrade is finished, and only then start this release"
+        ),
+        "{older}"
+    );
     let quiescence = EmbeddedEngineStartError::OwnerQuiescenceExceedsDeadline {
         remaining: StdDuration::from_millis(1250),
     }

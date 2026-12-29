@@ -10,6 +10,7 @@ use tokeira_config::ConfigStorageKind;
 use tokeira_storage::dsql::{
     ConnectionFactory, ControlLeaseError, DsqlAuthConfig, MigrationReport, MigrationRunner,
     SchemaCompatibilityError, SchemaDecision, SchemaIncompatibilityCategory, SchemaMigrationPolicy,
+    THEN_THE_RELEASE_BEFORE,
 };
 
 use crate::{
@@ -69,7 +70,7 @@ pub(crate) async fn run(action: SchemaAction, ctx: DeploymentRecordContext) -> R
                 SchemaDecision::Reject(reason)
                     if reason.category == SchemaIncompatibilityCategory::BelowMinimum =>
                 {
-                    bail!("Serve the store once with Tokeira 0.9.1 first")
+                    bail!(older_store_message())
                 }
                 SchemaDecision::Reject(reason) => {
                     return Err(SchemaCompatibilityError::Incompatible(reason).into());
@@ -126,6 +127,10 @@ fn served_shard_count(server_config: &tokeira_config::TokeiraConfig) -> Result<u
         .validate()
         .context("tokeirad would refuse this configuration, so no store was created for it")?;
     Ok(served.infrastructure.placement.shard_count)
+}
+
+fn older_store_message() -> String {
+    format!("Serve the store once with Tokeira 0.9.1 first, {THEN_THE_RELEASE_BEFORE}")
 }
 
 fn creation_message(report: &MigrationReport) -> String {
@@ -249,6 +254,15 @@ mod tests {
             },
         ));
         assert!(busy.to_string().contains("setup-owner"));
+    }
+
+    #[test]
+    fn an_older_store_is_served_by_each_release_in_turn() {
+        assert_eq!(
+            older_store_message(),
+            "Serve the store once with Tokeira 0.9.1 first, then serve it with Tokeira 0.10.0 \
+             until that upgrade is finished, and only then start this release"
+        );
     }
 
     #[test]

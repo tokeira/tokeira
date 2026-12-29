@@ -364,7 +364,7 @@ use tokeira_storage::{
         OWNER_ADMISSION_MARGIN, OWNER_LEASE_DURATION, OwnershipAdmissionGate, OwnershipClaim,
         SCHEMA_MIGRATION_ADMISSION_MARGIN, SCHEMA_MIGRATION_LEASE_DURATION,
         SchemaCompatibilityContract, SchemaCompatibilityError, SchemaDecision,
-        SchemaMigrationPolicy, WarmupDeadline, check_store_upgrade,
+        SchemaMigrationPolicy, THEN_THE_RELEASE_BEFORE, WarmupDeadline, check_store_upgrade,
     },
     reported_problems::apply_reported_problem_search_attribute,
     schedule::ScheduleRepository,
@@ -943,7 +943,7 @@ impl std::fmt::Display for EmbeddedEngineStartError {
                 if incompatibility.category == SchemaIncompatibilityCategory::BelowMinimum {
                     return write!(
                         formatter,
-                        "schema incompatible: observed {observed}, minimum V{}, category {category}. Serve the store once with Tokeira 0.9.1 first",
+                        "schema incompatible: observed {observed}, minimum V{}, category {category}. Serve the store once with Tokeira 0.9.1 first, {THEN_THE_RELEASE_BEFORE}",
                         incompatibility.minimum_supported_version
                     );
                 }
@@ -4877,15 +4877,15 @@ fn distributed_schema_admission(decision: SchemaDecision) -> Result<u32> {
         SchemaDecision::Reject(incompatibility) => {
             let advice = match incompatibility.category {
                 SchemaIncompatibilityCategory::FutureSchema => {
-                    "a later release migrated it; run that release or a later one"
+                    "a later release migrated it; run that release or a later one".to_owned()
                 }
-                SchemaIncompatibilityCategory::BelowMinimum => {
-                    "it is older than this release migrates from. Serve the store once with Tokeira 0.9.1 first"
-                }
-                _ => {
-                    "its migration ledger doesn't match this release's migrations; find out \
+                SchemaIncompatibilityCategory::BelowMinimum => format!(
+                    "it is older than this release migrates from. Serve the store once with \
+                     Tokeira 0.9.1 first, {THEN_THE_RELEASE_BEFORE}"
+                ),
+                _ => "its migration ledger doesn't match this release's migrations; find out \
                      what changed it before any node runs on it"
-                }
+                    .to_owned(),
             };
             Err(
                 anyhow::Error::new(SchemaCompatibilityError::Incompatible(incompatibility))
@@ -9908,7 +9908,10 @@ mod tests {
         );
         let message = refusal(reject(SchemaIncompatibilityCategory::BelowMinimum));
         assert!(
-            message.contains("Serve the store once with Tokeira 0.9.1 first"),
+            message.contains(
+                "Serve the store once with Tokeira 0.9.1 first, then serve it with Tokeira 0.10.0 \
+                 until that upgrade is finished"
+            ),
             "{message}"
         );
         let message = refusal(reject(SchemaIncompatibilityCategory::ChecksumMismatch {

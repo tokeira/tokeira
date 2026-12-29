@@ -16,9 +16,9 @@ which order, and what you see at each step.
 
 ## What this page covers
 
-The page covers an upgrade from Tokeira 0.9.0 or 0.9.1, called 0.9.x here, to this
-release, on a DSQL store. There are two kinds of deployment, and they differ in one
-important way:
+The page covers the way from Tokeira 0.9.0 or 0.9.1, called 0.9.x here, to this
+release, on a DSQL store. It leads through 0.10.0. There are two kinds of deployment, and
+they differ in one important way:
 
 - **A fleet** is several `tokeirad` nodes with a controller. It keeps answering
   during the upgrade. Some calls are held up for a moment while the first new node
@@ -30,10 +30,24 @@ important way:
   on the store, and the next one waits for that. So **the whole service is silent**
   between the old process and the new one.
 
+**Take the releases one at a time.** A release finishes only the upgrade from the one
+before it, and the next release refuses a store on which that isn't finished. So a store
+of 0.9.x goes to 0.10.0 first:
+
+1. Upgrade to 0.10.0. Everything that this page says about an upgrade from 0.9.x is about
+   this step, and "this release" and "the new release" are 0.10.0 in it.
+2. Let 0.10.0 serve until that upgrade [is finished](#6-wait-for-the-end). A process
+   running alone finishes it as soon as every shard answers.
+3. Upgrade [from 0.10.0 to this release](#from-this-release-to-a-later-one).
+
+A fleet keeps answering in both upgrades. A process running alone is silent in each of
+them, for the time that its section names. If you start this release on a store of 0.9.x
+all the same, it says so and ends. It writes nothing, and 0.9.x goes on serving.
+
 Before you begin, know this:
 
 - A store with an older schema than that of 0.9.0 is refused, and nothing is
-  written to it. Upgrade it to 0.9.1 first.
+  written to it. Upgrade it to 0.9.1 first, and then to 0.10.0.
 - If every old process has stopped, a process running alone can
   upgrade the store at once. In a fleet with no old nodes, the first shard offer
   can trigger the upgrade. Take the backup before either start.
@@ -1143,8 +1157,13 @@ of 0.9.x. Connect your clients to the new engine afterwards. See
 
 ## From this release to a later one
 
-Take a backup as before. You don't need to save schedules and Nexus endpoints: this release
-keeps them, and its batch operations, in the store.
+An upgrade from 0.10.0 goes like this too. Take a backup as before. You don't need to save
+schedules and Nexus endpoints: 0.10.0 and later releases keep them, and their batch
+operations, in the store.
+
+**The next upgrade can begin only when the one before it is finished.** A process running
+alone then logs `the upgrade is finished`. In a fleet a controller logs
+`upgrade is finished`, and the text goes away from `/readyz`.
 
 **A fleet:** follow the same steps.
 
@@ -1365,15 +1384,18 @@ and search attributes that the engine and its extensions declare. They do no har
 the next start uses them. A node of a fleet may also have started what a schedule had
 due, as every node does. Never edit a marker by hand.
 
+Where the table has you start 0.9.1 on a store, let 0.10.0 serve the store after it, until
+that upgrade [is finished](#6-wait-for-the-end). Only then start this release.
+
 | Startup refusal | What to do |
 |---|---|
-| The store is older than V136 | Upgrade the store through 0.9.1 first. |
+| The store is older than V136 | Upgrade the store to 0.9.1 first. |
 | Unfinished placement | Stop all writers, including the autoscaler, and wait for every shard lease to expire. Start one 0.9.1 node with the store's shard count. In a fleet keep its controller available. After placement the node needs the controller's routing snapshot within ten seconds to start serving. Keep the other writers stopped until then. The whole service waits, and the time grows with the runs and timers. In a fleet, [check for shards left on stopped nodes](#the-shards-of-a-09x-node-that-has-stopped) before resuming the upgrade. |
 | Unfinished outbound recovery | With runs and no marker, 0.9.1 also refuses to start. Stop all writers, including the autoscaler, and wait for live leases to expire. Pass the same DSQL configuration to both 0.9.1 commands. Without `--config` they use the default configuration. Run `tokeirad storage outbound-recovery --config file:maintenance.toml plan`. Review the plan, then run `tokeirad storage outbound-recovery --config file:maintenance.toml apply --plan-digest <digest> --confirm-stopped-writers` with its digest and the same repairs, if any. Resume an interrupted apply with its original digest. Writers stay stopped for the whole pass, which grows with the number of runs. Then start 0.9.1. |
 | Unfinished CHASM backfill | Start 0.9.1 and let it finish building the current execution pointers. |
 | Unfinished visibility copy | Start 0.9.1 in the deployment's usual mode. A fleet node runs the same copy as a process alone. Nodes starting together share the progress row. Each waits for the copy before serving, for longer with more attributes. The copy itself requires no stop of other 0.9.1 nodes. |
-| A snapshot has unfinished placement | Finish placement on the snapshot with 0.9.1 and take a fresh snapshot. |
-| The preceding data upgrade isn't finished | Finish it with the release that began it. |
+| A snapshot has unfinished placement | Finish placement on the snapshot with 0.9.1 and take a fresh snapshot. This release loads that one directly. |
+| The preceding data upgrade isn't finished | 0.9.x served the store last, or 0.10.0 isn't done with it. Let 0.10.0 serve it until that upgrade [is finished](#6-wait-for-the-end), and then start this release. |
 | The store and process have different shard counts | Set `infrastructure.placement.shard_count` to the count in the error for the store. |
 | A later release has written to the store | Start that release or a newer one. |
 | An embedded engine's store belongs to another cluster | Correct the cluster in the host program's configuration. If you restored a backup, [delete two rows](#an-embedded-engine-on-a-new-cluster). |

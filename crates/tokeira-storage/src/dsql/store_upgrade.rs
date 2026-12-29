@@ -14,6 +14,10 @@ use crate::{
     lease::AUTOSCALER_LEASE_BUNDLE, outbound_upgrade::OUTBOUND_UPGRADE,
 };
 
+/// The end of each advice to serve a store with 0.9.1. This release asks for the finish of
+/// the data version before its own, and only the release that has that version records it.
+pub const THEN_THE_RELEASE_BEFORE: &str = "then serve it with Tokeira 0.10.0 until that upgrade is finished, and only then start this release";
+
 /// A store that cannot safely be served. Only fixed names and counts reach
 /// an operator, never bytes read from the store.
 #[derive(Clone, Copy, Debug, thiserror::Error, PartialEq, Eq)]
@@ -23,17 +27,17 @@ pub enum StoreUpgradeRefusal {
     Snapshot,
     /// A served store predates the first release that can upgrade online.
     #[error(
-        "the store is older than V{MINIMUM_SERVED_VERSION}; serve the store once with Tokeira 0.9.1 first, then start this release"
+        "the store is older than V{MINIMUM_SERVED_VERSION}; serve the store once with Tokeira 0.9.1 first, {THEN_THE_RELEASE_BEFORE}"
     )]
     OlderSchema,
     /// The named conversion has no valid completion record.
     #[error(
-        "the store has an unfinished conversion from before 0.7.0 ({0}). {advice}", advice = conversion_advice(.0)
+        "the store has an unfinished conversion from before 0.7.0 ({0}). {advice}, {THEN_THE_RELEASE_BEFORE}.", advice = conversion_advice(.0)
     )]
     Conversion(&'static str),
-    /// The preceding release still has work to do.
+    /// The preceding release still has work to do, or never served the store.
     #[error(
-        "the upgrade of the store to data version {0} isn't finished; finish it with the release that began it, then start this release"
+        "the upgrade of the store to data version {0} isn't finished; serve the store with Tokeira 0.10.0 until it is, and only then start this release"
     )]
     Unfinished(u32),
     /// Routing with another count could send a run to the wrong owner.
@@ -52,11 +56,11 @@ fn conversion_advice(name: &str) -> &'static str {
     // With runs but no marker, 0.9.1 itself refuses until the reviewed plan has run
     // (crates/tokeira-storage/src/dsql/run_repository/outbound_upgrade.rs:255-268 @ v0.9.1).
     if name == "outbound recovery" {
-        "With Tokeira 0.9.1, stop all writers, run tokeirad storage outbound-recovery plan and review it, then run or resume tokeirad storage outbound-recovery apply. Start 0.9.1 before starting this release."
+        "With Tokeira 0.9.1, stop all writers, run tokeirad storage outbound-recovery plan and review it, then run or resume tokeirad storage outbound-recovery apply. Serve the store once with Tokeira 0.9.1 after that"
     } else {
         // Only a server of 0.9.1 converts, while it starts (for the visibility copy,
         // crates/tokeira-engine/src/lib.rs:3491 @ v0.9.1). Its `tkr schema setup` doesn't.
-        "Serve the store once with Tokeira 0.9.1 first, then start this release."
+        "Serve the store once with Tokeira 0.9.1 first"
     }
 }
 
@@ -354,19 +358,34 @@ mod tests {
     }
 
     #[test]
-    fn an_older_store_is_served_once_with_the_release_before() {
+    fn an_older_store_is_served_by_each_release_in_turn() {
+        assert_eq!(DATA_VERSION, DataVersion(2), "0.10.0 has version 1");
         for refusal in [
             StoreUpgradeRefusal::OlderSchema,
+            StoreUpgradeRefusal::Conversion("outbound recovery"),
             StoreUpgradeRefusal::Conversion("placement"),
             StoreUpgradeRefusal::Conversion("CHASM backfill"),
             StoreUpgradeRefusal::Conversion("visibility copy"),
         ] {
             let message = refusal.to_string();
+            let (before, after) = message
+                .split_once("erve the store once with Tokeira 0.9.1 ")
+                .expect(&message);
+            assert!(!before.contains("0.10.0"), "{message}");
             assert!(
-                message.contains("erve the store once with Tokeira 0.9.1 first"),
+                after.contains(
+                    ", then serve it with Tokeira 0.10.0 until that upgrade is finished, \
+                     and only then start this release"
+                ),
                 "{message}"
             );
         }
+        // 0.9.1 left the store, or 0.10.0 isn't done.
+        assert_eq!(
+            StoreUpgradeRefusal::Unfinished(1).to_string(),
+            "the upgrade of the store to data version 1 isn't finished; serve the store with \
+             Tokeira 0.10.0 until it is, and only then start this release"
+        );
     }
 
     #[test]

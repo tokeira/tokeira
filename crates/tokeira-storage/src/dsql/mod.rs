@@ -76,7 +76,7 @@ pub use run_repository::*;
 pub use schedule::*;
 pub use schema_compatibility::*;
 pub use shared_forms::*;
-pub use store_upgrade::{StoreUpgradeRefusal, check_store_upgrade};
+pub use store_upgrade::{StoreUpgradeRefusal, THEN_THE_RELEASE_BEFORE, check_store_upgrade};
 pub use task_queue_config::*;
 pub use validation::*;
 pub use worker_compute_repository::*;

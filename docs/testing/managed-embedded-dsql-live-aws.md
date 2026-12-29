@@ -81,7 +81,8 @@ Review the plan, then run `tokeirad storage outbound-recovery apply
 the same repairs, if any. Resume an interrupted apply with its original digest.
 Writers stay stopped until it finishes. The time depends on the number of runs.
 
-Start 0.9.1 to finish the other conversions before starting this release. If startup
+Start 0.9.1 to finish the other conversions. Then serve the store with 0.10.0
+until that upgrade is finished, and only then start this release. If startup
 reports a shard count mismatch, set `infrastructure.placement.shard_count`
 to the recorded count. Never edit the markers to bypass a refusal.
 

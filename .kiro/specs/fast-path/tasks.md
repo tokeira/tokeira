@@ -46,7 +46,7 @@ The order follows two risks:
   - [x] 2.2 Add `crates/tokeira-storage/src/fast_path.rs`: `FastPathStore`, `Append`, `AppendError` and the row types,
     with the limits on bytes and rows.
     - _Requirements: 7.1, 8.4, 9.2, 14.7_
-  - [ ] 2.3 Implement it for DSQL in `src/dsql/fast_path.rs` by the design's rules for statements: owner check inside
+  - [x] 2.3 Implement it for DSQL in `src/dsql/fast_path.rs` by the design's rules for statements: owner check inside
     the key arrays, no `RETURNING`, plain inserts, trimming by range, each row named once, and a unique violation told
     apart by its constraint.
     - _Requirements: 7.1, 7.2, 7.3, 9.2, 9.7_

@@ -23,6 +23,7 @@ pub mod control_lease;
 #[cfg(any(test, feature = "dsql-integration"))]
 pub mod control_lease_state_for_tests;
 pub(crate) mod convert;
+pub mod fast_path;
 pub(crate) mod key_codec;
 #[cfg(all(test, feature = "dsql-integration"))]
 mod large_value_tests;
@@ -64,6 +65,7 @@ pub use config::*;
 pub use connection::*;
 pub use connection_factory::*;
 pub use control_lease::*;
+pub use fast_path::DsqlFastPathStore;
 pub use migration::*;
 pub use namespace::*;
 pub use nexus_endpoint::*;

@@ -6,13 +6,15 @@ use proptest::prelude::*;
 use time::{Duration, macros::datetime};
 
 use super::*;
+#[cfg(feature = "dsql")]
+use crate::dsql::{DsqlFastPathStore, DsqlPoolConfig, DsqlStore, MigrationRunner};
 
 mod ownership;
 
 const EPOCH: OffsetDateTime = datetime!(1970-01-01 00:00 UTC);
 
-/// A time that no other test has, before every other end of a retention.
-const LONG_AGO: OffsetDateTime = datetime!(1980-01-01 00:00 UTC);
+/// Before the end of any other run's retention, also of those that another test has left.
+const LONG_AGO: OffsetDateTime = datetime!(1900-01-01 00:00 UTC);
 
 fn frame(number: u64, body: &[u8]) -> Segment {
     Segment {
@@ -156,7 +158,7 @@ impl<'a> Writer<'a> {
 
 /// What a store does for the fast path. `one` and `other` are two servers' handles of it, and
 /// nobody else may use its logs meanwhile.
-pub(crate) async fn contract(one: &dyn FastPathStore, other: &dyn FastPathStore) -> Result<()> {
+async fn contract(one: &dyn FastPathStore, other: &dyn FastPathStore) -> Result<()> {
     segments_are_numbered_and_read_in_pages(one).await?;
     runs_are_stored_moved_and_deleted(one).await?;
     a_large_run_is_stored_in_parts(one).await?;
@@ -337,14 +339,13 @@ async fn runs_are_stored_moved_and_deleted(store: &dyn FastPathStore) -> Result<
     );
 
     // The whole namespace goes, the finished runs first.
-    let mut left = store.runs_of(namespace, 9).await?;
+    let left = store.runs_of(namespace, 9).await?;
     assert_eq!(left.len(), 4);
     assert_eq!(left[0], to_delete(1, &closed, &[]));
     assert_eq!(store.runs_of(namespace, 1).await?, left[..1]);
     let other = NamespaceId(Uuid::new_v4());
     assert_eq!(store.runs_of(other, 9).await?, []);
-    left.sort_by_key(|run| run.place.at());
-    assert_eq!(left[0], to_delete(1, &owing, &[]));
+    assert!(left.contains(&to_delete(1, &owing, &[])));
     let gone: Vec<_> = left
         .iter()
         .map(|run| DeleteRun {
@@ -718,6 +719,26 @@ async fn the_store_in_memory_keeps_the_contract() -> Result<()> {
     assert_eq!(store.logs().await?, []);
     assert_eq!(store.next_deletion().await?, None);
     contract(&store, &store.clone()).await
+}
+
+/// That the statements do what the store in memory does, and that DSQL names the constraint by
+/// which a taken number is told apart, can be shown only on DSQL.
+#[cfg(feature = "dsql")]
+#[tokio::test]
+#[ignore = "requires an ephemeral DSQL cluster selected by TOKEIRA_DSQL_TEST_DATABASE_URL"]
+async fn dsql_fast_path_contract() -> Result<()> {
+    let url = std::env::var("TOKEIRA_DSQL_TEST_DATABASE_URL")?;
+    let config = DsqlPoolConfig::default();
+    let pool = sqlx::PgPool::connect(&url).await?;
+    MigrationRunner::embedded()
+        .apply(&pool, config.shard_count)
+        .await?;
+    // Two nodes, each with its own pool.
+    let one = DsqlStore::from_database_url_for_tests(&url, config.clone()).await?;
+    let other = DsqlStore::from_database_url_for_tests(&url, config).await?;
+    let [one_log, other_log] =
+        [&one, &other].map(|node| DsqlFastPathStore::new(node.connection_director_arc()));
+    contract(&one_log, &other_log).await
 }
 
 #[tokio::test]

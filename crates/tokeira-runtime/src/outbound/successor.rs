@@ -185,12 +185,17 @@ impl<R: RunRepository + 'static> Executor for Recovery<R> {
                 drop(_exclusive);
                 // A durable publication descriptor remains if the reply is lost or
                 // this bookkeeping fails; retirement of the intent cannot lose it.
-                repo.complete_run_preparation(token, attempt.fence).await?;
-                owner
-                    .read()
-                    .expect("shard owner lock poisoned")
-                    .timer_wake
-                    .published(intent.source_home, &state);
+                let completed = repo.complete_run_preparation(token, attempt.fence).await;
+                // Once the descriptor is gone, nobody comes back for this run. So its
+                // timers are announced even if this answer was lost.
+                if crate::errors::may_be_written(&completed) {
+                    owner
+                        .read()
+                        .expect("shard owner lock poisoned")
+                        .timer_wake
+                        .published(intent.source_home, &state);
+                }
+                completed?;
                 publisher
                     .publish(state.run_key, intent.source_home, &dispatch)
                     .await
@@ -239,16 +244,21 @@ impl<R: RunRepository + 'static> Recovery<R> {
         }
         drop(exclusive);
         attempt.validate(&self.owner)?;
-        self.repo
+        let completed = self
+            .repo
             .complete_run_preparation(token, attempt.fence)
-            .await?;
-        if let LoadedRun::Existing(state) = &loaded {
+            .await;
+        // The descriptor can be gone although this answer was lost.
+        if let LoadedRun::Existing(state) = &loaded
+            && crate::errors::may_be_written(&completed)
+        {
             self.owner
                 .read()
                 .expect("shard owner lock poisoned")
                 .timer_wake
                 .published(home, state);
         }
+        completed?;
         Ok(())
     }
 }

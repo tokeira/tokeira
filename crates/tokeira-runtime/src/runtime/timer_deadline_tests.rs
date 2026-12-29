@@ -76,8 +76,14 @@ pub(super) fn start<R: RunRepository + 'static>(
     request
 }
 
-async fn timer_deadline(insert_asleep: bool, delayed: bool) {
-    let (store, runtime) = fixture().await;
+async fn timer_deadline(insert_asleep: bool, delayed: bool, lost_answer: bool) {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let store = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let runtime = fixture_on(store.clone(), clock).await;
+    // The next commit is applied, and its caller gets an error.
+    let lose_answer = || *store.fail.lock().unwrap() = lost_answer.then_some(Point::Committed);
     let request = start(&runtime, delayed);
     let run = request.run_key;
     let queue = QueueKey {
@@ -88,8 +94,12 @@ async fn timer_deadline(insert_asleep: bool, delayed: bool) {
         build_id: None,
     };
     let install = async {
-        runtime.start_workflow(request).await.unwrap();
-        if !delayed {
+        if delayed {
+            lose_answer();
+            let started = runtime.start_workflow(request).await;
+            assert_eq!(started.is_err(), lost_answer);
+        } else {
+            runtime.start_workflow(request).await.unwrap();
             let task = runtime
                 .poll_workflow_task(
                     queue.clone(),
@@ -106,7 +116,9 @@ async fn timer_deadline(insert_asleep: bool, delayed: bool) {
                 timer_id: "deadline".into(),
                 fire_at: complete.now + Duration::milliseconds(200),
             }];
-            runtime.complete_workflow_task(complete).await.unwrap();
+            lose_answer();
+            let completed = runtime.complete_workflow_task(complete).await;
+            assert_eq!(completed.is_err(), lost_answer);
         }
     };
     let mut install = Some(install);
@@ -162,17 +174,28 @@ async fn timer_deadline(insert_asleep: bool, delayed: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn timer_tracked_before_sleep_fires_at_deadline() {
-    Box::pin(timer_deadline(false, false)).await;
+    Box::pin(timer_deadline(false, false, false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn timer_committed_while_asleep_fires_at_deadline() {
-    Box::pin(timer_deadline(true, false)).await;
+    Box::pin(timer_deadline(true, false, false)).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn start_delay_committed_while_asleep_fires_at_deadline() {
-    Box::pin(timer_deadline(true, true)).await;
+    Box::pin(timer_deadline(true, true, false)).await;
+}
+
+// The store has the timer, and only the commit that wrote it knows of it.
+#[tokio::test(start_paused = true)]
+async fn a_timer_fires_at_its_deadline_although_its_commit_answered_with_an_error() {
+    Box::pin(timer_deadline(true, false, true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_start_delay_ends_at_its_deadline_although_the_start_answered_with_an_error() {
+    Box::pin(timer_deadline(true, true, true)).await;
 }
 
 async fn retry_delivery(pause: bool) {
@@ -381,7 +404,8 @@ async fn retry_pause_rule_publishes_nothing() {
     Box::pin(retry_delivery(true)).await;
 }
 
-async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
+/// `lost` is where the store does its part and answers with an error, once.
+async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool, lost: Option<Point>) {
     let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
     let store = Arc::new(repair_tests::Repo::with_inner(
         InMemoryStore::default().with_clock(clock.clone()),
@@ -470,7 +494,9 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
                 result: Payloads::default(),
             },
         }];
-        runtime.complete_workflow_task(complete).await.unwrap();
+        *store.fail.lock().unwrap() = lost;
+        let completed = runtime.complete_workflow_task(complete).await;
+        assert_eq!(completed.is_err(), lost == Some(Point::Committed));
         let next = runtime
             .poll_workflow_task(
                 queue,
@@ -486,6 +512,7 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
         };
         assert!(state.workflow_start_delay.is_some());
         assert!(runtime.clock.now() < first.started_time + Duration::seconds(3));
+        assert_eq!(*store.fail.lock().unwrap(), None, "the answer was lost");
         cancel.cancel();
     };
     tokio::join!(scanner, check);
@@ -495,25 +522,66 @@ async fn successor_deadline(kind: u8, prepared: bool, lost_reply: bool) {
 #[tokio::test(start_paused = true)]
 async fn successor_backoffs_wake_from_atomic_commits() {
     for kind in 0..3 {
-        Box::pin(successor_deadline(kind, false, false)).await;
+        Box::pin(successor_deadline(kind, false, false, None)).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn prepared_successor_backoffs_wake_after_visibility() {
     for kind in 0..3 {
-        Box::pin(successor_deadline(kind, true, false)).await;
+        Box::pin(successor_deadline(kind, true, false, None)).await;
     }
 }
 
 #[tokio::test(start_paused = true)]
 async fn reconciled_preparation_wakes_after_lost_publication_reply() {
-    Box::pin(successor_deadline(0, true, true)).await;
+    Box::pin(successor_deadline(0, true, true, None)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn successor_backoffs_wake_although_the_closing_commit_answered_with_an_error() {
+    for kind in 0..3 {
+        Box::pin(successor_deadline(
+            kind,
+            false,
+            false,
+            Some(Point::Committed),
+        ))
+        .await;
+    }
+}
+
+// The end of a publication removes the last row by which recovery would find the new
+// run. A lost answer to it must not lose the run's timers.
+#[tokio::test(start_paused = true)]
+async fn prepared_successor_backoffs_wake_although_the_end_answered_with_an_error() {
+    for lost_publication in [false, true] {
+        Box::pin(successor_deadline(
+            0,
+            true,
+            lost_publication,
+            Some(Point::Completed),
+        ))
+        .await;
+    }
 }
 
 #[tokio::test(start_paused = true)]
 async fn reset_publication_wakes_preserved_timer() {
-    let (store, runtime) = fixture().await;
+    Box::pin(reset_deadline(false)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_reset_wakes_preserved_timer_although_its_end_answered_with_an_error() {
+    Box::pin(reset_deadline(true)).await;
+}
+
+async fn reset_deadline(lost_answer: bool) {
+    let clock: Arc<dyn Clock> = Arc::new(TestClock::new());
+    let store = Arc::new(Repo::with_inner(
+        InMemoryStore::default().with_clock(clock.clone()),
+    ));
+    let runtime = fixture_on(store.clone(), clock).await;
     let request = start(&runtime, false);
     let queue = QueueKey {
         namespace_id: request.namespace_id,
@@ -546,6 +614,21 @@ async fn reset_publication_wakes_preserved_timer() {
         .unwrap()
         .workflow_task
         .unwrap();
+    // The base run gives the timer up again. So only the reset's own announcement can
+    // wake the scanner for it.
+    let mut complete = completion_inline_tests::completion(&second, false);
+    complete.now = runtime.clock.now();
+    complete.request.received_at = complete.now;
+    complete.commands = vec![WorkflowCommand::CancelTimer {
+        timer_id: "preserved".into(),
+    }];
+    runtime.complete_workflow_task(complete).await.unwrap();
+    runtime
+        .shard_owner
+        .read()
+        .unwrap()
+        .timer_wake
+        .take_changed();
     let cancel = CancellationToken::new();
     let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
     let scanner = crate::scanner::run_timer_scanner_with_submit(
@@ -578,11 +661,12 @@ async fn reset_publication_wakes_preserved_timer() {
     })
     .await;
     let check = Box::pin(async {
+        *store.fail.lock().unwrap() = lost_answer.then_some(Point::Completed);
         let reset = runtime
             .reset_workflow(
                 tokeira_types::ExecutionRef {
                     namespace_id: request.namespace_id,
-                    workflow_id: request.workflow_id,
+                    workflow_id: request.workflow_id.clone(),
                     run_id: Some(request.run_id),
                 },
                 tokeira_kernel::ResetRequest {
@@ -599,10 +683,15 @@ async fn reset_publication_wakes_preserved_timer() {
                     now: runtime.clock.now(),
                 },
             )
+            .await;
+        assert_eq!(reset.is_err(), lost_answer);
+        let run = store
+            .find_latest_run(request.namespace_id, &request.workflow_id)
             .await
+            .unwrap()
             .unwrap();
-        let LoadedRun::Existing(state) = store.load_run(reset.successor_run_key).await.unwrap()
-        else {
+        assert_ne!(run, first.run_key);
+        let LoadedRun::Existing(state) = store.load_run(run).await.unwrap() else {
             panic!("reset run")
         };
         assert!(state.timers.contains_key("preserved"));
@@ -617,14 +706,14 @@ async fn reset_publication_wakes_preserved_timer() {
                 .await
                 .unwrap()
                 .iter()
-                .any(|row| row.run_key == reset.successor_run_key),
+                .any(|row| row.run_key == run),
             "reset must publish timer rows reconstructed from its prefix"
         );
         let fired = tokio::time::timeout(std::time::Duration::from_secs(1), received.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(fired, reset.successor_run_key);
+        assert_eq!(fired, run);
         assert!(
             store
                 .read_history_to_end(fired, 0)

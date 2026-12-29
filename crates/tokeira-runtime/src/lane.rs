@@ -3455,6 +3455,7 @@ where
         if nobody_waits() {
             break;
         }
+        let mut timer_due = effects.timer_due;
         let commit_result = if replacement.is_some() || successor_start.is_some() {
             // Temporal rejects a completion whose new run cannot be set up:
             // workflow_task_completed_handler.go:1137-1146, 1466-1481 @ v1.32.0.
@@ -3472,46 +3473,43 @@ where
             crate::signal_backlinks::record_new_run(&mut successor);
             successor.growth_limits = transition.growth_limits;
             let successor_effects = successor_effects(&successor);
+            timer_due = timer_due
+                .into_iter()
+                .chain(successor_effects.timer_due)
+                .min();
             // Select the boxed store future before awaiting it. Each pair
             // result owns two inline states; separate await branches would
             // retain extra large result temporaries on the polling stack.
             let pair = pair_commit(repo, run_key, &transition, successor, outbound, &fence);
-            match pair
-                .await
-                .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
-            {
-                PairCommitResult::Applied {
+            match pair.await {
+                Err(error) => Err(error),
+                Ok(PairCommitResult::Applied {
                     closing_state,
                     successor_state,
-                } => {
-                    if let Some(due) = successor_effects.timer_due {
-                        shard_owner
-                            .read()
-                            .expect("shard owner lock poisoned")
-                            .timer_wake
-                            .changed(execution_home_bundle, due);
-                    }
+                }) => {
                     *successor_effect =
                         Some(committed_successor(successor_state, successor_effects));
-                    CommitResult::Applied {
+                    Ok(CommitResult::Applied {
                         new_state: closing_state,
-                    }
+                    })
                 }
-                PairCommitResult::Conflict { reason } => {
+                Ok(PairCommitResult::Conflict { reason }) => {
                     if replacement.is_some() {
                         // The facade must re-resolve the workflow ID; retrying
                         // this incumbent cannot recover a moved current pointer.
                         cache.evict(run_key);
                         return Ok(LaneOutcome::bare(CommitResult::Conflict { reason }));
                     }
-                    CommitResult::Conflict { reason }
+                    Ok(CommitResult::Conflict { reason })
                 }
-                PairCommitResult::Duplicate => CommitResult::Duplicate,
-                PairCommitResult::SizeRefused => {
+                Ok(PairCommitResult::Duplicate) => Ok(CommitResult::Duplicate),
+                Ok(PairCommitResult::SizeRefused) => {
+                    // The refused pair wrote nothing, so the new run has no timer yet.
+                    timer_due = effects.timer_due;
                     if replacement.is_some() {
-                        // The refused pair wrote nothing. This is the sole
-                        // replacement fallback: commit the terminate here, then
-                        // let the facade start after the old run's close effects.
+                        // This is the sole replacement fallback: commit the terminate
+                        // here, then let the facade start after the old run's close
+                        // effects.
                         // For an outbound child, a size refusal wrote neither run:
                         // the legacy terminate keeps the source guard, and
                         // discovery creates the child on its next attempt.
@@ -3524,7 +3522,6 @@ where
                             fence,
                         )
                         .await
-                        .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
                     } else {
                         // The store keeps the new run's start with the close. That takes
                         // room, so the children's rows may no longer fit beside it.
@@ -3537,9 +3534,7 @@ where
                             execution_home_bundle,
                             shard_owner,
                         );
-                        successor_fallback(repo, run_key, transition, start, fence)
-                            .await
-                            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
+                        successor_fallback(repo, run_key, transition, start, fence).await
                     }
                 }
             }
@@ -3553,7 +3548,6 @@ where
                 fence,
             )
             .await
-            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
         } else {
             single_commit(
                 repo,
@@ -3569,21 +3563,33 @@ where
                 attempts,
             ))
             .await
-            .map_err(|error| crate::errors::lease_loss(error, shard_owner))?
         };
-        match commit_result {
+        // Nobody else tells the scanner of these timers. An error can hide a commit that was
+        // applied, and announcing a timer that isn't there costs one look.
+        if let Some(due) = timer_due
+            && crate::errors::may_be_written(&commit_result)
+            && !matches!(
+                &commit_result,
+                Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. })
+            )
+        {
+            shard_owner
+                .read()
+                .expect("shard owner lock poisoned")
+                .timer_wake
+                .changed(execution_home_bundle, due);
+        }
+        if commit_result.is_err() {
+            // The cached image may be behind the store now. The kernel would refuse the
+            // new timer on it as unknown, and a refusal reads nothing again.
+            cache.evict(run_key);
+        }
+        match commit_result.map_err(|error| crate::errors::lease_loss(error, shard_owner))? {
             CommitResult::Applied { new_state } => {
                 if effects.fabricated_activity_start {
                     runtime_metrics::record_activity_task_started(
                         tokeira_observability::OutcomeLabel::Success,
                     );
-                }
-                if let Some(due) = effects.timer_due {
-                    shard_owner
-                        .read()
-                        .expect("shard owner lock poisoned")
-                        .timer_wake
-                        .changed(execution_home_bundle, due);
                 }
                 cache.insert(run_key, LoadedRun::Existing(new_state.clone()));
                 if attempts > 0 {
@@ -4265,6 +4271,7 @@ mod tests {
     mod heartbeat;
     mod outbound_publication;
     mod reset_reapply_updates;
+    mod timer_announcements;
     use std::{
         collections::{BTreeMap, HashMap, VecDeque},
         future::poll_fn,
@@ -4574,21 +4581,34 @@ mod tests {
         release: oneshot::Receiver<()>,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum CommitBehavior {
         Applied,
         Conflict,
+        /// Another run has the workflow ID.
+        CurrentConflict,
         Duplicate,
         Error,
+        FenceLost,
     }
 
-    #[derive(Clone, Copy)]
+    #[derive(Clone, Copy, Debug)]
     enum PairBehavior {
         Applied,
         Conflict,
         Duplicate,
         Error,
+        FenceLost,
         SizeRefused,
+    }
+
+    fn fence_lost() -> anyhow::Error {
+        tokeira_storage::LeaseFenceLost {
+            home: ShardId(0),
+            epoch: ShardEpoch::ZERO,
+            found: None,
+        }
+        .into()
     }
 
     impl MockRepo {
@@ -4748,6 +4768,7 @@ mod tests {
                 }),
                 PairBehavior::Duplicate => Ok(PairCommitResult::Duplicate),
                 PairBehavior::Error => Err(anyhow!("injected pair rejection")),
+                PairBehavior::FenceLost => Err(fence_lost()),
                 PairBehavior::SizeRefused => Ok(PairCommitResult::SizeRefused),
             }
         }
@@ -4888,8 +4909,14 @@ mod tests {
                 CommitBehavior::Conflict => Ok(CommitResult::Conflict {
                     reason: "conflict".to_string(),
                 }),
+                CommitBehavior::CurrentConflict => Ok(CommitResult::CurrentExecutionConflict {
+                    existing_run_key: RunKey::new(),
+                    existing_open: true,
+                    request_ids: Vec::new(),
+                }),
                 CommitBehavior::Duplicate => Ok(CommitResult::Duplicate),
                 CommitBehavior::Error => Err(anyhow!("commit failed")),
+                CommitBehavior::FenceLost => Err(fence_lost()),
             }
         }
 

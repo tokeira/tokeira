@@ -101,6 +101,13 @@ pub(crate) fn lease_loss(error: anyhow::Error, owner: &RwLock<ShardOwner>) -> an
     NotShardOwner::local(lost.home, current_epoch).into()
 }
 
+/// Whether the store may hold what a write with this answer wrote. Only a lost fence
+/// says that it holds nothing: any other error can come after the commit, for example
+/// because the connection broke before the answer arrived. An `Ok` counts as written.
+pub(crate) fn may_be_written<T>(answer: &anyhow::Result<T>) -> bool {
+    !matches!(answer, Err(error) if error.is::<LeaseFenceLost>())
+}
+
 /// The exact workflow run selected for deletion no longer exists.
 ///
 /// This is distinct from a generic storage failure so the edge can preserve

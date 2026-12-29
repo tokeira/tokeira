@@ -37,6 +37,8 @@ pub(crate) enum Point {
     Prepared,
     /// After a publication, also one that found a conflict.
     Published,
+    /// After a published run's preparation was removed.
+    Completed,
     ActivityObservation,
 }
 
@@ -712,7 +714,9 @@ impl RunRepository for Repo {
         token: tokeira_storage::PreparationToken,
         fence: tokeira_storage::WriteFence,
     ) -> anyhow::Result<bool> {
-        self.inner.complete_run_preparation(token, fence).await
+        let completed = self.inner.complete_run_preparation(token, fence).await?;
+        self.hit(Point::Completed).await?;
+        Ok(completed)
     }
 
     async fn commit_successor_fallback(
@@ -881,9 +885,12 @@ impl RunRepository for Repo {
                 reason: "injected lost race".into(),
             });
         }
-        self.inner
+        let result = self
+            .inner
             .commit_transition_pair(run_key, closing, successor_run_key, successor, fence)
-            .await
+            .await?;
+        self.hit(Point::Committed).await?;
+        Ok(result)
     }
 
     fn recovery_is_empty(&self) -> bool {

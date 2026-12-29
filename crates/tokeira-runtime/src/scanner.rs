@@ -382,8 +382,9 @@ impl TimerWake {
             .set_hint_gate(gate, "timer_deadline", "TimerPass::run_once");
     }
 
-    /// Announce only visible, committed timers. Preparation completion must precede
-    /// this call because listings hide timers belonging to an unfinished publication.
+    /// Announce timers that are in the store, or may be because the commit's answer was
+    /// lost. Preparation completion must precede this call because listings hide timers
+    /// belonging to an unfinished publication.
     pub(crate) fn changed(&self, shard: ShardId, due: OffsetDateTime) {
         let mut changed = self.changed.lock().expect("timer wake lock poisoned");
         changed
@@ -397,6 +398,11 @@ impl TimerWake {
         );
     }
 
+    /// Take what was announced since the scanner last did.
+    pub(crate) fn take_changed(&self) -> BTreeMap<ShardId, OffsetDateTime> {
+        std::mem::take(&mut *self.changed.lock().expect("timer wake lock poisoned"))
+    }
+
     /// Reconstruct the wake after a prepared run becomes visible to listings.
     /// This also repairs a lost publication reply without trusting its dispatch ops.
     pub(crate) fn published(&self, shard: ShardId, state: &tokeira_kernel::WorkflowState) {
@@ -406,7 +412,8 @@ impl TimerWake {
     }
 }
 
-/// Capture timer hints before consuming a transition; announce them only on Applied.
+/// Capture timer hints before consuming a transition; announce them on every answer but
+/// one that says that nothing was written.
 pub(crate) fn earliest_timer_write(ops: &[tokeira_kernel::TimerOp]) -> Option<OffsetDateTime> {
     ops.iter()
         .filter_map(|op| match op {
@@ -547,9 +554,7 @@ impl TimerPass {
                     failed: BTreeSet::new(),
                 });
             }
-            for (shard, due) in
-                std::mem::take(&mut *wake.changed.lock().expect("timer wake lock poisoned"))
-            {
+            for (shard, due) in wake.take_changed() {
                 if let Some(scan) = self.scans.get_mut(&shard) {
                     scan.restart = Some(scan.restart.map_or(due, |old| old.min(due)));
                 }

@@ -464,14 +464,19 @@ impl<R: RunRepository + 'static> TokeiraRuntime<R> {
                 drop(exclusive);
                 publisher.announce_outbound(state.run_key, token.home, added);
                 publisher.track_visible_activity_eligibility(&state, &attempt);
-                repo.complete_run_preparation(token.clone(), attempt.fence)
-                    .await
-                    .map_err(|error| crate::errors::lease_loss(error, &owner))?;
-                owner
-                    .read()
-                    .expect("shard owner lock poisoned")
-                    .timer_wake
-                    .published(token.home, &state);
+                let completed = repo
+                    .complete_run_preparation(token.clone(), attempt.fence)
+                    .await;
+                // Once the descriptor is gone, nobody comes back for this run. So its
+                // timers are announced even if this answer was lost.
+                if crate::errors::may_be_written(&completed) {
+                    owner
+                        .read()
+                        .expect("shard owner lock poisoned")
+                        .timer_wake
+                        .published(token.home, &state);
+                }
+                completed.map_err(|error| crate::errors::lease_loss(error, &owner))?;
                 publisher.publish(state.run_key, token.home, &[]).await?;
                 Ok(reset_result(&state))
             })

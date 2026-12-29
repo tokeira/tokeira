@@ -15,7 +15,7 @@ The order follows the risk:
 
 ## Tasks
 
-- [ ] 1. Cheaper looks and two repairs
+- [x] 1. Cheaper looks and two repairs
   - [x] 1.1 Read the last row of a stream of outgoing work with one plain statement, and open a transaction only if
     there is a row: `do_read_operation_page` and `do_read_intent_page` in `run_repository/outbound.rs`,
     `do_published_preparations` in `run_repository/preparation/reconcile.rs`.
@@ -27,7 +27,7 @@ The order follows the risk:
     (`crates/tokeira-runtime/src/task_queue_config.rs`). A refresh that finds it raised is thrown away. Test a refresh
     that overlaps a local write, a removal included.
     - _Requirements: 2.1_
-  - [ ] 1.4 Announce a commit's timers on every answer but a certain conflict (`crates/tokeira-runtime/src/lane.rs`),
+  - [x] 1.4 Announce a commit's timers on every answer but a certain conflict (`crates/tokeira-runtime/src/lane.rs`),
     those of the next run included. Test a commit that is applied and answers with an error.
     - _Requirements: 2.1, 2.2_
 

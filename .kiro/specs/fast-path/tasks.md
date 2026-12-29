@@ -17,7 +17,7 @@ The order follows two risks:
 
 ## Tasks
 
-- [ ] 1. Groundwork in the existing crates
+- [x] 1. Groundwork in the existing crates
   - [x] 1.1 Add `RunKey::on_fast_path` and `is_on_fast_path` to `crates/tokeira-types/src/ids.rs`. Test that no key that
     `RunKey::derive` can make carries the mark.
     - _Requirements: 1.9_
@@ -34,7 +34,7 @@ The order follows two risks:
     outgoing calls that the prototype uses. Take from the prototype's changes to `tokeira-runtime`, `tokeira-edge` and
     `tokeira-storage` only what the new crate needs, and document each item that becomes public.
     - _Requirements: 5.1, 12.1, 12.2, 12.4_
-  - [ ] 1.5 Let a `StartLimit` be built with other measurements than the normal engine's, and add the one from a
+  - [x] 1.5 Let a `StartLimit` be built with other measurements than the normal engine's, and add the one from a
     request's arrival to the hand-over to the writer. The normal engine's limit and its tests don't change.
     - _Requirements: 13.1_
 

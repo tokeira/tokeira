@@ -29,6 +29,12 @@
 //!   `ErrCacheFull` shape (`common/cache/lru.go @ v1.32.0`, unchanged from
 //!   v1.31.0).
 //!
+//! The fast path, which keeps its runs itself, has a [`StartLimit`] of its own
+//! ([`spawn_for_fast_path`]). It follows the same rule from the fast path's own
+//! measurements: its appends in place of the commits, and in place of the wait
+//! for a slot the time from a request's arrival until its change is handed to
+//! the writer. Everything below holds for both limits.
+//!
 //! # Invariants
 //!
 //! - An engine that keeps up refuses no start: a first limit needs a load
@@ -65,6 +71,8 @@ mod signals;
 mod tick;
 
 #[cfg(test)]
+mod fast_path_tests;
+#[cfg(test)]
 mod rule_tests;
 #[cfg(test)]
 mod signals_tests;
@@ -81,8 +89,8 @@ use std::{
     time::Duration,
 };
 
-pub use signals::{ACTIVATION_WAIT, LatencySpec, SignalReading};
-pub use tick::spawn;
+pub use signals::{ACTIVATION_WAIT, HAND_OVER, LatencySpec, SignalReading};
+pub use tick::{spawn, spawn_for_fast_path};
 
 /// One tick: the load signals are read and the rule runs once a second.
 pub(crate) const TICK: Duration = Duration::from_secs(1);

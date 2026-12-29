@@ -116,18 +116,33 @@ pub(crate) const PERMIT_WAIT: LatencySpec = LatencySpec {
     minimum: Duration::from_millis(300),
     ceiling: Duration::from_millis(400),
 };
+/// How long a request of the fast path takes from its arrival until its change is handed
+/// to the writer.
+///
+/// The fast path's appends stay short under a load that is too much for it, because the
+/// work waits before them: past what the prototype's machine could do, an append took
+/// 12.6 ms and a workflow 3.6 seconds. The bounds are those of the wait for a connection.
+/// Both are waits in front of a write, which are over almost at once on a server that
+/// keeps up.
+pub const HAND_OVER: LatencySpec = LatencySpec {
+    name: "hand_over",
+    minimum: PERMIT_WAIT.minimum,
+    ceiling: PERMIT_WAIT.ceiling,
+};
 /// Failed durable commits over durable commits.
 pub(crate) const COMMIT_FAILURES: &str = "commit_failures";
 
 /// The number of readings a tick takes: the scheduling delay's and the four
 /// load signals'.
 pub(crate) const SIGNALS: usize = 5;
+/// The number of readings a tick of the fast path takes.
+pub(crate) const FAST_PATH_SIGNALS: usize = 4;
 
 /// One signal's reading for one tick.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SignalReading {
     /// `scheduling_delay`, `activation_wait`, `commit_time`, `permit_wait` or
-    /// `commit_failures`.
+    /// `commit_failures`; on the fast path also `hand_over`.
     pub signal: &'static str,
     /// Seconds for a latency, a ratio for `commit_failures`; `None` when there
     /// is too little to measure.
@@ -211,6 +226,43 @@ impl LoadSignals {
             self.permit_wait.read(&measurements.permit_wait),
             self.commit_failures
                 .read(measurements.commits, measurements.failed_commits),
+        ]
+    }
+}
+
+/// The same for the fast path. It has no activation slots, and its commits are its
+/// appends.
+#[derive(Debug)]
+pub(crate) struct FastPathSignals {
+    hand_over: LatencySignal,
+    commit_time: LatencySignal,
+    permit_wait: LatencySignal,
+    commit_failures: ErrorRatioSignal,
+}
+
+impl FastPathSignals {
+    pub(crate) fn new() -> Self {
+        Self {
+            hand_over: LatencySignal::new(HAND_OVER),
+            commit_time: LatencySignal::new(COMMIT_TIME),
+            permit_wait: LatencySignal::new(PERMIT_WAIT),
+            commit_failures: ErrorRatioSignal::default(),
+        }
+    }
+
+    /// One tick's readings, in a fixed order. Of `appends` only what the store measures
+    /// is read.
+    pub(crate) fn read(
+        &mut self,
+        hand_over: &WorkCounts,
+        appends: &Measurements,
+    ) -> [SignalReading; FAST_PATH_SIGNALS] {
+        [
+            self.hand_over.read(hand_over),
+            self.commit_time.read(&appends.commit_time),
+            self.permit_wait.read(&appends.permit_wait),
+            self.commit_failures
+                .read(appends.commits, appends.failed_commits),
         ]
     }
 }

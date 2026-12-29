@@ -26,7 +26,7 @@ use std::{
 
 pub use tokeira_kernel::AdmittedUpdateRequest;
 use tokeira_kernel::{
-    UpdateProtocolBody, WorkflowCommand,
+    LoadedRun, UpdateProtocolBody, WorkflowCommand,
     limits::{self, UpdateLimits},
 };
 use tokeira_types::{
@@ -990,6 +990,36 @@ impl UpdateRegistry {
                 .is_ok();
         }
         notified
+    }
+
+    /// Take over which of the run's updates are accepted or completed in `loaded`, the
+    /// run as just read from the store, and answer those who wait for that.
+    ///
+    /// The lane tells each committed step itself, but not when the store applied the
+    /// commit and answered with an error. Without this, a later task that doesn't
+    /// mention the update would end it as one that the worker ignored. v1.32.0 makes its
+    /// registry anew from the stored run after such an error, and a caller who asks again
+    /// finds the outcome there (service/history/workflow/context.go:145-157 and
+    /// service/history/workflow/update/registry.go:189-222 @ v1.32.0). Neither step is
+    /// ever taken back, so an older image does no harm.
+    pub(crate) fn learn(&self, run_key: RunKey, loaded: &LoadedRun) {
+        let LoadedRun::Existing(state) = loaded else {
+            return;
+        };
+        let known: Vec<String> = {
+            let inner = self.inner.lock().expect("inner lock poisoned");
+            let of_run = inner.keys().filter(|(run, _)| *run == run_key);
+            of_run.map(|(_, update_id)| update_id.clone()).collect()
+        };
+        for update_id in known {
+            if state.completed_updates.contains(&update_id) {
+                // Who waits reads the outcome from the history.
+                let result = Payloads::default();
+                self.notify(run_key, &update_id, UpdateResolution::Completed { result });
+            } else if let Some(update) = state.pending_updates.get(&update_id) {
+                self.notify_accepted(run_key, &update_id, update.accepted_event_id);
+            }
+        }
     }
 
     /// Give up the entry of an update that was to be admitted with its run's

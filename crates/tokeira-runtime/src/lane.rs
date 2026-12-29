@@ -242,6 +242,9 @@ pub struct LaneHandle {
     /// Retry budget shared by command execution and outbound metadata updates.
     pub(crate) max_occ_retries: u32,
     shared: Arc<LaneShared>,
+    /// Learns from the runs that a lookup of an identity reads, as from the lane's own
+    /// reads: the lane may take such an image from its cache.
+    update_registry: UpdateRegistry,
     /// Wakes the dispatcher when a run becomes ready. Only handles and
     /// reservations hold a sender, so the dispatcher learns that the lane is
     /// closing when the last one is gone.
@@ -769,6 +772,7 @@ impl LaneHandle {
             repo.load_run(run_key),
         )
         .await?;
+        self.update_registry.learn(run_key, &loaded);
         let identity = loaded_execution_identity(&loaded);
         let mut state = self.shared.lock();
         if state.cache.generation == generation
@@ -1490,7 +1494,7 @@ where
         workflow_timeout_tracking,
         wft_timeout_tracking,
         nexus_timeout_tracking,
-        update_registry,
+        update_registry: update_registry.clone(),
         close_attempt_tracking,
         config,
         clock,
@@ -1507,6 +1511,7 @@ where
         lane_id,
         max_occ_retries,
         shared,
+        update_registry,
         wake,
         #[cfg(test)]
         identity_requests: Arc::default(),
@@ -3082,6 +3087,29 @@ fn successor_fallback<'a, R: RunRepository + 'static>(
     repo.commit_successor_fallback(run_key, *transition, start, fence)
 }
 
+/// Read the run into the lane's cache. The registry learns from it, because this is what
+/// follows a commit whose answer was lost, before the kernel or a task's end looks at the
+/// updates again.
+async fn read_from_store<R, C>(
+    repo: &R,
+    cache: &mut C,
+    update_registry: &UpdateRegistry,
+    run_key: RunKey,
+) -> Result<LoadedRun>
+where
+    R: RunRepository + 'static,
+    C: ActivationCache,
+{
+    let loaded = tokeira_storage::read_probe::scope(
+        "execution-owner/lane-cache-or-retry",
+        repo.load_run(run_key),
+    )
+    .await?;
+    update_registry.learn(run_key, &loaded);
+    cache.insert(run_key, loaded.clone());
+    Ok(loaded)
+}
+
 // Ownership, command guards and derived effects share this fenced write boundary.
 // Callers box this future: its state holds the attempt's transitions.
 #[allow(clippy::too_many_arguments)]
@@ -3158,13 +3186,7 @@ where
             }
             _ => {
                 cached = false;
-                let loaded = tokeira_storage::read_probe::scope(
-                    "execution-owner/lane-cache-or-retry",
-                    repo.load_run(run_key),
-                )
-                .await?;
-                cache.insert(run_key, loaded.clone());
-                loaded
+                read_from_store(repo, cache, update_registry, run_key).await?
             }
         };
         // A replacement must re-resolve a displaced or closed incumbent at the
@@ -3241,12 +3263,7 @@ where
         // otherwise return a false no-op or rejection without any OCC check.
         if cache.synchronize_generation(shard_owner) {
             cached = false;
-            loaded = tokeira_storage::read_probe::scope(
-                "execution-owner/lane-cache-or-retry",
-                repo.load_run(run_key),
-            )
-            .await?;
-            cache.insert(run_key, loaded.clone());
+            loaded = read_from_store(repo, cache, update_registry, run_key).await?;
         }
         if let Some(observed) = observed {
             observed.attempt.validate(shard_owner)?;
@@ -3278,12 +3295,7 @@ where
             // stored state refuses a response. A check that passes is fenced by
             // the transition sequence; an OCC conflict reloads and rechecks.
             cached = false;
-            loaded = tokeira_storage::read_probe::scope(
-                "execution-owner/lane-cache-or-retry",
-                repo.load_run(run_key),
-            )
-            .await?;
-            cache.insert(run_key, loaded.clone());
+            loaded = read_from_store(repo, cache, update_registry, run_key).await?;
             check.validate(&loaded)?;
         }
         // A closed cancel succeeds without advancing even the transition
@@ -3564,10 +3576,11 @@ where
             ))
             .await
         };
+        let may_be_written = crate::errors::may_be_written(&commit_result);
         // Nobody else tells the scanner of these timers. An error can hide a commit that was
         // applied, and announcing a timer that isn't there costs one look.
         if let Some(due) = timer_due
-            && crate::errors::may_be_written(&commit_result)
+            && may_be_written
             && !matches!(
                 &commit_result,
                 Ok(CommitResult::Conflict { .. } | CommitResult::CurrentExecutionConflict { .. })
@@ -3579,9 +3592,11 @@ where
                 .timer_wake
                 .changed(execution_home_bundle, due);
         }
-        if commit_result.is_err() {
+        if commit_result.is_err() && may_be_written {
             // The cached image may be behind the store now. The kernel would refuse the
-            // new timer on it as unknown, and a refusal reads nothing again.
+            // new timer on it as unknown, and a refusal reads nothing again. After a
+            // refusal that certainly wrote nothing the image is still right, and the
+            // termination of a run over its limit must not depend on another read.
             cache.evict(run_key);
         }
         match commit_result.map_err(|error| crate::errors::lease_loss(error, shard_owner))? {
@@ -4272,6 +4287,7 @@ mod tests {
     mod outbound_publication;
     mod reset_reapply_updates;
     mod timer_announcements;
+    mod unapplied_commits;
     use std::{
         collections::{BTreeMap, HashMap, VecDeque},
         future::poll_fn,
@@ -4291,6 +4307,7 @@ mod tests {
         ContinueAsNewVersioningBehavior, HistoryEvent, LoadedRun, PendingWorkflowTask, Reject,
         RequestDedupeOp, TimerOp, Transition, VersionTarget, VersioningBehavior,
         WorkerDeploymentVersionRef, WorkflowState, WorkflowVersioningInfo,
+        limits::{RunLimit, RunLimitExceeded},
     };
     use tokeira_storage::{
         BacklogEntry, CommitResult, DispatchableActivityTask, DispatchableWorkflowTask, DueTimer,
@@ -4590,6 +4607,10 @@ mod tests {
         Duplicate,
         Error,
         FenceLost,
+        /// The run's history is too long for another write.
+        OverLimit,
+        NoConnection,
+        StoreClosed,
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -4917,6 +4938,14 @@ mod tests {
                 CommitBehavior::Duplicate => Ok(CommitResult::Duplicate),
                 CommitBehavior::Error => Err(anyhow!("commit failed")),
                 CommitBehavior::FenceLost => Err(fence_lost()),
+                CommitBehavior::OverLimit => {
+                    Err(RunLimitExceeded::of(RunLimit::HistoryCount).into())
+                }
+                CommitBehavior::NoConnection => Err(anyhow!("the pool is empty")
+                    .context(tokeira_storage::PersistenceCapacityExhausted)),
+                CommitBehavior::StoreClosed => {
+                    Err(anyhow!("the gate is closed").context(tokeira_storage::StorageClosed))
+                }
             }
         }
 
@@ -5982,6 +6011,7 @@ mod tests {
                 Default::default(),
                 Arc::default(),
             ),
+            update_registry: UpdateRegistry::new(),
             wake,
             identity_requests: Arc::default(),
             identities: Arc::new(tokeira_types::RandomIdentities),

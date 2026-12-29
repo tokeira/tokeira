@@ -1,0 +1,5 @@
+kind: fixed
+body: A workflow update returns its result also when the server lost the database's answer to the write that completed it. Until now the call could fail as if it wasn't processed.
+time: 2026-12-29T16:00:00+00:00
+custom:
+    Slice: 4a74f00b-6eab-4cb6-98f6-4f4b429359be

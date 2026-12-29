@@ -4,25 +4,36 @@
 use super::*;
 use tokeira_kernel::TimerState;
 
-const RUN_DUE: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
-const SUCCESSOR_DUE: OffsetDateTime = RUN_DUE.saturating_sub(Duration::minutes(1));
+const EARLY: OffsetDateTime = OffsetDateTime::UNIX_EPOCH;
+const LATE: OffsetDateTime = EARLY.saturating_add(Duration::minutes(1));
 
-/// Gives a run a timer with every command, and the run that follows it an earlier one.
-struct TimedKernel<K>(K);
+/// When the timers fire that a command gives its run, and a start the run that follows.
+#[derive(Clone, Copy, Debug)]
+struct Dues {
+    run: Option<OffsetDateTime>,
+    successor: Option<OffsetDateTime>,
+}
+
+struct TimedKernel<K>(K, Dues);
 
 impl<K: Kernel> Kernel for TimedKernel<K> {
     fn apply(&self, loaded: LoadedRun, command: Command) -> Result<Transition, Reject> {
-        let fire_at = if matches!(command, Command::Start(_)) {
-            SUCCESSOR_DUE
+        let due = if matches!(command, Command::Start(_)) {
+            self.1.successor
         } else {
-            RUN_DUE
+            self.1.run
         };
         let mut transition = self.0.apply(loaded, command)?;
-        transition.timer_ops = smallvec![TimerOp::Upsert(TimerState {
-            timer_id: "due".into(),
-            started_event_id: 1,
-            fire_at,
-        })];
+        transition.timer_ops = due
+            .map(|fire_at| {
+                TimerOp::Upsert(TimerState {
+                    timer_id: "due".into(),
+                    started_event_id: 1,
+                    fire_at,
+                })
+            })
+            .into_iter()
+            .collect();
         Ok(transition)
     }
 }
@@ -30,6 +41,7 @@ impl<K: Kernel> Kernel for TimedKernel<K> {
 /// The due time that one attempt to commit announces, if any.
 async fn announced(
     kernel: impl Kernel + Send + Sync + 'static,
+    dues: Dues,
     pair: Option<PairBehavior>,
     commit: CommitBehavior,
 ) -> Option<OffsetDateTime> {
@@ -46,7 +58,7 @@ async fn announced(
     owner.read().unwrap().timer_wake.take_changed();
     // The answer to the caller is for other tests.
     let _ = handle_message_with_successor(
-        &TimedKernel(kernel),
+        &TimedKernel(kernel, dues),
         &repo,
         &owner,
         &UpdateRegistry::new(),
@@ -71,51 +83,73 @@ async fn announced(
 // A commit announces its timers unless it certainly wrote nothing.
 #[tokio::test]
 async fn a_commit_announces_its_timers_unless_it_certainly_lost() {
+    let dues = Dues {
+        run: Some(EARLY),
+        successor: None,
+    };
     for (commit, due) in [
-        (CommitBehavior::Applied, Some(RUN_DUE)),
-        (CommitBehavior::Duplicate, Some(RUN_DUE)),
-        (CommitBehavior::Error, Some(RUN_DUE)),
+        (CommitBehavior::Applied, Some(EARLY)),
+        (CommitBehavior::Duplicate, Some(EARLY)),
+        (CommitBehavior::Error, Some(EARLY)),
         (CommitBehavior::Conflict, None),
         (CommitBehavior::CurrentConflict, None),
         (CommitBehavior::FenceLost, None),
+        (CommitBehavior::OverLimit, None),
+        (CommitBehavior::NoConnection, None),
+        (CommitBehavior::StoreClosed, None),
     ] {
         let kernel = MockKernel::new(SmallVec::new());
-        assert_eq!(announced(kernel, None, commit).await, due, "{commit:?}");
+        assert_eq!(
+            announced(kernel, dues, None, commit).await,
+            due,
+            "{commit:?}"
+        );
     }
 }
 
-// A close announces the timers of the run that follows it too, if one commit wrote both.
+/// What a pair's outcome leaves in the store.
+#[derive(Clone, Copy)]
+enum Stored {
+    Both,
+    TheRun,
+    Nothing,
+}
+
+// A close announces the earliest timer of the two runs, whichever has it, if one commit
+// wrote both.
 #[tokio::test]
 async fn a_pair_announces_the_timers_of_both_runs_unless_it_certainly_lost() {
     let refused = PairBehavior::SizeRefused;
-    for (pair, commit, due) in [
-        (
-            PairBehavior::Applied,
-            CommitBehavior::Applied,
-            Some(SUCCESSOR_DUE),
-        ),
-        (
-            PairBehavior::Duplicate,
-            CommitBehavior::Applied,
-            Some(SUCCESSOR_DUE),
-        ),
-        (
-            PairBehavior::Error,
-            CommitBehavior::Applied,
-            Some(SUCCESSOR_DUE),
-        ),
-        (PairBehavior::Conflict, CommitBehavior::Applied, None),
-        (PairBehavior::FenceLost, CommitBehavior::Applied, None),
+    let applied = CommitBehavior::Applied;
+    for (pair, commit, stored) in [
+        (PairBehavior::Applied, applied, Stored::Both),
+        (PairBehavior::Duplicate, applied, Stored::Both),
+        (PairBehavior::Error, applied, Stored::Both),
+        (PairBehavior::Conflict, applied, Stored::Nothing),
+        (PairBehavior::FenceLost, applied, Stored::Nothing),
         // The close is committed alone, and the next run has no timer yet.
-        (refused, CommitBehavior::Applied, Some(RUN_DUE)),
-        (refused, CommitBehavior::Error, Some(RUN_DUE)),
-        (refused, CommitBehavior::Conflict, None),
+        (refused, applied, Stored::TheRun),
+        (refused, CommitBehavior::Error, Stored::TheRun),
+        (refused, CommitBehavior::Conflict, Stored::Nothing),
     ] {
-        let kernel = ContinueAsNewKernel::continued_as_new();
-        assert_eq!(
-            announced(kernel, Some(pair), commit).await,
-            due,
-            "{pair:?}, then {commit:?}"
-        );
+        for (run, successor) in [
+            (Some(LATE), Some(EARLY)),
+            (Some(EARLY), Some(LATE)),
+            (Some(EARLY), None),
+            (None, Some(EARLY)),
+        ] {
+            let due = match stored {
+                Stored::Both => Some(EARLY),
+                Stored::TheRun => run,
+                Stored::Nothing => None,
+            };
+            let kernel = ContinueAsNewKernel::continued_as_new();
+            let dues = Dues { run, successor };
+            assert_eq!(
+                announced(kernel, dues, Some(pair), commit).await,
+                due,
+                "{pair:?}, then {commit:?}, with {dues:?}"
+            );
+        }
     }
 }

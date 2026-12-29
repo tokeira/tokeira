@@ -412,11 +412,13 @@ impl Process {
         if quiescence.is_none() {
             row.open(&gate, now());
         }
+        let confirmed = ConfirmedClaim::acquired(BootInstant::now());
         let task = tokio::spawn(run_claim(
             ClaimTask {
                 row,
                 gate: gate.clone(),
                 hold,
+                confirmed: Arc::clone(&confirmed),
                 stop: stop.clone(),
                 phase: phase_tx,
                 handover: handover_tx,
@@ -427,6 +429,7 @@ impl Process {
         self.db().traces[self.id].renewal = Some(task.abort_handle());
         NodeClaim {
             gate,
+            confirmed,
             phase,
             handover,
             stop,

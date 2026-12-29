@@ -1,0 +1,183 @@
+//! Until when a claim counts as this process's alone, and what the claim's task reports
+//! for it.
+//!
+//! The task runs on virtual time here, and the confirmed claim reads the machine's clock.
+//! So a test of the task compares moments of the machine's clock that it took itself.
+
+use proptest::prelude::*;
+use tokeira_storage::dsql::OwnershipAdmissionState;
+
+use super::{
+    test_row::{Failure, TestRow},
+    *,
+};
+
+const LEASE: StdDuration = OWNER_LEASE_DURATION.unsigned_abs();
+
+fn boot(millis: u64) -> BootInstant {
+    BootInstant(StdDuration::from_millis(millis))
+}
+
+fn open_gate() -> OwnershipAdmissionGate {
+    OwnershipAdmissionGate::new(OwnershipAdmissionState::Open)
+}
+
+/// When the last request was sent that `claim` counts from.
+fn counted_from(claim: &ConfirmedClaim) -> Option<BootInstant> {
+    let until = StdDuration::from_nanos(claim.until.load(Ordering::Relaxed));
+    (!until.is_zero()).then(|| BootInstant(until - (LEASE - LEASE / 10)))
+}
+
+#[test]
+fn a_claim_holds_for_nine_tenths_of_its_lease() {
+    let claim = ConfirmedClaim::default();
+    assert!(!claim.holds(), "nothing is confirmed yet");
+    for (lease, holds_for) in [(60_000, 54_000), (6_000, 5_400)] {
+        claim.confirmed(boot(1_000), StdDuration::from_millis(lease));
+        assert!(claim.holds_at(boot(1_000 + holds_for - 1)));
+        assert!(!claim.holds_at(boot(1_000 + holds_for)));
+    }
+    claim.ended();
+    assert!(!claim.holds_at(boot(1_000)));
+}
+
+#[test]
+fn the_clock_goes_on() {
+    let first = BootInstant::now();
+    let claim = ConfirmedClaim::default();
+    claim.confirmed(first, LEASE);
+    assert!(claim.holds());
+    assert!(first <= BootInstant::now());
+}
+
+/// What becomes of one renewal, in milliseconds.
+#[derive(Clone, Debug)]
+struct Renewal {
+    /// From the last answer until it is sent. A sleep of the machine counts too.
+    pause: u64,
+    /// From then until the database carries it out.
+    there: u64,
+    /// From then until its answer comes.
+    back: u64,
+    answered: bool,
+}
+
+fn renewal() -> impl Strategy<Value = Renewal> {
+    let delay = || prop_oneof![4 => 0_u64..200, 1 => 0_u64..70_000];
+    (delay(), delay(), delay(), prop::bool::weighted(0.7)).prop_map(
+        |(pause, there, back, answered)| Renewal {
+            pause,
+            there,
+            back,
+            answered,
+        },
+    )
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(500))]
+
+    // Feature: fast-path, Property 6: the claim never holds when another process could have taken the store
+    #[test]
+    fn a_claim_holds_only_while_nobody_else_can_take_the_store(
+        renewals in prop::collection::vec(renewal(), 0..20),
+    ) {
+        let claim = ConfirmedClaim::default();
+        // The database's clock is a tenth faster than this machine's.
+        let lease_here = u64::try_from(LEASE.as_millis()).unwrap() * 10 / 11;
+        let mut now = 0;
+        // Until when the database refuses everybody else.
+        let mut expires = lease_here;
+        claim.confirmed(boot(now), LEASE);
+        for Renewal { pause, there, back, answered } in renewals {
+            prop_assert!(!claim.holds_at(boot(expires)));
+            let sent = now + pause;
+            let carried_out = sent + there;
+            now = carried_out + back;
+            if carried_out >= expires {
+                // Another process may have the store by then.
+                prop_assert!(!claim.holds_at(boot(carried_out)));
+                if answered {
+                    claim.ended();
+                    prop_assert!(!claim.holds_at(boot(now)));
+                }
+                break;
+            }
+            expires = carried_out + lease_here;
+            if answered {
+                claim.confirmed(boot(sent), LEASE);
+                prop_assert_eq!(claim.holds_at(boot(now)), there + back < 54_000);
+            }
+        }
+        prop_assert!(!claim.holds_at(boot(expires)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_renewal_that_worked_counts_from_before_it_was_sent() {
+    let row = TestRow::default();
+    let started = BootInstant::now();
+    let node = row.claim(&open_gate());
+    let acquired = counted_from(&node.confirmed).expect("the acquisition counts");
+    assert!((started..=BootInstant::now()).contains(&acquired));
+
+    let mut last = acquired;
+    // Between two renewals, so that none is due at the moment this looks.
+    tokio::time::sleep(RENEW_RETRY_INTERVAL).await;
+    for renewed in 1..=3 {
+        tokio::time::sleep(OWNER_RENEW_INTERVAL.unsigned_abs()).await;
+        let sent = row.renewals_sent();
+        assert_eq!(sent.len(), renewed);
+        let counted = counted_from(&node.confirmed).expect("the claim is held");
+        assert!(last < counted && counted <= sent[renewed - 1]);
+        last = counted;
+    }
+    node.shut_down().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_renewal_that_failed_leaves_the_claim_to_run_out() {
+    let row = TestRow::default();
+    let node = row.claim(&open_gate());
+    let acquired = counted_from(&node.confirmed);
+    row.lose_renewals();
+    // The first renewal, one repetition, and half the wait for the next.
+    let two_tries = OWNER_RENEW_INTERVAL.unsigned_abs() + RENEW_RETRY_INTERVAL * 3 / 2;
+    tokio::time::sleep(two_tries).await;
+    assert_eq!(row.renewals_sent().len(), 2);
+    assert_eq!(counted_from(&node.confirmed), acquired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_claim_that_another_process_took_holds_no_more() {
+    let row = TestRow::default();
+    let mut node = row.claim(&open_gate());
+    row.give_away();
+    assert_eq!(node.lost().await, Loss::Fenced);
+    assert_eq!(counted_from(&node.confirmed), None);
+}
+
+/// The next process may have the store before the answer to a release comes, and also if
+/// none comes. So nothing holds any more once a release is on its way, and a renewal
+/// between two attempts doesn't bring it back.
+#[tokio::test(start_paused = true)]
+async fn a_claim_ends_before_its_release_is_sent() {
+    for failures in [
+        vec![],
+        vec![Failure::Conflict; 2],
+        vec![Failure::AnswerLost],
+        vec![Failure::Unreachable; 100],
+    ] {
+        let tried = failures.len().min(2);
+        let row = TestRow::failing(failures);
+        let node = row.claim(&open_gate());
+        let confirmed = Arc::clone(&node.confirmed);
+        row.watch(&confirmed);
+        assert!(confirmed.holds());
+        node.shut_down().await.unwrap();
+        let held = row.held_at_release();
+        assert!(held.len() > tried, "{held:?}");
+        assert!(held.iter().all(|held| !held), "{held:?}");
+        assert!(!confirmed.holds());
+    }
+}

@@ -31,6 +31,8 @@ opentelemetry.workspace = true
 opentelemetry-otlp.workspace = true
 opentelemetry_sdk.workspace = true
 percent-encoding = "2"
+# Only its clocks: the standard library has none that counts the time a machine sleeps.
+rustix = { version = "1", features = ["time"] }
 serde_json.workspace = true
 time.workspace = true
 tokio.workspace = true

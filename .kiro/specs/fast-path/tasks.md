@@ -21,7 +21,7 @@ The order follows two risks:
   - [x] 1.1 Add `RunKey::on_fast_path` and `is_on_fast_path` to `crates/tokeira-types/src/ids.rs`. Test that no key that
     `RunKey::derive` can make carries the mark.
     - _Requirements: 1.9_
-  - [ ] 1.2 Add `ConfirmedClaim` to `crates/tokeira-engine/src/node_claim.rs`, on a clock that counts sleep
+  - [x] 1.2 Add `ConfirmedClaim` to `crates/tokeira-engine/src/node_claim.rs`, on a clock that counts sleep
     (`CLOCK_BOOTTIME` on Linux). Each renewal that worked reports the moment before it was sent. Turn on the feature
     `time` of `rustix`.
     - _Requirements: 7.4, 7.5_

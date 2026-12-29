@@ -127,7 +127,8 @@ fn claim(director: Arc<DsqlConnectionDirector>) -> ClaimTask<StoredClaim> {
     let margin = StdDuration::try_from(OWNER_LEASE_DURATION - OWNER_ADMISSION_MARGIN)
         .expect("a claim outlasts its margin");
     let guard = ControlLeaseGuard::for_tests(cluster_identity(), Instant::now() + margin);
-    let acquired = AcquiredClaim::for_guard(ConnectionControlLeaseRepository::new(), guard);
+    let repository = ConnectionControlLeaseRepository::new();
+    let acquired = AcquiredClaim::for_guard(repository, guard, BootInstant::now());
     let (phase, _) = watch::channel(acquired.hold.phase());
     ClaimTask {
         row: StoredClaim {
@@ -137,6 +138,7 @@ fn claim(director: Arc<DsqlConnectionDirector>) -> ClaimTask<StoredClaim> {
         },
         gate: acquired.gate,
         hold: acquired.hold,
+        confirmed: acquired.confirmed,
         stop: CancellationToken::new(),
         phase,
         handover: watch::channel(None).0,
